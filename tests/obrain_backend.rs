@@ -1250,6 +1250,25 @@ mod with_the_feature {
         }
     }
 
+    /// The acknowledgements journal read the way the kill -9 tests read it: the
+    /// COMPLETE lines, and — counted, never parsed — the tail the SIGKILL cut.
+    ///
+    /// A line the kill cut in two was never acknowledged (the child writes each
+    /// acknowledgement in ONE `write_all`), so it is dropped. It is counted because
+    /// a run whose kills never cut a line must not read exactly like one that did:
+    /// the count is what says whether this edge was exercised at all.
+    fn journal_acquitte(log: &str) -> (Vec<&str>, usize) {
+        let mut completes = Vec::new();
+        for ligne in log.split_inclusive('\n') {
+            match ligne.strip_suffix('\n') {
+                Some(l) => completes.push(l),
+                // The only chunk without its newline is the last one: the kill's.
+                None => return (completes, 1),
+            }
+        }
+        (completes, 0)
+    }
+
     fn lancer_enfant(
         cas: &str,
         env: &str,
@@ -1520,15 +1539,9 @@ mod with_the_feature {
                 let mut etat: std::collections::HashMap<(&str, Uuid), MajVue> =
                     std::collections::HashMap::new();
                 let log = std::fs::read_to_string(&acquittes).unwrap();
-                // A line the SIGKILL cut has no newline: never acknowledged, skipped.
-                if !log.is_empty() && !log.ends_with('\n') {
-                    tronquees += 1;
-                }
-                for ligne in log
-                    .split_inclusive('\n')
-                    .filter(|l| l.ends_with('\n'))
-                    .map(|l| l.trim_end_matches('\n'))
-                {
+                let (lignes, coupees) = journal_acquitte(&log);
+                tronquees += coupees;
+                for ligne in lignes {
                     let (id, i) = ligne.split_once('\t').unwrap();
                     let (id, i): (Uuid, u32) = (id.parse().unwrap(), i.parse().unwrap());
                     let p = store.get_project(id).await.unwrap().unwrap_or_else(|| {
@@ -1668,6 +1681,49 @@ mod with_the_feature {
              {tronquees} acknowledged-journal tails cut by the kill (ignored, never parsed)",
             repares.brouillons_supprimes, repares.chemins_repares
         );
+    }
+
+    /// The journal reader of the kill -9 tests, checked on a FIXED fixture instead
+    /// of hoped for from a kill. A SIGKILL can cut the last acknowledgement in two;
+    /// that edge did not show up once in the campaigns (0 cut tails over 60 runs), so
+    /// without this it would be an untested branch of the oracle — and the very one
+    /// that made the test fail on #1250.
+    ///
+    /// Two complete lines and a third one cut short: the two complete lines stay
+    /// visible and readable exactly as the oracle reads them, and the count of cut
+    /// tails goes up by exactly one.
+    #[test]
+    fn a_journal_tail_cut_by_the_kill_is_dropped_and_counted_once() {
+        let (id_a, id_b) = (
+            "4d1b0d4e-0000-4000-8000-000000000001",
+            "4d1b0d4e-0000-4000-8000-000000000002",
+        );
+        let ligne_a = format!("{id_a}\t0");
+        let ligne_b = format!("{id_b}\t1");
+        let entieres = format!("{ligne_a}\n{ligne_b}\n");
+        // The kill's tail: no final newline, and not even a whole second field.
+        let coupee = "4d1b0d4e-0000-4000-8000-000000000003\t2";
+
+        let journal = format!("{entieres}{coupee}");
+        let (lignes, coupees) = journal_acquitte(&journal);
+        assert_eq!(
+            lignes,
+            vec![ligne_a.as_str(), ligne_b.as_str()],
+            "the complete lines stay visible"
+        );
+        // Read exactly the way the oracle reads them.
+        let (id, i) = lignes[1].split_once('\t').unwrap();
+        assert_eq!(id.parse::<Uuid>().unwrap().to_string(), id_b);
+        assert_eq!(i.parse::<u32>().unwrap(), 1);
+        assert_eq!(coupees, 1, "the cut tail is counted, and counted once");
+
+        // A journal the kill did not cut counts nothing, and loses nothing.
+        assert_eq!(
+            journal_acquitte(&entieres),
+            (vec![ligne_a.as_str(), ligne_b.as_str()], 0)
+        );
+        // An empty journal is neither lines nor a cut tail.
+        assert_eq!(journal_acquitte(""), (Vec::new(), 0));
     }
 
     const ENV_KILL9_AUTH: &str = "OBRAIN_PO_TEST_ENFANT_KILL9_AUTH";
