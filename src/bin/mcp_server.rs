@@ -36,7 +36,7 @@
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use project_orchestrator::mcp::{McpHttpClient, McpServer};
 use tracing::{error, info};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -52,27 +52,28 @@ async fn main() -> Result<()> {
         .with(EnvFilter::from_default_env().add_directive("project_orchestrator=info".parse()?))
         .init();
 
-    // Create HTTP client from environment
-    let http_client = McpHttpClient::from_env().ok_or_else(|| {
-        anyhow!(
-            "PO_SERVER_URL environment variable is required.\n\
-             The MCP server operates as an HTTP proxy to the REST API.\n\
-             Set PO_SERVER_URL to the orchestrator server URL (e.g. http://127.0.0.1:8080)."
-        )
-    })?;
+    // Native mode: relay MCP JSON-RPC between stdio and the engine's private
+    // channel. The ENGINE runs the McpServer/ToolHandler (it enforces the tool
+    // profile and reaches its in-process router); this process interprets nothing.
+    #[cfg(unix)]
+    if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
+        info!("MCP server in native relay mode (private channel, no HTTP)");
+        project_orchestrator::mcp::channel::relay(endpoint, token).await?;
+        return Ok(());
+    }
 
-    info!("MCP server starting in HTTP proxy mode");
-    let auth_source = if std::env::var("PO_AUTH_TOKEN").is_ok_and(|v| !v.is_empty()) {
-        "PO_AUTH_TOKEN"
-    } else if std::env::var("PO_JWT_SECRET").is_ok_and(|v| !v.is_empty()) {
-        "PO_JWT_SECRET (auto-generated)"
-    } else {
-        "none"
+    // HTTP mode is the explicit opt-in (standalone / server enabled). No HTTP
+    // fallback when neither variable is set: a desktop OFF install has a channel.
+    let http_client = match McpHttpClient::from_env() {
+        Some(client) => client,
+        None => anyhow::bail!(
+            "Neither PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
+             A desktop install exposes a private channel; a standalone server sets PO_SERVER_URL. \
+             There is no HTTP fallback in desktop OFF mode."
+        ),
     };
-    info!("Proxying tool calls to REST API (auth={})", auth_source);
-
+    info!("MCP server in HTTP mode (PO_SERVER_URL)");
     let mut server = McpServer::new(http_client);
-
     if let Err(e) = server.run().await {
         error!("MCP server error: {}", e);
         return Err(e);
