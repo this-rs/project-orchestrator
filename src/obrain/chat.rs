@@ -874,14 +874,16 @@ impl IndexChat {
         let mut liens: Vec<(Uuid, Parentage)> = Vec::new();
         for (noeud, id) in &vus {
             for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
-                // Type-only read before hydrating the edge record: the walk
-                // enumerates millions of event edges, but only SPAWNED_BY is
-                // consumed. A missing type falls through to the same skip as
-                // before (not a lien). Semantics unchanged for SPAWNED_BY.
-                let Some(ty) = store.edge_type(arete) else {
-                    continue;
-                };
-                if &*ty != ARETE_SPAWNED {
+                // Type-only pre-filter before hydrating the edge record: the
+                // walk enumerates millions of event edges, but only SPAWNED_BY
+                // is consumed. Only a KNOWN type different from SPAWNED_BY is
+                // skipped here. An indeterminate type, or the expected one,
+                // falls through to the historical path (`get_edge` + the type
+                // check below), so no lien can be lost.
+                if store
+                    .edge_type(arete)
+                    .is_some_and(|ty| &*ty != ARETE_SPAWNED)
+                {
                     continue;
                 }
                 let Some(e) = db.get_edge(arete) else {
