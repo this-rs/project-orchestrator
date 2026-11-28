@@ -310,3 +310,95 @@ async fn interrupt_task_keeps_an_unreadable_interrupted_at_as_stored() {
     .unwrap();
     assert_eq!(brut, Some(illisible()), "interrupted_at illisible remplacé");
 }
+
+/// G6 — la copie officielle (~25 Go) a été REFUSÉE à l'ouverture : 1 154 plans,
+/// 18 365 étapes et 31 236 notes « sans propriété `created_at` », puis 6 623
+/// tâches « rattachées à un plan en quarantaine » (cascade). La propriété existe à
+/// la source ET dans la copie : le migrateur l'écrit en `ZonedDatetime`. Le défaut
+/// est dans le décodeur d'ouverture, qui lit `created_at` REQUIS en chaîne seule
+/// (`as_str()`), pendant que les dates facultatives du même nœud passent déjà par
+/// le décodeur unique. Ce test écrit la date comme le migrateur, puis rouvre.
+#[tokio::test]
+async fn a_required_created_at_written_as_a_zoned_datetime_does_not_quarantine_plan_step_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    {
+        open(&base).await.close().await.unwrap();
+    }
+    let (plan_id, step_id, note_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let attendu = quand();
+    write_foreign(&base, move |db| {
+        let n_plan = db.create_node_with_props(
+            &["Plan"],
+            vec![
+                ("id", Value::from(plan_id.to_string())),
+                ("title", Value::from("plan migré")),
+                ("description", Value::from("écrit par le migrateur")),
+                ("status", Value::from("Draft")),
+                ("created_by", Value::from("migrateur")),
+                ("priority", Value::Int64(5)),
+                ("created_at", zoned(attendu)),
+            ],
+        );
+        let n_tache = db.create_node_with_props(
+            &["Task"],
+            vec![
+                ("id", Value::from(Uuid::new_v4().to_string())),
+                ("title", Value::from("tâche migrée")),
+                ("description", Value::from("d")),
+                ("status", Value::from("Pending")),
+                ("priority", Value::Int64(1)),
+                ("created_at", zoned(attendu)),
+            ],
+        );
+        db.create_edge(n_plan, n_tache, "HAS_TASK");
+        let n_etape = db.create_node_with_props(
+            &["Step"],
+            vec![
+                ("id", Value::from(step_id.to_string())),
+                ("order", Value::Int64(0)),
+                ("status", Value::from("Pending")),
+                ("description", Value::from("étape migrée")),
+                ("created_at", zoned(attendu)),
+            ],
+        );
+        db.create_edge(n_tache, n_etape, "HAS_STEP");
+        db.create_node_with_props(
+            &["Note"],
+            vec![
+                ("id", Value::from(note_id.to_string())),
+                ("status", Value::from("active")),
+                ("note_type", Value::from("observation")),
+                ("created_by", Value::from("migrateur")),
+                ("content", Value::from("note migrée")),
+                ("created_at", zoned(attendu)),
+            ],
+        );
+    })
+    .await;
+
+    let store = open(&base).await;
+    let quarantaine = &store.rapport_d_ouverture().en_quarantaine;
+    assert!(
+        quarantaine.is_empty(),
+        "des nœuds lisibles ont été mis en quarantaine : {quarantaine:?}"
+    );
+    let plan = store
+        .get_plan(plan_id)
+        .await
+        .unwrap()
+        .expect("plan lisible");
+    assert_eq!(
+        plan.created_at.timestamp_micros(),
+        attendu.timestamp_micros()
+    );
+    let note = store
+        .get_note(note_id)
+        .await
+        .unwrap()
+        .expect("note lisible");
+    assert_eq!(
+        note.created_at.timestamp_micros(),
+        attendu.timestamp_micros()
+    );
+}

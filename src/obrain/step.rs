@@ -72,10 +72,11 @@ pub(super) fn lire_etape(get: &dyn Fn(&str) -> Option<Value>) -> Result<StepNode
     let statut_brut = requise("status")?;
     let status = statut_depuis(&statut_brut)
         .ok_or_else(|| anyhow!("étape {id} : statut inconnu « {statut_brut} »"))?;
-    let cree_brut = requise("created_at")?;
-    let created_at: DateTime<Utc> = cree_brut
-        .parse()
-        .map_err(|e| anyhow!("étape {id} : `created_at` illisible (« {cree_brut} ») : {e}"))?;
+    // Required, through the same decoder as the optional dates: a string-only
+    // read took the migrator's `ZonedDatetime` for an absent property (G6).
+    let created_at: DateTime<Utc> = instant("created_at")
+        .map_err(|e| anyhow!("étape {id} : {e}"))?
+        .ok_or_else(|| anyhow!("étape {id} sans propriété `created_at`"))?;
     Ok(StepNode {
         id,
         // Neo4j's `unsigned`: a negative reads 0, too large saturates.
