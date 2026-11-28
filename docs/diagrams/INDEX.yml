@@ -65,9 +65,8 @@ diagrams:
     # l'ecoute HTTP vue comme une ressource qu'on allume. Trois fichiers, un sujet :
     # la commande Tauri, l'echange en memoire, et le controle du listener.
     covers:
-      - "backend:desktop/src-tauri/src/ipc.rs"
-      - "backend:src/inprocess.rs"
-      - "backend:src/listener.rs"
+      - "backend:desktop/src-tauri/src/{ipc,ws_bridge}.rs"
+      - "backend:src/{inprocess,inprocess_ws,listener}.rs"
   - name: po-activity-hub
     owner: theotime
     status: verified

@@ -1,6 +1,6 @@
 %% name: po-desktop-native-transport
-%% covers: backend:desktop/src-tauri/src/ipc.rs backend:src/inprocess.rs backend:src/listener.rs
-%% verified: e42fe9c18
+%% covers: backend:desktop/src-tauri/src/{ipc,ws_bridge}.rs backend:src/{inprocess,inprocess_ws,listener}.rs
+%% verified: 7eb5e27f3
 %% ---
 %% PROUVE : comment la fenetre du bureau atteint le moteur SANS socket, et comment
 %%   l'ecoute HTTP devient une ressource qu'on allume et qu'on eteint.
@@ -36,6 +36,8 @@ flowchart TD
     stopg["stop() de la generation precedente<br/>signal d'arret PUIS fermeture gracieuse<br/>abort en dernier recours (grace 5 s)"]
     bind["bind %7Bip%7D:port<br/>echec = ExposureState.error<br/>JAMAIS une erreur du moteur"]
     serve["axum::serve + Extension(StopSignal)"]
+    duplex["src/inprocess_ws.rs — pont WebSocket<br/>paire tokio::io::duplex : HTTP/1 avec upgrade<br/>d'un cote, vrai client WS de l'autre<br/>meme routeur, chemin sur liste blanche"]
+    wsb["desktop/src-tauri/src/ws_bridge.rs<br/>po_ws_open/send/close + canal d'evenements<br/>cookie : le jar de l'hote, jamais la page"]
   end
 
   streams["les 4 routes /ws/*<br/>tache propre a chaque upgrade<br/>(axum 0.8 ne les arrete pas avec le serveur)"]
@@ -56,6 +58,10 @@ flowchart TD
   serve -->|StopSignal dans les extensions| streams
   stopg -->|wait() resout| streams
   streams -.->|OFF ferme le flux| page
+  page -->|po_ws_open %7B path, onEvent %7D| wsb
+  wsb --> duplex
+  duplex -->|upgrade reel| router
+  serve -.->|"repli quand ON"| duplex
 
   note1["OFF par defaut : aucun socket, pas meme loopback.<br/>ON : IP choisie (loopback proposee), jamais remplacee en silence."]
   note2["Ce que ce listener n'installe pas : le plafond de connexions<br/>et la quota fd_guard du serveur autonome (orchestrator serve)."]
