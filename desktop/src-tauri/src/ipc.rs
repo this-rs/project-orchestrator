@@ -190,6 +190,23 @@ impl EngineLink {
         }
     }
 
+    /// The router, for the WebSocket bridge: the same publication and the same
+    /// readiness semantics as [`Self::request`], so a socket never opens on a
+    /// router a request could not reach.
+    pub(crate) async fn ws_router(&self, timeout: Duration) -> Result<EngineRouter, IpcError> {
+        self.router(timeout).await
+    }
+
+    /// The `Cookie` header an upgrade carries: the very jar the in-process REST
+    /// transport uses, so a session refreshed by a request is the one the socket
+    /// presents. The page never sees it.
+    pub(crate) fn cookie_header(&self) -> Option<String> {
+        self.jar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .header()
+    }
+
     /// Exchange one request with the engine (no origin check: the commands do it).
     pub async fn request(
         &self,
@@ -254,7 +271,7 @@ pub fn is_local_app_origin(url: &url::Url) -> bool {
     }
 }
 
-fn check_origin(webview: &tauri::Webview) -> Result<(), IpcError> {
+pub(crate) fn check_origin(webview: &tauri::Webview) -> Result<(), IpcError> {
     match webview.url() {
         Ok(url) if webview.label() == "main" && is_local_app_origin(&url) => Ok(()),
         Ok(url) => {

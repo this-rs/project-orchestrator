@@ -8,6 +8,10 @@ mod plugins;
 mod setup;
 mod tray;
 mod updater;
+// The window's own WebSocket, carried over the in-process pair (lot « pont WS », #1343).
+// Registered below by its owner: `.manage(ws_bridge::WsBridgeState::new())` and the
+// three `po_ws_*` names in `generate_handler!`.
+mod ws_bridge;
 
 use project_orchestrator::Config;
 use tauri::Manager;
