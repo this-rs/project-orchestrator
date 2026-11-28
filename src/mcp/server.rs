@@ -6,9 +6,9 @@ use crate::neo4j::traits::*;
 
 use super::formatter::json_to_compact;
 use super::handlers::ToolHandler;
-use super::http_client::McpHttpClient;
 use super::protocol::*;
 use super::tools::all_tools;
+use super::transport::ToolTransport;
 use crate::auth::tool_profile::ToolProfile;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -29,10 +29,10 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Create a new MCP server that proxies all tool calls to the REST API.
-    pub fn new(http_client: McpHttpClient) -> Self {
-        let tool_profile = http_client.tool_profile();
-        let tool_handler = ToolHandler::new(http_client);
+    /// Create a new MCP server over a transport (HTTP client or in-process router).
+    pub fn new<T: ToolTransport + 'static>(transport: T) -> Self {
+        let tool_profile = transport.tool_profile();
+        let tool_handler = ToolHandler::new(transport);
         Self {
             tool_handler,
             initialized: false,
