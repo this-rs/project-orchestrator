@@ -154,18 +154,20 @@ pub(super) fn uuid_facultatif(get: Lecteur, cle: &str, quoi: &str) -> Result<Opt
         .transpose()
 }
 
+/// A required date, in the three stored shapes (ISO string, `Timestamp`,
+/// `ZonedDatetime`): the migrator writes `ZonedDatetime`, which a string-only
+/// read refused (G6: 27 489 trigger firings quarantined at open).
 pub(super) fn date_requise(get: Lecteur, cle: &str, quoi: &str) -> Result<DateTime<Utc>> {
-    analyser(&requise(get, cle, quoi)?, cle, quoi)
+    date_facultative(get, cle, quoi)?.ok_or_else(|| anyhow!("{quoi} sans propriété `{cle}`"))
 }
 
+/// An optional date (absent or the empty string: `None`), same decoder.
 pub(super) fn date_facultative(
     get: Lecteur,
     cle: &str,
     quoi: &str,
 ) -> Result<Option<DateTime<Utc>>> {
-    facultative(get, cle, quoi)?
-        .map(|b| analyser(&b, cle, quoi))
-        .transpose()
+    super::date_propriete(get, cle).map_err(|e| anyhow!("{quoi} : {e}"))
 }
 
 /// An integer property; present with another type: an error.
@@ -1283,6 +1285,39 @@ mod tests {
     use super::*;
     use crate::obrain::Creation;
     use futures::future::join_all;
+
+    /// G6 — 27 489 `TriggerFiring` (and alerts, hooks, triggers) quarantined at
+    /// open with « `fired_at` n'est pas une chaîne (ZonedDatetime(…)) »: the
+    /// migrator writes `ZonedDatetime`. The date helpers read it, keep the
+    /// instant, and still refuse what is really absent or unreadable.
+    #[test]
+    fn the_date_helpers_read_the_migrators_zoned_datetime() {
+        use chrono::TimeZone;
+        use obrain_common::types::{Timestamp, ZonedDatetime};
+        let attendu = Utc.with_ymd_and_hms(2021, 3, 4, 5, 6, 7).unwrap()
+            + chrono::Duration::microseconds(123_456);
+        let zoned = Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(
+            Timestamp::from_micros(attendu.timestamp_micros()),
+            0,
+        ));
+        let get = move |cle: &str| match cle {
+            "fired_at" => Some(zoned.clone()),
+            "vide" => Some(Value::from("")),
+            "faux" => Some(Value::from("pas une date")),
+            _ => None,
+        };
+        assert_eq!(date_requise(&get, "fired_at", "tir").unwrap(), attendu);
+        assert_eq!(
+            date_facultative(&get, "fired_at", "tir").unwrap(),
+            Some(attendu)
+        );
+        assert!(date_requise(&get, "absent", "tir").is_err());
+        assert!(date_requise(&get, "vide", "tir").is_err());
+        assert!(date_requise(&get, "faux", "tir").is_err());
+        assert_eq!(date_facultative(&get, "absent", "tir").unwrap(), None);
+        assert_eq!(date_facultative(&get, "vide", "tir").unwrap(), None);
+        assert!(date_facultative(&get, "faux", "tir").is_err());
+    }
 
     fn alerte(sujet: &str, message: &str) -> AlertNode {
         AlertNode::new_for_subject(

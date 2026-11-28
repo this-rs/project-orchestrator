@@ -407,9 +407,11 @@ fn lire_note(get: &dyn Fn(&str) -> Option<Value>) -> Result<(Note, Option<DateTi
     let note_type_brut = requis("note_type")?;
     let created_by = requis("created_by")?;
     let content = requis("content")?;
-    let created_at: DateTime<Utc> = requis("created_at")?
-        .parse()
-        .map_err(|e| anyhow!("note {id} : `created_at` illisible : {e}"))?;
+    // Required, through the same decoder as the optional dates: a string-only
+    // read took the migrator's `ZonedDatetime` for an absent property (G6).
+    let created_at: DateTime<Utc> = instant("created_at")
+        .map_err(|e| anyhow!("note {id} : {e}"))?
+        .ok_or_else(|| anyhow!("note {id} sans propriété `created_at`"))?;
     let type_scope = chaine("scope_type").unwrap_or_else(|| "project".to_string());
     let chemin_scope = chaine("scope_path").unwrap_or_default();
     let tags = get("tags")
