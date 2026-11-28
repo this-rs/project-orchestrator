@@ -207,7 +207,7 @@ pub async fn po_ws_open(
 ) -> Result<u64, String> {
     // Same gate as the request/response transport: the application's own page,
     // never a page served over HTTP.
-    crate::ipc::check_origin(&webview).map_err(|error| error.to_string())?;
+    crate::ipc::check_origin(&webview).map_err(|error| format!("{error:?}"))?;
     let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_QUEUE);
     let id = state.open(path, sender).await?;
     tauri::async_runtime::spawn(async move {
@@ -229,7 +229,7 @@ pub async fn po_ws_send(
     data: Option<String>,
     data_base64: Option<String>,
 ) -> Result<(), String> {
-    crate::ipc::check_origin(&webview).map_err(|error| error.to_string())?;
+    crate::ipc::check_origin(&webview).map_err(|error| format!("{error:?}"))?;
     let bridge = state.bridge();
     match (data, data_base64) {
         (Some(_), Some(_)) => Err("data and dataBase64 are exclusive".to_string()),
@@ -257,7 +257,7 @@ pub async fn po_ws_close(
     code: Option<u16>,
     reason: Option<String>,
 ) -> Result<(), String> {
-    crate::ipc::check_origin(&webview).map_err(|error| error.to_string())?;
+    crate::ipc::check_origin(&webview).map_err(|error| format!("{error:?}"))?;
     let closed = state
         .bridge()
         .close(id, code, reason.unwrap_or_default())

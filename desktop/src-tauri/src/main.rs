@@ -545,10 +545,9 @@ fn main() {
 
                 // Wait until the engine publishes its router (ready to serve).
                 tracing::info!(
-                    "Waiting for the engine (configured: {}, infra: {}, http: {:?})...",
+                    "Waiting for the engine (configured: {}, infra: {}, http: none (in-process))...",
                     is_configured,
-                    infra_mode,
-                    listen
+                    infra_mode
                 );
                 let start = std::time::Instant::now();
 

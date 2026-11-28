@@ -237,7 +237,8 @@ impl EngineLink {
             return Err(IpcError::EngineFailed(error));
         }
         let mut rx = self.publish.subscribe();
-        match tokio::time::timeout(timeout, rx.wait_for(Option::is_some)).await {
+        let outcome = tokio::time::timeout(timeout, rx.wait_for(Option::is_some)).await;
+        match outcome {
             Ok(Ok(router)) => Ok(router.as_ref().expect("waited for Some").clone()),
             _ => Err(match self.failure() {
                 Some(error) => IpcError::EngineFailed(error),
@@ -487,7 +488,7 @@ mod tests {
             Duration::from_millis(200),
         );
         link.publisher().send_replace(Some(EngineRouter {
-            router: axum::Router::new(),
+            router: EngineRouter::setup_only().router,
             setup_only: false,
             control: Some(control.clone()),
         }));
