@@ -191,7 +191,7 @@ obrain-engine = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5e
 obrain-common = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5ea75c601802dc416333379018b5ad16f1c4", optional = true }
 # `obrain-core` is direct for ONE name the engine does not re-export: `graph::Direction`, the
 # argument of `GraphStore::edges_from` (note.rs enumerates the edges of a node). Same rev as above.
-this-rs = { git = "https://github.com/this-rs/this.git", rev = "61040a2c631aa1c2dc97cfc2be02078df74563b5", default-features = false, features = ["in-memory"], optional = true }
+this-rs = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff", default-features = false, features = ["in-memory"], optional = true }
 obrain-core = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5ea75c601802dc416333379018b5ad16f1c4", features = ["text-index"], optional = true }
 tokio-stream = { workspace = true }
 
@@ -362,6 +362,11 @@ nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "b211a2e0b1
 # token the backend signs is the one the server accepts, and that a tool outside it never runs.
 # Same pin as above (which contains nexus-tools, #68); adds the test tools.
 nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "b211a2e0b12b0f2ed3d2c1ce0beeccfbf51016a2", features = ["test-tools"] }
+# Lot T02 — le vertical Plan : les deux crates du module, au MÊME rev que `this-rs`
+# ci-dessus, en dev-deps seulement (qualification du témoin T02). Un vrai chemin
+# d'usage les liera plus tard, avec ses propres dépendances optionnelles.
+this-module-plan = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
+this-module-sdk  = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
 # A real WebSocket client, to test the chat handler end to end (already in the lock
 # tree through axum).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }

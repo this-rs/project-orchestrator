@@ -54,7 +54,10 @@ pub const THIS_QUALIFICATION_BODY: &str = "this-mount: ok";
 pub const THIS_MOUNT_ENV: &str = "PO_THIS_MOUNT";
 
 /// Le pin de `this-rs` que cette couture compile (même valeur que `pins.toml`).
-pub const THIS_PIN: &str = "61040a2c631aa1c2dc97cfc2be02078df74563b5";
+/// Le rev de `this-rs` que cette couture compile — le plus petit rev du vertical
+/// (porte `this-module-plan` et `this-module-sdk`, T02). Même valeur que
+/// `pins.toml` et que la dépendance de `Cargo.toml` ; un test le vérifie.
+pub const THIS_PIN: &str = "99e58ed47b8a08a88a678f59fad943a63f6a86ff";
 
 /// Lecture de l'interrupteur, **pure** : testable sans muter l'environnement.
 pub fn enabled_from(value: Option<&str>) -> bool {
@@ -303,5 +306,33 @@ mod tests {
             !body.contains(SPA_MARKER),
             "pas de repli SPA dans le sous-arbre"
         );
+    }
+
+    /// **Unicité des révisions Cargo** : le rev de `this-rs` est déclaré une fois,
+    /// et la constante, la dépendance de `Cargo.toml` et `pins.toml` disent la
+    /// même chose. Trois sources, un seul rev — sinon le montage compile un
+    /// framework et le pin en garde un autre.
+    #[test]
+    fn the_pin_is_unique_across_manifest_and_constant() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .expect("Cargo.toml lisible");
+        let rev_in_dep = manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with("this-rs = "))
+            .and_then(|l| l.split("rev = \"").nth(1))
+            .and_then(|s| s.split('"').next())
+            .expect("this-rs doit déclarer un rev dans Cargo.toml");
+        assert_eq!(rev_in_dep, THIS_PIN, "Cargo.toml et THIS_PIN divergent");
+
+        let pins = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/pins.toml"))
+            .expect("pins.toml lisible");
+        let rev_in_pins = pins
+            .lines()
+            .skip_while(|l| !l.trim_start().starts_with("[repo.this]"))
+            .skip(1)
+            .find(|l| l.trim_start().starts_with("rev = "))
+            .and_then(|l| l.split('"').nth(1))
+            .expect("pins.toml doit déclarer le rev du repo.this");
+        assert_eq!(rev_in_pins, THIS_PIN, "pins.toml et THIS_PIN divergent");
     }
 }
