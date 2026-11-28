@@ -84,6 +84,7 @@ pub(crate) mod team;
 pub(crate) mod tool_clock;
 pub mod tree;
 pub(crate) mod turn_admission;
+pub mod turn_cursor;
 pub mod types;
 pub mod untrusted;
 pub mod viz;
