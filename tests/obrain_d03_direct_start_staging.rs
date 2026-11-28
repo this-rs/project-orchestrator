@@ -69,6 +69,9 @@ async fn direct_start_refuses_unfinished_staging_then_reopens_once_gone() {
     let dir = tempfile::tempdir().unwrap();
     let parent = std::fs::canonicalize(dir.path()).unwrap();
     let base = parent.join("target");
+    // The config file lives OUTSIDE the watched directory: the snapshots must see only the
+    // refusal's own effects.
+    let cfg_dir = tempfile::tempdir().unwrap();
     make_base(&base).await;
 
     // Unfinished publication #1: a staging sibling.
@@ -79,7 +82,7 @@ async fn direct_start_refuses_unfinished_staging_then_reopens_once_gone() {
     std::fs::write(staging.join("half-copied"), b"x").unwrap();
 
     let before = snapshot(&parent);
-    let err = match start(&config(&parent, &base)).await {
+    let err = match start(&config(cfg_dir.path(), &base)).await {
         Ok(_) => panic!("a target with an unfinished staging must not be served"),
         Err(e) => format!("{e:#}"),
     };
@@ -97,7 +100,7 @@ async fn direct_start_refuses_unfinished_staging_then_reopens_once_gone() {
     std::fs::remove_dir_all(&staging).unwrap();
     std::fs::write(chemin_temoin(&base), b"{}").unwrap();
     let before = snapshot(&parent);
-    let err = match start(&config(&parent, &base)).await {
+    let err = match start(&config(cfg_dir.path(), &base)).await {
         Ok(_) => panic!("a target with a pending witness must not be served"),
         Err(e) => format!("{e:#}"),
     };
@@ -109,6 +112,6 @@ async fn direct_start_refuses_unfinished_staging_then_reopens_once_gone() {
 
     // Reopening: no trace left -> served as before.
     std::fs::remove_file(chemin_temoin(&base)).unwrap();
-    let ok = start(&config(&parent, &base)).await;
+    let ok = start(&config(cfg_dir.path(), &base)).await;
     assert!(ok.is_ok(), "clean target must reopen: {:?}", ok.err());
 }

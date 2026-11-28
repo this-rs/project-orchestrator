@@ -93,6 +93,37 @@ fn select_backend(storage_backend: &str) -> Result<BackendKind> {
     }
 }
 
+/// Refuse to serve `path` while a publication of it is unfinished (D03): a staging
+/// sibling, or the pending witness, is a state `storage::publish` has not closed.
+/// Read-only: nothing is created, moved or removed, and the target is not opened.
+#[cfg(feature = "obrain-backend")]
+fn refuse_unfinished_publication(path: &std::path::Path) -> Result<()> {
+    let absolute = std::path::absolute(path)?;
+    // A missing parent has no sibling to scan; the open decides about the base itself.
+    if absolute.parent().is_none_or(|p| !p.is_dir()) {
+        return Ok(());
+    }
+    let traces = publish::scanner_traces(&absolute)
+        .map_err(|e| anyhow::anyhow!("storage backend 'obrain': publication scan failed: {e}"))?;
+    if traces.stagings.is_empty() && !traces.temoin && !traces.temoin_tmp {
+        return Ok(());
+    }
+    let stagings: Vec<String> = traces
+        .stagings
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    bail!(
+        "storage backend 'obrain': publication inachevée at {} — refusing to serve it \
+         (stagings: [{}], pending witness: {}, temporary witness: {}); nothing was opened \
+         or modified. Resolve the publication first.",
+        absolute.display(),
+        stagings.join(", "),
+        traces.temoin,
+        traces.temoin_tmp
+    )
+}
+
 impl StorageBackend {
     /// Build the storage backend selected by `config.storage_backend`.
     ///
@@ -420,6 +451,13 @@ impl StorageBackend {
             );
         };
         let path = std::path::PathBuf::from(crate::expand_tilde(path));
+
+        // Fail closed on an unfinished publication (D03): a direct start never serves a
+        // target whose staging or pending witness is still beside it. A disposable run
+        // mounts its own scratch copy, never the configured target. Read-only scan.
+        if scratch.is_none() {
+            refuse_unfinished_publication(&path)?;
+        }
 
         // obrain opens synchronously (mmap, WAL replay, index rebuild).
         // Creating a base is a decision, not a side effect of a typo: see
