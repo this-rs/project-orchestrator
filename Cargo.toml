@@ -316,6 +316,13 @@ mock-store = []
 # `mock-store` feature above). A dev-dependency on self is how Cargo enables a feature for
 # tests only; binaries and `cargo build` never see it.
 project-orchestrator = { path = ".", features = ["mock-store"] }
+# T02 (worktree d'essai) — témoin de l'adaptateur de lecture d'un Plan réel, côté types.
+# Prérequis exact du raccord : épingler `this` au SHA 99e58ed4 (le plus petit qui expose
+# simultanément PlanModule + plan-store + écran + ServerBuilder). NE PAS poser ce pin
+# générique ici : ce sont deux dépendances de test pointées au SHA exact, rien d'autre.
+this-module-plan = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
+this-module-sdk = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
+
 tokio-test = "0.4"
 # Paused clock for the periodic update-check test
 tokio = { workspace = true, features = ["test-util"] }
