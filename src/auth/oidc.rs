@@ -11,6 +11,7 @@ use crate::neo4j::traits::*;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use super::native_login::{Begun, NativeLoginError, NativeLoginStore, NATIVE_PROFILE_ID};
 use crate::{AuthConfig, OidcConfig};
 
 // Google OIDC endpoints (used for legacy config compatibility)
@@ -124,6 +125,9 @@ pub struct OidcClient {
     client_id: String,
     client_secret: String,
     redirect_uri: String,
+    /// Single-use sign-in transactions for the native (no-listener) flow. Enabled only
+    /// when `redirect_uri` is a registered custom-scheme URI; otherwise it has no profile.
+    native_logins: NativeLoginStore,
     scopes: String,
     /// Extra query parameters appended to the authorization URL.
     /// Allows provider-specific params (e.g. `access_type=offline` for Google)
@@ -188,6 +192,7 @@ impl OidcClient {
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
+            native_logins: NativeLoginStore::for_redirect(&config.redirect_uri),
             scopes: config.scopes.clone(),
             extra_auth_params,
             http_client: reqwest::Client::new(),
@@ -226,6 +231,7 @@ impl OidcClient {
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
+            native_logins: NativeLoginStore::for_redirect(&config.redirect_uri),
             scopes: config.scopes.clone(),
             extra_auth_params,
             http_client: client,
@@ -259,6 +265,7 @@ impl OidcClient {
             client_id: client_id.clone(),
             client_secret: client_secret.clone(),
             redirect_uri: redirect_uri.clone(),
+            native_logins: NativeLoginStore::for_redirect(redirect_uri),
             scopes: "openid email profile".to_string(),
             extra_auth_params: vec![
                 ("access_type".to_string(), "offline".to_string()),
@@ -334,6 +341,51 @@ impl OidcClient {
         url
     }
 
+    /// The redirect URI registered for this client.
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// True when this client's registered redirect is a native custom-scheme URI, so it
+    /// can sign in through the system browser without any HTTP listener. A client whose
+    /// redirect is `http(s)` (web, or a Desktop loopback client) stays on the HTTP path.
+    pub fn native_enabled(&self) -> bool {
+        self.native_logins.is_enabled()
+    }
+
+    /// Open a native sign-in: the browser URL and the transaction handle for the shell.
+    pub fn native_begin(&self) -> Result<(Begun, String), NativeLoginError> {
+        let begun = self.native_logins.begin(NATIVE_PROFILE_ID)?;
+        let url = self.auth_url_with_pkce(&begun.redirect_uri, &begun.state, &begun.code_challenge);
+        Ok((begun, url))
+    }
+
+    /// Finish a native sign-in from the callback URL the shell received.
+    pub async fn native_complete(
+        &self,
+        callback_url: &str,
+    ) -> Result<OidcUserInfo, NativeLoginError> {
+        self.native_logins.complete(callback_url, self).await
+    }
+
+    /// Authorization URL for the PKCE native flow (RFC 7636, method S256).
+    ///
+    /// `state` is the single-use transaction handle, `code_challenge` is
+    /// `BASE64URL(SHA256(code_verifier))`. Both are percent-encoded here.
+    pub fn auth_url_with_pkce(
+        &self,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+    ) -> String {
+        format!(
+            "{}&state={}&code_challenge={}&code_challenge_method=S256",
+            self.auth_url_with_redirect(redirect_uri),
+            urlencoding::encode(state),
+            urlencoding::encode(code_challenge),
+        )
+    }
+
     /// Returns true if this client is configured for Google (legacy or explicit).
     #[cfg(test)]
     fn is_google_provider(&self) -> bool {
@@ -358,17 +410,43 @@ impl OidcClient {
         code: &str,
         redirect_uri: &str,
     ) -> Result<OidcUserInfo> {
+        self.exchange_code_inner(code, redirect_uri, None).await
+    }
+
+    /// PKCE variant of [`Self::exchange_code_with_redirect`]: sends the `code_verifier`
+    /// whose S256 challenge was sent in the authorization URL (RFC 7636 §4.5).
+    pub async fn exchange_code_with_pkce(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<OidcUserInfo> {
+        self.exchange_code_inner(code, redirect_uri, Some(code_verifier))
+            .await
+    }
+
+    async fn exchange_code_inner(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+    ) -> Result<OidcUserInfo> {
+        let mut form: Vec<(&str, &str)> = vec![
+            ("code", code),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ];
+        if let Some(verifier) = code_verifier {
+            form.push(("code_verifier", verifier));
+        }
+
         // Step 1: Exchange code for access token
         let token_response = self
             .http_client
             .post(&self.token_endpoint)
-            .form(&[
-                ("code", code),
-                ("client_id", &self.client_id),
-                ("client_secret", &self.client_secret),
-                ("redirect_uri", redirect_uri),
-                ("grant_type", "authorization_code"),
-            ])
+            .form(&form)
             .send()
             .await
             .context("Failed to request OIDC token")?;

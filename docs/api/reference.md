@@ -31,6 +31,7 @@ For detailed setup instructions (Google OAuth, JWT configuration, environment va
 | `/auth/register` | Public | User registration |
 | `/auth/google`, `/auth/google/callback` | Public | Google OAuth login flow |
 | `/auth/oidc`, `/auth/oidc/callback` | Public | Generic OIDC login flow |
+| `/auth/oidc/native/begin`, `/auth/oidc/native/complete` | In-process transport only | Desktop sign-in through the system browser, PKCE S256, single-use state, no HTTP listener. A request that did not enter through the native IPC transport is refused with `403 native_transport_only`. `/auth/providers` reports `native` / `needs_http` on the `oidc` entry; a client registered on an `http(s)` or loopback redirect needs the explicit HTTP path (`409 unknown_profile`). |
 | `/auth/me`, `/auth/refresh` | **Protected** | User info and token refresh |
 | `/ws/*` | Public | Auth via first WebSocket message |
 | `/hooks/wake` | **Protected** | Agent webhook (same handler as `/api/wake`) |
