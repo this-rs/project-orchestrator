@@ -113,6 +113,19 @@ impl EngineLink {
         self.publish.borrow().is_some()
     }
 
+    /// The router, once the engine published it.
+    pub fn published_router(&self) -> Option<EngineRouter> {
+        self.publish.borrow().as_ref().cloned()
+    }
+
+    /// The host's own session cookie, for a native WebSocket upgrade.
+    ///
+    /// The page never sees it: the bridge asks the jar at each open, so a
+    /// rotated token is picked up without reopening the application.
+    pub fn cookie_header(&self) -> Option<String> {
+        self.jar.lock().unwrap_or_else(|p| p.into_inner()).header()
+    }
+
     fn failure(&self) -> Option<String> {
         self.failure
             .read()

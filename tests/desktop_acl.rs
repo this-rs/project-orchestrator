@@ -137,6 +137,9 @@ const WEB_APP_CALLS: &[&str] = &[
     "pick_directory",
     "po_request",
     "po_transport",
+    "po_ws_close",
+    "po_ws_open",
+    "po_ws_send",
     "read_config",
     "restart_app",
     "set_http_exposure",
@@ -163,7 +166,14 @@ const NOT_EXPOSED: &[&str] = &[
 /// The native transport: granted to the app's own origin ONLY. A page served over
 /// HTTP (the remote-origin capability), which anyone on the chosen interface may
 /// reach when HTTP exposure is on, must never reach the engine through IPC.
-const LOCAL_ORIGIN_ONLY: &[&str] = &["po_request", "po_transport", "set_http_exposure"];
+const LOCAL_ORIGIN_ONLY: &[&str] = &[
+    "po_request",
+    "po_transport",
+    "po_ws_close",
+    "po_ws_open",
+    "po_ws_send",
+    "set_http_exposure",
+];
 
 fn owned(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| (*s).to_string()).collect()

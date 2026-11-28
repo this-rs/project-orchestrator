@@ -30,6 +30,9 @@
     "allow-webview-log",
     "allow-po-transport",
     "allow-po-request",
-    "allow-set-http-exposure"
+    "allow-set-http-exposure",
+    "allow-po-ws-open",
+    "allow-po-ws-send",
+    "allow-po-ws-close"
   ]
 }

@@ -8,6 +8,7 @@ mod plugins;
 mod setup;
 mod tray;
 mod updater;
+mod ws_bridge;
 
 use project_orchestrator::Config;
 use tauri::Manager;
@@ -205,11 +206,15 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(docker_manager)
         .manage(ipc::EngineLink::new())
+        .manage(ws_bridge::WsBridgeState::new())
         .invoke_handler(tauri::generate_handler![
             get_server_port,
             ipc::po_transport,
             ipc::po_request,
             ipc::set_http_exposure,
+            ws_bridge::po_ws_open,
+            ws_bridge::po_ws_send,
+            ws_bridge::po_ws_close,
             proceed_to_main,
             check_health,
             net::probe_services,
@@ -532,6 +537,21 @@ fn main() {
                             error = ?exposure.error,
                             "HTTP exposure applied"
                         );
+                        // The WebSocket half of the same transport: the
+                        // engine's own /ws handlers, reached over a duplex
+                        // pair. The credential is the host's jar, never the
+                        // page's.
+                        if let Some(router) = link.published_router() {
+                            ws_bridge::install(&handle, router);
+                            let cookie_app = handle.clone();
+                            handle
+                                .state::<ws_bridge::WsBridgeState>()
+                                .set_cookie_source(std::sync::Arc::new(move || {
+                                    cookie_app
+                                        .state::<ipc::EngineLink>()
+                                        .cookie_header()
+                                }));
+                        }
                         tracing::info!("Engine ready in {:?}", start.elapsed());
                         break;
                     }
