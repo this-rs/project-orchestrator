@@ -662,6 +662,7 @@ async fn pump(
 mod tests {
     use super::*;
     use crate::auth::refresh::hash_token;
+    use crate::events::types::EventEmitter;
     use crate::events::{CrudAction, CrudEvent, EntityType, HybridEmitter};
     use crate::neo4j::mock::MockGraphStore;
     use crate::neo4j::models::{AuthProvider, UserNode};
@@ -1097,14 +1098,12 @@ mod tests {
 
         // Whatever happens, the last event of this id is a `close` — an
         // `error` on its own would leave a client waiting forever.
-        let mut last = WsEvent::Open;
-        loop {
-            let event = next_event(&mut channel).await;
-            let ending = matches!(event, WsEvent::Close { .. });
-            last = event;
-            if ending {
-                break;
-            }
+        // The first event is read by the loop condition, not assigned then
+        // thrown away: the previous form tripped `unused_assignments` under
+        // `-D warnings`.
+        let mut last = next_event(&mut channel).await;
+        while !matches!(last, WsEvent::Close { .. }) {
+            last = next_event(&mut channel).await;
         }
         match last {
             WsEvent::Close { code, .. } => assert!(
