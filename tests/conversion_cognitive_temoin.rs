@@ -16,12 +16,11 @@ fn temoin() -> Vec<EntreeSource> {
 }
 
 fn compte(m: &conversion_cognitive::Manifeste, d: &str, t: &str) -> u64 {
-    let k = serde_json::to_string(&(
-        d,
-        t,
-        serde_json::json!({"workspace":"ws-synth","projet":"proj-synth"}),
-    ))
-    .unwrap();
+    let scope = conversion_cognitive::Scope {
+        workspace: Some("ws-synth".into()),
+        projet: Some("proj-synth".into()),
+    };
+    let k = serde_json::to_string(&(d, t, scope)).unwrap();
     m.comptes.get(&k).copied().unwrap_or(0)
 }
 
