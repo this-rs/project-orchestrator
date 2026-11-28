@@ -231,13 +231,15 @@ async fn une_description_absente_relit_une_chaine_vide_et_la_propriete_existe() 
         "a creation without a description reads back Some(\"\")"
     );
 
-    // On the raw properties the property EXISTS and is empty: it is not absent.
+    // On the raw properties the property EXISTS and holds the empty string: it is
+    // not absent. `proprietes_brutes` renders the engine's `Value`, so an empty
+    // text reads `String("")` — measured on the DGX, not guessed.
     let brutes = store.proprietes_brutes(id).expect("the node exists");
     assert!(
         brutes
             .iter()
-            .any(|(cle, valeur)| cle.as_str() == "description" && valeur.is_empty()),
-        "the raw property must exist and be empty, not be missing: {brutes:?}"
+            .any(|(cle, valeur)| cle.as_str() == "description" && valeur == "String(\"\")"),
+        "the raw property must exist holding the empty text, not be missing: {brutes:?}"
     );
 
     // Clearing explicitly produces the SAME state: "never written" and "cleared"
