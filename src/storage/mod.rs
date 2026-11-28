@@ -7,6 +7,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+pub mod conversion_cognitive;
 pub mod migrate;
 #[cfg(feature = "obrain-backend")]
 pub mod migrator;

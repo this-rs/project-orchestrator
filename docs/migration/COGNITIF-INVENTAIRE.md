@@ -1,0 +1,70 @@
+# Inventaire cognitif PO — manifeste de conversion (lot C03)
+
+Version des règles : **c03-regles-v1**. Schéma du manifeste : 1. Source lue : `po@4a2e1b0f`
+(`consolidation/obrain-default`, contient `main aafd1d41c`). Plan PO `bf3ab074`, tâche `b1cdf108`.
+
+Ce document est **lu du code**, pas d'une base : aucune donnée utilisateur n'a été lue ni écrite, aucune
+base, aucun pin, ni This, ni Atelier. Il est le pendant lisible de `src/storage/conversion_cognitive.rs`
+(le test `every_rule_is_unique_and_quoted_by_the_document` garde les deux alignés). Le convertisseur
+cognitif reste **séparé du migrateur métier** (`src/storage/migrator/`) et **sans raccord moteur**.
+
+## Trois dispositions
+
+| Disposition | Sens |
+| --- | --- |
+| `importer_fidele` | fait autoritatif prouvé, importé avec sa provenance |
+| `reconstruire_derive` | score, index ou agrégat recalculé depuis une source fidèle, jamais copié. Source non prouvée : **rétrogradé** en lecture seule (`derive-sans-source-fidele`) |
+| `conserver_lecture_seule` | lisible, jamais converti : non attribuable, décision de l'ancien moteur, doublon ambigu, **tout type sans règle** |
+
+## Clé idempotente et manifeste
+
+Clé d'une ligne : `sha256(source|version|type|id|workspace|projet)` (scope absent = `∅`, et la ligne passe en
+lecture seule). Même clé, même contenu : une seule ligne, donc un rejeu donne le même manifeste octet pour
+octet. Même clé, contenu différent : refus nommé. Les identifiants restent du texte (`0007` ≠ `7`).
+Chaque ligne porte règle, version des règles, disposition, raison et `promotion_native: false`, toujours.
+
+## Inventaire
+
+Les colonnes « source autoritative », « version » et « scope » décrivent ce que la règle lit ; la « clé » est
+celle ci-dessus avec le `type` de la règle.
+
+| Règle | Donnée et emplacement | Source autoritative | Version | Scope | Disposition |
+| --- | --- | --- | --- | --- | --- |
+| `syn-coactivation-attribuee` | `SYNAPSE {source:'coactivation'}` entre notes/décisions (`obrain/synapse.rs`) | PO, provenance `rule`+`measure`+`at` | po@4a2e1b0f | projet de la note source | importer fidèle — comme synapse historique agrégée, **jamais** comme événement causal |
+| `syn-cosine` | `SYNAPSE {source:'cosine'}` (`create_synapses`) | dérivé des embeddings de notes | po@4a2e1b0f | projet | reconstruire si embeddings fidèles, sinon lecture seule. Sur obrain, l'embedding d'une note n'est ni écrit ni relu (`memoire.rs`) |
+| `syn-ambigue` | `SYNAPSE` sans provenance, `source` absente ou inconnue, arête parallèle, membre désigné par un id numérique | aucune | po@4a2e1b0f | projet | lecture seule. Une association historique ne devient pas un engramme natif par égalité d'identifiant |
+| `syn-oubliee` | arête `FORGOTTEN` (`forgotten_at`, `forgotten_reason`) | ancien moteur d'oubli | po@4a2e1b0f | projet | lecture seule (archive réversible de l'ancien moteur) |
+| `note-activation` | `Note.last_activated`, `reactivation_count`, `last_reinforced_at` | PO | po@4a2e1b0f | projet | importer fidèle |
+| `note-energie` | `Note.energy`, `energy_updated_at` | dérivé de l'activation et de la demi-vie | po@4a2e1b0f | projet | reconstruire depuis `note-activation` ; valeur stockée jamais copiée (O-COG : l'énergie est lue au moteur) |
+| `note-cicatrice` | `scar_intensity` des notes et décisions | PO | po@4a2e1b0f | projet | importer fidèle ([0,1]) ; décroissance et guérison deviennent celles d'obrain sans perdre la pénalité |
+| `note-auto-observee` | notes des détecteurs `system/observation-detector`, `system/rfc-detector` | heuristique | po@4a2e1b0f | projet | lecture seule, aucune promotion en observation native |
+| `horloge-maintenance` | `Project.last_deep_maintenance_at` | PO | po@4a2e1b0f | projet | importer fidèle |
+| `bras-routage` | `RoutingArm` (`alpha`, `beta`, `n`, coûts, latences) | pli du journal de décisions | po@4a2e1b0f | workspace/projet de la classe | reconstruire si journal complet depuis la création du bras, sinon lecture seule |
+| `decision-routage` | `RoutingDecision.json` (`CognitiveDecision` : signature, `chosen`, `used`, `outcome`, `arms_snapshot`, stage) | ancien moteur de routage | po@4a2e1b0f | session / tâche / run | lecture seule : trace, aucun apprentissage, **aucune promotion du résultat A/B** (`shadow` et `advisory` ne deviennent pas `auto`) |
+| `segment-conversation` | `ConversationSegment`, `ConversationBoundary` (`neo4j/segment.rs`, pas de port obrain) | dérivé d'observations non persistées | po@4a2e1b0f | conversation | lecture seule : rien à reconstruire |
+| `type-inconnu` | tout type sans règle | aucune | — | tel que déclaré | lecture seule (défaut sûr, jamais écarté ni importé) |
+
+## Lu du code, sans effet dans C03
+
+- `cognitive/replay.rs`, `signature.rs`, `observe.rs`, `conversation_graph.rs`, `feedback.rs` sont **purs** : ils
+  ne persistent rien. `replay.rs` rejoue un journal sans rien activer (`decay` = 1.0 en production) ; la
+  récompense de `feedback.rs` est une fonction pure de `Outcome`.
+- Les `Observation` par tour ne sont pas stockées : c'est pourquoi les segments restent en lecture seule.
+- Les passes d'oubli de `obrain/memoire.rs` écrivent déjà `FORGOTTEN` sans détruire ; leur ordre d'archivage
+  est total et nommé dans ce module. C03 ne les rejoue pas.
+
+## À instruire, non décidé ici
+
+- Le seuil « journal complet » d'un bras (`bras-routage`) demande de dater la création de chaque bras : à fixer
+  avec D02 sur une copie, pas ici.
+- `note-cicatrice` suppose que la valeur courante est la référence ; si D02 trouve des passes de guérison
+  non rejouables, la règle devient « importer + marquer l'âge inconnu ».
+- Les notes `memory_horizon` / `consolidated` relèvent de D02 (Note), pas de C03.
+- Ce lot ne qualifie rien : C03 attend C01 et D02 ; aucun raccord au moteur.
+
+## Rejouer
+
+```
+cargo test --lib storage::conversion_cognitive
+cargo test --test conversion_cognitive_temoin
+```
