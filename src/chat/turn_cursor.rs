@@ -40,6 +40,10 @@ pub enum Observed {
     OutOfScope,
     /// Type d'événement qui n'est pas une fin de tour.
     Ignored,
+    /// Trame live `seq=0` d'une fin de tour suivie : signal seul. Rien n'est remis,
+    /// rien n'est acquitté, le curseur ne bouge pas. L'appelant relit la fin de tour
+    /// durable via MCP, qui porte le vrai seq et seul sert à la déduplication.
+    Signal,
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +85,10 @@ impl TurnCursor {
         }
         if frame.kind != "result" {
             return Observed::Ignored;
+        }
+        if frame.seq == 0 {
+            // Signal live sans seq durable : jamais de remise, jamais de déduplication.
+            return Observed::Signal;
         }
         if frame.seq <= self.cursor(&frame.session_id) {
             return Observed::Duplicate;
@@ -276,6 +284,33 @@ mod tests {
         // Un accusé tardif et inférieur ne fait jamais reculer le curseur.
         assert!(!c.ack("s1", 3));
         assert_eq!(c.cursor("s1"), 5);
+    }
+
+    #[test]
+    fn signal_seq0_ne_remet_rien_et_ne_bouge_pas_le_curseur() {
+        let mut c = cursor_with(&["b59"]);
+        assert_eq!(c.observe(&frame("b59", 0, "result")), Observed::Signal);
+        assert_eq!(c.take(), None);
+        assert_eq!(c.cursor("b59"), 0);
+        // Hors périmètre et autres types : aucun signal.
+        assert_eq!(c.observe(&frame("autre", 0, "result")), Observed::OutOfScope);
+        assert_eq!(c.observe(&frame("b59", 0, "tool_result")), Observed::Ignored);
+    }
+
+    #[test]
+    fn temoin_signal_relecture_durable_ack() {
+        let mut c = cursor_with(&["b59"]);
+        // 1. Signal live : déclenche une relecture MCP, ne remet rien.
+        assert_eq!(c.observe(&frame("b59", 0, "result")), Observed::Signal);
+        // 2. Relecture MCP : le seq durable 1475 est retenu, remis puis acquitté.
+        assert_eq!(c.observe(&frame("b59", 1475, "result")), Observed::Queued);
+        assert_eq!(c.take(), Some(TurnEnd { session_id: "b59".into(), seq: 1475 }));
+        assert!(c.ack("b59", 1475));
+        assert_eq!(c.cursor("b59"), 1475);
+        // 3. Un nouveau signal live ne redéclenche pas le durable déjà acquitté.
+        assert_eq!(c.observe(&frame("b59", 0, "result")), Observed::Signal);
+        assert_eq!(c.observe(&frame("b59", 1475, "result")), Observed::Duplicate);
+        assert_eq!(c.take(), None);
     }
 
     #[test]
