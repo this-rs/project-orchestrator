@@ -16,8 +16,11 @@
 //!   `{ kind: "origin_refused"|"engine_not_ready"|"engine_failed"|"invalid_request"|
 //!   "not_an_exchange"|"body", detail }`. Session cookies stay native: the page
 //!   never sees `Set-Cookie` and must not send `Cookie`.
-//! * `set_http_exposure({ enabled, bindAddr })` → the persisted `http` block;
-//!   applied at the next start (`restart_app`).
+//! * `set_http_exposure({ enabled, bindAddr })` → the `http` block **as it
+//!   actually is**: on/off (and a change of interface) applies immediately, no
+//!   restart. A listener that cannot bind reports `listening: false` plus the
+//!   `error`, and the engine keeps serving this window: the local transport
+//!   never depends on the socket.
 //!
 //! These commands are granted to the main window on the app's own origin only
 //! (`capabilities/app-main.json`), never to the remote-origin capability: a page
@@ -25,10 +28,11 @@
 //! is on, must not reach the native transport. Each command checks the origin
 //! again, in case a capability is widened by mistake.
 
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use project_orchestrator::inprocess::{self, CookieJar, InProcessRequest, InProcessResponse};
+use project_orchestrator::listener::{ExposureState, ListenerControl};
 use project_orchestrator::{DesktopYamlConfig, EngineRouter};
 use serde::Serialize;
 use tokio::sync::watch;
@@ -47,6 +51,18 @@ pub struct HttpExposure {
     pub listening: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl From<ExposureState> for HttpExposure {
+    fn from(state: ExposureState) -> Self {
+        Self {
+            enabled: state.enabled,
+            bind_addr: state.bind_addr,
+            port: state.port,
+            listening: state.listening,
+            error: state.error,
+        }
+    }
 }
 
 /// State shared by the startup thread and the commands.
@@ -82,13 +98,6 @@ impl EngineLink {
         *self.http.write().unwrap_or_else(|p| p.into_inner()) = http;
     }
 
-    pub fn mark_listening(&self) {
-        self.http
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .listening = true;
-    }
-
     /// The engine stopped (or never started): requests now fail with this.
     pub fn fail(&self, error: String) {
         *self.failure.write().unwrap_or_else(|p| p.into_inner()) = Some(error);
@@ -105,6 +114,53 @@ impl EngineLink {
             .clone()
     }
 
+    /// The engine's control of its HTTP listener, once the engine published.
+    fn control(&self) -> Option<Arc<ListenerControl>> {
+        self.publish
+            .borrow()
+            .as_ref()
+            .and_then(|router| router.control.clone())
+    }
+
+    /// The HTTP exposure as it actually is.
+    ///
+    /// The engine owns the listener, so its control is the source of truth as
+    /// soon as the engine is published; the mirror kept in this link covers the
+    /// window before that, where nothing can listen anyway.
+    pub fn http_state(&self) -> HttpExposure {
+        match self.control() {
+            Some(control) => HttpExposure::from(control.state()),
+            None => self.http.read().unwrap_or_else(|p| p.into_inner()).clone(),
+        }
+    }
+
+    /// Apply an exposure setting to the running engine, and report what it got.
+    ///
+    /// Never fails the caller: a setting that cannot be applied is an exposure
+    /// error and it is carried by the returned state. The engine keeps serving
+    /// this window either way.
+    pub async fn apply_exposure(&self, section: &DesktopYamlConfig) -> HttpExposure {
+        let Some(control) = self.control() else {
+            let mut pending = self.http.read().unwrap_or_else(|p| p.into_inner()).clone();
+            pending.enabled = section.http_enabled;
+            pending.bind_addr = section.http_bind_addr.trim().to_string();
+            pending.listening = false;
+            pending.error = Some(
+                "the engine is not serving yet: the setting is saved and applies once it is"
+                    .to_string(),
+            );
+            self.set_http(pending.clone());
+            return pending;
+        };
+        let exposure = HttpExposure::from(
+            control
+                .apply(section.http_enabled, &section.http_bind_addr)
+                .await,
+        );
+        self.set_http(exposure.clone());
+        exposure
+    }
+
     fn transport(&self) -> TransportInfo {
         let engine = match (self.failure(), self.publish.borrow().as_ref()) {
             (Some(_), _) => "failed",
@@ -116,7 +172,7 @@ impl EngineLink {
             transport: "ipc",
             engine,
             engine_error: self.failure(),
-            http: self.http.read().unwrap_or_else(|p| p.into_inner()).clone(),
+            http: self.http_state(),
         }
     }
 
@@ -230,12 +286,16 @@ pub async fn po_request(
     link.request(request, ENGINE_READY_TIMEOUT).await
 }
 
-/// Tauri command: turn HTTP exposure on or off and choose its interface.
+/// Tauri command: turn HTTP exposure on or off, choose its interface, and
+/// apply it now.
 ///
-/// Validated, then persisted in `config.yaml` (only the `desktop` section is
-/// rewritten). Applied at the next start of the app.
+/// Persisted first (only the `desktop` section of `config.yaml` is rewritten),
+/// then applied to the running engine: switching off closes the listener and
+/// the connections it holds; switching on binds the chosen interface. The
+/// answer is the `http` block as it actually is — `listening` and `error` say
+/// what happened, and a failure here never reaches the local transport.
 #[tauri::command]
-pub fn set_http_exposure(
+pub async fn set_http_exposure(
     webview: tauri::Webview,
     link: tauri::State<'_, EngineLink>,
     enabled: bool,
@@ -249,15 +309,7 @@ pub fn set_http_exposure(
     section
         .persist(&crate::setup::config_path())
         .map_err(|e| IpcError::Config(e.to_string()))?;
-    let current = link.http.read().unwrap_or_else(|p| p.into_inner()).clone();
-    Ok(HttpExposure {
-        enabled,
-        bind_addr: section.http_bind_addr.trim().to_string(),
-        port: current.port,
-        // What is persisted is not applied yet: the listener follows at restart.
-        listening: false,
-        error: None,
-    })
+    Ok(link.apply_exposure(&section).await)
 }
 
 #[cfg(test)]

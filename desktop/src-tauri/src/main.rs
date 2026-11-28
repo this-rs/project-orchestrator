@@ -423,24 +423,22 @@ fn main() {
                     })
                     .map(|y| y.desktop)
                     .unwrap_or_default();
-                let (listen, http_error) = match desktop.http_listen() {
-                    Ok(listen) => (listen, None),
-                    Err(e) => {
-                        // Fail closed: an interface that cannot be parsed is not
-                        // replaced by another one — the app runs without HTTP.
-                        tracing::error!("HTTP exposure disabled: {e}");
-                        (None, Some(e.to_string()))
-                    }
-                };
+                // HTTP exposure is no longer decided at startup. The engine
+                // starts with NO listener — the window reaches it in-process —
+                // and the persisted `desktop` section is applied to it right
+                // after it publishes its router. A port that is already taken
+                // therefore costs the exposure, and never the engine: before
+                // this, the bind happened first and its error was recorded as an
+                // engine failure, which took the local transport down with it.
                 link.set_http(ipc::HttpExposure {
                     enabled: desktop.http_enabled,
                     bind_addr: desktop.http_bind_addr.clone(),
                     port,
                     listening: false,
-                    error: http_error,
+                    error: None,
                 });
                 let options = project_orchestrator::EngineOptions {
-                    listen,
+                    listen: None,
                     instance_lock: config_path.parent().map(|dir| dir.join("engine.lock")),
                     publish: Some(link.publisher()),
                 };
@@ -515,9 +513,19 @@ fn main() {
                     // Published = the router is built (services may still be
                     // connecting: the splash's health loop handles readiness).
                     if link.is_published() {
-                        if listen.is_some() {
-                            link.mark_listening();
-                        }
+                        // The engine can serve its router now: this is what makes
+                        // "the person turned it on, so it starts" true after an
+                        // installation too, without a restart.
+                        let exposure =
+                            tauri::async_runtime::block_on(link.apply_exposure(&desktop));
+                        tracing::info!(
+                            enabled = exposure.enabled,
+                            listening = exposure.listening,
+                            addr = %exposure.bind_addr,
+                            port = exposure.port,
+                            error = ?exposure.error,
+                            "HTTP exposure applied"
+                        );
                         tracing::info!("Engine ready in {:?}", start.elapsed());
                         break;
                     }

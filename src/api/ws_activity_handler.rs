@@ -294,6 +294,7 @@ pub async fn ws_activity(
     State(state): State<OrchestratorState>,
     Query(query): Query<WsActivityQuery>,
     headers: HeaderMap,
+    stop: crate::listener::MaybeStop,
 ) -> impl IntoResponse {
     let filters = match Filters::parse(&query) {
         Ok(filters) => filters,
@@ -338,7 +339,7 @@ pub async fn ws_activity(
                 "WS /ws/activity: authenticated, upgrading"
             );
             ws.on_upgrade(move |socket| {
-                handle_activity_ws(socket, state, filters, query.last_seq, claims, beat)
+                handle_activity_ws(socket, state, filters, query.last_seq, claims, beat, stop)
             })
             .into_response()
         }
@@ -388,6 +389,7 @@ async fn handle_activity_ws(
     last_seq: Option<u64>,
     claims: Claims,
     beat: super::ws_liveness::Beat,
+    stop: crate::listener::MaybeStop,
 ) {
     super::ws_auth::wait_ready_then_auth_ok(&mut socket, &claims, None).await;
     let (sender_raw, mut receiver) = socket.split();
@@ -467,6 +469,15 @@ async fn handle_activity_ws(
         // `biased`: read what the client sent BEFORE judging a missed Pong, so a
         // Pong that arrived while the loop was busy is never lost to the tick.
         biased;
+        // The listener that owns this connection is closing (HTTP exposure
+        // turned off): end the stream instead of outliving the server. Axum
+        // runs an upgraded connection in a task of its own, so stopping the
+        // serve future alone would leave this socket open.
+        _ = crate::listener::stop_requested(stop.0.as_ref()) => {
+            tracing::debug!("listener closed: ending the stream");
+            break;
+        }
+
 
 
         incoming = receiver.next() => {

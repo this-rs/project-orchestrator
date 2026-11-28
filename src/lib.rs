@@ -32,6 +32,7 @@ pub mod homeostasis;
 pub mod identity;
 pub mod ingress;
 pub mod lifecycle;
+pub mod listener;
 pub mod logging;
 pub mod mcp;
 pub mod mcp_federation;
@@ -1627,6 +1628,10 @@ pub struct EngineRouter {
     /// True while the setup wizard has not been completed: only the
     /// setup-only routes are mounted.
     pub setup_only: bool,
+    /// Runtime control of the HTTP listener, when the engine started without
+    /// one (the desktop app). `None` means the listener is owned by the
+    /// process itself, as `orchestrator serve` has always done.
+    pub control: Option<std::sync::Arc<listener::ListenerControl>>,
 }
 
 impl EngineRouter {
@@ -1636,6 +1641,7 @@ impl EngineRouter {
         Self {
             router: setup_router(),
             setup_only: true,
+            control: None,
         }
     }
 }
@@ -1670,6 +1676,26 @@ pub async fn start_server(config: Config) -> Result<()> {
 
 /// Keep an engine that has no listener alive: its background tasks run on the
 /// caller's runtime, and its router is served in-process.
+/// The runtime control of the HTTP listener, for an engine that started
+/// without one.
+///
+/// `None` when the process bound its own listener at startup (`orchestrator
+/// serve`): that listener belongs to the serve loop and its failures are
+/// startup failures, as they have always been. `Some` when there is no socket
+/// yet — the desktop app — so the listener becomes a resource someone can turn
+/// on later without restarting the engine.
+fn listener_from(
+    options: &EngineOptions,
+    app: axum::Router,
+    port: u16,
+    auth_configured: bool,
+) -> Option<std::sync::Arc<listener::ListenerControl>> {
+    options
+        .listen
+        .is_none()
+        .then(|| listener::ListenerControl::new(app, port).with_auth_state(auth_configured))
+}
+
 async fn hold_without_listener() -> Result<()> {
     tracing::info!("No HTTP listener: the engine is served in-process only");
     std::future::pending::<()>().await;
@@ -3031,10 +3057,20 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     let _ = update::service::start_global(config.chat_auto_update_app == Some(true));
 
     // The engine is ready: hand its router to the in-process client, if any.
+    //
+    // An engine that started without a listener (the desktop app) also hands
+    // over the control of one: the person turns HTTP exposure on later, and a
+    // listener that cannot bind must cost the engine nothing.
     if let Some(publish) = &options.publish {
         publish.send_replace(Some(EngineRouter {
             router: app.clone(),
             setup_only: false,
+            control: listener_from(
+                &options,
+                app.clone(),
+                config.server_port,
+                config.auth_config.is_some(),
+            ),
         }));
     }
 
@@ -3151,7 +3187,10 @@ async fn start_setup_server(port: u16, options: EngineOptions) -> Result<()> {
         None => None,
     };
     if let Some(publish) = &options.publish {
-        publish.send_replace(Some(engine));
+        // The wizard runs before any `auth` section exists: exposure turned on
+        // from it is anonymous by construction, and says so at bind.
+        let control = listener_from(&options, app.clone(), port, false);
+        publish.send_replace(Some(EngineRouter { control, ..engine }));
     }
     let Some(listener) = listener else {
         return hold_without_listener().await;
@@ -3251,7 +3290,10 @@ fn setup_router() -> axum::Router {
 /// `server.bind_addr` (`0.0.0.0`) exposes it on every interface, a loopback bind
 /// keeps it on this machine, and a specific address claims nothing about
 /// reachability that the address alone proves.
-fn anonymous_mode_warning(auth_configured: bool, addr: &std::net::SocketAddr) -> Option<String> {
+pub(crate) fn anonymous_mode_warning(
+    auth_configured: bool,
+    addr: &std::net::SocketAddr,
+) -> Option<String> {
     if auth_configured {
         return None;
     }
@@ -4837,5 +4879,266 @@ mod engine_exposure_tests {
         .await
         .expect("a taken port is an immediate error");
         assert!(result.is_err(), "binding a taken port must fail");
+    }
+
+    // ── Runtime exposure: the person turns it on, and it starts ──────────────
+
+    /// A GET through a real socket, answered by the runtime listener.
+    async fn http_get_over_tcp(port: u16, path: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("the exposure must accept a connection");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        text.split_whitespace()
+            .nth(1)
+            .expect("a status line")
+            .parse()
+            .expect("a numeric status")
+    }
+
+    async fn refuses(port: u16) -> bool {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn off_then_on_then_off_on_the_chosen_address_without_restart() {
+        let port = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let engine = tokio::spawn(start_engine(
+            setup_config(port),
+            EngineOptions {
+                listen: None,
+                instance_lock: Some(dir.path().join("engine.lock")),
+                publish: Some(tx),
+            },
+        ));
+        let router = published(rx).await;
+        let control = router
+            .control
+            .clone()
+            .expect("an engine without a listener hands over the control of one");
+
+        // OFF as the app starts: nothing listens, on the configured port either.
+        assert!(!control.state().listening);
+        assert!(refuses(port).await, "OFF must not listen");
+
+        // ON, on the address the person chose, in the same process.
+        let on = control.apply(true, "127.0.0.1").await;
+        assert!(on.listening, "{:?}", on.error);
+        assert!(on.enabled);
+        assert_eq!(on.bind_addr, "127.0.0.1");
+        assert_eq!(on.port, port);
+        assert_eq!(http_get_over_tcp(port, "/health").await, 200);
+
+        // OFF again: the socket goes away, the engine does not.
+        let off = control.apply(false, "127.0.0.1").await;
+        assert!(!off.listening);
+        assert!(!off.enabled);
+        assert!(off.error.is_none(), "{:?}", off.error);
+        assert!(refuses(port).await, "OFF must close the listener");
+        assert!(
+            !engine.is_finished(),
+            "the engine ran through all three states"
+        );
+        assert_eq!(
+            health_through(router.router.clone()).await,
+            axum::http::StatusCode::OK,
+            "the in-process client never lost the engine"
+        );
+        engine.abort();
+    }
+
+    #[tokio::test]
+    async fn a_port_already_taken_costs_the_exposure_and_not_the_engine() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let engine = tokio::spawn(start_engine(
+            setup_config(port),
+            EngineOptions {
+                listen: None,
+                instance_lock: Some(dir.path().join("engine.lock")),
+                publish: Some(tx),
+            },
+        ));
+        let router = published(rx).await;
+        let control = router.control.clone().expect("the control is published");
+
+        let state = control.apply(true, "127.0.0.1").await;
+        // The request is reported as asked-for, and the fact as it is: not listening.
+        assert!(state.enabled);
+        assert!(!state.listening, "the port is taken, so it cannot listen");
+        let error = state.error.as_deref().unwrap_or_default();
+        assert!(error.contains("cannot bind"), "{error}");
+        assert!(error.contains(&port.to_string()), "{error}");
+
+        // What the diagnostic broke before: the engine must survive a failed bind.
+        assert!(
+            !engine.is_finished(),
+            "a bind failure must not take the engine down"
+        );
+        assert_eq!(
+            health_through(router.router.clone()).await,
+            axum::http::StatusCode::OK,
+            "IPC and chat keep working while the exposure is refused"
+        );
+        drop(holder);
+        engine.abort();
+    }
+
+    #[tokio::test]
+    async fn closing_the_exposure_closes_the_connections_it_held() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = free_port();
+        // A short grace: the test must not wait the five seconds a human waits.
+        let control = listener::ListenerControl::with_grace(
+            EngineRouter::setup_only().router,
+            port,
+            std::time::Duration::from_millis(200),
+        );
+        assert!(control.apply(true, "127.0.0.1").await.listening);
+
+        // A connection kept open after answering, as a chat stream is.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let request = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut head = [0u8; 64];
+        assert!(
+            stream.read(&mut head).await.unwrap() > 0,
+            "the connection served one request and stayed open"
+        );
+
+        // OFF closes it, and stops accepting new ones.
+        control.apply(false, "127.0.0.1").await;
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_to_end(&mut rest),
+        )
+        .await;
+        assert!(
+            closed.is_ok(),
+            "OFF must close the connection it was holding, long ones included"
+        );
+        assert!(refuses(port).await, "OFF must stop accepting");
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_interface_is_refused_not_replaced() {
+        let control =
+            listener::ListenerControl::new(EngineRouter::setup_only().router, free_port());
+        // The value an operator typed: refused, never silently swapped for another.
+        let state = control.apply(true, "my-laptop.local").await;
+        assert!(state.enabled, "the request is recorded as asked");
+        assert!(!state.listening);
+        let error = state.error.as_deref().unwrap_or_default();
+        assert!(error.contains("desktop.http_bind_addr"), "{error}");
+        // And the reported state carries it, so the settings screen can show it.
+        assert!(control.state().error.is_some());
+        assert!(!control.state().listening);
+    }
+
+    /// A stream route shaped like the four `/ws/*` ones: it holds the upgraded
+    /// connection until the listener that owns it closes.
+    async fn idle_stream(
+        ws: axum::extract::WebSocketUpgrade,
+        stop: listener::MaybeStop,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        ws.on_upgrade(move |mut socket| async move {
+            tokio::select! {
+                _ = listener::stop_requested(stop.0.as_ref()) => {}
+                _ = async {
+                    while let Some(Ok(_)) = socket.recv().await {}
+                } => {}
+            }
+        })
+        .into_response()
+    }
+
+    /// The review's point: axum runs an upgraded connection in a task of its
+    /// own, so aborting the serve future closes the listener but not the stream.
+    #[tokio::test]
+    async fn turning_the_exposure_off_closes_an_upgraded_stream() {
+        use futures::StreamExt;
+        let port = free_port();
+        let router = axum::Router::new().route("/ws/idle", axum::routing::get(idle_stream));
+        let control = listener::ListenerControl::with_grace(
+            router,
+            port,
+            std::time::Duration::from_millis(300),
+        );
+        assert!(control.apply(true, "127.0.0.1").await.listening);
+
+        // A real upgrade through the real listener, kept open.
+        let (mut client, _answer) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/idle"))
+                .await
+                .expect("the exposure must accept an upgrade");
+
+        let off = control.apply(false, "127.0.0.1").await;
+        assert!(!off.listening);
+
+        // The stream ends on the signal, not on the abort backstop.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(message) = client.next().await {
+                if message.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "OFF must end the upgraded connection it was holding"
+        );
+        assert!(refuses(port).await, "OFF must stop accepting");
+    }
+
+    /// Two transitions at once must not leave a listener nobody owns, nor a
+    /// state that disagrees with the socket.
+    #[tokio::test]
+    async fn concurrent_transitions_leave_one_listener_and_a_matching_state() {
+        let port = free_port();
+        let control = listener::ListenerControl::with_grace(
+            EngineRouter::setup_only().router,
+            port,
+            std::time::Duration::from_millis(200),
+        );
+        let _ = tokio::join!(control.apply(true, "127.0.0.1"), control.apply(true, "::1"));
+
+        let state = control.state();
+        assert!(
+            state.listening,
+            "one transition must win: {:?}",
+            state.error
+        );
+        // The state names the socket that is really there.
+        let addr = if state.bind_addr.contains(':') {
+            format!("[{}]:{port}", state.bind_addr)
+        } else {
+            format!("{}:{port}", state.bind_addr)
+        };
+        assert!(
+            tokio::net::TcpStream::connect(&addr).await.is_ok(),
+            "the state must name the socket that listens ({addr})"
+        );
+
+        // And one OFF closes whatever the two of them left.
+        control.apply(false, "127.0.0.1").await;
+        assert!(refuses(port).await, "OFF must leave nothing behind");
+        assert!(!control.state().listening);
     }
 }
