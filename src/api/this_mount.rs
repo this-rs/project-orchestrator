@@ -1,0 +1,307 @@
+//! Montage du framework This à côté d'Axum — lot **T01** (`O-THISRS-1`).
+//!
+//! # Une seule décision, à un seul endroit
+//!
+//! Un routeur Axum déjà composé reçoit, ou ne reçoit pas, l'arbre This entier
+//! sous un préfixe distinct. Le routeur de PO n'est jamais réécrit : la couture
+//! tient en un appel dans [`super::routes::create_router_with_gate`], placé
+//! **avant** `attach_frontend` pour que le repli SPA ne puisse pas répondre à la
+//! place d'un chemin du sous-arbre.
+//!
+//! # Désactivé par défaut, deux fois
+//!
+//! 1. **À la compilation** : sans la feature `this-mount`, `this-rs` n'est pas une
+//!    dépendance et [`build_this_subtree`] rend une erreur nommée. Le binaire
+//!    par défaut est exactement celui d'avant.
+//! 2. **À l'exécution** : avec la feature, rien n'est monté tant que
+//!    `PO_THIS_MOUNT=1` n'est pas posé.
+//!
+//! # `/_this` n'est pas à nous
+//!
+//! `this-rs` sert déjà `/_this` (descripteurs, schéma, OpenAPI —
+//! `src/server/exposure/descriptor.rs:35` au pin compilé). On monte donc l'arbre
+//! **entier** sous un préfixe distinct : `/_this` reste, à l'intérieur, la
+//! propriété du framework.
+//!
+//! C'est aussi pourquoi `merge` est exclu : la surface REST de This porte
+//! `/health`, des routes d'entités et des routes de liens
+//! (`RestExposure::build_router`), qui entreraient en collision avec celles de
+//! PO. `nest` garde l'arbre This dans son sous-arbre.
+//!
+//! # Ce que ce module ne fait pas, volontairement
+//!
+//! - aucune route historique déplacée ; aucune règle d'autorisation touchée :
+//!   This garde `authorize: true` et son propre `LinkService` ;
+//! - aucun état de domaine PO injecté dans `ServerHost` — c'est **T02** (vertical
+//!   Plan) qui branche un store. Ici **aucun module This n'est enregistré** : le
+//!   `InMemoryLinkService` satisfait le constructeur et ne stocke rien ;
+//! - aucune bascule : `PO_THIS_MOUNT` est le seul interrupteur.
+
+use axum::Router;
+
+/// Préfixe de l'arbre This. **Distinct de `/_this`**, qui appartient au framework.
+pub const THIS_MOUNT_PREFIX: &str = "/_framework";
+
+/// Route de qualification, relative à l'arbre This : elle devient
+/// `/_framework/qualification`.
+pub const THIS_QUALIFICATION_PATH: &str = "/qualification";
+
+/// Corps de la route de qualification. Statique : elle ne prouve pas que This
+/// fonctionne, elle prouve que **son arbre est monté à cet endroit du routeur**.
+pub const THIS_QUALIFICATION_BODY: &str = "this-mount: ok";
+
+/// Interrupteur d'exécution. Absent ⇒ rien n'est monté.
+pub const THIS_MOUNT_ENV: &str = "PO_THIS_MOUNT";
+
+/// Le pin de `this-rs` que cette couture compile (même valeur que `pins.toml`).
+pub const THIS_PIN: &str = "61040a2c631aa1c2dc97cfc2be02078df74563b5";
+
+/// Lecture de l'interrupteur, **pure** : testable sans muter l'environnement.
+pub fn enabled_from(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "yes"))
+}
+
+/// L'interrupteur tel que le processus le voit.
+pub fn enabled() -> bool {
+    enabled_from(std::env::var(THIS_MOUNT_ENV).ok().as_deref())
+}
+
+/// La décision de montage, **pure** elle aussi : elle ne lit ni l'environnement
+/// ni le disque, donc elle se teste sans effet de bord.
+pub fn mount_if(router: Router, enabled: bool, subtree: Option<Router>) -> Router {
+    match (enabled, subtree) {
+        (true, Some(subtree)) => router.nest(THIS_MOUNT_PREFIX, subtree),
+        _ => router,
+    }
+}
+
+/// Un chemin inconnu **dans** le sous-arbre rend 404, et ne remonte pas au repli
+/// SPA de PO. C'est la garantie que le montage ne change pas la surface.
+///
+/// Compilée seulement là où elle sert : avec la feature (montage réel) ou en test
+/// (sous-arbre de forme). Sans la feature, elle serait du code mort — et la CI
+/// refuse un avertissement.
+#[cfg(any(feature = "this-mount", test))]
+async fn not_found_in_this_subtree() -> impl axum::response::IntoResponse {
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        "not found in the this subtree",
+    )
+}
+
+/// Construit l'arbre This au pin compilé.
+///
+/// Aucun module n'est enregistré : le catalogue est vide, donc This ne sert que
+/// sa propre surface (`/_this/...`, health, liens) et la route de qualification.
+#[cfg(feature = "this-mount")]
+pub fn build_this_subtree() -> Result<Router, String> {
+    use axum::routing::get;
+
+    let qualification = Router::new().route(
+        THIS_QUALIFICATION_PATH,
+        get(|| async {
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
+                THIS_QUALIFICATION_BODY,
+            )
+        }),
+    );
+
+    this_rs::ServerBuilder::new()
+        .with_link_service(this_rs::InMemoryLinkService::new())
+        .with_custom_routes(qualification)
+        .build()
+        .map(|router| router.fallback(not_found_in_this_subtree))
+        .map_err(|e| format!("this-rs: ServerBuilder::build a échoué : {e}"))
+}
+
+/// Sans la feature, l'API n'existe pas : on le dit par son nom.
+#[cfg(not(feature = "this-mount"))]
+pub fn build_this_subtree() -> Result<Router, String> {
+    Err(format!(
+        "montage This non compilé : activer la feature `this-mount` (pin this-rs {THIS_PIN})"
+    ))
+}
+
+/// Le point d'entrée unique, appelé par `create_router_with_gate`.
+///
+/// Éteint, il rend le routeur **tel quel**. Allumé mais non compilable, il rend
+/// le routeur tel quel en le disant : un montage impossible ne doit jamais
+/// empêcher PO de servir.
+pub fn mount_if_enabled(router: Router) -> Router {
+    if !enabled() {
+        return router;
+    }
+    match build_this_subtree() {
+        Ok(subtree) => {
+            tracing::info!(
+                prefix = THIS_MOUNT_PREFIX,
+                pin = THIS_PIN,
+                "montage This activé"
+            );
+            mount_if(router, true, Some(subtree))
+        }
+        Err(why) => {
+            tracing::warn!(
+                %why,
+                "montage This demandé mais impossible ; routeur PO inchangé"
+            );
+            router
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use axum::routing::{get, post};
+    use tower::ServiceExt; // oneshot
+
+    const SPA_MARKER: &str = "<html>spa</html>";
+
+    /// Un routeur qui a la **forme** de celui de PO : un `/mcp` opt-in monté, un
+    /// `/ws/events`, et le repli SPA qui répond 200 en HTML à tout le reste.
+    fn po_shaped_router() -> Router {
+        Router::new()
+            .route("/mcp", post(|| async { "mcp-po" }))
+            .route("/ws/events", get(|| async { "ws-po" }))
+            .fallback(|| async { ([("content-type", "text/html")], SPA_MARKER) })
+    }
+
+    /// Un sous-arbre de la forme de celui que `build_this_subtree` rend : la route
+    /// de qualification, plus un 404 interne qui ne remonte pas au SPA.
+    fn this_shaped_subtree() -> Router {
+        Router::new()
+            .route(
+                THIS_QUALIFICATION_PATH,
+                get(|| async { THIS_QUALIFICATION_BODY }),
+            )
+            .fallback(not_found_in_this_subtree)
+    }
+
+    async fn call(app: Router, method: Method, uri: &str) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("requête");
+        let resp = app.oneshot(req).await.expect("le routeur répond");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("corps");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[test]
+    fn the_mount_is_off_unless_explicitly_asked_for() {
+        assert!(!enabled_from(None), "absent ⇒ éteint");
+        assert!(!enabled_from(Some("")), "vide ⇒ éteint");
+        assert!(!enabled_from(Some("0")), "0 ⇒ éteint");
+        assert!(!enabled_from(Some("non")), "toute autre valeur ⇒ éteint");
+        assert!(enabled_from(Some("1")));
+        assert!(enabled_from(Some(" true ")), "les espaces sont ignorés");
+        assert!(enabled_from(Some("yes")));
+    }
+
+    #[tokio::test]
+    async fn an_off_mount_leaves_the_router_identical() {
+        // Éteint, `/_framework/qualification` n'existe pas : c'est le SPA qui
+        // répond, exactement comme avant la couture.
+        let (status, body) = call(
+            mount_if(po_shaped_router(), false, None),
+            Method::GET,
+            "/_framework/qualification",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(SPA_MARKER),
+            "le repli SPA est intact : {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mounted_subtree_answers_the_qualification_route() {
+        let app = mount_if(po_shaped_router(), true, Some(this_shaped_subtree()));
+        let (status, body) = call(app, Method::GET, "/_framework/qualification").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, THIS_QUALIFICATION_BODY);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_route_in_the_this_subtree_is_404_and_not_the_spa() {
+        let app = mount_if(po_shaped_router(), true, Some(this_shaped_subtree()));
+        let (status, body) = call(app, Method::GET, "/_framework/inconnu").await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "un chemin inconnu du sous-arbre This rend 404"
+        );
+        assert!(
+            !body.contains(SPA_MARKER),
+            "il ne tombe PAS dans le repli SPA : {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mount_does_not_claim_this_s_own_prefix() {
+        // `/_this` appartient aux descripteurs du framework : monté ici, il reste
+        // hors du sous-arbre, donc il n'est pas servi par PO.
+        let app = mount_if(po_shaped_router(), true, Some(this_shaped_subtree()));
+        let (status, body) = call(app, Method::GET, "/_this/descriptors").await;
+        assert_eq!(status, StatusCode::OK, "le repli SPA répond, comme avant");
+        assert!(body.contains(SPA_MARKER));
+    }
+
+    #[tokio::test]
+    async fn mcp_and_ws_are_not_masked_by_the_mount() {
+        // Invariant : la réponse avec le montage est identique à la réponse sans.
+        let off = po_shaped_router();
+        let (off_mcp_status, off_mcp) = call(off.clone(), Method::POST, "/mcp").await;
+        let (off_ws_status, off_ws) = call(off, Method::GET, "/ws/events").await;
+
+        let on = mount_if(po_shaped_router(), true, Some(this_shaped_subtree()));
+        let (on_mcp_status, on_mcp) = call(on.clone(), Method::POST, "/mcp").await;
+        let (on_ws_status, on_ws) = call(on, Method::GET, "/ws/events").await;
+
+        assert_eq!(
+            (off_mcp_status, off_mcp.as_str()),
+            (on_mcp_status, on_mcp.as_str()),
+            "POST /mcp est servi par PO, montage ou non"
+        );
+        assert_eq!(
+            (off_ws_status, off_ws.as_str()),
+            (on_ws_status, on_ws.as_str()),
+            "GET /ws/events est servi par PO, montage ou non"
+        );
+        assert_eq!(on_mcp, "mcp-po");
+        assert_eq!(on_ws, "ws-po");
+    }
+
+    /// Avec la feature, le pin compilé doit réellement construire un arbre, et sa
+    /// route de qualification doit répondre. C'est la preuve que le pin permet le
+    /// montage — pas seulement que la couture existe.
+    #[cfg(feature = "this-mount")]
+    #[tokio::test]
+    async fn the_compiled_pin_builds_a_this_subtree() {
+        let subtree = build_this_subtree().expect("le pin 61040a2c doit construire un arbre");
+        let app = mount_if(po_shaped_router(), true, Some(subtree));
+
+        let (status, body) = call(app.clone(), Method::GET, "/_framework/qualification").await;
+        assert_eq!(status, StatusCode::OK, "la route de qualification répond");
+        assert_eq!(body, THIS_QUALIFICATION_BODY);
+
+        let (status, body) = call(app, Method::GET, "/_framework/inconnu").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            !body.contains(SPA_MARKER),
+            "pas de repli SPA dans le sous-arbre"
+        );
+    }
+}

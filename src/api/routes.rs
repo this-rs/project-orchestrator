@@ -206,6 +206,11 @@ pub fn create_router_with_gate(
         .layer(cors)
         .with_state(state.clone());
 
+    // Lot T01 — montage This, désactivé par défaut (voir `api::this_mount`).
+    // AVANT `attach_frontend` : le repli SPA ne doit jamais répondre à la place
+    // d'un chemin du sous-arbre This.
+    let router = crate::api::this_mount::mount_if_enabled(router);
+
     attach_frontend(router, &state)
 }
 

@@ -191,6 +191,7 @@ obrain-engine = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5e
 obrain-common = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5ea75c601802dc416333379018b5ad16f1c4", optional = true }
 # `obrain-core` is direct for ONE name the engine does not re-export: `graph::Direction`, the
 # argument of `GraphStore::edges_from` (note.rs enumerates the edges of a node). Same rev as above.
+this-rs = { git = "https://github.com/this-rs/this.git", rev = "61040a2c631aa1c2dc97cfc2be02078df74563b5", default-features = false, features = ["in-memory"], optional = true }
 obrain-core = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5ea75c601802dc416333379018b5ad16f1c4", features = ["text-index"], optional = true }
 tokio-stream = { workspace = true }
 
@@ -314,6 +315,11 @@ default = ["local-embeddings", "pdf", "docx", "pptx", "xlsx"]
 # Local embeddings via ONNX Runtime (fastembed). Disable (--no-default-features) for the macOS legacy
 # build: libonnxruntime is built for macOS 13.4+, so it cannot load on Catalina..Ventura-.
 local-embeddings = ["dep:fastembed"]
+# Lot T01 : monte l'arbre This à côté d'Axum, sous `/_framework`.
+# Désactivé par défaut : sans cette feature, `this-rs` n'est pas compilé
+# et `build_this_subtree` rend une erreur nommée.
+this-mount = ["dep:this-rs"]
+
 docx = ["dep:quick-xml"]
 pptx = ["dep:quick-xml"]
 xlsx = ["dep:calamine"]
