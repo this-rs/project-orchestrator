@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
     // Native mode: relay MCP JSON-RPC between stdio and the engine's private
     // channel. The ENGINE runs the McpServer/ToolHandler (it enforces the tool
     // profile and reaches its in-process router); this process interprets nothing.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
         info!("MCP server in native relay mode (private channel, no HTTP)");
         project_orchestrator::mcp::channel::relay(endpoint, token).await?;

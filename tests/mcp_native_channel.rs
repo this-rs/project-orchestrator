@@ -1,0 +1,193 @@
+//! Real-binary proof of the desktop native mode (no HTTP listener).
+//!
+//! The packaged `mcp_server` binary is spawned for real and driven over its
+//! stdin/stdout (MCP JSON-RPC). In native mode it is a RELAY: the engine, here
+//! an in-process [`ChannelServer`] running the real `McpServer`/`ToolHandler`
+//! over the private socket, interprets the tools and reaches its router.
+//!
+//! Covered end to end: identity (a read tool reaches an authenticated handler as
+//! the session), ReadOnly (a write is refused before dispatch), revocation (a
+//! revoked capability is refused at handshake), and no HTTP listener (the call
+//! succeeds with `PO_SERVER_URL` unset, so only the channel path ran).
+#![cfg(unix)]
+
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use project_orchestrator::auth::tool_profile::ToolProfile;
+use project_orchestrator::mcp::channel::{bind, prepare_endpoint, ChannelServer};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+/// A public router fixture: `GET /api/projects` behind a bearer check. This is
+/// the identity gate the real `RouterClient` dispatch hits (the production
+/// `require_auth` plays the same role; this keeps the fixture free of cfg(test)
+/// internals the pilot owns).
+fn build_router(expected_token: String) -> Router {
+    let check = move |req: Request, next: Next| {
+        let expected = expected_token.clone();
+        async move {
+            let ok = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(|t| t == expected)
+                .unwrap_or(false);
+            if ok {
+                next.run(req).await
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        }
+    };
+    Router::new()
+        .route(
+            "/api/projects",
+            get(|| async { Json(serde_json::json!({ "total": 0, "items": [] })) }),
+        )
+        .layer(middleware::from_fn(check))
+}
+
+/// Start an in-process engine serving `profile` for `capability`, with a shared
+/// revocation switch.
+async fn spawn_engine(profile: ToolProfile) -> (PathBuf, String, Arc<AtomicBool>) {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().to_path_buf();
+    std::mem::forget(dir); // keep the 0700 dir alive for the test
+    let sock = prepare_endpoint(&keep).unwrap();
+    let listener = bind(&sock).unwrap();
+    let capability = format!("cap-{}", uuid::Uuid::new_v4());
+    let revoked = Arc::new(AtomicBool::new(false));
+
+    let tok = capability.clone();
+    let rev = revoked.clone();
+    let validator = move |t: &str| {
+        if rev.load(Ordering::SeqCst) {
+            None
+        } else if t == tok {
+            Some(profile)
+        } else {
+            None
+        }
+    };
+    let server = ChannelServer::new(build_router(capability.clone()), validator);
+    tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+    (sock, capability, revoked)
+}
+
+fn spawn_binary(sock: &std::path::Path, token: &str) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_server"))
+        .env("PO_MCP_CHANNEL", sock)
+        .env("PO_AUTH_TOKEN", token)
+        .env_remove("PO_SERVER_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp_server")
+}
+
+async fn mcp<R, W>(r: &mut R, w: &mut W, msg: &str) -> Value
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    w.write_all(msg.as_bytes()).await.unwrap();
+    w.write_all(b"\n").await.unwrap();
+    w.flush().await.unwrap();
+    let mut line = String::new();
+    r.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).expect("json-rpc response")
+}
+
+const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+
+#[tokio::test]
+async fn identity_read_tool_reaches_the_engine_over_the_channel() {
+    let (sock, cap, _rev) = spawn_engine(ToolProfile::Full).await;
+    let mut child = spawn_binary(&sock, &cap);
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut inp = child.stdin.take().unwrap();
+
+    let init = mcp(&mut out, &mut inp, INIT).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "project-orchestrator");
+
+    // A real read tool call goes stdout -> relay -> socket -> engine McpServer ->
+    // ToolHandler -> RouterClient -> the authenticated router fixture. No HTTP.
+    let got = mcp(&mut out, &mut inp, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project","arguments":{"action":"list"}}}"#).await;
+    let text = got["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("\"total\"") || text.contains("items"),
+        "read reached the authenticated engine handler: {text}"
+    );
+}
+
+#[tokio::test]
+async fn readonly_capability_refuses_a_write() {
+    let (sock, cap, _rev) = spawn_engine(ToolProfile::ReadOnly).await;
+    let mut child = spawn_binary(&sock, &cap);
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut inp = child.stdin.take().unwrap();
+
+    let _ = mcp(&mut out, &mut inp, INIT).await;
+    let refused = mcp(&mut out, &mut inp, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project","arguments":{"action":"create","name":"x"}}}"#).await;
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        text.contains("tool_not_in_profile"),
+        "read-only must refuse a write: {text}"
+    );
+}
+
+#[tokio::test]
+async fn revoked_capability_is_refused_at_handshake() {
+    let (sock, cap, revoked) = spawn_engine(ToolProfile::Full).await;
+    // Revoke BEFORE the binary connects: the engine refuses the handshake, closes.
+    revoked.store(true, Ordering::SeqCst);
+    let mut child = spawn_binary(&sock, &cap);
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut inp = child.stdin.take().unwrap();
+    inp.write_all(INIT.as_bytes()).await.unwrap();
+    inp.write_all(b"\n").await.unwrap();
+    inp.flush().await.unwrap();
+    let mut line = String::new();
+    let n = out.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        n, 0,
+        "a revoked capability must close the channel, got {line:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_mode_binds_no_http_listener() {
+    let (sock, cap, _rev) = spawn_engine(ToolProfile::Full).await;
+    let mut child = spawn_binary(&sock, &cap);
+    let pid = child.id();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut inp = child.stdin.take().unwrap();
+    // A successful native call proves the channel path (PO_SERVER_URL is unset,
+    // so the HTTP branch cannot be the one that answered).
+    let _ = mcp(&mut out, &mut inp, INIT).await;
+    if let Some(pid) = pid {
+        // Best effort: if lsof exists, assert no TCP LISTEN socket on the child.
+        let lsof = std::process::Command::new("lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN"])
+            .output();
+        if let Ok(o) = lsof {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let listening = s.lines().skip(1).any(|l| l.contains("LISTEN"));
+            assert!(!listening, "native mcp_server must not listen on TCP: {s}");
+        }
+    }
+}

@@ -196,10 +196,10 @@ async fn serve_connection(
 /// NOT interpret tools: the engine runs the `McpServer`. The first line sent is
 /// the handshake credential.
 #[cfg(unix)]
-pub async fn relay(endpoint: PathBuf, token: String) -> Result<()> {
+pub async fn relay(endpoint: String, token: String) -> Result<()> {
     let stream = tokio::net::UnixStream::connect(&endpoint)
         .await
-        .with_context(|| format!("connect to private channel {}", endpoint.display()))?;
+        .with_context(|| format!("connect to private channel {endpoint}"))?;
     let (read_half, mut chan_w) = stream.into_split();
     chan_w
         .write_all(format!("{token}\n").as_bytes())
@@ -287,13 +287,163 @@ pub fn po_mcp_env(
 
 /// Read the channel endpoint and handshake token from the child's env.
 #[cfg(unix)]
-pub fn endpoint_from_env() -> Option<(PathBuf, String)> {
-    let endpoint = std::env::var_os(CHANNEL_ENV).map(PathBuf::from)?;
+pub fn endpoint_from_env() -> Option<(String, String)> {
+    let endpoint = std::env::var(CHANNEL_ENV).ok()?;
     let token = std::env::var(HANDSHAKE_TOKEN_ENV).unwrap_or_default();
     Some((endpoint, token))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+// ── Windows: local named pipe (same JSON-RPC protocol) ───────────────────────
+//
+// A named pipe is LOCAL by construction: we only ever open `\\.\pipe\...`, never
+// `\\<host>\pipe\...`, so a remote peer has no path in (remote refusal). The
+// server sets `first_pipe_instance(true)` so another process cannot squat the
+// name, and the pipe's default DACL restricts access to the creating user (owner
+// + admins). An explicit per-user SDDL is a follow-up if a stricter ACL than the
+// default is required. NOTE: not compiled here (no Windows target on this host).
+#[cfg(windows)]
+pub type ChannelListener = String;
+
+#[cfg(windows)]
+pub fn prepare_endpoint(_dir: &std::path::Path) -> Result<ChannelListener> {
+    Ok(format!("\\\\.\\pipe\\po-mcp-{}", std::process::id()))
+}
+
+#[cfg(windows)]
+pub fn bind(name: &str) -> Result<ChannelListener> {
+    if !name.starts_with("\\\\.\\pipe\\") {
+        anyhow::bail!("private channel must be a local named pipe (\\\\.\\pipe\\...), got {name}");
+    }
+    Ok(name.to_string())
+}
+
+#[cfg(windows)]
+impl ChannelServer {
+    pub async fn serve(self, pipe_name: ChannelListener) -> Result<()> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let mut first = true;
+        loop {
+            let mut opts = ServerOptions::new();
+            if first {
+                opts.first_pipe_instance(true);
+                first = false;
+            }
+            let server = opts.create(&pipe_name).context("create named pipe")?;
+            server
+                .connect()
+                .await
+                .context("named pipe client connect")?;
+            let permit = match permits.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    drop(server);
+                    continue;
+                }
+            };
+            let router = self.router.clone();
+            let validator = self.validator.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = serve_connection_pipe(server, router, validator).await {
+                    tracing::warn!("private channel connection ended: {e}");
+                }
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn serve_connection_pipe(
+    server: tokio::net::windows::named_pipe::NamedPipeServer,
+    router: axum::Router,
+    validator: ChannelValidator,
+) -> Result<()> {
+    let (read_half, mut writer) = tokio::io::split(server);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let token =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_line_bounded(&mut reader, MAX_LINE))
+            .await
+        {
+            Ok(Ok(Some(line))) => line.trim().to_string(),
+            _ => return Err(anyhow!("channel handshake missing or malformed")),
+        };
+    let profile = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
+    let transport = RouterClient::new(router, Some(token)).with_profile(profile);
+    let mut handler = McpServer::new(transport);
+    loop {
+        let line = match tokio::time::timeout(
+            IDLE_TIMEOUT,
+            read_line_bounded(&mut reader, MAX_LINE),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => line,
+            _ => break,
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handler.handle_message(&line).await {
+            let json = serde_json::to_string(&resp).context("serialize json-rpc response")?;
+            writer
+                .write_all(json.as_bytes())
+                .await
+                .context("write channel response")?;
+            writer.write_all(b"\n").await.context("write frame end")?;
+            writer.flush().await.context("flush channel response")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn relay(endpoint: ChannelListener, token: String) -> Result<()> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let client = ClientOptions::new()
+        .open(&endpoint)
+        .with_context(|| format!("open private channel pipe {endpoint}"))?;
+    let (read_half, mut chan_w) = tokio::io::split(client);
+    chan_w
+        .write_all(format!("{token}\n").as_bytes())
+        .await
+        .context("write channel handshake")?;
+    chan_w.flush().await.context("flush channel handshake")?;
+    let mut chan_r = tokio::io::BufReader::new(read_half);
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    let to_channel = async {
+        while let Some(line) = read_line_bounded(&mut stdin, MAX_LINE).await? {
+            chan_w.write_all(line.as_bytes()).await?;
+            chan_w.write_all(b"\n").await?;
+            chan_w.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let to_stdout = async {
+        while let Some(line) = read_line_bounded(&mut chan_r, MAX_LINE).await? {
+            stdout.write_all(line.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::select! {
+        r = to_channel => r,
+        r = to_stdout => r,
+    }
+    .context("channel relay failed")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn endpoint_from_env() -> Option<(ChannelListener, String)> {
+    let endpoint = std::env::var(CHANNEL_ENV).ok()?;
+    let token = std::env::var(HANDSHAKE_TOKEN_ENV).unwrap_or_default();
+    Some((endpoint, token))
+}
 
 #[cfg(test)]
 mod tests {
