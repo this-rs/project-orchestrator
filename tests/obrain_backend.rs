@@ -1444,6 +1444,11 @@ mod with_the_feature {
         let (mut vus_wal, mut longues) = (0usize, 0usize);
         // Acknowledged updates checked right after a kill, by direction.
         let (mut long_vers_court, mut court_vers_long) = (0usize, 0usize);
+        // The acknowledged-journal tails the SIGKILL cut (no final newline). The oracle
+        // ignores them — they were never acknowledged — and counts them here, so that a
+        // run whose kills never cut a line says so instead of reading exactly like one
+        // that did.
+        let mut tronquees = 0usize;
         for tour in 0..TOURS {
             let mode = if tour % 2 == 0 { "wal" } else { "aucune" };
             // Round 0 is the suspended round: its kill lands inside a creation, by
@@ -1516,6 +1521,9 @@ mod with_the_feature {
                     std::collections::HashMap::new();
                 let log = std::fs::read_to_string(&acquittes).unwrap();
                 // A line the SIGKILL cut has no newline: never acknowledged, skipped.
+                if !log.is_empty() && !log.ends_with('\n') {
+                    tronquees += 1;
+                }
                 for ligne in log
                     .split_inclusive('\n')
                     .filter(|l| l.ends_with('\n'))
@@ -1656,7 +1664,8 @@ mod with_the_feature {
             "kill -9 over {TOURS} rounds: {vus_wal} acknowledged-project checks ({longues} with a \
              description past the blob threshold), acknowledged updates checked: \
              {long_vers_court} long → short, {court_vers_long} short → long; at open: {} \
-             interrupted creations deleted, {} torn paths repaired, {quarantaine} quarantined",
+             interrupted creations deleted, {} torn paths repaired, {quarantaine} quarantined; \
+             {tronquees} acknowledged-journal tails cut by the kill (ignored, never parsed)",
             repares.brouillons_supprimes, repares.chemins_repares
         );
     }
