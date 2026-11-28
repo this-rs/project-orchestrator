@@ -653,6 +653,16 @@ pub(super) struct IndexChat {
     noeud_racine_agent: Option<NodeId>,
 }
 
+/// Une arête peut-elle être écartée AVANT d'hydrater son enregistrement ?
+///
+/// Seul un type CONNU et différent de `SPAWNED_BY` est écarté. Un type
+/// indéterminé (`None`) doit retomber sur le chemin historique (`get_edge` +
+/// contrôle de type) : un lien que `get_edge` rendrait encore ne peut donc
+/// jamais être perdu. L'ancien `None => continue` écartait ce cas.
+fn ecarte_avant_hydratation(type_connu: Option<&str>) -> bool {
+    type_connu.is_some_and(|t| t != ARETE_SPAWNED)
+}
+
 impl IndexChat {
     /// Sessions on disk that could not be read at open (quarantined).
     pub(super) fn sessions_en_quarantaine(&self) -> usize {
@@ -874,6 +884,15 @@ impl IndexChat {
         let mut liens: Vec<(Uuid, Parentage)> = Vec::new();
         for (noeud, id) in &vus {
             for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
+                // Type-only pre-filter before hydrating the edge record: the
+                // walk enumerates millions of event edges, but only SPAWNED_BY
+                // is consumed. Only a KNOWN type different from SPAWNED_BY is
+                // skipped here. An indeterminate type, or the expected one,
+                // falls through to the historical path (`get_edge` + the type
+                // check below), so no lien can be lost.
+                if ecarte_avant_hydratation(store.edge_type(arete).as_deref()) {
+                    continue;
+                }
                 let Some(e) = db.get_edge(arete) else {
                     continue;
                 };
@@ -3495,6 +3514,25 @@ mod tests {
     //! Each test names the finding of the post-merge review of #1193 it proves
     //! (B = blocking, C = to fix, M = minor).
     use super::*;
+
+    /// Témoin du préfiltre : un type INDÉTERMINÉ doit conserver le lien que
+    /// `get_edge` rendrait encore. Avec l'ancien `None => continue`, cette
+    /// assertion aurait été fausse (None était écarté) — le test aurait échoué.
+    #[test]
+    fn un_type_indetermine_ne_perd_pas_un_lien_que_get_edge_rendrait() {
+        assert!(
+            !ecarte_avant_hydratation(None),
+            "un type indetermine doit suivre le chemin historique, pas etre ecarte"
+        );
+        assert!(
+            !ecarte_avant_hydratation(Some(ARETE_SPAWNED)),
+            "le type attendu suit le chemin historique, inchange"
+        );
+        assert!(
+            ecarte_avant_hydratation(Some("CONTAINS")),
+            "un type connu different est ecarte avant hydratation"
+        );
+    }
     use crate::chat::anchor::NewAnchor;
     use crate::chat::provider::cognitive::segment::{
         Dimension, Fingerprint, Observation, SegmentPolicy, Segmenter,
