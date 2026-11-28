@@ -4748,4 +4748,105 @@ mod tests {
         // dest of the same ino on another device: another object, a real EEXIST.
         assert!(echec_franc_confirme(&staging_ok, &Ok(autre_dev), id));
     }
+
+    // ---- D03 oracle: a REAL interrupted publication is never served by a direct start --------
+    //
+    // The interrupted states below are produced by `publish_with` itself (real staging, real
+    // witness, real rename), cut by an injected failing primitive: they are not hand-made
+    // marker files. The source and the target are fictitious (a few bytes), no real store.
+
+    /// Every path under `root` with its size and content (files), sorted: any create, delete
+    /// or rewrite shows up.
+    #[cfg(feature = "obrain-backend")]
+    fn empreinte_arbre(root: &Path) -> Vec<(PathBuf, u64, Vec<u8>)> {
+        fn marche(d: &Path, root: &Path, out: &mut Vec<(PathBuf, u64, Vec<u8>)>) {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                let m = fs::symlink_metadata(e.path()).unwrap();
+                let contenu = if m.is_file() {
+                    fs::read(e.path()).unwrap()
+                } else {
+                    vec![]
+                };
+                out.push((
+                    e.path().strip_prefix(root).unwrap().to_owned(),
+                    m.len(),
+                    contenu,
+                ));
+                if m.is_dir() {
+                    marche(&e.path(), root, out);
+                }
+            }
+        }
+        let mut v = vec![];
+        marche(root, root, &mut v);
+        v.sort();
+        v
+    }
+
+    #[cfg(feature = "obrain-backend")]
+    fn demarrage_direct(dest: &Path) -> String {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let yaml = cfg_dir.path().join("d03-oracle.yaml");
+        fs::write(&yaml, "setup_completed: true\n").unwrap();
+        let mut c = crate::Config::from_yaml_and_env(Some(&yaml)).unwrap();
+        c.storage_backend = "obrain".into();
+        c.storage_obrain_path = Some(dest.to_str().unwrap().to_owned());
+        c.storage_obrain_create = false;
+        c.storage_migration.from = None;
+        c.storage_migration.rollback = false;
+        c.storage_migration.disposable = false;
+        c.neo4j_uri = "127.0.0.1:0".into();
+        c.neo4j_user.clear();
+        c.neo4j_password.clear();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        match rt.block_on(crate::storage::StorageBackend::from_config(&c)) {
+            Ok(_) => panic!("a direct start served the target of an interrupted publication"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// Interrupted before the rename took effect: staging + witness kept, `dest` absent.
+    #[cfg(feature = "obrain-backend")]
+    #[test]
+    fn oracle_d03_publication_coupee_avant_le_renommage_refusee_au_demarrage() {
+        let (t, dest) = base();
+        let excl = TestExclusion::tenue();
+        let h = staging_rempli(&dest, &excl);
+        let ren = FauxRenommage::new(&dest, Some(RenameError::depuis_errno(libc::EIO)));
+        let echec = publier(&h, &dest, &ren).unwrap_err();
+        assert_eq!(echec.temoin, TemoinApres::Conserve);
+        assert!(chemin_temoin(&dest).exists());
+        assert!(!dest.exists(), "DONE absent: nothing was published");
+        let avant = empreinte_arbre(t.path());
+        let erreur = demarrage_direct(&dest);
+        assert!(erreur.contains("publication inachevée"), "{erreur}");
+        assert_eq!(empreinte_arbre(t.path()), avant, "the refusal mutated disk");
+        assert_staging_intact(&h);
+    }
+
+    /// Interrupted after the rename, before the witness was removed: `dest` exists and holds
+    /// the data, the witness is kept — the target is complete-looking but not closed.
+    #[cfg(feature = "obrain-backend")]
+    #[test]
+    fn oracle_d03_publication_coupee_apres_le_renommage_refusee_au_demarrage() {
+        let (t, dest) = base();
+        let excl = TestExclusion::tenue();
+        let h = staging_rempli(&dest, &excl);
+        let sync = FauxSync {
+            echec_appel: Some(2),
+            ..Default::default()
+        };
+        let echec =
+            publish_with(&h, &dest, &RustixNoReplace, &sync, SEUIL_PETIT_FICHIER).unwrap_err();
+        assert_eq!(echec.temoin, TemoinApres::Conserve);
+        assert!(dest.join("data.bin").is_file());
+        assert!(chemin_temoin(&dest).exists());
+        let avant = empreinte_arbre(t.path());
+        let erreur = demarrage_direct(&dest);
+        assert!(erreur.contains("publication inachevée"), "{erreur}");
+        assert_eq!(empreinte_arbre(t.path()), avant, "the refusal mutated disk");
+    }
 }
