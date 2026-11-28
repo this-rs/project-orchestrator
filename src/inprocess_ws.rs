@@ -662,7 +662,7 @@ async fn pump(
 mod tests {
     use super::*;
     use crate::auth::refresh::hash_token;
-    use crate::events::types::EventEmitter;
+    use crate::events::EventEmitter;
     use crate::events::{CrudAction, CrudEvent, EntityType, HybridEmitter};
     use crate::neo4j::mock::MockGraphStore;
     use crate::neo4j::models::{AuthProvider, UserNode};
