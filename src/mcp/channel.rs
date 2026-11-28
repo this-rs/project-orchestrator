@@ -35,6 +35,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
+/// Validates a channel handshake credential and returns the session's tool
+/// profile (`None` refuses the connection). The bootstrap supplies it.
+pub type ChannelValidator = Arc<dyn Fn(&str) -> Option<ToolProfile> + Send + Sync>;
+
 /// Env var naming the private channel the engine serves.
 pub const CHANNEL_ENV: &str = "PO_MCP_CHANNEL";
 /// Handshake credential (the session token; the engine names it `PO_AUTH_TOKEN`).
@@ -89,7 +93,7 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
 /// handshake validator; it never proxies arbitrary HTTP.
 pub struct ChannelServer {
     router: axum::Router,
-    validator: Arc<dyn Fn(&str) -> Option<ToolProfile> + Send + Sync>,
+    validator: ChannelValidator,
 }
 
 impl ChannelServer {
@@ -137,7 +141,7 @@ impl ChannelServer {
 async fn serve_connection(
     stream: tokio::net::UnixStream,
     router: axum::Router,
-    validator: Arc<dyn Fn(&str) -> Option<ToolProfile> + Send + Sync>,
+    validator: ChannelValidator,
 ) -> Result<()> {
     let (read_half, mut writer) = stream.into_split();
     let mut reader = tokio::io::BufReader::new(read_half);
