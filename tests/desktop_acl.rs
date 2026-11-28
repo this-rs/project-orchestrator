@@ -135,8 +135,11 @@ const WEB_APP_CALLS: &[&str] = &[
     "open_docker_desktop",
     "open_url",
     "pick_directory",
+    "po_request",
+    "po_transport",
     "read_config",
     "restart_app",
+    "set_http_exposure",
     "setup_claude_code",
     "test_connection",
     "test_connection_detailed",
@@ -156,6 +159,11 @@ const NOT_EXPOSED: &[&str] = &[
     "reposition_traffic_lights",
     "stop_docker_services",
 ];
+
+/// The native transport: granted to the app's own origin ONLY. A page served over
+/// HTTP (the remote-origin capability), which anyone on the chosen interface may
+/// reach when HTTP exposure is on, must never reach the engine through IPC.
+const LOCAL_ORIGIN_ONLY: &[&str] = &["po_request", "po_transport", "set_http_exposure"];
 
 fn owned(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| (*s).to_string()).collect()
@@ -227,10 +235,28 @@ fn the_embedded_backend_origin_gets_the_same_commands_as_the_local_one() {
     let remote = capability("remote.json");
     assert!(remote.remote, "remote.json is the remote-origin capability");
     assert_eq!(remote.windows, ["main"]);
-    assert_eq!(
-        remote.app_commands,
-        capability("app-main.json").app_commands
-    );
+    let local: BTreeSet<String> = capability("app-main.json")
+        .app_commands
+        .difference(&owned(LOCAL_ORIGIN_ONLY))
+        .cloned()
+        .collect();
+    assert_eq!(remote.app_commands, local);
+}
+
+#[test]
+fn the_native_transport_is_never_granted_to_an_http_origin() {
+    let remote = capability("remote.json");
+    let main = capability("app-main.json");
+    for command in LOCAL_ORIGIN_ONLY {
+        assert!(
+            main.app_commands.contains(*command),
+            "{command} missing from app-main.json"
+        );
+        assert!(
+            !remote.app_commands.contains(*command),
+            "{command} is granted to the remote (HTTP) origin"
+        );
+    }
 }
 
 #[test]

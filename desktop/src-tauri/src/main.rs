@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod docker;
+mod ipc;
 mod net;
 mod plugins;
 mod setup;
@@ -24,7 +25,7 @@ static BACKEND_PORT: std::sync::atomic::AtomicU16 =
 /// The backend thread polls this flag before calling `show_main_window()`.
 static SPLASH_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How long the desktop thread waits for the backend's HTTP listener before moving on.
+/// How long the desktop thread waits for the engine to be ready before moving on.
 const BACKEND_LISTEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where the wait for the backend's HTTP listener stands.
@@ -34,7 +35,7 @@ enum BackendWait {
     Keep,
     /// The splash signalled `proceed_to_main` ("Continue anyway" or a finished check): stop now.
     SplashProceeded,
-    /// The backend did not answer within `BACKEND_LISTEN_TIMEOUT`.
+    /// The engine was not ready within `BACKEND_LISTEN_TIMEOUT`.
     TimedOut,
 }
 
@@ -75,21 +76,33 @@ fn proceed_to_main() {
 /// - `services.neo4j`: "connected" | "disconnected"
 /// - `services.meilisearch`: "connected" | "disconnected"
 ///
-/// Returns `null` if the server is not reachable yet.
+/// Returns `null` if the engine is not ready yet. Answered in-process (the
+/// engine's own `/health` route), so it works with no HTTP listener. `port` is
+/// accepted for the splash's existing call and ignored.
 #[tauri::command]
-async fn check_health(port: u16) -> Result<Option<serde_json::Value>, String> {
-    let url = format!("http://localhost:{}/health", port);
-    match reqwest::get(&url).await {
-        Ok(resp) => match resp.json::<serde_json::Value>().await {
-            Ok(body) => Ok(Some(body)),
-            Err(_) => Ok(Some(serde_json::json!({"status": "ok"}))),
-        },
+async fn check_health(
+    link: tauri::State<'_, ipc::EngineLink>,
+    port: Option<u16>,
+) -> Result<Option<serde_json::Value>, String> {
+    let _ = port;
+    let request = project_orchestrator::inprocess::InProcessRequest {
+        method: "GET".into(),
+        path: "/health".into(),
+        ..Default::default()
+    };
+    match link.request(request, std::time::Duration::ZERO).await {
+        Ok(resp) => Ok(Some(
+            resp.body
+                .as_deref()
+                .and_then(|b| serde_json::from_str(b).ok())
+                .unwrap_or_else(|| serde_json::json!({"status": "ok"})),
+        )),
         Err(e) => {
             // The splash polls every 200 ms: say why once, not 600 times.
             static REPORTED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!("check_health {} failed: {}", url, e);
+                tracing::info!("check_health: engine not ready yet ({e:?})");
             }
             Ok(None)
         }
@@ -191,8 +204,12 @@ fn main() {
         .plugin(tauri_plugin_websocket::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(docker_manager)
+        .manage(ipc::EngineLink::new())
         .invoke_handler(tauri::generate_handler![
             get_server_port,
+            ipc::po_transport,
+            ipc::po_request,
+            ipc::set_http_exposure,
             proceed_to_main,
             check_health,
             net::probe_services,
@@ -394,6 +411,41 @@ fn main() {
                 BACKEND_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
                 let is_configured = config.setup_completed;
 
+                // HTTP exposure: off unless the person turned it on (`desktop`
+                // section). The window never depends on it: it talks to the
+                // engine over IPC either way.
+                let link = handle.state::<ipc::EngineLink>();
+                let desktop = std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|c| {
+                        project_orchestrator::yaml::from_str::<project_orchestrator::YamlConfig>(&c)
+                            .ok()
+                    })
+                    .map(|y| y.desktop)
+                    .unwrap_or_default();
+                let (listen, http_error) = match desktop.http_listen() {
+                    Ok(listen) => (listen, None),
+                    Err(e) => {
+                        // Fail closed: an interface that cannot be parsed is not
+                        // replaced by another one — the app runs without HTTP.
+                        tracing::error!("HTTP exposure disabled: {e}");
+                        (None, Some(e.to_string()))
+                    }
+                };
+                link.set_http(ipc::HttpExposure {
+                    enabled: desktop.http_enabled,
+                    bind_addr: desktop.http_bind_addr.clone(),
+                    port,
+                    listening: false,
+                    error: http_error,
+                });
+                let options = project_orchestrator::EngineOptions {
+                    listen,
+                    instance_lock: config_path.parent().map(|dir| dir.join("engine.lock")),
+                    publish: Some(link.publisher()),
+                };
+                let engine_handle = handle.clone();
+
                 // Read infra_mode from the YAML config (defaults to "docker")
                 let infra_mode = std::fs::read_to_string(&config_path)
                     .ok()
@@ -401,8 +453,8 @@ fn main() {
                     .and_then(|v| v.get("infra_mode").and_then(|m| m.as_str().map(String::from)))
                     .unwrap_or_else(|| "docker".to_string());
 
-                // Always start the backend server (even in unconfigured mode)
-                // In unconfigured mode it runs no-auth so the setup wizard can load
+                // Always start the engine (even in unconfigured mode, where it
+                // serves the setup wizard routes). No socket unless HTTP is on.
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -418,8 +470,9 @@ fn main() {
                     rt.block_on(async {
                         // Signal that the runtime is up and server is about to start
                         server_started_clone.store(true, Ordering::SeqCst);
-                        if let Err(e) = project_orchestrator::start_server(config).await {
-                            tracing::error!("Server error: {}", e);
+                        if let Err(e) = project_orchestrator::start_engine(config, options).await {
+                            tracing::error!("Engine error: {}", e);
+                            engine_handle.state::<ipc::EngineLink>().fail(e.to_string());
                         }
                     });
                 })
@@ -430,14 +483,13 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
 
-                // Poll /health until the server is listening.
+                // Wait until the engine publishes its router (ready to serve).
                 tracing::info!(
-                    "Waiting for backend on port {} (configured: {}, infra: {})...",
-                    port,
+                    "Waiting for the engine (configured: {}, infra: {}, http: {:?})...",
                     is_configured,
-                    infra_mode
+                    infra_mode,
+                    listen
                 );
-                let health_url = format!("http://localhost:{}/health", port);
                 let start = std::time::Instant::now();
 
                 loop {
@@ -455,20 +507,18 @@ fn main() {
                             break;
                         }
                         BackendWait::TimedOut => {
-                            tracing::error!("Backend HTTP listener did not start within 30 seconds");
+                            tracing::error!("The engine was not ready within 30 seconds");
                             break;
                         }
                         BackendWait::Keep => {}
                     }
-                    // We only check that the HTTP listener is up (any response),
-                    // NOT that services are connected. /health may return 503 when
-                    // Neo4j is still starting — that's fine, the Docker health loop
-                    // below handles service readiness.
-                    if reqwest::blocking::get(&health_url).is_ok() {
-                        tracing::info!(
-                            "Backend HTTP ready in {:?}",
-                            start.elapsed()
-                        );
+                    // Published = the router is built (services may still be
+                    // connecting: the splash's health loop handles readiness).
+                    if link.is_published() {
+                        if listen.is_some() {
+                            link.mark_listening();
+                        }
+                        tracing::info!("Engine ready in {:?}", start.elapsed());
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -594,18 +644,11 @@ fn style_splash_window(handle: &tauri::AppHandle) {
 
 /// Close the splash screen and show the main application window.
 ///
-/// The main window was initially created with `WebviewUrl::App("index.html")` to
-/// get an instant load while the backend starts. Now that the backend is confirmed
-/// healthy, we navigate the webview to `http://localhost:{port}/` so that all
-/// subsequent requests (REST, WS tickets, OIDC) are **same-origin**.
-///
-/// This is critical for auth: HttpOnly cookies set by `/auth/callback` are scoped
-/// to `localhost` — they are only sent on same-origin requests. From `tauri://`,
-/// `fetch(http://localhost:…)` is cross-origin and `SameSite=Lax` cookies are NOT
-/// sent, which breaks `/auth/refresh` (no cookie → no JWT → no WS ticket → 401).
-///
-/// The `capabilities/remote.json` grants full Tauri IPC permissions (invoke,
-/// event:listen, plugins) on `http://localhost:*` so everything keeps working.
+/// The main window stays on the embedded bundle (`tauri://localhost`) for its
+/// whole life and talks to the engine over IPC (`ipc.rs`): it is never
+/// navigated to an HTTP origin, even when HTTP exposure is on, so the listener
+/// may sit on any interface the person picks. Session cookies are kept
+/// natively by the IPC transport instead of the webview's cookie store.
 fn show_main_window(handle: &tauri::AppHandle) {
     // Close splash screen
     if let Some(splash) = handle.get_webview_window("splashscreen") {
@@ -616,27 +659,6 @@ fn show_main_window(handle: &tauri::AppHandle) {
 
     // Show main window
     if let Some(main_window) = handle.get_webview_window("main") {
-        // Navigate to the backend HTTP origin so all requests are same-origin.
-        // The backend serves the SPA (SERVE_FRONTEND=true), so this loads the
-        // exact same React app but from http://localhost:{port}/ instead of
-        // tauri://localhost/index.html.
-        //
-        // Cache-buster: append ?v=<version> so WKWebView treats each app version
-        // as a distinct URL. Without this, the WebKit cache (stored in
-        // ~/Library/WebKit/, NOT inside the .app bundle) can serve stale
-        // index.html from a previous version even after reinstalling the app.
-        let port = BACKEND_PORT.load(std::sync::atomic::Ordering::Relaxed);
-        let version = env!("CARGO_PKG_VERSION");
-        let http_url = format!("http://localhost:{}/?v={}", port, version);
-        tracing::info!(
-            "Navigating main window to {} (same-origin for cookies)",
-            http_url
-        );
-        if let Ok(url) = http_url.parse() {
-            if let Err(e) = main_window.navigate(url) {
-                tracing::error!("Failed to navigate main window to {}: {}", http_url, e);
-            }
-        }
         // On macOS, apply native rounded corners + dark background BEFORE showing
         // the window to avoid any flash of white/square corners.
         // This does the same work as the JS `enableModernWindowStyle()` plugin,

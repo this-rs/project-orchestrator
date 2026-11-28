@@ -14,6 +14,9 @@ use std::path::Path;
 /// checks which window is granted what.
 const APP_COMMANDS: &[&str] = &[
     "get_server_port",
+    "po_transport",
+    "po_request",
+    "set_http_exposure",
     "proceed_to_main",
     "check_health",
     "probe_services",

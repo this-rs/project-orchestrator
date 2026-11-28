@@ -141,6 +141,7 @@ pub mod runtime {
         }
     }
 }
+pub mod inprocess;
 pub mod runner;
 pub mod setup_claude;
 pub mod sharing;
@@ -234,6 +235,10 @@ pub struct YamlConfig {
     /// Log file section (optional — persistent, rotated, secret-masked traces).
     #[serde(default)]
     pub log: logging::LogYamlConfig,
+    /// Desktop application section (optional — HTTP exposure of the Tauri app).
+    /// Absent ⇒ the desktop app opens no HTTP listener. `serve` ignores it.
+    #[serde(default)]
+    pub desktop: DesktopYamlConfig,
 }
 
 /// Document storage configuration section.
@@ -469,6 +474,110 @@ impl Default for ServerYamlConfig {
     }
 }
 
+/// Desktop application section: how the Tauri app exposes its engine.
+///
+/// The desktop app talks to its engine in-process, over Tauri IPC, and opens
+/// NO HTTP listener by default — not even on loopback, first launch included.
+/// HTTP is an explicit choice of the person: `http_enabled: true` binds
+/// `http_bind_addr` (an IPv4 or IPv6 literal; loopback is the proposed value)
+/// on `server.port`. The native window keeps its IPC transport either way, so
+/// the listener may sit on any interface the person picks.
+///
+/// `orchestrator serve` ignores this section: it is the explicit HTTP entry
+/// point and keeps `server.bind_addr`, whose default stays `0.0.0.0` for the
+/// existing web and MCP deployments.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DesktopYamlConfig {
+    /// HTTP exposure of the desktop app. Off by default.
+    pub http_enabled: bool,
+    /// Interface the desktop HTTP listener binds when `http_enabled` is set.
+    pub http_bind_addr: String,
+}
+
+/// The address the desktop proposes when the person turns HTTP exposure on.
+pub const DESKTOP_DEFAULT_HTTP_BIND: &str = "127.0.0.1";
+
+impl Default for DesktopYamlConfig {
+    fn default() -> Self {
+        Self {
+            http_enabled: false,
+            http_bind_addr: DESKTOP_DEFAULT_HTTP_BIND.into(),
+        }
+    }
+}
+
+impl DesktopYamlConfig {
+    /// The interface the desktop HTTP listener binds, or `None` when exposure
+    /// is off (no socket at all).
+    ///
+    /// An address that is not an IP literal is refused when exposure is on:
+    /// whoever picks an interface must never silently get another one. While
+    /// exposure is off the value is not used, so it cannot stop the app.
+    pub fn http_listen(&self) -> Result<Option<std::net::IpAddr>> {
+        if !self.http_enabled {
+            return Ok(None);
+        }
+        parse_ip_setting("desktop.http_bind_addr", &self.http_bind_addr).map(Some)
+    }
+
+    /// Write this section into `yaml_path`, leaving every other section as it
+    /// was (the file is rewritten from its value tree, atomically).
+    ///
+    /// Refused before anything is written when exposure is on with an address
+    /// that is not an IP literal. The address is stored trimmed.
+    pub fn persist(&self, yaml_path: &Path) -> Result<()> {
+        use anyhow::Context;
+        use std::io::Write;
+
+        let mut section = self.clone();
+        section.http_bind_addr = section.http_bind_addr.trim().to_string();
+        section.http_listen()?;
+
+        let mut doc: crate::yaml::Value = if yaml_path.exists() {
+            let contents = std::fs::read_to_string(yaml_path)
+                .with_context(|| format!("Reading {}", yaml_path.display()))?;
+            crate::yaml::value_from_str(&contents)
+                .with_context(|| format!("Parsing {}", yaml_path.display()))?
+        } else {
+            crate::yaml::Value::Mapping(crate::yaml::Mapping::new())
+        };
+        let root = doc
+            .as_mapping_mut()
+            .ok_or_else(|| anyhow::anyhow!("config.yaml root is not a YAML mapping"))?;
+        root.insert(
+            "desktop".to_string(),
+            crate::yaml::to_value(&section).context("Serializing the desktop section")?,
+        );
+        let yaml_str =
+            crate::yaml::to_string(&doc).context("Serializing config document to YAML")?;
+
+        if let Some(parent) = yaml_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_path = yaml_path.with_extension("yaml.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp_path)
+                .with_context(|| format!("Creating {}", tmp_path.display()))?;
+            file.write_all(yaml_str.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, yaml_path).with_context(|| {
+            format!("Renaming {} → {}", tmp_path.display(), yaml_path.display())
+        })?;
+        Ok(())
+    }
+}
+
+/// Parse an IP-literal setting named `key`, refusing anything else.
+pub fn parse_ip_setting(key: &str, raw: &str) -> Result<std::net::IpAddr> {
+    raw.trim().parse::<std::net::IpAddr>().map_err(|_| {
+        anyhow::anyhow!(
+            "{key} '{raw}' is not a valid IP address (expected e.g. 0.0.0.0, 127.0.0.1 or ::1)"
+        )
+    })
+}
+
 /// Parse a configured bind address, refusing anything that is not an IP
 /// literal.
 ///
@@ -477,12 +586,7 @@ impl Default for ServerYamlConfig {
 /// deliberate and fail-closed: a typo must stop the boot, not fall back to
 /// every interface.
 pub fn parse_bind_addr(raw: &str) -> Result<std::net::IpAddr> {
-    raw.trim().parse::<std::net::IpAddr>().map_err(|_| {
-        anyhow::anyhow!(
-            "server.bind_addr '{}' is not a valid IP address (expected e.g. 0.0.0.0 or 127.0.0.1)",
-            raw
-        )
-    })
+    parse_ip_setting("server.bind_addr", raw)
 }
 
 /// Neo4j configuration section
@@ -1512,7 +1616,68 @@ fn report_canonical_path_repair(result: Result<(usize, usize)>) {
     }
 }
 
-pub async fn start_server(mut config: Config) -> Result<()> {
+/// The engine's router, published to an in-process client (the desktop app).
+///
+/// It is the very router the HTTP listener serves: same state, same handlers,
+/// same middlewares. An in-process client drives it with `tower::ServiceExt`
+/// instead of a socket.
+#[derive(Clone)]
+pub struct EngineRouter {
+    pub router: axum::Router,
+    /// True while the setup wizard has not been completed: only the
+    /// setup-only routes are mounted.
+    pub setup_only: bool,
+}
+
+impl EngineRouter {
+    /// The setup-only routes (`/health`, `/api/setup-status`, `/auth/providers`),
+    /// as the engine publishes them before the wizard is completed.
+    pub fn setup_only() -> Self {
+        Self {
+            router: setup_router(),
+            setup_only: true,
+        }
+    }
+}
+
+/// How [`start_engine`] exposes the engine.
+#[derive(Default)]
+pub struct EngineOptions {
+    /// Interface of the HTTP listener on `server_port`. `None` opens no socket
+    /// at all: the engine is then reachable only through [`Self::publish`].
+    pub listen: Option<std::net::IpAddr>,
+    /// Lock file held for the life of the engine. Without a listener the port
+    /// no longer keeps a second engine off the same data; this file does.
+    pub instance_lock: Option<std::path::PathBuf>,
+    /// Receives the router once the engine is ready to serve.
+    pub publish: Option<tokio::sync::watch::Sender<Option<EngineRouter>>>,
+}
+
+/// Start the HTTP server: the explicit entry point (`orchestrator serve`).
+///
+/// Binds `server.bind_addr` on `server.port`, exactly as before.
+pub async fn start_server(config: Config) -> Result<()> {
+    let listen = Some(config.server_bind_addr);
+    start_engine(
+        config,
+        EngineOptions {
+            listen,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Keep an engine that has no listener alive: its background tasks run on the
+/// caller's runtime, and its router is served in-process.
+async fn hold_without_listener() -> Result<()> {
+    tracing::info!("No HTTP listener: the engine is served in-process only");
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+/// Start the engine, with or without an HTTP listener ([`EngineOptions`]).
+pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<()> {
     use std::net::SocketAddr;
 
     // First of all: lift the soft RLIMIT_NOFILE (a launchd job inherits 256),
@@ -1527,6 +1692,13 @@ pub async fn start_server(mut config: Config) -> Result<()> {
         report
     };
 
+    // Held until this function returns, which an engine never does while it
+    // serves: a second engine on the same data fails here, before any effect.
+    let _instance_lock = match &options.instance_lock {
+        Some(path) => Some(single_instance::acquire_lock(path)?),
+        None => None,
+    };
+
     // ────────────────────────────────────────────────────────────────────
     // Setup-only mode: if the wizard hasn't been completed yet, start a
     // minimal server that only serves /health and /api/setup-status.
@@ -1539,7 +1711,7 @@ pub async fn start_server(mut config: Config) -> Result<()> {
             config.server_port
         );
         boot::tracker().finish();
-        return start_setup_server(config.server_port, config.server_bind_addr).await;
+        return start_setup_server(config.server_port, options).await;
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -1565,33 +1737,19 @@ pub async fn start_server(mut config: Config) -> Result<()> {
     // Connections arriving during the rest of startup now wait in the listen
     // backlog and are served once `axum::serve` starts, instead of being
     // refused.
-    let addr = SocketAddr::new(config.server_bind_addr, config.server_port);
-    boot.start("bind");
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            // Failing fast is only half the story. A duplicate that dies with a
-            // failure code is relaunched by its supervisor (launchd `KeepAlive
-            // { SuccessfulExit = false }`, systemd `Restart=on-failure`) forever:
-            // 590 attempts in one day on 2026-11-25. Ask the port who holds it,
-            // so a live orchestrator becomes a typed error the binary turns into
-            // a SUCCESSFUL exit, while a foreign process keeps the failure code.
-            // The probe is bounded (400 ms) and only runs on this path.
-            let error = match single_instance::probe(config.server_port).await {
-                single_instance::PortOwner::Orchestrator { version } => anyhow::Error::new(
-                    single_instance::PortOwnedByOrchestrator::new(config.server_port, version),
-                ),
-                _ => anyhow::anyhow!(
-                    "cannot bind {addr}: {e} — another orchestrator instance is probably \
-                     already serving this port (check `lsof -nP -iTCP:{} -sTCP:LISTEN`)",
-                    config.server_port
-                ),
-            };
-            boot.fail("bind", &error);
-            return Err(error);
+    let (listener, addr) = match options.listen {
+        Some(ip) => {
+            let addr = SocketAddr::new(ip, config.server_port);
+            (
+                Some(bind_engine_listener(&boot, addr, config.server_port).await?),
+                Some(addr),
+            )
+        }
+        None => {
+            boot.skip("bind", "no HTTP listener (in-process engine)");
+            (None, None)
         }
     };
-    boot.done("bind");
 
     use api::handlers::ServerState;
     use tokio::sync::RwLock;
@@ -2847,7 +3005,10 @@ pub async fn start_server(mut config: Config) -> Result<()> {
     // Create router
     let app = api::create_router(server_state);
 
-    if let Some(warning) = anonymous_mode_warning(config.auth_config.is_some(), &addr) {
+    if let Some(warning) = addr
+        .as_ref()
+        .and_then(|addr| anonymous_mode_warning(config.auth_config.is_some(), addr))
+    {
         tracing::warn!("{warning}");
     }
 
@@ -2869,7 +3030,20 @@ pub async fn start_server(mut config: Config) -> Result<()> {
     // running process is never restarted automatically.
     let _ = update::service::start_global(config.chat_auto_update_app == Some(true));
 
-    // Start serving. The port was bound at the top of `start_server`.
+    // The engine is ready: hand its router to the in-process client, if any.
+    if let Some(publish) = &options.publish {
+        publish.send_replace(Some(EngineRouter {
+            router: app.clone(),
+            setup_only: false,
+        }));
+    }
+
+    // Start serving. The port was bound at the top of `start_engine`.
+    let (Some(listener), Some(addr)) = (listener, addr) else {
+        boot.skip("listening", "no HTTP listener (in-process engine)");
+        boot.finish();
+        return hold_without_listener().await;
+    };
     boot.start("listening");
     tracing::info!("Server listening on {}", addr);
     boot.done("listening");
@@ -2916,6 +3090,42 @@ pub async fn start_server(mut config: Config) -> Result<()> {
     Ok(())
 }
 
+/// Bind the engine's HTTP listener, turning a duplicate instance into a typed,
+/// side-effect-free failure (see the comment at the call site).
+async fn bind_engine_listener(
+    boot: &boot::BootTracker,
+    addr: std::net::SocketAddr,
+    port: u16,
+) -> Result<tokio::net::TcpListener> {
+    boot.start("bind");
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => {
+            boot.done("bind");
+            Ok(listener)
+        }
+        Err(e) => {
+            // Failing fast is only half the story. A duplicate that dies with a
+            // failure code is relaunched by its supervisor (launchd `KeepAlive
+            // { SuccessfulExit = false }`, systemd `Restart=on-failure`) forever:
+            // 590 attempts in one day on 2026-11-25. Ask the port who holds it,
+            // so a live orchestrator becomes a typed error the binary turns into
+            // a SUCCESSFUL exit, while a foreign process keeps the failure code.
+            // The probe is bounded (400 ms) and only runs on this path.
+            let error = match single_instance::probe(port).await {
+                single_instance::PortOwner::Orchestrator { version } => {
+                    anyhow::Error::new(single_instance::PortOwnedByOrchestrator::new(port, version))
+                }
+                _ => anyhow::anyhow!(
+                    "cannot bind {addr}: {e} — another orchestrator instance is probably \
+                     already serving this port (check `lsof -nP -iTCP:{port} -sTCP:LISTEN`)"
+                ),
+            };
+            boot.fail("bind", &error);
+            Err(error)
+        }
+    }
+}
+
 /// Start a minimal server for the setup wizard.
 ///
 /// Serves `/health`, `/api/setup-status`, `/auth/providers`, and optionally
@@ -2926,10 +3136,35 @@ pub async fn start_server(mut config: Config) -> Result<()> {
 /// Without frontend serving, `http://localhost:{port}/` returns 404 (white page).
 /// The Tauri desktop app sets `SERVE_FRONTEND=true` + `FRONTEND_PATH` in the
 /// `setup` callback, so the SPA loads and the React `SetupGuard` redirects to `/setup`.
-async fn start_setup_server(port: u16, bind: std::net::IpAddr) -> Result<()> {
+async fn start_setup_server(port: u16, options: EngineOptions) -> Result<()> {
+    let engine = EngineRouter::setup_only();
+    let app = engine.router.clone();
+    // Bind before publishing, as the configured engine does: "published" then
+    // means "listening" whenever a listener was asked for.
+    let listener = match options.listen {
+        Some(bind) => {
+            let addr = std::net::SocketAddr::new(bind, port);
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            tracing::info!("Setup-only server listening on {}", addr);
+            Some(listener)
+        }
+        None => None,
+    };
+    if let Some(publish) = &options.publish {
+        publish.send_replace(Some(engine));
+    }
+    let Some(listener) = listener else {
+        return hold_without_listener().await;
+    };
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+/// The setup-only routes, shared by the listener and the in-process client.
+fn setup_router() -> axum::Router {
     use axum::routing::get;
     use serde::Serialize;
-    use std::net::SocketAddr;
     use tower_http::cors::{Any, CorsLayer};
     use tower_http::services::{ServeDir, ServeFile};
 
@@ -2990,7 +3225,7 @@ async fn start_setup_server(port: u16, bind: std::net::IpAddr) -> Result<()> {
         .unwrap_or(false);
     let frontend_path = std::env::var("FRONTEND_PATH").unwrap_or_else(|_| "./dist".to_string());
 
-    let app = if serve_frontend && std::path::Path::new(&frontend_path).exists() {
+    if serve_frontend && std::path::Path::new(&frontend_path).exists() {
         tracing::info!("Setup server: serving frontend SPA from {}", frontend_path);
         let index_path = format!("{}/index.html", frontend_path);
         let serve_dir = ServeDir::new(&frontend_path).fallback(ServeFile::new(index_path));
@@ -3003,15 +3238,7 @@ async fn start_setup_server(port: u16, bind: std::net::IpAddr) -> Result<()> {
             );
         }
         app
-    };
-
-    let addr = SocketAddr::new(bind, port);
-    tracing::info!("Setup-only server listening on {}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-
-    Ok(())
+    }
 }
 
 // ============================================================================
@@ -4334,5 +4561,281 @@ mod canonical_path_repair_report_tests {
         assert!(out.contains("WARN"), "{out}");
         assert!(out.contains("canonical path repair failed"), "{out}");
         assert!(out.contains("neo4j is away"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod engine_exposure_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    fn yaml(text: &str) -> YamlConfig {
+        crate::yaml::from_str(text).expect("valid yaml")
+    }
+
+    #[test]
+    fn the_desktop_opens_no_listener_unless_the_person_asks() {
+        // Absent section (every existing install, first launch included).
+        assert_eq!(
+            yaml("server:\n  port: 6600\n")
+                .desktop
+                .http_listen()
+                .unwrap(),
+            None
+        );
+        // Explicitly off: a malformed address is not used, so it cannot stop the app.
+        let off = yaml("desktop:\n  http_enabled: false\n  http_bind_addr: nope\n");
+        assert_eq!(off.desktop.http_listen().unwrap(), None);
+    }
+
+    #[test]
+    fn the_chosen_interface_is_the_one_bound_ipv4_and_ipv6() {
+        for (raw, expected) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("192.168.1.20", "192.168.1.20"),
+        ] {
+            let y = yaml(&format!(
+                "desktop:\n  http_enabled: true\n  http_bind_addr: \"{raw}\"\n"
+            ));
+            assert_eq!(
+                y.desktop.http_listen().unwrap(),
+                Some(expected.parse().unwrap()),
+                "{raw}"
+            );
+        }
+        // On, without an address: loopback is the proposed value, never a wildcard.
+        let on = yaml("desktop:\n  http_enabled: true\n");
+        assert_eq!(
+            on.desktop.http_listen().unwrap(),
+            Some("127.0.0.1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_malformed_interface_is_refused_when_exposure_is_on() {
+        let y = yaml("desktop:\n  http_enabled: true\n  http_bind_addr: localhost\n");
+        let err = y.desktop.http_listen().unwrap_err().to_string();
+        assert!(err.contains("desktop.http_bind_addr"), "{err}");
+    }
+
+    #[test]
+    fn turning_exposure_on_rewrites_only_the_desktop_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "setup_completed: true\nserver:\n  port: 6600\n  bind_addr: 127.0.0.1\n\
+             neo4j:\n  password: \"0123\"\n",
+        )
+        .unwrap();
+
+        let on = DesktopYamlConfig {
+            http_enabled: true,
+            http_bind_addr: "  ::1 ".into(),
+        };
+        on.persist(&path).unwrap();
+        let reread: YamlConfig =
+            crate::yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            reread.desktop.http_listen().unwrap(),
+            Some("::1".parse().unwrap())
+        );
+        assert_eq!(reread.desktop.http_bind_addr, "::1", "stored trimmed");
+        // Everything else is untouched: the serve bind, the port, a numeric-looking secret.
+        assert_eq!(reread.server.bind_addr, "127.0.0.1");
+        assert_eq!(reread.server.port, 6600);
+        assert_eq!(reread.neo4j.password, "0123");
+        assert!(reread.setup_completed);
+
+        // Back off: the chosen address is kept for the next time it is turned on.
+        DesktopYamlConfig {
+            http_enabled: false,
+            ..reread.desktop.clone()
+        }
+        .persist(&path)
+        .unwrap();
+        let off: YamlConfig =
+            crate::yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(off.desktop.http_listen().unwrap(), None);
+        assert_eq!(off.desktop.http_bind_addr, "::1");
+    }
+
+    #[test]
+    fn an_invalid_interface_is_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "server:\n  port: 6600\n").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = DesktopYamlConfig {
+            http_enabled: true,
+            http_bind_addr: "my-laptop.local".into(),
+        }
+        .persist(&path)
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop.http_bind_addr"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // A missing file is created with the section alone.
+        let fresh = dir.path().join("sub").join("new.yaml");
+        DesktopYamlConfig::default().persist(&fresh).unwrap();
+        let y: YamlConfig =
+            crate::yaml::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(y.desktop, DesktopYamlConfig::default());
+    }
+
+    #[test]
+    fn serve_keeps_its_own_bind_and_ignores_the_desktop_section() {
+        let y = yaml("desktop:\n  http_enabled: true\n  http_bind_addr: \"::1\"\n");
+        assert_eq!(y.server.bind_addr, "0.0.0.0");
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn setup_config(port: u16) -> Config {
+        let mut config = Config::from_yaml_and_env(Some(std::path::Path::new(
+            "/nonexistent/po-engine-exposure.yaml",
+        )))
+        .unwrap();
+        config.setup_completed = false;
+        config.server_port = port;
+        config
+    }
+
+    async fn published(mut rx: tokio::sync::watch::Receiver<Option<EngineRouter>>) -> EngineRouter {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            rx.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the engine publishes its router")
+        .expect("publisher alive")
+        .clone()
+        .unwrap()
+    }
+
+    async fn health_through(router: axum::Router) -> axum::http::StatusCode {
+        router
+            .oneshot(
+                axum::http::Request::get("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn off_serves_the_wizard_in_process_without_binding_any_socket() {
+        let port = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let engine = tokio::spawn(start_engine(
+            setup_config(port),
+            EngineOptions {
+                listen: None,
+                instance_lock: Some(dir.path().join("engine.lock")),
+                publish: Some(tx),
+            },
+        ));
+
+        let engine_router = published(rx).await;
+        assert!(engine_router.setup_only, "first launch: the wizard routes");
+        assert_eq!(
+            health_through(engine_router.router).await,
+            axum::http::StatusCode::OK
+        );
+
+        // The configured port is free: the engine bound nothing, loopback included.
+        for ip in ["127.0.0.1", "0.0.0.0"] {
+            std::net::TcpListener::bind((ip, port))
+                .unwrap_or_else(|e| panic!("{ip}:{port} must be free in OFF mode: {e}"));
+        }
+        // And it is still running (it holds, it did not return).
+        assert!(!engine.is_finished());
+
+        // A second engine on the same data is refused by the lock, not by a port.
+        let (tx2, _rx2) = tokio::sync::watch::channel(None);
+        let second = start_engine(
+            setup_config(free_port()),
+            EngineOptions {
+                listen: None,
+                instance_lock: Some(dir.path().join("engine.lock")),
+                publish: Some(tx2),
+            },
+        )
+        .await
+        .expect_err("a second engine must not start");
+        assert!(
+            second
+                .downcast_ref::<single_instance::InstanceLocked>()
+                .is_some(),
+            "{second}"
+        );
+        engine.abort();
+    }
+
+    #[tokio::test]
+    async fn on_listens_on_the_chosen_interface_and_still_publishes_the_router() {
+        let port = free_port();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let engine = tokio::spawn(start_engine(
+            setup_config(port),
+            EngineOptions {
+                listen: Some("127.0.0.1".parse().unwrap()),
+                instance_lock: None,
+                publish: Some(tx),
+            },
+        ));
+        let engine_router = published(rx).await;
+        assert_eq!(
+            health_through(engine_router.router).await,
+            axum::http::StatusCode::OK
+        );
+
+        // The socket is really there, on the chosen interface.
+        let mut ok = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ok, "ON must listen on 127.0.0.1:{port}");
+        engine.abort();
+    }
+
+    #[tokio::test]
+    async fn on_with_a_port_already_taken_fails_instead_of_hanging() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let mut config = setup_config(port);
+        config.setup_completed = false;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            start_engine(
+                config,
+                EngineOptions {
+                    listen: Some("127.0.0.1".parse().unwrap()),
+                    instance_lock: None,
+                    publish: Some(tx),
+                },
+            ),
+        )
+        .await
+        .expect("a taken port is an immediate error");
+        assert!(result.is_err(), "binding a taken port must fail");
     }
 }

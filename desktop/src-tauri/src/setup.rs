@@ -35,6 +35,14 @@ pub struct SetupConfig {
     #[serde(default)]
     pub remote_mcp_enabled: bool,
 
+    // Desktop HTTP exposure (optional: absent keeps the persisted choice).
+    /// Turn the desktop HTTP listener on or off. Off unless chosen.
+    #[serde(default)]
+    pub http_enabled: Option<bool>,
+    /// Interface of the desktop HTTP listener (IPv4 or IPv6 literal).
+    #[serde(default)]
+    pub http_bind_addr: Option<String>,
+
     // Auth
     pub auth_mode: String,
     pub root_email: String,
@@ -185,6 +193,9 @@ struct YamlOutput {
     /// Remote MCP section — always emitted (additive). Its `enabled` flag gates
     /// the /mcp + OAuth 2.1 AS routes; keys mirror the backend RemoteMcpConfig.
     remote_mcp: RemoteMcpSection,
+    /// Desktop HTTP exposure. Absent ⇒ no listener (the backend default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<project_orchestrator::DesktopYamlConfig>,
 }
 
 /// Remote MCP config block — mirrors `project_orchestrator::RemoteMcpConfig`.
@@ -226,6 +237,33 @@ fn validate_remote_mcp_exposure(enabled: bool, public_url: &str) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The desktop HTTP exposure the wizard writes.
+///
+/// Starts from the persisted section (reconfigure keeps it as it was), then
+/// applies what the wizard sent. `None` when there is nothing to write, which
+/// the backend reads as "no listener". An enabled exposure with an address that
+/// is not an IP literal is refused.
+fn build_desktop_section(
+    enabled: Option<bool>,
+    bind_addr: Option<&str>,
+    existing: Option<&project_orchestrator::DesktopYamlConfig>,
+) -> Result<Option<project_orchestrator::DesktopYamlConfig>, String> {
+    if enabled.is_none() && bind_addr.is_none() {
+        return Ok(existing
+            .filter(|e| **e != project_orchestrator::DesktopYamlConfig::default())
+            .cloned());
+    }
+    let mut section = existing.cloned().unwrap_or_default();
+    if let Some(enabled) = enabled {
+        section.http_enabled = enabled;
+    }
+    if let Some(bind) = bind_addr.map(str::trim).filter(|b| !b.is_empty()) {
+        section.http_bind_addr = bind.to_string();
+    }
+    section.http_listen().map_err(|e| e.to_string())?;
+    Ok(Some(section))
 }
 
 /// Anthropic Claude connector browser origins, seeded into the remote MCP
@@ -282,6 +320,10 @@ struct NatsSection {
 #[derive(Debug, Serialize)]
 struct ServerSection {
     port: u16,
+    /// `server.bind_addr` of `orchestrator serve`, kept as it was on reconfigure
+    /// (the wizard does not choose it; absent ⇒ the backend default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bind_addr: Option<String>,
     workspace_path: String,
     serve_frontend: bool,
     frontend_path: String,
@@ -702,6 +744,14 @@ pub fn generate_config(config: SetupConfig) -> Result<String, String> {
         .ok()
         .and_then(|contents| project_orchestrator::yaml::from_str(&contents).ok());
 
+    // Desktop HTTP exposure: the persisted choice, changed only by what the
+    // wizard sends. Validated before anything is written.
+    let desktop = build_desktop_section(
+        config.http_enabled,
+        config.http_bind_addr.as_deref(),
+        existing.as_ref().map(|e| &e.desktop),
+    )?;
+
     // Build YAML structure — preserve secrets from existing config when fields are empty
     let neo4j_password = if !config.neo4j_password.is_empty() {
         config.neo4j_password.clone()
@@ -892,6 +942,7 @@ pub fn generate_config(config: SetupConfig) -> Result<String, String> {
         infra_mode: config.infra_mode.clone(),
         server: ServerSection {
             port: config.server_port,
+            bind_addr: existing.as_ref().map(|old| old.server.bind_addr.clone()),
             workspace_path: ".".into(),
             serve_frontend: config.serve_frontend,
             frontend_path: "./dist".into(),
@@ -961,6 +1012,7 @@ pub fn generate_config(config: SetupConfig) -> Result<String, String> {
             config.remote_mcp_enabled,
             existing.as_ref().map(|e| &e.remote_mcp),
         ),
+        desktop,
     };
 
     // Serialize
@@ -1358,6 +1410,9 @@ pub fn read_config() -> Result<ReadConfigResponse, String> {
         // Remote MCP: false when the section is absent (serde default), so a
         // pre-remote-MCP config.yaml pre-fills the wizard as "disabled".
         remote_mcp_enabled: yaml.remote_mcp.enabled,
+        // Desktop HTTP exposure: off and loopback when the section is absent.
+        http_enabled: yaml.desktop.http_enabled,
+        http_bind_addr: yaml.desktop.http_bind_addr,
     })
 }
 
@@ -1381,6 +1436,10 @@ pub struct ReadConfigResponse {
     pub public_url: String,
     /// Whether remote MCP is enabled (false when the section is absent).
     pub remote_mcp_enabled: bool,
+    /// Whether the desktop HTTP listener is on (false when absent).
+    pub http_enabled: bool,
+    /// Interface of the desktop HTTP listener (`127.0.0.1` when absent).
+    pub http_bind_addr: String,
     pub auth_mode: String,
     pub root_email: String,
     pub root_password: String,
@@ -1440,6 +1499,7 @@ pub fn generate_default_config() -> Result<PathBuf, String> {
         infra_mode: "docker".into(),
         server: ServerSection {
             port: DEFAULT_DESKTOP_PORT,
+            bind_addr: None,
             workspace_path: ".".into(),
             serve_frontend: false,
             frontend_path: "./dist".into(),
@@ -1460,6 +1520,8 @@ pub fn generate_default_config() -> Result<PathBuf, String> {
         auth: None, // no-auth mode — wizard can load freely
         // Remote MCP disabled on first boot (opt-in via the wizard).
         remote_mcp: build_remote_mcp_section(false, None),
+        // First launch: no HTTP listener, the window talks over IPC.
+        desktop: None,
     };
 
     let yaml_str =
@@ -2190,6 +2252,47 @@ fn chrono_now() -> String {
 mod remote_mcp_tests {
     use super::*;
 
+    #[test]
+    fn reconfigure_keeps_the_desktop_exposure_unless_the_wizard_changes_it() {
+        use project_orchestrator::DesktopYamlConfig;
+        // First launch / pre-existing config without the section: nothing written ⇒ OFF.
+        assert_eq!(build_desktop_section(None, None, None).unwrap(), None);
+        assert_eq!(
+            build_desktop_section(None, None, Some(&DesktopYamlConfig::default())).unwrap(),
+            None
+        );
+        // A persisted choice survives a reconfigure that does not mention it.
+        let on = DesktopYamlConfig {
+            http_enabled: true,
+            http_bind_addr: "192.168.1.20".into(),
+        };
+        assert_eq!(
+            build_desktop_section(None, None, Some(&on)).unwrap(),
+            Some(on.clone())
+        );
+        // Turning it off keeps the chosen interface for next time.
+        let off = build_desktop_section(Some(false), None, Some(&on))
+            .unwrap()
+            .unwrap();
+        assert!(!off.http_enabled);
+        assert_eq!(off.http_bind_addr, "192.168.1.20");
+        // On with no address: loopback is proposed, never a wildcard.
+        let fresh = build_desktop_section(Some(true), Some("  "), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fresh.http_listen().unwrap(),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        // IPv6 is accepted, a host name is refused.
+        let v6 = build_desktop_section(Some(true), Some(" ::1 "), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v6.http_bind_addr, "::1");
+        let err = build_desktop_section(Some(true), Some("my-mac.local"), None).unwrap_err();
+        assert!(err.contains("desktop.http_bind_addr"), "{err}");
+    }
+
     /// The config file the wizard writes reads back into the backend config, and
     /// secrets that look like numbers or booleans stay strings.
     #[test]
@@ -2199,6 +2302,7 @@ mod remote_mcp_tests {
             infra_mode: "docker".into(),
             server: ServerSection {
                 port: DEFAULT_DESKTOP_PORT,
+                bind_addr: Some("127.0.0.1".into()),
                 workspace_path: ".".into(),
                 serve_frontend: false,
                 frontend_path: "./dist".into(),
@@ -2218,11 +2322,21 @@ mod remote_mcp_tests {
             embeddings: None,
             auth: None,
             remote_mcp: build_remote_mcp_section(false, None),
+            desktop: Some(project_orchestrator::DesktopYamlConfig {
+                http_enabled: true,
+                http_bind_addr: "::1".into(),
+            }),
         };
         let written = project_orchestrator::yaml::to_string(&yaml).unwrap();
         let read: project_orchestrator::YamlConfig =
             project_orchestrator::yaml::from_str(&written).unwrap();
         assert!(!read.setup_completed);
+        // The serve bind and the desktop exposure read back as written.
+        assert_eq!(read.server.bind_addr, "127.0.0.1");
+        assert_eq!(
+            read.desktop.http_listen().unwrap(),
+            Some("::1".parse().unwrap())
+        );
         assert_eq!(read.infra_mode.as_deref(), Some("docker"));
         assert_eq!(read.server.port, DEFAULT_DESKTOP_PORT);
         assert_eq!(read.neo4j.password, "0123456789");

@@ -170,6 +170,63 @@ fn classify(response: &[u8]) -> PortOwner {
     }
 }
 
+/// An engine with no HTTP listener holds this lock for its whole life.
+///
+/// The port used to be the instance guard: a second engine could not bind it
+/// and failed before touching anything. An engine served in-process (the
+/// desktop app with HTTP exposure off) has no port, so a lock file next to its
+/// configuration takes that role — a second app on the same data stops here,
+/// before connecting to the stores or resuming plan runs.
+///
+/// The lock is advisory (`flock`/`LockFileEx` through `std::fs::File`) and is
+/// released by the OS when the process ends, crash included: a stale file
+/// never blocks a later start.
+#[derive(Debug)]
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+/// Another engine already holds the instance lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceLocked {
+    pub path: std::path::PathBuf,
+}
+
+impl fmt::Display for InstanceLocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "another Project Orchestrator engine already runs on this data (lock held on {}): \
+             close the other window or application first",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for InstanceLocked {}
+
+/// Take the instance lock at `path`, creating the file (and its directory).
+///
+/// Fails with [`InstanceLocked`] when another engine holds it, and with the
+/// I/O error when the file cannot be opened at all.
+pub fn acquire_lock(path: &std::path::Path) -> anyhow::Result<InstanceLock> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(InstanceLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(anyhow::Error::new(InstanceLocked {
+            path: path.to_path_buf(),
+        })),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Test-only: answer `/api/version` like a live orchestrator on an ephemeral
 /// port. Returns the port and the task that serves it (abort it to stop).
 #[cfg(test)]
@@ -208,6 +265,27 @@ pub(crate) async fn spawn_fake_orchestrator(version: &str) -> (u16, tokio::task:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_engine_on_the_same_data_is_refused_until_the_first_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("engine.lock");
+
+        let first = acquire_lock(&path).expect("the first engine takes the lock");
+        let err = acquire_lock(&path).expect_err("a second engine must be refused");
+        let locked = err
+            .downcast_ref::<InstanceLocked>()
+            .expect("the refusal is typed, so the app can say what happened");
+        assert_eq!(locked.path, path);
+        assert!(
+            err.to_string().contains("already runs on this data"),
+            "{err}"
+        );
+
+        // The OS releases the lock with its holder: no stale file blocks a restart.
+        drop(first);
+        acquire_lock(&path).expect("the lock is free once the first engine is gone");
+    }
 
     #[tokio::test]
     async fn a_live_orchestrator_is_recognised() {

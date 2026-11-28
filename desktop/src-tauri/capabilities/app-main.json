@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "app-main",
-  "description": "Application commands the web app calls from the main window while it is served from the app protocol (tauri://localhost, before it navigates to the embedded backend). Same list as remote.json; tests/desktop_acl.rs keeps them equal.",
+  "description": "Application commands the web app calls from the main window, served from the app protocol (tauri://localhost) for its whole life. remote.json grants the same list MINUS the native transport (po_transport, po_request, set_http_exposure), which only the local origin may call; tests/desktop_acl.rs checks both.",
   "windows": [
     "main"
   ],
@@ -27,6 +27,9 @@
     "allow-check-update",
     "allow-install-update",
     "allow-enable-modern-window-style",
-    "allow-webview-log"
+    "allow-webview-log",
+    "allow-po-transport",
+    "allow-po-request",
+    "allow-set-http-exposure"
   ]
 }
