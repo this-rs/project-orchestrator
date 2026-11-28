@@ -12,7 +12,6 @@ use super::transport::ToolTransport;
 use crate::auth::tool_profile::ToolProfile;
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
 use tracing::{debug, error, info, warn};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -40,40 +39,38 @@ impl McpServer {
         }
     }
 
-    /// Run the server, reading from stdin and writing to stdout
+    /// Run the MCP loop over process stdin/stdout (the packaged stdio binary).
     pub async fn run(&mut self) -> Result<()> {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let reader = BufReader::new(stdin.lock());
-        let mut writer = stdout.lock();
+        let reader = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut writer = tokio::io::stdout();
+        self.run_on(reader, &mut writer).await
+    }
 
-        info!("MCP server starting on stdio");
+    /// Run the MCP loop over any `AsyncRead`/`AsyncWrite`: stdin/stdout for the
+    /// packaged binary, or an in-memory duplex / provider-supplied IPC for tests
+    /// and native embeds. The backend hop is decided by the transport, not here.
+    pub async fn run_on<R, W>(&mut self, reader: R, mut writer: W) -> Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    error!("Failed to read line: {}", e);
-                    break;
-                }
-            };
-
+        info!("MCP server starting (async IO)");
+        let mut lines = reader.lines();
+        while let Some(line) = lines.next_line().await? {
             if line.is_empty() {
                 continue;
             }
-
             debug!("Received: {}", line);
-
-            let response = self.handle_message(&line).await;
-
-            if let Some(resp) = response {
+            if let Some(resp) = self.handle_message(&line).await {
                 let json = serde_json::to_string(&resp)?;
                 debug!("Sending: {}", json);
-                writeln!(writer, "{}", json)?;
-                writer.flush()?;
+                writer.write_all(json.as_bytes()).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await?;
             }
         }
-
         info!("MCP server shutting down");
         Ok(())
     }

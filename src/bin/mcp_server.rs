@@ -36,10 +36,33 @@
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
+#[cfg(unix)]
+use project_orchestrator::mcp::ChannelClient;
 use project_orchestrator::mcp::{McpHttpClient, McpServer};
 use tracing::{error, info};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+
+/// Choose the backend hop: the private channel (native desktop, no HTTP) when
+/// the engine injected one, else the explicit HTTP opt-in. There is **no** HTTP
+/// fallback when neither is set: a desktop OFF install has a channel and nothing
+/// else, and a standalone server sets `PO_SERVER_URL` on purpose.
+fn build_server() -> Result<McpServer> {
+    #[cfg(unix)]
+    if let Some(client) = ChannelClient::from_env() {
+        info!("MCP server in native mode (private channel, no HTTP)");
+        return Ok(McpServer::new(client));
+    }
+    if let Some(http_client) = McpHttpClient::from_env() {
+        info!("MCP server in HTTP mode (PO_SERVER_URL)");
+        return Ok(McpServer::new(http_client));
+    }
+    anyhow::bail!(
+        "Neither PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
+         A desktop install exposes a private channel; a standalone server sets PO_SERVER_URL. \
+         There is no HTTP fallback in desktop OFF mode."
+    )
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -52,26 +75,7 @@ async fn main() -> Result<()> {
         .with(EnvFilter::from_default_env().add_directive("project_orchestrator=info".parse()?))
         .init();
 
-    // Create HTTP client from environment
-    let http_client = McpHttpClient::from_env().ok_or_else(|| {
-        anyhow!(
-            "PO_SERVER_URL environment variable is required.\n\
-             The MCP server operates as an HTTP proxy to the REST API.\n\
-             Set PO_SERVER_URL to the orchestrator server URL (e.g. http://127.0.0.1:8080)."
-        )
-    })?;
-
-    info!("MCP server starting in HTTP proxy mode");
-    let auth_source = if std::env::var("PO_AUTH_TOKEN").is_ok_and(|v| !v.is_empty()) {
-        "PO_AUTH_TOKEN"
-    } else if std::env::var("PO_JWT_SECRET").is_ok_and(|v| !v.is_empty()) {
-        "PO_JWT_SECRET (auto-generated)"
-    } else {
-        "none"
-    };
-    info!("Proxying tool calls to REST API (auth={})", auth_source);
-
-    let mut server = McpServer::new(http_client);
+    let mut server = build_server()?;
 
     if let Err(e) = server.run().await {
         error!("MCP server error: {}", e);

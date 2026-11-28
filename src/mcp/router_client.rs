@@ -8,7 +8,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::transport::{tool_profile_from_token, ToolTransport};
+use super::transport::ToolTransport;
 use crate::auth::tool_profile::ToolProfile;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -27,17 +27,38 @@ pub struct RouterClient {
     session_id: Option<String>,
     /// Vault token (`PO_VAULT_TOKEN`), used only by [`ToolTransport::vault_call`].
     vault_token: Option<String>,
+    /// Tool profile of THIS session, injected at construction. Never read from
+    /// the engine's global environment: a multi-session engine serves sessions
+    /// with different profiles (notably `ReadOnly` when auth is OFF), so the
+    /// profile is a per-session fact, not a process-wide one.
+    tool_profile: ToolProfile,
 }
 
 impl RouterClient {
     /// A client that dispatches to `router` with the given raw session token.
+    ///
+    /// The default profile is derived from the signed token ONLY (never the
+    /// engine's global env). A session whose profile differs (e.g. `ReadOnly`
+    /// while auth is OFF, where there is no token to read from) must call
+    /// [`with_profile`](Self::with_profile).
     pub fn new(router: axum::Router, auth_token: Option<String>) -> Self {
+        let tool_profile = match auth_token.as_deref() {
+            Some(token) => ToolProfile::from_unverified_token(token),
+            None => ToolProfile::Full,
+        };
         Self {
             router,
             auth_token,
             session_id: None,
             vault_token: None,
+            tool_profile,
         }
+    }
+
+    /// Inject the session's tool profile explicitly (the per-session gate).
+    pub fn with_profile(mut self, tool_profile: ToolProfile) -> Self {
+        self.tool_profile = tool_profile;
+        self
     }
 
     /// Bind the `X-Session-Id` header (server-side session auto-linking).
@@ -64,13 +85,13 @@ impl RouterClient {
             .method(method.clone())
             .uri(path);
 
-        let token = if vault {
-            self.vault_token.as_deref().ok_or_else(|| {
+        let token: Option<&str> = if vault {
+            Some(self.vault_token.as_deref().ok_or_else(|| {
                 anyhow!(
                     "No vault access here: PO_VAULT_TOKEN is set only for Project \
                      Orchestrator chat sessions (with auth enabled)."
                 )
-            })?
+            })?)
         } else {
             self.auth_token.as_deref()
         };
@@ -191,7 +212,7 @@ impl ToolTransport for RouterClient {
             .await
     }
     fn tool_profile(&self) -> ToolProfile {
-        tool_profile_from_token(self.auth_token.as_deref())
+        self.tool_profile
     }
 }
 

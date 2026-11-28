@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use super::http_client::{
-    extract_id, extract_optional_string, extract_string, extract_string_array, McpHttpClient,
+    extract_id, extract_optional_string, extract_string, extract_string_array,
 };
 use super::transport::ToolTransport;
 use crate::graph::models::profile_by_name;
@@ -6945,6 +6945,7 @@ mod update_body_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::http_client::McpHttpClient;
     use super::*;
     #[allow(unused_imports)]
     use serde_json::json;

@@ -5,6 +5,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+pub mod channel;
 pub mod formatter;
 pub mod handlers;
 pub mod http_client;
