@@ -1690,10 +1690,11 @@ fn listener_from(
     port: u16,
     auth_configured: bool,
 ) -> Option<std::sync::Arc<listener::ListenerControl>> {
-    options
-        .listen
-        .is_none()
-        .then(|| listener::ListenerControl::new(app, port).with_auth_state(auth_configured))
+    options.listen.is_none().then(|| {
+        let control = listener::ListenerControl::new(app, port);
+        control.with_auth_state(auth_configured);
+        control
+    })
 }
 
 async fn hold_without_listener() -> Result<()> {

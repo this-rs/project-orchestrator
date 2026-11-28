@@ -430,6 +430,8 @@ fn main() {
                 // therefore costs the exposure, and never the engine: before
                 // this, the bind happened first and its error was recorded as an
                 // engine failure, which took the local transport down with it.
+                // The mirror the window reads until the engine publishes; it
+                // drives nothing. The applied state comes from the file below.
                 link.set_http(ipc::HttpExposure {
                     enabled: desktop.http_enabled,
                     bind_addr: desktop.http_bind_addr.clone(),
@@ -516,8 +518,12 @@ fn main() {
                         // The engine can serve its router now: this is what makes
                         // "the person turned it on, so it starts" true after an
                         // installation too, without a restart.
-                        let exposure =
-                            tauri::async_runtime::block_on(link.apply_exposure(&desktop));
+                        // What the FILE says, re-read: a command may have
+                        // persisted a choice while the engine was still
+                        // starting, and the startup copy would undo it.
+                        let exposure = tauri::async_runtime::block_on(
+                            link.apply_persisted_exposure(&config_path),
+                        );
                         tracing::info!(
                             enabled = exposure.enabled,
                             listening = exposure.listening,
