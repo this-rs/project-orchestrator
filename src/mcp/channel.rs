@@ -1,418 +1,242 @@
 //! Private-channel transport between the packaged `mcp_server` stdio process and
 //! the engine, for the desktop native mode (no HTTP listener).
 //!
-//! The MCP transport (agent ↔ `mcp_server`) stays stdio. What changes is the
-//! BACKEND hop: instead of an HTTP loopback to the engine, the `mcp_server`
-//! process connects to a local IPC socket the engine serves, and forwards each
-//! tool request there. The engine dispatches it to its in-process axum router
-//! via `tower::ServiceExt::oneshot` — same handlers, same middleware (auth,
-//! tool profile, audit, quotas), and **no TCP listener**.
+//! ## Security model (why this is NOT a raw HTTP proxy)
+//! A Unix socket in a `0700` directory only excludes OTHER users: any process
+//! running as the same user (another agent's tool, a shell) could connect. So the
+//! peer is never handed a route+method+headers proxy. The channel carries the
+//! **MCP JSON-RPC protocol** (newline-delimited), and the ENGINE runs the real
+//! [`crate::mcp::server::McpServer`] / [`crate::mcp::handlers::ToolHandler`] over
+//! it. The peer can therefore only do what an MCP client can: `initialize`,
+//! `tools/list`, `tools/call` — never arbitrary REST.
 //!
-//! Wire format: length-prefixed (u32 big-endian) JSON frames.
-//! - request  = `{ method, path, headers, body? }`
-//! - response = `{ status, body? }`
+//! The first line of every connection is a handshake credential. The engine
+//! validates it (short-lived, session- and profile-bound) through the injected
+//! `validator` before serving; the derived [`ToolProfile`] is the session's gate.
+//! This holds in auth OFF too, where the bootstrap mints its own credential.
 //!
-//! ### Endpoint
-//! - **Unix** (macOS/Linux): a Unix-domain socket in a `0700` directory
-//!   (created by the engine, path passed to the child via `PO_MCP_CHANNEL`).
-//! - **Windows**: a local named pipe with explicit access — see the `[windows]`
-//!   notes in [`ChannelEndpoint`]; not compiled here (the proof runs on Unix).
+//! ## Bounds
+//! - frame: `MAX_LINE` bytes per JSON-RPC line (a longer line is refused);
+//! - connections: `MAX_CONNECTIONS` concurrent (`Semaphore`, overflow refused);
+//! - time: `HANDSHAKE_TIMEOUT` to present the credential, `IDLE_TIMEOUT` between
+//!   messages. A closed, idle or over-limit peer drops its connection (cleanup).
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::transport::ToolTransport;
-use crate::auth::tool_profile::{ToolProfile, READ_ONLY, TOOL_PROFILE_ENV};
+use crate::auth::tool_profile::{ToolProfile, TOOL_PROFILE_ENV};
+use crate::mcp::router_client::RouterClient;
+use crate::mcp::server::McpServer;
 use anyhow::{anyhow, Context, Result};
-use async_trait::async_trait;
-use axum::body::Body;
-use axum::http::{header, Method, StatusCode};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+#[allow(unused_imports)]
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 /// Env var naming the private channel the engine serves.
 pub const CHANNEL_ENV: &str = "PO_MCP_CHANNEL";
+/// Handshake credential (the session token; the engine names it `PO_AUTH_TOKEN`).
+pub const HANDSHAKE_TOKEN_ENV: &str = "PO_AUTH_TOKEN";
 
-/// One tool request, as framed on the private channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChannelRequest {
-    pub method: String,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<Value>,
-}
+/// Largest accepted JSON-RPC line, in bytes (a longer line refuses the peer).
+pub const MAX_LINE: usize = 1024 * 1024;
+/// Concurrent private-channel connections the engine will serve.
+pub const MAX_CONNECTIONS: usize = 16;
+/// Time the peer has to present its handshake credential.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Max silence between two JSON-RPC messages before the connection is dropped.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// One tool response, as framed on the private channel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChannelResponse {
-    pub status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<Value>,
-}
+// ── Bounded line reader (frame bound) ────────────────────────────────────────
 
-// ── Framing (generic over any AsyncRead/AsyncWrite: socket, pipe, in-memory) ──
-
-async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
-    w.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    w.write_all(bytes).await?;
-    w.flush().await
-}
-
-async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let n = u32::from_be_bytes(len) as usize;
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf).await?;
-    Ok(Some(buf))
-}
-
-// ── Request building shared by the client and the server ──────────────────────
-
-fn build_headers(
-    auth_token: Option<&str>,
-    session_id: Option<&str>,
-    if_match: Option<u64>,
-    has_body: bool,
-) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::new();
-    if let Some(t) = auth_token {
-        headers.insert(
-            header::AUTHORIZATION.as_str().to_string(),
-            format!("Bearer {t}"),
-        );
-    }
-    if let Some(sid) = session_id {
-        headers.insert("x-session-id".to_string(), sid.to_string());
-    }
-    if let Some(v) = if_match {
-        headers.insert(header::IF_MATCH.as_str().to_string(), format!("\"{v}\""));
-    }
-    if has_body {
-        headers.insert(
-            header::CONTENT_TYPE.as_str().to_string(),
-            "application/json".to_string(),
-        );
-    }
-    headers
-}
-
-/// Turn a [`ChannelResponse`] into the `Result<Value>` a transport returns,
-/// mirroring the HTTP client's success/error contract (204/empty → Null/success,
-/// non-2xx → error carrying the status and a body excerpt).
-fn response_to_value(method: &str, path: &str, resp: ChannelResponse) -> Result<Value> {
-    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    if status.is_success() {
-        if status == StatusCode::NO_CONTENT {
-            return Ok(Value::Null);
+/// Read one newline-terminated line, refusing a line longer than `max`.
+/// Returns `Ok(None)` on EOF at a line boundary.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
         }
-        return Ok(resp
-            .body
-            .unwrap_or_else(|| serde_json::json!({ "success": true })));
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        buf.extend_from_slice(available);
+        let n = available.len();
+        reader.consume(n);
+        if buf.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "json-rpc line exceeds the channel frame bound",
+            ));
+        }
     }
-    let text = resp
-        .body
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "<no body>".to_string());
-    let excerpt: String = text.chars().take(500).collect();
-    Err(anyhow!(
-        "{} {} returned {} — {}",
-        method,
-        path,
-        status.as_u16(),
-        excerpt
-    ))
 }
 
-// ── Client (used by the mcp_server binary) ────────────────────────────────────
+// ── Engine side: serve the real McpServer over the channel ────────────────────
 
-/// Transport that forwards tool calls to the engine over the private channel.
-#[cfg(unix)]
-pub struct ChannelClient {
-    endpoint: std::path::PathBuf,
-    auth_token: Option<String>,
-    session_id: Option<String>,
-    vault_token: Option<String>,
-    tool_profile: ToolProfile,
-    conn: tokio::sync::Mutex<Option<tokio::net::UnixStream>>,
+/// The engine's private-channel server. It owns the in-process router and the
+/// handshake validator; it never proxies arbitrary HTTP.
+pub struct ChannelServer {
+    router: axum::Router,
+    validator: Arc<dyn Fn(&str) -> Option<ToolProfile> + Send + Sync>,
 }
 
-#[cfg(unix)]
-impl ChannelClient {
-    /// Build from the session environment the engine injected (via `po_mcp_env`).
-    /// Returns `None` when `PO_MCP_CHANNEL` is unset (the HTTP path applies).
-    pub fn from_env() -> Option<Self> {
-        let endpoint = std::env::var_os(CHANNEL_ENV).map(std::path::PathBuf::from)?;
-        let auth_token = std::env::var("PO_AUTH_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let session_id = std::env::var("PO_SESSION_ID")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let vault_token = std::env::var("PO_VAULT_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
-        // Per-session profile: the engine injects it into THIS session's env
-        // (po_mcp_env), it is not the engine's global env. ReadOnly must win.
-        let tool_profile = match std::env::var(TOOL_PROFILE_ENV) {
-            Ok(v) if v == READ_ONLY => ToolProfile::ReadOnly,
-            _ => match auth_token.as_deref() {
-                Some(t) => ToolProfile::from_unverified_token(t),
-                None => ToolProfile::Full,
-            },
-        };
-        Some(Self {
-            endpoint,
-            auth_token,
-            session_id,
-            vault_token,
-            tool_profile,
-            conn: tokio::sync::Mutex::new(None),
-        })
-    }
-
-    /// Build a client for `endpoint` with the given session token and profile.
-    /// Used by embeds/tests that already know the profile; `from_env` is the
-    /// packaged-binary constructor.
+impl ChannelServer {
+    /// `validator(token) -> Some(profile)` accepts the handshake and yields the
+    /// session's tool profile; `None` refuses the connection. The bootstrap
+    /// supplies it (JWT verify in auth ON, a per-run credential in auth OFF).
     pub fn new(
-        endpoint: std::path::PathBuf,
-        auth_token: Option<String>,
-        tool_profile: ToolProfile,
+        router: axum::Router,
+        validator: impl Fn(&str) -> Option<ToolProfile> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            endpoint,
-            auth_token,
-            session_id: None,
-            vault_token: None,
-            tool_profile,
-            conn: tokio::sync::Mutex::new(None),
+            router,
+            validator: Arc::new(validator),
         }
     }
 
-    /// Bind the `X-Session-Id` header.
-    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
-        self.session_id = session_id;
-        self
-    }
-
-    /// Bind the vault token used by [`ToolTransport::vault_call`].
-    pub fn with_vault_token(mut self, vault_token: Option<String>) -> Self {
-        self.vault_token = vault_token;
-        self
-    }
-
-    async fn exchange(&self, req: ChannelRequest) -> Result<ChannelResponse> {
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            let stream = tokio::net::UnixStream::connect(&self.endpoint)
-                .await
-                .with_context(|| {
-                    format!("connect to private channel {}", self.endpoint.display())
-                })?;
-            *guard = Some(stream);
+    /// Accept-loop with a hard concurrency cap; overflow peers are refused.
+    #[cfg(unix)]
+    pub async fn serve(self, listener: tokio::net::UnixListener) -> Result<()> {
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        loop {
+            let (stream, _) = listener.accept().await.context("accept channel")?;
+            let permit = match permits.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    tracing::warn!("private channel at capacity; refusing a connection");
+                    drop(stream);
+                    continue;
+                }
+            };
+            let router = self.router.clone();
+            let validator = self.validator.clone();
+            tokio::spawn(async move {
+                let _permit = permit; // released when the connection ends
+                if let Err(e) = serve_connection(stream, router, validator).await {
+                    tracing::warn!("private channel connection ended: {e}");
+                }
+            });
         }
-        let stream = guard.as_mut().expect("connected above");
-        let bytes = serde_json::to_vec(&req).context("serialize channel request")?;
-        write_frame(stream, &bytes)
-            .await
-            .context("write channel frame")?;
-        let frame = read_frame(stream)
-            .await
-            .context("read channel frame")?
-            .ok_or_else(|| anyhow!("private channel closed before the response"))?;
-        let resp: ChannelResponse =
-            serde_json::from_slice(&frame).context("parse channel response")?;
-        Ok(resp)
-    }
-
-    async fn dispatch(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        if_match: Option<u64>,
-        vault: bool,
-    ) -> Result<Value> {
-        let token: Option<&str> = if vault {
-            Some(self.vault_token.as_deref().ok_or_else(|| {
-                anyhow!(
-                    "No vault access here: PO_VAULT_TOKEN is set only for Project \
-                     Orchestrator chat sessions (with auth enabled)."
-                )
-            })?)
-        } else {
-            self.auth_token.as_deref()
-        };
-        let req = ChannelRequest {
-            method: method.as_str().to_string(),
-            path: path.to_string(),
-            headers: build_headers(token, self.session_id.as_deref(), if_match, body.is_some()),
-            body,
-        };
-        let resp = self.exchange(req).await?;
-        response_to_value(method.as_str(), path, resp)
     }
 }
 
+/// Handshake, then run the real `McpServer` over the connection's JSON-RPC.
 #[cfg(unix)]
-#[async_trait]
-impl ToolTransport for ChannelClient {
-    async fn get(&self, path: &str) -> Result<Value> {
-        self.dispatch(Method::GET, path, None, None, false).await
-    }
-    async fn get_with_query(&self, path: &str, query: &[(String, String)]) -> Result<Value> {
-        let qs = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .finish();
-        let uri = if qs.is_empty() {
-            path.to_string()
-        } else {
-            format!("{path}?{qs}")
-        };
-        self.dispatch(Method::GET, &uri, None, None, false).await
-    }
-    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.dispatch(Method::POST, path, Some(body.clone()), None, false)
-            .await
-    }
-    async fn put(&self, path: &str, body: &Value) -> Result<Value> {
-        self.dispatch(Method::PUT, path, Some(body.clone()), None, false)
-            .await
-    }
-    async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
-        self.dispatch(Method::PATCH, path, Some(body.clone()), None, false)
-            .await
-    }
-    async fn delete(&self, path: &str) -> Result<Value> {
-        self.dispatch(Method::DELETE, path, None, None, false).await
-    }
-    async fn delete_with_body(&self, path: &str, body: &Value) -> Result<Value> {
-        self.dispatch(Method::DELETE, path, Some(body.clone()), None, false)
-            .await
-    }
-    async fn send_if_match(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<&Value>,
-        if_match: Option<u64>,
-    ) -> Result<Value> {
-        let m = Method::from_bytes(method.as_str().as_bytes()).expect("valid HTTP method");
-        self.dispatch(m, path, body.cloned(), if_match, false).await
-    }
-    async fn vault_call(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<&Value>,
-    ) -> Result<Value> {
-        let m = Method::from_bytes(method.as_str().as_bytes()).expect("valid HTTP method");
-        self.dispatch(m, path, body.cloned(), None, true).await
-    }
-    fn tool_profile(&self) -> ToolProfile {
-        self.tool_profile
-    }
-}
+async fn serve_connection(
+    stream: tokio::net::UnixStream,
+    router: axum::Router,
+    validator: Arc<dyn Fn(&str) -> Option<ToolProfile> + Send + Sync>,
+) -> Result<()> {
+    let (read_half, mut writer) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read_half);
 
-// ── Server (served by the engine, over its in-process router) ─────────────────
-
-/// Serve the engine's router over one accepted private-channel connection.
-///
-/// Each framed request becomes a synthetic `http::Request`, dispatched to the
-/// router via `oneshot` — so the SAME handlers and middleware run, with no TCP
-/// listener. Returns when the peer closes the connection.
-#[cfg(unix)]
-pub async fn serve_connection(stream: tokio::net::UnixStream, router: axum::Router) -> Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
-    while let Some(frame) = read_frame(&mut reader)
-        .await
-        .context("read channel frame")?
-    {
-        let req: ChannelRequest = match serde_json::from_slice(&frame) {
-            Ok(r) => r,
-            Err(e) => {
-                let resp = ChannelResponse {
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    body: Some(serde_json::json!({ "error": format!("bad frame: {e}") })),
-                };
-                let bytes = serde_json::to_vec(&resp)?;
-                write_frame(&mut writer, &bytes).await.ok();
-                continue;
+    // Handshake: a single bounded line carrying the credential.
+    let token =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_line_bounded(&mut reader, MAX_LINE))
+            .await
+        {
+            Ok(Ok(Some(line))) => line.trim().to_string(),
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                return Err(anyhow!("channel handshake missing or malformed"))
             }
         };
-        let resp = dispatch_to_router(router.clone(), req).await;
-        let bytes = serde_json::to_vec(&resp).context("serialize channel response")?;
-        write_frame(&mut writer, &bytes)
-            .await
-            .context("write channel frame")?;
+    let profile = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
+
+    // The engine runs the SAME McpServer/ToolHandler as the stdio binary, but
+    // its transport is the in-process router (no listener), scoped to the
+    // session's validated profile.
+    let transport = RouterClient::new(router, Some(token)).with_profile(profile);
+    let mut server = McpServer::new(transport);
+
+    loop {
+        let line = match tokio::time::timeout(
+            IDLE_TIMEOUT,
+            read_line_bounded(&mut reader, MAX_LINE),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => line,
+            _ => break, // EOF, idle timeout or frame error → drop the connection
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(resp) = server.handle_message(&line).await {
+            let json = serde_json::to_string(&resp).context("serialize json-rpc response")?;
+            writer
+                .write_all(json.as_bytes())
+                .await
+                .context("write channel response")?;
+            writer.write_all(b"\n").await.context("write frame end")?;
+            writer.flush().await.context("flush channel response")?;
+        }
     }
     Ok(())
 }
 
+// ── Client side: the packaged stdio binary relays MCP JSON-RPC ────────────────
+
+/// Relay process stdin/stdout ↔ the engine's JSON-RPC channel. The binary does
+/// NOT interpret tools: the engine runs the `McpServer`. The first line sent is
+/// the handshake credential.
 #[cfg(unix)]
-async fn dispatch_to_router(router: axum::Router, req: ChannelRequest) -> ChannelResponse {
-    let method = match Method::from_bytes(req.method.as_bytes()) {
-        Ok(m) => m,
-        Err(e) => {
-            return ChannelResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                body: Some(serde_json::json!({ "error": format!("bad method: {e}") })),
-            }
-        }
-    };
-    let mut builder = axum::http::Request::builder()
-        .method(method)
-        .uri(req.path.as_str());
-    for (k, v) in &req.headers {
-        builder = builder.header(k.as_str(), v.as_str());
-    }
-    let body = match req.body {
-        Some(v) => Body::from(serde_json::to_vec(&v).unwrap_or_default()),
-        None => Body::empty(),
-    };
-    let http_req = match builder.body(body) {
-        Ok(r) => r,
-        Err(e) => {
-            return ChannelResponse {
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                body: Some(serde_json::json!({ "error": format!("bad request: {e}") })),
-            }
-        }
-    };
-    use tower::ServiceExt;
-    let resp = match router.oneshot(http_req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return ChannelResponse {
-                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                body: Some(serde_json::json!({ "error": format!("dispatch failed: {e}") })),
-            }
-        }
-    };
-    let status = resp.status().as_u16();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+pub async fn relay(endpoint: PathBuf, token: String) -> Result<()> {
+    let stream = tokio::net::UnixStream::connect(&endpoint)
         .await
-        .unwrap_or_default();
-    let body = if bytes.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(&bytes).ok()
+        .with_context(|| format!("connect to private channel {}", endpoint.display()))?;
+    let (read_half, mut chan_w) = stream.into_split();
+    chan_w
+        .write_all(format!("{token}\n").as_bytes())
+        .await
+        .context("write channel handshake")?;
+    chan_w.flush().await.context("flush channel handshake")?;
+
+    let mut chan_r = tokio::io::BufReader::new(read_half);
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+
+    // Two directions, run together; the first to close ends the relay.
+    let to_channel = async {
+        while let Some(line) = read_line_bounded(&mut stdin, MAX_LINE).await? {
+            chan_w.write_all(line.as_bytes()).await?;
+            chan_w.write_all(b"\n").await?;
+            chan_w.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
     };
-    ChannelResponse { status, body }
+    let to_stdout = async {
+        while let Some(line) = read_line_bounded(&mut chan_r, MAX_LINE).await? {
+            stdout.write_all(line.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::select! {
+        r = to_channel => r,
+        r = to_stdout => r,
+    }
+    .context("channel relay failed")?;
+    Ok(())
 }
 
-// ── Engine-side helpers (bootstrap wiring) ───────────────────────────────────
+// ── Engine-side endpoint helpers (bootstrap wiring) ──────────────────────────
 
-/// Prepare a `0700` directory and return the socket path inside it (Unix).
+/// Prepare a `0700` directory and return the socket path inside it.
 #[cfg(unix)]
-pub fn prepare_endpoint(dir: &std::path::Path) -> Result<std::path::PathBuf> {
+pub fn prepare_endpoint(dir: &std::path::Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).context("create channel dir")?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -422,33 +246,19 @@ pub fn prepare_endpoint(dir: &std::path::Path) -> Result<std::path::PathBuf> {
     Ok(sock)
 }
 
-/// Bind the private-channel Unix listener.
+/// Bind the private-channel listener.
 #[cfg(unix)]
 pub fn bind(sock: &std::path::Path) -> Result<tokio::net::UnixListener> {
     tokio::net::UnixListener::bind(sock).context("bind private channel socket")
 }
 
-/// Serve the engine's router over the private channel (accept loop).
-#[cfg(unix)]
-pub async fn serve(listener: tokio::net::UnixListener, router: axum::Router) -> Result<()> {
-    loop {
-        let (stream, _) = listener.accept().await.context("accept channel")?;
-        let router = router.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_connection(stream, router).await {
-                tracing::warn!("private channel connection ended: {e}");
-            }
-        });
-    }
-}
-
 /// The common MCP env a child `mcp_server` needs to reach the engine over the
 /// private channel — shared by Claude and Nexus wiring. Sets `PO_MCP_CHANNEL`
-/// (never `PO_SERVER_URL`: no HTTP fallback in OFF) plus the per-session token,
-/// id, vault token and tool profile.
+/// and the handshake token (never `PO_SERVER_URL`: no HTTP fallback in OFF),
+/// plus session, vault token and the per-session tool profile.
 pub fn po_mcp_env(
     channel_path: &std::path::Path,
-    auth_token: Option<&str>,
+    handshake_token: &str,
     session_id: Option<&str>,
     vault_token: Option<&str>,
     tool_profile: Option<&str>,
@@ -458,9 +268,7 @@ pub fn po_mcp_env(
         CHANNEL_ENV.to_string(),
         channel_path.to_string_lossy().into_owned(),
     );
-    if let Some(t) = auth_token.filter(|s| !s.is_empty()) {
-        env.insert("PO_AUTH_TOKEN".to_string(), t.to_string());
-    }
+    env.insert(HANDSHAKE_TOKEN_ENV.to_string(), handshake_token.to_string());
     if let Some(s) = session_id.filter(|s| !s.is_empty()) {
         env.insert("PO_SESSION_ID".to_string(), s.to_string());
     }
@@ -473,103 +281,132 @@ pub fn po_mcp_env(
     env
 }
 
+/// Read the channel endpoint and handshake token from the child's env.
+#[cfg(unix)]
+pub fn endpoint_from_env() -> Option<(PathBuf, String)> {
+    let endpoint = std::env::var_os(CHANNEL_ENV).map(PathBuf::from)?;
+    let token = std::env::var(HANDSHAKE_TOKEN_ENV).unwrap_or_default();
+    Some((endpoint, token))
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::neo4j::mock::MockGraphStore;
+    use crate::test_helpers::{router_with_auth, test_bearer_token};
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// Framing round-trips across an in-memory duplex — the transport beneath the
-    /// socket, proven independent of any listener.
-    #[tokio::test]
-    async fn framing_round_trips_over_a_duplex() {
-        let (mut a, mut b) = tokio::io::duplex(4096);
-        let req = ChannelRequest {
-            method: "GET".to_string(),
-            path: "/api/projects".to_string(),
-            headers: build_headers(Some("tok"), Some("sid"), Some(3), false),
-            body: None,
-        };
-        let bytes = serde_json::to_vec(&req).unwrap();
-        write_frame(&mut a, &bytes).await.unwrap();
-        let frame = read_frame(&mut b).await.unwrap().expect("a frame");
-        let got: ChannelRequest = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(got.method, "GET");
-        assert_eq!(got.path, "/api/projects");
-        assert_eq!(
-            got.headers.get("authorization").map(String::as_str),
-            Some("Bearer tok")
-        );
-        assert_eq!(
-            got.headers.get("if-match").map(String::as_str),
-            Some("\"3\"")
-        );
+    async fn roundtrip<R, W>(r: &mut R, w: &mut W, msg: &str) -> Value
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        w.write_all(msg.as_bytes()).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
     }
 
-    /// Full path over a real Unix socket: ChannelClient -> ChannelServer ->
-    /// authenticated router -> handler, with NO TCP listener anywhere.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn client_reaches_the_authenticated_router_over_a_socket() {
-        use crate::neo4j::mock::MockGraphStore;
-        use crate::test_helpers::{router_with_auth, test_bearer_token};
-        use std::sync::Arc;
-
+    async fn spawn_engine(profile: ToolProfile) -> (PathBuf, String) {
         let dir = tempfile::tempdir().unwrap();
-        let sock = prepare_endpoint(dir.path()).unwrap();
+        let keep = dir.path().to_path_buf();
+        std::mem::forget(dir); // keep the 0700 dir alive for the test
+        let sock = prepare_endpoint(&keep).unwrap();
         let listener = bind(&sock).unwrap();
         let router = router_with_auth(Arc::new(MockGraphStore::new())).await;
-        tokio::spawn(serve(listener, router));
-
         let token = test_bearer_token()
             .strip_prefix("Bearer ")
             .unwrap()
             .to_string();
-
-        // Authenticated: a real tool call resolves through the router, socket-only.
-        let authed = ChannelClient::new(sock.clone(), Some(token.clone()), ToolProfile::Full);
-        let value = authed.get("/api/projects").await.expect("channel GET");
-        assert_eq!(value["total"], 0);
-
-        // Scope preserved: no token over the same channel is refused (401).
-        let anon = ChannelClient::new(sock, None, ToolProfile::Full);
-        let err = anon.get("/api/projects").await.unwrap_err();
-        assert!(err.to_string().contains("401"), "expected 401, got: {err}");
+        let expect = token.clone();
+        let server = ChannelServer::new(router, move |t: &str| (t == expect).then_some(profile));
+        tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        (sock, token)
     }
 
-    /// 204 and empty-body responses keep the HTTP client's contract.
-    #[test]
-    fn response_to_value_matches_http_contract() {
-        assert_eq!(
-            response_to_value(
-                "GET",
-                "/x",
-                ChannelResponse {
-                    status: 204,
-                    body: None
-                }
-            )
-            .unwrap(),
-            Value::Null
-        );
-        assert!(response_to_value(
-            "POST",
-            "/x",
-            ChannelResponse {
-                status: 401,
-                body: Some(serde_json::json!({"error":"no"}))
-            }
+    async fn handshake(
+        sock: &std::path::Path,
+        token: &str,
+    ) -> (
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+    ) {
+        let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        w.write_all(format!("{token}\n").as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        (BufReader::new(r), w)
+    }
+
+    #[tokio::test]
+    async fn engine_serves_the_mcp_server_over_the_channel() {
+        let (sock, token) = spawn_engine(ToolProfile::Full).await;
+        let (mut reader, mut w) = handshake(&sock, &token).await;
+        let init = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
+        assert_eq!(init["result"]["serverInfo"]["name"], "project-orchestrator");
+        let list = roundtrip(
+            &mut reader,
+            &mut w,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         )
-        .is_err());
-        assert_eq!(
-            response_to_value(
-                "GET",
-                "/x",
-                ChannelResponse {
-                    status: 200,
-                    body: Some(serde_json::json!({"n":1}))
-                }
-            )
-            .unwrap(),
-            serde_json::json!({"n":1})
+        .await;
+        assert!(list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "project"));
+        let got = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project","arguments":{"action":"list"}}}"#).await;
+        let text = got["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("\"total\"") || text.contains("projects"),
+            "read reached the engine: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn readonly_profile_refuses_a_write_over_the_channel() {
+        let (sock, token) = spawn_engine(ToolProfile::ReadOnly).await;
+        let (mut reader, mut w) = handshake(&sock, &token).await;
+        let _ = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
+        let refused = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project","arguments":{"action":"create","name":"x"}}}"#).await;
+        let text = refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            text.contains("tool_not_in_profile"),
+            "read-only must refuse a write: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_handshake_is_refused() {
+        let (sock, _t) = spawn_engine(ToolProfile::Full).await;
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        w.write_all(b"wrong-token\n").await.unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert_eq!(n, 0, "engine must close on a bad handshake, got {line:?}");
+    }
+
+    #[tokio::test]
+    async fn framing_refuses_oversize_lines() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let writer = async {
+            let _ = a.write_all(&vec![b'x'; MAX_LINE + 16]).await;
+        };
+        let reader = async { read_line_bounded(&mut b, MAX_LINE).await };
+        let (_, r) = tokio::join!(writer, reader);
+        assert!(r.is_err());
     }
 }

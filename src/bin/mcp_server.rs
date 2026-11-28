@@ -37,32 +37,9 @@
 use project_orchestrator::neo4j::traits::*;
 
 use anyhow::Result;
-#[cfg(unix)]
-use project_orchestrator::mcp::ChannelClient;
 use project_orchestrator::mcp::{McpHttpClient, McpServer};
 use tracing::{error, info};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-
-/// Choose the backend hop: the private channel (native desktop, no HTTP) when
-/// the engine injected one, else the explicit HTTP opt-in. There is **no** HTTP
-/// fallback when neither is set: a desktop OFF install has a channel and nothing
-/// else, and a standalone server sets `PO_SERVER_URL` on purpose.
-fn build_server() -> Result<McpServer> {
-    #[cfg(unix)]
-    if let Some(client) = ChannelClient::from_env() {
-        info!("MCP server in native mode (private channel, no HTTP)");
-        return Ok(McpServer::new(client));
-    }
-    if let Some(http_client) = McpHttpClient::from_env() {
-        info!("MCP server in HTTP mode (PO_SERVER_URL)");
-        return Ok(McpServer::new(http_client));
-    }
-    anyhow::bail!(
-        "Neither PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
-         A desktop install exposes a private channel; a standalone server sets PO_SERVER_URL. \
-         There is no HTTP fallback in desktop OFF mode."
-    )
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -75,8 +52,28 @@ async fn main() -> Result<()> {
         .with(EnvFilter::from_default_env().add_directive("project_orchestrator=info".parse()?))
         .init();
 
-    let mut server = build_server()?;
+    // Native mode: relay MCP JSON-RPC between stdio and the engine's private
+    // channel. The ENGINE runs the McpServer/ToolHandler (it enforces the tool
+    // profile and reaches its in-process router); this process interprets nothing.
+    #[cfg(unix)]
+    if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
+        info!("MCP server in native relay mode (private channel, no HTTP)");
+        project_orchestrator::mcp::channel::relay(endpoint, token).await?;
+        return Ok(());
+    }
 
+    // HTTP mode is the explicit opt-in (standalone / server enabled). No HTTP
+    // fallback when neither variable is set: a desktop OFF install has a channel.
+    let http_client = match McpHttpClient::from_env() {
+        Some(client) => client,
+        None => anyhow::bail!(
+            "Neither PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
+             A desktop install exposes a private channel; a standalone server sets PO_SERVER_URL. \
+             There is no HTTP fallback in desktop OFF mode."
+        ),
+    };
+    info!("MCP server in HTTP mode (PO_SERVER_URL)");
+    let mut server = McpServer::new(http_client);
     if let Err(e) = server.run().await {
         error!("MCP server error: {}", e);
         return Err(e);

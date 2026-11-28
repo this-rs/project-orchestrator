@@ -6945,8 +6945,8 @@ mod update_body_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::http_client::McpHttpClient;
     use super::*;
+    use crate::mcp::http_client::McpHttpClient;
     #[allow(unused_imports)]
     use serde_json::json;
 

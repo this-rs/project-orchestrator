@@ -76,7 +76,7 @@ impl McpServer {
     }
 
     /// Handle a single JSON-RPC message
-    async fn handle_message(&mut self, message: &str) -> Option<JsonRpcResponse> {
+    pub(crate) async fn handle_message(&mut self, message: &str) -> Option<JsonRpcResponse> {
         // Parse the request
         let request: JsonRpcRequest = match serde_json::from_str(message) {
             Ok(r) => r,
