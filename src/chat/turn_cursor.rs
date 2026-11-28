@@ -114,8 +114,7 @@ impl TurnCursor {
     /// Prend la prochaine notification à remettre ; elle passe en vol.
     pub fn take(&mut self) -> Option<TurnEnd> {
         let next = self.pending.pop_front()?;
-        self.in_flight
-            .insert((next.session_id.clone(), next.seq));
+        self.in_flight.insert((next.session_id.clone(), next.seq));
         Some(next)
     }
 
@@ -203,7 +202,13 @@ mod tests {
     fn une_fin_de_tour_n_est_remise_qu_une_fois() {
         let mut c = cursor_with(&["s1"]);
         assert_eq!(c.observe(&frame("s1", 1, "result")), Observed::Queued);
-        assert_eq!(c.take(), Some(TurnEnd { session_id: "s1".into(), seq: 1 }));
+        assert_eq!(
+            c.take(),
+            Some(TurnEnd {
+                session_id: "s1".into(),
+                seq: 1
+            })
+        );
         assert!(c.ack("s1", 1));
         assert_eq!(c.observe(&frame("s1", 1, "result")), Observed::Duplicate);
         assert_eq!(c.take(), None);
@@ -254,7 +259,13 @@ mod tests {
         c.observe(&frame("s1", 4, "result"));
         c.take(); // 4 en vol, pas acquitté : la connexion tombe
         c.reconnect();
-        assert_eq!(c.take(), Some(TurnEnd { session_id: "s1".into(), seq: 4 }));
+        assert_eq!(
+            c.take(),
+            Some(TurnEnd {
+                session_id: "s1".into(),
+                seq: 4
+            })
+        );
         assert!(c.ack("s1", 4));
         // Le rejeu renvoie 4 à nouveau : ignoré.
         assert_eq!(c.observe(&frame("s1", 4, "result")), Observed::Duplicate);
@@ -293,8 +304,14 @@ mod tests {
         assert_eq!(c.take(), None);
         assert_eq!(c.cursor("b59"), 0);
         // Hors périmètre et autres types : aucun signal.
-        assert_eq!(c.observe(&frame("autre", 0, "result")), Observed::OutOfScope);
-        assert_eq!(c.observe(&frame("b59", 0, "tool_result")), Observed::Ignored);
+        assert_eq!(
+            c.observe(&frame("autre", 0, "result")),
+            Observed::OutOfScope
+        );
+        assert_eq!(
+            c.observe(&frame("b59", 0, "tool_result")),
+            Observed::Ignored
+        );
     }
 
     #[test]
@@ -304,12 +321,21 @@ mod tests {
         assert_eq!(c.observe(&frame("b59", 0, "result")), Observed::Signal);
         // 2. Relecture MCP : le seq durable 1475 est retenu, remis puis acquitté.
         assert_eq!(c.observe(&frame("b59", 1475, "result")), Observed::Queued);
-        assert_eq!(c.take(), Some(TurnEnd { session_id: "b59".into(), seq: 1475 }));
+        assert_eq!(
+            c.take(),
+            Some(TurnEnd {
+                session_id: "b59".into(),
+                seq: 1475
+            })
+        );
         assert!(c.ack("b59", 1475));
         assert_eq!(c.cursor("b59"), 1475);
         // 3. Un nouveau signal live ne redéclenche pas le durable déjà acquitté.
         assert_eq!(c.observe(&frame("b59", 0, "result")), Observed::Signal);
-        assert_eq!(c.observe(&frame("b59", 1475, "result")), Observed::Duplicate);
+        assert_eq!(
+            c.observe(&frame("b59", 1475, "result")),
+            Observed::Duplicate
+        );
         assert_eq!(c.take(), None);
     }
 
