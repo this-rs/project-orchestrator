@@ -6367,6 +6367,8 @@ dependencies = [
  "glob",
  "hex",
  "hmac 0.13.0",
+ "hyper",
+ "hyper-util",
  "indexmap 2.14.2",
  "jsonwebtoken 12.0.0",
  "libc",

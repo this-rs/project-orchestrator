@@ -31,6 +31,10 @@ pub mod heartbeat;
 pub mod homeostasis;
 pub mod identity;
 pub mod ingress;
+// The WebSocket half of the no-listener transport (the request/response half is
+// `inprocess`): the engine's own handlers, reached through `hyper`'s upgrade
+// mechanism over a `tokio::io::duplex` pair, with no socket bound.
+pub mod inprocess_ws;
 pub mod lifecycle;
 pub mod logging;
 pub mod mcp;
