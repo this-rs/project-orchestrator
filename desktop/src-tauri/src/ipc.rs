@@ -113,6 +113,15 @@ impl EngineLink {
         self.publish.borrow().is_some()
     }
 
+    /// Tells when the engine publishes its router.
+    ///
+    /// Publication is independent of the splash screen: the splash may proceed
+    /// or time out before the engine is up, so nothing that matters may live in
+    /// that loop.
+    pub fn subscribe_published(&self) -> watch::Receiver<Option<EngineRouter>> {
+        self.publish.subscribe()
+    }
+
     /// The router, once the engine published it.
     pub fn published_router(&self) -> Option<EngineRouter> {
         self.publish.borrow().as_ref().cloned()
@@ -315,7 +324,7 @@ pub fn is_local_app_origin(url: &url::Url) -> bool {
     }
 }
 
-fn check_origin(webview: &tauri::Webview) -> Result<(), IpcError> {
+pub(crate) fn check_origin(webview: &tauri::Webview) -> Result<(), IpcError> {
     match webview.url() {
         Ok(url) if webview.label() == "main" && is_local_app_origin(&url) => Ok(()),
         Ok(url) => {

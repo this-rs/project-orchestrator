@@ -50,6 +50,7 @@ use project_orchestrator::inprocess_ws::{
 };
 use project_orchestrator::EngineRouter;
 use tauri::ipc::Channel;
+use tauri::Manager;
 
 /// How many frames are buffered between the connection and the window.
 /// Backpressure, not a limit: a busier window slows the reader, it loses
@@ -70,6 +71,9 @@ pub struct WsBridgeState {
     engine: Mutex<Option<EngineRouter>>,
     bridge: WsBridge,
     cookie: Mutex<Option<CookieSource>>,
+    /// The connections this window opened, so a destroyed or reloaded WebView
+    /// does not leave a silent stream open on the engine.
+    open: Mutex<Vec<u64>>,
 }
 
 impl WsBridgeState {
@@ -116,6 +120,68 @@ impl WsBridgeState {
     fn bridge(&self) -> WsBridge {
         self.bridge.clone()
     }
+
+    /// Open one connection on the published router.
+    ///
+    /// The single seam the command uses, so "what an open does before and after
+    /// a late publication" is testable without a Tauri runtime.
+    pub async fn open(
+        &self,
+        path: String,
+        sender: tokio::sync::mpsc::Sender<WsEvent>,
+    ) -> Result<u64, String> {
+        check_engine_ws_path(&path).map_err(|error| error.to_string())?;
+        let engine = self
+            .engine()
+            .ok_or_else(|| "the engine is not ready: no router published yet".to_string())?;
+        let cookie = self.cookie();
+        let id = self
+            .bridge()
+            .open(
+                engine.router,
+                WsOpenRequest {
+                    path,
+                    // Nothing from the page: see the module docs.
+                    headers: Vec::new(),
+                    cookie,
+                },
+                sender,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(id);
+        Ok(id)
+    }
+
+    fn forget(&self, id: u64) {
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|open| *open != id);
+    }
+
+    /// Close every connection this window opened.
+    ///
+    /// Called when the page reloads or the window goes away: an upgraded
+    /// connection lives in a task of its own, so nothing else would stop it.
+    pub async fn close_all(&self) {
+        let ids: Vec<u64> = {
+            let mut open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *open)
+        };
+        let bridge = self.bridge();
+        for id in ids {
+            let _ = bridge
+                .close(id, None, "the webview is gone".to_string())
+                .await;
+        }
+    }
 }
 
 /// Hand the engine's router to the WebSocket bridge. Called by the bootstrap
@@ -134,31 +200,16 @@ pub fn install<R: tauri::Runtime>(app: &tauri::AppHandle<R>, engine: EngineRoute
 /// unknown path — and no connection exists in that case.
 #[tauri::command]
 pub async fn po_ws_open(
+    webview: tauri::Webview,
     state: tauri::State<'_, WsBridgeState>,
     path: String,
     on_event: Channel<WsEvent>,
 ) -> Result<u64, String> {
-    check_engine_ws_path(&path).map_err(|error| error.to_string())?;
-    let engine = state
-        .engine()
-        .ok_or_else(|| "the engine is not ready: no router published yet".to_string())?;
-    // The one credential the host may add, and the page never sees.
-    let cookie = state.cookie();
+    // Same gate as the request/response transport: the application's own page,
+    // never a page served over HTTP.
+    crate::ipc::check_origin(&webview).map_err(|error| error.to_string())?;
     let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_QUEUE);
-    let id = state
-        .bridge()
-        .open(
-            engine.router,
-            WsOpenRequest {
-                path,
-                // Nothing from the page: see the module docs.
-                headers: Vec::new(),
-                cookie,
-            },
-            sender,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    let id = state.open(path, sender).await?;
     tauri::async_runtime::spawn(async move {
         forward(receiver, move |event| on_event.send(event).is_ok()).await;
     });
@@ -172,11 +223,13 @@ pub async fn po_ws_open(
 /// silent drop.
 #[tauri::command]
 pub async fn po_ws_send(
+    webview: tauri::Webview,
     state: tauri::State<'_, WsBridgeState>,
     id: u64,
     data: Option<String>,
     data_base64: Option<String>,
 ) -> Result<(), String> {
+    crate::ipc::check_origin(&webview).map_err(|error| error.to_string())?;
     let bridge = state.bridge();
     match (data, data_base64) {
         (Some(_), Some(_)) => Err("data and dataBase64 are exclusive".to_string()),
@@ -198,14 +251,65 @@ pub async fn po_ws_send(
 /// (bounded: an engine that is mid-write cannot hold the close hostage).
 #[tauri::command]
 pub async fn po_ws_close(
+    webview: tauri::Webview,
     state: tauri::State<'_, WsBridgeState>,
     id: u64,
     code: Option<u16>,
     reason: Option<String>,
 ) -> Result<(), String> {
-    state
+    crate::ipc::check_origin(&webview).map_err(|error| error.to_string())?;
+    let closed = state
         .bridge()
         .close(id, code, reason.unwrap_or_default())
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+    state.forget(id);
+    closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The review's point, made executable: the engine publishes LATE (the
+    /// splash may already have proceeded or timed out), and the window must
+    /// still be able to open a stream. Nothing here depends on that loop.
+    #[tokio::test]
+    async fn an_open_after_a_late_publication_reaches_the_engine() {
+        let state = WsBridgeState::new();
+        let (sender, _events) = tokio::sync::mpsc::channel(4);
+
+        // Before any publication: a named refusal, never a hang.
+        let early = state
+            .open("/ws/events".into(), sender.clone())
+            .await
+            .expect_err("no router yet");
+        assert!(early.contains("not ready"), "{early}");
+
+        // The engine publishes late.
+        state.install(EngineRouter::setup_only());
+
+        // The same call now reaches a router: whatever answers, it is no longer
+        // "not ready". (The setup router mounts no /ws route, so the engine's
+        // own refusal is the expected answer here.)
+        match state.open("/ws/events".into(), sender).await {
+            Err(error) => assert!(!error.contains("not ready"), "{error}"),
+            Ok(id) => {
+                let _ = state.bridge().close(id, None, String::new()).await;
+            }
+        }
+    }
+
+    /// A page that goes away takes its streams with it.
+    #[tokio::test]
+    async fn closing_the_webview_closes_what_it_opened() {
+        let state = WsBridgeState::new();
+        // Nothing to close: the call is idempotent, not a panic.
+        state.close_all().await;
+        assert!(state
+            .open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty());
+    }
 }

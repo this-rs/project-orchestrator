@@ -321,6 +321,17 @@ fn main() {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("Project Orchestrator")
+            .on_page_load(|webview, payload| {
+                // A reload replaces the page: the sockets it opened belong to
+                // the page that is gone. Closing them here is what keeps a
+                // silent chat stream from surviving its window.
+                if payload.event() == tauri::webview::PageLoadEvent::Started {
+                    let app = webview.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        app.state::<ws_bridge::WsBridgeState>().close_all().await;
+                    });
+                }
+            })
             .inner_size(1280.0, 800.0)
             .min_inner_size(900.0, 600.0)
             .resizable(true)
@@ -488,6 +499,50 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
 
+                // Publication is the only milestone that matters, and it does
+                // not belong to the splash: "Continue anyway" and the timeout
+                // both leave the loop below WITHOUT the router, and everything
+                // installed there was silently skipped. This task waits on the
+                // publication itself.
+                {
+                    let app = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let link = app.state::<ipc::EngineLink>();
+                        let mut published = link.subscribe_published();
+                        if published.wait_for(Option::is_some).await.is_err() {
+                            return;
+                        }
+                        if let Some(router) = link.published_router() {
+                            // The WebSocket half of the same transport: the
+                            // engine's own /ws handlers, reached over a duplex
+                            // pair. The credential is the host's jar, never the
+                            // page's.
+                            ws_bridge::install(&app, router);
+                            let cookie_app = app.clone();
+                            app.state::<ws_bridge::WsBridgeState>()
+                                .set_cookie_source(std::sync::Arc::new(move || {
+                                    cookie_app
+                                        .state::<ipc::EngineLink>()
+                                        .cookie_header()
+                                }));
+                        }
+                        // What the FILE says, re-read: a command may have
+                        // persisted a choice while the engine was still
+                        // starting, and the startup copy would undo it.
+                        let exposure = link
+                            .apply_persisted_exposure(&setup::config_path())
+                            .await;
+                        tracing::info!(
+                            enabled = exposure.enabled,
+                            listening = exposure.listening,
+                            addr = %exposure.bind_addr,
+                            port = exposure.port,
+                            error = ?exposure.error,
+                            "HTTP exposure applied"
+                        );
+                    });
+                }
+
                 // Wait until the engine publishes its router (ready to serve).
                 tracing::info!(
                     "Waiting for the engine (configured: {}, infra: {}, http: {:?})...",
@@ -520,38 +575,6 @@ fn main() {
                     // Published = the router is built (services may still be
                     // connecting: the splash's health loop handles readiness).
                     if link.is_published() {
-                        // The engine can serve its router now: this is what makes
-                        // "the person turned it on, so it starts" true after an
-                        // installation too, without a restart.
-                        // What the FILE says, re-read: a command may have
-                        // persisted a choice while the engine was still
-                        // starting, and the startup copy would undo it.
-                        let exposure = tauri::async_runtime::block_on(
-                            link.apply_persisted_exposure(&config_path),
-                        );
-                        tracing::info!(
-                            enabled = exposure.enabled,
-                            listening = exposure.listening,
-                            addr = %exposure.bind_addr,
-                            port = exposure.port,
-                            error = ?exposure.error,
-                            "HTTP exposure applied"
-                        );
-                        // The WebSocket half of the same transport: the
-                        // engine's own /ws handlers, reached over a duplex
-                        // pair. The credential is the host's jar, never the
-                        // page's.
-                        if let Some(router) = link.published_router() {
-                            ws_bridge::install(&handle, router);
-                            let cookie_app = handle.clone();
-                            handle
-                                .state::<ws_bridge::WsBridgeState>()
-                                .set_cookie_source(std::sync::Arc::new(move || {
-                                    cookie_app
-                                        .state::<ipc::EngineLink>()
-                                        .cookie_header()
-                                }));
-                        }
                         tracing::info!("Engine ready in {:?}", start.elapsed());
                         break;
                     }
@@ -604,6 +627,20 @@ fn main() {
         {
             if !has_visible_windows {
                 tray::show_main_window(_app);
+            }
+        }
+
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } = &event
+        {
+            if label == "main" {
+                let app = _app.clone();
+                let state = app.state::<ws_bridge::WsBridgeState>();
+                // Nothing may outlive the window that opened it.
+                tauri::async_runtime::block_on(state.close_all());
             }
         }
 
