@@ -405,7 +405,8 @@ mod tests {
 
     #[tokio::test]
     async fn framing_refuses_oversize_lines() {
-        let (mut a, mut b) = tokio::io::duplex(64);
+        let (mut a, b) = tokio::io::duplex(64);
+        let mut b = BufReader::new(b);
         let writer = async {
             let _ = a.write_all(&vec![b'x'; MAX_LINE + 16]).await;
         };
