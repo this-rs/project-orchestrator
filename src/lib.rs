@@ -1741,7 +1741,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         Some(ip) => {
             let addr = SocketAddr::new(ip, config.server_port);
             (
-                Some(bind_engine_listener(&boot, addr, config.server_port).await?),
+                Some(bind_engine_listener(boot, addr, config.server_port).await?),
                 Some(addr),
             )
         }
