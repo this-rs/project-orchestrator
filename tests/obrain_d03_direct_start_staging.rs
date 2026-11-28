@@ -83,8 +83,14 @@ async fn direct_start_refuses_unfinished_staging_then_reopens_once_gone() {
         Ok(_) => panic!("a target with an unfinished staging must not be served"),
         Err(e) => format!("{e:#}"),
     };
-    assert!(err.contains("publication inachevée"), "named refusal: {err}");
-    assert!(err.contains(&staging.display().to_string()), "names the trace: {err}");
+    assert!(
+        err.contains("publication inachevée"),
+        "named refusal: {err}"
+    );
+    assert!(
+        err.contains(&staging.display().to_string()),
+        "names the trace: {err}"
+    );
     assert_eq!(snapshot(&parent), before, "the refusal mutated disk");
 
     // Unfinished publication #2: only the pending witness.
@@ -95,7 +101,10 @@ async fn direct_start_refuses_unfinished_staging_then_reopens_once_gone() {
         Ok(_) => panic!("a target with a pending witness must not be served"),
         Err(e) => format!("{e:#}"),
     };
-    assert!(err.contains("publication inachevée"), "named refusal: {err}");
+    assert!(
+        err.contains("publication inachevée"),
+        "named refusal: {err}"
+    );
     assert_eq!(snapshot(&parent), before, "the refusal mutated disk");
 
     // Reopening: no trace left -> served as before.
