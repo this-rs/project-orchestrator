@@ -1,6 +1,12 @@
-//! C03: the synthetic witness through the public API of the pure converter. No store, no data.
+//! C03: the synthetic witness, and the module's own tests, through the SAME source file.
+//!
+//! The module is not declared in `src/storage/mod.rs` (that junction belongs to D03): this test
+//! compiles `conversion_cognitive.rs` itself, so its unit tests run here. No store, no data.
 
-use project_orchestrator::storage::conversion_cognitive::{inventorier, Disposition, EntreeSource};
+#[path = "../src/storage/conversion_cognitive.rs"]
+mod conversion_cognitive;
+
+use conversion_cognitive::{inventorier, Disposition, EntreeSource};
 
 fn temoin() -> Vec<EntreeSource> {
     serde_json::from_str(include_str!(
@@ -9,13 +15,22 @@ fn temoin() -> Vec<EntreeSource> {
     .unwrap()
 }
 
+fn compte(m: &conversion_cognitive::Manifeste, d: &str, t: &str) -> u64 {
+    let k = serde_json::to_string(&(
+        d,
+        t,
+        serde_json::json!({"workspace":"ws-synth","projet":"proj-synth"}),
+    ))
+    .unwrap();
+    m.comptes.get(&k).copied().unwrap_or(0)
+}
+
 #[test]
 fn witness_counts_by_disposition_type_and_scope() {
     let m = inventorier(&temoin()).unwrap();
-    let c = &m.comptes;
-    assert_eq!(c["importer_fidele/synapse/ws-synth/proj-synth"], 1);
-    assert_eq!(c["reconstruire_derive/note_energy/ws-synth/proj-synth"], 1);
-    assert_eq!(c["conserver_lecture_seule/synapse/ws-synth/proj-synth"], 1);
+    assert_eq!(compte(&m, "importer_fidele", "synapse"), 1);
+    assert_eq!(compte(&m, "reconstruire_derive", "note_energy"), 1);
+    assert_eq!(compte(&m, "conserver_lecture_seule", "synapse"), 1);
     assert_eq!(m.lignes.len(), 3);
     assert!(m.lignes.iter().all(|l| !l.promotion_native));
     assert!(m

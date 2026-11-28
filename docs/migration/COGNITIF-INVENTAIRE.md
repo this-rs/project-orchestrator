@@ -1,6 +1,6 @@
 # Inventaire cognitif PO — manifeste de conversion (lot C03)
 
-Version des règles : **c03-regles-v1**. Schéma du manifeste : 1. Source lue : `po@4a2e1b0f`
+Version des règles : **c03-regles-v1**. Schéma du manifeste : 2. Encodage de la clé : `c03-cle-v1`. Source lue : `po@4a2e1b0f`
 (`consolidation/obrain-default`, contient `main aafd1d41c`). Plan PO `bf3ab074`, tâche `b1cdf108`.
 
 Ce document est **lu du code**, pas d'une base : aucune donnée utilisateur n'a été lue ni écrite, aucune
@@ -18,8 +18,10 @@ cognitif reste **séparé du migrateur métier** (`src/storage/migrator/`) et **
 
 ## Clé idempotente et manifeste
 
-Clé d'une ligne : `sha256(source|version|type|id|workspace|projet)` (scope absent = `∅`, et la ligne passe en
-lecture seule). Même clé, même contenu : une seule ligne, donc un rejeu donne le même manifeste octet pour
+Clé d'une ligne : `sha256` du tableau JSON `[encodage, source, version, type, id, workspace, projet]`, une partie
+de scope absente étant `null` (jamais une chaîne : elle ne peut pas rencontrer une valeur de même libellé, et la
+ligne passe en lecture seule). Aucun champ n'est joint par un séparateur ; les comptes se regroupent par un tableau
+JSON `[disposition, type, scope]`. Même clé, même contenu : une seule ligne, donc un rejeu donne le même manifeste octet pour
 octet. Même clé, contenu différent : refus nommé. Les identifiants restent du texte (`0007` ≠ `7`).
 Chaque ligne porte règle, version des règles, disposition, raison et `promotion_native: false`, toujours.
 
@@ -65,6 +67,5 @@ celle ci-dessus avec le `type` de la règle.
 ## Rejouer
 
 ```
-cargo test --lib storage::conversion_cognitive
-cargo test --test conversion_cognitive_temoin
+cargo test --test conversion_cognitive_temoin   # inclut les tests du module, par #[path]
 ```

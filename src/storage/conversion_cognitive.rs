@@ -26,7 +26,9 @@
 //!
 //! # Idempotence
 //!
-//! The key of a line is `sha256(source|version|type|id|workspace|projet)`. The same key with the
+//! The key of a line is `sha256` of the JSON array `[ENCODAGE_CLE, source, version, type, id,
+//! workspace, projet]`, an absent workspace or project being JSON `null` (never a string, so it
+//! cannot meet a value spelled the same). No field is joined by a separator. The same key with the
 //! same content is one line (a replay yields the same manifest, byte for byte); the same key with
 //! a different content refuses by name.
 
@@ -37,7 +39,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version of the manifest layout.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+/// Version of the key encoding: a JSON array of the tuple, `null` for an absent option. A change
+/// of the encoding changes every key, so it is a new version, never an edit.
+pub const ENCODAGE_CLE: &str = "c03-cle-v1";
 /// Version of the rule set below; bump it with any change of a rule.
 pub const REGLES_VERSION: &str = "c03-regles-v1";
 
@@ -116,6 +121,15 @@ pub struct EntreeSource {
     pub attributs: BTreeMap<String, String>,
 }
 
+/// The scope of a datum. An absent part is `None`, which is NOT any string.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Scope {
+    /// Workspace, when known.
+    pub workspace: Option<String>,
+    /// Project, when known.
+    pub projet: Option<String>,
+}
+
 /// One line of the manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LigneManifeste {
@@ -127,8 +141,8 @@ pub struct LigneManifeste {
     pub source: String,
     /// Class of datum.
     pub type_: String,
-    /// Scope `workspace/projet`, `∅` when absent.
-    pub scope: String,
+    /// Structured scope; an absent part stays `None`.
+    pub scope: Scope,
     /// Rule applied.
     pub regle: String,
     /// Version of the rule set.
@@ -146,11 +160,13 @@ pub struct LigneManifeste {
 pub struct Manifeste {
     /// Layout version.
     pub schema_version: u32,
+    /// Version of the key encoding ([`ENCODAGE_CLE`]).
+    pub encodage_cle: String,
     /// Rule set version.
     pub regles_version: String,
     /// Lines, sorted by key.
     pub lignes: Vec<LigneManifeste>,
-    /// Counts by `disposition/type/scope`.
+    /// Counts by the JSON array `[disposition, type, scope]` (structured, no separator).
     pub comptes: BTreeMap<String, u64>,
     /// Hash of the lines, in order.
     pub empreinte: String,
@@ -257,20 +273,24 @@ pub fn classer(e: &EntreeSource) -> (&'static str, Disposition, String) {
 pub fn inventorier(entrees: &[EntreeSource]) -> Result<Manifeste> {
     let mut lignes: BTreeMap<String, LigneManifeste> = BTreeMap::new();
     for e in entrees {
-        let scope = format!(
-            "{}/{}",
-            e.workspace.as_deref().unwrap_or("∅"),
-            e.projet.as_deref().unwrap_or("∅")
-        );
-        let cle = sha(&format!(
-            "{}|{}|{}|{}|{}",
-            e.source, e.version, e.type_, e.id, scope
-        ));
+        let scope = Scope {
+            workspace: e.workspace.clone(),
+            projet: e.projet.clone(),
+        };
+        let cle = sha(&serde_json::to_string(&(
+            ENCODAGE_CLE,
+            &e.source,
+            &e.version,
+            &e.type_,
+            &e.id,
+            &scope.workspace,
+            &scope.projet,
+        ))?);
         let hash = sha(&serde_json::to_string(&e.attributs)?);
         let (regle, mut disposition, mut raison) = classer(e);
         if e.workspace.is_none() || e.projet.is_none() {
             disposition = Disposition::ConserverLectureSeule;
-            raison = format!("scope incomplet ({scope}) ; {raison}");
+            raison = format!("scope incomplet ; {raison}");
         }
         let ligne = LigneManifeste {
             cle: cle.clone(),
@@ -303,12 +323,17 @@ pub fn inventorier(entrees: &[EntreeSource]) -> Result<Manifeste> {
     for l in &lignes {
         let d = serde_json::to_string(&l.disposition)?;
         *comptes
-            .entry(format!("{}/{}/{}", d.trim_matches('"'), l.type_, l.scope))
+            .entry(serde_json::to_string(&(
+                d.trim_matches('"'),
+                &l.type_,
+                &l.scope,
+            ))?)
             .or_insert(0) += 1;
     }
     let empreinte = sha(&serde_json::to_string(&lignes)?);
     Ok(Manifeste {
         schema_version: SCHEMA_VERSION,
+        encodage_cle: ENCODAGE_CLE.to_owned(),
         regles_version: REGLES_VERSION.to_owned(),
         lignes,
         comptes,
@@ -434,6 +459,51 @@ mod tests {
             .lignes
             .iter()
             .all(|l| l.disposition == Disposition::ConserverLectureSeule));
+    }
+
+    fn cle(x: &EntreeSource) -> String {
+        inventorier(&[x.clone()]).unwrap().lignes[0].cle.clone()
+    }
+
+    #[test]
+    fn identities_containing_the_old_separators_do_not_merge() {
+        // Under `a|b|c` joins, these pairs hashed the same string.
+        let mut a = e("synapse", "x|y", &[]);
+        a.source = "s".into();
+        let mut b = e("synapse", "y", &[]);
+        b.source = "s|x".into();
+        assert_ne!(cle(&a), cle(&b));
+        let mut c = e("synapse", "1", &[]);
+        c.workspace = Some("a/b".into());
+        c.projet = Some("c".into());
+        let mut d = e("synapse", "1", &[]);
+        d.workspace = Some("a".into());
+        d.projet = Some("b/c".into());
+        assert_ne!(cle(&c), cle(&d));
+        let both = inventorier(&[a, b, c, d]).unwrap();
+        assert_eq!(both.lignes.len(), 4);
+    }
+
+    #[test]
+    fn an_absent_scope_is_not_a_value_spelled_the_same() {
+        let mut absent = e("synapse", "1", &[]);
+        absent.workspace = None;
+        let mut litteral = e("synapse", "1", &[]);
+        litteral.workspace = Some("∅".into());
+        assert_ne!(cle(&absent), cle(&litteral));
+        let m = inventorier(&[absent, litteral]).unwrap();
+        assert_eq!(m.lignes.len(), 2);
+        // The grouping key keeps them apart too.
+        assert_eq!(m.comptes.len(), 2);
+    }
+
+    #[test]
+    fn the_same_tuple_replays_to_the_same_key_and_the_encoding_is_versioned() {
+        let x = e("synapse", "x|y", &[("k", "v")]);
+        assert_eq!(cle(&x), cle(&x.clone()));
+        let m = inventorier(&[x]).unwrap();
+        assert_eq!(m.encodage_cle, ENCODAGE_CLE);
+        assert_eq!(m.schema_version, SCHEMA_VERSION);
     }
 
     #[test]
