@@ -48,15 +48,31 @@
 //! | reads | one store call per node, between writes | one snapshot |
 //! | energy | wall clock | `request.at` |
 //!
-//! # Why not `obrain_cognitive::activation::spread`
+//! # Status: frontier witness and comparative oracle, NOT the C05 target
+//!
+//! The target of C05 is the NATIVE `obrain_cognitive::activation::spread`, deterministic,
+//! activated only at a qualified pin (after C02/C04). This module holds what does not
+//! depend on the walk — the neighbour provider `FournisseurVoisins` and its guards — and
+//! two consumers of it:
+//! - `marcher`: the PO rule (`apply_hop`), the answer of `propagate_scoped_activation`
+//!   at this pin, kept as the oracle the native walk is compared to;
+//! - `SourceNative` (tests, `obrain-cognitive` is a dev-dependency): the native
+//!   `ActivationSource` over the SAME provider.
+//!
+//! No route calls this method: it stays closed while the origin of the seeds, C02/C04
+//! and the corrected pin are open.
 //!
 //! At the pin `345d5ea7` (and at `459e`: `activation.rs` is identical) `spread` marks a
 //! visit by bit `id + hop·max_hop`: two `(node, hop)` pairs can share a bit, so a walk
 //! bounded in hops depends on the NodeId allocation order (witness
-//! `obrain::synapse::c05_port::invariance_amont_du_parcours_a_l_ordre_des_ids`, red and
-//! ignored). The PO rule keys every visit by UUID: the allocation order cannot change
-//! the answer, which `meme_reponse_apres_reouverture_et_dans_deux_ordres_d_allocation`
-//! checks. Moving to the native walk waits for a pin that carries the upstream fix.
+//! `obrain::synapse::c05_port::invariance_amont_du_parcours_a_l_ordre_des_ids`). The fix
+//! is `obrain` `0d25614ecc623829c849264b9ffb395cd343583f` (tree `873ee11a`, parent
+//! `345d5ea7`), local branch `fix/c05-spread-visited-proof`, not published.
+//!
+//! What the choice of direction must weigh (`comparatif_des_trois_lectures_sur_le_meme_graphe`):
+//! the historical driver reads every incident edge (an entering-only synapse is
+//! followed, a pair with two weights counts twice); this provider reads the outgoing
+//! edge; the native `spread` accumulates without bound and feeds the seed back.
 
 use std::collections::{HashMap, HashSet};
 
@@ -201,7 +217,7 @@ fn evaluer(
     etat: &Etat,
     v: NodeId,
     portee: &HashMap<NodeId, Uuid>,
-    r: &ScopedPropagation,
+    at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Voisin> {
     if genre_de(db, v)? != Some(Genre::Note) {
         return Ok(Voisin::PasUneNote);
@@ -229,7 +245,7 @@ fn evaluer(
             Ok(Voisin::Admis {
                 id,
                 noeud: SpreadNode {
-                    energy: note.computed_energy_at(r.at),
+                    energy: note.computed_energy_at(at),
                     scar_intensity: note.scar_intensity,
                     reachable: matches!(note.status, NoteStatus::Active | NoteStatus::NeedsReview),
                     project_id: Some(pid),
@@ -257,27 +273,154 @@ fn poids(db: &ObrainDB, e: EdgeId, de: Uuid, vers: Uuid) -> Result<f64> {
     Ok(w)
 }
 
-fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedActivation> {
-    let portee = resoudre_portee(etat, &r.scope)?;
-    let mut out = ScopedActivation::default();
+/// Where the provider's reads stand: what a walk reports, whatever the walk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Comptes {
+    pub(super) edges_examined: usize,
+    pub(super) excluded_foreign: usize,
+    pub(super) excluded_unscoped: usize,
+    pub(super) excluded_not_note: usize,
+}
 
-    let mut noeud_de: HashMap<Uuid, NodeId> = HashMap::new();
-    for (id, _) in &r.seeds {
-        if etat.notes.reservee(*id) {
-            bail!("{M} : la graine {id} est en quarantaine");
-        }
-        let Some((_, n)) = etat.notes.note_et_noeud(*id) else {
-            bail!("{M} : la graine {id} n'est pas une note de ce backend");
-        };
-        match evaluer(db, etat, n, &portee, r)? {
-            Voisin::Admis { .. } => {}
-            Voisin::Etranger => bail!("{M} : la graine {id} appartient à un projet hors portée"),
-            Voisin::SansPortee => bail!("{M} : la graine {id} n'a pas de projet tenu"),
-            Voisin::PasUneNote => bail!("{M} : la graine {id} n'est pas une note"),
-        }
-        noeud_de.insert(*id, n);
+/// One admitted neighbour: in the scope, a held note, its weight validated.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VoisinAdmis {
+    pub(super) noeud: NodeId,
+    pub(super) id: Uuid,
+    pub(super) poids: f64,
+    pub(super) etat: SpreadNode,
+}
+
+/// THE neighbour provider, independent of the walk that consumes it. Every guard of the
+/// contract lives here, so the PO rule (`marcher`) and the native `spread` (through an
+/// `ActivationSource`, see `SourceNative` in the tests) read the SAME admitted
+/// neighbourhood:
+/// - the budget, by out-degree BEFORE a node is listed, then by the listing;
+/// - the edge type, read from the edge slot; parallel edges refuse;
+/// - the neighbour's kind, id and native scope BEFORE its weight;
+/// - the weight, read and validated for admitted neighbours only.
+///
+/// Direction is a choice of this provider, not of the walk: OUTGOING edges of the node
+/// expanded. Any error is the whole call's: a consumer must not keep a partial map.
+pub(super) struct FournisseurVoisins<'a> {
+    db: &'a ObrainDB,
+    etat: &'a Etat,
+    portee: HashMap<NodeId, Uuid>,
+    at: chrono::DateTime<chrono::Utc>,
+    budget: usize,
+    evalues: HashMap<NodeId, Evaluation>,
+    pub(super) comptes: Comptes,
+}
+
+#[derive(Clone, Copy)]
+enum Evaluation {
+    Admis(Uuid, SpreadNode),
+    Etranger,
+    SansPortee,
+    PasUneNote,
+}
+
+impl<'a> FournisseurVoisins<'a> {
+    pub(super) fn nouveau(db: &'a ObrainDB, etat: &'a Etat, r: &ScopedPropagation) -> Result<Self> {
+        Ok(Self {
+            db,
+            etat,
+            portee: resoudre_portee(etat, &r.scope)?,
+            at: r.at,
+            budget: r.max_edges_examined,
+            evalues: HashMap::new(),
+            comptes: Comptes::default(),
+        })
     }
 
+    fn evaluation(&mut self, v: NodeId) -> Result<Evaluation> {
+        if let Some(e) = self.evalues.get(&v) {
+            return Ok(*e);
+        }
+        let e = match evaluer(self.db, self.etat, v, &self.portee, self.at)? {
+            Voisin::Admis { id, noeud } => Evaluation::Admis(id, noeud),
+            Voisin::Etranger => Evaluation::Etranger,
+            Voisin::SansPortee => Evaluation::SansPortee,
+            Voisin::PasUneNote => Evaluation::PasUneNote,
+        };
+        self.evalues.insert(v, e);
+        Ok(e)
+    }
+
+    /// A seed: a held note, in the scope. Returns its node and its rule state.
+    pub(super) fn graine(&mut self, id: Uuid) -> Result<(NodeId, SpreadNode)> {
+        if self.etat.notes.reservee(id) {
+            bail!("{M} : la graine {id} est en quarantaine");
+        }
+        let Some((_, n)) = self.etat.notes.note_et_noeud(id) else {
+            bail!("{M} : la graine {id} n'est pas une note de ce backend");
+        };
+        match self.evaluation(n)? {
+            Evaluation::Admis(_, etat) => Ok((n, etat)),
+            Evaluation::Etranger => {
+                bail!("{M} : la graine {id} appartient à un projet hors portée")
+            }
+            Evaluation::SansPortee => bail!("{M} : la graine {id} n'a pas de projet tenu"),
+            Evaluation::PasUneNote => bail!("{M} : la graine {id} n'est pas une note"),
+        }
+    }
+
+    /// The admitted outgoing neighbours of `n` (`id` names it in the errors).
+    pub(super) fn voisins(&mut self, n: NodeId, id: Uuid) -> Result<Vec<VoisinAdmis>> {
+        let degre = self.db.store().out_degree(n);
+        if self.comptes.edges_examined + degre > self.budget {
+            bail!(
+                "{M} : budget de {} arêtes dépassé en développant la note {id} (degré sortant \
+                 {degre}, {} déjà lues) : refus plutôt qu'une carte partielle",
+                self.budget,
+                self.comptes.edges_examined
+            );
+        }
+        let aretes = self.db.store().edges_from(n, Direction::Outgoing);
+        if self.comptes.edges_examined + aretes.len() > self.budget {
+            bail!(
+                "{M} : budget de {} arêtes dépassé en développant la note {id} ({} listées, \
+                 degré annoncé {degre})",
+                self.budget,
+                aretes.len()
+            );
+        }
+        self.comptes.edges_examined += aretes.len();
+        let mut vus: HashSet<NodeId> = HashSet::new();
+        let mut admis = Vec::new();
+        for (v, e) in aretes {
+            if !self.db.store().edge_type(e).is_some_and(|t| &*t == SYNAPSE) || v == n {
+                continue;
+            }
+            if !vus.insert(v) {
+                bail!("{M} : deux arêtes {SYNAPSE} parallèles de la note {id} vers {v:?}");
+            }
+            match self.evaluation(v)? {
+                Evaluation::PasUneNote => self.comptes.excluded_not_note += 1,
+                Evaluation::Etranger => self.comptes.excluded_foreign += 1,
+                Evaluation::SansPortee => self.comptes.excluded_unscoped += 1,
+                Evaluation::Admis(vid, etat) => admis.push(VoisinAdmis {
+                    noeud: v,
+                    id: vid,
+                    poids: poids(self.db, e, id, vid)?,
+                    etat,
+                }),
+            }
+        }
+        admis.sort_by_key(|x| x.id);
+        Ok(admis)
+    }
+}
+
+/// The PO rule (`apply_hop`) over the provider: the walk of
+/// `propagate_scoped_activation` at this pin.
+fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedActivation> {
+    let mut f = FournisseurVoisins::nouveau(db, etat, r)?;
+    let mut noeud_de: HashMap<Uuid, NodeId> = HashMap::new();
+    for (id, _) in &r.seeds {
+        let (n, _) = f.graine(*id)?;
+        noeud_de.insert(*id, n);
+    }
     let regle = SpreadRule {
         max_hops: r.max_hops,
         min_activation: r.min_activation,
@@ -285,7 +428,6 @@ fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedAc
         min_energy: r.min_energy,
     };
     let mut visites: HashSet<Uuid> = r.seeds.iter().map(|(id, _)| *id).collect();
-    let mut noeuds_visites: HashSet<NodeId> = noeud_de.values().copied().collect();
     let mut atteints: Vec<ActivatedNote> = r
         .seeds
         .iter()
@@ -305,52 +447,14 @@ fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedAc
         frontiere.sort_by(|a, b| a.0.cmp(&b.0));
         let mut voisinage = Neighbourhood::default();
         for (id, _) in &frontiere {
-            let n = noeud_de[id];
-            let degre = db.store().out_degree(n);
-            if out.edges_examined + degre > r.max_edges_examined {
-                bail!(
-                    "{M} : budget de {} arêtes dépassé en développant la note {id} (degré \
-                     sortant {degre}, {} déjà lues) : refus plutôt qu'une carte partielle",
-                    r.max_edges_examined,
-                    out.edges_examined
-                );
-            }
-            let aretes = db.store().edges_from(n, Direction::Outgoing);
-            if out.edges_examined + aretes.len() > r.max_edges_examined {
-                bail!(
-                    "{M} : budget de {} arêtes dépassé en développant la note {id} ({} \
-                     listées, degré annoncé {degre})",
-                    r.max_edges_examined,
-                    aretes.len()
-                );
-            }
-            out.edges_examined += aretes.len();
-            let mut vus: HashSet<NodeId> = HashSet::new();
-            for (v, e) in aretes {
-                if !db.store().edge_type(e).is_some_and(|t| &*t == SYNAPSE) || v == n {
-                    continue;
-                }
-                if !vus.insert(v) {
-                    bail!("{M} : deux arêtes {SYNAPSE} parallèles de la note {id} vers {v:?}");
-                }
-                if noeuds_visites.contains(&v) {
-                    continue;
-                }
-                match evaluer(db, etat, v, &portee, r)? {
-                    Voisin::PasUneNote => out.excluded_not_note += 1,
-                    Voisin::Etranger => out.excluded_foreign += 1,
-                    Voisin::SansPortee => out.excluded_unscoped += 1,
-                    Voisin::Admis { id: vid, noeud } => {
-                        let w = poids(db, e, *id, vid)?;
-                        voisinage.edges.entry(*id).or_default().push(SpreadEdge {
-                            neighbour: vid,
-                            weight: w,
-                            is_decision: false,
-                        });
-                        voisinage.nodes.entry(vid).or_insert(noeud);
-                        noeud_de.insert(vid, v);
-                    }
-                }
+            for v in f.voisins(noeud_de[id], *id)? {
+                voisinage.edges.entry(*id).or_default().push(SpreadEdge {
+                    neighbour: v.id,
+                    weight: v.poids,
+                    is_decision: false,
+                });
+                voisinage.nodes.entry(v.id).or_insert(v.etat);
+                noeud_de.insert(v.id, v.noeud);
             }
         }
         let touches = apply_hop(
@@ -365,7 +469,6 @@ fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedAc
         frontiere = touches.iter().map(|h| (h.node, h.score)).collect();
         for h in touches {
             visites.insert(h.node);
-            noeuds_visites.insert(noeud_de[&h.node]);
             atteints.push(ActivatedNote {
                 note_id: h.node,
                 score: h.score,
@@ -387,7 +490,14 @@ fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedAc
             },
         )
     });
-    out.truncated = atteints.len().saturating_sub(r.max_results);
+    let mut out = ScopedActivation {
+        truncated: atteints.len().saturating_sub(r.max_results),
+        edges_examined: f.comptes.edges_examined,
+        excluded_foreign: f.comptes.excluded_foreign,
+        excluded_unscoped: f.comptes.excluded_unscoped,
+        excluded_not_note: f.comptes.excluded_not_note,
+        ..Default::default()
+    };
     atteints.truncate(r.max_results);
     out.activated = atteints;
     Ok(out)
@@ -881,5 +991,286 @@ mod tests {
         );
         let err = m.propagate_scoped_activation(&r).await.unwrap_err();
         assert!(format!("{err}").contains("propagate_scoped_activation : non porté"));
+    }
+
+    // ---- the native walk over the SAME provider ---------------------------
+
+    use obrain_cognitive::activation::{spread, ActivationSource, SpreadConfig};
+    use std::sync::Mutex;
+
+    struct EtatNatif<'a> {
+        f: FournisseurVoisins<'a>,
+        uuid_de: HashMap<NodeId, Uuid>,
+        erreur: Option<anyhow::Error>,
+        appels_apres_erreur: usize,
+    }
+
+    /// The adapter production takes once a pin carries the order fix: the native
+    /// `spread` reads the provider's admitted neighbourhood, nothing else. The first
+    /// error stops every later read and refuses the map (`rappel_natif`).
+    struct SourceNative<'a>(Mutex<EtatNatif<'a>>);
+
+    impl ActivationSource for SourceNative<'_> {
+        fn neighbors(&self, n: NodeId) -> Vec<(NodeId, f64)> {
+            let mut e = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            if e.erreur.is_some() {
+                e.appels_apres_erreur += 1;
+                return Vec::new();
+            }
+            let Some(id) = e.uuid_de.get(&n).copied() else {
+                e.erreur = Some(anyhow::anyhow!(
+                    "{M} : nœud {n:?} développé sans être admis"
+                ));
+                return Vec::new();
+            };
+            match e.f.voisins(n, id) {
+                Ok(v) => {
+                    for x in &v {
+                        e.uuid_de.insert(x.noeud, x.id);
+                    }
+                    v.into_iter().map(|x| (x.noeud, x.poids)).collect()
+                }
+                Err(x) => {
+                    e.erreur = Some(x);
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn rappel_natif(
+        db: &ObrainDB,
+        etat: &Etat,
+        r: &ScopedPropagation,
+    ) -> Result<(HashMap<Uuid, f64>, Comptes, HashMap<Uuid, NodeId>)> {
+        let mut f = FournisseurVoisins::nouveau(db, etat, r)?;
+        let mut uuid_de = HashMap::new();
+        let mut sources = Vec::new();
+        for (id, s) in &r.seeds {
+            let (n, _) = f.graine(*id)?;
+            uuid_de.insert(n, *id);
+            sources.push((n, *s));
+        }
+        let src = SourceNative(Mutex::new(EtatNatif {
+            f,
+            uuid_de,
+            erreur: None,
+            appels_apres_erreur: 0,
+        }));
+        let carte = spread(
+            &sources,
+            &src,
+            &SpreadConfig {
+                max_hops: r.max_hops as u32,
+                min_propagated_energy: r.min_activation,
+                decay_factor: r.decay_per_hop,
+                activation_threshold: 0.0,
+                max_activated_nodes: 0,
+                causal_boost: 1.0,
+            },
+        );
+        let e = src.0.into_inner().unwrap_or_else(|p| p.into_inner());
+        if let Some(x) = e.erreur {
+            return Err(x.context(format!(
+                "carte native partielle de {} nœuds refusée ({} appels après l'erreur)",
+                carte.len(),
+                e.appels_apres_erreur
+            )));
+        }
+        let mut v = HashMap::new();
+        let mut noeuds = HashMap::new();
+        for (n, energie) in carte {
+            let id = e.uuid_de[&n];
+            v.insert(id, energie);
+            noeuds.insert(id, n);
+        }
+        Ok((v, e.f.comptes, noeuds))
+    }
+
+    /// THE comparison asked before any durable choice of direction, in ONE PO graph:
+    /// a synapse that only ENTERS the seed, a reciprocal pair with two weights, a note
+    /// without project, a decision. Three readers of the same edges:
+    /// - the historical driver's input (`get_cross_entity_synapses`, both directions);
+    /// - the provider (outgoing, scoped), consumed by the PO rule;
+    /// - the same provider consumed by the native `spread` (pin 345d5ea7).
+    #[tokio::test]
+    async fn comparatif_des_trois_lectures_sur_le_meme_graphe() {
+        use crate::neo4j::models::{DecisionNode, DecisionStatus};
+        use crate::neo4j::traits::DecisionStore;
+        let at = Utc::now() - Duration::days(1);
+        let store = ObrainGraphStore::open_temporary().unwrap();
+        let pa = projet("alpha");
+        store.create_project(&pa).await.unwrap();
+        let (g, a, x, gl, d) = (uuid(0x31), uuid(0x32), uuid(0x33), uuid(0x34), uuid(0x35));
+        for n in [
+            note(Some(pa.id), g),
+            note(Some(pa.id), a),
+            note(Some(pa.id), x),
+            note(None, gl),
+        ] {
+            store.create_note(&n).await.unwrap();
+        }
+        let decision = DecisionNode {
+            id: d,
+            description: "c05".into(),
+            rationale: "comparatif".into(),
+            alternatives: vec![],
+            chosen_option: None,
+            decided_by: "c05".into(),
+            decided_at: Utc::now(),
+            status: DecisionStatus::Accepted,
+            embedding: None,
+            embedding_model: None,
+            scar_intensity: 0.0,
+            sharing_consent: Default::default(),
+        };
+        store
+            .create_decision_global(&decision, Some(pa.id))
+            .await
+            .unwrap();
+        // g → a 0.9, a → g 0.3 (two weights); g – gl 0.7; g – d 0.6.
+        store
+            .create_synapses(g, &[(a, 0.9), (gl, 0.7)])
+            .await
+            .unwrap();
+        poser_poids(&store, a, g, Value::from(0.3)).await;
+        store
+            .create_cross_entity_synapses(g, &[(d, 0.6)])
+            .await
+            .unwrap();
+        // x → g 0.5 ONLY: an edge that enters g and does not leave it.
+        let (nx, ng) = store
+            .lire(move |_, e| Ok((e.notes.noeud_de(x).unwrap(), e.notes.noeud_de(g).unwrap())))
+            .unwrap();
+        store
+            .ecrire(
+                || (),
+                move |(), w: &mut Ecriture<'_>| {
+                    let e = w.db.create_edge(nx, ng, SYNAPSE);
+                    w.poser_arete(e, "weight", Value::from(0.5));
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        // 1. The historical driver's input: both directions, notes AND decisions.
+        let mut historique: Vec<(Uuid, u64, String)> = store
+            .get_cross_entity_synapses(g)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(i, w, t)| (i, w.to_bits(), t))
+            .collect();
+        historique.sort();
+        let mut attendu = vec![
+            (a, 0.9f64.to_bits(), "Note".to_string()),
+            (a, 0.3f64.to_bits(), "Note".to_string()),
+            (x, 0.5f64.to_bits(), "Note".to_string()),
+            (gl, 0.7f64.to_bits(), "Note".to_string()),
+            (d, 0.6f64.to_bits(), "Decision".to_string()),
+        ];
+        attendu.sort();
+        assert_eq!(
+            historique, attendu,
+            "la lecture historique a changé de forme"
+        );
+
+        // 2. The provider: a at 0.9 only; x not seen from g; gl and d counted out.
+        let r = requete(PropagationScope::Project(pa.id), vec![(g, 1.0)], at);
+        let (de_g, comptes_g, de_a, de_x) = store
+            .lire({
+                let r = r.clone();
+                move |db, etat| {
+                    let mut f = FournisseurVoisins::nouveau(db, etat, &r)?;
+                    let (ng, _) = f.graine(g)?;
+                    let (na, _) = f.graine(a)?;
+                    let (nx, _) = f.graine(x)?;
+                    let vue = |v: Vec<VoisinAdmis>| {
+                        v.into_iter().map(|y| (y.id, y.poids)).collect::<Vec<_>>()
+                    };
+                    let de_g = vue(f.voisins(ng, g)?);
+                    let comptes = f.comptes;
+                    Ok((
+                        de_g,
+                        comptes,
+                        vue(f.voisins(na, a)?),
+                        vue(f.voisins(nx, x)?),
+                    ))
+                }
+            })
+            .unwrap();
+        assert_eq!(de_g, vec![(a, 0.9)]);
+        assert_eq!(
+            (
+                comptes_g.excluded_unscoped,
+                comptes_g.excluded_not_note,
+                comptes_g.excluded_foreign
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(de_a, vec![(g, 0.3)]);
+        assert_eq!(de_x, vec![(g, 0.5)]);
+
+        // 3. The PO rule over the provider: g stays at its seed score.
+        let po = store.propagate_scoped_activation(&r).await.unwrap();
+        assert_eq!(score(&po, g), Some((1.0, None, 0)));
+        assert_eq!(score(&po, a), Some((contribution(1.0, 0.9), Some(g), 1)));
+        assert_eq!(po.activated.len(), 2);
+
+        // 4. The native spread over the SAME provider (pin 345d5ea7).
+        let mut rn = r.clone();
+        rn.max_hops = 3;
+        let (natif, comptes_n, noeuds) = store
+            .lire(move |db, etat| rappel_natif(db, etat, &rn))
+            .unwrap();
+        let cles: HashSet<Uuid> = natif.keys().copied().collect();
+        assert_eq!(
+            cles,
+            HashSet::from([g, a]),
+            "la portée tient aussi sous le spread natif"
+        );
+        assert!(comptes_n.excluded_unscoped >= 1 && comptes_n.excluded_not_note >= 1);
+        // Bits (g,0) (a,1) (g,2) of `mark_visited` at this pin: distinct, or the exact
+        // values below would only measure the upstream defect.
+        let bits = [noeuds[&g].0, noeuds[&a].0 + 3, noeuds[&g].0 + 6];
+        assert!(
+            bits[0] != bits[1] && bits[1] != bits[2],
+            "collision de bit {bits:?}"
+        );
+        let ea = 1.0 * 0.9 * 0.6 * 1.0;
+        let retour = ea * 0.3 * 0.6 * 1.0;
+        assert_eq!(
+            natif[&g],
+            1.0 + retour,
+            "le natif réalimente la graine par a → g"
+        );
+        assert_eq!(
+            natif[&a],
+            ea + retour * 0.9 * 0.6 * 1.0,
+            "puis réalimente a par g → a"
+        );
+        eprintln!(
+            "COMPARATIF g={g}: historique {historique:?}\n fournisseur de g {de_g:?} (comptes {comptes_g:?}), de a {de_a:?}, de x {de_x:?}\n PO {:?}\n natif {natif:?}",
+            po.activated
+        );
+    }
+
+    /// The provider's refusal reaches the native walk too: an invalid weight inside the
+    /// scope refuses the native map, never a partial one.
+    #[tokio::test]
+    async fn le_spread_natif_refuse_aussi_une_carte_partielle() {
+        let m = monde().await;
+        poser_poids(&m.store, m.g, m.f2, Value::from("illisible")).await;
+        let r = requete(PropagationScope::Project(m.alpha), vec![(m.g, 1.0)], m.at);
+        let err = m
+            .store
+            .lire(move |db, etat| rappel_natif(db, etat, &r))
+            .unwrap_err();
+        let texte = format!("{err:#}");
+        assert!(
+            texte.contains("carte native partielle") && texte.contains("weight"),
+            "{texte}"
+        );
     }
 }

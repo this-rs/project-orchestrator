@@ -2257,8 +2257,9 @@ pub trait AnalyticsStore: Send + Sync {
     /// weight is read; a weight that is absent, not a number, not finite or outside
     /// `[0, 1]` on an edge of the scope refuses the WHOLE call (no partial map); the
     /// budget refuses before it is exceeded, so a hub of large degree is never walked
-    /// half way. Direction: the OUTGOING edge of the node being expanded carries the
-    /// weight.
+    /// half way. Direction is NOT settled: the obrain port reads the outgoing edge of
+    /// the node expanded, provisionally (comparison and open questions in
+    /// `src/obrain/propagation.rs`). No route calls this method yet.
     ///
     /// Not ported by default: a store that does not implement it refuses by name. The
     /// historical walk (`neurons::activation::SpreadingActivationEngine`) does not use
