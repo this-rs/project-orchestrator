@@ -2249,6 +2249,30 @@ pub trait AnalyticsStore: Send + Sync {
     /// of deleted relationships.
     async fn delete_synapses(&self, note_id: Uuid) -> Result<usize>;
 
+    /// Spreading activation over `SYNAPSE`, inside an ATTESTED scope, from seeds the
+    /// caller gives (UUID + score), read in ONE snapshot of the store.
+    ///
+    /// Contract (`ScopedPropagation`): each seed must be a note of the scope, or the call
+    /// refuses; a neighbour is checked — kind (a `Note`), scope (its project) — BEFORE its
+    /// weight is read; a weight that is absent, not a number, not finite or outside
+    /// `[0, 1]` on an edge of the scope refuses the WHOLE call (no partial map); the
+    /// budget refuses before it is exceeded, so a hub of large degree is never walked
+    /// half way. Direction: the OUTGOING edge of the node being expanded carries the
+    /// weight.
+    ///
+    /// Not ported by default: a store that does not implement it refuses by name. The
+    /// historical walk (`neurons::activation::SpreadingActivationEngine`) does not use
+    /// this method; where its semantics differ is written in `src/obrain/propagation.rs`.
+    async fn propagate_scoped_activation(
+        &self,
+        request: &ScopedPropagation,
+    ) -> Result<ScopedActivation> {
+        let _ = request;
+        Err(anyhow::anyhow!(
+            "AnalyticsStore::propagate_scoped_activation : non porté sur ce store"
+        ))
+    }
+
     // ========================================================================
     // Graph visualization batch queries (Intelligence Visualization)
     // ========================================================================

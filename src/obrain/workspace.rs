@@ -185,6 +185,14 @@ impl IndexEspaces {
             .unwrap_or_default()
     }
 
+    /// The projects linked to the workspace `id` (`BELONGS_TO_WORKSPACE`), or `None` when
+    /// this backend does not hold that workspace.
+    pub(super) fn projets_de_l_espace(&self, id: Uuid) -> Option<BTreeSet<Uuid>> {
+        self.espaces
+            .contains_key(&id)
+            .then(|| self.projets_de.get(&id).cloned().unwrap_or_default())
+    }
+
     /// Rebuild the index from the base at open: the four labels' nodes (drafts
     /// deleted, unreadable ones quarantined), then the relations, read from the
     /// edges of those nodes and of the projects.

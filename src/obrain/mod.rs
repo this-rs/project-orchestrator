@@ -123,6 +123,7 @@ mod persona;
 mod plan;
 mod planrun;
 mod project;
+mod propagation;
 mod protocol;
 mod protocolrun;
 mod release;
@@ -1282,6 +1283,40 @@ impl ObrainGraphStore {
             .read()
             .map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))?;
         f(&self.interne.db, &etat)
+    }
+
+    /// Run a read as ONE snapshot: on the blocking pool, under the writer lock, then the
+    /// read lock of the indexes. [`Self::lire`] holds only the index lock, and a writer
+    /// changes the base before it takes that lock to publish: a long read under `lire`
+    /// could see half of a write. Here no write can start or be under way (PO is the one
+    /// writer of the base, and every write runs under this lock), so every read of the
+    /// closure sees the same base. It waits for the write under way, and holds the next.
+    async fn lire_instantane<R, F>(&self, f: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&ObrainDB, &Etat) -> Result<R> + Send + 'static,
+    {
+        self.garde()?;
+        let interne = self.interne.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ecrivain = interne
+                .ecrivain
+                .lock()
+                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            if interne.ferme.load(Ordering::Acquire) {
+                bail!(
+                    "la base obrain {} est fermée : l'opération est refusée",
+                    interne.chemin.display()
+                );
+            }
+            let etat = interne
+                .etat
+                .read()
+                .map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))?;
+            f(&interne.db, &etat)
+        })
+        .await
+        .context("tâche bloquante obrain interrompue")?
     }
 
     /// Run a mutation on the blocking pool, as the one writer, and make it

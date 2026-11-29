@@ -1084,9 +1084,15 @@ impl Note {
     /// prod ranking.)
     /// Falls back to stored energy if last_activated is None.
     pub fn computed_energy(&self) -> f64 {
+        self.computed_energy_at(Utc::now())
+    }
+
+    /// [`Self::computed_energy`] at a given instant (same formula): what a read that must
+    /// answer the same twice evaluates at, instead of the wall clock.
+    pub fn computed_energy_at(&self, now: DateTime<Utc>) -> f64 {
         match self.last_activated {
             Some(last) => {
-                let days_idle = (Utc::now() - last).num_seconds() as f64 / 86400.0;
+                let days_idle = (now - last).num_seconds() as f64 / 86400.0;
                 if days_idle <= 0.0 {
                     self.energy
                 } else {

@@ -4527,3 +4527,75 @@ mod status_display_tests {
         );
     }
 }
+
+// ============================================================================
+// Scoped propagation over SYNAPSE (`AnalyticsStore::propagate_scoped_activation`)
+// ============================================================================
+
+/// The ATTESTED scope of a scoped propagation: the caller (the authorization layer)
+/// vouches for it, the store checks that it holds it and resolves it. Only the notes of
+/// the resolved projects may be reached; a note without a project never is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum PropagationScope {
+    /// One project, which the store must hold.
+    Project(Uuid),
+    /// A workspace, which the store must hold: its projects are those linked to it by
+    /// `BELONGS_TO_WORKSPACE`, read in the same snapshot as the walk.
+    Workspace(Uuid),
+}
+
+/// A scoped propagation request: attested scope, seeds, the rule, and the budget.
+///
+/// The rule is the one of `crate::neurons::activation::apply_hop` (bounded sum of
+/// `parent × weight × energy × decay × scar penalty`, a node reached once, ties broken
+/// by id). The budget is a hard bound: past `max_edges_examined` the call REFUSES (a
+/// truncated walk would be a partial map, and an order-dependent one); `max_results`
+/// cuts a COMPLETE result by rank (score descending, id ascending) and says how many it
+/// cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopedPropagation {
+    pub scope: PropagationScope,
+    /// Seed notes and their activation, in `(0, 1]`. Their origin (a vector search, a
+    /// mention) is the caller's: the store checks only that each is a note of the scope.
+    pub seeds: Vec<(Uuid, f64)>,
+    /// The instant note energies are decayed to (`Note::computed_energy_at`): fixed by
+    /// the caller, so the same request on the same base answers the same.
+    pub at: DateTime<Utc>,
+    pub max_hops: usize,
+    pub decay_per_hop: f64,
+    pub min_activation: f64,
+    pub min_energy: f64,
+    pub max_seeds: usize,
+    /// Edges listed from the frontier (every type, read by degree BEFORE any is listed).
+    pub max_edges_examined: usize,
+    pub max_results: usize,
+}
+
+/// One note of a scoped activation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivatedNote {
+    pub note_id: Uuid,
+    pub score: f64,
+    /// The strongest parent; `None` for a seed.
+    pub via: Option<Uuid>,
+    /// 0 for a seed.
+    pub hops: usize,
+}
+
+/// The answer of a scoped propagation: complete over the scope, ranked, cut to
+/// `max_results`, with what was left out counted by reason (edges, not nodes).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScopedActivation {
+    pub activated: Vec<ActivatedNote>,
+    /// Notes reached but cut by `max_results`.
+    pub truncated: usize,
+    pub edges_examined: usize,
+    /// `SYNAPSE` edges towards a note of a project outside the scope.
+    pub excluded_foreign: usize,
+    /// `SYNAPSE` edges towards a note with no project, or whose project the store does
+    /// not hold.
+    pub excluded_unscoped: usize,
+    /// `SYNAPSE` edges towards a node that is not a note (a decision, anything else).
+    pub excluded_not_note: usize,
+}

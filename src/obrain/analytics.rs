@@ -1780,6 +1780,14 @@ impl AnalyticsStore for ObrainGraphStore {
     ) -> Result<usize> {
         self.synapses_creer_entre(source_id, neighbors, true).await
     }
+    /// `propagation.rs`: one snapshot, scope and kind before the weight, no partial map.
+    async fn propagate_scoped_activation(
+        &self,
+        request: &ScopedPropagation,
+    ) -> Result<ScopedActivation> {
+        self.propagation_scopee(request).await
+    }
+
     async fn get_cross_entity_synapses(&self, node_id: Uuid) -> Result<Vec<(Uuid, f64, String)>> {
         self.synapses_croisees(node_id).await
     }
