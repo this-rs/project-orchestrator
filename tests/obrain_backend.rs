@@ -3697,8 +3697,163 @@ mod with_the_feature {
         );
     }
 
-    /// Les méthodes non portées de `DecisionStore` refusent par leur nom, et n'écrivent
-    /// rien.
+    #[tokio::test]
+    async fn decision_embedding_keeps_raw_values_and_model_after_reopen() {
+        use project_orchestrator::neo4j::traits::DecisionStore;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("decisions");
+        let store = ObrainGraphStore::open(&base, Creation::Permise).unwrap();
+        let decision = a_decision("à vectoriser");
+        store.create_decision_global(&decision, None).await.unwrap();
+        assert_eq!(
+            store.get_decisions_without_embedding().await.unwrap(),
+            vec![(
+                decision.id,
+                decision.description.clone(),
+                decision.rationale.clone(),
+            )]
+        );
+        let vecteur = vec![3.0, -2.0];
+        store
+            .set_decision_embedding(decision.id, &vecteur, "fixture-v1")
+            .await
+            .unwrap();
+        assert!(store
+            .set_decision_embedding(decision.id, &[f32::NAN, 2.0], "refus")
+            .await
+            .is_err());
+        store.close().await.unwrap();
+        drop(store);
+
+        let store = ObrainGraphStore::open(&base, Creation::Interdite).unwrap();
+        assert_eq!(
+            store.get_decision_embedding(decision.id).await.unwrap(),
+            Some(vecteur)
+        );
+        let relue = store.get_decision(decision.id).await.unwrap().unwrap();
+        assert_eq!(relue.embedding_model.as_deref(), Some("fixture-v1"));
+        assert!(store
+            .get_decisions_without_embedding()
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.get_decision_embedding(Uuid::new_v4()).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_vector_search_scopes_direct_and_imported_task_links_before_top_k() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("decisions");
+        let store = ObrainGraphStore::open(&base, Creation::Permise).unwrap();
+        let alpha = a_project("decision-vector-alpha");
+        let beta = a_project("decision-vector-beta");
+        for projet in [&alpha, &beta] {
+            store.create_project(projet).await.unwrap();
+        }
+        let plan = a_plan(Some(alpha.id));
+        store.create_plan(&plan).await.unwrap();
+        store.link_plan_to_project(plan.id, alpha.id).await.unwrap();
+        let directe = a_decision("association directe");
+        let liee = a_decision("ancienne décision de tâche");
+        let hors = a_decision("meilleur score hors périmètre");
+        for (decision, projet) in [
+            (&directe, Some(alpha.id)),
+            (&liee, None),
+            (&hors, Some(beta.id)),
+        ] {
+            store
+                .create_decision_global(decision, projet)
+                .await
+                .unwrap();
+        }
+        for (id, vecteur) in [(directe.id, [0.0, 1.0]), (hors.id, [1.0, 0.0])] {
+            store
+                .set_decision_embedding(id, &vecteur, "fixture")
+                .await
+                .unwrap();
+        }
+        store.close().await.unwrap();
+        drop(store);
+
+        // Preserve the on-disk shape of an imported decision of a task.
+        let db = obrain_engine::ObrainDB::open(&base).unwrap();
+        let noeud = |label, id: Uuid| {
+            let id = id.to_string();
+            db.store()
+                .nodes_by_label(label)
+                .into_iter()
+                .find(|&n| {
+                    db.get_node(n).is_some_and(|node| {
+                        node.get_property("id").and_then(Value::as_str) == Some(id.as_str())
+                    })
+                })
+                .unwrap()
+        };
+        let tache = db.create_node(&["Task"]);
+        for (cle, valeur) in [
+            ("id", Uuid::new_v4().to_string()),
+            ("description", "fixture".into()),
+            ("status", "pending".into()),
+            ("created_at", Utc::now().to_rfc3339()),
+        ] {
+            db.set_node_property(tache, cle, Value::from(valeur));
+        }
+        db.create_edge(noeud("Plan", plan.id), tache, "HAS_TASK");
+        let decision = noeud("Decision", liee.id);
+        db.create_edge(tache, decision, "INFORMED_BY");
+        db.set_node_property(
+            decision,
+            "embedding",
+            Value::List(vec![Value::from(0.5f64), Value::from(1i64)].into()),
+        );
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let store = ObrainGraphStore::open(&base, Creation::Interdite).unwrap();
+        assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+        assert_eq!(
+            store.get_decision_embedding(liee.id).await.unwrap(),
+            Some(vec![0.5, 1.0])
+        );
+        store
+            .update_decision(liee.id, None, Some("mise à jour".into()), None, None)
+            .await
+            .unwrap();
+        let projet = alpha.id.to_string();
+        let top = store
+            .search_decisions_by_vector(&[1.0, 0.0], 1, Some(&projet))
+            .await
+            .unwrap();
+        assert_eq!(top.iter().map(|(d, _)| d.id).collect::<Vec<_>>(), [liee.id]);
+        let dans_alpha = store
+            .search_decisions_by_vector(&[1.0, 0.0], 10, Some(&projet))
+            .await
+            .unwrap();
+        assert_eq!(
+            dans_alpha.iter().map(|(d, _)| d.id).collect::<Vec<_>>(),
+            [liee.id, directe.id]
+        );
+        assert_eq!(
+            store
+                .search_decisions_by_vector(&[1.0, 0.0], 1, None)
+                .await
+                .unwrap()[0]
+                .0
+                .id,
+            hors.id
+        );
+        assert!(store
+            .search_decisions_by_vector(&[1.0, 0.0], 1, Some("inconnu"))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Les méthodes non portées de `DecisionStore` refusent par leur nom.
     #[tokio::test]
     async fn decision_refusals_are_named_and_write_nothing() {
         use project_orchestrator::neo4j::models::{DecisionNode, DecisionStatus};
@@ -3729,22 +3884,6 @@ mod with_the_feature {
         assert_eq!(
             not_ported(store.create_decision(Uuid::new_v4(), &d).await),
             NonPorte("DecisionStore::create_decision")
-        );
-        assert_eq!(
-            not_ported(store.set_decision_embedding(d.id, &[1.0f32], "m").await),
-            NonPorte("DecisionStore::set_decision_embedding")
-        );
-        assert_eq!(
-            not_ported(store.get_decision_embedding(d.id).await),
-            NonPorte("DecisionStore::get_decision_embedding")
-        );
-        assert_eq!(
-            not_ported(store.search_decisions_by_vector(&[1.0f32], 5, None).await),
-            NonPorte("DecisionStore::search_decisions_by_vector")
-        );
-        assert_eq!(
-            not_ported(store.get_decisions_without_embedding().await),
-            NonPorte("DecisionStore::get_decisions_without_embedding")
         );
         assert_eq!(
             not_ported(store.get_all_decisions_with_task_id().await),

@@ -1,0 +1,103 @@
+//! Vecteurs durables relus dans les index métier d’Obrain.
+//!
+//! Le WAL du pin courant ne porte pas les coordonnées d’un Vector au premier
+//! niveau. Un bloc List journalise ensemble le Vector imbriqué, le modèle et la
+//! date, tandis que les deux formats de l’import restent lisibles.
+
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use obrain_common::types::{ArcStr, Value};
+use obrain_core::index::vector::dot_product;
+
+#[derive(Clone)]
+pub(super) struct Embedding {
+    pub(super) valeurs: Arc<[f32]>,
+    normalisees: Arc<[f32]>,
+}
+
+impl Embedding {
+    pub(super) fn nouveau(valeurs: Arc<[f32]>) -> Result<Self> {
+        let norme_carree: f64 = valeurs.iter().map(|&v| f64::from(v).powi(2)).sum();
+        if !norme_carree.is_finite() || norme_carree == 0.0 {
+            bail!("le vecteur doit être fini et de norme non nulle");
+        }
+        // Une accumulation en f64 couvre aussi les coordonnées f32 sous-normales.
+        let inverse = norme_carree.sqrt().recip();
+        let normalisees = valeurs
+            .iter()
+            .map(|&v| (f64::from(v) * inverse) as f32)
+            .collect();
+        Ok(Self {
+            valeurs,
+            normalisees,
+        })
+    }
+
+    pub(super) fn score(&self, requete: &Self) -> Option<f64> {
+        if self.valeurs.len() != requete.valeurs.len() {
+            return None;
+        }
+        let produit = dot_product(&self.normalisees, &requete.normalisees);
+        Some((1.0 + f64::from(produit.clamp(-1.0, 1.0))) * 0.5)
+    }
+
+    pub(super) fn bloc(&self, modele: String) -> Value {
+        Value::List(
+            vec![
+                Value::Vector(self.valeurs.clone()),
+                Value::from(modele),
+                Value::from(Utc::now().to_rfc3339()),
+            ]
+            .into(),
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum VecteurStocke {
+    Absent,
+    Present(Embedding),
+    Illisible(String),
+}
+
+impl VecteurStocke {
+    pub(super) fn lire(
+        cle_bloc: &str,
+        get: impl Fn(&str) -> Option<Value>,
+    ) -> (Self, Option<ArcStr>) {
+        let (valeurs, modele) = match get(cle_bloc) {
+            Some(Value::List(champs)) => match champs.as_ref() {
+                [Value::Vector(v), Value::String(modele), Value::String(_)] => {
+                    (Ok(v.clone()), Some(modele.clone()))
+                }
+                _ => (Err(anyhow!("bloc d'embedding incomplet ou invalide")), None),
+            },
+            Some(_) => (Err(anyhow!("type du bloc d'embedding inattendu")), None),
+            None => {
+                let valeurs = match get("embedding") {
+                    None => return (Self::Absent, None),
+                    Some(Value::Vector(v)) => Ok(v),
+                    // L’import peut préserver une valeur hors de la précision f32
+                    // comme une liste. L’adaptateur Neo4j convertit aussi en f32.
+                    Some(Value::List(v)) => v
+                        .iter()
+                        .map(|x| match x {
+                            Value::Float64(n) => Ok(*n as f32),
+                            Value::Int64(n) => Ok(*n as f32),
+                            _ => Err(anyhow!("coordonnée non numérique")),
+                        })
+                        .collect::<Result<Vec<_>>>()
+                        .map(Arc::from),
+                    Some(_) => Err(anyhow!("type du vecteur importé inattendu")),
+                };
+                (valeurs, None)
+            }
+        };
+        match valeurs.and_then(Embedding::nouveau) {
+            Ok(vecteur) => (Self::Present(vecteur), modele),
+            Err(e) => (Self::Illisible(e.to_string()), None),
+        }
+    }
+}

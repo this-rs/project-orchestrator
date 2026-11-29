@@ -134,6 +134,7 @@ mod step;
 mod synapse;
 mod task;
 mod trigger;
+mod vecteur;
 mod vues;
 mod workspace;
 

@@ -485,7 +485,7 @@ fn decoder_note(
         doublons: BTreeMap::new(),
         noeud,
         note,
-        vecteur: vecteur::VecteurNote::lire(get),
+        vecteur: vecteur::VecteurNote::lire(vecteur::BLOC, get).0,
         // Neo4j selects by raw status and gives the visualization its own defaults.
         statut_vecteur_actif: matches!(status_brut.as_str(), "active" | "needs_review"),
         type_projection: note_type_brut,
