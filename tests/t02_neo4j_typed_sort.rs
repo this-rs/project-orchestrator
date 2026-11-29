@@ -31,7 +31,7 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
     assert_fresh(&raw).await;
 
     // Le client de PO, une fois la base prouvée neuve.
-    let graph = Neo4jClient::new(&instance.uri, "", "").await.unwrap();
+    let graph = Neo4jClient::new(instance.uri(), "", "").await.unwrap();
 
     let project_id = Uuid::new_v4();
     let project: ProjectNode = serde_json::from_value(json!({
@@ -153,7 +153,8 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
     // CONTRAT HISTORIQUE de `/api/tasks` (`list_all_tasks_filtered`), conservé tel quel :
     // * plan inconnu  -> 200, page vide et total 0 : le plan est un FILTRE (`MATCH`), pas
     //   une autorisation, donc « invisible » ne veut pas dire 404 ;
-    // * `sort_by` inconnu -> repli silencieux sur le tri par défaut, pas 400.
+    // * `sort_by` inconnu -> ACCEPTÉ (pas de refus). MESURÉ : l'ordre n'est PAS celui
+    //   par défaut (défaut 30,50,20,10,40 ; inconnu 30,10,20,50,40), cf. l'assertion plus bas.
     // Un 404 ou un 400 propre à une nouvelle route This ne se transpose pas ici sans
     // décision produit : ces deux-là sont le contrat de l'ancienne route et restent.
     // ----------------------------------------------------------------------------------

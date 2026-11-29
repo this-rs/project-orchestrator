@@ -4,7 +4,8 @@
 //! * starts its own container on a DYNAMIC host port picked by Docker (`-p 127.0.0.1::7687`)
 //! * is labelled with a random token this test reads back via `docker inspect` (STRONG attestation)
 //! * is proven EMPTY before any write (no node, no relationship, no constraint)
-//! * is removed on drop by container ID (never purges, nothing here deletes or reuses)
+//! * is removed on drop by its ATTESTED id, or else by its own label nonce — never by
+//!   an unverified id, so a destructor can never name a container this test did not create
 //!
 //! Needs Docker and the Neo4j image:
 //! ```text
@@ -88,14 +89,77 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A Neo4j instance created by this test, and only that one. Removed on drop by
-/// container ID (never reused, never persists).
+/// Label key of a throwaway container. The nonce is the ONLY handle a cleanup may
+/// act on: it is random per test, so it can never name somebody else's container.
+const TOKEN_LABEL: &str = "po.throwaway.token";
+
+/// A full 64-hex container id, as `docker run -d` prints it.
+fn is_container_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Does `id` carry OUR nonce? Never panics: a wrong id, a vanished container or a
+/// docker failure all answer `false`, which means "do not touch it by id".
+fn carries_token(id: &str, token: &str) -> bool {
+    let out = Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            &format!("{{{{index .Config.Labels \"{TOKEN_LABEL}\"}}}}"),
+            id,
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim() == token,
+        _ => false,
+    }
+}
+
+/// Remove ONLY containers carrying `token`. The filter is evaluated by Docker on
+/// the label, so this can never reach a container this test did not create.
+fn remove_by_token(token: &str) {
+    let out = Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            &format!("label={TOKEN_LABEL}={token}"),
+        ])
+        .output();
+    let Ok(out) = out else { return };
+    if !out.status.success() {
+        return;
+    }
+    for id in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        // THE SAME DOOR AS THE NOMINAL PATH: a FULL id, and the nonce re-read on the
+        // container before anything is removed. `ps -aq` truncates the id, and an id
+        // we cannot attest is an id we do not act on.
+        if is_container_id(id) && carries_token(id, token) {
+            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+        }
+    }
+}
+
+/// A Neo4j instance created by this test, and only that one. Removed on drop.
+///
+/// The identity is PRIVATE on purpose: the destructor acts on it, so a caller able
+/// to rewrite `id` could make `Drop` remove a container it never created. The only
+/// readable identity is [`Throwaway::uri`].
 pub struct Throwaway {
-    pub id: String,
-    pub uri: String,
+    /// The id `docker run` printed, when it was readable at all.
+    id: Option<String>,
+    /// The nonce written as the container label. The only handle a cleanup may use.
+    token: String,
+    uri: String,
 }
 
 impl Throwaway {
+    /// `bolt://127.0.0.1:<port>` of this instance — the only readable identity.
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
     /// Start a fresh throwaway Neo4j instance and wait for it to be ready.
     pub async fn start() -> Self {
         Self::start_with_image(&neo4j_image()).await
@@ -106,6 +170,15 @@ impl Throwaway {
     pub async fn start_with_image(image: &str) -> Self {
         let token = uuid::Uuid::new_v4().to_string();
         let name = format!("po-throwaway-{}", &token[..8]);
+        // THE GUARD EXISTS BEFORE THE CONTAINER. The name and the nonce are known
+        // BEFORE `docker run`, so a launch that succeeds and then fails to read its
+        // identity still has a live `Drop`, and that `Drop` finds the container by
+        // label instead of by an id it could not parse.
+        let mut me = Throwaway {
+            id: None,
+            token: token.clone(),
+            uri: String::new(),
+        };
         let id = docker(&[
             "run",
             "-d",
@@ -113,37 +186,36 @@ impl Throwaway {
             "--name",
             &name,
             "--label",
-            &format!("po.throwaway.token={token}"),
+            &format!("{TOKEN_LABEL}={token}"),
             "-p",
             "127.0.0.1::7687",
             "-e",
             "NEO4J_AUTH=none",
             image,
         ]);
+        // Validated BEFORE it becomes the destroyed identity: an unreadable output
+        // must stay on the `id = None` path, which is already guarded and cleans up
+        // by nonce.
         assert!(
-            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "docker run did not return a full container ID"
+            is_container_id(&id),
+            "docker run did not return a full container ID: {id:?}"
         );
-        // From here on the container exists: build the guard first so that every
-        // failure below removes it.
-        let mut me = Throwaway {
-            id,
-            uri: String::new(),
-        };
-        // STRONG ATTESTATION: the container carries the token we just generated
-        // and is bound to loopback only.
+        me.id = Some(id);
+        let id = me.id.as_deref().unwrap_or_default();
+        // STRONG ATTESTATION: the container carries the token we just generated and
+        // is bound to loopback only.
         let label = docker(&[
             "inspect",
             "-f",
-            "{{index .Config.Labels \"po.throwaway.token\"}}",
-            &me.id,
+            &format!("{{{{index .Config.Labels \"{TOKEN_LABEL}\"}}}}"),
+            id,
         ]);
         assert_eq!(label, token, "not the container this test created");
-        let mapping = docker(&["port", &me.id, "7687/tcp"]);
+        let mapping = docker(&["port", id, "7687/tcp"]);
         me.uri = instance_uri(&mapping).unwrap_or_else(|why| panic!("refused: {why}"));
         // Ready? (read-only probe)
         for _ in 0..120 {
-            if let Ok(g) = Self::try_connect(&me.uri).await {
+            if let Ok(g) = Self::try_connect(me.uri()).await {
                 if g.run(query("RETURN 1")).await.is_ok() {
                     return me;
                 }
@@ -155,7 +227,7 @@ impl Throwaway {
 
     /// Get a connected graph for this instance.
     pub async fn graph(&self) -> Graph {
-        Self::try_connect(&self.uri).await.unwrap()
+        Self::try_connect(self.uri()).await.unwrap()
     }
 
     /// Try to connect to the given URI. Returns a graph or an error.
@@ -174,14 +246,173 @@ impl Throwaway {
 
 impl Drop for Throwaway {
     fn drop(&mut self) {
-        // Only the container created by this test.
-        let _ = Command::new("docker").args(["rm", "-f", &self.id]).output();
+        // By id ONLY when the attestation holds. Anything else — an id we could not
+        // read, a container whose label is not ours — goes through the nonce, which
+        // is the only thing this test can name without risking somebody else's
+        // container.
+        if let Some(id) = self.id.as_deref() {
+            if carries_token(id, &self.token) {
+                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                return;
+            }
+        }
+        remove_by_token(&self.token);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un conteneur que le TEST crée (pas le code testé) : garde armée AVANT
+    /// `docker create`, donc une assertion qui échoue en cours de montage ne laisse
+    /// pas de conteneur derrière. Le nettoyage passe par le MÊME chemin attesté.
+    struct Fixture {
+        id: Option<String>,
+        token: String,
+    }
+
+    impl Fixture {
+        fn armed(token: String) -> Self {
+            Fixture { id: None, token }
+        }
+
+        fn created(mut self, id: String) -> Self {
+            assert!(
+                is_container_id(&id),
+                "identifiant de fixture tronqué : {id}"
+            );
+            self.id = Some(id);
+            self
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.as_deref() {
+                if carries_token(id, &self.token) {
+                    let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                    return;
+                }
+            }
+            remove_by_token(&self.token);
+        }
+    }
+
+    fn exists(id: &str) -> bool {
+        Command::new("docker")
+            .args(["inspect", "-f", "{{.Id}}", id])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// NÉGATIF CIBLÉ : un identifiant qui ne porte PAS notre nonce n'est jamais
+    /// supprimé. `docker create` seulement — aucun démarrage Neo4j.
+    #[test]
+    #[ignore = "creates a container: needs Docker"]
+    fn drop_never_removes_a_container_that_is_not_ours() {
+        let token = uuid::Uuid::new_v4().to_string();
+        let name = format!("po-decoy-{}", &token[..8]);
+        // Armée AVANT le lancement : si `create` réussit puis que la suite panique,
+        // le conteneur part quand même.
+        let fixture = Fixture::armed(token.clone());
+        let decoy = docker(&[
+            "create",
+            "--name",
+            &name,
+            "--label",
+            "po.throwaway.decoy=1",
+            "--label",
+            &format!("{TOKEN_LABEL}={token}"),
+            &neo4j_image(),
+            "false",
+        ]);
+        let fixture = fixture.created(decoy.clone());
+
+        // Le code testé reçoit cet identifiant, mais un nonce qui n'est pas le sien :
+        // il ne doit donc RIEN supprimer.
+        let foreign = Throwaway {
+            id: Some(decoy.clone()),
+            token: "00000000-0000-4000-8000-000000000000".to_string(),
+            uri: String::new(),
+        };
+        drop(foreign);
+        assert!(
+            exists(&decoy),
+            "un conteneur tiers a été supprimé : le Drop a agi sans attestation"
+        );
+        // La garde de fixture, elle, enlève bien SON conteneur.
+        drop(fixture);
+        assert!(
+            !exists(&decoy),
+            "la garde de fixture n'a pas nettoyé son conteneur"
+        );
+    }
+
+    /// NÉGATIF CIBLÉ : le secours du chemin `id = None` ne prend QUE les conteneurs
+    /// de notre nonce — et il est déclenché par un vrai `Drop`, pas par un appel
+    /// direct à `remove_by_token`.
+    #[test]
+    #[ignore = "creates containers: needs Docker"]
+    fn drop_without_id_removes_only_our_nonce() {
+        let ours = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let suffix = &ours[..8];
+
+        let ours_fixture = Fixture::armed(ours.clone());
+        let mine = docker(&[
+            "create",
+            "--name",
+            &format!("po-clean-ours-{suffix}"),
+            "--label",
+            &format!("{TOKEN_LABEL}={ours}"),
+            &neo4j_image(),
+            "false",
+        ]);
+        let ours_fixture = ours_fixture.created(mine.clone());
+
+        let other_fixture = Fixture::armed(other.clone());
+        let theirs = docker(&[
+            "create",
+            "--name",
+            &format!("po-clean-other-{suffix}"),
+            "--label",
+            &format!("{TOKEN_LABEL}={other}"),
+            &neo4j_image(),
+            "false",
+        ]);
+        let other_fixture = other_fixture.created(theirs.clone());
+
+        assert!(
+            exists(&mine) && exists(&theirs),
+            "les deux témoins existent"
+        );
+
+        // C'EST LE CHEMIN DE LA FUITE INITIALE : identité illisible, donc `id = None`.
+        let leaky = Throwaway {
+            id: None,
+            token: ours.clone(),
+            uri: String::new(),
+        };
+        drop(leaky);
+
+        let mine_gone = !exists(&mine);
+        let theirs_alive = exists(&theirs);
+        drop(other_fixture);
+        let other_gone = !exists(&theirs);
+        drop(ours_fixture);
+
+        assert!(mine_gone, "le conteneur portant notre nonce doit partir");
+        assert!(
+            theirs_alive,
+            "un conteneur d'un AUTRE nonce ne doit jamais partir"
+        );
+        assert!(
+            other_gone,
+            "la garde de fixture n'a pas nettoyé le second témoin"
+        );
+    }
 
     #[test]
     fn instance_guard_refuses_reserved_ports() {
