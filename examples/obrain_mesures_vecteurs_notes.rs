@@ -12,10 +12,11 @@
 //! L'empreinte identifie les octets de l'export, dont l'autorisation et
 //! l'origine doivent être attestées séparément pour un corpus réel.
 //!
-//! 200 requêtes séquentielles au plus, lancées à intervalles réguliers sur
-//! les UUID admissibles. La graine est exclue du top 10. Un périmètre plus
-//! petit utilise tous ses voisins disponibles. Les percentiles chronomètrent
-//! uniquement l'appel NoteStore, y compris la première requête après réouverture.
+//! Au plus 200 requêtes échantillonnées à intervalles réguliers parmi les UUID
+//! admissibles. Une passe à un lecteur et une à quatre lecteurs rejouent les
+//! mêmes requêtes. La graine est exclue du top 10. La première recherche après
+//! réouverture est affichée séparément. La RSS est observée par le préparateur
+//! dans le processus de recherche, au repos puis pendant les deux passes.
 
 #[cfg(not(feature = "obrain-backend"))]
 fn main() {
@@ -36,16 +37,56 @@ mod banc {
     use project_orchestrator::neo4j::traits::{NoteStore, ProjectStore};
     use project_orchestrator::notes::{Note, NoteStatus, NoteType};
     use project_orchestrator::obrain::{Creation, ObrainGraphStore, RapportOuverture};
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
-    use std::path::Path;
-    use std::time::Instant;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Barrier;
+    use tokio::task::JoinSet;
     use uuid::Uuid;
 
     const DIMENSION: usize = 768;
     const TOP: usize = 10;
     const REQUETES_MAX: usize = 200;
+    const LECTEURS: usize = 4;
+    const ENFANT: &str = "--processus-recherche";
+
+    #[derive(Serialize, Deserialize)]
+    struct Requete {
+        id: Uuid,
+        embedding: Vec<f32>,
+        attendus: Vec<Uuid>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Charge {
+        base: PathBuf,
+        scope: Option<Uuid>,
+        requetes: Vec<Requete>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Mesure {
+        rappel: f64,
+        p50_ms: f64,
+        p95_ms: f64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Mesures {
+        froide_ms: f64,
+        sequentielle: Mesure,
+        concurrente: Mesure,
+    }
+
+    struct Observation {
+        latence: Duration,
+        hits: usize,
+    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -127,6 +168,9 @@ mod banc {
 
     pub async fn executer() -> Result<()> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.len() == 1 && args[0] == ENFANT {
+            return mesurer().await;
+        }
         ensure!(
             (3..=4).contains(&args.len()),
             "attendus : <synthetic|real> <export.json> <sha256> [project_uuid]"
@@ -157,11 +201,13 @@ mod banc {
             .collect();
         ensure!(admissibles.len() >= 2, "moins de deux notes admissibles");
 
-        let requetes = REQUETES_MAX.min(admissibles.len());
-        let voisins = TOP.min(admissibles.len() - 1);
-        let echantillon = (0..requetes).map(|i| admissibles[i * admissibles.len() / requetes]);
+        let nombre_admissibles = admissibles.len();
+        let nombre_requetes = REQUETES_MAX.min(nombre_admissibles);
+        let voisins = TOP.min(nombre_admissibles - 1);
+        let echantillon =
+            (0..nombre_requetes).map(|i| admissibles[i * nombre_admissibles / nombre_requetes]);
         // Precompute the reference before loading or timing the actual store.
-        let references: Vec<_> = echantillon
+        let requetes = echantillon
             .map(|graine| {
                 let mut scores: Vec<_> = admissibles
                     .iter()
@@ -170,12 +216,18 @@ mod banc {
                     .collect();
                 // La pénalité de cicatrice intervient après cette sélection.
                 scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-                let attendus: Vec<_> = scores.into_iter().take(voisins).map(|(id, _)| id).collect();
-                (graine, attendus)
+                Requete {
+                    id: graine.id,
+                    embedding: graine.embedding.clone(),
+                    attendus: scores.into_iter().take(voisins).map(|(id, _)| id).collect(),
+                }
             })
             .collect();
 
-        let dir = tempfile::tempdir().map_err(|_| anyhow!("répertoire temporaire indisponible"))?;
+        let dir = tempfile::Builder::new()
+            .prefix("po-ovec-")
+            .tempdir()
+            .map_err(|_| anyhow!("répertoire temporaire indisponible"))?;
         let base = dir.path().join("base");
         let store = ObrainGraphStore::open(&base, Creation::Permise)
             .map_err(|_| anyhow!("création de la base temporaire impossible"))?;
@@ -210,50 +262,265 @@ mod banc {
             .await
             .map_err(|_| anyhow!("fermeture impossible"))?;
         drop(store);
-        let store = ObrainGraphStore::open(&base, Creation::Interdite)
+        let nombre_notes = notes.len();
+        drop(notes);
+        let charge = Charge {
+            base,
+            scope,
+            requetes,
+        };
+        let (mesures, rss_repos, rss_max) = observer(&charge).await?;
+
+        println!("corpus\t{mode}");
+        println!("notes\t{nombre_notes}");
+        println!("notes_admissibles\t{nombre_admissibles}");
+        println!("requêtes\t{nombre_requetes}");
+        println!("voisins\t{voisins}");
+        println!("première_recherche\t{:.3}\tms", mesures.froide_ms);
+        println!("recall@10\t{:.6}", mesures.sequentielle.rappel);
+        println!("p50\t{:.3}\tms", mesures.sequentielle.p50_ms);
+        println!("p95\t{:.3}\tms", mesures.sequentielle.p95_ms);
+        println!("lecteurs_concurrents\t{}", LECTEURS.min(nombre_requetes));
+        println!("recall@10_concurrent\t{:.6}", mesures.concurrente.rappel);
+        println!("p50_concurrent\t{:.3}\tms", mesures.concurrente.p50_ms);
+        println!("p95_concurrent\t{:.3}\tms", mesures.concurrente.p95_ms);
+        println!("rss_repos\t{rss_repos}\toctets");
+        println!("rss_max_observée\t{rss_max}\toctets");
+        println!("rss_écart_observé\t{}\toctets", rss_max - rss_repos);
+        ensure!(
+            mesures.sequentielle.rappel >= 0.95 && mesures.concurrente.rappel >= 0.95,
+            "rappel inférieur à 0,95"
+        );
+        Ok(())
+    }
+
+    async fn mesurer() -> Result<()> {
+        let mut entree = BufReader::new(tokio::io::stdin()).lines();
+        let charge: Charge = serde_json::from_str(
+            &entree
+                .next_line()
+                .await?
+                .ok_or_else(|| anyhow!("charge absente"))?,
+        )?;
+        ensure!(
+            charge.base.file_name().is_some_and(|n| n == "base")
+                && charge
+                    .base
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| { n.to_str().is_some_and(|s| s.starts_with("po-ovec-")) }),
+            "base temporaire du banc attendue"
+        );
+        for path in [charge.base.as_path(), charge.base.parent().unwrap()] {
+            ensure!(
+                std::fs::symlink_metadata(path)?.file_type().is_dir(),
+                "répertoire du banc sans lien symbolique attendu"
+            );
+        }
+        ensure!(
+            (2..=REQUETES_MAX).contains(&charge.requetes.len())
+                && charge.requetes.iter().all(|r| {
+                    r.embedding.len() == DIMENSION && (1..=TOP).contains(&r.attendus.len())
+                }),
+            "requêtes du banc invalides"
+        );
+        let store = ObrainGraphStore::open(&charge.base, Creation::Interdite)
             .map_err(|_| anyhow!("réouverture impossible"))?;
         ensure!(
             *store.rapport_d_ouverture() == RapportOuverture::default(),
             "réouverture avec réparation ou quarantaine"
         );
 
-        let mut hits = 0;
-        let mut latences = Vec::with_capacity(requetes);
-        for (graine, attendus) in references {
-            let debut = Instant::now();
-            let r = store
-                .vector_search_notes(&graine.embedding, TOP + 1, scope, None, None)
-                .await
-                .map_err(|_| anyhow!("recherche vectorielle impossible"))?;
-            latences.push(debut.elapsed());
-            let obtenus: BTreeSet<_> = r
-                .iter()
-                .filter(|(n, _)| n.id != graine.id)
-                .take(voisins)
-                .map(|(n, _)| n.id)
-                .collect();
-            hits += attendus.iter().filter(|id| obtenus.contains(*id)).count();
-        }
+        let store = Arc::new(store);
+        let charge = Arc::new(charge);
+        let mut sortie = tokio::io::stdout();
+        sortie.write_all(b"pret\n").await?;
+        sortie.flush().await?;
+        ensure!(
+            entree.next_line().await?.as_deref() == Some("mesurer"),
+            "départ absent"
+        );
+        let froide = chercher(&store, &charge.requetes[0], charge.scope).await?;
+        let mesures = Mesures {
+            froide_ms: froide.latence.as_secs_f64() * 1e3,
+            sequentielle: passe(&store, &charge, 1).await?,
+            concurrente: passe(&store, &charge, LECTEURS.min(charge.requetes.len())).await?,
+        };
+        sortie.write_all(b"termine\n").await?;
+        sortie.flush().await?;
+        ensure!(
+            entree.next_line().await?.as_deref() == Some("fermer"),
+            "fin absente"
+        );
         store
             .close()
             .await
             .map_err(|_| anyhow!("fermeture impossible"))?;
-        latences.sort_unstable();
-        let percentile_ms = |p: f64| {
-            let i = ((latences.len() - 1) as f64 * p).round() as usize;
-            latences[i].as_secs_f64() * 1e3
-        };
-        println!("corpus\t{mode}");
-        println!("notes\t{}", notes.len());
-        println!("notes_admissibles\t{}", admissibles.len());
-        println!("requêtes\t{requetes}");
-        println!("voisins\t{voisins}");
-        println!(
-            "recall@10\t{:.6}",
-            hits as f64 / (requetes * voisins) as f64
-        );
-        println!("p50\t{:.3}\tms", percentile_ms(0.50));
-        println!("p95\t{:.3}\tms", percentile_ms(0.95));
+        println!("{}", serde_json::to_string(&mesures)?);
         Ok(())
+    }
+
+    async fn chercher(
+        store: &ObrainGraphStore,
+        requete: &Requete,
+        scope: Option<Uuid>,
+    ) -> Result<Observation> {
+        let debut = Instant::now();
+        let resultats = store
+            .vector_search_notes(&requete.embedding, TOP + 1, scope, None, None)
+            .await
+            .map_err(|_| anyhow!("recherche vectorielle impossible"))?;
+        let latence = debut.elapsed();
+        let mut uniques = BTreeSet::new();
+        ensure!(
+            resultats.len() <= TOP + 1
+                && resultats.iter().all(|(note, _)| {
+                    uniques.insert(note.id)
+                        && scope.is_none_or(|p| note.project_id == Some(p))
+                        && matches!(note.status, NoteStatus::Active | NoteStatus::NeedsReview)
+                }),
+            "résultat hors périmètre, inadmissible ou dupliqué"
+        );
+        let obtenus: BTreeSet<_> = resultats
+            .iter()
+            .filter(|(note, _)| note.id != requete.id)
+            .take(requete.attendus.len())
+            .map(|(note, _)| note.id)
+            .collect();
+        ensure!(
+            obtenus.len() == requete.attendus.len(),
+            "résultat incomplet"
+        );
+        let hits = requete
+            .attendus
+            .iter()
+            .filter(|id| obtenus.contains(id))
+            .count();
+        Ok(Observation { latence, hits })
+    }
+
+    async fn passe(
+        store: &Arc<ObrainGraphStore>,
+        charge: &Arc<Charge>,
+        n: usize,
+    ) -> Result<Mesure> {
+        let barriere = Arc::new(Barrier::new(n + 1));
+        let mut lecteurs = JoinSet::new();
+        for i in 0..n {
+            let (store, charge, barriere) = (store.clone(), charge.clone(), barriere.clone());
+            lecteurs.spawn(async move {
+                let mut serie = Vec::with_capacity(charge.requetes.len().div_ceil(n));
+                barriere.wait().await;
+                for requete in charge.requetes.iter().skip(i).step_by(n) {
+                    serie.push(chercher(&store, requete, charge.scope).await?);
+                }
+                Ok::<_, anyhow::Error>(serie)
+            });
+        }
+        barriere.wait().await;
+        let mut observations = Vec::with_capacity(charge.requetes.len());
+        while let Some(serie) = lecteurs.join_next().await {
+            observations.extend(serie??);
+        }
+        observations.sort_unstable_by_key(|o| o.latence);
+        let percentile_ms = |p: usize| {
+            let i = (observations.len() * p).div_ceil(100) - 1;
+            observations[i].latence.as_secs_f64() * 1e3
+        };
+        let hits: usize = observations.iter().map(|o| o.hits).sum();
+        let voisins: usize = charge.requetes.iter().map(|r| r.attendus.len()).sum();
+        Ok(Mesure {
+            rappel: hits as f64 / voisins as f64,
+            p50_ms: percentile_ms(50),
+            p95_ms: percentile_ms(95),
+        })
+    }
+
+    async fn observer(charge: &Charge) -> Result<(Mesures, u64, u64)> {
+        let mut enfant = tokio::process::Command::new(std::env::current_exe()?)
+            .arg(ENFANT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = enfant.id().ok_or_else(|| anyhow!("PID indisponible"))?;
+        let mut entree = enfant.stdin.take().expect("entrée redirigée");
+        let mut sortie = BufReader::new(enfant.stdout.take().expect("sortie redirigée")).lines();
+        let mut charge = serde_json::to_vec(charge)?;
+        charge.push(b'\n');
+        entree.write_all(&charge).await?;
+        drop(charge);
+        ensure!(
+            sortie.next_line().await?.as_deref() == Some("pret"),
+            "processus de recherche indisponible"
+        );
+        let rss_repos = rss_octets(pid).ok_or_else(|| anyhow!("RSS indisponible"))?;
+        let mut rss_max = rss_repos;
+        let mut cadence = tokio::time::interval(Duration::from_millis(20));
+        entree.write_all(b"mesurer\n").await?;
+        loop {
+            tokio::select! {
+                line = sortie.next_line() => {
+                    ensure!(line?.as_deref() == Some("termine"), "mesure interrompue");
+                    break;
+                }
+                _ = cadence.tick() => {
+                    if let Some(rss) = rss_octets(pid) {
+                        rss_max = rss_max.max(rss);
+                    }
+                }
+            }
+        }
+        if let Some(rss) = rss_octets(pid) {
+            rss_max = rss_max.max(rss);
+        }
+        entree.write_all(b"fermer\n").await?;
+        let bilan = sortie
+            .next_line()
+            .await?
+            .ok_or_else(|| anyhow!("bilan absent"))?;
+        ensure!(
+            enfant.wait().await?.success(),
+            "le processus de recherche a échoué"
+        );
+        Ok((serde_json::from_str(&bilan)?, rss_repos, rss_max))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rss_octets(pid: u32) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let kib = status.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })?;
+        kib.checked_mul(1024)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rss_octets(pid: u32) -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let taille = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // proc_pidinfo fills the structure when it returns exactly its size.
+        let lus = unsafe {
+            libc::proc_pidinfo(
+                pid.try_into().ok()?,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                taille,
+            )
+        };
+        if lus != taille {
+            return None;
+        }
+        Some(unsafe { info.assume_init() }.pti_resident_size)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn rss_octets(_pid: u32) -> Option<u64> {
+        None
     }
 }
