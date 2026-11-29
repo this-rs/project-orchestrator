@@ -351,11 +351,17 @@ pub fn endpoint_from_env() -> Option<(String, String)> {
 // ── Windows: local named pipe (same JSON-RPC protocol) ───────────────────────
 //
 // A named pipe is LOCAL by construction: we only ever open `\\.\pipe\...`, never
-// `\\<host>\pipe\...`, so a remote peer has no path in (remote refusal). The
-// server sets `first_pipe_instance(true)` so another process cannot squat the
-// name, and the pipe's default DACL restricts access to the creating user (owner
-// + admins). An explicit per-user SDDL is a follow-up if a stricter ACL than the
-// default is required. NOTE: not compiled here (no Windows target on this host).
+// `\\<host>\pipe\...`, so a remote peer has no path in (remote refusal).
+//
+// SECURITY (review): the server reserves the FIRST instance
+// (`first_pipe_instance(true)`) so another process cannot squat the name before
+// us. Access control must name the recette (acceptance-test) user EXPLICITLY, not
+// rely on the default DACL: tokio's `ServerOptions` exposes no security
+// descriptor, so an explicit SDDL (e.g. grant the recette SID, deny Everyone)
+// requires `CreateNamedPipeW` + `SECURITY_ATTRIBUTES` through `windows-sys`, which
+// is not a dependency of this crate. LIMIT: this path is parse-checked only — not
+// compiled nor run on this host (no Windows target), and the desktop bootstrap
+// still DISABLES the pipe on Windows.
 #[cfg(windows)]
 pub type ChannelListener = String;
 
