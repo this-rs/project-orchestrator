@@ -166,25 +166,30 @@ impl MeiliClient {
     // Code indexing
     // ========================================================================
 
-    /// Index a code document
+    /// Index a code document.
     pub async fn index_code(&self, doc: &CodeDocument) -> Result<()> {
-        let index = self.client.index(index_names::CODE);
-        let task = index.add_documents(&[doc], Some("id")).await?;
-        task.wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
-            .await?;
-        Ok(())
+        self.index_code_batch(std::slice::from_ref(doc)).await
     }
 
-    /// Index multiple code documents
+    /// Wait for successful application of the code documents.
     pub async fn index_code_batch(&self, docs: &[CodeDocument]) -> Result<()> {
         if docs.is_empty() {
             return Ok(());
         }
         let index = self.client.index(index_names::CODE);
-        let task = index.add_documents(docs, Some("id")).await?;
-        task.wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
+        let task = index
+            .add_documents(docs, Some("id"))
+            .await?
+            .wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
             .await?;
-        Ok(())
+        match task {
+            meilisearch_sdk::tasks::Task::Succeeded { .. } => Ok(()),
+            meilisearch_sdk::tasks::Task::Failed { content } => Err(content.error.into()),
+            other => anyhow::bail!(
+                "indexation du code sans confirmation finale (tâche {})",
+                other.get_uid()
+            ),
+        }
     }
 
     /// Search code

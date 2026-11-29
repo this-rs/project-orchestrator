@@ -473,6 +473,8 @@ pub struct MockGraphStore {
     pub mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) fail_next_function_upsert: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_call_batch: std::sync::atomic::AtomicBool,
     /// Generic graph served by `get_entity_neighborhood` (seeded by tests).
     pub neighborhood_graph: RwLock<crate::graph::neighborhood::InMemoryGraph>,
     /// Owners and consents of the nodes of `neighborhood_graph` (scoped walk).
@@ -692,6 +694,8 @@ impl MockGraphStore {
             mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_function_upsert: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_call_batch: std::sync::atomic::AtomicBool::new(false),
             neighborhood_graph: RwLock::new(Default::default()),
             neighborhood_ownership: RwLock::new(Default::default()),
         }
@@ -7922,6 +7926,14 @@ impl CodeStore for MockGraphStore {
         calls: &[crate::parser::FunctionCall],
         project_id: Option<Uuid>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if !calls.is_empty()
+            && self
+                .fail_next_call_batch
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("écriture de CALLS interrompue");
+        }
         for call in calls {
             self.create_call_relationship(
                 &call.caller_id,
