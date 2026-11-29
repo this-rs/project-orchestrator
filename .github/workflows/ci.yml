@@ -485,7 +485,7 @@ jobs:
         run: |
           docker pull "$PO_D02B_NEO4J_IMAGE"
           docker image inspect --format '{{json .RepoDigests}}' "$PO_D02B_NEO4J_IMAGE"
-      # Four D02b witnesses and the updated row guard, without a Neo4j server.
+      # D02b witnesses, the row guard and the source-derived oracle, without Neo4j.
       - name: Pure witnesses (no Neo4j)
         run: |
           set -o pipefail
@@ -495,6 +495,9 @@ jobs:
             storage::migrator::tests::a_tombstone_row_preserves_nanoseconds_and_a_note_row_counts_truncation \
             -- --exact 2>&1 | tee /tmp/d02b-row.log
           grep -E '^test result: ok\. 1 passed; 0 failed;' /tmp/d02b-row.log
+          cargo test --locked --features obrain-backend --lib \
+            storage::migrator::conv::oracle:: 2>&1 | tee /tmp/d02b-oracle.log
+          grep -E '^test result: ok\. 10 passed; 0 failed;' /tmp/d02b-oracle.log
       # The address guard and both real witnesses, each with its own loopback Neo4j.
       - name: Real witnesses (one throwaway Neo4j per test)
         run: |
