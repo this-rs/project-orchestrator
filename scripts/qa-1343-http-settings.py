@@ -212,14 +212,13 @@ class Settings:
 
     def field(self, label, *, multiline=False, placeholder=None, within=None):
         def matches(node):
-            if node.get_role_name() not in {"entry", "text"} and not node.get_editable_text_iface():
-                return False
             names = {(node.get_name() or "").strip(), (node.get_description() or "").strip()}
             attributes = node.get_attributes() or {}
             names.update({attributes.get("placeholder-text"), attributes.get("placeholder")})
-            if label in names or (placeholder and placeholder in names):
+            if multiline and self.has_state(node, self.atspi.StateType.MULTI_LINE):
                 return True
-            return multiline and self.has_state(node, self.atspi.StateType.MULTI_LINE)
+            text_role = node.get_role_name() in {"entry", "text", "paragraph"} or node.get_editable_text_iface()
+            return bool(text_role and (label in names or (placeholder and placeholder in names)))
         return self.find(matches, within)
 
     def http_controls(self):
@@ -311,7 +310,11 @@ class Settings:
             self.press(routing, prefix=True)
             self.press("Sonnet 5")
             self.press(routing, prefix=True)
-        composer = wait_for("chat composer", lambda: self.field("Send a message...", multiline=True))
+        try:
+            composer = wait_for("chat composer", lambda: self.field("Send a message...", multiline=True))
+        except RuntimeError:
+            self.report_visible_controls()
+            raise
         self.replace_text(composer, CHAT_PROMPT)
         self.press("Send message")
         wait_for("fixture answer rendered by the chat", lambda: self.has_text(CHAT_ANSWER), seconds=55)
