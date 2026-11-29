@@ -103,6 +103,8 @@
 //! Reads are served inline (obrain reads are mmap and hash lookups); writes run
 //! on the blocking pool.
 
+#[cfg(test)]
+mod admission_oracle;
 mod agent;
 mod analytics;
 mod auth;

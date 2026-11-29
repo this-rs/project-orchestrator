@@ -41,6 +41,8 @@ pub mod persona_handlers;
 pub mod profile_handlers;
 pub mod project_handlers;
 pub mod protocol_handlers;
+#[cfg(test)]
+mod provenance_ingress_tests;
 pub mod provider_handlers;
 pub mod query;
 pub mod quota_handlers;

@@ -61,6 +61,7 @@ pub(crate) mod post_tool_hook;
 pub mod posture;
 pub mod prompt;
 pub mod prompt_sections;
+pub mod provenance;
 pub mod provider;
 #[cfg(test)]
 mod refs_wiring_tests;

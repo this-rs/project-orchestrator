@@ -166,6 +166,10 @@ pub struct MockGraphStore {
     /// Names of the reads that must fail (see `log_read`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
+    /// The private provenance of attributed events, by `(session, event)`: written in the
+    /// same critical section as the record (`store_attributed_chat_event`).
+    pub chat_event_provenance:
+        RwLock<HashMap<(Uuid, Uuid), crate::chat::provenance::StoredProvenance>>,
     /// The `shell_moved` flag of each chat session (absent: never written).
     pub session_shell_moved: RwLock<HashMap<Uuid, bool>>,
     /// PlanRun states (Runner)
@@ -536,6 +540,7 @@ impl MockGraphStore {
             read_log: std::sync::Mutex::new(Vec::new()),
             fail_reads: std::sync::Mutex::new(std::collections::HashSet::new()),
             chat_events: RwLock::new(HashMap::new()),
+            chat_event_provenance: RwLock::new(HashMap::new()),
             session_shell_moved: RwLock::new(HashMap::new()),
             plan_runs: RwLock::new(HashMap::new()),
             frozen_active_plan_runs: std::sync::Mutex::new(None),
@@ -16908,6 +16913,64 @@ impl ChatStore for MockGraphStore {
         Ok(())
     }
 
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        // One critical section for both: the record never exists without its provenance.
+        let mut store = self.chat_events.write().await;
+        let mut provenance = self.chat_event_provenance.write().await;
+        provenance.insert(
+            (session_id, event.record.id),
+            crate::chat::provenance::StoredProvenance {
+                provenance: event.provenance,
+                visible_text: event.visible_text,
+            },
+        );
+        store.entry(session_id).or_default().push(event.record);
+        Ok(())
+    }
+
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{decode_stored_provenance, RawProp};
+        // Proof of the line: the provenance is read only through exactly one stored line
+        // of the pair (same lock order as the write: events, then provenance).
+        let events = self.chat_events.read().await;
+        let lines: Vec<&ChatEventRecord> = events
+            .get(&session_id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.id == event_id)
+            .collect();
+        let line = match lines.as_slice() {
+            [] => return Ok(None),
+            [line] => *line,
+            _ => anyhow::bail!(
+                "{} lines carry the event id {event_id} in session {session_id}: ambiguous, refused",
+                lines.len()
+            ),
+        };
+        let stored = self
+            .chat_event_provenance
+            .read()
+            .await
+            .get(&(session_id, event_id))
+            .cloned();
+        match stored {
+            None => decode_stored_provenance(&line.event_type, RawProp::Absent, RawProp::Absent),
+            Some(p) => decode_stored_provenance(
+                &line.event_type,
+                RawProp::Text(p.provenance.actor.to_string()),
+                RawProp::Text(p.visible_text),
+            ),
+        }
+    }
+
     async fn get_chat_events(
         &self,
         session_id: Uuid,
@@ -17007,7 +17070,13 @@ impl ChatStore for MockGraphStore {
     }
 
     async fn delete_chat_events(&self, session_id: Uuid) -> Result<()> {
-        self.chat_events.write().await.remove(&session_id);
+        // The provenance goes with its lines (same lock order as the write).
+        let mut events = self.chat_events.write().await;
+        events.remove(&session_id);
+        self.chat_event_provenance
+            .write()
+            .await
+            .retain(|(session, _), _| *session != session_id);
         Ok(())
     }
 

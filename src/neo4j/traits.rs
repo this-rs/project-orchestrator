@@ -3720,6 +3720,37 @@ pub trait ChatStore: Send + Sync {
     async fn store_chat_events(&self, session_id: Uuid, events: Vec<ChatEventRecord>)
         -> Result<()>;
 
+    /// Store ONE `user_message` row together with the provenance of its author, in the
+    /// SAME write: never a second write, which a stop between the two would lose after
+    /// the message was acknowledged. A store that cannot do it atomically refuses (this
+    /// default): the caller keeps the unattributed [`Self::store_chat_events`], and the
+    /// provenance is never written apart. Existing callers are unchanged.
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        let _ = (session_id, event);
+        Err(anyhow::anyhow!(
+            "this store cannot store an attributed chat event atomically"
+        ))
+    }
+
+    /// The provenance stored with the event `event_id` of `session_id`: a private read,
+    /// scoped to that pair (another session's event id answers `None`). `None` too for
+    /// every event stored without a provenance, which is all the history. `Err` when two
+    /// lines carry the pair (ambiguous) or the stored value is partial or invalid
+    /// (`crate::chat::provenance::decode_stored_provenance`): never read as an absence.
+    /// The ordinary readers of the trace (`get_chat_events*`) never carry it.
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        let _ = (session_id, event_id);
+        Ok(None)
+    }
+
     /// Get chat events for a session after a given sequence number (for replay)
     async fn get_chat_events(
         &self,

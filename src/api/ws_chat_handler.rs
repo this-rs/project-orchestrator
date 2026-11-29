@@ -436,8 +436,15 @@ async fn handle_ws_chat_loop(
                                             .route_queued_user_message(&session_id, &content, Some(&claims))
                                             .await
                                     } else {
+                                        // Direct turn: the author from the claims only, the
+                                        // text as typed before composition (`typed`). The
+                                        // queued branch above is the queue's (T3).
+                                        let attribution = crate::chat::provenance::TurnAttribution::from_ingress(
+                                            Some(&claims),
+                                            &typed,
+                                        );
                                         chat_manager
-                                            .route_user_message(&session_id, &content, Some(&claims))
+                                            .route_user_message_attributed(&session_id, &content, Some(&claims), attribution)
                                             .await
                                     };
 
