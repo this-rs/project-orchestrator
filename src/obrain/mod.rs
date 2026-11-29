@@ -631,6 +631,10 @@ struct Interne {
             std::sync::mpsc::Receiver<()>,
         )>,
     >,
+    /// Signalled when a scoped read has STARTED (before it asks for the writer lock):
+    /// the observation point that lets a test wait for the read's start, not for a delay.
+    #[cfg(test)]
+    debut_lecture_scopee: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// The directory itself, when the base is a throwaway one
     /// ([`ObrainGraphStore::open_temporary`]). Declared LAST: fields drop in
     /// order, so the base is closed before its directory is removed.
@@ -1201,6 +1205,8 @@ impl ObrainGraphStore {
                 interruption: Mutex::new(None),
                 #[cfg(test)]
                 pause_durabilite: Mutex::new(None),
+                #[cfg(test)]
+                debut_lecture_scopee: Mutex::new(None),
                 _jetable: jetable,
             }),
         };

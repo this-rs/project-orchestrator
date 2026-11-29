@@ -116,6 +116,10 @@ impl ObrainGraphStore {
     ) -> Result<ScopedActivation> {
         borner(requete)?;
         let r = requete.clone();
+        #[cfg(test)]
+        if let Some(tx) = self.interne.debut_lecture_scopee.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
         self.lire_instantane(move |db, etat| marcher(db, etat, &r))
             .await
     }
@@ -1317,11 +1321,26 @@ mod tests {
             .expect("l'écrivain n'a pas atteint la durabilité")
             .unwrap();
 
+        // The read signals its START (before it asks for the writer lock). The test waits
+        // for that signal, then proves the contention on the lock the writer holds: a
+        // delay alone would be no proof.
+        let (debut_tx, debut_rx) = std::sync::mpsc::channel();
+        *store.interne.debut_lecture_scopee.lock().unwrap() = Some(debut_tx);
         let mut lecture = {
             let s = store.clone();
             let r = r.clone();
             tokio::spawn(async move { s.propagate_scoped_activation(&r).await })
         };
+        tokio::task::spawn_blocking(move || {
+            debut_rx.recv_timeout(std::time::Duration::from_secs(30))
+        })
+        .await
+        .unwrap()
+        .expect("la lecture n'a pas démarré");
+        assert!(
+            store.interne.ecrivain.try_lock().is_err(),
+            "le verrou d'écrivain devrait être tenu par l'écriture en pause"
+        );
         let pendant =
             tokio::time::timeout(std::time::Duration::from_millis(300), &mut lecture).await;
         assert!(
