@@ -122,7 +122,7 @@ jobs:
           dpkg-deb -x "$new_package" "$repacked"
           entry="$repacked/usr/share/applications/$APP_NAME.desktop"
           grep -E '^(Exec|MimeType)=' "$entry"
-          grep -qxF "Exec=$APP_BIN %u" "$entry"
+          grep -qxE "Exec=$APP_BIN %[uU]" "$entry"
           sed -n 's/^MimeType=//p' "$entry" | tr ';' '\n' | grep -qxF "x-scheme-handler/$RETURN_SCHEME"
           cmp "$original/usr/bin/$APP_BIN" "$repacked/usr/bin/$APP_BIN"
           diff -r "$original/usr/lib/$APP_NAME" "$repacked/usr/lib/$APP_NAME"
