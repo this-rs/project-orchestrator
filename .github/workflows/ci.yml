@@ -125,7 +125,10 @@ jobs:
           grep -qxE "Exec=$APP_BIN %[uU]" "$entry"
           sed -n 's/^MimeType=//p' "$entry" | tr ';' '\n' | grep -qxF "x-scheme-handler/$RETURN_SCHEME"
           cmp "$original/usr/bin/$APP_BIN" "$repacked/usr/bin/$APP_BIN"
-          diff -r "$original/usr/lib/$APP_NAME" "$repacked/usr/lib/$APP_NAME"
+          # The newer bundler can add a GStreamer directory. The app's own
+          # payload, including dist, MCP and ORT, must still match byte for byte.
+          test ! -e "$original/usr/lib/$APP_NAME/gstreamer-1.0"
+          diff -r -x gstreamer-1.0 "$original/usr/lib/$APP_NAME" "$repacked/usr/lib/$APP_NAME"
 
           install -d "$out"
           install -m 0644 "$new_package" "$out/$(basename "$old_package")"
@@ -141,6 +144,9 @@ jobs:
             printf 'rebundled_deb_sha256=%s\n' "$(sha256sum "$new_package" | cut -d ' ' -f 1)"
             printf 'desktop_binary_sha256=%s\n' "$(sha256sum "$repacked/usr/bin/$APP_BIN" | cut -d ' ' -f 1)"
             printf 'frontend_index_sha256=%s\n' "$(sha256sum "$repacked/usr/lib/$APP_NAME/dist/index.html" | cut -d ' ' -f 1)"
+            if [[ -d "$repacked/usr/lib/$APP_NAME/gstreamer-1.0" ]]; then
+              printf 'bundler_added_gstreamer=true\n'
+            fi
             grep -E '^(Exec|MimeType)=' "$entry"
           } | tee "$out/rebundle-provenance.txt"
           (cd "$out" && sha256sum ./* > SHA256SUMS)
