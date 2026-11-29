@@ -30,8 +30,11 @@
 //!
 //! # La preuve de santé, et rien d'autre
 //!
-//! This arme son autorisation par défaut (`authorize: true`) et son propre
-//! garde-fou d'écriture (`fence_writes: true`). La **seule** route publique
+//! This arme son autorisation par défaut (`authorize: true`). Le garde-fou
+//! `fence_writes`, lui, n'est armé **que** sous la feature `obrain` avec un
+//! store (builder.rs:1230-1240 au pin) : le montage T01 est in-memory, sans
+//! garde d'écriture. `POST /health → 405` prouve la méthode du probe, pas la
+//! garde de toutes les écritures. La **seule** route publique
 //! garantie est [`THIS_HEALTH_PATH`] (`GET /health` → `{"status":"ok"}`). Le
 //! catalogue étant vide dans ce lot, **aucune route d'entité ni d'écriture
 //! n'existe** : une écriture ne peut pas passer. La preuve tient donc sur :
@@ -43,7 +46,8 @@
 //! `TraceLayer`, CORS) **puis** `with_state`, et le `nest` arrive **après**. Le
 //! sous-arbre This n'hérite donc **pas** de la garde de lecture seule de PO, de
 //! la trace ni du CORS. C'est voulu pour ce lot : le catalogue est vide, il n'y
-//! a rien à écrire, et This porte ses propres `authorize` / `fence_writes`.
+//! a rien à écrire, et This arme `authorize` (son `fence_writes` n'est armé
+//! que sous `obrain` avec store, absent ici).
 //! **Avant que T02 branche un store métier**, cet ordre doit être revu : un
 //! chemin d'écriture dans le sous-arbre exigerait la trace et la garde PO, ou
 //! une décision explicite qu'il n'en a pas besoin. Porte inscrite ici, pas
@@ -130,13 +134,21 @@ pub fn build_this_subtree() -> Result<Router, String> {
     ))
 }
 
-/// Le point d'entrée unique, appelé par `create_router_with_gate`.
+/// Le point d'entrée unique, appelé par `create_router_with_gate` : il lit
+/// l'interrupteur d'environnement et délègue à [`mount_if_enabled_with`].
+pub fn mount_if_enabled(router: Router) -> Router {
+    mount_if_enabled_with(router, enabled())
+}
+
+/// Comme [`mount_if_enabled`], mais le drapeau est fourni par l'appelant — c'est
+/// le point d'injection qui rend le composeur réel testable **sans** écrire une
+/// variable d'environnement globale (une course en test parallèle).
 ///
 /// Éteint, il rend le routeur **tel quel**. Allumé mais non compilable, il rend
 /// le routeur tel quel en le disant : un montage impossible ne doit jamais
 /// empêcher PO de servir.
-pub fn mount_if_enabled(router: Router) -> Router {
-    if !enabled() {
+pub fn mount_if_enabled_with(router: Router, enabled: bool) -> Router {
+    if !enabled {
         return router;
     }
     match build_this_subtree() {

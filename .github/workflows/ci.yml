@@ -606,10 +606,16 @@ jobs:
           PO_EVAL_REPORT: ${{ github.workspace }}/target/eval-transverse/report.json
 
       # T01 — le montage This est type-vérifié par clippy (--all-features) mais
-      # jamais JOUÉ ici (ce job tourne en features par défaut). Ce pas l'exécute.
-      # `--locked` valide au passage que le lock conservateur est à jour.
+      # jamais JOUÉ ici (ce job tourne en features par défaut). Ces pas l'exécutent :
+      # (1) la couture + le pin + la preuve santé dans api::this_mount ;
+      # (2) le smoke du vrai composeur (routes). `--locked` valide le lock, et le
+      # `git diff --exit-code` atteste qu'aucun pas antérieur (nextest) ne l'a
+      # réécrit avant nous — sinon --locked passerait contre un lock modifié.
       - name: Run the This-mount qualification (feature ON)
-        run: cargo test --locked --features this-mount --lib api::this_mount
+        run: |
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          cargo test --locked --features this-mount --lib api::this_mount
+          cargo test --locked --features this-mount --lib the_real_composer_mounts_this_only_when_asked
 
       - name: Keep the T9 evaluation report
         if: always()
