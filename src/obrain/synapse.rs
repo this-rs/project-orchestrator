@@ -1080,8 +1080,8 @@ impl ObrainGraphStore {
                 if !courant {
                     continue;
                 }
-                // `n.embedding IS NOT NULL AND NOT (n)-[:SYNAPSE]->()`
-                if propriete(db, noeud, "embedding")?.is_none() {
+                // Both imported and journaled PO embeddings count for this inventory.
+                if !etat.notes.avec_vecteur(n.id) {
                     continue;
                 }
                 if !aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {

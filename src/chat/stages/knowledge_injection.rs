@@ -1282,6 +1282,9 @@ impl KnowledgeInjectionStage {
             let dense_recorded = dense_recorded.clone();
             async move {
                 let provider = provider?;
+                // A requested project can fail to resolve. Ranked chat
+                // retrieval must never turn that into a global note scan.
+                let project_id = Some(project_id?);
                 let started = std::time::Instant::now();
                 let head: String = message.chars().take(embed_query_chars).collect();
                 let embedding = match provider.embed_text(&head).await {
@@ -1373,7 +1376,8 @@ impl KnowledgeInjectionStage {
                 // répondu dans le budget : une récupération qui a échoué — sauf si
                 // la recherche de notes avait déjà écrit sa ligne (le délai a
                 // expiré pendant la recherche de décisions qui la suit).
-                if self.embeddings.is_some()
+                if _project_id.is_some()
+                    && self.embeddings.is_some()
                     && !dense_recorded.load(std::sync::atomic::Ordering::Acquire)
                 {
                     let head: String = message.chars().take(config.embed_query_chars).collect();
@@ -4193,6 +4197,29 @@ mod tests {
         );
         assert_eq!(notes[0].id, corpus.id_of(philosophical));
         assert_eq!(notes[0].source, "dense_search");
+    }
+
+    #[tokio::test]
+    async fn dense_chat_retrieval_requires_a_resolved_project() {
+        let corpus = corpus(&["Consciousness is not computable"]).await;
+        let stage = hybrid_stage(&corpus, Some(Arc::new(ConceptProvider)));
+        let question = "how is the mind aware of itself?";
+        let (scoped, _) = retrieve(&stage, &corpus, question).await;
+        assert_eq!(scoped[0].source, "dense_search");
+
+        let (unresolved, _, _, _) = stage
+            .query_knowledge_with_config(
+                question,
+                Some("project-does-not-exist"),
+                None,
+                &[],
+                &[],
+                &stage.config,
+                false,
+                None,
+            )
+            .await;
+        assert!(unresolved.is_empty());
     }
 
     // ── (c) no embedder -> BM25-only, byte for byte ─────────────────────

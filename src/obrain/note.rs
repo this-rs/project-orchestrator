@@ -80,6 +80,8 @@ use crate::notes::{
     NoteScope, NoteStatus, NoteType, PropagatedNote,
 };
 
+mod vecteur;
+
 const LABEL: &str = "Note";
 const BROUILLON: &str = "_brouillon";
 const LIEN: &str = "LINKED_TO";
@@ -116,10 +118,6 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::get_propagated_notes",
     "NoteStore::get_workspace_notes_for_project",
     "NoteStore::update_staleness_scores",
-    "NoteStore::set_note_embedding",
-    "NoteStore::get_note_embedding",
-    "NoteStore::vector_search_notes",
-    "NoteStore::list_notes_without_embedding",
 ];
 
 /// Entity types whose domain this backend ports: the only ones it can link.
@@ -355,6 +353,7 @@ pub(super) struct EntreeNote {
     doublons: BTreeMap<(String, String), usize>,
     noeud: NodeId,
     note: Note,
+    vecteur: vecteur::VecteurNote,
     mise_a_jour: Option<DateTime<Utc>>,
     liens: Vec<Lien>,
 }
@@ -368,6 +367,7 @@ impl EntreeNote {
             non_resolus: 0,
             doublons: BTreeMap::new(),
             noeud,
+            vecteur: vecteur::VecteurNote::lire(get),
             note,
             mise_a_jour,
             liens,
@@ -655,6 +655,7 @@ impl IndexNotes {
                 non_resolus: 0,
                 doublons: BTreeMap::new(),
                 noeud,
+                vecteur: vecteur::VecteurNote::lire(get),
                 note,
                 mise_a_jour: maj,
                 liens: vec![],
@@ -1821,46 +1822,58 @@ impl NoteStore for ObrainGraphStore {
 
     async fn set_note_embedding(
         &self,
-        _note_id: Uuid,
-        _embedding: &[f32],
-        _model: &str,
+        note_id: Uuid,
+        embedding: &[f32],
+        model: &str,
     ) -> Result<()> {
-        refus(
-            "NoteStore::set_note_embedding",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+        self.ecrire_embedding_note(note_id, embedding, model).await
     }
 
-    async fn get_note_embedding(&self, _note_id: Uuid) -> Result<Option<Vec<f32>>> {
-        refus(
-            "NoteStore::get_note_embedding",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+    async fn get_note_embedding(&self, note_id: Uuid) -> Result<Option<Vec<f32>>> {
+        self.lire(|_, etat| etat.notes.embedding_note(note_id))
     }
 
     async fn vector_search_notes(
         &self,
-        _embedding: &[f32],
-        _limit: usize,
-        _project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
-        _min_similarity: Option<f64>,
+        embedding: &[f32],
+        limit: usize,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        min_similarity: Option<f64>,
     ) -> Result<Vec<(Note, f64)>> {
-        refus(
-            "NoteStore::vector_search_notes",
-            "recherche vectorielle : SearchStore hors de ce lot",
-        )
+        let store = Self {
+            interne: self.interne.clone(),
+        };
+        let embedding = embedding.into();
+        let workspace_slug = workspace_slug.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let requete = vecteur::EmbeddingNote::nouveau(embedding)?;
+            store.lire(|_, etat| {
+                let espaces = if project_id.is_none() {
+                    workspace_slug
+                        .as_deref()
+                        .map(|slug| etat.espaces.projets_du_slug(slug))
+                } else {
+                    None
+                };
+                etat.notes.chercher_vecteurs(
+                    &requete,
+                    limit,
+                    project_id,
+                    espaces.as_ref(),
+                    min_similarity,
+                )
+            })
+        })
+        .await?
     }
 
     async fn list_notes_without_embedding(
         &self,
-        _limit: usize,
-        _offset: usize,
+        limit: usize,
+        offset: usize,
     ) -> Result<(Vec<Note>, usize)> {
-        refus(
-            "NoteStore::list_notes_without_embedding",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+        self.lire(|_, etat| etat.notes.notes_sans_vecteur(limit, offset))
     }
 }
 

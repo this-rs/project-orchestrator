@@ -1935,9 +1935,6 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
         limit: usize,
     ) -> Result<Vec<NoteEmbeddingPoint>> {
-        // Refused, with its reason: a note's embedding can be neither written nor read back on
-        // this backend (`NoteStore::set_note_embedding` / `get_note_embedding` refuse: obrain does
-        // not journal a vector), so an empty list could not be told from lost embeddings.
         Err(crate::obrain::NonPorte("AnalyticsStore::get_note_embeddings_for_project").into())
     }
 
