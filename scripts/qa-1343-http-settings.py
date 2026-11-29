@@ -217,7 +217,7 @@ class Settings:
             names.update({attributes.get("placeholder-text"), attributes.get("placeholder")})
             if multiline and self.has_state(node, self.atspi.StateType.MULTI_LINE):
                 return True
-            text_role = node.get_role_name() in {"entry", "text", "paragraph"} or node.get_editable_text_iface()
+            text_role = node.get_role_name() in {"entry", "text", "paragraph", "combo box"} or node.get_editable_text_iface()
             return bool(text_role and (label in names or (placeholder and placeholder in names)))
         return self.find(matches, within)
 
