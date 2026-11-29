@@ -172,3 +172,102 @@ python3 scripts/check_hors_graphe_manifest.py --json | head -40
 
 Aucun build, aucune base, aucun accès réseau : le vérificateur refuse tout chemin hors de
 `tests/fixtures/hors_graphe`.
+
+---
+
+# Exporteur de copie gelée — incrément 2 (lecture seule)
+
+Le témoin classait un manifeste écrit **à la main**. Cet incrément ajoute le producteur : un exporteur
+qui lit une **copie gelée** et écrit le manifeste, sans jamais toucher au profil vivant.
+
+## Entrée unique, sortie ailleurs
+
+```
+python3 scripts/export_hors_graphe_manifest.py \
+    --racine <copie-gelee> --references <references.json> \
+    --source 'po@4a2e1b0f' --format 'export-refs/v1' \
+    --sortie <manifeste.json> [--racine-id <etiquette>]
+```
+
+- **Racine** : fournie et attestée par l'appelant ; le champ `racine_id` du manifeste est une
+  **étiquette**, jamais un chemin absolu.
+- **Références exportées** (`references.json`) : sessions (`session`, `instance`, `transcript_id`),
+  documents (`document`, `sha256`), pièces jointes (`piece`, `session`, `sha256`) et
+  `instances_attestees`. **Aucune base n'est ouverte** : la source est un fichier.
+- **Source et format** : `--source` et `--format` sont obligatoires et doivent concorder avec les
+  références, sinon `provenance-absente` / `provenance-divergente`.
+- **Sortie** : écrite hors de la copie (sinon `hors-racine`) et hors du profil vivant.
+
+## Ce que l'exporteur n'ouvre jamais
+
+Ni clé, ni coffre, ni WAL. Un fichier dont le nom est un secret (`identity.key`, `identity.key.tmp`,
+`.key.tmp`) devient une entrée `cle-identite` en `secret-hors-manifeste` **sans longueur ni empreinte** :
+le fichier n'est pas lu, même pour le mesurer. Les classes `coffre-secrets` et `journal-obrain-wal`
+restent hors procédure : l'exporteur ne les ouvre pas, il les refuse.
+
+Aucun octet, aucun contenu, aucun chemin absolu ne sortent : ni dans le manifeste (chemins relatifs,
+`taille`, `sha256`), ni sur la sortie standard (des comptes et le digest du manifeste).
+
+## Règles réutilisées, pas réécrites
+
+Le catalogue vient de `tests/fixtures/hors_graphe/manifeste.v1.json` ; la chaîne de décision, les
+dispositions et les raisons viennent de `scripts/hors_graphe_commun.py`, partagé avec le vérificateur du
+témoin. La classification des documents passe **par la même fonction** (`decider`) que le témoin : une
+empreinte divergente y donne `hash-divergent`, une instance retirée `instance-absente`.
+
+Deux ajouts propres à la mesure, et nommés comme tels :
+
+- une transcription **absente** n'est pas « lecture seule » mais `fichier-absent` : la classe est
+  *requise*, donc R5 s'applique sans passer par R4 (il n'y a pas d'empreinte enregistrée à comparer) ;
+- la classe `fichier-non-reference` désigne un fichier présent qu'aucune référence ne nomme ; il sort en
+  `orphelin`, `lecture_seule`, jamais en `reprise`.
+
+## Refus nommés (aucun manifeste écrit)
+
+| Raison | Cas |
+| --- | --- |
+| `provenance-absente` | racine absente, `--source` ou `--format` vide, références absentes |
+| `provenance-divergente` | la source ou le format des références ne concorde pas avec l'appel |
+| `racine-profil-actif` | la racine ou la sortie chevauche le profil PO **vivant** |
+| `hors-racine` | chemin qui sort de la copie (référence ou sortie) |
+| `double-id` | deux entrées de même `(classe, id)` |
+| `procedure-sans-hash` | document ou pièce jointe sans `sha256` |
+| `portee-non-attestee` | session, instance ou identifiant manquant dans les références |
+
+Un refus est **déterministe** : deux passes donnent le même code et le même message, et aucun manifeste
+n'est laissé derrière (écriture par fichier temporaire puis renommage).
+
+## Épreuve sur fixtures synthétiques
+
+`python3 scripts/check_export_hors_graphe.py` — 56 contrôles, aucune donnée réelle :
+
+- **deux sorties octet-identiques** sur le cas nominal (même `sha256` de fichier) ;
+- manifeste et journaux **sans contenu** : ni `Question`/`Reponse`, ni octet de blob, ni marqueur de clé,
+  ni chemin absolu ;
+- cas couverts : source absente, instance/portée non attestée, double identifiant, fichier orphelin,
+  pièce jointe liée à son blob, procédure sans hash, chemin hors racine, racine = profil actif ;
+- gardes éprouvées par mutation : retirer la garde du profil, le refus `procedure-sans-hash`, l'exclusion
+  des clés, ou injecter un horodatage fait **rougir** la vérification.
+
+## Couture réelle avec H03, et preuve qui restera à faire
+
+D05 produit, pour chaque session, l'**état de ses artefacts** : transcription présente et conforme,
+absente, ou non attribuable. H03 possède la **reprise du tour** : ordre durable des événements
+(`seq`), accusé après effet, rejeu et frontière entre moteurs. La couture est exacte et étroite :
+
+- **D05 donne le verdict d'artefact** ; H03 doit démontrer qu'une session classée `reprise` **reprend
+  réellement** avec la même conversation, et qu'une session `fichier-absent` échoue par un refus **nommé**
+  tout en restant lisible depuis le graphe — jamais un silence, jamais une session à moitié reprise.
+- **Rien de D05 ne remplace `seq`** : le manifeste ne porte aucune séquence d'événements.
+
+Preuve qui restera à faire, dans cet ordre :
+
+1. **D01** fige la copie et atteste sa tête ; l'exporteur doit y retrouver les mêmes empreintes.
+2. **D02** produit des références exportées depuis la conversion (identités, dates) — sans elles,
+   aucune session réelle n'est attribuable et l'exporteur refuse (`portee-non-attestee`).
+3. **H03** reprend une session réelle au-dessus de ce manifeste, et une seule fois : la double passe
+   de l'exporteur ne prouve que la **déterminisme de la mesure**, pas l'absence d'effet double d'une
+   reprise.
+
+Tant que ces trois preuves ne sont pas produites, **aucune copie ni export réel n'est lancé** : la
+branche ne contient que la source et ses fixtures.

@@ -22,107 +22,38 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from hors_graphe_commun import (  # noqa: E402
+    DISPOSITIONS,
+    RAISONS,
+    Refus,
+    charger_manifeste,
+    constat,
+    decider,
+    resoudre_sous,
+)
+
 REPO = Path(__file__).resolve().parent.parent
 FIXTURE = REPO / "tests" / "fixtures" / "hors_graphe"
 DOC = REPO / "docs" / "migration" / "HORS-GRAPHE-INVENTAIRE.md"
 
-SCHEMA_VERSION = 1
-REGLES_VERSION = "d05-hors-graphe-v1"
-
-# Les quatre dispositions du contrat. Aucune autre n'est admise.
-DISPOSITIONS = ("reprise", "lecture_seule", "reconstitution", "incompatible")
-
-# Chaque raison est un identifiant STABLE, cite mot pour mot par le document.
-RAISONS = (
-    "presente-et-conforme",
-    "fichier-absent",
-    "hash-divergent",
-    "instance-absente",
-    "empreinte-non-calculable",
-    "empreinte-sans-raison",
-    "reconstruit-depuis-la-source",
-    "absent",
-    "secret-hors-manifeste",
-    "hors-procedure",
-    "orphelin",
-)
-
-# Un secret ne se manifeste jamais au-dela du NOM de sa reference.
-SECRET_CLASSES = ("cle-identite", "coffre-secrets")
-
 CHAMPS_OBLIGATOIRES = ("classe", "id", "source", "portee", "chemin", "hash", "taille", "attendu")
 
 
-def empreinte(chemin: Path) -> str:
-    h = hashlib.sha256()
-    with chemin.open("rb") as f:
-        for bloc in iter(lambda: f.read(1 << 20), b""):
-            h.update(bloc)
-    return h.hexdigest()
+def resoudre(racine: Path, relatif: str | None) -> Path | None:
+    try:
+        return resoudre_sous(racine, relatif)
+    except Refus as refus:
+        raise SystemExit(f"chemin hors racine temoin refuse: {refus.detail}") from refus
 
 
 def charger() -> tuple[dict, dict, Path]:
-    manifeste = json.loads((FIXTURE / "manifeste.v1.json").read_text(encoding="utf-8"))
-    if manifeste.get("schema_version") != SCHEMA_VERSION:
-        raise SystemExit(f"schema_version inattendu: {manifeste.get('schema_version')}")
-    if manifeste.get("regles_version") != REGLES_VERSION:
-        raise SystemExit(f"regles_version inattendu: {manifeste.get('regles_version')}")
+    manifeste = charger_manifeste(FIXTURE / "manifeste.v1.json")
     racine = (REPO / manifeste["racine_temoin"]).resolve()
     if not racine.is_dir() or FIXTURE.resolve() not in racine.parents:
         raise SystemExit(f"racine temoin hors du perimetre autorise: {racine}")
     return manifeste, json.loads((FIXTURE / "cas.json").read_text(encoding="utf-8")), racine
-
-
-def resoudre(racine: Path, relatif: str | None) -> Path | None:
-    """Un chemin du manifeste qui sort de la racine temoin est refuse, pas lu."""
-    if relatif is None:
-        return None
-    cible = (racine / relatif).resolve()
-    if cible != racine and racine not in cible.parents:
-        raise SystemExit(f"chemin hors racine temoin refuse: {relatif}")
-    return cible
-
-
-def constat(cible: Path | None) -> dict:
-    if cible is None or not cible.exists():
-        return {"present": False, "hash": None, "taille": None}
-    if cible.is_dir():
-        return {"present": True, "hash": None, "taille": 0}
-    return {"present": True, "hash": empreinte(cible), "taille": cible.stat().st_size}
-
-
-def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dict) -> tuple[str, str]:
-    """La chaine de regles du document, dans l'ordre. Chaque retour est nomme."""
-    classe = artefact["classe"]
-    regle = catalogue[classe]
-    h = (artefact.get("hash") or {}).get("valeur")
-
-    # R1 — un secret ne se copie ni ne s'empreint, quoi qu'il arrive ensuite.
-    if classe in SECRET_CLASSES:
-        return "incompatible", "secret-hors-manifeste"
-    # R2 — une classe que PO ne possede pas ne s'ouvre que par la procedure de son proprietaire.
-    if regle["disposition_nominale"] == "incompatible":
-        return "incompatible", "hors-procedure"
-    # R3 — un derive se reconstruit ; ses octets ne l'attestent jamais.
-    if regle["derivable"]:
-        return "reconstitution", "reconstruit-depuis-la-source"
-    # R4 — sans empreinte, aucune reprise : une raison doit etre nommee.
-    if h is None:
-        if not (artefact.get("hash") or {}).get("raison"):
-            return "incompatible", "empreinte-sans-raison"
-        return "lecture_seule", "empreinte-non-calculable"
-    # R5 — absent : refuse si la classe exige sa presence, lisible seule sinon.
-    if not constat_["present"]:
-        if regle["exigence"] == "requise":
-            return "incompatible", "fichier-absent"
-        return "lecture_seule", "absent"
-    # R6 — les octets ne sont pas ceux enregistres : jamais une reprise.
-    if constat_["hash"] != h:
-        return "incompatible", "hash-divergent"
-    # R7 — une transcription ne reprend que si son instance est encore declaree.
-    if classe == "transcription-native" and artefact.get("instance") not in instances:
-        return "lecture_seule", "instance-absente"
-    return regle["disposition_nominale"], "presente-et-conforme"
 
 
 def verifier(manifeste: dict, racine: Path) -> list[dict]:
@@ -184,7 +115,7 @@ def orphelins(manifeste: dict, racine: Path) -> list[dict]:
 
 
 def controler_cas(cas: dict, verdicts: list[dict], trouves: list[dict]) -> list[str]:
-    """Chaque artefact appartient a exactement un cas ; aucun cas ne nomme un inconnu."""
+    """Chaque artefact est couvert par au moins un cas ; aucun cas ne nomme un inconnu."""
     erreurs = []
     couverts: set[str] = set()
     connus = {v["cle"] for v in verdicts}
