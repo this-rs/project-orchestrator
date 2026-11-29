@@ -1,6 +1,11 @@
 name: CI
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      macos_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +21,7 @@ jobs:
 
   desktop:
     name: Desktop (Tauri)
-    if: github.ref == 'refs/heads/qa/1343-macos-bundle'
+    if: github.ref == 'refs/heads/qa/1343-macos-bundle' && !inputs.macos_only
     runs-on: ubuntu-latest
     # Un job figé ne doit pas tenir un lanceur 6 h (défaut GitHub).
     timeout-minutes: 45
@@ -100,10 +105,12 @@ jobs:
     timeout-minutes: 75
     env:
       FRONTEND_SHA: 77aea47bf62a98fc4e9edd253688f3e6cfbf124d
+      BACKEND_SHA: bd84373c90400357ffedcf3a27595c81f5b66b24
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: actions/checkout@v7
         with:
           repository: this-rs/project-orchestrator-frontend
@@ -131,8 +138,9 @@ jobs:
       - name: Bundle the desktop app
         run: |
           test "$(uname -m)" = arm64
-          PO_GIT_SHA="$(git rev-parse HEAD^)"
-          export PO_GIT_SHA
+          git diff --exit-code "$BACKEND_SHA" HEAD -- . \
+            ':(exclude).github/workflows/ci.yml' ':(exclude)scripts/qa-1343-macos-smoke.py'
+          export PO_GIT_SHA="$BACKEND_SHA"
           printf 'Backend source: %s\n' "$PO_GIT_SHA"
           cargo build --locked --release --target aarch64-apple-darwin --bin mcp_server --bin orchestrator
           install -d target/release
