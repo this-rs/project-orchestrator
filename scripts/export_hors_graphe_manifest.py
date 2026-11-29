@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""Exporteur D05 — manifeste d'une copie gelee, en LECTURE SEULE.
+"""Exporteur D05 — qualification sur copie synthetique, en lecture seule.
 
-Entree unique : une racine de copie gelee explicitement fournie et attestee, plus
-un fichier de references exportees (sessions, documents, pieces jointes). Aucune
+Entree : une copie synthetique et un fichier de references exportees (sessions,
+documents, pieces jointes). Un SHA-256 attendu controle l'integrite du temoin. Aucune
 base n'est ouverte, aucune cle lue, aucun coffre, aucun WAL.
 
-Sortie : un manifeste de chemins RELATIFS avec longueur et sha256, ecrit AILLEURS
-que dans la copie. Le processus ne renvoie jamais d'octets ni de contenu : ni
-dans le manifeste, ni sur la sortie standard.
+Sortie : un nouveau manifeste synthetique dans un dossier existant hors de la
+copie. La qualification reelle exige une attestation D01/D02 independante.
 
-Usage :
-    python3 scripts/export_hors_graphe_manifest.py \\
-        --racine <copie-gelee> --references <references.json> \\
-        --source 'po@4a2e1b0f' --format 'export-refs/v1' \\
-        --racine-id copie-gel-e --references-sha256 <empreinte-attestee> \
-        --sortie <manifeste.json>
+Usage
+    Voir docs/migration/HORS-GRAPHE-INVENTAIRE.md.
 
 Codes : 0 manifeste ecrit ; 3 refus nomme (aucun fichier ecrit) ; 2 usage.
 """
@@ -28,10 +23,9 @@ import os
 import re
 import stat
 import sys
-import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -61,32 +55,46 @@ def racine_profil_actif(home: Path | None = None) -> Path:
 
 
 def dedans(enfant: Path, parent: Path) -> bool:
-    enfant, parent = enfant.resolve(), parent.resolve()
     return enfant == parent or parent in enfant.parents
 
 
 def valider_provenance(args: argparse.Namespace) -> tuple[Path, Path]:
-    """Refuse une provenance absente, une racine vivante ou une sortie dans la source."""
+    """Valide le temoin et le parent physique de la nouvelle sortie."""
+    if not args.temoin_synthetique:
+        raise Refus("attestation-reelle-indisponible", "une attestation D01/D02 independante est requise")
+    if os.name != "posix":
+        raise Refus("hors-procedure", "lecture par descripteur indisponible")
     if not args.source.strip() or not args.format.strip():
         raise Refus("provenance-absente", "source ou format non fourni")
+    if not re.fullmatch(r"po@[0-9a-f]{7,40}", args.source) or args.format != "export-refs/v1":
+        raise Refus("provenance-divergente", "identifiant de source ou format de references invalide")
     if not args.racine_id or not args.references_sha256:
         raise Refus("provenance-absente", "identite de racine ou empreinte des references absente")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.racine_id):
         raise Refus("provenance-divergente", "identite de racine invalide")
     if not re.fullmatch(r"[0-9a-f]{64}", args.references_sha256):
         raise Refus("provenance-divergente", "empreinte des references invalide")
-    racine = Path(args.racine).expanduser()
+    try:
+        racine = Path(args.racine).expanduser().resolve(strict=True)
+        profil = racine_profil_actif().resolve()
+    except (OSError, RuntimeError) as e:
+        raise Refus("provenance-absente", "racine de copie inaccessible") from e
     if not racine.is_dir():
-        raise Refus("provenance-absente", "racine de copie gelee absente")
-    profil = racine_profil_actif(Path(args.home) if args.home else None)
+        raise Refus("provenance-absente", "racine de copie absente")
     if dedans(racine, profil) or dedans(profil, racine):
         raise Refus("racine-profil-actif", "la racine chevauche le profil PO vivant")
     sortie = Path(args.sortie).expanduser()
-    if dedans(sortie, racine):
+    if not sortie.name or sortie.name == "..":
+        raise Refus("sortie-indisponible", "nom de manifeste invalide")
+    try:
+        parent = sortie.parent.resolve(strict=True)
+    except (OSError, RuntimeError) as e:
+        raise Refus("sortie-indisponible", "le dossier de sortie doit exister") from e
+    if dedans(parent, racine):
         raise Refus("hors-racine", "la sortie ne peut pas vivre dans la source")
-    if dedans(sortie, profil):
+    if dedans(parent, profil):
         raise Refus("racine-profil-actif", "la sortie ne peut pas vivre dans le profil vivant")
-    return racine.resolve(), sortie
+    return racine, parent / sortie.name
 
 
 @contextmanager
@@ -326,10 +334,7 @@ def controler_doublons(entrees: list[dict]) -> None:
         vus.add(cle)
 
 
-def construire(args: argparse.Namespace) -> dict:
-    racine, _ = valider_provenance(args)
-    if os.name != "posix":
-        raise Refus("hors-procedure", "lecture par descripteur indisponible")
+def construire(args: argparse.Namespace, racine: Path) -> dict:
     catalogue = charger_manifeste(MANIFESTE_CATALOGUE)["catalogue"]
     with ExitStack() as ressources:
         try:
@@ -355,6 +360,7 @@ def construire(args: argparse.Namespace) -> dict:
               for d in ("reprise", "lecture_seule", "reconstitution", "incompatible")}
     return {
         "schema_version": SCHEMA_VERSION,
+        "qualification": "synthetique",
         "regles_version": REGLES_VERSION,
         "source": args.source.strip(),
         "format": args.format.strip(),
@@ -366,43 +372,63 @@ def construire(args: argparse.Namespace) -> dict:
     }
 
 
-def ecrire(manifeste: dict, sortie: Path) -> str:
-    sortie.parent.mkdir(parents=True, exist_ok=True)
+def verifier_dossier_sortie(parent_fd: int, parent: Path) -> None:
+    if not os.path.samestat(os.fstat(parent_fd), parent.stat(follow_symlinks=False)):
+        raise Refus("sortie-indisponible", "le dossier de sortie a change")
+
+
+def ecrire(manifeste: dict, sortie: Path, parent_fd: int) -> str:
     octets = (json.dumps(manifeste, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
-    with tempfile.NamedTemporaryFile(dir=sortie.parent, prefix=f".{sortie.name}.", delete=False) as f:
-        tmp = Path(f.name)
-        try:
+    temporaire = f".d05-{uuid4().hex}"
+    verifier_dossier_sortie(parent_fd, sortie.parent)
+    fd = os.open(temporaire, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as f:
             f.write(octets)
             f.flush()
-            f.close()
-            tmp.replace(sortie)
-        finally:
-            tmp.unlink(missing_ok=True)
+            os.fsync(f.fileno())
+        verifier_dossier_sortie(parent_fd, sortie.parent)
+        os.link(temporaire, sortie.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                follow_symlinks=False)
+    except FileExistsError as e:
+        raise Refus("sortie-deja-presente", "le manifeste doit avoir un nouveau nom") from e
+    finally:
+        os.unlink(temporaire, dir_fd=parent_fd)
     return hashlib.sha256(octets).hexdigest()
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--racine", required=True, help="racine de la copie gelee (lecture seule)")
+    parser.add_argument("--temoin-synthetique", action="store_true",
+                        help="qualifier uniquement un jeu de donnees synthetiques")
+    parser.add_argument("--racine", required=True, help="racine de la copie synthetique (lecture seule)")
     parser.add_argument("--references", required=True, help="references exportees (sessions, documents)")
     parser.add_argument("--source", required=True, help="identifiant de source, ex. po@4a2e1b0f")
     parser.add_argument("--format", required=True, help="identifiant de format des references")
     parser.add_argument("--sortie", required=True, help="manifeste a ecrire (hors de la source)")
     parser.add_argument("--racine-id", default=None, help="etiquette de la racine (jamais un chemin absolu)")
-    parser.add_argument("--references-sha256", help="empreinte des references fournie par l'attestation externe")
-    parser.add_argument("--home", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--references-sha256", help="empreinte attendue des references du temoin")
     args = parser.parse_args(argv)
 
     try:
-        manifeste = construire(args)
+        racine, sortie = valider_provenance(args)
+        drapeaux = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as ressources:
+            parent_fd = os.open(sortie.parent, drapeaux)
+            ressources.callback(os.close, parent_fd)
+            verifier_dossier_sortie(parent_fd, sortie.parent)
+            manifeste = construire(args, racine)
+            digest = ecrire(manifeste, sortie, parent_fd)
     except Refus as refus:
         print(f"REFUS {refus.raison}: {refus.detail}", file=sys.stderr)
         return 3
-    digest = ecrire(manifeste, Path(args.sortie).expanduser())
+    except OSError:
+        print("REFUS echec-io: la lecture ou la publication du manifeste a echoue", file=sys.stderr)
+        return 3
     # Aucun contenu, aucun chemin absolu, aucun octet de fichier : des comptes.
-    print(f"source {manifeste['source']} format {manifeste['format']} "
-          f"regles {manifeste['regles_version']}")
+    print("qualification synthetique")
     print("resume " + " ".join(f"{k}={v}" for k, v in manifeste["resume"].items())
           + f" entrees={manifeste['longueur_entrees']}")
     print(f"manifeste ecrit ({digest})")

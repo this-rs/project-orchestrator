@@ -179,31 +179,33 @@ Aucun build, aucune base, aucun accès réseau : le vérificateur refuse tout ch
 
 ---
 
-# Exporteur de copie gelée — incrément 2 (lecture seule)
+# Exporteur de copie synthétique en lecture seule
 
-Le témoin classait un manifeste écrit **à la main**. Cet incrément ajoute le producteur : un exporteur
-qui lit une **copie gelée** et écrit le manifeste, sans jamais toucher au profil vivant.
+L'exporteur produit le manifeste à partir d'un jeu synthétique. Le manifeste porte
+`qualification: synthetique`. Les verdicts des artefacts permettent de vérifier le
+classement et la future reprise H03 sur témoins.
 
 ## Entrée unique, sortie ailleurs
 
 ```
-python3 scripts/export_hors_graphe_manifest.py \
-    --racine <copie-gelee> --references <references.json> \
+python3 scripts/export_hors_graphe_manifest.py --temoin-synthetique \
+    --racine <copie-temoin> --references <references.json> \
     --source 'po@4a2e1b0f' --format 'export-refs/v1' \
-    --racine-id <etiquette-attestee> --references-sha256 <empreinte-attestee> \
+    --racine-id <etiquette-du-temoin> --references-sha256 <empreinte-attendue> \
     --sortie <manifeste.json>
 ```
 
-- `references.json` est un fichier régulier à la racine de la copie gelée. Il lie `source`,
-  `format_version` et `racine_id`. L'appelant fournit ces trois valeurs ainsi que le SHA-256
-  **attendu**, issu de l'attestation D01/D02. L'exporteur vérifie les octets avant de lire les
-  artefacts. L'identité de racine désigne une copie logique. Le gel et la confiance dans
-  l'attestation restent la responsabilité du producteur et de l'appelant.
+- `references.json` est un fichier régulier à la racine du témoin. Il lie `source`,
+  `format_version` et `racine_id`. L'exporteur vérifie ces valeurs et le SHA-256 attendu
+  avant de lire les artefacts. La qualification réelle exige une attestation D01/D02
+  vérifiée par une autorité indépendante qui lie identité physique de la copie, gel et
+  empreinte des références au même export.
 - Les sessions portent `session`, `projet`, `instance`, `transcript_id`, `sha256` et `taille`.
   Les documents portent `document`, `projet`, `sha256` et `taille`. Les pièces jointes portent
   `piece`, `session` et l'UUID `document`. Si une pièce fournit également `sha256` ou `taille`,
   ces valeurs doivent concorder avec le document. `instances_attestees` borne les instances.
-- **Sortie** : écrite hors de la copie (sinon `hors-racine`) et hors du profil vivant.
+- Le dossier de sortie doit exister hors de la copie et du profil vivant. La publication
+  utilise un descripteur de ce dossier et exige un nom neuf.
 
 ## Ce que l'exporteur n'ouvre jamais
 
@@ -239,7 +241,8 @@ Deux ajouts propres à la mesure, et nommés comme tels :
 
 | Raison | Cas |
 | --- | --- |
-| `provenance-absente` | racine, source, format, identité de racine, références ou SHA-256 d'attestation absent |
+| `attestation-reelle-indisponible` | exécution demandée sans mode synthétique |
+| `provenance-absente` | racine, source, format, identité de racine, références ou SHA-256 attendu absent |
 | `provenance-divergente` | identité, format ou empreinte des références divergents, métadonnées invalides |
 | `racine-profil-actif` | la racine ou la sortie chevauche le profil PO **vivant** |
 | `hors-racine` | chemin qui sort de la copie (référence ou sortie) |
@@ -247,9 +250,11 @@ Deux ajouts propres à la mesure, et nommés comme tels :
 | `procedure-sans-hash` | document sans `sha256` |
 | `portee-non-attestee` | session, instance ou identifiant manquant dans les références |
 | `fichier-non-regulier` | lien, type spécial ou changement d'identité sur le chemin d'un fichier référencé |
+| `sortie-indisponible` | dossier de sortie absent, remplacé ou nom invalide |
+| `sortie-deja-presente` | fichier ou lien déjà présent sous le nom final |
 
-Un refus est **déterministe** : deux passes donnent le même code et le même message, et aucun manifeste
-n'est laissé derrière (écriture par fichier temporaire puis renommage).
+Les cas de refus vérifient le code, le message et l'absence de nouveau manifeste. L'écriture
+publie le fichier temporaire par création atomique du nom final dans le même dossier.
 
 ## Épreuve sur fixtures synthétiques
 
@@ -265,6 +270,8 @@ n'est laissé derrière (écriture par fichier temporaire puis renommage).
 - Les contrôles d'ouverture vérifient que l'orphelin et les fichiers exclus ne sont jamais ouverts
   et que la pièce jointe ne relit pas le blob. Les tests d'attestation distinguent métadonnées
   absentes, empreinte de référence divergente et contenu du transcript divergent.
+- Les contrôles de publication couvrent un lien de sortie situé dans la copie, un alias du
+  dossier de sortie vers la copie, un nom de sortie existant et une auto-attestation.
 
 ## Couture réelle avec H03, et preuve qui restera à faire
 

@@ -54,7 +54,7 @@ def verifier(condition: bool, libelle: str, detail: str = "") -> None:
 
 def lancer(cas: str, sortie: Path, *supplement: str, racine: Path | None = None,
            references: Path | None = None, source: str = SOURCE,
-           empreinte_refs: str | None = None) -> subprocess.CompletedProcess:
+           empreinte_refs: str | None = None, temoin: bool = True) -> subprocess.CompletedProcess:
     racine = racine if racine is not None else FIXTURE / cas
     references = references if references is not None else racine / "references.json"
     argv = [sys.executable, str(OUTIL),
@@ -65,6 +65,8 @@ def lancer(cas: str, sortie: Path, *supplement: str, racine: Path | None = None,
             "--sortie", str(sortie),
             "--references-sha256", empreinte_refs or hashlib.sha256(references.read_bytes()).hexdigest(),
             "--racine-id", cas]
+    if temoin:
+        argv.append("--temoin-synthetique")
     argv.extend(supplement)
     return subprocess.run(argv, capture_output=True, text=True)
 
@@ -82,6 +84,7 @@ def cas_nominal(tmp: Path) -> dict:
              "deux executions: meme sha256 de sortie")
 
     manifeste = json.loads(octets_a)
+    verifier(manifeste.get("qualification") == "synthetique", "sortie qualifiée comme témoin")
     par_cle = {(e["classe"], e["id"]): e for e in manifeste["entrees"]}
 
     attendus = {
@@ -188,15 +191,87 @@ def cas_profil_actif(tmp: Path) -> None:
         json.dumps({"schema_version": 1, "source": SOURCE, "format_version": FORMAT,
                     "instances_attestees": ["native-temoin"], "sessions": [],
                     "documents": [], "pieces_jointes": []}) + "\n")
-    r = subprocess.run([sys.executable, str(OUTIL), "--racine", str(profil),
+    r = subprocess.run([sys.executable, str(OUTIL), "--temoin-synthetique", "--racine", str(profil),
                         "--references", str(profil / "references.json"),
                         "--source", SOURCE, "--format", FORMAT,
                         "--racine-id", "profil-factice", "--references-sha256", "0" * 64,
-                        "--sortie", str(tmp / "profil.json"), "--home", str(home)],
-                       capture_output=True, text=True)
+                        "--sortie", str(tmp / "profil.json")],
+                       env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
     verifier(r.returncode == 3 and "racine-profil-actif" in r.stderr,
              "racine = profil actif: refus", r.stderr.strip()[:200])
     verifier(not (tmp / "profil.json").exists(), "profil actif: aucun manifeste ecrit")
+
+
+def cas_publication(tmp: Path) -> None:
+    racine = tmp / "copie-publication"
+    shutil.copytree(FIXTURE / "cas-valide", racine)
+    references = racine / "references.json"
+    refs = json.loads(references.read_text())
+    refs["racine_id"] = racine.name
+    references.write_text(json.dumps(refs))
+
+    externe = tmp / "manifeste-externe.json"
+    dans_copie = racine / "sortie-vers-exterieur.json"
+    dans_copie.symlink_to(externe)
+    r = lancer(racine.name, dans_copie, racine=racine)
+    verifier(r.returncode == 3 and "hors-racine" in r.stderr,
+             "le parent de sortie dans la copie est refusé malgré le lien sortant")
+    verifier(dans_copie.is_symlink() and not externe.exists(), "la copie garde son lien intact")
+
+    alias_parent = tmp / "alias-vers-copie"
+    alias_parent.symlink_to(racine, target_is_directory=True)
+    r = lancer(racine.name, alias_parent / "sortie.json", racine=racine)
+    verifier(r.returncode == 3 and "hors-racine" in r.stderr and not (racine / "sortie.json").exists(),
+             "un parent physique dans la copie est refusé")
+
+    cible = tmp / "cible-destination.json"
+    cible.write_text("témoin existant", encoding="utf-8")
+    externe.symlink_to(cible)
+    r = lancer(racine.name, externe, racine=racine)
+    verifier(r.returncode == 3 and "sortie-deja-presente" in r.stderr,
+             "le nom final ne peut pas être un lien")
+    verifier(externe.is_symlink() and cible.read_text(encoding="utf-8") == "témoin existant",
+             "la publication ne remplace ni le lien ni sa cible")
+    r = lancer(racine.name, cible, racine=racine)
+    verifier(r.returncode == 3 and "sortie-deja-presente" in r.stderr
+             and cible.read_text(encoding="utf-8") == "témoin existant", "un manifeste déjà présent est intact")
+    verifier(not list(tmp.glob(".d05-*")), "aucun fichier temporaire après refus")
+
+    parent = tmp / "parent-original"
+    parent.mkdir()
+    deplace = tmp / "parent-deplace"
+    synchroniser = os.fsync
+
+    def echanger_parent(fd: int) -> None:
+        synchroniser(fd)
+        parent.rename(deplace)
+        parent.symlink_to(racine, target_is_directory=True)
+
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with patch.object(os, "fsync", echanger_parent):
+            try:
+                exporteur.ecrire({}, parent / "sortie.json", parent_fd)
+            except exporteur.Refus as e:
+                verifier(e.raison == "sortie-indisponible", "parent remplacé après écriture temporaire")
+            else:
+                verifier(False, "parent remplacé après écriture temporaire")
+    finally:
+        os.close(parent_fd)
+    verifier(not (racine / "sortie.json").exists() and not list(deplace.iterdir()),
+             "l'échange du parent ne produit aucune sortie et le temporaire est retiré")
+
+    sans_attestation = tmp / "attestation-reelle-indue.json"
+    r = lancer(racine.name, sans_attestation, racine=racine, temoin=False)
+    verifier(r.returncode == 3 and "attestation-reelle-indisponible" in r.stderr
+             and not sans_attestation.exists(), "le SHA de ses propres références ne permet pas la reprise réelle")
+    chemin = str(tmp / "valeur-qui-ne-doit-pas-sortir")
+    refs["source"] = chemin
+    references.write_text(json.dumps(refs))
+    r = lancer(racine.name, sans_attestation, racine=racine, source=chemin)
+    verifier(r.returncode == 3 and "provenance-divergente" in r.stderr
+             and chemin not in r.stdout + r.stderr and not sans_attestation.exists(),
+             "un chemin absolu ne peut pas devenir identifiant de source")
 
 
 def cas_reprise_attestee(tmp: Path) -> None:
@@ -302,10 +377,10 @@ def cas_reprise_attestee(tmp: Path) -> None:
 
     args = Namespace(racine=str(racine), references=str(references), source=SOURCE,
                      format=FORMAT, racine_id="copie-attestee", sortie=str(tmp / "garde.json"),
-                     references_sha256=hashlib.sha256(references.read_bytes()).hexdigest(), home=None)
+                     references_sha256=hashlib.sha256(references.read_bytes()).hexdigest())
     try:
         with patch.object(Path, "open", ouvrir_path_verifie), patch.object(os, "open", ouvrir_os_verifie):
-            manifeste = exporteur.construire(args)
+            manifeste = exporteur.construire(args, racine)
     except AssertionError as e:
         verifier(False, "lecture limitée aux seules références attestées", str(e))
     else:
@@ -327,7 +402,7 @@ def cas_reprise_attestee(tmp: Path) -> None:
         args.references_sha256 = hashlib.sha256(references.read_bytes()).hexdigest()
         try:
             with patch.object(Path, "open", ouvrir_path_verifie), patch.object(os, "open", ouvrir_os_verifie):
-                exporteur.construire(args)
+                exporteur.construire(args, racine)
         except exporteur.Refus as e:
             verifier(e.raison == "fichier-non-regulier", f"référence {ident_refuse}: refus avant ouverture")
         except AssertionError as e:
@@ -340,12 +415,13 @@ def main() -> int:
     if not FIXTURE.is_dir():
         print(f"fixtures absentes: {FIXTURE}")
         return 2
-    tmp = Path(tempfile.mkdtemp(prefix="d05-export-"))
+    tmp = Path(tempfile.mkdtemp(prefix="d05-export-")).resolve()
     try:
         manifeste = cas_nominal(tmp)
         cas_instance_non_attestee(tmp)
         cas_refus(tmp)
         cas_profil_actif(tmp)
+        cas_publication(tmp)
         cas_reprise_attestee(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
