@@ -17,21 +17,40 @@
 
 use project_orchestrator::api::this_mount::enabled_from;
 use project_orchestrator::api::this_task_descripteur::{
-    autoriser, descripteur_effectif, lire_requete_typee, pagination, schema_task, ErreurLecture,
+    autoriser, descripteur_effectif, lire_requete_typee, pagination, schema_task, AutoriteTaches,
+    ErreurLecture, ProjetAutorise,
 };
 use project_orchestrator::neo4j::mock::MockGraphStore;
 use this::core::query::query_from_args;
 use this::descriptor::framework::codes;
-use this::descriptor::query::{Page, Query};
+use this::descriptor::query::{FilterExpr, FilterOp, Page, Query};
+use this::descriptor::ContractError;
 use this::descriptor::ModuleDescriptor;
 use this_module_plan::PlanModule;
 use this_module_sdk::Module;
 use uuid::Uuid;
 
-/// Un projet que la session accède réellement : la garde le construit.
-fn projet_ok() -> project_orchestrator::api::this_task_descripteur::ProjetAutorise {
-    let p = Uuid::new_v4();
-    autoriser(&[p], p).unwrap()
+/// Une autorité de fixture : la session a un projet et le droit de lister. Pas un service
+/// d'autorisation de production.
+struct Autorite(Uuid);
+
+impl AutoriteTaches for Autorite {
+    fn projet_pour_plan(&self, _plan: Uuid) -> Result<ProjetAutorise, ContractError> {
+        autoriser(&[self.0], self.0)
+    }
+}
+
+fn autorite() -> Autorite {
+    Autorite(Uuid::new_v4())
+}
+
+/// Le filtre de portée tel que `parse_filter_json` le construit pour `{"plan": "<uuid>"}`.
+fn portee(plan: Uuid) -> FilterExpr {
+    FilterExpr::Cmp {
+        field: "plan".into(),
+        op: FilterOp::Eq,
+        value: serde_json::json!(plan),
+    }
 }
 
 fn descripteur() -> ModuleDescriptor {
@@ -57,7 +76,7 @@ async fn notre_garde_refuse_name_meme_si_l_hote_ne_l_a_pas_verifie() {
     let schema = schema_task(&d).unwrap();
     let requete = query_from_args(None, None, Some("name"), Some(10), None).unwrap();
     let store = MockGraphStore::new();
-    match lire_requete_typee(&store, &schema, &requete, projet_ok(), Uuid::new_v4()).await {
+    match lire_requete_typee(&store, &schema, &requete, &autorite()).await {
         Err(ErreurLecture::Contrat(e)) => {
             assert_eq!(e.code.as_str(), codes::QUERY_FIELD_NOT_SORTABLE)
         }
@@ -70,16 +89,17 @@ async fn un_tri_valide_par_l_hote_atteint_le_store() {
     let d = descripteur();
     let task = d.entity("task").expect("entité task");
     let schema = schema_task(&d).unwrap();
+    let plan = Uuid::new_v4();
     let requete = query_from_args(
         Some(task),
-        None,
+        Some(serde_json::json!({"plan": plan})),
         Some("due_date:desc,priority"),
         Some(2),
         Some(2),
     )
-    .expect("tri valide par l'hôte");
+    .expect("tri et filtre valides par l'hôte");
     let store = MockGraphStore::new();
-    match lire_requete_typee(&store, &schema, &requete, projet_ok(), Uuid::new_v4()).await {
+    match lire_requete_typee(&store, &schema, &requete, &autorite()).await {
         Err(ErreurLecture::Store(e)) => assert!(e.to_string().contains("non porté"), "{e}"),
         autre => panic!("le store doit être atteint : {autre:?}"),
     }
@@ -99,8 +119,9 @@ async fn la_pagination_invalide_est_refusee_avant_le_store() {
     ];
     for page in cas {
         let mut q = Query::new();
+        q.filter = Some(portee(Uuid::new_v4()));
         q.page = page;
-        match lire_requete_typee(&store, &schema, &q, projet_ok(), Uuid::new_v4()).await {
+        match lire_requete_typee(&store, &schema, &q, &autorite()).await {
             Err(ErreurLecture::Contrat(e)) => {
                 assert_eq!(e.code.as_str(), codes::QUERY_PAGE_OUT_OF_RANGE)
             }

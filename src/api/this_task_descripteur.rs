@@ -19,15 +19,36 @@
 //! `EntityDesc::field_or_overlay_mut("name")` : `sortable = false`, `filterable` vidé. Ni
 //! alias, ni nouveau champ de stockage : la surcharge ne change que ce que l'hôte accepte.
 //!
+//! # La portée : `filter={"plan": UUID}`, rien d'autre
+//!
+//! Le REST réel au pin passe par `DescriptorEntity::g_list` → `SurfaceGuard` (droit `List`)
+//! → `parse_legacy` (schéma de l'entité) → `EntityFetcher::list_query`. La portée d'une
+//! lecture de tâches est UN filtre `plan` égal à un UUID : le descripteur effectif déclare
+//! `plan` filtrable `Eq` et rien d'autre. [`extraire_plan`] n'accepte que ce `Eq` ; tout
+//! autre filtre, même accepté par le schéma (`id`, `created_at`…), est REFUSÉ avant le store,
+//! jamais ignoré en silence.
+//!
+//! # Le projet vient de l'autorité, jamais du client
+//!
+//! Aucun champ `project_id` n'existe dans le schéma, et un en-tête ou un paramètre de requête
+//! n'est jamais lu. Le projet est celui que [`AutoriteTaches::projet_pour_plan`] atteste pour
+//! l'appelant authentifié (la session), après vérification de son droit sur le plan. Le store
+//! vérifie ensuite que ce plan appartient à ce projet : un plan d'un autre projet est
+//! invisible (404). L'ordre des erreurs de [`lire_requete_typee`] : requête non portée (400),
+//! droit manquant (403), plan invisible (404).
+//!
 //! # Ce qui reste hors de ce module
 //!
-//! L'exécution de la portée, du tri et de la pagination dans le moteur (spécialisation
-//! éventuelle de `EntityFetcher::list_query`) se compose séparément ; ce module ne fait que
-//! valider et traduire le tri en [`TriTaches`].
+//! Aucune route, aucune écriture, aucune reconfiguration. L'enveloppe `EntityFetcher` (pont
+//! `require_auth` / `Claims` / `AuthContext`, projection JSON) appartient au témoin HTTP et au
+//! lot qui montera le module ; elle appelle [`lire_requete_typee`] et ne le duplique pas.
 
+use async_trait::async_trait;
 use this::descriptor::engine::query::{check, parse_legacy};
 use this::descriptor::framework::codes;
-use this::descriptor::query::{Page, Query, QuerySchema, SortDir, SortSpec, Untyped};
+use this::descriptor::query::{
+    FilterExpr, FilterOp, Page, Query, QuerySchema, SortDir, SortSpec, Untyped,
+};
 use this::descriptor::{ContractError, ModuleDescriptor};
 use uuid::Uuid;
 
@@ -36,6 +57,9 @@ use crate::neo4j::{ChampTri, PlanStore, SensTri, TriTaches};
 
 /// L'entité surchargée.
 pub const ENTITE_TACHE: &str = "task";
+
+/// Le seul champ de filtre porté : la référence au plan, `Eq` seulement.
+pub const CHAMP_PORTEE: &str = "plan";
 
 /// Champs hérités de `Data` qu'aucun modèle, écrivain ni projection `Task` de PO ne porte :
 /// non triables et non filtrables dans le descripteur effectif.
@@ -55,6 +79,13 @@ pub fn surcharger_task(desc: &mut ModuleDescriptor) -> Result<(), String> {
         champ.sortable = false;
         champ.filterable.clear();
     }
+    // La portée : `plan` est filtrable `Eq`, et rien d'autre (ni `In`, ni plage).
+    let portee = task
+        .fields
+        .iter_mut()
+        .find(|f| f.name == CHAMP_PORTEE)
+        .ok_or_else(|| format!("champ `{CHAMP_PORTEE}` absent de l'entité `{ENTITE_TACHE}`"))?;
+    portee.filterable = vec![FilterOp::Eq];
     Ok(())
 }
 
@@ -151,39 +182,117 @@ pub fn pagination(page: &Page) -> Result<(usize, usize), ContractError> {
     }
 }
 
-/// Lecture scopée depuis la `Query` TYPÉE que l'hôte a construite (`query_from_args`). C'est
-/// le chemin de `EntityFetcher::list_query` : le schéma est revérifié ici (`check`) avant
-/// toute traduction, puis le store est appelé. Un refus ne touche jamais le store.
-/// `None` = portée invisible.
-pub async fn lire_requete_typee(
-    store: &dyn PlanStore,
-    schema: &QuerySchema,
-    requete: &Query<Untyped>,
-    projet: ProjetAutorise,
-    plan_id: Uuid,
-) -> Result<Option<(Vec<TaskNode>, usize)>, ErreurLecture> {
-    check(schema, requete).map_err(ErreurLecture::Contrat)?;
-    let tri = tri_depuis_cles(&requete.sort).map_err(ErreurLecture::Contrat)?;
-    let (limite, decalage) = pagination(&requete.page).map_err(ErreurLecture::Contrat)?;
-    store
-        .list_plan_tasks_scoped(projet.id(), plan_id, tri, limite, decalage)
-        .await
-        .map_err(ErreurLecture::Store)
+/// L'unique filtre porté : `plan` égal à un UUID non nul, dans un `Cmp` nu (c'est la forme que
+/// `parse_filter_json` donne à `{"plan": "<uuid>"}`). Tout le reste est refusé, jamais ignoré :
+/// absence de filtre, `And`/`Or`/`Not`, un autre champ, un autre opérateur, une valeur qui n'est
+/// pas un UUID (y compris une référence `$context`).
+pub fn extraire_plan(filtre: Option<&FilterExpr>) -> Result<Uuid, ContractError> {
+    let malforme = |raison: &str| {
+        ContractError::framework(codes::QUERY_MALFORMED_FILTER).with_param("reason", raison)
+    };
+    match filtre {
+        None => Err(malforme("un filtre `plan` égal à un UUID est requis")),
+        Some(FilterExpr::Cmp { field, op, value }) => {
+            if field != CHAMP_PORTEE {
+                return Err(ContractError::framework(codes::QUERY_FIELD_NOT_FILTERABLE)
+                    .with_param("field", field));
+            }
+            if *op != FilterOp::Eq {
+                return Err(ContractError::framework(codes::QUERY_OP_NOT_ALLOWED)
+                    .with_param("field", field)
+                    .with_param("op", op.as_str()));
+            }
+            value
+                .as_str()
+                .and_then(|texte| Uuid::parse_str(texte).ok())
+                .filter(|plan| !plan.is_nil())
+                .ok_or_else(|| malforme("`plan` doit être un UUID non nul"))
+        }
+        Some(_) => Err(malforme(
+            "seul un filtre `plan` égal à un UUID est porté ; aucun filtre composé",
+        )),
+    }
+}
+
+/// Le seul appel du store que la lecture fait : un port étroit, pour qu'un témoin compte les
+/// appels. Tout `PlanStore` le fournit (`list_plan_tasks_scoped`).
+#[async_trait]
+pub trait LectureTachesScopee: Send + Sync {
+    async fn lire_taches_scopees(
+        &self,
+        projet: Uuid,
+        plan: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> anyhow::Result<Option<(Vec<TaskNode>, usize)>>;
+}
+
+#[async_trait]
+impl<T: PlanStore + ?Sized> LectureTachesScopee for T {
+    async fn lire_taches_scopees(
+        &self,
+        projet: Uuid,
+        plan: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> anyhow::Result<Option<(Vec<TaskNode>, usize)>> {
+        self.list_plan_tasks_scoped(projet, plan, tri, limite, decalage)
+            .await
+    }
+}
+
+/// L'autorité EXPLICITE : pour l'appelant authentifié du contexte courant, le projet de sa
+/// session si — et seulement si — il a le droit de lister les tâches de ce plan. Elle rend
+/// `AUTH_FORBIDDEN` (403) sans ce droit. Elle ne lit jamais la requête HTTP : ni en-tête, ni
+/// paramètre, ni corps. Aucun service d'autorisation de production n'est déduit d'ici ;
+/// l'implémentation est celle de l'hôte (une fixture de droits pour un témoin).
+pub trait AutoriteTaches: Send + Sync {
+    fn projet_pour_plan(&self, plan: Uuid) -> Result<ProjetAutorise, ContractError>;
 }
 
 /// L'erreur d'une lecture scopée gardée : le contrat (refusé AVANT le store) ou le store.
 #[derive(Debug)]
 pub enum ErreurLecture {
-    /// Refus du QuerySchema : le store n'a pas été appelé.
+    /// Refus de contrat : requête non portée (400), droit manquant (403), plan invisible
+    /// (404). Dans les deux premiers cas le store n'a pas été appelé.
     Contrat(ContractError),
     /// Erreur du store, après validation.
     Store(anyhow::Error),
 }
 
-/// La lecture scopée gardée : le tri est validé par le schéma donné, PUIS le store est appelé.
-/// Un tri refusé rend [`ErreurLecture::Contrat`] sans aucun accès au store.
-pub async fn lire_taches_scoped(
-    store: &dyn PlanStore,
+/// Lecture scopée depuis la `Query` TYPÉE de l'hôte (`parse_legacy` pour le REST,
+/// `query_from_args` pour GraphQL/gRPC). C'est le corps de `EntityFetcher::list_query` :
+/// 1. le schéma (`check`) puis le filtre ([`extraire_plan`]), le tri et la pagination, tous
+///    REFUSÉS avant l'autorité et le store ;
+/// 2. l'autorité atteste le projet de la session (403 sans droit) ;
+/// 3. UN appel scopé du store ; plan hors de ce projet ou absent = 404.
+pub async fn lire_requete_typee<S: LectureTachesScopee + ?Sized>(
+    store: &S,
+    schema: &QuerySchema,
+    requete: &Query<Untyped>,
+    autorite: &dyn AutoriteTaches,
+) -> Result<(Vec<TaskNode>, usize), ErreurLecture> {
+    check(schema, requete).map_err(ErreurLecture::Contrat)?;
+    let plan = extraire_plan(requete.filter.as_ref()).map_err(ErreurLecture::Contrat)?;
+    let tri = tri_depuis_cles(&requete.sort).map_err(ErreurLecture::Contrat)?;
+    let (limite, decalage) = pagination(&requete.page).map_err(ErreurLecture::Contrat)?;
+    let projet = autorite
+        .projet_pour_plan(plan)
+        .map_err(ErreurLecture::Contrat)?;
+    store
+        .lire_taches_scopees(projet.id(), plan, tri, limite, decalage)
+        .await
+        .map_err(ErreurLecture::Store)?
+        .ok_or_else(|| ErreurLecture::Contrat(ContractError::framework(codes::ENTITY_NOT_FOUND)))
+}
+
+/// La lecture scopée gardée pour un tri passé en texte (`?sort=` legacy) et un projet DÉJÀ
+/// autorisé : le tri est validé par le schéma donné, PUIS le store est appelé. Pas de filtre
+/// ici ; le chemin hôte est [`lire_requete_typee`].
+pub async fn lire_taches_scoped<S: LectureTachesScopee + ?Sized>(
+    store: &S,
     schema: &QuerySchema,
     projet: ProjetAutorise,
     plan_id: Uuid,
@@ -193,7 +302,7 @@ pub async fn lire_taches_scoped(
 ) -> Result<Option<(Vec<TaskNode>, usize)>, ErreurLecture> {
     let tri = tri_valide(schema, tri).map_err(ErreurLecture::Contrat)?;
     store
-        .list_plan_tasks_scoped(projet.id(), plan_id, tri, limite, decalage)
+        .lire_taches_scopees(projet.id(), plan_id, tri, limite, decalage)
         .await
         .map_err(ErreurLecture::Store)
 }

@@ -160,36 +160,62 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
     #[cfg(feature = "this-mount")]
     {
         use project_orchestrator::api::this_task_descripteur::{
-            autoriser, descripteur_effectif, lire_requete_typee, schema_task,
+            autoriser, descripteur_effectif, lire_requete_typee, schema_task, AutoriteTaches,
+            ProjetAutorise,
         };
         use this::core::query::query_from_args;
+        use this::descriptor::ContractError;
         use this_module_plan::PlanModule;
         use this_module_sdk::Module;
+
+        // Autorité de fixture : la session a CE projet et le droit de lister. Pas un service
+        // d'autorisation de production.
+        struct Autorite(Uuid);
+        impl AutoriteTaches for Autorite {
+            fn projet_pour_plan(&self, _plan: Uuid) -> Result<ProjetAutorise, ContractError> {
+                autoriser(&[self.0], self.0)
+            }
+        }
 
         let manifeste = serde_json::to_string(&PlanModule::manifest()).unwrap();
         let desc = descripteur_effectif(&manifeste).unwrap();
         let schema = schema_task(&desc).unwrap();
         let entite = desc.entity("task").expect("entité task");
+        let autorite = Autorite(project_id);
         let attendu: [&[u128]; 3] = [&[40, 50], &[10, 20], &[30]];
         for (page_index, ids) in attendu.iter().enumerate() {
             let requete = query_from_args(
                 Some(entite),
-                None,
+                Some(json!({"plan": plan.id})),
                 Some("priority,-due_date"),
                 Some(2),
                 Some((page_index * 2) as u32),
             )
-            .expect("tri valide par l'hôte");
-            let projet = autoriser(&[project_id], project_id).unwrap();
-            let (page, total) = lire_requete_typee(&graph, &schema, &requete, projet, plan.id)
+            .expect("tri et filtre valides par l'hôte");
+            let (page, total) = lire_requete_typee(&graph, &schema, &requete, &autorite)
                 .await
-                .expect("lecture hôte")
-                .expect("plan visible");
+                .expect("lecture hôte");
             assert_eq!(total, 5, "hôte, page {page_index}");
             assert!(
                 page.iter().map(|t| t.id.as_u128()).eq(ids.iter().copied()),
                 "hôte, page {page_index}: {page:?}"
             );
+        }
+        // Un plan d'un AUTRE projet est invisible : 404, pas une page vide.
+        let autre_projet = Autorite(Uuid::new_v4());
+        let requete = query_from_args(
+            Some(entite),
+            Some(json!({"plan": plan.id})),
+            None,
+            Some(2),
+            None,
+        )
+        .expect("filtre valide par l'hôte");
+        match lire_requete_typee(&graph, &schema, &requete, &autre_projet).await {
+            Err(project_orchestrator::api::this_task_descripteur::ErreurLecture::Contrat(e)) => {
+                assert_eq!(e.http_status_code().as_u16(), 404)
+            }
+            autre => panic!("plan d'un autre projet : 404 attendu, obtenu {autre:?}"),
         }
     }
 }
