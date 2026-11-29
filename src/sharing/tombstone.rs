@@ -308,7 +308,8 @@ mod tests {
 
     #[test]
     fn test_sign_with_key_matches_verification() {
-        let key = SigningKey::generate(&mut rand_core_06::OsRng);
+        let key =
+            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
         let ts = sign_tombstone_with_key(&key, "h".into(), Utc::now(), None);
         assert!(verify_tombstone(&ts));
     }
