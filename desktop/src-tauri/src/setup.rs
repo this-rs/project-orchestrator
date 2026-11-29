@@ -280,7 +280,7 @@ fn configured_frontend_url(
         Some(section) => section.http_listen().map_err(|error| error.to_string())?,
         None => None,
     };
-    match address {
+    let authority = match address {
         Some(ip)
             if !ip.is_unspecified()
                 && !matches!(
@@ -288,10 +288,13 @@ fn configured_frontend_url(
                     IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
                 ) =>
         {
-            Ok(format!("http://{}", SocketAddr::new(ip, port)))
+            SocketAddr::new(ip, port).to_string()
         }
-        _ => Ok(format!("http://localhost:{port}")),
-    }
+        _ => format!("localhost:{port}"),
+    };
+    url::Url::parse(&format!("http://{authority}"))
+        .map(|url| url.origin().ascii_serialization())
+        .map_err(|error| error.to_string())
 }
 
 /// Anthropic Claude connector browser origins, seeded into the remote MCP
@@ -2281,9 +2284,11 @@ mod remote_mcp_tests {
             ("127.0.0.1", "http://localhost:7600"),
             ("0.0.0.0", "http://localhost:7600"),
             ("::1", "http://localhost:7600"),
+            ("0:0:0:0:0:0:0:1", "http://localhost:7600"),
             ("::", "http://localhost:7600"),
             ("192.0.2.17", "http://192.0.2.17:7600"),
             ("2001:db8::17", "http://[2001:db8::17]:7600"),
+            ("::ffff:192.0.2.17", "http://[::ffff:c000:211]:7600"),
         ] {
             let desktop = build_desktop_section(Some(true), Some(address), None).unwrap();
             assert_eq!(
@@ -2298,6 +2303,10 @@ mod remote_mcp_tests {
         assert_eq!(
             configured_frontend_url("", None, 7600).unwrap(),
             "http://localhost:7600"
+        );
+        assert_eq!(
+            configured_frontend_url("", None, 80).unwrap(),
+            "http://localhost"
         );
     }
 
