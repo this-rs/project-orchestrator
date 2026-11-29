@@ -1055,8 +1055,12 @@ impl ObrainGraphStore {
         creer: bool,
         jetable: Option<tempfile::TempDir>,
     ) -> Result<Self> {
-        let db = ObrainDB::open(&chemin)
-            .map_err(|e| anyhow!("ouverture de la base obrain {} : {e}", chemin.display()))?;
+        let db = if creer {
+            ObrainDB::open(&chemin)
+        } else {
+            ObrainDB::open_existing_current_format(&chemin)
+        }
+        .map_err(|e| anyhow!("ouverture de la base obrain {} : {e}", chemin.display()))?;
         if creer {
             // The base is PO's from its first instant: the marker is written before
             // anything else, and a failure here is an open failure.
@@ -1481,6 +1485,32 @@ mod tests {
             fautes.is_empty(),
             "property writes outside `Ecriture::poser`: {fautes:#?}"
         );
+    }
+
+    #[test]
+    fn a_persisted_v3_header_is_rejected_without_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(ObrainGraphStore::open(dir.path(), Creation::Permise).unwrap());
+
+        // The format gate must reject the header before opening any storage zones.
+        let meta_path = dir.path().join("substrate.meta");
+        let mut meta = std::fs::read(&meta_path).unwrap();
+        assert_eq!(&meta[8..12], &4u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(&meta_path, &meta).unwrap();
+
+        for creation in [Creation::Interdite, Creation::Permise] {
+            let error = ObrainGraphStore::open(dir.path(), creation)
+                .err()
+                .expect("an existing v3 store must never be upgraded by PO");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported format version 3 (expected 4)"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&meta_path).unwrap(), meta);
+        }
     }
 
     #[test]

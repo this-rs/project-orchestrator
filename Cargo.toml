@@ -198,8 +198,8 @@ nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "b211a2e0b12
 # nor links it. Pinned by git rev like nexus (the repo is public, so cargo fetches it without a
 # sibling checkout); `pins.toml` carries the same sha for the local checkout. `obrain-common` is
 # direct because the adapter names its types (`Value`, `NodeId`).
-obrain-engine = { git = "https://github.com/obrain-db/obrain.git", rev = "2cfff7c7ef7819f103b87990994a4a1f8bc5bd92", features = ["text-index"], optional = true }
-obrain-common = { git = "https://github.com/obrain-db/obrain.git", rev = "2cfff7c7ef7819f103b87990994a4a1f8bc5bd92", optional = true }
+obrain-engine = { git = "https://github.com/obrain-db/obrain.git", rev = "658a04c28b574f10444384f5e1f8338f05743630", features = ["text-index"], optional = true }
+obrain-common = { git = "https://github.com/obrain-db/obrain.git", rev = "658a04c28b574f10444384f5e1f8338f05743630", optional = true }
 # `obrain-core` is direct for ONE name the engine does not re-export: `graph::Direction`, the
 # argument of `GraphStore::edges_from` (note.rs enumerates the edges of a node). Same rev as above.
 this-rs = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", default-features = false, features = ["in-memory"], optional = true }
@@ -209,7 +209,7 @@ this-rs = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc
 # sans la feature, ni le module ni le SDK n'entrent dans le graphe du binaire.
 this-module-plan = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", optional = true }
 this-module-sdk  = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", optional = true }
-obrain-core = { git = "https://github.com/obrain-db/obrain.git", rev = "2cfff7c7ef7819f103b87990994a4a1f8bc5bd92", features = ["text-index"], optional = true }
+obrain-core = { git = "https://github.com/obrain-db/obrain.git", rev = "658a04c28b574f10444384f5e1f8338f05743630", features = ["text-index"], optional = true }
 tokio-stream = { workspace = true }
 
 # Auth
@@ -395,7 +395,7 @@ this-module-sdk  = { git = "https://github.com/this-rs/this.git", rev = "4638d3d
 # voisinage de `src/obrain/synapse.rs`. Même rev que `obrain-engine`, sans ses features par
 # défaut, `synapse` seul (garde `cfg` d'`activation.rs`). Ni `obrain-engine/cognitive`, ni
 # activation : aucun binaire ni `cargo build` ne le voit.
-obrain-cognitive = { git = "https://github.com/obrain-db/obrain.git", rev = "2cfff7c7ef7819f103b87990994a4a1f8bc5bd92", default-features = false, features = ["synapse"] }
+obrain-cognitive = { git = "https://github.com/obrain-db/obrain.git", rev = "658a04c28b574f10444384f5e1f8338f05743630", default-features = false, features = ["synapse"] }
 
 [[bin]]
 name = "orchestrator"
