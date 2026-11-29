@@ -67,14 +67,9 @@ pub fn create_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Handle tray menu item clicks.
 ///
-/// The "settings" handler opens the desktop Settings — the setup wizard in
-/// reconfigure mode (`/setup?from=tray`: servers, auth, models) — by navigating
-/// INSIDE the single-page app (`pushState` + `popstate`), never with
-/// `window.location.href`: a full reload drops the in-memory access token and the
-/// user lands back on the login page instead of the settings. The `?from=tray`
-/// param is read reactively by the frontend (`useTrayNavigation`), which sets
-/// `trayNavigationAtom` so the wizard skips the first-run status check and
-/// pre-fills from the existing config.yaml.
+/// Settings opens the live controls inside the single-page app. Keeping the
+/// webview loaded preserves its session. The setup guard redirects new profiles
+/// to the wizard, and configured profiles reach it through Settings.
 fn handle_menu_event(app: &AppHandle, item_id: &str) {
     match item_id {
         "open" => {
@@ -86,9 +81,9 @@ fn handle_menu_event(app: &AppHandle, item_id: &str) {
                 window.set_focus().ok();
                 let _ = window.eval(
                     "(function(){var p=location.pathname;\
-                     if(p!=='/setup'){\
-                     sessionStorage.setItem('settings_return_url',p+location.search);\
-                     history.pushState({},'','/setup?from=tray');\
+                     if(p!=='/settings'){\
+                     sessionStorage.setItem('settings_return_url',p+location.search+location.hash);\
+                     history.pushState({},'','/settings');\
                      window.dispatchEvent(new PopStateEvent('popstate'));}})()",
                 );
             }
@@ -163,16 +158,28 @@ fn start_status_polling(
                         ("Neo4j: ? Unknown".into(), "MeiliSearch: ? Unknown".into())
                     };
 
-                // Check API server
-                let api_text = match reqwest::get("http://127.0.0.1:8080/health").await {
-                    Ok(resp) if resp.status().is_success() => "API Server: OK Healthy".to_string(),
-                    _ => "API Server: X Down".to_string(),
+                // Use the engine's own health route, including in native-only mode.
+                let api_text = match app.try_state::<crate::ipc::EngineLink>() {
+                    Some(link) => {
+                        let request = project_orchestrator::inprocess::InProcessRequest {
+                            method: "GET".into(),
+                            path: "/health".into(),
+                            ..Default::default()
+                        };
+                        match link.request(request, std::time::Duration::ZERO).await {
+                            Ok(response) if (200..300).contains(&response.status) => {
+                                "API Server: OK Healthy"
+                            }
+                            _ => "API Server: X Down",
+                        }
+                    }
+                    None => "API Server: ... Checking",
                 };
 
                 // Update menu item texts
                 neo4j_item.set_text(&neo4j_text).ok();
                 meili_item.set_text(&meili_text).ok();
-                api_item.set_text(&api_text).ok();
+                api_item.set_text(api_text).ok();
             }
         });
     });
