@@ -3052,7 +3052,6 @@ mod with_the_feature {
     #[tokio::test]
     async fn note_vector_manager_reembeds_and_searches_without_touching_synapses() {
         use project_orchestrator::embeddings::{EmbeddingProvider, MockEmbeddingProvider};
-        use project_orchestrator::meilisearch::mock::MockSearchStore;
         use project_orchestrator::notes::{
             CreateNoteRequest, NoteManager, NoteType, UpdateNoteRequest,
         };
@@ -3063,7 +3062,7 @@ mod with_the_feature {
         store.create_project(&a).await.unwrap();
         store.create_project(&b).await.unwrap();
         let provider = Arc::new(MockEmbeddingProvider::new(768));
-        let manager = NoteManager::new(store.clone(), Arc::new(MockSearchStore::new()))
+        let manager = NoteManager::new(store.clone(), Arc::new(store.recherche()))
             .with_embedding_provider(provider.clone());
         let request = |project_id, content: &str| CreateNoteRequest {
             project_id: Some(project_id),
