@@ -167,10 +167,7 @@ async fn revoked_capability_is_refused_at_handshake() {
     revoked.store(true, Ordering::SeqCst);
     let mut child = spawn_binary(&sock, &cap);
     let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut inp = child.stdin.take().unwrap();
-    inp.write_all(INIT.as_bytes()).await.unwrap();
-    inp.write_all(b"\n").await.unwrap();
-    inp.flush().await.unwrap();
+    let _stdin = child.stdin.take().unwrap();
     let mut line = String::new();
     let n = tokio::time::timeout(std::time::Duration::from_secs(10), out.read_line(&mut line))
         .await
