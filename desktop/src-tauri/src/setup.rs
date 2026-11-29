@@ -266,6 +266,34 @@ fn build_desktop_section(
     Ok(Some(section))
 }
 
+fn configured_frontend_url(
+    public_url: &str,
+    desktop: Option<&project_orchestrator::DesktopYamlConfig>,
+    port: u16,
+) -> Result<String, String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    if !public_url.trim().is_empty() {
+        return Ok(public_url.trim().trim_end_matches('/').to_string());
+    }
+    let address = match desktop {
+        Some(section) => section.http_listen().map_err(|error| error.to_string())?,
+        None => None,
+    };
+    match address {
+        Some(ip)
+            if !ip.is_unspecified()
+                && !matches!(
+                    ip,
+                    IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+                ) =>
+        {
+            Ok(format!("http://{}", SocketAddr::new(ip, port)))
+        }
+        _ => Ok(format!("http://localhost:{port}")),
+    }
+}
+
 /// Anthropic Claude connector browser origins, seeded into the remote MCP
 /// origin allowlist so the "Add connector" browser flow passes the
 /// DNS-rebinding Origin check. Server-side fetchers send no Origin and are
@@ -792,13 +820,8 @@ pub fn generate_config(config: SetupConfig) -> Result<String, String> {
         .map(|oidc| oidc.client_secret.clone())
         .filter(|s| !s.is_empty());
 
-    // Use public_url for frontend_url/redirect_uri when configured (reverse proxy),
-    // otherwise default to localhost.
-    let frontend_url = if config.public_url.trim().is_empty() {
-        format!("http://localhost:{}", config.server_port)
-    } else {
-        config.public_url.trim().trim_end_matches('/').to_string()
-    };
+    let frontend_url =
+        configured_frontend_url(&config.public_url, desktop.as_ref(), config.server_port)?;
 
     // Parse access restrictions from frontend
     let allowed_email_domain = if config.allowed_email_domain.trim().is_empty() {
@@ -2251,6 +2274,32 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod remote_mcp_tests {
     use super::*;
+
+    #[test]
+    fn the_wizard_uses_the_selected_http_interface_for_its_default_callback() {
+        for (address, expected) in [
+            ("127.0.0.1", "http://localhost:7600"),
+            ("0.0.0.0", "http://localhost:7600"),
+            ("::1", "http://localhost:7600"),
+            ("::", "http://localhost:7600"),
+            ("192.0.2.17", "http://192.0.2.17:7600"),
+            ("2001:db8::17", "http://[2001:db8::17]:7600"),
+        ] {
+            let desktop = build_desktop_section(Some(true), Some(address), None).unwrap();
+            assert_eq!(
+                configured_frontend_url("", desktop.as_ref(), 7600).unwrap(),
+                expected
+            );
+            assert_eq!(
+                configured_frontend_url(" https://po.example/ ", desktop.as_ref(), 7600).unwrap(),
+                "https://po.example"
+            );
+        }
+        assert_eq!(
+            configured_frontend_url("", None, 7600).unwrap(),
+            "http://localhost:7600"
+        );
+    }
 
     #[test]
     fn reconfigure_keeps_the_desktop_exposure_unless_the_wizard_changes_it() {

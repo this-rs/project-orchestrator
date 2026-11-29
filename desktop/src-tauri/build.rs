@@ -38,6 +38,7 @@ const APP_COMMANDS: &[&str] = &[
     "detect_claude_code",
     "detect_shell_path",
     "check_cli_status",
+    "check_codex_status",
     "install_cli",
     "setup_claude_code",
     "verify_oidc_discovery",

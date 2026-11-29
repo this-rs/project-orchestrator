@@ -15,6 +15,7 @@
     "allow-read-config",
     "allow-detect-shell-path",
     "allow-check-cli-status",
+    "allow-check-codex-status",
     "allow-install-cli",
     "allow-setup-claude-code",
     "allow-verify-oidc-discovery",

@@ -50,6 +50,7 @@ url = "2"
 
 # Error handling
 anyhow = "1"
+tempfile = "3"
 
 # Embedding model management (setup wizard)
 fastembed = { version = "7.3", optional = true }

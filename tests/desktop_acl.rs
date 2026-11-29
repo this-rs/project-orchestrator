@@ -118,10 +118,11 @@ fn splash_calls() -> BTreeSet<String> {
 /// console bridge of the initialization script in `main.rs` calls in that window.
 ///
 /// The web app lives in another repository, so this list is kept by hand: a command
-/// the web app starts to call must be added here AND to `app-main.json` and
-/// `remote.json`, which is exactly the decision this test forces.
+/// the web app starts to call must be added here and to `app-main.json`.
+/// `LOCAL_ORIGIN_ONLY` records which commands stay out of `remote.json`.
 const WEB_APP_CALLS: &[&str] = &[
     "check_cli_status",
+    "check_codex_status",
     "check_docker",
     "check_embedding_model",
     "check_update",
@@ -132,6 +133,7 @@ const WEB_APP_CALLS: &[&str] = &[
     "get_server_port",
     "install_cli",
     "install_update",
+    "oidc_return_schemes",
     "open_docker_desktop",
     "open_url",
     "pick_directory",
@@ -164,10 +166,10 @@ const NOT_EXPOSED: &[&str] = &[
     "stop_docker_services",
 ];
 
-/// The native transport: granted to the app's own origin ONLY. A page served over
-/// HTTP (the remote-origin capability), which anyone on the chosen interface may
-/// reach when HTTP exposure is on, must never reach the engine through IPC.
+/// Commands available only to the embedded app, including the native transport
+/// and the setup wizard's local Codex probe.
 const LOCAL_ORIGIN_ONLY: &[&str] = &[
+    "check_codex_status",
     "po_request",
     "po_save_original",
     "po_transport",
@@ -256,7 +258,7 @@ fn the_http_origin_receives_only_the_shared_commands() {
 }
 
 #[test]
-fn the_native_transport_is_never_granted_to_an_http_origin() {
+fn app_only_commands_are_never_granted_to_an_http_origin() {
     let remote = capability("remote.json");
     let main = capability("app-main.json");
     for command in LOCAL_ORIGIN_ONLY {

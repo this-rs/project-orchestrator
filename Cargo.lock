@@ -6514,6 +6514,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-plugin-websocket",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

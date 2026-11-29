@@ -1,3 +1,6 @@
+use std::io::{self, Write};
+use std::path::Path;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
@@ -40,9 +43,19 @@ pub async fn po_save_original(
     let path = path
         .into_path()
         .map_err(|e| IpcError::Body(format!("invalid save destination: {e}")))?;
-    tokio::fs::write(path, bytes)
+    tokio::task::spawn_blocking(move || save_original(&path, &bytes))
         .await
+        .map_err(|e| IpcError::Body(format!("save task failed: {e}")))?
         .map_err(|e| IpcError::Body(format!("could not save document: {e}")))
+}
+
+fn save_original(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let directory = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut staged = tempfile::NamedTempFile::new_in(directory.unwrap_or_else(|| Path::new(".")))?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
 }
 
 fn suggested_filename(filename: &str) -> String {
@@ -82,7 +95,7 @@ fn suggested_filename(filename: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::suggested_filename;
+    use super::{save_original, suggested_filename};
 
     #[test]
     fn preserves_the_unicode_name_and_extension() {
@@ -106,5 +119,31 @@ mod tests {
         assert_eq!(suggested_filename(""), "document");
         let too_long = format!("{}.pdf", "a".repeat(256));
         assert_eq!(suggested_filename(&too_long), "document");
+    }
+
+    #[test]
+    fn saves_the_exact_bytes_to_the_selected_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.pdf");
+        std::fs::write(&path, "previous version").unwrap();
+
+        save_original(&path, &[0, 127, 255]).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), [0, 127, 255]);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_destination_and_removes_the_staged_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("original.pdf");
+        std::fs::create_dir(&path).unwrap();
+        let existing = path.join("existing");
+        std::fs::write(&existing, "keep").unwrap();
+
+        assert!(save_original(&path, b"new content").is_err());
+
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }
