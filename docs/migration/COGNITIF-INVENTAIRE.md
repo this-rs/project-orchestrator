@@ -25,6 +25,21 @@ JSON `[disposition, type, scope]`. Même clé, même contenu : une seule ligne, 
 octet. Même clé, contenu différent : refus nommé. Les identifiants restent du texte (`0007` ≠ `7`).
 Chaque ligne porte règle, version des règles, disposition, raison et `promotion_native: false`, toujours.
 
+## Ancien codage de clé : collision, aucun lecteur, aucune migration
+
+Le premier candidat (`94fa75f3`, jamais publié) joignait les champs par `|` et écrivait le scope
+`workspace/projet` avec `∅` pour une partie absente. Trois paires d'identités distinctes y avaient la **même
+préimage**, donc la même clé : `(source, version)` = `("s|x", "y")` et `("s", "x|y")` ; `("a/b", "c")` et
+`("a", "b/c")` ; un scope absent (`None`) et la chaîne `∅`. Les tests de ce module prouvent d'abord l'égalité
+des préimages v1, puis la séparation en `c03-cle-v1` (JSON structuré, `null` pour l'absence). Une première
+paire de test (source `s`, id `x|y` contre source `s|x`, id `y`) ne collisionnait pas : la version s'intercale
+entre la source et l'id. Elle est conservée comme contre-exemple de ce qui n'est pas une collision.
+
+**Aucun manifeste ni lecteur de l'ancien codage n'existe dans ce périmètre** : l'ancien prototype n'a produit
+aucune ligne durable. Si un manifeste issu de ce codage réapparaît, il est **refusé** ou **régénéré depuis les
+descripteurs source** par `inventorier`. Il n'est jamais migré à partir de son hash, parce que ce hash est
+ambigu : une clé v1 ne dit pas laquelle des identités en collision elle désignait.
+
 ## Inventaire
 
 Les colonnes « source autoritative », « version » et « scope » décrivent ce que la règle lit ; la « clé » est

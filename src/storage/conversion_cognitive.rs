@@ -469,23 +469,81 @@ mod tests {
             .clone()
     }
 
+    /// The v1 key preimage, as the first candidate (`94fa75f3`) built it: fields joined by `|`,
+    /// scope as `workspace/projet` with `∅` for an absent part. Kept ONLY to prove the collision:
+    /// nothing reads it, and no v1 manifest was ever produced.
+    fn preimage_v1(e: &EntreeSource) -> String {
+        let scope = format!(
+            "{}/{}",
+            e.workspace.as_deref().unwrap_or("∅"),
+            e.projet.as_deref().unwrap_or("∅")
+        );
+        format!("{}|{}|{}|{}|{}", e.source, e.version, e.type_, e.id, scope)
+    }
+
+    fn avec(source: &str, version: &str, ws: Option<&str>, projet: Option<&str>) -> EntreeSource {
+        let mut x = e("synapse", "1", &[]);
+        x.source = source.into();
+        x.version = version.into();
+        x.workspace = ws.map(Into::into);
+        x.projet = projet.map(Into::into);
+        x
+    }
+
+    /// Proves, for a pair, that the v1 preimages are EQUAL (so v1 gave one key to two identities)
+    /// and that the v2 keys differ (so both lines are kept).
+    fn prouve_collision_v1_separee_en_v2(a: EntreeSource, b: EntreeSource) {
+        assert_ne!(a, b, "two different identities");
+        assert_eq!(preimage_v1(&a), preimage_v1(&b), "v1 preimages are equal");
+        assert_eq!(
+            sha(&preimage_v1(&a)),
+            sha(&preimage_v1(&b)),
+            "so is the v1 key"
+        );
+        assert_ne!(cle(&a), cle(&b), "the v2 keys differ");
+        assert_eq!(inventorier(&[a, b]).unwrap().lignes.len(), 2);
+    }
+
     #[test]
-    fn identities_containing_the_old_separators_do_not_merge() {
-        // Under `a|b|c` joins, these pairs hashed the same string.
+    fn source_and_version_with_a_pipe_collided_in_v1_and_are_separated_in_v2() {
+        // (source, version) = ("s|x", "y") against ("s", "x|y"), everything else equal.
+        prouve_collision_v1_separee_en_v2(
+            avec("s|x", "y", Some("ws"), Some("p")),
+            avec("s", "x|y", Some("ws"), Some("p")),
+        );
+    }
+
+    #[test]
+    fn a_slash_in_the_scope_collided_in_v1_and_is_separated_in_v2() {
+        prouve_collision_v1_separee_en_v2(
+            avec("s", "v1", Some("a/b"), Some("c")),
+            avec("s", "v1", Some("a"), Some("b/c")),
+        );
+    }
+
+    #[test]
+    fn an_absent_scope_part_collided_with_its_symbol_in_v1_and_is_separated_in_v2() {
+        prouve_collision_v1_separee_en_v2(
+            avec("s", "v1", None, Some("p")),
+            avec("s", "v1", Some("∅"), Some("p")),
+        );
+        prouve_collision_v1_separee_en_v2(
+            avec("s", "v1", Some("w"), None),
+            avec("s", "v1", Some("w"), Some("∅")),
+        );
+    }
+
+    #[test]
+    fn the_first_witness_pair_did_not_collide_in_v1() {
+        // (source "s", id "x|y") against (source "s|x", id "y"): the version sits between
+        // source and id, so the v1 preimages differ. That pair proved nothing; the
+        // (source, version) pair above is the real counter-example.
         let mut a = e("synapse", "x|y", &[]);
         a.source = "s".into();
         let mut b = e("synapse", "y", &[]);
         b.source = "s|x".into();
+        assert_ne!(preimage_v1(&a), preimage_v1(&b));
         assert_ne!(cle(&a), cle(&b));
-        let mut c = e("synapse", "1", &[]);
-        c.workspace = Some("a/b".into());
-        c.projet = Some("c".into());
-        let mut d = e("synapse", "1", &[]);
-        d.workspace = Some("a".into());
-        d.projet = Some("b/c".into());
-        assert_ne!(cle(&c), cle(&d));
-        let both = inventorier(&[a, b, c, d]).unwrap();
-        assert_eq!(both.lignes.len(), 4);
     }
 
     #[test]
