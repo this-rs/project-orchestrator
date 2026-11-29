@@ -951,14 +951,11 @@ jobs:
           grep -E 'test result: ok\. 17 passed; 0 failed' /tmp/c03-temoin.log
 
       # Unit tests inside src/obrain are not included by the integration-test
-      # binaries above, nor by the default-feature unit test job. The auth test
-      # depends on wall-clock scheduling; re-enable it after stabilizing it.
+      # binaries above, nor by the default-feature unit test job.
       - name: Run the obrain library unit tests
         run: |
           set -o pipefail
-          cargo test --features obrain-backend --lib obrain:: -- \
-            --skip obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou \
-            2>&1 | tee /tmp/obrain-lib.log
+          cargo test --features obrain-backend --lib obrain:: 2>&1 | tee /tmp/obrain-lib.log
           grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/obrain-lib.log
 
   # ==========================================================================

@@ -816,6 +816,19 @@ fn consommer_jeton(
     Ok(Some((jeton, utilisateur)))
 }
 
+impl ObrainGraphStore {
+    async fn consommer_jeton_avec_horloge(
+        &self,
+        token_hash: &str,
+        maintenant: impl FnOnce() -> DateTime<Utc> + Send + 'static,
+    ) -> Result<Option<(RefreshTokenNode, Option<UserNode>)>> {
+        let hash = token_hash.to_string();
+        // Sample the clock under the writer lock, like Neo4j after MATCH.
+        self.ecrire(|| (), move |(), w| consommer_jeton(w, &hash, maintenant()))
+            .await
+    }
+}
+
 // ============================================================================
 // AuthStore
 // ============================================================================
@@ -1000,10 +1013,7 @@ impl AuthStore for ObrainGraphStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<(RefreshTokenNode, Option<UserNode>)>> {
-        let hash = token_hash.to_string();
-        // The instant is taken UNDER the writer lock: a token that expires while the
-        // call waits for the lock is expired (as Neo4j evaluates it after the MATCH).
-        self.ecrire(|| (), move |(), w| consommer_jeton(w, &hash, Utc::now()))
+        self.consommer_jeton_avec_horloge(token_hash, Utc::now)
             .await
     }
 
@@ -1687,52 +1697,34 @@ mod tests {
         assert!(proprietes >= 9, "only {proprietes} property points reached");
     }
 
-    /// The instant of a consumption is taken under the writer lock: a token that
-    /// expires while the call waits behind a slow write is expired, not consumed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// The clock is read under the real writer lock and determines expiry.
+    #[tokio::test]
     async fn la_consommation_prend_l_heure_sous_le_verrou() {
-        use crate::obrain::Durabilite;
-        let store =
-            ObrainGraphStore::open_temporary_avec(Durabilite::LenteAPourTest(2000)).unwrap();
+        let store = ObrainGraphStore::open_temporary().unwrap();
         let user_id = Uuid::new_v4();
-        let t0 = Utc::now();
-        // Created in ~2 s (the slow durability step): ~1 s of life left after.
-        store
-            .create_refresh_token(
-                user_id,
-                "empreinte-lente",
-                t0 + chrono::Duration::seconds(3),
-            )
-            .await
-            .unwrap();
-        assert!(
-            Utc::now() < t0 + chrono::Duration::milliseconds(2700),
-            "setup too slow"
-        );
-        // A slow write holds the writer lock ~2 s; the consumption is called during
-        // it, while the token is still valid, and runs after it, once it has expired.
-        let (_, consomme) = tokio::join!(
-            store.create_mcp_token(
-                user_id,
-                "jti-lent",
-                "l",
-                "s",
-                t0 + chrono::Duration::days(1)
-            ),
-            async {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                assert!(
-                    Utc::now() < t0 + chrono::Duration::seconds(3),
-                    "called too late"
-                );
-                store.consume_refresh_token("empreinte-lente").await
-            }
-        );
-        assert!(Utc::now() > t0 + chrono::Duration::seconds(3));
-        assert!(
-            consomme.unwrap().is_none(),
-            "expired while waiting for the lock: not a valid rotation"
-        );
+        let expiration = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let seconde = chrono::Duration::seconds(1);
+        for (hash, instant, valide) in [
+            ("empreinte-valide", expiration - seconde, true),
+            ("empreinte-expiree", expiration + seconde, false),
+        ] {
+            store
+                .create_refresh_token(user_id, hash, expiration)
+                .await
+                .unwrap();
+            let interne = store.interne.clone();
+            let resultat = store
+                .consommer_jeton_avec_horloge(hash, move || {
+                    assert!(matches!(
+                        interne.ecrivain.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    instant
+                })
+                .await
+                .unwrap();
+            assert_eq!(resultat.is_some(), valide, "{hash}");
+        }
         store.close().await.unwrap();
     }
 
