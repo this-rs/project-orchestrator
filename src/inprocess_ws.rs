@@ -1508,6 +1508,26 @@ mod tests {
     /// listening port appears in this process and this test says so.
     #[tokio::test]
     async fn the_fixture_binds_nothing() {
+        const CHILD: &str = "PO_TEST_WS_LISTENER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Other tests open local ports in the shared test process.
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "inprocess_ws::tests::the_fixture_binds_nothing"])
+                .env(CHILD, "1")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(WAIT, child.output())
+                .await
+                .expect("listener probe finished")
+                .expect("listener probe started");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+
         let Some(before) = listening_ports() else {
             eprintln!("lsof is not available: the port check cannot run here");
             return;
