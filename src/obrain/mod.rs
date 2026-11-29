@@ -104,6 +104,8 @@
 //! on the blocking pool.
 
 mod agent;
+#[cfg(test)]
+mod admission_oracle;
 mod analytics;
 mod auth;
 mod chat;
