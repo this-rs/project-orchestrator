@@ -1,0 +1,13 @@
+{
+  "fictif": "OUI - temoin synthetique export",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Question 9 du temoin export."
+    },
+    {
+      "role": "assistant",
+      "content": "Reponse neuf : aucun reference ne me nomme."
+    }
+  ]
+}

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import check_hors_graphe_manifest as verifier
+import hors_graphe_commun as commun
 
 
 class VerificationHorsGraphe(unittest.TestCase):
@@ -49,8 +50,9 @@ class VerificationHorsGraphe(unittest.TestCase):
                 (racine / artefact["chemin"]).write_bytes(b"fixture")
 
             with (
-                patch.object(verifier, "resoudre", wraps=verifier.resoudre) as resoudre,
-                patch.object(verifier, "empreinte", wraps=verifier.empreinte) as empreinte,
+                patch.object(commun, "resoudre_sous", wraps=commun.resoudre_sous) as resoudre,
+                patch.object(commun, "constat", wraps=commun.constat) as constater,
+                patch.object(commun, "empreinte", wraps=commun.empreinte) as empreinte,
             ):
                 verdicts = verifier.verifier(manifeste, racine)
                 orphelins = verifier.orphelins(manifeste, racine)
@@ -64,6 +66,7 @@ class VerificationHorsGraphe(unittest.TestCase):
             )
             self.assertEqual(orphelins, [])
             resoudre.assert_not_called()
+            constater.assert_not_called()
             empreinte.assert_not_called()
 
     def test_taille_divergente_avant_instance_absente(self):
@@ -73,8 +76,10 @@ class VerificationHorsGraphe(unittest.TestCase):
             racine = Path(dossier).resolve()
             chemin = racine / artefact["chemin"]
             chemin.write_bytes(b"fixture")
-            artefact["hash"]["valeur"] = verifier.empreinte(chemin)
-            [verdict] = verifier.verifier(manifeste, racine)
+            artefact["hash"]["valeur"] = commun.empreinte(chemin)
+            with patch.object(commun, "empreinte", wraps=commun.empreinte) as empreinte:
+                [verdict] = verifier.verifier(manifeste, racine)
+            empreinte.assert_called_once_with(chemin)
 
         self.assertEqual(
             (verdict["disposition"], verdict["raison"]),

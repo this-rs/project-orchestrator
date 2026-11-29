@@ -22,111 +22,30 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import hors_graphe_commun as commun  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 FIXTURE = REPO / "tests" / "fixtures" / "hors_graphe"
 DOC = REPO / "docs" / "migration" / "HORS-GRAPHE-INVENTAIRE.md"
 
-SCHEMA_VERSION = 1
-REGLES_VERSION = "d05-hors-graphe-v1"
-
-# Les quatre dispositions du contrat. Aucune autre n'est admise.
-DISPOSITIONS = ("reprise", "lecture_seule", "reconstitution", "incompatible")
-
-# Chaque raison est un identifiant STABLE, cite mot pour mot par le document.
-RAISONS = (
-    "presente-et-conforme",
-    "fichier-absent",
-    "hash-divergent",
-    "instance-absente",
-    "empreinte-non-calculable",
-    "empreinte-sans-raison",
-    "reconstruit-depuis-la-source",
-    "absent",
-    "secret-hors-manifeste",
-    "hors-procedure",
-    "orphelin",
-)
-
-# Un secret ne se manifeste jamais au-dela du NOM de sa reference.
-SECRET_CLASSES = ("cle-identite", "coffre-secrets")
-
 CHAMPS_OBLIGATOIRES = ("classe", "id", "source", "portee", "chemin", "hash", "taille", "attendu")
 
 
-def empreinte(chemin: Path) -> str:
-    h = hashlib.sha256()
-    with chemin.open("rb") as f:
-        for bloc in iter(lambda: f.read(1 << 20), b""):
-            h.update(bloc)
-    return h.hexdigest()
+def resoudre(racine: Path, relatif: str | None) -> Path | None:
+    try:
+        return commun.resoudre_sous(racine, relatif)
+    except commun.Refus as refus:
+        raise SystemExit(f"chemin hors racine temoin refuse: {refus.detail}") from refus
 
 
 def charger() -> tuple[dict, dict, Path]:
-    manifeste = json.loads((FIXTURE / "manifeste.v1.json").read_text(encoding="utf-8"))
-    if manifeste.get("schema_version") != SCHEMA_VERSION:
-        raise SystemExit(f"schema_version inattendu: {manifeste.get('schema_version')}")
-    if manifeste.get("regles_version") != REGLES_VERSION:
-        raise SystemExit(f"regles_version inattendu: {manifeste.get('regles_version')}")
+    manifeste = commun.charger_manifeste(FIXTURE / "manifeste.v1.json")
     racine = (REPO / manifeste["racine_temoin"]).resolve()
     if not racine.is_dir() or FIXTURE.resolve() not in racine.parents:
         raise SystemExit(f"racine temoin hors du perimetre autorise: {racine}")
     return manifeste, json.loads((FIXTURE / "cas.json").read_text(encoding="utf-8")), racine
-
-
-def resoudre(racine: Path, relatif: str | None) -> Path | None:
-    """Un chemin du manifeste qui sort de la racine temoin est refuse, pas lu."""
-    if relatif is None:
-        return None
-    cible = (racine / relatif).resolve()
-    if cible != racine and racine not in cible.parents:
-        raise SystemExit(f"chemin hors racine temoin refuse: {relatif}")
-    return cible
-
-
-def constat(cible: Path | None) -> dict:
-    if cible is None or not cible.exists():
-        return {"present": False, "hash": None, "taille": None}
-    if cible.is_dir():
-        return {"present": True, "hash": None, "taille": 0}
-    return {"present": True, "hash": empreinte(cible), "taille": cible.stat().st_size}
-
-
-def refus_avant_constat(classe: str, regle: dict) -> tuple[str, str] | None:
-    """R1 et R2 ne necessitent aucun acces au chemin de l'artefact."""
-    # R1 — un secret ne se copie ni ne s'empreint, quoi qu'il arrive ensuite.
-    if classe in SECRET_CLASSES:
-        return "incompatible", "secret-hors-manifeste"
-    # R2 — une classe que PO ne possede pas ne s'ouvre que par la procedure de son proprietaire.
-    if regle["disposition_nominale"] == "incompatible":
-        return "incompatible", "hors-procedure"
-    return None
-
-
-def decider_apres_constat(
-    artefact: dict, regle: dict, instances: list[str], constat_: dict
-) -> tuple[str, str]:
-    """Regles R3 a R8, une fois R1 et R2 ecartees."""
-    h = (artefact.get("hash") or {}).get("valeur")
-    # R3 — un derive se reconstruit ; ses octets ne l'attestent jamais.
-    if regle["derivable"]:
-        return "reconstitution", "reconstruit-depuis-la-source"
-    # R4 — sans empreinte, aucune reprise : une raison doit etre nommee.
-    if h is None:
-        if not (artefact.get("hash") or {}).get("raison"):
-            return "incompatible", "empreinte-sans-raison"
-        return "lecture_seule", "empreinte-non-calculable"
-    # R5 — absent : refuse si la classe exige sa presence, lisible seule sinon.
-    if not constat_["present"]:
-        if regle["exigence"] == "requise":
-            return "incompatible", "fichier-absent"
-        return "lecture_seule", "absent"
-    # R6 — les octets ne sont pas ceux enregistres : jamais une reprise.
-    if constat_["hash"] != h or constat_["taille"] != artefact["taille"]:
-        return "incompatible", "hash-divergent"
-    # R7 — une transcription ne reprend que si son instance est encore declaree.
-    if artefact["classe"] == "transcription-native" and artefact.get("instance") not in instances:
-        return "lecture_seule", "instance-absente"
-    return regle["disposition_nominale"], "presente-et-conforme"
 
 
 def verifier(manifeste: dict, racine: Path) -> list[dict]:
@@ -145,10 +64,10 @@ def verifier(manifeste: dict, racine: Path) -> list[dict]:
             raise SystemExit(f"cle dupliquee dans le manifeste: {cle}")
         vus.add(cle)
         regle = catalogue[artefact["classe"]]
-        refus = refus_avant_constat(artefact["classe"], regle)
+        refus = commun.refus_avant_constat(artefact["classe"], regle)
         if refus is None:
-            c = constat(resoudre(racine, artefact["chemin"]))
-            disposition, raison = decider_apres_constat(artefact, regle, instances, c)
+            c = commun.constat(resoudre(racine, artefact["chemin"]))
+            disposition, raison = commun.decider_apres_constat(artefact, regle, instances, c)
             present = c["present"]
         else:
             disposition, raison = refus
@@ -174,7 +93,7 @@ def orphelins(manifeste: dict, racine: Path) -> list[dict]:
         if not chemin:
             continue
         classe = artefact["classe"]
-        if refus_avant_constat(classe, manifeste["catalogue"][classe]) is None:
+        if commun.refus_avant_constat(classe, manifeste["catalogue"][classe]) is None:
             nommes.add(resoudre(racine, chemin))
         else:
             exclus.add(Path(chemin).as_posix())
@@ -197,7 +116,7 @@ def orphelins(manifeste: dict, racine: Path) -> list[dict]:
 
 
 def controler_cas(cas: dict, verdicts: list[dict], trouves: list[dict]) -> list[str]:
-    """Chaque artefact appartient a exactement un cas ; aucun cas ne nomme un inconnu."""
+    """Chaque artefact est couvert par au moins un cas ; aucun cas ne nomme un inconnu."""
     erreurs = []
     couverts: set[str] = set()
     connus = {v["cle"] for v in verdicts}
@@ -225,8 +144,8 @@ def controler_document() -> list[str]:
     if not DOC.is_file():
         return [f"document absent: {DOC}"]
     texte = DOC.read_text(encoding="utf-8")
-    erreurs = [f"raison non citee par le document: {r}" for r in RAISONS if r not in texte]
-    erreurs += [f"disposition non citee par le document: {d}" for d in DISPOSITIONS if d not in texte]
+    erreurs = [f"raison non citee par le document: {r}" for r in commun.RAISONS if r not in texte]
+    erreurs += [f"disposition non citee par le document: {d}" for d in commun.DISPOSITIONS if d not in texte]
     return erreurs
 
 
@@ -279,7 +198,7 @@ def main(argv: list[str]) -> int:
     erreurs += controler_document()
 
     tous = verdicts + trouves
-    resume = {d: sum(1 for v in tous if v["disposition"] == d) for d in DISPOSITIONS}
+    resume = {d: sum(1 for v in tous if v["disposition"] == d) for d in commun.DISPOSITIONS}
 
     if args.json:
         print(json.dumps(

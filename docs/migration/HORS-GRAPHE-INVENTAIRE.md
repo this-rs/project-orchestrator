@@ -176,3 +176,122 @@ python3 scripts/check_hors_graphe_manifest.py --json | head -40
 
 Aucun build, aucune base, aucun accès réseau : le vérificateur refuse tout chemin hors de
 `tests/fixtures/hors_graphe`.
+
+---
+
+# Exporteur de copie synthétique en lecture seule
+
+L'exporteur produit le manifeste à partir d'un jeu synthétique. Le manifeste porte
+`qualification: synthetique`. Les verdicts des artefacts permettent de vérifier le
+classement et la future reprise H03 sur témoins.
+
+## Entrée unique, sortie ailleurs
+
+```
+python3 scripts/export_hors_graphe_manifest.py --temoin-synthetique \
+    --racine <copie-temoin> --references <references.json> \
+    --source 'po@4a2e1b0f' --format 'export-refs/v1' \
+    --racine-id <etiquette-du-temoin> --references-sha256 <empreinte-attendue> \
+    --sortie <manifeste.json>
+```
+
+- `references.json` est un fichier régulier à la racine du témoin. Il lie `source`,
+  `format_version` et `racine_id`. L'exporteur vérifie ces valeurs et le SHA-256 attendu
+  avant de lire les artefacts. La qualification réelle exige une attestation D01/D02
+  vérifiée par une autorité indépendante qui lie identité physique de la copie, gel et
+  empreinte des références au même export.
+- Les sessions portent `session`, `projet`, `instance`, `transcript_id`, `sha256` et `taille`.
+  Les documents portent `document`, `projet`, `sha256` et `taille`. Les pièces jointes portent
+  `piece`, `session` et l'UUID `document`. Si une pièce fournit également `sha256` ou `taille`,
+  ces valeurs doivent concorder avec le document. `instances_attestees` borne les instances.
+- Le dossier de sortie doit exister hors de la copie et du profil vivant. La publication
+  utilise un descripteur de ce dossier et exige un nom neuf.
+
+## Ce que l'exporteur n'ouvre jamais
+
+Les lectures d'artefacts suivent uniquement les chemins des transcriptions et blobs reconnus, par
+descripteurs POSIX ancrés à la racine. Les liens symboliques, fichiers multiliés et types spéciaux
+sont refusés avant lecture. Les noms de clé reconnus à la racine sont recensés avec la raison
+`secret-hors-manifeste`, sans longueur ni empreinte. Les coffres et WAL sont hors des arborescences
+parcourues. L'inventaire des orphelins consulte uniquement leurs noms et types.
+
+Aucun octet, aucun contenu, aucun chemin absolu ne sortent : ni dans le manifeste (chemins relatifs,
+`taille`, `sha256`), ni sur la sortie standard (des comptes et le digest du manifeste).
+
+## Règles réutilisées, pas réécrites
+
+Le catalogue vient de `tests/fixtures/hors_graphe/manifeste.v1.json` ; la chaîne de décision, les
+dispositions et les raisons viennent de `scripts/hors_graphe_commun.py`, partagé avec le vérificateur du
+témoin. La classification des documents passe **par la même fonction** (`decider`) que le témoin : une
+empreinte divergente y donne `hash-divergent`, une instance retirée `instance-absente`.
+
+Deux ajouts propres à la mesure, et nommés comme tels :
+
+- Une transcription requise absente reçoit `incompatible` avec `fichier-absent`, même si son
+  empreinte attendue manque. Une transcription présente sans preuve externe complète reçoit
+  `lecture_seule` avec `empreinte-non-calculable`. Un écart de taille ou de SHA-256 reçoit
+  `incompatible` avec `hash-divergent`.
+- Une pièce hérite du verdict du document désigné dans le même projet. L'exporteur vérifie le
+  blob via le document. Un lien document ou session manquant ou de portée différente reçoit
+  `incompatible` avec `portee-non-attestee`.
+- Un fichier régulier reconnu et non référencé sort en `lecture_seule` avec `orphelin`, sans
+  taille ni SHA-256.
+
+## Refus nommés (aucun manifeste écrit)
+
+| Raison | Cas |
+| --- | --- |
+| `attestation-reelle-indisponible` | exécution demandée sans mode synthétique |
+| `provenance-absente` | racine, source, format, identité de racine, références ou SHA-256 attendu absent |
+| `provenance-divergente` | identité, format ou empreinte des références divergents, métadonnées invalides |
+| `racine-profil-actif` | la racine ou la sortie chevauche le profil PO **vivant** |
+| `hors-racine` | chemin qui sort de la copie (référence ou sortie) |
+| `double-id` | deux entrées de même `(classe, id)` |
+| `procedure-sans-hash` | document sans `sha256` |
+| `portee-non-attestee` | session, instance ou identifiant manquant dans les références |
+| `fichier-non-regulier` | lien, type spécial ou changement d'identité sur le chemin d'un fichier référencé |
+| `sortie-indisponible` | dossier de sortie absent, remplacé ou nom invalide |
+| `sortie-deja-presente` | fichier ou lien déjà présent sous le nom final |
+
+Les cas de refus vérifient le code, le message et l'absence de nouveau manifeste. L'écriture
+publie le fichier temporaire par création atomique du nom final dans le même dossier.
+
+## Épreuve sur fixtures synthétiques
+
+`python3 scripts/check_export_hors_graphe.py` utilise uniquement des fichiers synthétiques.
+
+- **deux sorties octet-identiques** sur le cas nominal (même `sha256` de fichier) ;
+- manifeste et journaux **sans contenu** : ni `Question`/`Reponse`, ni octet de blob, ni marqueur de clé,
+  ni chemin absolu ;
+- cas couverts : source absente, instance/portée non attestée, double identifiant, fichier orphelin,
+  pièce jointe liée à son blob, procédure sans hash, chemin hors racine, racine = profil actif ;
+- gardes éprouvées par mutation : retirer la garde du profil, le refus `procedure-sans-hash`, l'exclusion
+  des clés, ou injecter un horodatage fait **rougir** la vérification.
+- Les contrôles d'ouverture vérifient que l'orphelin et les fichiers exclus ne sont jamais ouverts
+  et que la pièce jointe ne relit pas le blob. Les tests d'attestation distinguent métadonnées
+  absentes, empreinte de référence divergente et contenu du transcript divergent.
+- Les contrôles de publication couvrent un lien de sortie situé dans la copie, un alias du
+  dossier de sortie vers la copie, un nom de sortie existant et une auto-attestation.
+
+## Couture réelle avec H03, et preuve qui restera à faire
+
+D05 produit, pour chaque session, l'**état de ses artefacts** : transcription présente et conforme,
+absente, ou non attribuable. H03 possède la **reprise du tour** : ordre durable des événements
+(`seq`), accusé après effet, rejeu et frontière entre moteurs. La couture est exacte et étroite :
+
+- **D05 donne le verdict d'artefact** ; H03 doit démontrer qu'une session classée `reprise` **reprend
+  réellement** avec la même conversation, et qu'une session `fichier-absent` échoue par un refus **nommé**
+  tout en restant lisible depuis le graphe — jamais un silence, jamais une session à moitié reprise.
+- **Rien de D05 ne remplace `seq`** : le manifeste ne porte aucune séquence d'événements.
+
+Preuve qui restera à faire, dans cet ordre :
+
+1. **D01** fige la copie et atteste sa tête ; l'exporteur doit y retrouver les mêmes empreintes.
+2. **D02** produit des références exportées depuis la conversion (identités, dates) — sans elles,
+   aucune session réelle n'est attribuable et l'exporteur refuse (`portee-non-attestee`).
+3. **H03** reprend une session réelle au-dessus de ce manifeste, et une seule fois : la double passe
+   de l'exporteur ne prouve que la **déterminisme de la mesure**, pas l'absence d'effet double d'une
+   reprise.
+
+Tant que ces trois preuves ne sont pas produites, **aucune copie ni export réel n'est lancé** : la
+branche ne contient que la source et ses fixtures.

@@ -310,6 +310,12 @@ jobs:
       - name: Embedded frontend carries the frames the backend uses
         run: scripts/check-dist-contract.sh dist
 
+      - name: Qualify off-graph artifact export
+        run: |
+          python3 -B scripts/check_hors_graphe_manifest.py
+          python3 -B scripts/test_check_hors_graphe_manifest.py
+          python3 -B scripts/check_export_hors_graphe.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0
         with:
