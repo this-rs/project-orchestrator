@@ -138,6 +138,18 @@ pub fn create_router_with_gate(
     state: OrchestratorState,
     gate: crate::storage::migrate::ReadOnlyGate,
 ) -> Router {
+    create_router_with_gate_configured(state, gate, crate::api::this_mount::enabled())
+}
+
+/// Le composeur réel, avec le drapeau de montage This **explicite**. Le
+/// `create_router_with_gate` public lit l'environnement ; cette variante est
+/// l'injection déterministe utilisée par le smoke du vrai routeur, sans écrire
+/// une variable d'environnement globale (course en test parallèle).
+pub(crate) fn create_router_with_gate_configured(
+    state: OrchestratorState,
+    gate: crate::storage::migrate::ReadOnlyGate,
+    this_mount_enabled: bool,
+) -> Router {
     let cors = build_cors(&state);
 
     // Remote MCP is opt-in: the /mcp transport and OAuth 2.1 AS routes are only
@@ -205,6 +217,20 @@ pub fn create_router_with_gate(
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state.clone());
+
+    // Lot T01 — montage This, désactivé par défaut (voir `api::this_mount`).
+    // AVANT `attach_frontend` : le repli SPA ne doit jamais répondre à la place
+    // d'un chemin du sous-arbre This.
+    //
+    // PORTE (avant T02) : ce `nest` arrive APRÈS la garde de lecture seule, la
+    // trace et le CORS. Le sous-arbre This n'en hérite donc PAS. Correct ici —
+    // catalogue vide, aucune route d'entité (les routes de LIEN en écriture existent mais
+    // sont refusées par l'autorisation de This, 403 — voir `api::this_mount`), et This arme `authorize` (son
+    // `fence_writes` n'est armé que sous `obrain` avec store, absent ici). Avant
+    // qu'un store métier y soit branché, cet
+    // ordre des couches doit être revu (voir `api::this_mount`, section
+    // « Porte avant T02 »).
+    let router = crate::api::this_mount::mount_if_enabled_with(router, this_mount_enabled);
 
     attach_frontend(router, &state)
 }
@@ -2562,11 +2588,15 @@ mod tests {
     use tower::ServiceExt; // for oneshot
 
     /// Build a test router with serve_frontend enabled, pointing at a temp dir
-    async fn test_app_with_frontend(dir: &std::path::Path) -> Router {
+    /// The SPA-mounted state, reused by the frontend tests and the T01 smoke.
+    async fn test_state_full(
+        dir: &std::path::Path,
+        remote_mcp: crate::RemoteMcpConfig,
+    ) -> Arc<handlers::ServerState> {
         let app_state = mock_app_state();
         let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
         let watcher = Arc::new(RwLock::new(FileWatcher::new(orchestrator.clone())));
-        let state = Arc::new(handlers::ServerState {
+        Arc::new(handlers::ServerState {
             orchestrator,
             watcher,
             chat_manager: None,
@@ -2580,7 +2610,7 @@ mod tests {
             setup_completed: true,
             server_port: 6600,
             public_url: None,
-            remote_mcp: crate::RemoteMcpConfig::default(),
+            remote_mcp,
             ingress: Default::default(),
             ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
             registry_remote_url: None,
@@ -2594,8 +2624,131 @@ mod tests {
             mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
             model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
             vault: crate::vault::VaultService::ephemeral(),
-        });
-        create_router(state)
+        })
+    }
+
+    /// The SPA-mounted state, reused by the frontend tests and the T01 smoke.
+    async fn test_state_with_frontend(dir: &std::path::Path) -> Arc<handlers::ServerState> {
+        test_state_full(dir, crate::RemoteMcpConfig::default()).await
+    }
+
+    /// Build a test router with serve_frontend enabled, pointing at a temp dir
+    async fn test_app_with_frontend(dir: &std::path::Path) -> Router {
+        create_router(test_state_with_frontend(dir).await)
+    }
+
+    /// Smoke du **vrai** composeur : traverse `create_router_with_gate_configured`,
+    /// `mount_if_enabled_with` et le vrai `attach_frontend` (SPA monté), avec une
+    /// activation déterministe par drapeau — aucune variable d'environnement
+    /// globale (une course en test parallèle).
+    #[cfg(feature = "this-mount")]
+    #[tokio::test]
+    async fn the_real_composer_mounts_this_only_when_asked() {
+        let dist = create_fake_dist();
+        let gate = crate::storage::migrate::ReadOnlyGate::new();
+        let off = create_router_with_gate_configured(
+            test_state_with_frontend(dist.path()).await,
+            gate.clone(),
+            false,
+        );
+        let on = create_router_with_gate_configured(
+            test_state_with_frontend(dist.path()).await,
+            gate.clone(),
+            true,
+        );
+
+        async fn raw(app: Router, method: &str, uri: &str) -> (u16, String) {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body = String::from_utf8_lossy(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .into_owned();
+            (status, body)
+        }
+
+        // OFF par défaut : le repli SPA réel sert, avec son marqueur de contenu
+        // (pas seulement « ce n'est pas This »).
+        let (status, body) = raw(off.clone(), "GET", "/_framework/health").await;
+        assert_eq!(status, 200, "OFF : le SPA répond");
+        assert!(
+            body.contains("SPA"),
+            "OFF : marqueur SPA attendu, corps : {body}"
+        );
+
+        // ON explicite : la vraie santé publique de this-rs, plus le SPA.
+        let (status, body) = raw(on.clone(), "GET", "/_framework/health").await;
+        assert_eq!(status, 200, "ON : santé this-rs");
+        assert!(body.contains("\"status\":\"ok\""), "corps : {body}");
+        assert!(!body.contains("SPA"), "ON : ce n'est plus le repli SPA");
+
+        // ON : une route courte inconnue du sous-arbre rend 404, PAS le repli HTML.
+        let (status, body) = raw(on.clone(), "GET", "/_framework/inconnu").await;
+        assert_eq!(status, 404, "ON : inconnu du sous-arbre This");
+        assert!(!body.contains("SPA"), "pas de repli SPA : {body}");
+
+        // MCP réellement actif : le vrai endpoint public OAuth répond (statut
+        // attendu, pas une simple égalité), montage This ou non.
+        // Le cas de contrôle du endpoint OAuth : MCP ACTIF, This ÉTEINT — distinct
+        // de `off` (MCP désactivé, repli SPA). Les deux actifs doivent répondre
+        // 200, quel que soit le montage This.
+        let mcp_on = || crate::RemoteMcpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let off_mcp = create_router_with_gate_configured(
+            test_state_full(dist.path(), mcp_on()).await,
+            gate.clone(),
+            false,
+        );
+        let on_mcp = create_router_with_gate_configured(
+            test_state_full(dist.path(), mcp_on()).await,
+            gate.clone(),
+            true,
+        );
+        for app in [off_mcp.clone(), on_mcp.clone()] {
+            let (status, _) = raw(app, "GET", "/.well-known/oauth-authorization-server").await;
+            assert_eq!(
+                status, 200,
+                "le endpoint OAuth public répond quand MCP est actif, montage ou non"
+            );
+        }
+
+        // WS historique : identique, montage ou non.
+        let (s_off, b_off) = raw(off.clone(), "GET", "/ws/events").await;
+        let (s_on, b_on) = raw(on.clone(), "GET", "/ws/events").await;
+        assert_eq!(
+            (s_off, b_off.as_str()),
+            (s_on, b_on.as_str()),
+            "/ws/events ne doit pas être masqué"
+        );
+
+        // Garde PO levée (lecture seule) : une écriture PO est refusée 503, la
+        // santé This répond toujours — le sous-routeur, posé APRÈS le middleware,
+        // n'est pas géré par la garde PO (limite explicite avant T02).
+        let gate_ro = crate::storage::migrate::ReadOnlyGate::new();
+        let scope = gate_ro.enter();
+        let on_ro = create_router_with_gate_configured(
+            test_state_with_frontend(dist.path()).await,
+            gate_ro.clone(),
+            true,
+        );
+        assert_eq!(
+            status_and_code(on_ro.clone(), a_write()).await,
+            (503, crate::storage::migrate::READ_ONLY_CODE.to_string()),
+            "une écriture PO est refusée quand la garde est levée"
+        );
+        let (status, body) = raw(on_ro, "GET", "/_framework/health").await;
+        assert_eq!(status, 200, "la santé This répond, garde PO levée");
+        assert!(body.contains("\"status\":\"ok\""), "corps : {body}");
+        drop(scope);
     }
 
     /// Build a test router with a specific remote MCP config and no frontend, so

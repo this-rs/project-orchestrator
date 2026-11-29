@@ -606,6 +606,44 @@ jobs:
           # this step and fails it on any leak; its report is kept below.
           PO_EVAL_REPORT: ${{ github.workspace }}/target/eval-transverse/report.json
 
+      # T01 — qualification OFF (features par défaut, le build livré). Elle démontre :
+      # (1) `this-rs` n'est PAS dans le graphe NORMAL compilé — sans activation il
+      #     n'existe pas. `cargo tree` DOIT réussir (un échec du tool n'est pas une
+      #     absence) : on capture sa sortie, on vérifie le code, que la liste n'est pas
+      #     vide et qu'elle contient bien le paquet racine, PUIS on cherche `this-rs v` ;
+      # (2) le défaut OFF, la cohérence du pin et le non-masquage de /mcp et /ws
+      #     (api::this_mount : les 8 cas ON moins `the_compiled_pin_builds_a_this_subtree`,
+      #     qui exige la feature) ;
+      # (3) le REST/MCP/WS historique (api::routes), inchangé ;
+      # (4) le lock n'a pas bougé APRÈS les tests.
+      # nextest ci-dessus joue déjà ces tests ; ce pas les NOMME et ajoute (1) et (4).
+      - name: Run the This-mount qualification (feature OFF)
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          tree="$RUNNER_TEMP/this-mount-off-tree.txt"
+          cargo tree --locked -p project-orchestrator -e normal --prefix none --format '{p}' > "$tree"
+          [ -s "$tree" ] || { echo "::error::cargo tree n'a rien rendu"; exit 1; }
+          grep -q '^project-orchestrator v' "$tree" || { echo "::error::cargo tree n'a pas listé le paquet racine"; exit 1; }
+          if grep -q '^this-rs v' "$tree"; then
+            echo "::error::this-rs est dans le graphe sans la feature this-mount"; exit 1
+          fi
+          cargo test --locked --lib api::this_mount
+          cargo test --locked --lib api::routes
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock modifié par la qualification OFF"; exit 1; }
+
+      # T01 — le montage This est type-vérifié par clippy (--all-features) mais
+      # jamais JOUÉ ici (ce job tourne en features par défaut). Ces pas l'exécutent :
+      # (1) la couture + le pin + la preuve santé dans api::this_mount ;
+      # (2) le smoke du vrai composeur (routes). `--locked` valide le lock, et le
+      # `git diff --exit-code` atteste qu'aucun pas antérieur (nextest) ne l'a
+      # réécrit avant nous — sinon --locked passerait contre un lock modifié.
+      - name: Run the This-mount qualification (feature ON)
+        run: |
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          cargo test --locked --features this-mount --lib api::this_mount
+          cargo test --locked --features this-mount --lib the_real_composer_mounts_this_only_when_asked
+
       - name: Keep the T9 evaluation report
         if: always()
         uses: actions/upload-artifact@v7
