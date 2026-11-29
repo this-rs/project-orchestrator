@@ -1050,6 +1050,17 @@ impl PlanStore for Neo4jClient {
     async fn get_plan_tasks(&self, plan_id: Uuid) -> anyhow::Result<Vec<TaskNode>> {
         self.get_plan_tasks(plan_id).await
     }
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> anyhow::Result<Option<(Vec<TaskNode>, usize)>> {
+        Neo4jClient::list_plan_tasks_scoped(self, projet_atteste, plan_id, tri, limite, decalage)
+            .await
+    }
 
     async fn get_task_with_full_details(
         &self,

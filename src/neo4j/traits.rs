@@ -1006,6 +1006,61 @@ pub trait CodeStore: Send + Sync {
 // Plan domain
 // ============================================================================
 
+/// Champ de tri de [`PlanStore::list_plan_tasks_scoped`]. Exactement les champs que le
+/// QuerySchema du pin `99e58ed` accepte pour `task` : `priority` et `due_date` (déclarés
+/// triables), `created_at` et `updated_at` (champs de base triables, non redéclarés).
+/// `status` n'a PAS de variante : son refus est porté par le QuerySchema de l'hôte, avant
+/// l'appel au store (`this.query.field_not_sortable`), et le type ne l'admet pas non plus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChampTri {
+    /// `COALESCE(priority, 0)` : null vaut 0, comme dans l'ordre historique PO.
+    Priorite,
+    /// `due_date`. Null avant les valeurs, quel que soit le sens.
+    DateEcheance,
+    /// `created_at`, jamais null.
+    CreeLe,
+    /// `updated_at`. Null avant les valeurs, quel que soit le sens.
+    MisAJourLe,
+}
+
+/// Sens d'un champ de tri.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensTri {
+    Asc,
+    Desc,
+}
+
+/// Tri demandé : clés ordonnées, puis `id` ASC en dernier recours, toujours.
+///
+/// `cles` vide = ordre historique PO : `priority` coalesce 0 DESC, `created_at` ASC, `id`
+/// ASC (celui de `get_plan_tasks`). Une clé répétée est ignorée (la première compte).
+/// Aucun texte client n'entre dans une requête : chaque clé est un variant fixe.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TriTaches {
+    pub cles: Vec<(ChampTri, SensTri)>,
+}
+
+impl TriTaches {
+    /// Clés effectives, dédoublonnées, sans l'`id` (implicite) ; l'ordre historique si vide.
+    pub fn effectives(&self) -> Vec<(ChampTri, SensTri)> {
+        if self.cles.is_empty() {
+            return vec![
+                (ChampTri::Priorite, SensTri::Desc),
+                (ChampTri::CreeLe, SensTri::Asc),
+            ];
+        }
+        let mut vues: Vec<ChampTri> = Vec::new();
+        let mut out = Vec::new();
+        for (champ, sens) in &self.cles {
+            if !vues.contains(champ) {
+                vues.push(*champ);
+                out.push((*champ, *sens));
+            }
+        }
+        out
+    }
+}
+
 /// The planning domain: plans and their tasks, steps, day plan and constraints.
 ///
 /// `GraphStore` is its supertrait: a consumer keeps calling these methods on a
@@ -1069,6 +1124,35 @@ pub trait PlanStore: Send + Sync {
 
     /// Get tasks for a plan
     async fn get_plan_tasks(&self, plan_id: Uuid) -> Result<Vec<TaskNode>>;
+
+    /// La plus petite lecture scopée des tâches d'un plan, sur le **même snapshot** :
+    /// l'intersection d'un projet **attesté** (identité du porteur résolue par l'hôte —
+    /// jamais un getter, ni un claim PO inexistant, ni un filtre demandé au SDK) et d'un
+    /// plan, triée et paginée en un seul passage.
+    ///
+    /// * `None` : la portée est invisible (projet absent, plan absent, plan hors projet,
+    ///   ou plan sans projet) → l'hôte répond `NotFound`.
+    /// * `Some((page, total))` : la portée est visible ; `page` est la page triée selon
+    ///   `tri` (ordre historique PO si `tri` est vide : `priority` coalesce 0 DESC,
+    ///   `created_at` ASC, `id` ASC), `total` le compte complet (fiable).
+    ///
+    /// Défaut : **non porté**. Chaque moteur fournit sa version — Obrain en une seule
+    /// `lire` de l'index publié (`plans.par_id`, `projets.contient`, `Entree::appartient_a`,
+    /// `IndexTaches::plan_complet`, refs par plan), Neo4j en une requête paramétrée
+    /// intersectant projet attesté et plan. Aucune API globale ni large trait.
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> Result<Option<(Vec<TaskNode>, usize)>> {
+        let _ = (projet_atteste, plan_id, tri, limite, decalage);
+        Err(anyhow::anyhow!(
+            "PlanStore::list_plan_tasks_scoped non porté (source-only)"
+        ))
+    }
 
     /// Get full task details including steps, decisions, dependencies, and modified files
     async fn get_task_with_full_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>>;

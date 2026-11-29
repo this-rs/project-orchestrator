@@ -118,6 +118,7 @@ use uuid::Uuid;
 use super::{plan, step, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::plan::{compute_waves_from_graph, WaveComputationResult};
+use crate::neo4j::traits::{ChampTri, SensTri, TriTaches};
 use crate::plan::models::{TaskDetails, UpdateTaskRequest};
 
 pub(super) const LABEL_TACHE: &str = "Task";
@@ -342,6 +343,47 @@ fn ordre_du_plan(a: &TaskNode, b: &TaskNode) -> Ordering {
         .then_with(|| a.id.cmp(&b.id))
 }
 
+/// Comparaison typée de [`TriTaches`] (même règle de nuls et d'`id` que les fragments
+/// Neo4j). Null : `Priorite` vaut 0 ; `due_date` et `updated_at` passent les nuls AVANT
+/// les valeurs quel que soit le sens. `id` ASC en dernier recours, toujours.
+pub(super) fn comparer_taches(
+    a: &TaskNode,
+    b: &TaskNode,
+    cles: &[(ChampTri, SensTri)],
+) -> Ordering {
+    for &(champ, sens) in cles {
+        let o = match champ {
+            ChampTri::Priorite => {
+                sens_applique(sens, a.priority.unwrap_or(0).cmp(&b.priority.unwrap_or(0)))
+            }
+            ChampTri::DateEcheance => cmp_non_nuls_d_abord(a.due_date, b.due_date, sens),
+            ChampTri::CreeLe => sens_applique(sens, a.created_at.cmp(&b.created_at)),
+            ChampTri::MisAJourLe => cmp_non_nuls_d_abord(a.updated_at, b.updated_at, sens),
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.id.cmp(&b.id)
+}
+
+fn sens_applique(sens: SensTri, o: Ordering) -> Ordering {
+    match sens {
+        SensTri::Asc => o,
+        SensTri::Desc => o.reverse(),
+    }
+}
+
+/// Une valeur passe avant un nul, quel que soit le sens ; deux nuls sont égaux.
+fn cmp_non_nuls_d_abord<T: Ord>(a: Option<T>, b: Option<T>, sens: SensTri) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => sens_applique(sens, x.cmp(&y)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 /// `ORDER BY COALESCE(x.priority, 0) DESC, x.id DESC`.
 fn ordre_des_dependances(a: &TaskNode, b: &TaskNode) -> Ordering {
     b.priority
@@ -494,15 +536,46 @@ impl IndexTaches {
 
     /// The tasks of a plan, in the plan-task order.
     fn taches_du_plan(&self, plan: Uuid) -> Vec<&TaskNode> {
-        let mut v: Vec<&TaskNode> = self
-            .par_plan
+        let mut v = self.taches_du_plan_brutes(plan);
+        v.sort_by(|a, b| ordre_du_plan(a, b));
+        v
+    }
+
+    /// The tasks of a plan, unsorted (the index's refs, resolved).
+    fn taches_du_plan_brutes(&self, plan: Uuid) -> Vec<&TaskNode> {
+        self.par_plan
             .get(&plan)
             .into_iter()
             .flatten()
             .filter_map(|id| self.taches.get(id).map(|e| &e.tache))
+            .collect()
+    }
+
+    /// The scoped page of a plan's tasks, read from the index only (no re-read of raw
+    /// properties that can evolve outside the index). Validates the plan is complete
+    /// (`plan_complet`, which quarantines partial plans), sorts the refs by `tri` (the
+    /// historical PO order when `tri` is empty), counts, and clones only the requested
+    /// page. Cost: O(n log n) comparisons over ALL refs of the plan, n = tasks of the plan;
+    /// no pushdown into the index. `limite`/`decalage` are validated by the caller.
+    pub(super) fn page_taches_du_plan(
+        &self,
+        plan: Uuid,
+        tri: &TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> Result<(Vec<TaskNode>, usize)> {
+        self.plan_complet(plan)?;
+        let cles = tri.effectives();
+        let mut toutes = self.taches_du_plan_brutes(plan);
+        toutes.sort_by(|a, b| comparer_taches(a, b, &cles));
+        let total = toutes.len();
+        let page: Vec<TaskNode> = toutes
+            .into_iter()
+            .skip(decalage)
+            .take(limite)
+            .cloned()
             .collect();
-        v.sort_by(|a, b| ordre_du_plan(a, b));
-        v
+        Ok((page, total))
     }
 
     /// The tasks `id` depends on (unsorted).

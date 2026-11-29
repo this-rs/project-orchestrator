@@ -103,7 +103,7 @@ use super::{constraint, task, Ecriture, NonPorte, ObrainGraphStore};
 use crate::neo4j::client::pascal_to_snake_case;
 use crate::neo4j::models::*;
 use crate::neo4j::plan::plan_status_values;
-use crate::neo4j::traits::PlanStore;
+use crate::neo4j::traits::{PlanStore, TriTaches};
 use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, UpdateTaskRequest};
 
 const LABEL: &str = "Plan";
@@ -632,6 +632,35 @@ impl PlanStore for ObrainGraphStore {
 
     async fn get_plan_tasks(&self, plan_id: Uuid) -> Result<Vec<TaskNode>> {
         self.taches_du_plan(plan_id).await
+    }
+
+    /// La lecture scopée : projet **attesté** et plan, depuis l'index publié en UNE seule
+    /// `lire` (même snapshot). `None` = portée invisible ; `Some((page, total))` = page
+    /// triée et total fiable. Ne réutilise pas `taches_du_plan` async (qui clone tout) :
+    /// il appelle `IndexTaches::page_taches_du_plan`, qui clone seulement la page.
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> Result<Option<(Vec<TaskNode>, usize)>> {
+        self.lire(|_, etat| {
+            if !etat.projets.contient(projet_atteste) {
+                return Ok(None); // projet absent → invisible
+            }
+            let Some(entree) = etat.plans.par_id.get(&plan_id) else {
+                return Ok(None); // plan absent → invisible
+            };
+            if !entree.appartient_a(projet_atteste) {
+                return Ok(None); // plan hors projet (ou sans projet) → invisible
+            }
+            let (page, total) = etat
+                .taches
+                .page_taches_du_plan(plan_id, &tri, limite, decalage)?;
+            Ok(Some((page, total)))
+        })
     }
 
     async fn get_task_with_full_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>> {
