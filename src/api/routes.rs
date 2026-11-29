@@ -44,11 +44,11 @@ use super::ws_handlers;
 use super::ws_run_handler;
 use crate::auth::middleware::require_auth;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{Method, header};
+use axum::http::{header, Method};
 use axum::{
-    Router,
     middleware::from_fn_with_state,
     routing::{delete, get, patch, post, put},
+    Router,
 };
 use tower_http::cors::CorsLayer;
 #[cfg(not(feature = "embedded-frontend"))]
