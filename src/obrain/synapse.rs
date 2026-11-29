@@ -1615,3 +1615,322 @@ impl ObrainGraphStore {
         .await
     }
 }
+
+// ============================================================================
+// C05 — première tranche PO, TEST SEULEMENT : le port de voisinage du rappel
+// ============================================================================
+
+/// C05, tranche 1 (plan bf3ab074). Un port de voisinage pour la propagation, lu
+/// UNIQUEMENT par `aretes_de` / `Arete::poids` sur les arêtes `SYNAPSE` que PO
+/// écrit aujourd'hui. Rien n'est branché en production.
+///
+/// # Contrat de conversion et de validation
+///
+/// - **Source du poids** : la propriété d'arête `weight` (f64), écrite par
+///   `synapses_creer_entre`. Le port rend CE nombre, sans quantification.
+/// - **Jamais la colonne native** : `SynapseStore` (obrain-cognitive) lit
+///   `EdgeRecord.weight_u16`, que PO n'écrit pas ; mesuré sur données jetables
+///   au même pin (banc C05 `c05-alloc-witness/tests/decalage_poids.rs`) :
+///   propriété `0.9`, lecteur natif `0.0`. Ce module ne lit ni n'écrit cette
+///   colonne.
+/// - **Validation** : un poids absent, non numérique, non fini ou hors `[0, 1]`
+///   refuse l'appel (erreur nommée), il n'est jamais lu comme zéro ni borné.
+/// - **Sens** : PO écrit une arête dans CHAQUE sens ; le port lit `Outgoing`
+///   seul, donc chaque voisin une fois. Lire les deux sens doublerait l'énergie.
+/// - **Portée AVANT production** : le `project_id` du voisin est lu au nœud et
+///   comparé au périmètre AVANT que le voisin ne soit rendu ; absent, vide ou
+///   autre projet = refus journalisé. Le poids d'un voisin refusé n'est pas lu.
+///
+/// # Critères de parité avec le lecteur natif (non atteints, à ne pas supposer)
+///
+/// 1. même ensemble de voisins pour un nœud, au périmètre près ;
+/// 2. `|weight − q16(weight)| ≤ 1/(2·65535)` où `q16` est l'arrondi demi hors
+///    zéro de `f32(weight)·65535` (règle mesurée au banc C05, verdict 3faafcef) ;
+/// 3. aucune arête PO dont la colonne vaut 0 alors que `weight > 0`.
+///
+/// Le critère 3 est ROUGE aujourd'hui (preuve au banc). Il ne devient vert que
+/// par une écriture de la colonne, hors de cette tranche.
+///
+/// # Limite : pas de `spread` ici
+///
+/// `obrain_cognitive::activation::ActivationSource` n'est pas atteignable : PO
+/// active `obrain-engine` avec `text-index` seul, et `obrain-cognitive` est
+/// absent du `Cargo.lock`. `Voisinage::neighbors` reprend sa signature à
+/// l'identique ; l'adaptateur réel demande la feature `cognitive` (lock modifié).
+#[cfg(test)]
+mod c05_port {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::neo4j::models::{ProjectNode, ProjectProfile};
+    use crate::neo4j::traits::{AnalyticsStore, NoteStore, ProjectStore};
+    use crate::notes::NoteType;
+
+    /// Même signature que `ActivationSource::neighbors` (obrain-cognitive),
+    /// faillible : une lecture refusée ne devient jamais un voisinage vide.
+    trait Voisinage {
+        fn neighbors(&self, n: NodeId) -> Result<Vec<(NodeId, f64)>>;
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Avis {
+        voisin: NodeId,
+        projet: Option<String>,
+        admis: bool,
+    }
+
+    struct PortPo<'a> {
+        db: &'a ObrainDB,
+        perimetre: String,
+        journal: RefCell<Vec<Avis>>,
+    }
+
+    /// Le poids d'une arête PO, validé : nombre fini dans `[0, 1]`.
+    fn poids_valide(a: &Arete) -> Result<f64> {
+        let w = a.poids()?;
+        if !w.is_finite() || !(0.0..=1.0).contains(&w) {
+            bail!(
+                "arête {SYNAPSE} {:?} → {:?} : `weight` {w} hors [0, 1]",
+                a.de,
+                a.vers
+            );
+        }
+        Ok(w)
+    }
+
+    impl Voisinage for PortPo<'_> {
+        fn neighbors(&self, n: NodeId) -> Result<Vec<(NodeId, f64)>> {
+            let mut admis: Vec<(Uuid, NodeId, f64)> = Vec::new();
+            for a in aretes_de(self.db, n, Direction::Outgoing, SYNAPSE)? {
+                let autre = a.vers;
+                if autre == n {
+                    continue;
+                }
+                // Portée d'abord : lue au nœud, avant toute lecture du poids.
+                let projet = projet_du_noeud(self.db, autre)?;
+                let ok = projet.as_deref() == Some(self.perimetre.as_str());
+                self.journal.borrow_mut().push(Avis {
+                    voisin: autre,
+                    projet,
+                    admis: ok,
+                });
+                if !ok {
+                    continue;
+                }
+                admis.push((id_du_noeud(self.db, autre)?, autre, poids_valide(&a)?));
+            }
+            admis.sort_by_key(|(u, _, _)| *u);
+            Ok(admis.into_iter().map(|(_, n, w)| (n, w)).collect())
+        }
+    }
+
+    fn projet(nom: &str) -> ProjectNode {
+        let id = Uuid::new_v4();
+        ProjectNode {
+            id,
+            name: nom.into(),
+            slug: format!("c05-{nom}-{id}"),
+            root_path: String::new(),
+            description: None,
+            created_at: Utc::now(),
+            last_synced: None,
+            analytics_computed_at: None,
+            last_co_change_computed_at: None,
+            default_note_energy: None,
+            scaffolding_override: None,
+            sharing_policy: None,
+            watch_enabled: false,
+            profile: ProjectProfile::Software,
+        }
+    }
+
+    struct Monde {
+        store: ObrainGraphStore,
+        alpha: Uuid,
+        graine: Uuid,
+        f1: Uuid,
+        f2: Uuid,
+        b1: Uuid,
+        globale: Uuid,
+    }
+
+    /// Deux projets, de vraies notes (UUID, `project_id`), les synapses posées
+    /// par l'adaptateur (`create_synapses`, les deux sens). `f1–b1` traverse
+    /// vers beta ; `f1–globale` vise une note sans projet.
+    async fn monde() -> Monde {
+        let store = ObrainGraphStore::open_temporary().unwrap();
+        let (pa, pb) = (projet("alpha"), projet("beta"));
+        store.create_project(&pa).await.unwrap();
+        store.create_project(&pb).await.unwrap();
+        let note =
+            |p: Option<Uuid>, t: &str| Note::new(p, NoteType::Observation, t.into(), "c05".into());
+        let (graine, f1, f2) = (
+            note(Some(pa.id), "graine"),
+            note(Some(pa.id), "f1"),
+            note(Some(pa.id), "f2"),
+        );
+        let b1 = note(Some(pb.id), "pont b1");
+        let globale = note(None, "globale");
+        for n in [&graine, &f1, &f2, &b1, &globale] {
+            store.create_note(n).await.unwrap();
+        }
+        store
+            .create_synapses(graine.id, &[(f1.id, 0.9), (f2.id, 0.8)])
+            .await
+            .unwrap();
+        store
+            .create_synapses(f1.id, &[(b1.id, 0.95), (globale.id, 0.7)])
+            .await
+            .unwrap();
+        Monde {
+            store,
+            alpha: pa.id,
+            graine: graine.id,
+            f1: f1.id,
+            f2: f2.id,
+            b1: b1.id,
+            globale: globale.id,
+        }
+    }
+
+    /// Le NodeId d'une note, résolu par son UUID dans l'index de ce backend.
+    fn noeud(store: &ObrainGraphStore, id: Uuid) -> NodeId {
+        store
+            .lire(|_, etat| Ok(noeud_de_note(etat, id, "c05")?.expect("note indexée")))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn le_poids_rendu_est_la_propriete_weight_exacte() {
+        let m = monde().await;
+        let (g, f1, f2) = (
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.f2),
+        );
+        let v = m
+            .store
+            .lire(|db, _| {
+                PortPo {
+                    db,
+                    perimetre: m.alpha.to_string(),
+                    journal: RefCell::default(),
+                }
+                .neighbors(g)
+            })
+            .unwrap();
+        let mut attendu = vec![(m.f1, f1, 0.9), (m.f2, f2, 0.8)];
+        attendu.sort_by_key(|(u, _, _)| *u);
+        // Égalité EXACTE : aucune quantification Q0.16 sur ce chemin.
+        assert_eq!(
+            v,
+            attendu
+                .into_iter()
+                .map(|(_, n, w)| (n, w))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn le_projet_est_filtre_avant_de_produire_un_voisin() {
+        let m = monde().await;
+        let (f1, g, b1, gl) = (
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.b1),
+            noeud(&m.store, m.globale),
+        );
+        let (v, journal, sortantes) = m
+            .store
+            .lire(|db, _| {
+                // Les arêtes vers b1 et la note globale EXISTENT avant le parcours.
+                let sortantes: Vec<NodeId> = aretes_de(db, f1, Direction::Outgoing, SYNAPSE)?
+                    .iter()
+                    .map(|a| a.vers)
+                    .collect();
+                let port = PortPo {
+                    db,
+                    perimetre: m.alpha.to_string(),
+                    journal: RefCell::default(),
+                };
+                let v = port.neighbors(f1)?;
+                Ok((v, port.journal.into_inner(), sortantes))
+            })
+            .unwrap();
+        assert!(
+            sortantes.contains(&b1) && sortantes.contains(&gl),
+            "{sortantes:?}"
+        );
+        assert_eq!(v, vec![(g, 0.9)], "seule la graine alpha est produite");
+        let avis = |n: NodeId| journal.iter().find(|a| a.voisin == n).cloned();
+        assert_eq!(
+            avis(b1).map(|a| (a.projet.is_some(), a.admis)),
+            Some((true, false)),
+            "pont beta refusé"
+        );
+        assert_eq!(
+            avis(gl).map(|a| (a.projet, a.admis)),
+            Some((None, false)),
+            "sans projet refusé"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_voisin_par_paire_malgre_les_deux_sens_ecrits() {
+        let m = monde().await;
+        let (g, f1) = (noeud(&m.store, m.graine), noeud(&m.store, m.f1));
+        let (sortant, entrant) = m
+            .store
+            .lire(|db, _| {
+                Ok((
+                    aretes_de(db, g, Direction::Outgoing, SYNAPSE)?
+                        .into_iter()
+                        .filter(|a| a.vers == f1)
+                        .count(),
+                    aretes_de(db, g, Direction::Incoming, SYNAPSE)?
+                        .into_iter()
+                        .filter(|a| a.de == f1)
+                        .count(),
+                ))
+            })
+            .unwrap();
+        // PO écrit les deux sens : lire les deux doublerait l'énergie propagée.
+        assert_eq!((sortant, entrant), (1, 1));
+        let v = m
+            .store
+            .lire(|db, _| {
+                PortPo {
+                    db,
+                    perimetre: m.alpha.to_string(),
+                    journal: RefCell::default(),
+                }
+                .neighbors(g)
+            })
+            .unwrap();
+        assert_eq!(v.iter().filter(|(n, _)| *n == f1).count(), 1);
+    }
+
+    /// Validation sans base : l'`Arete` est construite à la main.
+    #[test]
+    fn un_poids_absent_non_numerique_ou_hors_borne_refuse() {
+        let arete = |w: Option<Value>| Arete {
+            id: EdgeId(1),
+            de: NodeId(1),
+            vers: NodeId(2),
+            p: w.into_iter().map(|v| ("weight".to_string(), v)).collect(),
+        };
+        assert_eq!(poids_valide(&arete(Some(Value::from(0.7)))).unwrap(), 0.7);
+        for refus in [
+            None,
+            Some(Value::from("0.7")),
+            Some(Value::from(f64::NAN)),
+            Some(Value::from(1.5)),
+            Some(Value::from(-0.1)),
+        ] {
+            assert!(
+                poids_valide(&arete(refus.clone())).is_err(),
+                "{refus:?} accepté"
+            );
+        }
+    }
+}
