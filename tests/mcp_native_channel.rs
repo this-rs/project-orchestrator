@@ -112,7 +112,10 @@ where
     w.write_all(b"\n").await.unwrap();
     w.flush().await.unwrap();
     let mut line = String::new();
-    r.read_line(&mut line).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), r.read_line(&mut line))
+        .await
+        .expect("mcp response within 10s")
+        .expect("read line");
     serde_json::from_str(&line).expect("json-rpc response")
 }
 
@@ -196,4 +199,47 @@ async fn native_mode_binds_no_http_listener() {
             assert!(!listening, "native mcp_server must not listen on TCP: {s}");
         }
     }
+}
+
+/// Native mode is mandatory and never falls back to HTTP: with `PO_MCP_CHANNEL`
+/// pointing at a socket that does not exist and `PO_SERVER_URL` a live decoy, the
+/// binary must fail on the native connect and NEVER reach the decoy.
+#[tokio::test]
+async fn native_endpoint_unavailable_never_falls_back_to_a_decoy_http_url() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    tokio::spawn(async move {
+        while decoy.accept().await.is_ok() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let missing = std::env::temp_dir().join(format!("po-absent-{}.sock", uuid::Uuid::new_v4()));
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_server"))
+        .env("PO_MCP_CHANNEL", &missing)
+        .env("PO_SERVER_URL", format!("http://{decoy_addr}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp_server");
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("binary must exit on an unavailable native endpoint")
+        .expect("wait child");
+    assert!(
+        !status.success(),
+        "the relay must fail (not answer) on a missing endpoint"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "native mode must never fall back to the decoy HTTP URL"
+    );
 }

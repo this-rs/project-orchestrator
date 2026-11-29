@@ -43,27 +43,26 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load .env if present
-    let _ = dotenvy::dotenv();
-
-    // Initialize logging (to stderr to keep stdout clean for MCP)
-    tracing_subscriber::registry()
-        .with(fmt::layer().with_writer(std::io::stderr))
-        .with(EnvFilter::from_default_env().add_directive("project_orchestrator=info".parse()?))
-        .init();
-
-    // Native mode: relay MCP JSON-RPC between stdio and the engine's private
-    // channel. The ENGINE runs the McpServer/ToolHandler (it enforces the tool
-    // profile and reaches its in-process router); this process interprets nothing.
+    // NATIVE MODE IS DECIDED BEFORE dotenv: the engine injects PO_MCP_CHANNEL into
+    // the REAL environment; a leftover .env must never flip the child to HTTP, nor
+    // to a decoy PO_SERVER_URL. If the channel is set but its endpoint is
+    // unavailable, the relay errors and the process exits — never an HTTP fallback.
     #[cfg(any(unix, windows))]
     if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
+        init_logging();
         info!("MCP server in native relay mode (private channel, no HTTP)");
         project_orchestrator::mcp::channel::relay(endpoint, token).await?;
-        return Ok(());
+        // The relay's stdin reader may still hold a blocking read on an open stdin
+        // (tokio::io::stdin cannot cancel a pending blocking read); exit hard so a
+        // lingering read cannot stall runtime shutdown or the parent's EOF wait.
+        std::process::exit(0);
     }
 
-    // HTTP mode is the explicit opt-in (standalone / server enabled). No HTTP
-    // fallback when neither variable is set: a desktop OFF install has a channel.
+    // Standalone / server mode is the explicit opt-in; dotenv may supply
+    // PO_SERVER_URL here (it never decides the native path above).
+    let _ = dotenvy::dotenv();
+    init_logging();
+
     let http_client = match McpHttpClient::from_env() {
         Some(client) => client,
         None => anyhow::bail!(
@@ -78,6 +77,20 @@ async fn main() -> Result<()> {
         error!("MCP server error: {}", e);
         return Err(e);
     }
-
     Ok(())
+}
+
+/// Initialise stderr logging. `try_init` keeps a double call harmless; the native
+/// and HTTP branches are mutually exclusive.
+fn init_logging() {
+    let _ = tracing_subscriber::registry()
+        .with(fmt::layer().with_writer(std::io::stderr))
+        .with(
+            EnvFilter::from_default_env().add_directive(
+                "project_orchestrator=info"
+                    .parse()
+                    .expect("static directive"),
+            ),
+        )
+        .try_init();
 }
