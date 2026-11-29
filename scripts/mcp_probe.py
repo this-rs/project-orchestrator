@@ -143,7 +143,7 @@ def run_probe(config, expected):
     ensure(platform.system() == "Linux", "linux_proc_required")
     command, env = read_entry(config, expected)
     # Only the product's sidecar entry is inherited, never the host environment.
-    child_env = {**env, "PATH": "/usr/bin:/bin", "RUST_LOG": "project_orchestrator=info"}
+    child_env = {**env, "PATH": "/usr/bin:/bin", "RUST_LOG": "mcp_server=info"}
     with subprocess.Popen([str(command)], env=child_env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         exchange = Stdio(proc)
