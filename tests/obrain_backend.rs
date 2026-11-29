@@ -1250,23 +1250,23 @@ mod with_the_feature {
         }
     }
 
-    /// The acknowledgements journal read the way the kill -9 tests read it: the
-    /// COMPLETE lines, and — counted, never parsed — the tail the SIGKILL cut.
+    /// Read the complete records and count a tail cut by SIGKILL.
     ///
-    /// A line the kill cut in two was never acknowledged (the child writes each
-    /// acknowledgement in ONE `write_all`), so it is dropped. It is counted because
-    /// a run whose kills never cut a line must not read exactly like one that did:
-    /// the count is what says whether this edge was exercised at all.
-    fn journal_acquitte(log: &str) -> (Vec<&str>, usize) {
-        let mut completes = Vec::new();
-        for ligne in log.split_inclusive('\n') {
-            match ligne.strip_suffix('\n') {
-                Some(l) => completes.push(l),
-                // The only chunk without its newline is the last one: the kill's.
-                None => return (completes, 1),
-            }
+    /// Call only after the child has stopped. The next child appends to the same
+    /// file, so discard the incomplete tail on disk before it can join the
+    /// next record. All complete lines remain in the journal.
+    fn reparer_journal_apres_arret(chemin: &Path) -> std::io::Result<(String, usize)> {
+        let mut journal = std::fs::read_to_string(chemin)?;
+        if journal.is_empty() || journal.ends_with('\n') {
+            return Ok((journal, 0));
         }
-        (completes, 0)
+        let fin = journal.rfind('\n').map_or(0, |index| index + 1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(chemin)?
+            .set_len(fin as u64)?;
+        journal.truncate(fin);
+        Ok((journal, 1))
     }
 
     fn lancer_enfant(
@@ -1459,25 +1459,27 @@ mod with_the_feature {
         const TOURS: usize = 12;
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
+        let mises_a_jour = dir.path().join("maj-wal");
         let (mut repares, mut quarantaine) = (RapportOuverture::default(), 0usize);
         let (mut vus_wal, mut longues) = (0usize, 0usize);
         // Acknowledged updates checked right after a kill, by direction.
         let (mut long_vers_court, mut court_vers_long) = (0usize, 0usize);
-        // The acknowledged-journal tails the SIGKILL cut (no final newline). The oracle
-        // ignores them — they were never acknowledged — and counts them here, so that a
-        // run whose kills never cut a line says so instead of reading exactly like one
-        // that did.
+        // Count unacknowledged tails removed before the next child appends, in both modes.
         let mut tronquees = 0usize;
+        let mut mises_a_jour_tronquees = 0usize;
         for tour in 0..TOURS {
             let mode = if tour % 2 == 0 { "wal" } else { "aucune" };
             // Round 0 is the suspended round: its kill lands inside a creation, by
             // construction. The others kill at a time-based point, as before.
             let suspendu = tour == 0;
             let acquittes = dir.path().join(format!("acquittes-{mode}"));
-            let compte = || std::fs::read_to_string(&acquittes).map_or(0, |s| s.lines().count());
+            let compte = || {
+                std::fs::read(&acquittes)
+                    .map_or(0, |octets| octets.iter().filter(|&&b| b == b'\n').count())
+            };
             let avant = compte();
             // Where this round's updates start in the update log.
-            let debut_maj = std::fs::metadata(dir.path().join("maj-wal")).map_or(0, |m| m.len());
+            let debut_maj = std::fs::metadata(&mises_a_jour).map_or(0, |m| m.len());
             let mut child = GardeEnfant(lancer_enfant(
                 "with_the_feature::kill9_during_creations_loses_no_acknowledged_project_and_never_blocks_the_reopen",
                 ENV_KILL9,
@@ -1512,6 +1514,9 @@ mod with_the_feature {
             child.kill().unwrap();
             child.wait().unwrap();
 
+            let (journal, coupees) = reparer_journal_apres_arret(&acquittes).unwrap();
+            tronquees += coupees;
+
             let store = open(&base).await;
             let rapport = store.rapport_d_ouverture().clone();
             repares.brouillons_supprimes += rapport.brouillons_supprimes;
@@ -1538,10 +1543,7 @@ mod with_the_feature {
                 // close in between: what the WAL replay gives back.
                 let mut etat: std::collections::HashMap<(&str, Uuid), MajVue> =
                     std::collections::HashMap::new();
-                let log = std::fs::read_to_string(&acquittes).unwrap();
-                let (lignes, coupees) = journal_acquitte(&log);
-                tronquees += coupees;
-                for ligne in lignes {
+                for ligne in journal.split_terminator('\n') {
                     let (id, i) = ligne.split_once('\t').unwrap();
                     let (id, i): (Uuid, u32) = (id.parse().unwrap(), i.parse().unwrap());
                     let p = store.get_project(id).await.unwrap().unwrap_or_else(|| {
@@ -1561,14 +1563,15 @@ mod with_the_feature {
                     );
                     vus_wal += 1;
                 }
-                let maj = std::fs::read_to_string(dir.path().join("maj-wal")).unwrap_or_default();
+                let (maj, coupees) = reparer_journal_apres_arret(&mises_a_jour).unwrap();
+                mises_a_jour_tronquees += coupees;
                 let mut position = 0u64;
                 for ligne in maj.lines() {
                     let ce_tour = position >= debut_maj;
                     position += ligne.len() as u64 + 1;
                     let champs: Vec<&str> = ligne.split('\t').collect();
                     let [quoi, genre, id, k, long] = champs[..] else {
-                        continue; // a line the kill cut
+                        continue;
                     };
                     let (Ok(id), Ok(k), Ok(long)) = (id.parse::<Uuid>(), k.parse(), long.parse())
                     else {
@@ -1678,52 +1681,87 @@ mod with_the_feature {
              description past the blob threshold), acknowledged updates checked: \
              {long_vers_court} long → short, {court_vers_long} short → long; at open: {} \
              interrupted creations deleted, {} torn paths repaired, {quarantaine} quarantined; \
-             {tronquees} acknowledged-journal tails cut by the kill (ignored, never parsed)",
+             tails cut by the kill and removed before the next append: \
+             {tronquees} in creation journals, {mises_a_jour_tronquees} in the update journal",
             repares.brouillons_supprimes, repares.chemins_repares
         );
     }
 
-    /// The journal reader of the kill -9 tests, checked on a FIXED fixture instead
-    /// of hoped for from a kill. A SIGKILL can cut the last acknowledgement in two;
-    /// that edge did not show up once in the campaigns (0 cut tails over 60 runs), so
-    /// without this it would be an untested branch of the oracle — and the very one
-    /// that made the test fail on #1250.
-    ///
-    /// Two complete lines and a third one cut short: the two complete lines stay
-    /// visible and readable exactly as the oracle reads them, and the count of cut
-    /// tails goes up by exactly one.
+    /// A cut tail can look like a complete record except for the final newline.
+    /// Once it is counted, a second read cannot count it again.
     #[test]
     fn a_journal_tail_cut_by_the_kill_is_dropped_and_counted_once() {
-        let (id_a, id_b) = (
-            "4d1b0d4e-0000-4000-8000-000000000001",
-            "4d1b0d4e-0000-4000-8000-000000000002",
-        );
-        let ligne_a = format!("{id_a}\t0");
-        let ligne_b = format!("{id_b}\t1");
-        let entieres = format!("{ligne_a}\n{ligne_b}\n");
-        // The kill's tail: no final newline, and not even a whole second field.
+        let dir = tempfile::tempdir().unwrap();
+        let chemin = dir.path().join("acquittes-wal");
+        let entieres = "4d1b0d4e-0000-4000-8000-000000000001\t0\n\
+                        4d1b0d4e-0000-4000-8000-000000000002\t1\n";
         let coupee = "4d1b0d4e-0000-4000-8000-000000000003\t2";
+        std::fs::write(&chemin, format!("{entieres}{coupee}")).unwrap();
 
-        let journal = format!("{entieres}{coupee}");
-        let (lignes, coupees) = journal_acquitte(&journal);
-        assert_eq!(
-            lignes,
-            vec![ligne_a.as_str(), ligne_b.as_str()],
-            "the complete lines stay visible"
-        );
-        // Read exactly the way the oracle reads them.
-        let (id, i) = lignes[1].split_once('\t').unwrap();
-        assert_eq!(id.parse::<Uuid>().unwrap().to_string(), id_b);
-        assert_eq!(i.parse::<u32>().unwrap(), 1);
+        let (journal, coupees) = reparer_journal_apres_arret(&chemin).unwrap();
+        assert_eq!(journal, entieres, "the complete lines stay visible");
         assert_eq!(coupees, 1, "the cut tail is counted, and counted once");
-
-        // A journal the kill did not cut counts nothing, and loses nothing.
         assert_eq!(
-            journal_acquitte(&entieres),
-            (vec![ligne_a.as_str(), ligne_b.as_str()], 0)
+            reparer_journal_apres_arret(&chemin).unwrap(),
+            (entieres.into(), 0)
         );
-        // An empty journal is neither lines nor a cut tail.
-        assert_eq!(journal_acquitte(""), (Vec::new(), 0));
+
+        std::fs::write(&chemin, coupee).unwrap();
+        assert_eq!(
+            reparer_journal_apres_arret(&chemin).unwrap(),
+            (String::new(), 1)
+        );
+        assert_eq!(
+            reparer_journal_apres_arret(&chemin).unwrap(),
+            (String::new(), 0)
+        );
+    }
+
+    #[test]
+    fn a_journal_tail_cannot_join_the_next_record() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = Uuid::from_u128(1);
+        let id_b = Uuid::from_u128(2);
+        let id_c = Uuid::from_u128(3);
+        let cas = [
+            (
+                "acquittes-wal",
+                format!("{id_a}\t0\n"),
+                format!("{id_b}\t"),
+                format!("{id_c}\t0\n"),
+            ),
+            (
+                "maj-wal",
+                format!("ack\tnote\t{id_a}\t0\ttrue\n"),
+                format!("intent\tprojet\t{id_b}\t1\t"),
+                format!("ack\tnote\t{id_c}\t0\tfalse\n"),
+            ),
+        ];
+
+        for (nom, premiere, coupee, suivante) in cas {
+            let chemin = dir.path().join(nom);
+            std::fs::write(&chemin, format!("{premiere}{coupee}")).unwrap();
+
+            assert_eq!(
+                reparer_journal_apres_arret(&chemin).unwrap(),
+                (premiere.clone(), 1),
+                "{nom}"
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&chemin)
+                .unwrap()
+                .write_all(suivante.as_bytes())
+                .unwrap();
+
+            assert_eq!(
+                reparer_journal_apres_arret(&chemin).unwrap(),
+                (format!("{premiere}{suivante}"), 0),
+                "{nom}"
+            );
+        }
     }
 
     const ENV_KILL9_AUTH: &str = "OBRAIN_PO_TEST_ENFANT_KILL9_AUTH";
