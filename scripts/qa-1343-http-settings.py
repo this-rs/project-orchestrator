@@ -161,7 +161,7 @@ class Settings:
             if not value and node.get_role_name() in {"text", "static", "status bar", "paragraph"}:
                 readable = node.get_text_iface()
                 if readable:
-                    value = readable.get_text(0, -1).strip()
+                    value = (self.atspi.Text.get_text(readable, 0, -1) or "").strip()
             return value.startswith(expected) if prefix else expected == value
         return self.find(matches) is not None
 
