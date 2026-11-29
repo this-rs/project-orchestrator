@@ -1,19 +1,28 @@
 %% name: po-this-mount
-%% covers: backend:src/api/this_mount.rs
-%% verified: 74cbad0c
+%% covers: backend:src/api/this_mount.rs backend:src/api/this_task_descripteur.rs
+%% verified: e0814a93
 %% ---
 %% PROUVE : où et quand l'arbre This est monté à côté d'Axum (lot T01, O-THISRS-1, PR #1354) :
 %%   éteint par défaut, deux fois (feature Cargo `this-mount`, puis variable `PO_THIS_MOUNT`) ;
 %%   monté sous `/_framework` par `nest`, AVANT `attach_frontend`, donc devant le repli SPA ;
 %%   les routes REST, MCP et WebSocket de PO restent servies par PO, montage ou non.
-%%   Relu contre le code de la branche feat/t01-this-mount-pr (74cbad0c) ; le test des écritures de
-%%   lien est ÉCRIT après ce sha et n'a pas encore été exécuté (voir NON ETABLI).
+%%   Relu d'abord contre feat/t01-this-mount-pr (74cbad0c), puis RE-relu à e0814a93 (lot T02 1,
+%%   #1362) : this_mount.rs, routes.rs et pins.toml y sont identiques à 432f59666 (tête de #1354),
+%%   et les lignes this-mount / this-rs de Cargo.toml aussi (seul obrain-cognitive, C05, s'ajoute).
+%%   Le test des écritures de lien a été EXÉCUTÉ et vert : CI 46223684227 (succès, sha 432f59666,
+%%   job Unit Tests, `link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing ... ok`).
+%%   Lot T02 1 (this_task_descripteur.rs) : le descripteur effectif de `task` et la lecture scopée
+%%   gardée que le futur catalogue servira ; AUCUNE route ne l'appelle encore (catalogue vide).
 %% ---
 %% SOURCES LUES :
 %%   src/api/this_mount.rs (enabled_from, mount_if, mount_if_enabled_with, build_this_subtree,
 %%   not_found_in_this_subtree, tests), src/api/routes.rs (create_router_with_gate,
 %%   create_router_with_gate_configured, test the_real_composer_mounts_this_only_when_asked),
-%%   Cargo.toml (feature this-mount, dépendance optionnelle this-rs), pins.toml ([repo.this]).
+%%   Cargo.toml (feature this-mount, dépendance optionnelle this-rs), pins.toml ([repo.this]) ;
+%%   src/api/this_task_descripteur.rs (surcharger_task, descripteur_effectif, schema_task,
+%%   extraire_plan, AutoriteTaches, autoriser, lire_requete_typee, tri_depuis_cles, pagination),
+%%   tests/t02_queryschema_tri.rs, tests/t02_filtre_hote.rs, tests/t02_host_lecture.rs
+%%   (exécutés 34/34 au sha 5e973c42 avec le port scopé, rapport du coordinateur, plan bf3ab074).
 %% ---
 %% NON ETABLI :
 %%   le sous-arbre This n'hérite PAS de la garde de lecture seule, de la trace ni du CORS de PO
@@ -24,8 +33,10 @@
 %%   les routes de LIEN en écriture (POST, PUT, DELETE) EXISTENT dans le sous-arbre au pin 99e58ed4
 %%   (server/router.rs, build_link_routes, monté même sans entité) : seul le refus par défaut de
 %%   l'autorisation de This (armée par défaut, abstention = refus) les empêche d'écrire. Le test
-%%   link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing (feature ON)
-%%   est écrit, formaté, NON COMPILÉ ni exécuté à ce jour ; la CI le jouera ;
+%%   (feature ON) est vert en CI au sha 432f59666 ; il prouve le refus, pas une garde PO dédiée ;
+%%   le module T02 n'est enregistré dans AUCUN catalogue : ni route d'entité, ni EntityFetcher ;
+%%   sa garde (projet de session, refus avant le store) n'est prouvée qu'en témoins, pas en HTTP ;
+%%   le montage REST (require_auth, AuthContext, 401/403/400/404/200) est le lot suivant ;
 %%   T02 devra brancher explicitement le principal PO, le scope, la garde d'écriture, le CORS et la
 %%   trace sur ses routes métier : le sous-arbre ne les hérite pas ;
 %%   `fence_writes` de This n'est armé que sous la feature `obrain` avec un store : absent ici ;
@@ -54,7 +65,11 @@ flowchart TD
     PREFIX["✅ /_this reste au framework, hors du préfixe monté : le SPA répond ;<br/>test: the_mount_does_not_claim_this_s_own_prefix"]
     SPA["⚪ attach_frontend : repli SPA pour tout le reste"]
     COEX["✅ POST /mcp et GET /ws/events : réponses identiques avec ou sans montage ;<br/>endpoint OAuth public 200 MCP actif, montage ou non ;<br/>test: mcp_and_ws_are_not_masked_by_the_mount, the_real_composer_mounts_this_only_when_asked (feature ON)"]
-    LINKW["⚠️ routes de lien POST, PUT, DELETE présentes même catalogue vide (build_link_routes, pin 99e58ed4) ;<br/>refusées par l'autorisation de This : 403, x-this-rs-authz: deny-abstain, aucun lien écrit ;<br/>test: link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing (écrit, NON exécuté à ce jour)"]
+    LINKW["⚠️ routes de lien POST, PUT, DELETE présentes même catalogue vide (build_link_routes, pin 99e58ed4) ;<br/>refusées par l'autorisation de This : 403, x-this-rs-authz: deny-abstain, aucun lien écrit ;<br/>test: link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing (vert, CI 46223684227)"]
+    T02DESC["✅ descripteur effectif de task (this_task_descripteur.rs) : name hérité non triable ni filtrable, plan filtrable Eq seul ;<br/>une seule valeur pour le catalogue et le QuerySchema ;<br/>test: un_seul_descripteur_pour_le_catalogue_et_le_schema, effectif_refuse_name_en_400_tri_et_filtre"]
+    T02READ["✅ lire_requete_typee : check, extraire_plan, tri, pagination (400) puis AutoriteTaches (403) puis UN appel scopé (404 ou page et total) ;<br/>le projet vient de l'autorité, jamais de la requête ;<br/>test: t02_filtre_hote (un_plan_d_un_autre_projet_est_404_avec_un_seul_appel_scope, la_page_2_triee_rend_le_vrai_total_en_un_seul_appel_scope)"]
+    T02STORE["⚪ PlanStore::list_plan_tasks_scoped (Obrain, Neo4j) : autre domaine"]
+    T02NOROUTE["⚠️ AUCUNE route ne l'appelle : le catalogue de build_this_subtree reste vide ;<br/>EntityFetcher, require_auth et statuts HTTP = lot REST suivant"]
     GAP["⚠️ le sous-arbre This ne passe pas par la garde lecture seule de PO ;<br/>garde levée : écriture PO 503, santé This 200 ;<br/>test: the_real_composer_mounts_this_only_when_asked (constat, pas une justification)"]
 
     ROUTER --> LAYERS --> FEATURE
@@ -67,6 +82,10 @@ flowchart TD
     LAYERS --> COEX
     NEST --> GAP
     NEST --> LINKW
+    T02DESC --> T02READ --> T02STORE
+    BUILD -.->|catalogue vide : pas encore enregistré| T02NOROUTE
+    T02NOROUTE -.-> T02DESC
 
     style GAP fill:#fff3cd,stroke:#b58105
     style LINKW fill:#fff3cd,stroke:#b58105
+    style T02NOROUTE fill:#fff3cd,stroke:#b58105
