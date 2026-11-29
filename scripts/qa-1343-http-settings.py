@@ -191,7 +191,7 @@ class Settings:
     def toggle(self, enabled):
         node = wait_for(EXPOSURE_SWITCH, lambda: self.widget(EXPOSURE_SWITCH, action=True, prefix=True))
         if self.has_state(node, self.atspi.StateType.CHECKED) != enabled:
-            self.press(EXPOSURE_SWITCH, prefix=True)
+            self.press(EXPOSURE_SWITCH, prefix=True, pointer=True)
 
     def replace_text(self, node, text):
         component = node.get_component_iface()
@@ -202,18 +202,25 @@ class Settings:
         subprocess.run(["xdotool", "type", "--clearmodifiers", "--", text],
                        check=True, timeout=4)
 
-    def field(self, label, *, multiline=False):
+    def field(self, label, *, multiline=False, placeholder=None):
         def matches(node):
             if not node.get_editable_text_iface() or not self.has_state(node, self.atspi.StateType.SENSITIVE):
                 return False
             names = {(node.get_name() or "").strip(), (node.get_description() or "").strip()}
-            if label in names or (node.get_attributes() or {}).get("placeholder-text") == label:
+            attributes = node.get_attributes() or {}
+            names.update({attributes.get("placeholder-text"), attributes.get("placeholder")})
+            if label in names or (placeholder and placeholder in names):
                 return True
             return multiline and self.has_state(node, self.atspi.StateType.MULTI_LINE)
         return self.find(matches)
 
     def set_address(self, address):
-        self.replace_text(wait_for("Listening address", lambda: self.field("Listening address")), address)
+        try:
+            field = wait_for("Listening address", lambda: self.field("Listening address", placeholder="127.0.0.1"))
+        except RuntimeError:
+            self.report_visible_controls()
+            raise
+        self.replace_text(field, address)
 
     def status(self, expected, *, prefix=False):
         try:
