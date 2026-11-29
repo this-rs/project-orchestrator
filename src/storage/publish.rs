@@ -2661,6 +2661,189 @@ mod tests {
 
     // ---- helpers ---------------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------------------------
+    // D03 — preuve RÉELLE : SIGKILL entre deux frontières de la publication.
+    //
+    // Aucun EIO, aucune panique, aucun Drop n'est présenté comme un arrêt : l'enfant est tué par
+    // le parent (`SIGKILL`) à la frontière, et l'état sur disque est ensuite constaté par un
+    // troisième œil, puis soumis au contrôle de démarrage.
+    // -----------------------------------------------------------------------------------------
+
+    const ENV_D03_DIR: &str = "D03_P2_DIR";
+    const ENV_D03_FR: &str = "D03_P2_FRONTIERE";
+
+    /// Empreinte (chemin, taille, mtime) : prouve que le PARENT n'a rien écrit.
+    fn empreinte(racine: &Path) -> Vec<(String, u64, u128)> {
+        fn marche(d: &Path, out: &mut Vec<(String, u64, u128)>) {
+            if let Ok(rd) = fs::read_dir(d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if let Ok(md) = fs::symlink_metadata(&p) {
+                        let mt = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        out.push((p.display().to_string(), md.len(), mt));
+                        if md.is_dir() {
+                            marche(&p, out);
+                        }
+                    }
+                }
+            }
+        }
+        let mut v = Vec::new();
+        marche(racine, &mut v);
+        v.sort();
+        v
+    }
+
+    /// ENFANT du témoin : staging rempli, puis le VRAI `publish_with` avec une primitive qui
+    /// écrit un rendez-vous et bloque. Le parent le tue là. Marqué `ignore` : la suite normale
+    /// ne l'exécute jamais, seul le parent le sélectionne.
+    #[test]
+    #[ignore = "enfant du témoin SIGKILL : sélectionné par le parent, jamais par la suite"]
+    fn d03_enfant_a_la_frontiere() {
+        let Some(racine) = std::env::var_os(ENV_D03_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let frontiere = std::env::var(ENV_D03_FR).unwrap_or_default();
+        let dest = racine.join("base");
+        let excl = TestExclusion::tenue();
+        let h = staging_rempli(&dest, &excl);
+        let rdv = racine.join("rdv");
+        let attendre: Action = Box::new(move || {
+            fs::write(&rdv, b"pret").unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        if frontiere == "avant-rename" {
+            // Frontière P2a : le témoin est écrit et fsyné, le rename n'a pas eu lieu.
+            let mut ren = FauxRenommage::new(&dest, None);
+            ren.avant = Some(attendre);
+            let sync = FauxSync {
+                echec_appel: None,
+                action: None,
+                panique_appel: None,
+                appels: Mutex::new(0),
+            };
+            let _ = publish_with(&h, &dest, &ren, &sync, SEUIL_PETIT_FICHIER);
+        } else {
+            // Frontière P2b : rename réellement fait, avant le 2e fsync du répertoire.
+            let sync = FauxSync {
+                echec_appel: None,
+                action: Some((2, attendre)),
+                panique_appel: None,
+                appels: Mutex::new(0),
+            };
+            let _ = publish_with(&h, &dest, &RustixNoReplace, &sync, SEUIL_PETIT_FICHIER);
+        }
+    }
+
+    fn d03_lancer_enfant(frontiere: &str, racine: &Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "storage::publish::tests::d03_enfant_a_la_frontiere",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_D03_DIR, racine)
+            .env(ENV_D03_FR, frontiere)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("lancer l'enfant")
+    }
+
+    /// Attend le rendez-vous, borné : 30 s. `false` = l'enfant n'est jamais arrivé.
+    fn d03_attendre_rdv(racine: &Path) -> bool {
+        let rdv = racine.join("rdv");
+        for _ in 0..600 {
+            if rdv.is_file() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Tue SEULEMENT l'enfant lancé ici, puis vérifie que le PÈRE n'a rien écrit.
+    fn d03_tuer_et_constater(enfant: &mut std::process::Child, racine: &Path) {
+        let avant = empreinte(racine);
+        enfant.kill().expect("SIGKILL sur notre seul enfant");
+        let statut = enfant.wait().expect("attendre l'enfant");
+        assert!(
+            !statut.success(),
+            "l'enfant doit être tué, pas sortir normalement"
+        );
+        assert_eq!(
+            avant,
+            empreinte(racine),
+            "le parent a écrit dans la fixture"
+        );
+    }
+
+    /// P2a — tué AVANT le rename : le staging et le témoin restent, `dest` est absent, et le
+    /// démarrage direct refuse « publication inachevée ».
+    #[test]
+    fn sigkill_avant_le_renommage_laisse_un_etat_refuse() {
+        let t = tempfile::tempdir().unwrap();
+        let racine = t.path().to_path_buf();
+        fs::create_dir_all(racine.join("base")).unwrap();
+        let mut enfant = d03_lancer_enfant("avant-rename", &racine);
+        if !d03_attendre_rdv(&racine) {
+            let _ = enfant.kill();
+            let _ = enfant.wait();
+            panic!("l'enfant n'a pas atteint la frontière avant le rename");
+        }
+        let dest = racine.join("base");
+        let traces = scanner_traces(&dest).unwrap();
+        assert_eq!(traces.stagings.len(), 1, "un staging doit rester");
+        assert!(
+            traces.temoin,
+            "le témoin doit être écrit et fsyné avant le rename"
+        );
+        assert!(!dest.exists(), "dest ne doit pas exister avant le rename");
+        d03_tuer_et_constater(&mut enfant, &racine);
+        let err = super::super::refuse_unfinished_publication(&dest)
+            .expect_err("le démarrage direct doit refuser")
+            .to_string();
+        assert!(err.contains("publication inachevée"), "{err}");
+    }
+
+    /// P2b — tué APRÈS le rename, avant le 2e fsync : `dest` porte l'inode du staging, le témoin
+    /// est présent, le staging a disparu ; le démarrage direct refuse encore.
+    #[test]
+    fn sigkill_apres_le_renommage_laisse_un_etat_refuse() {
+        let t = tempfile::tempdir().unwrap();
+        let racine = t.path().to_path_buf();
+        fs::create_dir_all(racine.join("base")).unwrap();
+        let mut enfant = d03_lancer_enfant("apres-rename", &racine);
+        if !d03_attendre_rdv(&racine) {
+            let _ = enfant.kill();
+            let _ = enfant.wait();
+            panic!("l'enfant n'a pas atteint la frontière après le rename");
+        }
+        let dest = racine.join("base");
+        assert!(dest.is_dir(), "après le rename, dest existe");
+        let traces = scanner_traces(&dest).unwrap();
+        assert!(traces.stagings.is_empty(), "le staging a été renommé");
+        assert!(traces.temoin, "le témoin n'est pas encore retiré");
+        assert!(
+            dest.join("data.bin").is_file(),
+            "le contenu a suivi le rename"
+        );
+        d03_tuer_et_constater(&mut enfant, &racine);
+        let err = super::super::refuse_unfinished_publication(&dest)
+            .expect_err("le démarrage direct doit refuser")
+            .to_string();
+        assert!(err.contains("publication inachevée"), "{err}");
+    }
+
     fn base() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let dest = t.path().join("base");
