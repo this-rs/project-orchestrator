@@ -80,6 +80,8 @@ use crate::notes::{
     NoteScope, NoteStatus, NoteType, PropagatedNote,
 };
 
+mod vecteur;
+
 const LABEL: &str = "Note";
 const BROUILLON: &str = "_brouillon";
 const LIEN: &str = "LINKED_TO";
@@ -116,10 +118,6 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::get_propagated_notes",
     "NoteStore::get_workspace_notes_for_project",
     "NoteStore::update_staleness_scores",
-    "NoteStore::set_note_embedding",
-    "NoteStore::get_note_embedding",
-    "NoteStore::vector_search_notes",
-    "NoteStore::list_notes_without_embedding",
 ];
 
 /// Entity types whose domain this backend ports: the only ones it can link.
@@ -355,6 +353,11 @@ pub(super) struct EntreeNote {
     doublons: BTreeMap<(String, String), usize>,
     noeud: NodeId,
     note: Note,
+    vecteur: vecteur::VecteurNote,
+    statut_vecteur_actif: bool,
+    type_projection: String,
+    importance_projection: Option<String>,
+    energie_projection: f64,
     mise_a_jour: Option<DateTime<Utc>>,
     liens: Vec<Lien>,
 }
@@ -362,16 +365,7 @@ pub(super) struct EntreeNote {
 impl EntreeNote {
     /// Decode the node (one hydration) into an entry with the given links.
     fn decoder(db: &ObrainDB, noeud: NodeId, liens: Vec<Lien>) -> Result<Self> {
-        let get = lecteur(db, noeud)?;
-        let (note, mise_a_jour) = lire_note(&get)?;
-        Ok(Self {
-            non_resolus: 0,
-            doublons: BTreeMap::new(),
-            noeud,
-            note,
-            mise_a_jour,
-            liens,
-        })
+        decoder_note(noeud, &lecteur(db, noeud)?, liens)
     }
 }
 
@@ -387,9 +381,12 @@ fn lecteur(db: &ObrainDB, noeud: NodeId) -> Result<impl Fn(&str) -> Option<Value
     })
 }
 
-/// The domain value of a `Note` node from a property lookup: the counterpart of
-/// `Neo4jClient::node_to_note`. Returns the note and its `updated_at`.
-fn lire_note(get: &dyn Fn(&str) -> Option<Value>) -> Result<(Note, Option<DateTime<Utc>>)> {
+/// Decode the domain note and the raw vector fields from the same node snapshot.
+fn decoder_note(
+    noeud: NodeId,
+    get: &dyn Fn(&str) -> Option<Value>,
+    liens: Vec<Lien>,
+) -> Result<EntreeNote> {
     let chaine = |cle: &str| get(cle).and_then(|v| v.as_str().map(str::to_string));
     // The three shapes a stored date can take: ISO string, `Timestamp` (obrain's
     // `datetime()`), `ZonedDatetime` (what the migrator writes). A PRESENT but
@@ -427,6 +424,8 @@ fn lire_note(get: &dyn Fn(&str) -> Option<Value>) -> Result<(Note, Option<DateTi
     let assertion_json = chaine("assertion_rule_json").unwrap_or_default();
     let revision_json = chaine("revision_json").unwrap_or_default();
     let resultat_json = chaine("last_assertion_result_json").unwrap_or_default();
+    let importance_brute = chaine("importance");
+    let energie_brute = reel("energy");
 
     let note = Note {
         id,
@@ -435,7 +434,8 @@ fn lire_note(get: &dyn Fn(&str) -> Option<Value>) -> Result<(Note, Option<DateTi
             .and_then(|s| s.parse().ok()),
         note_type: note_type_brut.parse().unwrap_or(NoteType::Observation),
         status: status_brut.parse().unwrap_or(NoteStatus::Active),
-        importance: chaine("importance")
+        importance: importance_brute
+            .as_deref()
             .and_then(|s| s.parse().ok())
             .unwrap_or(NoteImportance::Medium),
         scope: scope_depuis_proprietes(&type_scope, chemin_scope),
@@ -453,7 +453,7 @@ fn lire_note(get: &dyn Fn(&str) -> Option<Value>) -> Result<(Note, Option<DateTi
         last_confirmed_at: instant("last_confirmed_at")?,
         last_confirmed_by: chaine("last_confirmed_by"),
         staleness_score: reel("staleness_score").unwrap_or(0.0),
-        energy: reel("energy").unwrap_or(1.0),
+        energy: energie_brute.unwrap_or(1.0),
         scar_intensity: reel("scar_intensity").unwrap_or(0.0),
         memory_horizon: chaine("memory_horizon")
             .and_then(|s| s.parse().ok())
@@ -480,7 +480,20 @@ fn lire_note(get: &dyn Fn(&str) -> Option<Value>) -> Result<(Note, Option<DateTi
         freshness_pinged_at: instant("freshness_pinged_at")?,
         sharing_consent: consentement_lu(get, id)?,
     };
-    Ok((note, instant("updated_at")?))
+    Ok(EntreeNote {
+        non_resolus: 0,
+        doublons: BTreeMap::new(),
+        noeud,
+        note,
+        vecteur: vecteur::VecteurNote::lire(get),
+        // Neo4j selects by raw status and gives the visualization its own defaults.
+        statut_vecteur_actif: matches!(status_brut.as_str(), "active" | "needs_review"),
+        type_projection: note_type_brut,
+        importance_projection: importance_brute,
+        energie_projection: energie_brute.unwrap_or(0.5),
+        mise_a_jour: instant("updated_at")?,
+        liens,
+    })
 }
 
 /// The sharing consent of a note node. ABSENT is `NotSet` (a note written before
@@ -628,7 +641,7 @@ impl IndexNotes {
                 rapport.brouillons_supprimes += 1;
                 continue;
             }
-            let (note, maj) = match lire_note(&get) {
+            let entree = match decoder_note(noeud, &get, vec![]) {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(id) =
@@ -643,22 +656,15 @@ impl IndexNotes {
                     continue;
                 }
             };
-            if index.par_id.contains_key(&note.id) {
+            let id = entree.note.id;
+            if index.par_id.contains_key(&id) {
                 index.en_quarantaine += 1;
                 rapport
                     .en_quarantaine
-                    .push(format!("nœud Note {noeud:?} : id {} déjà pris", note.id));
+                    .push(format!("nœud Note {noeud:?} : id {id} déjà pris"));
                 continue;
             }
-            let id = note.id;
-            index.inscrire(EntreeNote {
-                non_resolus: 0,
-                doublons: BTreeMap::new(),
-                noeud,
-                note,
-                mise_a_jour: maj,
-                liens: vec![],
-            });
+            index.inscrire(entree);
             vus.push((noeud, id));
         }
 
@@ -1821,46 +1827,58 @@ impl NoteStore for ObrainGraphStore {
 
     async fn set_note_embedding(
         &self,
-        _note_id: Uuid,
-        _embedding: &[f32],
-        _model: &str,
+        note_id: Uuid,
+        embedding: &[f32],
+        model: &str,
     ) -> Result<()> {
-        refus(
-            "NoteStore::set_note_embedding",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+        self.ecrire_embedding_note(note_id, embedding, model).await
     }
 
-    async fn get_note_embedding(&self, _note_id: Uuid) -> Result<Option<Vec<f32>>> {
-        refus(
-            "NoteStore::get_note_embedding",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+    async fn get_note_embedding(&self, note_id: Uuid) -> Result<Option<Vec<f32>>> {
+        self.lire(|_, etat| etat.notes.embedding_note(note_id))
     }
 
     async fn vector_search_notes(
         &self,
-        _embedding: &[f32],
-        _limit: usize,
-        _project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
-        _min_similarity: Option<f64>,
+        embedding: &[f32],
+        limit: usize,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        min_similarity: Option<f64>,
     ) -> Result<Vec<(Note, f64)>> {
-        refus(
-            "NoteStore::vector_search_notes",
-            "recherche vectorielle : SearchStore hors de ce lot",
-        )
+        let store = Self {
+            interne: self.interne.clone(),
+        };
+        let embedding = embedding.into();
+        let workspace_slug = workspace_slug.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let requete = vecteur::EmbeddingNote::nouveau(embedding)?;
+            store.lire(|_, etat| {
+                let espaces = if project_id.is_none() {
+                    workspace_slug
+                        .as_deref()
+                        .map(|slug| etat.espaces.projets_du_slug(slug))
+                } else {
+                    None
+                };
+                etat.notes.chercher_vecteurs(
+                    &requete,
+                    limit,
+                    project_id,
+                    espaces.as_ref(),
+                    min_similarity,
+                )
+            })
+        })
+        .await?
     }
 
     async fn list_notes_without_embedding(
         &self,
-        _limit: usize,
-        _offset: usize,
+        limit: usize,
+        offset: usize,
     ) -> Result<(Vec<Note>, usize)> {
-        refus(
-            "NoteStore::list_notes_without_embedding",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+        self.lire(|_, etat| etat.notes.notes_sans_vecteur(limit, offset))
     }
 }
 

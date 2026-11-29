@@ -1194,7 +1194,6 @@ pub(super) const REFUSEES: &[&str] = &[
     "AnalyticsStore::get_context_cards_batch",
     "AnalyticsStore::find_isomorphic_groups",
     "AnalyticsStore::has_context_cards",
-    "AnalyticsStore::get_note_embeddings_for_project",
     "AnalyticsStore::list_project_symbols",
     "AnalyticsStore::get_project_inheritance_edges",
     "AnalyticsStore::get_entity_neighborhood",
@@ -1935,10 +1934,7 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
         limit: usize,
     ) -> Result<Vec<NoteEmbeddingPoint>> {
-        // Refused, with its reason: a note's embedding can be neither written nor read back on
-        // this backend (`NoteStore::set_note_embedding` / `get_note_embedding` refuse: obrain does
-        // not journal a vector), so an empty list could not be told from lost embeddings.
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_note_embeddings_for_project").into())
+        self.lire(|_, etat| Ok(etat.notes.projeter_vecteurs(project_id, limit)))
     }
 
     // ---- sub-lot A5 ----
@@ -2225,7 +2221,7 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
-        assert_eq!(REFUSEES.len(), 66);
+        assert_eq!(REFUSEES.len(), 65);
     }
 
     /// The reserved keys of `trigger::cle_reservee` never collide on a value that

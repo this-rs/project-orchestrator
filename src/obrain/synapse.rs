@@ -1073,15 +1073,8 @@ impl ObrainGraphStore {
                 if projet.is_some() && n.project_id != projet {
                     continue;
                 }
-                let courant = propriete(db, noeud, "status")?
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s == "active" || s == "needs_review");
-                if !courant {
-                    continue;
-                }
-                // `n.embedding IS NOT NULL AND NOT (n)-[:SYNAPSE]->()`
-                if propriete(db, noeud, "embedding")?.is_none() {
+                // Use the published index for the current status and embedding.
+                if !etat.notes.avec_vecteur_actif(n.id) {
                     continue;
                 }
                 if !aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {

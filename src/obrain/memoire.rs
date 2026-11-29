@@ -8,11 +8,6 @@
 //! `decay_synapses`, `decay_project_synapses`, `consolidate_memory`, `auto_observed_report`,
 //! `archive_unconfirmed_auto_observed`, `audit_knowledge_gaps`.
 //!
-//! Refused by name, here and in `analytics.rs`: `get_note_embeddings_for_project` (a note's
-//! embedding can be neither written nor read back on this backend — `NoteStore::set_note_embedding`
-//! and `get_note_embedding` refuse for the reason `decision.rs` gives: obrain does not journal a
-//! vector, so an answer "no embedding" could not be told from a lost one).
-//!
 //! # The forgetting passes (`decay_synapses`, `decay_project_synapses`)
 //!
 //! The model is `crate::neurons::forgetting`; the three steps are those of

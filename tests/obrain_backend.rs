@@ -2824,6 +2824,323 @@ mod with_the_feature {
         assert!(touches >= 28, "the points were reached: {touches}");
     }
 
+    #[tokio::test]
+    async fn note_vectors_apply_workspace_scope_and_page_missing_vectors() {
+        use project_orchestrator::neo4j::models::WorkspaceNode;
+        use project_orchestrator::neo4j::traits::NoteStore;
+        use project_orchestrator::notes::{Note, NoteType};
+
+        let store = temporary(Durabilite::Wal).await;
+        let a = a_project("workspace-vector-a");
+        let b = a_project("workspace-vector-b");
+        store.create_project(&a).await.unwrap();
+        store.create_project(&b).await.unwrap();
+        let ws = WorkspaceNode {
+            id: Uuid::new_v4(),
+            name: "vector workspace".into(),
+            slug: "vector-workspace".into(),
+            description: None,
+            created_at: Utc::now(),
+            updated_at: None,
+            metadata: serde_json::json!({}),
+        };
+        store.create_workspace(&ws).await.unwrap();
+        store.add_project_to_workspace(ws.id, a.id).await.unwrap();
+
+        let note = |project, content: &str| {
+            Note::new(project, NoteType::Tip, content.into(), "alice".into())
+        };
+        let mut local = note(Some(a.id), "local");
+        local.scar_intensity = 0.5;
+        let global = note(None, "global");
+        let outside = note(Some(b.id), "outside");
+        let mut missing_1 = note(Some(a.id), "missing first");
+        let missing_2 = note(None, "missing second");
+        missing_1.created_at = missing_2.created_at - chrono::Duration::seconds(1);
+        for n in [&local, &global, &outside, &missing_1, &missing_2] {
+            store.create_note(n).await.unwrap();
+        }
+        for (n, v) in [
+            (&local, [1.0, 0.0]),
+            (&global, [0.0, 1.0]),
+            (&outside, [1.0, 0.0]),
+        ] {
+            store.set_note_embedding(n.id, &v, "fixture").await.unwrap();
+        }
+        assert!(store
+            .set_note_embedding(local.id, &[f32::NAN, 1.0], "invalid")
+            .await
+            .is_err());
+        assert_eq!(
+            store.get_note_embedding(local.id).await.unwrap(),
+            Some(vec![1.0, 0.0])
+        );
+        let scoped = store
+            .vector_search_notes(&[1.0, 0.0], 10, None, Some(&ws.slug), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped.iter().map(|(n, _)| n.id).collect::<Vec<_>>(),
+            vec![local.id, global.id]
+        );
+        // The cutoff uses the score before the penalty, and the penalty leaves
+        // the result in its original ranked position.
+        let threshold = store
+            .vector_search_notes(&[1.0, 0.0], 10, None, Some(&ws.slug), Some(0.9))
+            .await
+            .unwrap();
+        assert_eq!(threshold.len(), 1);
+        assert_eq!(threshold[0].0.id, local.id);
+        let stored = store.get_note(local.id).await.unwrap().unwrap();
+        assert_eq!(stored.scar_intensity, 0.5);
+        assert!((threshold[0].1 - 0.65).abs() < 1e-12);
+        let project = store
+            .vector_search_notes(&[1.0, 0.0], 10, Some(b.id), Some(&ws.slug), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            project.iter().map(|(n, _)| n.id).collect::<Vec<_>>(),
+            vec![outside.id]
+        );
+        assert!(store
+            .vector_search_notes(&[1.0, 0.0, 0.0], 10, Some(a.id), None, None)
+            .await
+            .unwrap()
+            .is_empty());
+        let (page, total) = store.list_notes_without_embedding(1, 1).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page[0].id, missing_2.id);
+    }
+
+    #[tokio::test]
+    async fn legacy_note_vectors_read_both_import_representations_inside_scope() {
+        use project_orchestrator::neo4j::traits::NoteStore;
+        use project_orchestrator::notes::{Note, NoteType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = open(&base).await;
+        let a = a_project("legacy-vector-a");
+        let b = a_project("legacy-vector-b");
+        store.create_project(&a).await.unwrap();
+        store.create_project(&b).await.unwrap();
+        let native = Note::new(Some(a.id), NoteType::Tip, "f32".into(), "alice".into());
+        let list = Note::new(Some(a.id), NoteType::Tip, "f64".into(), "alice".into());
+        let malformed = Note::new(Some(b.id), NoteType::Tip, "corrupt".into(), "alice".into());
+        for n in [&native, &list, &malformed] {
+            store.create_note(n).await.unwrap();
+        }
+        store.close().await.unwrap();
+
+        let native_id = native.id.to_string();
+        let list_id = list.id.to_string();
+        let malformed_id = malformed.id.to_string();
+        write_foreign(&base, move |db| {
+            for id in db.store().nodes_by_label("Note") {
+                let node = db.get_node(id).unwrap();
+                let note_id = node.get_property("id").and_then(Value::as_str).unwrap();
+                let value = if note_id == native_id {
+                    Value::Vector(vec![1.0, 0.0].into())
+                } else if note_id == list_id {
+                    Value::List(vec![Value::Float64(0.1), Value::Float64(1.0)].into())
+                } else {
+                    assert_eq!(note_id, malformed_id);
+                    Value::Bool(true)
+                };
+                db.set_node_property(id, "embedding", value);
+            }
+        })
+        .await;
+
+        let store = open(&base).await;
+        assert_eq!(
+            store.get_note_embedding(native.id).await.unwrap(),
+            Some(vec![1.0, 0.0])
+        );
+        assert_eq!(
+            store.get_note_embedding(list.id).await.unwrap(),
+            Some(vec![0.1, 1.0])
+        );
+        assert!(store.get_note_embedding(malformed.id).await.is_err());
+        let hits = store
+            .vector_search_notes(&[1.0, 0.0], 10, Some(a.id), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|(n, _)| n.id).collect::<Vec<_>>(),
+            vec![native.id, list.id]
+        );
+        assert_eq!(
+            store.list_notes_without_embedding(10, 0).await.unwrap().1,
+            0
+        );
+        store
+            .set_note_embedding(list.id, &[0.0, 1.0], "replacement")
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        let store = open(&base).await;
+        assert_eq!(
+            store.get_note_embedding(list.id).await.unwrap(),
+            Some(vec![0.0, 1.0])
+        );
+    }
+
+    #[tokio::test]
+    async fn note_vector_acknowledgement_survives_wal_replay_after_sigkill() {
+        use project_orchestrator::neo4j::traits::NoteStore;
+        use project_orchestrator::notes::{Note, NoteType};
+
+        const ENV: &str = "OBRAIN_PO_TEST_ENFANT_NOTE_VECTOR";
+        let values = vec![0.125; 768];
+        if let Ok(dir) = std::env::var(ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let store = open(&dir.join("base")).await;
+            let n = Note::new(None, NoteType::Tip, "embedding".into(), "alice".into());
+            store.create_note(&n).await.unwrap();
+            let before = store.flushs_complets();
+            store
+                .set_note_embedding(n.id, &vec![0.0625; values.len()], "first")
+                .await
+                .unwrap();
+            store
+                .set_note_embedding(n.id, &values, "replacement")
+                .await
+                .unwrap();
+            assert_eq!(store.flushs_complets(), before);
+            std::fs::write(dir.join("pret.tmp"), n.id.to_string()).unwrap();
+            std::fs::rename(dir.join("pret.tmp"), dir.join("pret")).unwrap();
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = GardeEnfant(lancer_enfant(
+            "with_the_feature::note_vector_acknowledgement_survives_wal_replay_after_sigkill",
+            ENV,
+            dir.path(),
+            &[],
+        ));
+        attendre(&dir.path().join("pret"), "its vector acknowledgement").await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let id = std::fs::read_to_string(dir.path().join("pret"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let store = open(&dir.path().join("base")).await;
+        assert_eq!(store.get_note_embedding(id).await.unwrap(), Some(values));
+        store.close().await.unwrap();
+        write_foreign(&dir.path().join("base"), |db| {
+            let note_id = db
+                .store()
+                .nodes_by_label("Note")
+                .into_iter()
+                .next()
+                .unwrap();
+            let node = db.get_node(note_id).unwrap();
+            let Some(Value::List(block)) = node.get_property("_po_note_embedding_v1") else {
+                panic!("the acknowledged vector block was not recovered");
+            };
+            assert_eq!(block[1].as_str(), Some("replacement"));
+            assert!(chrono::DateTime::parse_from_rfc3339(block[2].as_str().unwrap()).is_ok());
+        })
+        .await;
+    }
+
+    #[cfg(feature = "mock-store")]
+    #[tokio::test]
+    async fn note_vector_manager_reembeds_and_searches_without_touching_synapses() {
+        use project_orchestrator::embeddings::{EmbeddingProvider, MockEmbeddingProvider};
+        use project_orchestrator::notes::{
+            CreateNoteRequest, NoteManager, NoteType, UpdateNoteRequest,
+        };
+
+        let store = Arc::new(temporary(Durabilite::Wal).await);
+        let a = a_project("semantic-source");
+        let b = a_project("semantic-other");
+        store.create_project(&a).await.unwrap();
+        store.create_project(&b).await.unwrap();
+        let provider = Arc::new(MockEmbeddingProvider::new(768));
+        let manager = NoteManager::new(store.clone(), Arc::new(store.recherche()))
+            .with_embedding_provider(provider.clone());
+        let request = |project_id, content: &str| CreateNoteRequest {
+            project_id: Some(project_id),
+            note_type: NoteType::Tip,
+            content: content.into(),
+            importance: None,
+            scope: None,
+            tags: None,
+            anchors: None,
+            assertion_rule: None,
+            run_id: None,
+            sharing_consent: None,
+        };
+        let original = "reviser les exigences du graphe";
+        let revised = "verifier la reprise du graphe";
+        let updated = manager
+            .create_note(request(a.id, original), "alice")
+            .await
+            .unwrap();
+        let foreign = manager
+            .create_note(request(b.id, revised), "alice")
+            .await
+            .unwrap();
+        let neighbour = manager
+            .create_note(request(a.id, original), "alice")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_note_embedding(updated.id).await.unwrap(),
+            Some(provider.embed_text(original).await.unwrap())
+        );
+
+        store
+            .create_synapses(updated.id, &[(neighbour.id, 0.37)])
+            .await
+            .unwrap();
+        let synapses = store.get_synapses(updated.id).await.unwrap();
+        manager
+            .update_note(
+                updated.id,
+                UpdateNoteRequest {
+                    content: Some(revised.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.get_synapses(updated.id).await.unwrap(), synapses);
+        assert_eq!(
+            store.get_note_embedding(updated.id).await.unwrap(),
+            Some(provider.embed_text(revised).await.unwrap())
+        );
+        let scoped = manager
+            .semantic_search_notes(revised, Some(a.id), None, Some(10), None, None)
+            .await
+            .unwrap();
+        assert_eq!(scoped[0].note.id, updated.id);
+        assert!(scoped.iter().all(|hit| hit.note.project_id == Some(a.id)));
+        let global = manager
+            .semantic_search_notes(revised, None, None, Some(10), None, None)
+            .await
+            .unwrap();
+        assert!(global.iter().any(|hit| hit.note.id == foreign.id));
+        assert!(store.get_synapses(foreign.id).await.unwrap().is_empty());
+        assert!(store
+            .list_notes_needing_synapses(10, 0, Some(b.id))
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .any(|note| note.id == foreign.id));
+        assert!(manager
+            .backfill_synapses(10, 0.8, 4, None, None)
+            .await
+            .is_err());
+    }
+
     /// What the note domain refuses, refuses by name and before any write: an
     /// agent author, a workspace filter, a link to an entity of another domain.
     #[tokio::test]

@@ -7257,8 +7257,8 @@ all_checks!(neo4j, Neo4jFactory);
 
 // Cross-domain checks whose dependencies are served by obrain. The protocol and
 // ingress checks from `all_checks!` already run in their own modules below.
-// Other checks are not instantiated for obrain; some need the project cascade
-// or note vectors, which are still explicitly refused by that backend.
+// Other checks are not instantiated for obrain; some need the project cascade,
+// which this backend serves only when there are no dependent domains to update.
 #[cfg(feature = "obrain-backend")]
 conformance_suite!(
     obrain_transverse,
@@ -7266,6 +7266,8 @@ conformance_suite!(
     [
         check_pagination,
         check_note_filters,
+        check_vector_ranking_with_project_filter,
+        check_vector_project_filter_recall,
         check_datetime_roundtrip_and_arithmetic,
         check_ordering_is_deterministic_across_pages,
     ]

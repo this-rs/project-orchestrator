@@ -3930,7 +3930,9 @@ impl ChatManager {
         let ki_stage = super::stages::KnowledgeInjectionStage::new(graph.clone(), search.clone());
         // Hybrid retrieval (BM25 ∪ dense cosine). With no provider the stage keeps
         // its lexical-only behaviour, unchanged.
-        let ki_stage = if let Some(provider) = embeddings {
+        let ki_stage = if let Some(provider) =
+            embeddings.filter(|_| graph.capabilities().supports(Capability::VectorSearch))
+        {
             ki_stage.with_embeddings(provider.clone())
         } else {
             ki_stage
