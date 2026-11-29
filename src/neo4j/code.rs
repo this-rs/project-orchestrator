@@ -1920,7 +1920,7 @@ impl Neo4jClient {
         )
         .param("items", items);
 
-        let _ = self.graph.run(q).await;
+        self.graph.run(q).await?;
         Ok(())
     }
 
@@ -1982,7 +1982,7 @@ impl Neo4jClient {
                 .param("items", items)
                 .param("project_id", pid.to_string());
 
-                let _ = self.graph.run(q).await;
+                self.graph.run(q).await?;
             }
         }
 
@@ -2013,7 +2013,7 @@ impl Neo4jClient {
             )
             .param("items", items);
 
-            let _ = self.graph.run(q).await;
+            self.graph.run(q).await?;
         }
 
         Ok(())
@@ -2083,18 +2083,11 @@ impl Neo4jClient {
 
         let mut resolved: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        // Phase 1 failure is not fatal — Phase 2 will try all calls
         for chunk in items.chunks(BATCH_SIZE) {
             let q = query(phase1_cypher).param("items", chunk.to_vec());
-            if let Ok(mut result) = self.graph.execute(q).await {
-                while let Ok(Some(row)) = result.next().await {
-                    if let (Ok(caller), Ok(callee)) = (
-                        row.get::<String>("resolved_caller"),
-                        row.get::<String>("resolved_callee"),
-                    ) {
-                        resolved.insert((caller, callee));
-                    }
-                }
+            let mut result = self.graph.execute(q).await?;
+            while let Some(row) = result.next().await? {
+                resolved.insert((row.get("resolved_caller")?, row.get("resolved_callee")?));
             }
         }
 
@@ -2134,9 +2127,7 @@ impl Neo4jClient {
                         let q = query(cypher)
                             .param("items", chunk.to_vec())
                             .param("project_id", pid_str.clone());
-                        if let Err(e) = self.graph.run(q).await {
-                            tracing::warn!("batch_create_call_relationships Phase 2 (project) chunk failed: {}", e);
-                        }
+                        self.graph.run(q).await?;
                     }
                 }
                 None => {
@@ -2154,12 +2145,7 @@ impl Neo4jClient {
                         "#;
                     for chunk in unresolved.chunks(BATCH_SIZE) {
                         let q = query(cypher).param("items", chunk.to_vec());
-                        if let Err(e) = self.graph.run(q).await {
-                            tracing::warn!(
-                                "batch_create_call_relationships Phase 2 (global) chunk failed: {}",
-                                e
-                            );
-                        }
+                        self.graph.run(q).await?;
                     }
                 }
             }
@@ -2212,15 +2198,9 @@ impl Neo4jClient {
             std::collections::HashSet::new();
         for chunk in items.chunks(BATCH_SIZE) {
             let q = query(phase1_cypher).param("items", chunk.to_vec());
-            if let Ok(mut result) = self.graph.execute(q).await {
-                while let Ok(Some(row)) = result.next().await {
-                    if let (Ok(name), Ok(file)) = (
-                        row.get::<String>("resolved"),
-                        row.get::<String>("resolved_file"),
-                    ) {
-                        resolved.insert((name, file));
-                    }
-                }
+            let mut result = self.graph.execute(q).await?;
+            while let Some(row) = result.next().await? {
+                resolved.insert((row.get("resolved")?, row.get("resolved_file")?));
             }
         }
 
@@ -2254,12 +2234,7 @@ impl Neo4jClient {
                 "#;
             for chunk in unresolved.chunks(BATCH_SIZE) {
                 let q = query(phase2_cypher).param("items", chunk.to_vec());
-                if let Err(e) = self.graph.run(q).await {
-                    tracing::warn!(
-                        "batch_create_extends_relationships Phase 2 chunk failed: {}",
-                        e
-                    );
-                }
+                self.graph.run(q).await?;
             }
         }
 
@@ -2292,7 +2267,7 @@ impl Neo4jClient {
             })
             .collect();
 
-        if let Err(e) = run_unwind_in_chunks(
+        run_unwind_in_chunks(
             &self.graph,
             items,
             r#"
@@ -2306,10 +2281,7 @@ impl Neo4jClient {
             }
             "#,
         )
-        .await
-        {
-            tracing::warn!("batch_create_implements_relationships failed: {}", e);
-        }
+        .await?;
         Ok(())
     }
 
