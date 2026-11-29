@@ -39,7 +39,7 @@ fn props_noeud(i: u32) -> Props {
             ("name", Value::from(format!("nom {i}"))),
             ("kind", Value::from("fixture")),
             ("count", Value::Int64(-i64::from(i))),
-            ("active", Value::Bool(i % 2 == 0)),
+            ("active", Value::Bool(i.is_multiple_of(2))),
             ("weight", Value::Float64(f64::from(i % 31) / 16.0)),
         ],
         5 => vec![("text", Value::from(format!("{i:08}:{}", "x".repeat(2048))))],
