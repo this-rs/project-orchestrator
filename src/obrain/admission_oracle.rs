@@ -211,6 +211,20 @@ pub(super) async fn terminer(store: &ObrainGraphStore, cle: Cle, ok: bool) -> Re
         .await
 }
 
+/// Porte avant effet : les octets WAL durables doivent couvrir la BORNE de cette
+/// réservation. Une frame ultérieure, écrite par une autre réservation et pas encore
+/// fsyncée, ne doit pas faire refuser celle-ci : la comparaison ne porte que sur `borne`.
+pub(super) fn verifier_frame(store: &ObrainGraphStore, borne: u64) -> Result<()> {
+    let durable = durable_octets(store)?;
+    if durable < borne {
+        bail!(
+            "Pending acquitté mais sa frame n'est pas durable ({durable} < borne {borne}) : \
+             aucun effet, réconciliation"
+        );
+    }
+    Ok(())
+}
+
 /// Admission complète, avec un point de rendez-vous optionnel entre le retour de
 /// l'acquittement et le contrôle de durabilité (test seulement).
 pub(super) async fn reserver_barreau(
@@ -227,15 +241,7 @@ pub(super) async fn reserver_barreau(
             if let Some(b) = barreau {
                 b.wait().await;
             }
-            // La frame de CETTE réservation doit être durable avant tout effet. Une
-            // frame ultérieure d'une autre réservation ne change pas cette borne.
-            let durable = durable_octets(store)?;
-            if durable < borne {
-                bail!(
-                    "Pending acquitté mais sa frame n'est pas durable ({durable} < borne \
-                     {borne}) : aucun effet, réconciliation"
-                );
-            }
+            verifier_frame(store, borne)?;
             let ok = effet();
             terminer(store, cle, ok).await.map_err(|e| {
                 anyhow!("effet exécuté, état terminal non écrit ({e:#}) : réconciliation")
@@ -293,6 +299,174 @@ mod tests {
         store.interne.db.store().nodes_by_label(LABEL).len()
     }
 
+    /// Variable d'environnement qui fait de ce test un ENFANT. Le même test est le
+    /// parent et l'enfant : il tourne toujours, jamais « enfant seul qui passe ».
+    const ENV_ENFANT: &str = "OBRAIN_ADMISSION_ENFANT";
+    const CAS_ENFANT: &str =
+        "obrain::admission_oracle::tests::un_enfant_tue_apres_effet_avant_terminal_ne_redispatche_pas";
+
+    /// Tue et récolte l'enfant à toute sortie, y compris sur une assertion échouée :
+    /// un `std::process::Child` ne se tue pas tout seul, et un enfant suspendu boucle.
+    struct GardeEnfant(std::process::Child);
+    impl Drop for GardeEnfant {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn lancer_enfant(dir: &std::path::Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([CAS_ENFANT, "--exact", "--nocapture", "--test-threads=1"])
+            .env(ENV_ENFANT, dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("lancement de l'enfant")
+    }
+
+    /// Marqueur écrit en entier puis renommé : le parent ne lit jamais un fichier partiel.
+    fn ecrire_marqueur(dir: &std::path::Path, nom: &str) {
+        std::fs::write(dir.join(format!("{nom}.tmp")), "ok").unwrap();
+        std::fs::rename(dir.join(format!("{nom}.tmp")), dir.join(nom)).unwrap();
+    }
+
+    /// Trace de dispatch, écrite puis synchronisée sur disque : survit au SIGKILL.
+    fn tracer_dispatch_durable(dir: &std::path::Path) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("dispatch.log"))
+            .unwrap();
+        writeln!(f, "dispatch").unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn lire_dispatchs(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("dispatch.log"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// Clé durable : principal authentifié, session PO stable entre processus, clé client.
+    /// Elle ne dépend d'aucun identifiant de session This, qui change après restauration.
+    fn cle_durable() -> Cle {
+        cle("principal-1", "session-po-1", "client-1")
+    }
+
+    /// A acquitté ; B a écrit sa frame puis est suspendue AVANT son fsync. A doit rester
+    /// admissible : sa borne est couverte, et la frame non fsyncée de B ne la refuse pas.
+    /// L'ancienne comparaison à la fin globale du WAL aurait refusé A ici.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn une_frame_b_non_fsyncee_ne_fait_pas_refuser_a() {
+        let (_dir, chemin, store) = base_persistante();
+        let store = Arc::new(store);
+        let Lecture::Creee { borne: borne_a, .. } =
+            reserver_jusqu_au_pending(&store, cle("u1", "s1", "kA"), empreinte("a"))
+                .await
+                .unwrap()
+        else {
+            panic!("création fraîche attendue pour A");
+        };
+        let (arrivee_tx, arrivee_rx) = tokio::sync::oneshot::channel();
+        let (reprise_tx, reprise_rx) = std::sync::mpsc::channel();
+        *store.interne.pause_durabilite.lock().unwrap() = Some((arrivee_tx, reprise_rx));
+        let s2 = store.clone();
+        let b = tokio::spawn(async move {
+            reserver_jusqu_au_pending(&s2, cle("u1", "s1", "kB"), empreinte("b")).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrivee_rx)
+            .await
+            .expect("B atteint son fsync")
+            .expect("signal d'arrivée");
+        // B a écrit sa frame et s'est arrêtée avant son fsync.
+        let durable = durable_octets(&store).unwrap();
+        let fin = taille_wal(&chemin).unwrap();
+        assert!(
+            durable < fin,
+            "la frame de B doit être écrite et non fsyncée ({durable} / {fin}), sinon ce \
+             témoin ne mord pas la comparaison globale"
+        );
+        verifier_frame(&store, borne_a)
+            .expect("A ne doit pas être refusée à cause de la frame non fsyncée de B");
+        reprise_tx.send(()).unwrap();
+        let lb = b.await.unwrap().unwrap();
+        assert!(matches!(lb, Lecture::Creee { .. }));
+        verifier_frame(&store, borne_a).unwrap();
+    }
+
+    /// Interruption réelle : l'enfant acquitte, dispatche (trace durable), atteint le
+    /// rendez-vous AVANT le terminal, puis le parent le tue en SIGKILL, sans close ni
+    /// flush. Le fsync du `Pending` est attesté par sa relecture après l'arrêt, séparément
+    /// de l'arrêt lui-même. Une nouvelle admission du même tuple est `Unknown`, sans
+    /// second dispatch.
+    #[tokio::test]
+    async fn un_enfant_tue_apres_effet_avant_terminal_ne_redispatche_pas() {
+        if let Ok(dir) = std::env::var(ENV_ENFANT) {
+            let dir = std::path::PathBuf::from(dir);
+            let store = ObrainGraphStore::open(dir.join("base"), Creation::Interdite)
+                .expect("ouverture enfant");
+            let dossier = dir.clone();
+            let _ = reserver(&store, cle_durable(), "bonjour", move || {
+                tracer_dispatch_durable(&dossier);
+                // Rendez-vous avant le terminal : l'effet ne rend jamais la main.
+                ecrire_marqueur(&dossier, "rendezvous");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            })
+            .await;
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        // Création puis fermeture propre du parent : la base est libre pour l'enfant.
+        drop(ObrainGraphStore::open(&base, Creation::Permise).expect("création"));
+        let mut enfant = GardeEnfant(lancer_enfant(dir.path()));
+        for _ in 0..1200 {
+            if dir.path().join("rendezvous").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            dir.path().join("rendezvous").exists(),
+            "l'enfant n'a pas atteint le rendez-vous"
+        );
+        // Arrêt réel : SIGKILL, sans close ni flush.
+        enfant.0.kill().unwrap();
+        enfant.0.wait().unwrap();
+
+        assert_eq!(
+            lire_dispatchs(dir.path()),
+            1,
+            "un seul dispatch, tracé durablement"
+        );
+        let store = ObrainGraphStore::open(&base, Creation::Interdite).expect("réouverture");
+        // Attestation du fsync, séparée de l'arrêt : le Pending survit au SIGKILL.
+        let Lecture::Existante(t) =
+            reserver_jusqu_au_pending(&store, cle_durable(), empreinte("bonjour"))
+                .await
+                .unwrap()
+        else {
+            panic!("le Pending de l'enfant doit être présent après SIGKILL");
+        };
+        assert_eq!(t.etat.as_deref(), Some("pending"));
+        let tour = t.tour.expect("tour persisté");
+        let mut effets = 0;
+        let out = reserver(&store, cle_durable(), "bonjour", || {
+            effets += 1;
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, Issue::Unknown { tour: Some(tour) });
+        assert_eq!(effets, 0, "nouvel enfant : aucun second dispatch");
+        assert_eq!(lire_dispatchs(dir.path()), 1, "la trace n'a pas doublé");
+    }
+
     #[test]
     fn tuple_non_ferme_est_refuse_avant_toute_ecriture() {
         let (_dir, _chemin, store) = base_persistante();
@@ -336,12 +510,27 @@ mod tests {
             Issue::Admitted { tour } => *tour,
             _ => unreachable!(),
         };
+        // Un perdant peut lire le `Pending` du gagnant (`Unknown`, même tour) : on n'attend
+        // pas sa fin. Tous portent le même identifiant ; aucun n'admet.
         for i in &issues {
             match i {
-                Issue::Admitted { tour: t } | Issue::Acquired { tour: t } => assert_eq!(*t, tour),
+                Issue::Admitted { tour: t } => assert_eq!(*t, tour),
+                Issue::Unknown { tour: Some(t) } | Issue::Acquired { tour: t } => {
+                    assert_eq!(*t, tour)
+                }
                 autre => panic!("issue inattendue pour un perdant : {autre:?}"),
             }
         }
+        // Après le gagnant, un appel relit le terminal : `Acquired`, sans effet.
+        let mut relecture = 0;
+        let apres = reserver(&store, cle("u1", "s1", "k1"), "bonjour", || {
+            relecture += 1;
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(apres, Issue::Acquired { tour });
+        assert_eq!(relecture, 0);
         assert_eq!(
             compte_tours(&store),
             1,
