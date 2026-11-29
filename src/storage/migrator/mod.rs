@@ -329,6 +329,21 @@ fn check_no_refusal(losses: &Losses) -> Result<()> {
     Ok(())
 }
 
+/// The pinned Obrain substrate assigns one bit per distinct node label.
+/// Check the source catalogue before reading relationships or creating a target.
+fn check_label_capacity(labels: &[String]) -> Result<()> {
+    const LIMIT: usize = u64::BITS as usize;
+    if labels.len() > LIMIT {
+        let mut names: Vec<_> = labels.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        anyhow::bail!(
+            "Obrain import refused: {} distinct node labels exceed the substrate limit of {LIMIT}: {names:?}",
+            labels.len()
+        );
+    }
+    Ok(())
+}
+
 /// The copy proper: the source `graph` into the empty directory `dest`. Returns
 /// the fingerprint the source side computed, and the number of node and link
 /// slots written.
@@ -381,7 +396,9 @@ async fn copy_into(
     }
     nodes.sort_unstable_by_key(|n| n.0);
     let node_ids: Arc<Vec<i64>> = Arc::new(nodes.iter().map(|n| n.0).collect());
-    let label_names = Arc::new(labels.list());
+    let label_names = labels.list();
+    check_label_capacity(&label_names)?;
+    let label_names = Arc::new(label_names);
     let node_label: Arc<Vec<u16>> = Arc::new(nodes.iter().map(|n| n.1).collect());
     drop(nodes);
 
@@ -665,6 +682,21 @@ impl Migrator for Neo4jToObrain {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn import_reports_a_source_with_65_distinct_labels() {
+        let names = super::Names::default();
+        for i in 0..64 {
+            names.index(&format!("Label{i:02}")).unwrap();
+        }
+        super::check_label_capacity(&names.list()).unwrap();
+        names.index("Label64").unwrap();
+        let error = super::check_label_capacity(&names.list()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("65 distinct node labels"), "{message}");
+        assert!(message.contains("substrate limit of 64"), "{message}");
+        assert!(message.contains("Label64"), "{message}");
+    }
+
     use super::*;
 
     #[test]
