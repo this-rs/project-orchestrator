@@ -5,8 +5,13 @@ CE QU'ELLE LIT : les transcripts JSONL écrits par le CLI Claude Code sous
 `~/Library/Application Support/project-orchestrator/chat-neutral-<uuid>/`
 (surchargeables par PO_TRANSCRIPTS). Lecture seule, aucune API, aucun secret.
 
-CE QU'ELLE NE LIT PAS : le graphe. La jointure par tâche / run / provider
-demande Neo4j et reste à faire (GEO-1).
+CE QU'ELLE NE LIT PAS : le graphe. La jointure par tâche / run / provider est
+INGÉRÉE HORS LIGNE, optionnellement, via `--agent-executions <json>` : un fichier
+des réponses existantes `GET /api/runs/{run_id}/agent-executions` pour des runs
+EXPLICITEMENT choisis (aucun appel réseau). LIMITE EXPLICITE : la correspondance
+est `sid` (transcript) == `AgentExecution.session_id` ; là où les UUID diffèrent
+(harnais natif, id CLI, exécutions anciennes à `session_id` nul), la session est
+rapportée ABSENTE, jamais devinée.
 
 CE QUE CHAQUE NOMBRE EST (la sonde étiquette chaque ligne) :
   [M] MESURÉ     — lu tel quel dans le transcript (usage par requête, cost-state).
@@ -25,6 +30,7 @@ USAGE :
     python3 scripts/geo_usage_probe.py --check    # assertions, sortie non nulle si faux
     python3 scripts/geo_usage_probe.py --tools     # distribution des sorties d'outil
     python3 scripts/geo_usage_probe.py --budget    # gain de la projection des réponses MCP
+    python3 scripts/geo_usage_probe.py --agent-executions <runs.json>  # jointure des runs fournis
     python3 scripts/geo_usage_probe.py --selftest  # fixtures synthétiques, hors corpus
 """
 import json, glob, os, sys, collections, tempfile
@@ -45,6 +51,68 @@ def sessions(root=None):
     for d in sorted(glob.glob(root or TRANSCRIPTS)):
         for f in glob.glob(os.path.join(d, "*.jsonl")):
             yield os.path.basename(d).split("chat-neutral-")[-1], f
+
+
+def load_agent_executions(path):
+    """[M] Ingère, SANS les réécrire, des réponses `GET /api/runs/{run_id}/agent-executions`.
+    Accepte un dict {run_id: [AgentExecutionNode...]} ou une liste plate d'objets
+    (chacun portant run_id). Retourne (by_session, runs, n_exec, n_null) :
+      by_session : session_id -> [(run_id, task_id, provider_id), ...]
+      runs       : run_id présents (périmètre fourni)
+      n_exec     : exécutions ingérées
+      n_null     : exécutions à session_id nul/vide (anciennes) -> NON joignables.
+    Aucune extrapolation : seuls les runs du fichier sont couverts."""
+    data = json.load(open(path))
+    pairs, runs = [], set()
+    if isinstance(data, dict):
+        for rid, lst in data.items():
+            runs.add(rid)
+            for e in lst:
+                pairs.append((rid, e))
+    else:
+        for e in data:
+            rid = e.get("run_id")
+            runs.add(rid)
+            pairs.append((rid, e))
+    by = collections.defaultdict(list)
+    n_null = 0
+    for rid, e in pairs:
+        sid = e.get("session_id")
+        if not sid:
+            n_null += 1
+            continue
+        by[sid].append((rid, e.get("task_id"), e.get("provider_id")))
+    return by, runs, len(pairs), n_null
+
+
+def join_summary(by, runs, n_exec, n_null, sids):
+    """[R] Couverture de la jointure session -> (run, task, provider) pour les runs
+    FOURNIS. Un sid n'est mappé QUE s'il égale un AgentExecution.session_id ; sinon
+    ABSENT (jamais deviné). Un sid touchant >1 (run, task) distinct est AMBIGU,
+    jamais réduit. Aucune extrapolation aux runs non fournis."""
+    mapped = [s for s in sids if s in by]
+    ambiguous = sorted({s for s in mapped if len({(r, t) for (r, t, _) in by[s]}) > 1})
+    amb = set(ambiguous)
+    unique = sorted(s for s in mapped if s not in amb)
+    absent = sorted(s for s in sids if s not in by)
+    return {"runs": sorted(r for r in runs if r), "exec": n_exec, "n_null": n_null,
+            "graph_sessions": len(by), "transcript_sessions": len(sids),
+            "unique": unique, "ambiguous": ambiguous, "absent": absent}
+
+
+def join_report(by, runs, n_exec, n_null, sids):
+    j = join_summary(by, runs, n_exec, n_null, sids)
+    print(f"[J] périmètre: {len(j['runs'])} run(s) fournis, {j['exec']} exécution(s), "
+          f"{j['n_null']} à session_id nul (non joignables), "
+          f"{j['graph_sessions']} session(s) côté graphe")
+    print(f"[J] transcripts: {j['transcript_sessions']} session(s) -> "
+          f"uniques {len(j['unique'])}, ambiguës {len(j['ambiguous'])}, absentes {len(j['absent'])}")
+    for label, key in (("ambiguës", "ambiguous"), ("absentes", "absent")):
+        lst = j[key]
+        if lst:
+            print(f"[J] {label} ({'>1 run/task' if key == 'ambiguous' else 'non mappées, jamais devinées'}) : "
+                  + ", ".join(lst[:10]) + (" …" if len(lst) > 10 else ""))
+    return j
 
 
 def scan(f):
@@ -463,6 +531,15 @@ def selftest():
     error_pct, scored, _, _ = leave_one_session_out([holdout[0], holdout[0]])
     if error_pct is not None or scored:
         fails.append("un autre fichier de la session a servi à ajuster ses propres prix")
+    # jointure: ingestion des réponses par run (session_id/task_id/run_id/provider_id),
+    # sans extrapolation : s1 unique (r1), s2 ambigu (r1+r2), s3 absent, +1 exécution null.
+    by = {"s1": [("r1", "t1", "p1")],
+          "s2": [("r1", "t1", "p1"), ("r2", "t2", "p1")]}
+    jj = join_summary(by, {"r1", "r2"}, 3, 1, ["s1", "s2", "s3"])
+    if not (jj["unique"] == ["s1"] and jj["ambiguous"] == ["s2"]
+            and jj["absent"] == ["s3"] and jj["n_null"] == 1
+            and jj["graph_sessions"] == 2 and jj["exec"] == 3):
+        fails.append(f"la jointure session->run/task ne classe pas correctement: {jj}")
     for msg in fails:
         print("ÉCHEC:", msg)
     print("selftest OK" if not fails else f"selftest : {len(fails)} échec(s)")
@@ -472,6 +549,11 @@ def selftest():
 def main():
     if "--selftest" in sys.argv:
         return selftest()
+    if "--agent-executions" in sys.argv:
+        path = sys.argv[sys.argv.index("--agent-executions") + 1]
+        by, runs, n_exec, n_null = load_agent_executions(path)
+        join_report(by, runs, n_exec, n_null, [sid for sid, _ in sessions()])
+        return 0
     if "--budget" in sys.argv:
         rows = []
         for sid, f in sessions():
