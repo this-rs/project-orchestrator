@@ -2844,6 +2844,64 @@ mod tests {
         assert!(err.contains("publication inachevée"), "{err}");
     }
 
+    // -----------------------------------------------------------------------------------------
+    // D03 — P1 : l'état « marqueur PO écrit, DONE absent, AUCUNE trace sœur ».
+    //
+    // C'est exactement ce que laisse une coupure entre `finish_copy` (qui écrit le marqueur,
+    // migrator/mod.rs:582) et `write_marker` (qui écrit DONE, migrate.rs:698). Le rendez-vous
+    // naturel du vrai chemin est le SECOND `source_counts` de `copy_and_verify` (migrate.rs:573),
+    // qui tombe après le marqueur et avant DONE — il exige un `Migrator` de test adossé au vrai
+    // `TargetWriter` + `finish_copy`, et il est décrit dans la recette, pas simulé ici.
+    // -----------------------------------------------------------------------------------------
+
+    /// Une base NATIVE v1 — marqueur PO, aucun DONE, aucune trace — ne doit **pas** être refusée.
+    /// C'est la garde contre un refus trop large : cette base n'a jamais été migrée.
+    #[test]
+    fn une_base_native_v1_sans_done_n_est_pas_refusee() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("base");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("substrate.meta"), b"obrain").unwrap();
+        fs::write(
+            dest.join(crate::obrain::MARQUEUR_PO),
+            crate::obrain::SCHEMA_PO,
+        )
+        .unwrap();
+        assert_eq!(scanner_traces(&dest).unwrap(), Traces::default());
+        super::super::refuse_unfinished_publication(&dest)
+            .expect("une base native n'a aucune trace : elle doit s'ouvrir");
+    }
+
+    /// TÉMOIN ROUGE (P1) — le contrôle ACTUEL ne voit que les traces FRÈRES : l'état laissé par
+    /// une coupure entre le marqueur et DONE passe donc, et la cible serait servie.
+    ///
+    /// `ignore` parce qu'il **constate** le trou : il doit devenir un refus quand D03-bis
+    /// (provenance v2 + audit) sera raccordé. Le passer en vert aujourd'hui reviendrait à
+    /// déclarer sain ce que la PR doit fermer.
+    #[test]
+    #[ignore = "rouge attendu : le contrôle actuel sert encore cet état (trou D03-bis)"]
+    fn p1_etat_apres_marqueur_avant_done_est_encore_servi() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("base");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("substrate.meta"), b"obrain").unwrap();
+        fs::write(
+            dest.join(crate::obrain::MARQUEUR_PO),
+            crate::obrain::SCHEMA_PO,
+        )
+        .unwrap();
+        // Aucun `.po-migration-done`, aucun staging, aucun témoin : l'état exact de la coupure.
+        assert!(
+            !dest.join(crate::storage::migrate::DONE_MARKER).exists(),
+            "la coupure est AVANT DONE"
+        );
+        let verdict = super::super::refuse_unfinished_publication(&dest);
+        assert!(
+            verdict.is_ok(),
+            "le contrôle actuel refuse déjà : le trou est fermé, retourner ce témoin"
+        );
+    }
+
     fn base() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let dest = t.path().join("base");
