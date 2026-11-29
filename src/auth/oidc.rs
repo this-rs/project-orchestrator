@@ -996,6 +996,10 @@ mod tests {
         // The native flow returns on the dedicated scheme.
         let (begun, native_url) = client.native_begin().unwrap();
         assert_eq!(begun.redirect_uri, NATIVE_REDIRECT);
+        assert_eq!(
+            crate::auth::native_login::authorization_url(&client, &begun),
+            native_url
+        );
         let native_redirect = url::Url::parse(&native_url)
             .unwrap()
             .query_pairs()
@@ -1053,64 +1057,60 @@ mod tests {
         assert!(!url.contains("prompt=consent"));
     }
 
-    #[test]
-    fn test_oidc_userinfo_parse_error_no_pii_leak() {
-        // Simulate a body that contains PII but is not valid RawOidcUserInfo
-        // (e.g., missing required "sub" field)
-        let pii_body = r#"{
-            "email": "secret-user@company.com",
-            "name": "John Secret",
-            "picture": "https://example.com/secret-photo.jpg"
-        }"#;
+    #[tokio::test]
+    async fn invalid_userinfo_from_provider_reports_metadata_without_private_claims() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let result: Result<RawOidcUserInfo, _> = serde_json::from_str(pii_body);
-        assert!(result.is_err(), "Should fail without 'sub' claim");
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fixture-access",
+                "token_type": "Bearer",
+            })))
+            .expect(2)
+            .mount(&provider)
+            .await;
 
-        // Build the error message the same way exchange_code_with_redirect does
-        let err = result.unwrap_err();
-        let error_message = format!(
-            "Failed to parse OIDC userinfo response (provider: {}, body_len: {}, content_type: {}): {}",
-            "TestProvider", pii_body.len(), "application/json", err
-        );
+        let mut config = pkce_test_config(&[], None);
+        config.token_endpoint = Some(format!("{}/token", provider.uri()));
+        config.userinfo_endpoint = Some(format!("{}/userinfo", provider.uri()));
+        let client = OidcClient::from_config(&config).unwrap();
 
-        // Verify no PII leaks in the error message
-        assert!(
-            !error_message.contains("secret-user@company.com"),
-            "Error message must not contain email PII"
-        );
-        assert!(
-            !error_message.contains("John Secret"),
-            "Error message must not contain name PII"
-        );
-        assert!(
-            !error_message.contains("secret-photo"),
-            "Error message must not contain picture URL PII"
-        );
-        // Verify safe metadata IS present
-        assert!(error_message.contains("TestProvider"));
-        assert!(error_message.contains("body_len:"));
-        assert!(error_message.contains("content_type:"));
-    }
+        let private_claim = "fixture-private@example.test";
+        let cases = [
+            (
+                format!(r#"{{"email":"{private_claim}","name":"Fixture Account"}}"#),
+                "application/json",
+            ),
+            (
+                format!("<html><body>{private_claim}</body></html>"),
+                "text/html",
+            ),
+        ];
+        for (body, media_type) in cases {
+            let body_len = body.len();
+            let _userinfo = Mock::given(method("GET"))
+                .and(path("/userinfo"))
+                .and(header("authorization", "Bearer fixture-access"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, media_type))
+                .expect(1)
+                .mount_as_scoped(&provider)
+                .await;
 
-    #[test]
-    fn test_oidc_userinfo_parse_error_invalid_json_no_pii_leak() {
-        // Non-JSON body (e.g., HTML error page) — should not leak content either
-        let html_body = "<html><body>Error: user secret-user@evil.com not found</body></html>";
-
-        let result: Result<RawOidcUserInfo, _> = serde_json::from_str(html_body);
-        assert!(result.is_err());
-
-        let err = result.unwrap_err();
-        let error_message = format!(
-            "Failed to parse OIDC userinfo response (provider: {}, body_len: {}, content_type: {}): {}",
-            "TestProvider", html_body.len(), "text/html", err
-        );
-
-        // The serde error itself should not contain the full body
-        assert!(
-            !error_message.contains("secret-user@evil.com"),
-            "Error message must not contain email from HTML body"
-        );
+            let error = client
+                .exchange_code("fixture-code")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Failed to parse OIDC userinfo response"));
+            assert!(error.contains("provider: Okta"));
+            assert!(error.contains(&format!("body_len: {body_len}")));
+            assert!(error.contains(&format!("content_type: {media_type}")));
+            assert!(!error.contains(private_claim));
+            assert!(!error.contains("Fixture Account"));
+        }
     }
 
     #[test]

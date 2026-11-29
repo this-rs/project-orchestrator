@@ -292,12 +292,39 @@ impl<T> Pipe for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::router_client::RouterClient;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
 
     fn call(name: &str, action: Option<&str>) -> ToolCallParams {
         let arguments = action.map(|a| json!({ "action": a }));
         serde_json::from_value(json!({ "name": name, "arguments": arguments })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stream_only_writes_newline_delimited_responses_for_requests() {
+        let mut server = McpServer::new(RouterClient::new(axum::Router::new(), None));
+        let input = concat!(
+            "\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n"
+        );
+        let mut output = Vec::new();
+        server.run_on(input.as_bytes(), &mut output).await.unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.ends_with('\n'));
+        let replies: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
     }
 
     #[test]

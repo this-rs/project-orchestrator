@@ -691,6 +691,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_open_channel_closes_when_its_profile_changes() {
+        let (server, peer) = tokio::net::UnixStream::pair().unwrap();
+        let restricted = Arc::new(AtomicBool::new(false));
+        let current = restricted.clone();
+        let validate: ChannelValidator = Arc::new(move |token| {
+            (token == "session-token").then(|| {
+                let profile = if current.load(Ordering::SeqCst) {
+                    ToolProfile::ReadOnly
+                } else {
+                    ToolProfile::Full
+                };
+                ChannelCaps::for_profile(profile)
+            })
+        });
+        let connection = tokio::spawn(serve_connection(server, axum::Router::new(), validate));
+        let (r, mut writer) = peer.into_split();
+        let mut reader = BufReader::new(r);
+        // A blank frame after authentication should leave the connection usable.
+        writer.write_all(b"session-token\n\n").await.unwrap();
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            roundtrip(&mut reader, &mut writer, ping),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["id"], 1);
+
+        restricted.store(true, Ordering::SeqCst);
+        writer.write_all(ping.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "a stale channel must close before responding");
+        connection.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_child_environment_keeps_its_channel_and_vault_credentials_separate() {
+        let endpoint = std::path::Path::new("test/po-mcp.sock");
+        let env = po_mcp_env(
+            endpoint,
+            "handshake-token",
+            Some("session-id"),
+            Some("vault-token"),
+            Some(ToolProfile::ReadOnly.name()),
+        );
+        assert_eq!(env[CHANNEL_ENV], "test/po-mcp.sock");
+        assert_eq!(env[HANDSHAKE_TOKEN_ENV], "handshake-token");
+        assert_eq!(env["PO_SESSION_ID"], "session-id");
+        assert_eq!(env["PO_VAULT_TOKEN"], "vault-token");
+        assert_eq!(env[TOOL_PROFILE_ENV], ToolProfile::ReadOnly.name());
+        assert!(!env.contains_key("PO_SERVER_URL"));
+
+        let env = po_mcp_env(endpoint, "handshake-token", Some(""), Some(""), None);
+        assert_eq!(env.len(), 2);
+    }
+
+    #[tokio::test]
     async fn framing_refuses_oversize_line_even_ending_in_newline() {
         // The newline branch must honour the TOTAL bound, not only newline-less
         // chunks: a line whose newline arrives after the cap is over-limit.

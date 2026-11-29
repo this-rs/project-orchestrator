@@ -439,6 +439,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_headers_reach_handlers_and_malformed_headers_are_refused() {
+        let router = axum::Router::new().route(
+            "/version",
+            get(|headers: axum::http::HeaderMap| async move {
+                headers["x-client-version"].to_str().unwrap().to_owned()
+            }),
+        );
+        let jar = Mutex::default();
+        let mut input = req("GET", "/version");
+        input.headers = vec![(" X-Client-Version ".into(), "1.0".into())];
+        let response = dispatch(router.clone(), &jar, input.clone()).await.unwrap();
+        assert_eq!(response.body.as_deref(), Some("1.0"));
+
+        for (name, value, detail) in [
+            ("x client", "1.0", "header name 'x client'"),
+            (
+                "x-client-version",
+                "1.0\n",
+                "header value of 'x-client-version'",
+            ),
+        ] {
+            input.headers = vec![(name.into(), value.into())];
+            assert_eq!(
+                dispatch(router.clone(), &jar, input.clone())
+                    .await
+                    .unwrap_err(),
+                InProcessError::InvalidRequest(detail.into())
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn handlers_reading_the_peer_see_this_machine() {
         let jar = Mutex::default();
         let resp = dispatch(router(), &jar, req("GET", "/peer")).await.unwrap();

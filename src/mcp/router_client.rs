@@ -223,6 +223,8 @@ mod tests {
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
     use crate::test_helpers::{router_with_auth, test_bearer_token};
+    use axum::{extract::Request, routing::any, routing::get, Json, Router};
+    use serde_json::json;
     use std::sync::Arc;
 
     fn raw_token() -> String {
@@ -254,5 +256,107 @@ mod tests {
         let anon = RouterClient::new(router, None);
         let err = anon.get("/api/projects").await.unwrap_err();
         assert!(err.to_string().contains("401"), "expected 401, got: {err}");
+    }
+
+    async fn echo_request(req: Request) -> Json<Value> {
+        let (parts, body) = req.into_parts();
+        let body = axum::body::to_bytes(body, 4096).await.unwrap();
+        let body = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        let get = |name: &str| parts.headers.get(name).map(|v| v.to_str().unwrap());
+        Json(json!({
+            "method": parts.method.as_str(),
+            "query": parts.uri.query(),
+            "authorization": get("authorization"),
+            "session": get("x-session-id"),
+            "if_match": get("if-match"),
+            "content_type": get("content-type"),
+            "body": body,
+        }))
+    }
+
+    #[tokio::test]
+    async fn in_process_dispatch_preserves_method_query_headers_and_body() {
+        let router = Router::new().route("/echo", any(echo_request));
+        let client = RouterClient::new(router, Some("session-token".to_owned()))
+            .with_session_id(Some("canonical-session".to_owned()));
+        let path = "/echo";
+        let query = [
+            ("q".into(), "a+b & café".into()),
+            ("q".into(), "next".into()),
+        ];
+        let got = client.get_with_query(path, &query).await.unwrap();
+        assert_eq!(got["query"], "q=a%2Bb+%26+caf%C3%A9&q=next");
+        assert_eq!(got["method"], "GET");
+        assert!(client.get_with_query(path, &[]).await.unwrap()["query"].is_null());
+
+        let body = json!({"name": "sample"});
+        for (method, response) in [
+            ("POST", client.post(path, &body).await),
+            ("PUT", client.put(path, &body).await),
+            ("PATCH", client.patch(path, &body).await),
+            ("DELETE", client.delete_with_body(path, &body).await),
+        ] {
+            let got = response.unwrap();
+            assert_eq!(got["method"], method);
+            assert_eq!(got["body"], body);
+            assert_eq!(got["content_type"], "application/json");
+            assert_eq!(got["session"], "canonical-session");
+            assert_eq!(got["authorization"], "Bearer session-token");
+        }
+        let delete = client.delete(path).await.unwrap();
+        assert_eq!(delete["method"], "DELETE");
+        assert!(delete["body"].is_null());
+        assert!(delete["content_type"].is_null());
+
+        let got = client
+            .send_if_match(reqwest::Method::PATCH, path, Some(&body), Some(41))
+            .await
+            .unwrap();
+        assert_eq!(got["if_match"], "\"41\"");
+        assert_eq!(got["method"], "PATCH");
+        assert_eq!(got["body"], body);
+    }
+
+    #[tokio::test]
+    async fn vault_requests_require_and_use_the_distinct_vault_credential() {
+        let router = Router::new().route("/vault", any(echo_request));
+        let client = RouterClient::new(router, Some("session-token".to_owned()));
+        let err = client
+            .vault_call(reqwest::Method::GET, "/vault", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No vault access here"));
+
+        let client = client.with_vault_token(Some("vault-token".to_owned()));
+        let body = json!({"name": "sample"});
+        let got = client
+            .vault_call(reqwest::Method::POST, "/vault", Some(&body))
+            .await
+            .unwrap();
+        assert_eq!(got["authorization"], "Bearer vault-token");
+        assert_eq!(got["method"], "POST");
+        assert_eq!(got["body"], body);
+        let got = client.get("/vault").await.unwrap();
+        assert_eq!(got["authorization"], "Bearer session-token");
+    }
+
+    #[tokio::test]
+    async fn in_process_dispatch_handles_empty_success_and_unreadable_json() {
+        let router = Router::new()
+            .route("/empty", get(|| async { StatusCode::OK }))
+            .route("/no-content", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/plain-text", get(|| async { "not json" }));
+        let client = RouterClient::new(router, None);
+        assert_eq!(client.get("/no-content").await.unwrap(), Value::Null);
+        assert_eq!(
+            client.get("/empty").await.unwrap(),
+            json!({"success": true})
+        );
+        let error = client.get("/plain-text").await.unwrap_err();
+        assert_eq!(error.to_string(), "parse JSON response");
     }
 }

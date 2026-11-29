@@ -4907,6 +4907,36 @@ mod engine_exposure_tests {
     }
 
     #[test]
+    fn exposure_settings_preserve_a_config_that_cannot_be_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let malformed = "server: [";
+        std::fs::write(&path, malformed).unwrap();
+
+        let error = DesktopYamlConfig::default().persist(&path).unwrap_err();
+
+        assert!(error.to_string().contains("Parsing"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        assert!(!path.with_extension("yaml.tmp").exists());
+    }
+
+    #[test]
+    fn exposure_settings_preserve_the_config_when_staging_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let before = "server: {port: 6600}\n";
+        std::fs::write(&path, before).unwrap();
+        let staging = path.with_extension("yaml.tmp");
+        std::fs::create_dir(&staging).unwrap();
+
+        let error = DesktopYamlConfig::default().persist(&path).unwrap_err();
+
+        assert!(error.to_string().contains("Creating"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(staging.is_dir());
+    }
+
+    #[test]
     fn serve_keeps_its_own_bind_and_ignores_the_desktop_section() {
         let y = yaml("desktop:\n  http_enabled: true\n  http_bind_addr: \"::1\"\n");
         assert_eq!(y.server.bind_addr, "0.0.0.0");
@@ -4993,7 +5023,10 @@ mod engine_exposure_tests {
             .path()
             .join(format!("{CHANNEL_DIR_PREFIX}2147483646-bbbbbbbb"));
         let foreign = base.path().join("not-ours-2147483646-cccccccc");
-        for dir in [&live, &dead, &foreign] {
+        let malformed = base
+            .path()
+            .join(format!("{CHANNEL_DIR_PREFIX}unknown-cccccccc"));
+        for dir in [&live, &dead, &foreign, &malformed] {
             std::fs::create_dir(dir).unwrap();
         }
         sweep_stale_channel_dirs(base.path());
@@ -5005,6 +5038,46 @@ mod engine_exposure_tests {
         assert!(
             foreign.exists(),
             "only directories of this naming are candidates"
+        );
+        assert!(
+            malformed.exists(),
+            "without a process ID, liveness is unknown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_channel_refuses_an_endpoint_that_cannot_fit_in_the_os_address() {
+        let base = tempfile::tempdir().unwrap();
+        let long_directory = base.path().join("x".repeat(MAX_SOCKET_PATH));
+
+        let error = bind_endpoint(&long_directory).unwrap_err().to_string();
+
+        assert!(error.contains("socket path is"), "{error}");
+        assert!(error.contains("over the"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn standalone_bind_uses_the_requested_address_and_finishes_the_phase() {
+        let tracker = boot::BootTracker::new();
+        tracker.declare(BOOT_PHASES);
+
+        let listener = bind_engine_listener(&tracker, "127.0.0.1:0".parse().unwrap(), 0)
+            .await
+            .unwrap();
+
+        let address = listener.local_addr().unwrap();
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+        assert_eq!(
+            tracker
+                .snapshot()
+                .phases
+                .iter()
+                .find(|phase| phase.id == "bind")
+                .unwrap()
+                .status,
+            boot::PhaseStatus::Done
         );
     }
 

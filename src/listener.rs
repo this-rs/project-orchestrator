@@ -309,3 +309,28 @@ impl ListenerControl {
         state
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_aborts_a_serve_task_that_does_not_finish_after_the_signal() {
+        let control = ListenerControl::with_grace(axum::Router::new(), 0, Duration::ZERO);
+        let (stop, mut stopped) = watch::channel(false);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort_handle = task.abort_handle();
+        *control.running.lock().await = Some(Running {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            stop,
+            task,
+        });
+
+        control.stop().await;
+
+        assert!(*stopped.borrow_and_update());
+        assert!(abort_handle.is_finished());
+        assert!(control.running.lock().await.is_none());
+        control.stop().await;
+    }
+}

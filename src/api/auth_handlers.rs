@@ -2869,6 +2869,262 @@ mod tests {
         )));
     }
 
+    async fn oidc_callback_test_app(config: AuthConfig) -> (Router, OrchestratorState) {
+        let client = if config.oidc.is_some() {
+            Some(Arc::new(
+                crate::auth::oidc::OidcClient::from_auth_config(&config)
+                    .await
+                    .unwrap(),
+            ))
+        } else {
+            None
+        };
+        let mut state = make_server_state(Some(config)).await;
+        Arc::get_mut(&mut state).unwrap().oidc_client = client;
+        let app = Router::new()
+            .route("/auth/oidc/callback", post(oidc_callback))
+            .route("/auth/oidc/native/begin", post(native_oidc_begin))
+            .route("/auth/oidc/native/complete", post(native_oidc_complete))
+            .with_state(state.clone());
+        (app, state)
+    }
+
+    async fn begin_oidc_for_test(app: &Router) -> serde_json::Value {
+        let response = app
+            .clone()
+            .oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+            .await
+            .unwrap();
+        let (status, body) = status_and_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    }
+
+    async fn complete_oidc_for_test(app: &Router, state: &str, callback_query: &str) -> Response {
+        let url = format!("{NATIVE_REDIRECT}?state={state}&{callback_query}");
+        let body = serde_json::json!({ "url": url }).to_string();
+        app.clone()
+            .oneshot(native_post("/auth/oidc/native/complete", &body, true))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovered_oidc_provider_shares_identity_and_refresh_contract_between_native_and_web()
+    {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        let base = provider.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "userinfo_endpoint": format!("{base}/userinfo"),
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fixture-access",
+                "token_type": "Bearer",
+            })))
+            .expect(3)
+            .mount(&provider)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/userinfo"))
+            .and(header("authorization", "Bearer fixture-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sub": "fixture-subject",
+                "email": "native@example.test",
+                "name": "Fixture Account",
+            })))
+            .expect(3)
+            .mount(&provider)
+            .await;
+
+        let web_origin = "https://alternate.example.test";
+        let web_redirect = "https://po.example.test/auth/callback";
+        let mut oidc = oidc_config_for(web_redirect);
+        oidc.native_redirect_uri = Some(NATIVE_REDIRECT.to_string());
+        oidc.discovery_url = Some(format!("{base}/.well-known/openid-configuration"));
+        oidc.auth_endpoint = None;
+        oidc.token_endpoint = None;
+        oidc.userinfo_endpoint = None;
+        let mut config = test_auth_config();
+        config.allowed_email_domain = Some("example.test".to_string());
+        config.additional_origins = vec![web_origin.to_string()];
+        config.oidc = Some(oidc);
+        let (app, state) = oidc_callback_test_app(config).await;
+
+        let begun = begin_oidc_for_test(&app).await;
+        let authorize = url::Url::parse(begun["auth_url"].as_str().unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> = authorize.query_pairs().collect();
+        assert_eq!(authorize.path(), "/authorize");
+        assert_eq!(params["redirect_uri"], NATIVE_REDIRECT);
+        let challenge = &params["code_challenge"];
+        let native =
+            complete_oidc_for_test(&app, begun["state"].as_str().unwrap(), "code=native").await;
+        let mut responses = vec![native];
+        for (code, origin) in [("web-static", None), ("web-dynamic", Some(web_origin))] {
+            let body = serde_json::json!({ "code": code, "origin": origin }).to_string();
+            responses.push(
+                app.clone()
+                    .oneshot(native_post("/auth/oidc/callback", &body, false))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let user = state
+            .orchestrator
+            .neo4j()
+            .get_user_by_provider_id("oidc", "fixture-subject")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut refresh_tokens = std::collections::HashSet::new();
+        for response in responses {
+            let cookie = response.headers()[SET_COOKIE].to_str().unwrap().to_string();
+            assert!(cookie.contains("HttpOnly"));
+            assert!(cookie.contains("SameSite=Lax"));
+            let raw_token = cookie
+                .strip_prefix("refresh_token=")
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let stored = state
+                .orchestrator
+                .neo4j()
+                .validate_refresh_token(&refresh::hash_token(raw_token))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.user_id, user.id);
+            assert!(refresh_tokens.insert(raw_token.to_string()));
+            let (status, body) = status_and_json(response).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["user"]["id"], user.id.to_string());
+            assert_eq!(body["user"]["email"], "native@example.test");
+            assert_eq!(body["user"]["name"], "Fixture Account");
+            let claims =
+                crate::auth::jwt::decode_jwt(body["token"].as_str().unwrap(), TEST_SECRET).unwrap();
+            assert_eq!(claims.sub, user.id.to_string());
+            assert_eq!(claims.email, user.email);
+        }
+
+        let requests = provider.received_requests().await.unwrap();
+        let forms: Vec<std::collections::HashMap<_, _>> = requests
+            .iter()
+            .filter(|req| req.url.path() == "/token")
+            .map(|req| url::form_urlencoded::parse(&req.body).collect())
+            .collect();
+        assert_eq!(forms.len(), 3);
+        for (form, code, redirect) in [
+            (&forms[0], "native", NATIVE_REDIRECT),
+            (&forms[1], "web-static", web_redirect),
+            (
+                &forms[2],
+                "web-dynamic",
+                "https://alternate.example.test/auth/callback",
+            ),
+        ] {
+            assert_eq!(form["code"], code);
+            assert_eq!(form["redirect_uri"], redirect);
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["client_id"], "okta-id");
+        }
+        assert_eq!(
+            crate::auth::native_login::s256_challenge(&forms[0]["code_verifier"]),
+            challenge.as_ref()
+        );
+        assert!(!forms[1].contains_key("code_verifier"));
+        assert!(!forms[2].contains_key("code_verifier"));
+    }
+
+    #[tokio::test]
+    async fn oidc_native_provider_errors_are_redacted_and_issue_no_session() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        const PROVIDER_DETAIL: &str = "private-fixture-detail";
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(PROVIDER_DETAIL))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        let mut oidc = oidc_config_for(NATIVE_REDIRECT);
+        oidc.token_endpoint = Some(format!("{}/token", provider.uri()));
+        let mut config = test_auth_config();
+        config.oidc = Some(oidc);
+        let (app, _) = oidc_callback_test_app(config).await;
+
+        for (query, expected_status, expected_code) in [
+            (
+                "error=private-fixture-detail",
+                StatusCode::FORBIDDEN,
+                "provider_denied",
+            ),
+            (
+                "code=fixture-code",
+                StatusCode::BAD_GATEWAY,
+                "exchange_failed",
+            ),
+        ] {
+            let begun = begin_oidc_for_test(&app).await;
+            let response =
+                complete_oidc_for_test(&app, begun["state"].as_str().unwrap(), query).await;
+            assert!(!response.headers().contains_key(SET_COOKIE));
+            let (status, body) = status_and_json(response).await;
+            assert_eq!(status, expected_status);
+            assert_eq!(body["code"], expected_code);
+            assert!(!body.to_string().contains(PROVIDER_DETAIL));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_oidc_routes_refuse_a_missing_provider() {
+        let (app, _) = oidc_callback_test_app(test_auth_config()).await;
+        for uri in ["/auth/oidc/native/begin", "/auth/oidc/native/complete"] {
+            let response = app
+                .clone()
+                .oneshot(native_post(
+                    uri,
+                    r#"{"url":"com.example.po:/oidc/callback"}"#,
+                    true,
+                ))
+                .await
+                .unwrap();
+            let (status, body) = status_and_json(response).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["code"], "oidc_not_configured");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_oidc_begin_caps_pending_transactions() {
+        let app = native_app(NATIVE_REDIRECT).await;
+        for _ in 0..crate::auth::native_login::MAX_PENDING {
+            begin_oidc_for_test(&app).await;
+        }
+
+        let response = app
+            .oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+            .await
+            .unwrap();
+        let (status, body) = status_and_json(response).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["code"], "too_many_pending");
+    }
+
     // ------------------------------------------------------------------
     // ws-ticket / mcp-token hardening
     // ------------------------------------------------------------------

@@ -122,6 +122,14 @@ where
 
 const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
 
+async fn require_successful_exit(child: &mut tokio::process::Child) {
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the MCP server must exit when stdin closes")
+        .expect("wait for MCP server");
+    assert!(status.success(), "MCP server exited with {status:?}");
+}
+
 #[tokio::test]
 async fn identity_read_tool_reaches_the_engine_over_the_channel() {
     let (sock, cap, _rev) = spawn_engine(ToolProfile::Full).await;
@@ -140,6 +148,53 @@ async fn identity_read_tool_reaches_the_engine_over_the_channel() {
         text.contains("\"total\"") || text.contains("items"),
         "read reached the authenticated engine handler: {text}"
     );
+    drop(inp);
+    require_successful_exit(&mut child).await;
+}
+
+#[tokio::test]
+async fn standalone_stdio_answers_and_closes_cleanly_without_a_backend_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_server"))
+        .current_dir(dir.path())
+        .env_remove("PO_MCP_CHANNEL")
+        .env_remove("PO_MCP_TRANSPORT")
+        .env_remove("PO_TOOL_PROFILE")
+        .env_remove("PO_VAULT_TOKEN")
+        .env_remove("PO_AUTH_TOKEN")
+        .env_remove("PO_JWT_SECRET")
+        .env("PO_SERVER_URL", "http://127.0.0.1:1")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn standalone MCP server");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    input.write_all(b"\n").await.unwrap();
+    let init = mcp(&mut output, &mut input, INIT).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "project-orchestrator");
+    input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let ping = mcp(
+        &mut output,
+        &mut input,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(ping["id"], 2);
+    assert_eq!(ping["result"], serde_json::json!({}));
+    let unavailable = mcp(&mut output, &mut input, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vault","arguments":{"action":"list_available"}}}"#).await;
+    assert_eq!(unavailable["result"]["isError"], true);
+    let text = unavailable["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("No vault access here"));
+    drop(input);
+    require_successful_exit(&mut child).await;
 }
 
 #[tokio::test]

@@ -671,6 +671,8 @@ mod tests {
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
     use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::WebSocketStream;
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -970,6 +972,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn custom_upgrade_headers_are_normalized_and_validated() {
+        let mut open = request("/ws/echo");
+        open.headers = vec![(" X-Client-Version ".into(), "1.0".into())];
+        let upgrade = build_upgrade_request(&open).unwrap();
+        assert_eq!(upgrade.headers()["x-client-version"], "1.0");
+
+        for (name, value, detail) in [
+            ("x client", "1.0", "header name 'x client'"),
+            (
+                "x-client-version",
+                "1.0\n",
+                "header value of 'x-client-version'",
+            ),
+        ] {
+            open.headers = vec![(name.into(), value.into())];
+            assert_eq!(
+                build_upgrade_request(&open).unwrap_err(),
+                WsError::InvalidRequest(detail.into())
+            );
+        }
+
+        open.headers.clear();
+        open.cookie = Some("session=abc\n".into());
+        assert_eq!(
+            build_upgrade_request(&open).unwrap_err(),
+            WsError::InvalidRequest("host cookie".into())
+        );
+    }
+
     // ── Frames: binary travels base64, the ticket travels in the path ─────
 
     /// An echo socket that also answers with the `?ticket=` it was given.
@@ -994,7 +1026,10 @@ mod tests {
                         AxumMessage::Binary(bytes) => {
                             let _ = socket.send(AxumMessage::Binary(bytes)).await;
                         }
-                        AxumMessage::Close(_) => break,
+                        AxumMessage::Close(_) => {
+                            let _ = socket.flush().await;
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -1045,6 +1080,150 @@ mod tests {
             ),
             "a malformed dataBase64 never reaches the socket"
         );
+    }
+
+    #[tokio::test]
+    async fn text_is_echoed_and_the_close_handshake_retires_the_connection() {
+        let bridge = WsBridge::new();
+        let (events, mut channel) = mpsc::channel(8);
+        let id = bridge
+            .open(echo_router(), request("/ws/echo"), events)
+            .await
+            .unwrap();
+        assert_eq!(next_event(&mut channel).await, WsEvent::Open);
+        bridge.send_text(id, "hello").await.unwrap();
+        assert_eq!(
+            next_event(&mut channel).await,
+            WsEvent::Text {
+                data: "hello".into()
+            }
+        );
+
+        bridge.close(id, None, "done".into()).await.unwrap();
+        assert_eq!(
+            next_event(&mut channel).await,
+            WsEvent::Close {
+                code: 1000,
+                reason: "done".into(),
+            }
+        );
+        assert!(!bridge.is_open(id));
+        assert_eq!(
+            tokio::time::timeout(WAIT, channel.recv()).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_control_frames_stay_off_the_host_channel() {
+        async fn peer(ws: WebSocketUpgrade) -> Response {
+            ws.on_upgrade(|mut socket| async move {
+                socket
+                    .send(AxumMessage::Ping(vec![1].into()))
+                    .await
+                    .unwrap();
+                let reply = tokio::time::timeout(WAIT, socket.recv()).await.unwrap();
+                assert_eq!(reply.unwrap().unwrap(), AxumMessage::Pong(vec![1].into()));
+                socket.send(AxumMessage::Close(None)).await.unwrap();
+            })
+            .into_response()
+        }
+        let bridge = WsBridge::new();
+        let router = axum::Router::new().route("/ws/peer", get(peer));
+        let (events, mut channel) = mpsc::channel(8);
+        let id = bridge
+            .open(router, request("/ws/peer"), events)
+            .await
+            .unwrap();
+
+        assert_eq!(next_event(&mut channel).await, WsEvent::Open);
+        assert_eq!(
+            next_event(&mut channel).await,
+            WsEvent::Close {
+                code: 1005,
+                reason: String::new(),
+            }
+        );
+        assert!(!bridge.is_open(id));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_upgrade_response_returns_a_handshake_error_and_releases_its_slot() {
+        let router = axum::Router::new().route(
+            "/ws/incomplete",
+            get(|| async { axum::http::StatusCode::SWITCHING_PROTOCOLS }),
+        );
+        let bridge = WsBridge::new();
+        let (events, mut channel) = mpsc::channel(8);
+        let result = bridge.open(router, request("/ws/incomplete"), events).await;
+        assert!(matches!(result, Err(WsError::Handshake(_))), "{result:?}");
+        assert_eq!(bridge.open_count(), 0);
+        assert_eq!(
+            tokio::time::timeout(WAIT, channel.recv()).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_can_release_its_channel_while_a_frame_is_waiting() {
+        for frame in [
+            Message::Text("waiting".into()),
+            Message::Binary(vec![1].into()),
+        ] {
+            let (client, server) = tokio::io::duplex(64);
+            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let bridge = WsBridge::new();
+            let (commands, queue) = mpsc::channel(1);
+            let (events, channel) = mpsc::channel(1);
+            bridge.lock().insert(1, Some(commands));
+            events.try_send(WsEvent::Open).unwrap();
+            server.send(frame).await.unwrap();
+
+            let connection = pump(Arc::clone(&bridge.inner), 1, client, queue, events);
+            tokio::pin!(connection);
+            // The frame is ready, so the pump waits for space on the host channel.
+            assert!(futures::poll!(&mut connection).is_pending());
+            drop(channel);
+
+            tokio::time::timeout(WAIT, connection).await.unwrap();
+            assert!(!bridge.is_open(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_lost_mid_write_reports_error_and_then_close() {
+        for (command, description) in [
+            (Outgoing::Text("x".repeat(256)), "text frame not sent"),
+            (Outgoing::Binary(vec![1; 256]), "binary frame not sent"),
+        ] {
+            let (client, server) = tokio::io::duplex(64);
+            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let bridge = WsBridge::new();
+            let (commands, queue) = mpsc::channel(1);
+            let (events, mut channel) = mpsc::channel(2);
+            bridge.lock().insert(1, Some(commands));
+            bridge.push(1, command).await.unwrap();
+
+            let connection = pump(Arc::clone(&bridge.inner), 1, client, queue, events);
+            tokio::pin!(connection);
+            // The peer has not read, so these frames cannot fit in the pipe.
+            assert!(futures::poll!(&mut connection).is_pending());
+            drop(server);
+
+            tokio::time::timeout(WAIT, connection).await.unwrap();
+            let error = next_event(&mut channel).await;
+            assert!(matches!(&error, WsEvent::Error { message } if message.contains(description)));
+            let close = next_event(&mut channel).await;
+            assert!(
+                matches!(&close, WsEvent::Close { code: 1006, reason } if reason.contains(description))
+            );
+            assert!(!bridge.is_open(1));
+            assert_eq!(
+                channel.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            );
+        }
     }
 
     // ── The synthetic peer: loopback, as the listener would have said ─────
@@ -1173,8 +1352,15 @@ mod tests {
         let router = axum::Router::new().route("/ws/hung", get(hung));
         let bridge = WsBridge::new().with_handshake_timeout(Duration::from_millis(150));
         let (events, _channel) = mpsc::channel(8);
-        let error = bridge
-            .open(router, request("/ws/hung"), events)
+        let opening = bridge.open(router, request("/ws/hung"), events);
+        tokio::pin!(opening);
+        assert!(futures::poll!(&mut opening).is_pending());
+        assert_eq!(bridge.open_count(), 1);
+        assert_eq!(
+            bridge.send_text(1, "too early").await,
+            Err(WsError::Gone { id: 1 })
+        );
+        let error = opening
             .await
             .expect_err("no answer is not an open connection");
         assert!(matches!(error, WsError::Handshake(_)), "{error}");
@@ -1190,6 +1376,48 @@ mod tests {
             bridge.send_text(1, "x").await.unwrap_err(),
             WsError::Unknown { id: 1 }
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_bridge_refuses_new_connections_and_can_reuse_a_slot() {
+        let router = echo_router();
+        let bridge = WsBridge::new();
+        let (events, mut channel) = mpsc::channel(MAX_CONNECTIONS + 1);
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let id = bridge
+                .open(router.clone(), request("/ws/echo"), events.clone())
+                .await
+                .unwrap();
+            ids.push(id);
+            assert_eq!(next_event(&mut channel).await, WsEvent::Open);
+        }
+        assert_eq!(bridge.open_count(), MAX_CONNECTIONS);
+        assert!(format!("{bridge:?}").contains(&format!("open: {MAX_CONNECTIONS}")));
+        assert_eq!(
+            bridge
+                .open(router.clone(), request("/ws/echo"), events.clone())
+                .await,
+            Err(WsError::TooMany {
+                max: MAX_CONNECTIONS
+            })
+        );
+        assert_eq!(channel.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        bridge.close(ids[0], None, String::new()).await.unwrap();
+        assert_eq!(
+            next_event(&mut channel).await,
+            WsEvent::Close {
+                code: 1000,
+                reason: String::new(),
+            }
+        );
+        let next = bridge
+            .open(router, request("/ws/echo"), events)
+            .await
+            .unwrap();
+        assert_eq!(next, ids[MAX_CONNECTIONS - 1] + 1);
+        assert_eq!(next_event(&mut channel).await, WsEvent::Open);
     }
 
     #[tokio::test]

@@ -528,6 +528,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_preserves_conditional_http_updates() {
+        let client = make_test_server(axum::routing::patch(
+            |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                let version = headers["if-match"].to_str().unwrap();
+                let authorization = headers["authorization"].to_str().unwrap();
+                axum::Json(
+                    json!({"version": version, "authorization": authorization, "body": body}),
+                )
+            },
+        ))
+        .await;
+        let body = json!({"title": "sample"});
+        let response = ToolTransport::send_if_match(
+            &client,
+            reqwest::Method::PATCH,
+            "/test",
+            Some(&body),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["version"], "\"2\"");
+        assert_eq!(response["authorization"], "Bearer test-token");
+        assert_eq!(response["body"], body);
+    }
+
+    #[tokio::test]
     async fn test_handle_response_200_valid_json() {
         let client = make_test_server(get(|| async {
             (

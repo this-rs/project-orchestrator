@@ -6961,6 +6961,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collector_enabled_handler_dispatches_through_the_supplied_transport() {
+        let router = axum::Router::new().route(
+            "/api/projects",
+            axum::routing::get(|| async { axum::Json(json!({"items": [], "total": 0})) }),
+        );
+        let transport = crate::mcp::router_client::RouterClient::new(router, None);
+        let (collector, _) = neural_routing_runtime::TrajectoryCollector::new(
+            crate::test_helpers::mock_trajectory_store(),
+            &neural_routing_runtime::config::CollectionConfig::default(),
+            None,
+        );
+        let handler = ToolHandler::with_collector(transport, std::sync::Arc::new(collector));
+        let response = handler
+            .handle("project", Some(json!({"action": "list"})))
+            .await
+            .unwrap();
+        assert_eq!(response["total"], 0);
+        assert_eq!(response["items"], json!([]));
+    }
+
+    #[tokio::test]
     async fn a_federated_call_keeps_its_own_full_argument() {
         // Review of #1337, case 3: `full` is a switch of PO's OWN tools. A federated
         // name (`server::tool`) is dispatched before the switch is ever read, so an

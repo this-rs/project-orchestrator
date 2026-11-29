@@ -596,13 +596,8 @@ mod tests {
             "com.obrain.po:/cb#frag",        // fragment
             "localhost:8080/callback",       // not an absolute URI with a custom scheme
         ] {
-            assert!(
-                matches!(
-                    NativeRedirect::parse(raw),
-                    Err(NativeLoginError::RefusedRedirect(_))
-                ),
-                "expected refusal for {raw}"
-            );
+            let error = NativeRedirect::parse(raw).unwrap_err();
+            assert_eq!(error.code(), "refused_redirect", "{raw}");
         }
     }
 
@@ -659,6 +654,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, NativeLoginError::Expired);
+        assert_eq!(err.code(), "expired");
         // A second late attempt is still reported as expired, not as an unknown state.
         let again = store
             .complete_at(&callback(&begun.state, "&code=abc"), &ex, late)
@@ -719,6 +715,7 @@ mod tests {
             err,
             NativeLoginError::ProviderDenied("access_denied".into())
         );
+        assert_eq!(err.code(), "provider_denied");
         assert_eq!(ex.calls(), 0);
         assert_eq!(
             store
