@@ -123,10 +123,12 @@ class Settings:
     def has_state(self, node, state):
         return node.get_state_set().contains(state)
 
-    def widget(self, label, *, action=False, prefix=False):
+    def widget(self, label, *, action=False, prefix=False, role=None):
         def matches(node):
             name = (node.get_name() or node.get_description() or "").strip()
             if not (name.startswith(label) if prefix else name == label):
+                return False
+            if role is not None and node.get_role() != role:
                 return False
             if action:
                 return self.has_state(node, self.atspi.StateType.VISIBLE) and self.has_state(
@@ -134,8 +136,12 @@ class Settings:
             return True
         return self.find(matches)
 
-    def press(self, label, *, prefix=False):
-        node = wait_for(label, lambda: self.widget(label, action=True, prefix=prefix))
+    def press(self, label, *, prefix=False, role=None):
+        try:
+            node = wait_for(label, lambda: self.widget(label, action=True, prefix=prefix, role=role))
+        except RuntimeError:
+            self.report_visible_controls()
+            raise
         component = node.get_component_iface()
         if component and not self.has_state(node, self.atspi.StateType.SHOWING):
             component.scroll_to(self.atspi.ScrollType.ANYWHERE)
@@ -204,7 +210,11 @@ class Settings:
         self.replace_text(wait_for("Listening address", lambda: self.field("Listening address")), address)
 
     def status(self, expected, *, prefix=False):
-        wait_for(expected, lambda: self.has_text(expected, prefix=prefix))
+        try:
+            wait_for(expected, lambda: self.has_text(expected, prefix=prefix))
+        except RuntimeError:
+            self.report_visible_controls()
+            raise
 
     def report_visible_controls(self):
         try:
@@ -224,19 +234,37 @@ class Settings:
             print("Accessibility diagnostics lost the window while reading it", flush=True)
 
     def workspace(self):
-        def entry():
-            if self.widget(TOGGLE_CHAT, action=True):
-                return ("open", None)
+        role = self.atspi.Role
+        create = "Create a workspace"
+
+        def selector():
             field = self.field("Workspace name")
             if field is not None:
                 return ("create", field)
+            if self.widget(create, action=True, role=role.PUSH_BUTTON):
+                return ("show-form", None)
             return None
+
+        def entry():
+            if self.widget(TOGGLE_CHAT, action=True):
+                return ("open", None)
+            for label in (create, "Choose or create a workspace"):
+                if self.widget(label, action=True, role=role.LINK):
+                    return ("select", label)
+            return selector()
 
         try:
             action, field = wait_for("workspace or first workspace form", entry, seconds=85)
         except RuntimeError:
             self.report_visible_controls()
             raise
+        if action == "select":
+            self.press(field, role=role.LINK)
+            action, field = wait_for("workspace selector", selector)
+        if action == "show-form":
+            self.press(create, role=role.PUSH_BUTTON)
+            field = wait_for("workspace name", lambda: self.field("Workspace name"))
+            action = "create"
         if action == "create":
             self.replace_text(field, "PO 1343 Desktop QA")
             self.press("Create workspace")
