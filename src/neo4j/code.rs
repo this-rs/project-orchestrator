@@ -2281,7 +2281,8 @@ impl Neo4jClient {
             }
             "#,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     /// Clean up ALL sync-generated data from Neo4j.
