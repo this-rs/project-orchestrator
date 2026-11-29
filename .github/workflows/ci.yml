@@ -690,7 +690,8 @@ jobs:
             --test neo4j_note_consent --test neo4j_decision_project --test neural_routing_indexes \
             --test neo4j_synapse_shadow --test store_conformance --test code_graph_stable_key \
             --test file_paths --test neural_routing_sampler --test note_sweep \
-            --test neo4j_integer_fidelity
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
 
   # ==========================================================================
   # API Tests - Downloads pre-built binary, requires Neo4j and Meilisearch
@@ -1012,7 +1013,8 @@ jobs:
             --test neural_routing_sampler \
             --test store_conformance \
             --test note_sweep \
-            --test neo4j_integer_fidelity
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
 
       # (4) Merge every run above into one lcov.
       - name: Merge coverage runs into a single lcov
