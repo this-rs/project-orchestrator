@@ -58,9 +58,12 @@ pub struct AttributedChatEvent {
 }
 
 impl AttributedChatEvent {
-    /// Refuse ce qui n'est pas une parole d'une personne : une ligne d'un autre type, ou
-    /// un texte visible vide.
-    #[allow(dead_code)]
+    /// Refuse ce qui n'est pas une parole d'une personne : une ligne d'un autre type.
+    ///
+    /// Le texte visible est pris tel que tapé, VIDE compris : le WebSocket accepte un tour
+    /// fait de pièces jointes seules (aucun contrôle de contenu vide sur ce trajet, à la
+    /// différence du REST qui répond 400). Un texte vide authentique n'est donc pas une
+    /// absence : il se relit `Some("")`, l'absence de propriété se relit `None`.
     pub fn new(
         record: ChatEventRecord,
         provenance: TurnProvenance,
@@ -72,13 +75,30 @@ impl AttributedChatEvent {
                 record.event_type
             );
         }
-        if visible_text.trim().is_empty() {
-            bail!("a provenance needs the visible text of the message");
-        }
         Ok(Self {
             record,
             provenance,
             visible_text,
+        })
+    }
+}
+
+/// Ce qu'un ingress direct (REST, WS sans file) transmet pour la parole qu'il reçoit :
+/// l'auteur établi et le texte tapé, AVANT `compose_user_message`. Jamais construit
+/// depuis le corps de la requête pour l'auteur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAttribution {
+    pub provenance: TurnProvenance,
+    pub visible_text: String,
+}
+
+impl TurnAttribution {
+    /// `None` quand l'auteur n'est pas établi (voir [`TurnProvenance::from_claims`]) : la
+    /// ligne est alors écrite sans provenance, comme avant.
+    pub fn from_ingress(claims: Option<&Claims>, visible_text: &str) -> Option<Self> {
+        Some(Self {
+            provenance: TurnProvenance::from_claims(claims)?,
+            visible_text: visible_text.to_string(),
         })
     }
 }
@@ -89,6 +109,50 @@ impl AttributedChatEvent {
 pub struct StoredProvenance {
     pub provenance: TurnProvenance,
     pub visible_text: String,
+}
+
+/// Une propriété privée telle qu'un backend la trouve sur la ligne.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawProp {
+    /// La propriété n'existe pas (ou vaut `null`).
+    Absent,
+    /// Une chaîne, éventuellement vide.
+    Text(String),
+    /// Présente, mais pas une chaîne.
+    NotText,
+}
+
+/// Décodage commun aux backends, fail-closed. Trois issues distinctes :
+/// - les deux propriétés absentes : ligne historique ou non attribuée, `Ok(None)` ;
+/// - les deux présentes, sur un `user_message`, acteur UUID non nil : `Ok(Some(..))`,
+///   texte vide compris ;
+/// - tout le reste (une seule présente, valeur non textuelle, acteur invalide ou nil,
+///   provenance sur une ligne d'un autre type) : `Err`, jamais une attribution devinée.
+pub fn decode_stored_provenance(
+    event_type: &str,
+    actor: RawProp,
+    visible_text: RawProp,
+) -> Result<Option<StoredProvenance>> {
+    match (actor, visible_text) {
+        (RawProp::Absent, RawProp::Absent) => Ok(None),
+        (RawProp::Text(actor), RawProp::Text(visible_text)) => {
+            if event_type != "user_message" {
+                bail!("a provenance on a `{event_type}` line: refused");
+            }
+            let actor = Uuid::parse_str(&actor)
+                .map_err(|_| anyhow::anyhow!("a stored provenance actor that is not a UUID"))?;
+            if actor.is_nil() {
+                bail!("a stored provenance with the nil actor: refused");
+            }
+            Ok(Some(StoredProvenance {
+                provenance: TurnProvenance { actor },
+                visible_text,
+            }))
+        }
+        (actor, visible_text) => bail!(
+            "a partial or non-text stored provenance (actor {actor:?}, text {visible_text:?}): refused"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -173,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_user_message_with_a_visible_text_can_be_attributed() {
+    fn only_a_user_message_can_be_attributed_and_an_empty_typed_text_is_kept() {
         let provenance = TurnProvenance {
             actor: Uuid::new_v4(),
         };
@@ -181,6 +245,146 @@ mod tests {
         assert!(
             AttributedChatEvent::new(record("assistant_text"), provenance, "hi".into()).is_err()
         );
-        assert!(AttributedChatEvent::new(record("user_message"), provenance, "  ".into()).is_err());
+        // An attachment-only turn (WS): the typed text is authentically empty.
+        let empty = AttributedChatEvent::new(record("user_message"), provenance, String::new())
+            .expect("an empty typed text is not an absence");
+        assert_eq!(empty.visible_text, "");
+    }
+
+    #[test]
+    fn ingress_attribution_needs_an_established_author() {
+        let a = TurnAttribution::from_ingress(Some(&person(HUMAN)), "typed").unwrap();
+        assert_eq!(a.visible_text, "typed");
+        assert_eq!(
+            TurnAttribution::from_ingress(Some(&Claims::service_account(HUMAN)), "typed"),
+            None
+        );
+        assert_eq!(TurnAttribution::from_ingress(None, "typed"), None);
+    }
+
+    fn text(s: &str) -> RawProp {
+        RawProp::Text(s.to_string())
+    }
+
+    #[test]
+    fn decoding_tells_absent_valid_and_invalid_apart() {
+        // Historical line: nothing stored, nothing read.
+        assert_eq!(
+            decode_stored_provenance("user_message", RawProp::Absent, RawProp::Absent).unwrap(),
+            None
+        );
+        assert_eq!(
+            decode_stored_provenance("assistant_text", RawProp::Absent, RawProp::Absent).unwrap(),
+            None
+        );
+        // Valid, the empty typed text included.
+        let read = decode_stored_provenance("user_message", text(HUMAN), text(""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.provenance.actor, Uuid::parse_str(HUMAN).unwrap());
+        assert_eq!(read.visible_text, "");
+        // Invalid: refused, never guessed.
+        for (event_type, actor, visible) in [
+            ("user_message", text(HUMAN), RawProp::Absent),
+            ("user_message", RawProp::Absent, text("x")),
+            ("user_message", RawProp::NotText, text("x")),
+            ("user_message", text(HUMAN), RawProp::NotText),
+            ("user_message", text("owner-name"), text("x")),
+            ("user_message", text(&Uuid::nil().to_string()), text("x")),
+            ("assistant_text", text(HUMAN), text("x")),
+        ] {
+            assert!(
+                decode_stored_provenance(event_type, actor.clone(), visible.clone()).is_err(),
+                "{event_type} {actor:?} {visible:?}"
+            );
+        }
+    }
+
+    // Witnesses on the mock store (the one every manager test runs on).
+
+    use crate::neo4j::mock::MockGraphStore;
+    use crate::neo4j::traits::ChatStore;
+
+    fn attributed(session_id: Uuid, id: Uuid, text: &str) -> AttributedChatEvent {
+        let mut r = record("user_message");
+        r.id = id;
+        r.session_id = session_id;
+        AttributedChatEvent::new(
+            r,
+            TurnProvenance {
+                actor: Uuid::parse_str(HUMAN).unwrap(),
+            },
+            text.to_string(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mock_two_lines_with_the_same_event_id_are_ambiguous_and_refused() {
+        let store = MockGraphStore::new();
+        let (s, id) = (Uuid::new_v4(), Uuid::new_v4());
+        store
+            .store_attributed_chat_event(s, attributed(s, id, "a"))
+            .await
+            .unwrap();
+        store
+            .store_attributed_chat_event(s, attributed(s, id, "b"))
+            .await
+            .unwrap();
+        assert!(store.get_chat_event_provenance(s, id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mock_deleting_the_events_deletes_their_provenance() {
+        let store = MockGraphStore::new();
+        let (s, id) = (Uuid::new_v4(), Uuid::new_v4());
+        store
+            .store_attributed_chat_event(s, attributed(s, id, "a"))
+            .await
+            .unwrap();
+        assert!(store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .is_some());
+        store.delete_chat_events(s).await.unwrap();
+        assert!(store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store.chat_event_provenance.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mock_historical_lines_read_none_and_an_empty_text_reads_back_empty() {
+        let store = MockGraphStore::new();
+        let s = Uuid::new_v4();
+        let mut historical = record("user_message");
+        historical.session_id = s;
+        let historical_id = historical.id;
+        store.store_chat_events(s, vec![historical]).await.unwrap();
+        assert!(store
+            .get_chat_event_provenance(s, historical_id)
+            .await
+            .unwrap()
+            .is_none());
+        let id = Uuid::new_v4();
+        store
+            .store_attributed_chat_event(s, attributed(s, id, ""))
+            .await
+            .unwrap();
+        let read = store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.visible_text, "");
+        // Scoped to the session.
+        assert!(store
+            .get_chat_event_provenance(Uuid::new_v4(), id)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

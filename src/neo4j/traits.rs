@@ -3738,8 +3738,10 @@ pub trait ChatStore: Send + Sync {
 
     /// The provenance stored with the event `event_id` of `session_id`: a private read,
     /// scoped to that pair (another session's event id answers `None`). `None` too for
-    /// every event stored without a provenance, which is all the history. The ordinary
-    /// readers of the trace (`get_chat_events*`) never carry it.
+    /// every event stored without a provenance, which is all the history. `Err` when two
+    /// lines carry the pair (ambiguous) or the stored value is partial or invalid
+    /// (`crate::chat::provenance::decode_stored_provenance`): never read as an absence.
+    /// The ordinary readers of the trace (`get_chat_events*`) never carry it.
     async fn get_chat_event_provenance(
         &self,
         session_id: Uuid,

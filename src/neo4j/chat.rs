@@ -2219,38 +2219,44 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// The private provenance of one event, scoped to `(session, event)`. `None` for a
-    /// line stored without one, an unknown pair, or a stored value that does not read
-    /// back whole (an actor that is not a non-nil UUID, or no visible text).
+    /// The private provenance of one event, scoped to `(session, event)`. `None` for an
+    /// unknown pair or a line stored without one (the history). Two lines of the pair are
+    /// ambiguous and refused; a partial or invalid stored value is refused by the shared
+    /// decoding (`decode_stored_provenance`), never read as an absence.
     pub async fn get_chat_event_provenance(
         &self,
         session_id: Uuid,
         event_id: Uuid,
     ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{decode_stored_provenance, RawProp};
         let q = query(
             "MATCH (:ChatSession {id: $session_id})-[:HAS_EVENT]->(e:ChatEvent {id: $id})
-             RETURN e.provenance_actor AS actor, e.provenance_visible_text AS visible_text",
+             RETURN e.event_type AS event_type,
+                    e.provenance_actor AS actor,
+                    e.provenance_visible_text AS visible_text",
         )
         .param("session_id", session_id.to_string())
         .param("id", event_id.to_string());
         let mut result = self.graph.execute(q).await?;
-        let Some(row) = result.next().await? else {
-            return Ok(None);
+        let mut rows = Vec::new();
+        while let Some(row) = result.next().await? {
+            rows.push(row);
+        }
+        let row = match rows.as_slice() {
+            [] => return Ok(None),
+            [row] => row,
+            _ => anyhow::bail!(
+                "{} lines carry the event id {event_id} in session {session_id}: ambiguous, refused",
+                rows.len()
+            ),
         };
-        let actor = row
-            .get::<Option<String>>("actor")
-            .ok()
-            .flatten()
-            .and_then(|s| Uuid::parse_str(&s).ok())
-            .filter(|a| !a.is_nil());
-        let visible_text = row.get::<Option<String>>("visible_text").ok().flatten();
-        Ok(match (actor, visible_text) {
-            (Some(actor), Some(visible_text)) => Some(crate::chat::provenance::StoredProvenance {
-                provenance: crate::chat::provenance::TurnProvenance { actor },
-                visible_text,
-            }),
-            _ => None,
-        })
+        let brut = |cle: &str| match row.get::<Option<String>>(cle) {
+            Ok(None) => RawProp::Absent,
+            Ok(Some(s)) => RawProp::Text(s),
+            Err(_) => RawProp::NotText,
+        };
+        let event_type: String = row.get("event_type")?;
+        decode_stored_provenance(&event_type, brut("actor"), brut("visible_text"))
     }
 
     /// Get chat events for a session after a given sequence number (for replay)
