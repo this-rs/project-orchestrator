@@ -9,13 +9,14 @@
 //! - `get_decision_project_id` and `get_decision_project_ids`, through the
 //!   direct `(:Project)-[:HAS_DECISION]->(:Decision)` edge only;
 //! - `supersede_decision`, the `SUPERSEDES` edge between two decisions.
+//! - embedding writes, raw reads, backfill selection and exact vector search
+//!   over the projects reached by direct or imported task links.
 //!
 //! REFUSED by name: everything that reads or writes a `Task` (the task-bound
 //! `create_decision`, the `INFORMED_BY` traversals of the project id, the
 //! timeline filter, the status list's task column, `get_decisions_for_entity`),
 //! the `AFFECTS` edges whose targets are code entities (`File`, `Function`,
-//! `Struct`, … — the code domain is not ported), and the three embedding
-//! methods (see below). They are refused, never answered empty.
+//! `Struct`, … — the code domain is not ported).
 //!
 //! # Layout
 //!
@@ -34,13 +35,10 @@
 //! - `create_decision_global` with a `project_id` whose project this backend
 //!   does not hold is refused (Neo4j errors too, with its own message);
 //! - `get_decision_project_id` / `get_decision_project_ids` resolve only the
-//!   direct `HAS_DECISION` edge: the task chain (`Decision←Task←Plan←Project`)
-//!   cannot exist here because the task-bound `create_decision` is refused, so
-//!   a decision's only project is the one it was attached to at creation;
-//! - the three embedding methods are refused by name: obrain does not journal
-//!   vector values in its WAL (trame `VecColumnWrite` without value; measured
-//!   13/11), so an embedding acknowledged could not be guaranteed durable —
-//!   the same reason as `ChatStore::search_episodes_by_embedding`;
+//!   direct `HAS_DECISION` edge. Vector search also uses the task links already
+//!   present in imported data;
+//! - an embedding write saves the raw vector, model and timestamp as one
+//!   journaled value. Both formats of imported embeddings are read at open;
 //! - `decided_at` is stored as an RFC 3339 **string**; Neo4j stores a `datetime`
 //!   (`datetime($decided_at)`). A DIVERGENCE in favour of this backend: here the
 //!   instant written is the instant read back; `Neo4jClient::node_to_decision`
@@ -77,7 +75,7 @@
 //!   the cascade is ported;
 //! - a decision node whose `status` does not parse decodes as `Accepted`, as
 //!   `Neo4jClient::node_to_decision` does (the model's own default is
-//!   `Proposed`); `embedding` is never loaded (`None`), and `scar_intensity`
+//!   `Proposed`); raw embeddings are loaded by the dedicated getter, and `scar_intensity`
 //!   reads 0.0 for nodes created here (it is not written by
 //!   `create_decision_global`, in Neo4j either).
 //!
@@ -112,9 +110,10 @@
 //! with its remaining edges. The deletion is thus finished at open, never left
 //! as a decision stripped of some of its edges.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use obrain_common::types::{EdgeId, NodeId, Value};
@@ -122,9 +121,10 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::vecteur::{Embedding, VecteurStocke};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{project, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::episodes::distill_models::SharingConsent;
 use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
@@ -134,7 +134,9 @@ use crate::neo4j::traits::DecisionStore;
 const LABEL: &str = "Decision";
 const BROUILLON: &str = "_brouillon";
 const APPARTIENT: &str = "HAS_DECISION";
+const ECLAIRE: &str = "INFORMED_BY";
 const SUCCEDE: &str = "SUPERSEDES";
+const BLOC_EMBEDDING: &str = "_po_decision_embedding_v1";
 
 /// The methods of `DecisionStore` refused on every call, by name. Listed here so
 /// the accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can
@@ -153,11 +155,6 @@ pub const REFUSEES: &[&str] = &[
     "DecisionStore::add_decision_affects",
     "DecisionStore::remove_decision_affects",
     "DecisionStore::list_decision_affects",
-    // Embeddings: obrain does not journal vector values (see module doc).
-    "DecisionStore::set_decision_embedding",
-    "DecisionStore::get_decision_embedding",
-    "DecisionStore::search_decisions_by_vector",
-    "DecisionStore::get_decisions_without_embedding",
 ];
 
 /// A refusal, by name, with the reason it is not ported.
@@ -254,15 +251,36 @@ fn lire_decision(get: &dyn Fn(&str) -> Option<Value>) -> Result<DecisionNode> {
 }
 
 /// One decision: where it lives in the base, what the base says about it
-/// (decoded once), and the project it is attached to directly, if any.
+/// (decoded once), with the direct and imported task attachments.
 #[derive(Clone)]
 pub(super) struct EntreeDecision {
     noeud: NodeId,
     decision: DecisionNode,
-    projet: Option<Uuid>,
+    projets: BTreeSet<Uuid>,
+    taches: Vec<(Uuid, NodeId)>,
+    vecteur: VecteurStocke,
 }
 
 impl EntreeDecision {
+    fn depuis_lecteur(
+        noeud: NodeId,
+        projet: Option<Uuid>,
+        get: &dyn Fn(&str) -> Option<Value>,
+    ) -> Result<Self> {
+        let mut decision = lire_decision(get)?;
+        let (vecteur, modele) = VecteurStocke::lire(BLOC_EMBEDDING, get);
+        if let Some(modele) = modele {
+            decision.embedding_model = Some(modele.to_string());
+        }
+        Ok(Self {
+            noeud,
+            decision,
+            projets: projet.into_iter().collect(),
+            taches: Vec::new(),
+            vecteur,
+        })
+    }
+
     /// Decode the node (one hydration) into an entry with the given project.
     fn decoder(db: &ObrainDB, noeud: NodeId, projet: Option<Uuid>) -> Result<Self> {
         let n = db
@@ -273,12 +291,25 @@ impl EntreeDecision {
                 .filter(|v| !matches!(v, Value::Null))
                 .cloned()
         };
-        let decision = lire_decision(&get)?;
-        Ok(Self {
-            noeud,
-            decision,
-            projet,
-        })
+        Self::depuis_lecteur(noeud, projet, &get)
+    }
+
+    fn projet_direct(&self) -> Option<Uuid> {
+        self.projets.first().copied()
+    }
+
+    fn visible_dans(&self, etat: &Etat, projet: Uuid) -> bool {
+        self.projets.contains(&projet)
+            || self.taches.iter().any(|(id, noeud)| {
+                etat.taches.tache(*id).ok().flatten().is_some_and(|tache| {
+                    tache.noeud == *noeud
+                        && etat
+                            .plans
+                            .par_id
+                            .get(&tache.plan)
+                            .is_some_and(|plan| plan.lies.contains(&projet))
+                })
+            })
     }
 }
 
@@ -295,28 +326,36 @@ pub(super) struct IndexDecisions {
     quarantaine_par_projet: HashMap<Uuid, Vec<String>>,
 }
 
-/// The project a decision node is attached to by an incoming `HAS_DECISION`
-/// edge whose source is a project this backend addresses.
-fn projet_du_noeud(db: &ObrainDB, projets: &project::IndexProjets, noeud: NodeId) -> Option<Uuid> {
-    let mut projet: Option<Uuid> = None;
+/// Read the incoming links at open. An imported task link keeps the source
+/// node identity so a quarantined or replaced task cannot grant its scope.
+fn liens_du_noeud(
+    db: &ObrainDB,
+    projets: &project::IndexProjets,
+    noeud: NodeId,
+) -> (BTreeSet<Uuid>, Vec<(Uuid, NodeId)>) {
+    let mut directs = BTreeSet::new();
+    let mut taches = Vec::new();
     for (source, arete) in db.store().edges_from(noeud, Direction::Incoming) {
         let Some(e) = db.get_edge(arete) else {
             continue;
         };
-        if &*e.edge_type != APPARTIENT {
+        if !matches!(&*e.edge_type, APPARTIENT | ECLAIRE) {
             continue;
         }
-        let pid = db.get_node(source).and_then(|n| {
+        let id = db.get_node(source).and_then(|n| {
             n.get_property("id")
                 .and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
         });
-        // The project of that id must be THIS node: a duplicate quarantined at
-        // open carries the id of the held project, and is not it.
-        if let Some(pid) = pid.filter(|p| projets.noeud_de(*p) == Some(source)) {
-            projet = Some(projet.map_or(pid, |existant| existant.min(pid)));
+        let Some(id) = id else { continue };
+        match &*e.edge_type {
+            APPARTIENT if projets.noeud_de(id) == Some(source) => {
+                directs.insert(id);
+            }
+            ECLAIRE => taches.push((id, source)),
+            _ => {}
         }
     }
-    projet
+    (directs, taches)
 }
 
 impl IndexDecisions {
@@ -370,7 +409,7 @@ impl IndexDecisions {
         let mut v: Vec<(DecisionNode, NodeId)> = self
             .par_id
             .values()
-            .filter(|e| e.projet == Some(projet))
+            .filter(|e| e.projet_direct() == Some(projet))
             .map(|e| (e.decision.clone(), e.noeud))
             .collect();
         v.sort_by(|a, b| {
@@ -420,7 +459,7 @@ impl IndexDecisions {
                 rapport.brouillons_supprimes += 1;
                 continue;
             }
-            let decision = match lire_decision(&get) {
+            let entree = match EntreeDecision::depuis_lecteur(noeud, None, &get) {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(id) =
@@ -434,22 +473,18 @@ impl IndexDecisions {
                     continue;
                 }
             };
-            if index.par_id.contains_key(&decision.id) {
+            let id = entree.decision.id;
+            if index.par_id.contains_key(&id) {
                 // The id is on disk twice: the second node is quarantined, and the
                 // id stays reserved even once the first is deleted, so a later
                 // creation never lands next to the node left in quarantine.
-                index.reserves.insert(decision.id);
-                let raison = format!("nœud Decision {noeud:?} : id {} déjà pris", decision.id);
+                index.reserves.insert(id);
+                let raison = format!("nœud Decision {noeud:?} : id {id} déjà pris");
                 rapport.en_quarantaine.push(raison.clone());
                 en_quarantaine.push((noeud, raison));
                 continue;
             }
-            let id = decision.id;
-            index.inscrire(EntreeDecision {
-                noeud,
-                decision,
-                projet: None,
-            });
+            index.inscrire(entree);
             vus.push((noeud, id));
         }
 
@@ -458,19 +493,18 @@ impl IndexDecisions {
         // with a non-canonical id, or one quarantined at open) reads as having no
         // project: it cannot be verified. A DIVERGENCE, named in the module doc:
         // Neo4j has no quarantine and would return that project's id.
-        for (noeud, id) in &vus {
-            if let Some(p) = projet_du_noeud(db, projets, *noeud) {
-                if let Some(mut e) = index.desinscrire(*id) {
-                    e.projet = Some(p);
-                    index.inscrire(e);
-                }
-            }
+        for (noeud, id) in vus {
+            let (projets, taches) = liens_du_noeud(db, projets, noeud);
+            let entree = index.par_id.get_mut(&id).expect("décision indexée");
+            entree.projets = projets;
+            entree.taches = taches;
         }
         // A quarantined decision keeps its `HAS_DECISION` edge on disk: record it
         // under that project, so `vue_decisions` refuses by name instead of
         // silently dropping a decision Neo4j would serve.
         for (noeud, raison) in en_quarantaine {
-            if let Some(p) = projet_du_noeud(db, projets, noeud) {
+            let (directs, _) = liens_du_noeud(db, projets, noeud);
+            if let Some(p) = directs.first().copied() {
                 index
                     .quarantaine_par_projet
                     .entry(p)
@@ -504,7 +538,10 @@ impl ObrainGraphStore {
 
     /// The decoded state of a decision, read back from the engine after a write.
     fn relire_decision(w: &Ecriture<'_>, e: &EntreeDecision) -> Result<EntreeDecision> {
-        w.apres_ecriture(EntreeDecision::decoder(w.db, e.noeud, e.projet))
+        let mut relue = w.apres_ecriture(EntreeDecision::decoder(w.db, e.noeud, None))?;
+        relue.projets.clone_from(&e.projets);
+        relue.taches.clone_from(&e.taches);
+        Ok(relue)
     }
 }
 
@@ -629,7 +666,7 @@ impl DecisionStore for ObrainGraphStore {
                 .decisions
                 .par_id
                 .get(&decision_id)
-                .and_then(|e| e.projet)
+                .and_then(EntreeDecision::projet_direct)
                 .map(|p| p.to_string()))
         })
     }
@@ -639,7 +676,7 @@ impl DecisionStore for ObrainGraphStore {
             let mut out = HashMap::new();
             for id in decision_ids {
                 if let Some(e) = etat.decisions.par_id.get(id) {
-                    if let Some(p) = e.projet {
+                    if let Some(p) = e.projet_direct() {
                         out.insert(*id, p);
                     }
                 }
@@ -761,22 +798,52 @@ impl DecisionStore for ObrainGraphStore {
 
     async fn set_decision_embedding(
         &self,
-        _decision_id: Uuid,
-        _embedding: &[f32],
-        _model: &str,
+        decision_id: Uuid,
+        embedding: &[f32],
+        model: &str,
     ) -> Result<()> {
-        refus(
-            "DecisionStore::set_decision_embedding",
-            "obrain ne journalise pas la valeur des vecteurs dans son WAL (trame \
-             VecColumnWrite sans valeur) : un embedding acquitté ne serait pas garanti durable",
+        let valeurs = Arc::from(embedding);
+        let modele = model.to_owned();
+        self.ecrire(
+            move || Embedding::nouveau(valeurs).with_context(|| format!("décision {decision_id}")),
+            move |embedding, w: &mut Ecriture<'_>| {
+                Self::refuser_si_reserve(w, decision_id, "écriture de l'embedding")?;
+                let Some(mut entree) = Self::entree_decision(w, decision_id)? else {
+                    return Ok(());
+                };
+                let embedding = embedding?;
+                let bloc = embedding.bloc(modele.clone());
+                w.etape()?;
+                w.poser(entree.noeud, BLOC_EMBEDDING, bloc.clone());
+                let relu =
+                    w.db.get_node(entree.noeud)
+                        .and_then(|node| node.get_property(BLOC_EMBEDDING).cloned());
+                w.apres_ecriture(if relu == Some(bloc) {
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "embedding de la décision {decision_id} différent après écriture"
+                    ))
+                })?;
+                w.rendre_durable()?;
+                entree.decision.embedding_model = Some(modele);
+                entree.vecteur = VecteurStocke::Present(embedding);
+                w.index_mut()?.decisions.publier(entree);
+                Ok(())
+            },
         )
+        .await
     }
 
-    async fn get_decision_embedding(&self, _decision_id: Uuid) -> Result<Option<Vec<f32>>> {
-        refus(
-            "DecisionStore::get_decision_embedding",
-            "obrain ne journalise pas la valeur des vecteurs dans son WAL (trame \
-             VecColumnWrite sans valeur) : un embedding ne peut être ni écrit ni relu",
+    async fn get_decision_embedding(&self, decision_id: Uuid) -> Result<Option<Vec<f32>>> {
+        self.lire(
+            |_, etat| match etat.decisions.par_id.get(&decision_id).map(|e| &e.vecteur) {
+                Some(VecteurStocke::Present(embedding)) => Ok(Some(embedding.valeurs.to_vec())),
+                Some(VecteurStocke::Illisible(erreur)) => {
+                    bail!("embedding de la décision {decision_id} illisible : {erreur}")
+                }
+                Some(VecteurStocke::Absent) | None => Ok(None),
+            },
         )
     }
 
@@ -788,24 +855,76 @@ impl DecisionStore for ObrainGraphStore {
     }
 
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>> {
-        refus(
-            "DecisionStore::get_decisions_without_embedding",
-            "backfill des embeddings : les embeddings ne sont pas portés (voir \
-             `set_decision_embedding`)",
-        )
+        self.lire(|_, etat| {
+            let mut decisions: Vec<_> = etat
+                .decisions
+                .par_id
+                .values()
+                .filter(|e| {
+                    !etat.decisions.reserves.contains(&e.decision.id)
+                        && matches!(e.vecteur, VecteurStocke::Absent)
+                })
+                .map(|e| {
+                    let d = &e.decision;
+                    (d.id, d.description.clone(), d.rationale.clone())
+                })
+                .collect();
+            decisions.sort_unstable_by_key(|d| d.0);
+            Ok(decisions)
+        })
     }
 
     async fn search_decisions_by_vector(
         &self,
-        _query_embedding: &[f32],
-        _limit: usize,
-        _project_id: Option<&str>,
+        query_embedding: &[f32],
+        limit: usize,
+        project_id: Option<&str>,
     ) -> Result<Vec<(DecisionNode, f64)>> {
-        refus(
-            "DecisionStore::search_decisions_by_vector",
-            "recherche vectorielle : les embeddings ne sont pas portés (voir \
-             `set_decision_embedding`)",
-        )
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let projet = match project_id {
+            Some(id) => match id.parse::<Uuid>() {
+                Ok(projet) if projet.to_string() == id => Some(projet),
+                _ => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+        let store = Self {
+            interne: self.interne.clone(),
+        };
+        let valeurs = Arc::from(query_embedding);
+        tokio::task::spawn_blocking(move || {
+            let requete = Embedding::nouveau(valeurs)?;
+            store.lire(|_, etat| {
+                if projet.is_some_and(|p| etat.projets.noeud_de(p).is_none()) {
+                    return Ok(Vec::new());
+                }
+                let mut candidats: Vec<_> = etat
+                    .decisions
+                    .par_id
+                    .values()
+                    .filter(|e| {
+                        !etat.decisions.reserves.contains(&e.decision.id)
+                            && projet.is_none_or(|p| e.visible_dans(etat, p))
+                    })
+                    .filter_map(|e| match &e.vecteur {
+                        VecteurStocke::Present(v) => v.score(&requete).map(|s| (&e.decision, s)),
+                        _ => None,
+                    })
+                    .collect();
+                let par_score = |a: &(&DecisionNode, f64), b: &(&DecisionNode, f64)| {
+                    b.1.total_cmp(&a.1).then_with(|| b.0.id.cmp(&a.0.id))
+                };
+                if candidats.len() > limit {
+                    candidats.select_nth_unstable_by(limit, par_score);
+                    candidats.truncate(limit);
+                }
+                candidats.sort_unstable_by(par_score);
+                Ok(candidats.into_iter().map(|(d, s)| (d.clone(), s)).collect())
+            })
+        })
+        .await?
     }
 
     async fn get_decisions_affecting(

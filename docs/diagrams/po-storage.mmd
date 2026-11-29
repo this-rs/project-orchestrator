@@ -12,6 +12,7 @@
 %%   src/obrain/mod.rs         — ObrainGraphStore (ecrivain unique + index sous verrou court, fsync WAL par ecriture, flush complet pour les valeurs en colonne blob, garde-fou d ouverture), NonPorte, magasins qui refusent
 %%   src/obrain/project.rs     — ProjectStore porte par l API Rust d obrain, creation atomique par ordre (marqueur brouillon pose en premier, retire en dernier), index Uuid vers NodeId reconstruit a l ouverture qui repare et met en quarantaine
 %%   src/obrain/note/vecteur.rs — embedding de note journalise par bloc ; filtre de portee avant score exact SIMD ; projection du meme index publie
+%%   src/obrain/vecteur.rs — format WAL des embeddings Note et Decision, lecture des formats historiques et produit scalaire SIMD
 %%   src/obrain/search.rs     — index textuel construit sur la meme base embarquee
 %%   build/refus_obrain.rs     — genere, depuis les contrats, les impl de refus des traits non portes ; echoue si un impl ecrit a la main omet une methode
 %%   src/neo4j/traits.rs       — trait GraphStore + StoreCapabilities (10 capacites)

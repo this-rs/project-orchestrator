@@ -6,92 +6,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{lecteur, Ecriture, EntreeNote, IndexNotes, Note, ObrainGraphStore};
-use anyhow::{anyhow, bail, Context, Result};
-use chrono::Utc;
-use obrain_common::types::Value;
-use obrain_core::index::vector::dot_product;
+use anyhow::{bail, Context, Result};
 use uuid::Uuid;
 
 use crate::neo4j::models::NoteEmbeddingPoint;
 
+pub(super) use super::super::vecteur::{Embedding as EmbeddingNote, VecteurStocke as VecteurNote};
+
 // A single journaled property replaces the vector, model and timestamp together.
 // A top-level Value::Vector on the pinned Obrain writes a WAL frame without its
 // coordinates. A List is a journaled blob, including its nested Vector.
-const BLOC: &str = "_po_note_embedding_v1";
-
-#[derive(Clone)]
-pub(super) struct EmbeddingNote {
-    valeurs: Arc<[f32]>,
-    normalisees: Arc<[f32]>,
-}
-
-impl EmbeddingNote {
-    pub(super) fn nouveau(valeurs: Arc<[f32]>) -> Result<Self> {
-        let norme_carree: f64 = valeurs.iter().map(|&v| f64::from(v).powi(2)).sum();
-        if !norme_carree.is_finite() || norme_carree == 0.0 {
-            bail!("le vecteur d'une note doit être fini et de norme non nulle");
-        }
-        // Normalize once with a wide accumulator, including subnormal f32s.
-        // Keep the original values for get_note_embedding and WAL roundtrips.
-        let inverse = norme_carree.sqrt().recip();
-        let normalisees = valeurs
-            .iter()
-            .map(|&v| (f64::from(v) * inverse) as f32)
-            .collect();
-        Ok(Self {
-            valeurs,
-            normalisees,
-        })
-    }
-
-    fn score(&self, requete: &Self) -> Option<f64> {
-        if self.valeurs.len() != requete.valeurs.len() {
-            return None;
-        }
-        let produit = dot_product(&self.normalisees, &requete.normalisees);
-        let cosinus = f64::from(produit.clamp(-1.0, 1.0));
-        Some((1.0 + cosinus) * 0.5)
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum VecteurNote {
-    Absent,
-    Present(EmbeddingNote),
-    Illisible(String),
-}
+pub(super) const BLOC: &str = "_po_note_embedding_v1";
 
 impl VecteurNote {
-    pub(super) fn lire(get: impl Fn(&str) -> Option<Value>) -> Self {
-        let valeurs = match get(BLOC) {
-            Some(Value::List(champs)) => match champs.as_ref() {
-                [Value::Vector(v), Value::String(_), Value::String(_)] => Ok(v.clone()),
-                _ => Err(anyhow!("bloc d'embedding incomplet ou invalide")),
-            },
-            Some(_) => Err(anyhow!("type du bloc d'embedding inattendu")),
-            None => match get("embedding") {
-                None => return Self::Absent,
-                Some(Value::Vector(v)) => Ok(v),
-                // The importer preserves values outside the exact f32 range as a
-                // list. The Neo4j adapter also converts these to f32 at the boundary.
-                Some(Value::List(v)) => v
-                    .iter()
-                    .map(|x| match x {
-                        Value::Float64(n) => Ok(*n as f32),
-                        Value::Int64(n) => Ok(*n as f32),
-                        _ => Err(anyhow!("coordonnée non numérique")),
-                    })
-                    .collect::<Result<Vec<_>>>()
-                    .map(Arc::from),
-                Some(_) => Err(anyhow!("type du vecteur importé inattendu")),
-            },
-        };
-        match valeurs.and_then(EmbeddingNote::nouveau) {
-            Ok(v) => Self::Present(v),
-            Err(e) => Self::Illisible(e.to_string()),
-        }
-    }
-
     fn pour(&self, id: Uuid) -> Result<Option<&EmbeddingNote>> {
         match self {
             Self::Absent => Ok(None),
@@ -117,14 +44,7 @@ impl ObrainGraphStore {
                     return Ok(());
                 };
                 let embedding = embedding?;
-                let bloc = Value::List(
-                    vec![
-                        Value::Vector(embedding.valeurs.clone()),
-                        Value::from(modele),
-                        Value::from(Utc::now().to_rfc3339()),
-                    ]
-                    .into(),
-                );
+                let bloc = embedding.bloc(modele);
                 w.etape()?;
                 w.poser(entree.noeud, BLOC, bloc.clone());
                 let relu = lecteur(w.db, entree.noeud).and_then(|get| {
