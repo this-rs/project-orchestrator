@@ -4,6 +4,7 @@
 mod docker;
 mod ipc;
 mod net;
+mod oidc_return;
 mod plugins;
 mod setup;
 mod tray;
@@ -204,6 +205,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_websocket::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(docker_manager)
         .manage(ipc::EngineLink::new())
         .manage(ws_bridge::WsBridgeState::new())
@@ -259,6 +261,8 @@ fn main() {
         ])
         .setup(move |app| {
             style_splash_window(app.handle());
+            // Sign-in return (system browser → custom scheme). No listener.
+            oidc_return::install(app.handle());
             // Create system tray
             if let Err(e) = tray::create_tray(app.handle()) {
                 tracing::warn!("Failed to create system tray: {}", e);

@@ -183,6 +183,19 @@ impl CodeExchange for OidcClient {
     }
 }
 
+/// Shell-side filter for a URL the OS handed to the desktop (deep link).
+///
+/// True only for the registered custom `scheme` written as `scheme:/path` (no host).
+/// It decides nothing else: the path, the state and the code are validated by the
+/// engine's `complete`, which is the only place a return is accepted. The URL is
+/// never logged here: it carries the authorization code.
+pub fn is_return_candidate(raw: &str, scheme: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.scheme().eq_ignore_ascii_case(scheme) && url.host_str().is_none()
+}
+
 /// The redirect URI an OIDC client offers for the native flow: the dedicated
 /// `native_redirect_uri` when configured, else the web `redirect_uri` (so a deployment
 /// that registered only a custom scheme still works). It may still be refused by
@@ -906,6 +919,29 @@ mod tests {
                 store.begin(NATIVE_PROFILE_ID).unwrap_err(),
                 NativeLoginError::UnknownProfile
             );
+        }
+    }
+
+    #[test]
+    fn only_the_registered_scheme_without_host_is_a_return_candidate() {
+        let scheme = "holdings.ffs.project-orchestrator";
+        assert!(is_return_candidate(
+            "holdings.ffs.project-orchestrator:/oidc/callback?code=a&state=b",
+            scheme
+        ));
+        // Scheme comparison is case-insensitive, as URL schemes are.
+        assert!(is_return_candidate(
+            "HOLDINGS.ffs.project-orchestrator:/oidc/callback",
+            scheme
+        ));
+        for other in [
+            "https://ffs.dev/auth/callback?code=a",
+            "com.evil.app:/oidc/callback?code=a",
+            "holdings.ffs.project-orchestrator://host/oidc/callback?code=a",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_return_candidate(other, scheme), "{other}");
         }
     }
 
