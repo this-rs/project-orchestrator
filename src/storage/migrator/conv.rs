@@ -104,6 +104,40 @@ pub(super) fn note_signed_instant(label: &str, key: &str, value: &BoltType, loss
     }
 }
 
+/// D02b — the EXACT representation of a signed instant: the one exception to
+/// "a datetime becomes a `ZonedDatetime`".
+///
+/// For a `(label, key)` of [`SIGNED_INSTANTS`] that holds a Bolt DateTime, the
+/// value becomes the UTC RFC 3339 text at nanosecond precision (`…123456789Z`),
+/// NOT a `ZonedDatetime` (microseconds). It is byte for byte what PO's obrain
+/// writer stores for that field (`obrain/sharing.rs::proprietes_tombe`), what the
+/// signer feeds the Ed25519 payload (`sharing/tombstone.rs::build_signing_payload`),
+/// and what the obrain reader parses at full precision (`obrain::date_valeur`,
+/// string arm). Nothing is lost, so nothing is counted and the #1307 guard
+/// ([`note_signed_instant`]) has nothing to refuse.
+///
+/// `None` — and then the general rule and the guard apply unchanged — for any
+/// other `(label, key)`, for anything that is not a Bolt DateTime (a zone NAME, a
+/// local datetime, a string…), for a year RFC 3339 cannot spell, and for a text
+/// that would not read back as the very same instant (fail closed).
+pub(super) fn signed_instant_text(label: &str, key: &str, value: &BoltType) -> Option<Value> {
+    use chrono::Datelike;
+    if !SIGNED_INSTANTS.contains(&(label, key)) {
+        return None;
+    }
+    let BoltType::DateTime(d) = value else {
+        return None;
+    };
+    let c: chrono::DateTime<chrono::FixedOffset> = d.try_into().ok()?;
+    let utc = c.with_timezone(&chrono::Utc);
+    if !(0..=9999).contains(&utc.year()) {
+        return None;
+    }
+    let text = utc.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    (text.parse::<chrono::DateTime<chrono::Utc>>().ok()? == utc)
+        .then(|| Value::String(text.as_str().into()))
+}
+
 /// Properties that are index vectors in obrain (f32), not lists of floats.
 pub const VECTOR_KEYS: &[&str] = &["embedding", "context_embedding", "query_embedding"];
 

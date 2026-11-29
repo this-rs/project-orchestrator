@@ -187,9 +187,18 @@ fn props_of(row: &Row, label: &str, losses: &mut Losses) -> Result<Props> {
     };
     let mut props = Props::with_capacity(map.value.len());
     for (k, v) in &map.value {
-        let value = import_value(k.value.as_str(), v, losses)
-            .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
-        conv::note_signed_instant(label, k.value.as_str(), v, losses);
+        // D02b: a signed instant that has an exact representation takes it
+        // (conv::signed_instant_text); everything else — and the #1307 guard —
+        // follows the general rule below, unchanged.
+        let value = match conv::signed_instant_text(label, k.value.as_str(), v) {
+            Some(exact) => exact,
+            None => {
+                let value = import_value(k.value.as_str(), v, losses)
+                    .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
+                conv::note_signed_instant(label, k.value.as_str(), v, losses);
+                value
+            }
+        };
         props.push((intern(&k.value), value));
     }
     Ok(props)
