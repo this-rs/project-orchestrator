@@ -1937,7 +1937,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 2.0.118",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -2189,7 +2189,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2533,7 +2533,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3312,9 +3312,9 @@ dependencies = [
 
 [[package]]
 name = "granit-parser"
-version = "2.1.0"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05f05586d4d4df3d47123207826c40b252728b438a1a07bad3c01ee6bea401df"
+checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
 dependencies = [
  "arraydeque",
  "smallvec",
@@ -3436,6 +3436,7 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
+ "rayon",
  "serde",
  "serde_core",
 ]
@@ -3449,7 +3450,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
- "rayon",
 ]
 
 [[package]]
@@ -3954,6 +3954,7 @@ checksum = "bd070e393353796e801d209ad339e89596eb4c8d430d18ede6a1cced8fafbd99"
 dependencies = [
  "autocfg",
  "hashbrown 0.12.3",
+ "rayon",
  "serde",
 ]
 
@@ -3965,7 +3966,6 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
- "rayon",
  "serde",
  "serde_core",
 ]
@@ -5328,7 +5328,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6050,7 +6050,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -6953,7 +6953,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools",
  "log",
  "multimap",
@@ -7143,7 +7143,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7721,7 +7721,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7801,7 +7801,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7835,8 +7835,8 @@ checksum = "54299df1d95fb17c25f9ae7f4169db76de708c231a19e29a50b7d74e87853246"
 dependencies = [
  "fixedbitset",
  "foldhash 0.1.5",
- "hashbrown 0.17.1",
- "indexmap 2.14.2",
+ "hashbrown 0.16.1",
+ "indexmap 1.9.3",
  "ndarray 0.17.2",
  "num-traits",
  "petgraph",
@@ -8046,12 +8046,12 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "2.1.1"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
+checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.21.7",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -8210,19 +8210,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
-]
-
-[[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.14.2",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -8588,7 +8575,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9356,10 +9343,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9408,15 +9395,15 @@ dependencies = [
 [[package]]
 name = "this-descriptor"
 version = "0.0.1"
-source = "git+https://github.com/this-rs/this.git?rev=99e58ed47b8a08a88a678f59fad943a63f6a86ff#99e58ed47b8a08a88a678f59fad943a63f6a86ff"
+source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 dependencies = [
  "chrono",
  "http",
  "regex",
  "semver",
  "serde",
+ "serde-saphyr",
  "serde_json",
- "serde_yaml",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -9424,7 +9411,7 @@ dependencies = [
 [[package]]
 name = "this-module-plan"
 version = "0.1.0"
-source = "git+https://github.com/this-rs/this.git?rev=99e58ed47b8a08a88a678f59fad943a63f6a86ff#99e58ed47b8a08a88a678f59fad943a63f6a86ff"
+source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 dependencies = [
  "serde_json",
  "this-descriptor",
@@ -9434,7 +9421,7 @@ dependencies = [
 [[package]]
 name = "this-module-sdk"
 version = "0.0.1"
-source = "git+https://github.com/this-rs/this.git?rev=99e58ed47b8a08a88a678f59fad943a63f6a86ff#99e58ed47b8a08a88a678f59fad943a63f6a86ff"
+source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 dependencies = [
  "serde",
  "serde_json",
@@ -9443,7 +9430,7 @@ dependencies = [
 [[package]]
 name = "this-rs"
 version = "0.0.10"
-source = "git+https://github.com/this-rs/this.git?rev=99e58ed47b8a08a88a678f59fad943a63f6a86ff#99e58ed47b8a08a88a678f59fad943a63f6a86ff"
+source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -9455,7 +9442,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "tera",
  "this-descriptor",
@@ -9474,7 +9460,7 @@ dependencies = [
 [[package]]
 name = "this-vfs"
 version = "0.0.1"
-source = "git+https://github.com/this-rs/this.git?rev=99e58ed47b8a08a88a678f59fad943a63f6a86ff#99e58ed47b8a08a88a678f59fad943a63f6a86ff"
+source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10456,12 +10442,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
-
-[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10968,7 +10948,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
