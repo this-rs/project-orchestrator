@@ -43,20 +43,40 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // NATIVE MODE IS DECIDED BEFORE dotenv: the engine injects PO_MCP_CHANNEL into
-    // the REAL environment; a leftover .env must never flip the child to HTTP, nor
-    // to a decoy PO_SERVER_URL. If the channel is set but its endpoint is
-    // unavailable, the relay errors and the process exits — never an HTTP fallback.
+    // Native mode is decided BEFORE dotenv, from the REAL env the engine injects:
+    // PO_MCP_TRANSPORT=native is the bootstrap's marker (preserved here) and
+    // PO_MCP_CHANNEL names the endpoint. A leftover .env must never flip the child
+    // to HTTP, nor to a decoy PO_SERVER_URL.
+    let native_requested = std::env::var("PO_MCP_TRANSPORT")
+        .map(|v| v.eq_ignore_ascii_case("native"))
+        .unwrap_or(false);
     #[cfg(any(unix, windows))]
-    if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
-        init_logging();
-        info!("MCP server in native relay mode (private channel, no HTTP)");
-        project_orchestrator::mcp::channel::relay(endpoint, token).await?;
-        // The relay's stdin reader may still hold a blocking read on an open stdin
-        // (tokio::io::stdin cannot cancel a pending blocking read); exit hard so a
-        // lingering read cannot stall runtime shutdown or the parent's EOF wait.
-        std::process::exit(0);
+    {
+        if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
+            init_logging();
+            info!("MCP server in native relay mode (private channel, no HTTP)");
+            // Force the exit on BOTH outcomes: a normal return leaves the relay's
+            // blocked stdin read pending (tokio::io::stdin cannot cancel it), which
+            // would stall runtime shutdown and the parent's EOF wait — and the error
+            // path must not fall back to HTTP either.
+            match project_orchestrator::mcp::channel::relay(endpoint, token).await {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    error!("MCP native relay failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if native_requested {
+            // PO_MCP_TRANSPORT=native but no channel endpoint: never fall back to
+            // HTTP / a decoy URL; fail loudly.
+            init_logging();
+            error!("PO_MCP_TRANSPORT=native is set but PO_MCP_CHANNEL is unset");
+            std::process::exit(2);
+        }
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = native_requested;
 
     // Standalone / server mode is the explicit opt-in; dotenv may supply
     // PO_SERVER_URL here (it never decides the native path above).
@@ -66,7 +86,7 @@ async fn main() -> Result<()> {
     let http_client = match McpHttpClient::from_env() {
         Some(client) => client,
         None => anyhow::bail!(
-            "Neither PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
+            "Neither PO_MCP_TRANSPORT=native/PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
              A desktop install exposes a private channel; a standalone server sets PO_SERVER_URL. \
              There is no HTTP fallback in desktop OFF mode."
         ),

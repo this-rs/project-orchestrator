@@ -224,11 +224,23 @@ async fn serve_connection(
         if line.is_empty() {
             continue;
         }
-        // Re-check BEFORE serving: a capability revoked while the pipe stayed open
-        // (even during this read) must not serve this call.
-        if validator(&token).is_none() {
-            tracing::info!("private channel capability no longer valid; closing");
-            break;
+        // Re-validate BEFORE serving: a revoked capability, OR an effective profile
+        // that changed on the open connection (bootstrap aligns Trust), must not
+        // serve this call under the old scope. Close so the client reconnects.
+        match validator(&token) {
+            None => {
+                tracing::info!("private channel capability no longer valid; closing");
+                break;
+            }
+            Some(caps_now) if caps_now.tool_profile != caps.tool_profile => {
+                tracing::info!(
+                    "private channel profile changed {:?} -> {:?}; closing to re-scope",
+                    caps.tool_profile,
+                    caps_now.tool_profile
+                );
+                break;
+            }
+            Some(_) => {}
         }
         if let Some(resp) = server.handle_message(&line).await {
             let json = serde_json::to_string(&resp).context("serialize json-rpc response")?;
@@ -386,6 +398,9 @@ impl ChannelServer {
         let mut first = true;
         loop {
             let mut opts = ServerOptions::new();
+            // Explicit remote refusal at the handle level (belt-and-suspenders with
+            // the local-only \\.\pipe\ name).
+            opts.reject_remote_clients(true);
             if first {
                 opts.first_pipe_instance(true);
                 first = false;
@@ -452,9 +467,20 @@ async fn serve_connection_pipe(
         if line.is_empty() {
             continue;
         }
-        if validator(&token).is_none() {
-            tracing::info!("private channel capability no longer valid; closing");
-            break;
+        match validator(&token) {
+            None => {
+                tracing::info!("private channel capability no longer valid; closing");
+                break;
+            }
+            Some(caps_now) if caps_now.tool_profile != caps.tool_profile => {
+                tracing::info!(
+                    "private channel profile changed {:?} -> {:?}; closing to re-scope",
+                    caps.tool_profile,
+                    caps_now.tool_profile
+                );
+                break;
+            }
+            Some(_) => {}
         }
         if let Some(resp) = handler.handle_message(&line).await {
             let json = serde_json::to_string(&resp).context("serialize json-rpc response")?;

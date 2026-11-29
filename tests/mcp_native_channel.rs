@@ -243,3 +243,70 @@ async fn native_endpoint_unavailable_never_falls_back_to_a_decoy_http_url() {
         "native mode must never fall back to the decoy HTTP URL"
     );
 }
+
+/// No endpoint at all: the binary must fail promptly (bail), never idle. Run from
+/// a temp dir so no stray .env is picked up.
+#[tokio::test]
+async fn no_endpoint_at_all_errors_and_never_idles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_server"))
+        .current_dir(dir.path())
+        .env_remove("PO_MCP_CHANNEL")
+        .env_remove("PO_MCP_TRANSPORT")
+        .env_remove("PO_SERVER_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp_server");
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("no-endpoint must exit promptly")
+        .expect("wait child");
+    assert!(
+        !status.success(),
+        "no endpoint at all must fail, got {status:?}"
+    );
+}
+
+/// `PO_MCP_TRANSPORT=native` with no channel endpoint and a live decoy
+/// `PO_SERVER_URL`: the marker forces native, so the binary exits and NEVER
+/// reaches the decoy.
+#[tokio::test]
+async fn native_marker_without_channel_never_uses_a_decoy_http_url() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_addr = decoy.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    tokio::spawn(async move {
+        while decoy.accept().await.is_ok() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_server"))
+        .current_dir(dir.path())
+        .env("PO_MCP_TRANSPORT", "native")
+        .env_remove("PO_MCP_CHANNEL")
+        .env("PO_SERVER_URL", format!("http://{decoy_addr}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp_server");
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("binary must exit (native, no channel)")
+        .expect("wait child");
+    assert!(
+        !status.success(),
+        "PO_MCP_TRANSPORT=native without a channel must fail, got {status:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "the native marker must never fall back to the decoy HTTP URL"
+    );
+}
