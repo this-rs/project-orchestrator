@@ -121,7 +121,10 @@ pub struct StoredProvenance {
 }
 
 /// Une propriété privée telle qu'un backend la trouve sur la ligne.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` est écrit à la main et ne rend JAMAIS la valeur : un `{:?}` (message d'erreur,
+/// assertion, journal) ne doit pas faire fuir l'auteur ni le texte tapé.
+#[derive(Clone, PartialEq, Eq)]
 pub enum RawProp {
     /// La propriété n'existe pas (ou vaut `null`).
     Absent,
@@ -129,6 +132,23 @@ pub enum RawProp {
     Text(String),
     /// Présente, mais pas une chaîne.
     NotText,
+}
+
+impl RawProp {
+    /// Le genre de la valeur, sans la valeur : ce qu'une erreur peut dire.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RawProp::Absent => "absent",
+            RawProp::Text(_) => "text",
+            RawProp::NotText => "not_text",
+        }
+    }
+}
+
+impl std::fmt::Debug for RawProp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RawProp::{}", self.kind())
+    }
 }
 
 /// Décodage commun aux backends, fail-closed. Trois issues distinctes :
@@ -158,8 +178,12 @@ pub fn decode_stored_provenance(
                 visible_text,
             }))
         }
+        // The error names the FIELDS and the KIND of what was found, never a value: the
+        // actor and the typed text are private.
         (actor, visible_text) => bail!(
-            "a partial or non-text stored provenance (actor {actor:?}, text {visible_text:?}): refused"
+            "a partial or non-text stored provenance ({PROVENANCE_ACTOR_KEY}: {}, {PROVENANCE_VISIBLE_TEXT_KEY}: {}): refused",
+            actor.kind(),
+            visible_text.kind()
         ),
     }
 }
@@ -307,6 +331,61 @@ mod tests {
                 "{event_type} {actor:?} {visible:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_refusal_names_fields_and_kinds_never_the_private_values() {
+        const SECRET_ACTOR: &str = "PRIVATE-ACTOR-NOT-A-UUID";
+        const SECRET_TEXT: &str = "PRIVATE-TYPED-TEXT";
+        let nil = Uuid::nil().to_string();
+        let cases: Vec<(&str, RawProp, RawProp)> = vec![
+            // Partial: one side present (a valid actor, then a typed text), the other not.
+            ("user_message", text(HUMAN), RawProp::Absent),
+            ("user_message", RawProp::Absent, text(SECRET_TEXT)),
+            // Non-text on one side, a typed text on the other.
+            ("user_message", RawProp::NotText, text(SECRET_TEXT)),
+            ("user_message", text(HUMAN), RawProp::NotText),
+            // Invalid actor, nil actor, and a provenance on another event type.
+            ("user_message", text(SECRET_ACTOR), text(SECRET_TEXT)),
+            ("user_message", text(&nil), text(SECRET_TEXT)),
+            ("assistant_text", text(HUMAN), text(SECRET_TEXT)),
+        ];
+        for (index, (event_type, actor, visible)) in cases.into_iter().enumerate() {
+            let error =
+                decode_stored_provenance(event_type, actor.clone(), visible.clone()).unwrap_err();
+            let shown = [
+                error.to_string(),
+                format!("{error}"),
+                format!("{error:?}"),
+                format!("{error:#}"),
+            ];
+            for rendering in &shown {
+                for private in [HUMAN, SECRET_ACTOR, SECRET_TEXT] {
+                    // The case index, not the rendering: a failure must not print the value.
+                    assert!(
+                        !rendering.contains(private),
+                        "case {index}: an error rendering carries a private value"
+                    );
+                }
+            }
+            // The raw values themselves never show their content in a Debug either.
+            for raw in [&actor, &visible] {
+                let debug = format!("{raw:?}");
+                for private in [HUMAN, SECRET_ACTOR, SECRET_TEXT] {
+                    assert!(
+                        !debug.contains(private),
+                        "case {index}: RawProp Debug leaks"
+                    );
+                }
+            }
+        }
+        // What the partial refusal does say: the field names and the kinds.
+        let said = decode_stored_provenance("user_message", text(HUMAN), RawProp::NotText)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains(PROVENANCE_ACTOR_KEY), "{said}");
+        assert!(said.contains(PROVENANCE_VISIBLE_TEXT_KEY), "{said}");
+        assert!(said.contains("not_text"), "{said}");
     }
 
     // Witnesses on the mock store (the one every manager test runs on).
