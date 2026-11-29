@@ -124,14 +124,18 @@ state = json.loads((root / "state.json").read_text())
 config = json.loads((root / "config/project-orchestrator/config.yaml").read_text())
 query = """OPTIONAL MATCH (u:User {email: 'po1343@example.invalid'})
 OPTIONAL MATCH (rt:RefreshToken {user_id: u.id})
-RETURN count(DISTINCT u) AS users, count(rt) AS refresh_tokens"""
+RETURN count(DISTINCT u) AS users, count(rt) AS refresh_tokens,
+       sum(CASE WHEN rt.revoked = true THEN 1 ELSE 0 END) AS revoked_tokens"""
 result = subprocess.run(["docker", "--context", state["context"], "exec", state["ids"][0],
                          "cypher-shell", "-u", "neo4j", "-p", config["neo4j"]["password"],
                          "--format", "plain", query], capture_output=True, text=True, timeout=12)
 rows = list(csv.DictReader(result.stdout.splitlines(), skipinitialspace=True))
 if result.returncode or not rows:
     raise SystemExit("Could not count fixture users and sessions in Neo4j")
-print(json.dumps({key: int(rows[0][key]) for key in ("users", "refresh_tokens")}))
+counts = {key: int(rows[0][key]) for key in ("users", "refresh_tokens", "revoked_tokens")}
+print(json.dumps(counts))
+if counts["users"] != 1 or counts["refresh_tokens"] < 2 or counts["revoked_tokens"] < 1:
+    raise SystemExit("The native sign-in session did not rotate its refresh token")
 PY
 test "$verdict" -eq 0
 jq -e '.counts | .authorize_s256_state_ok == 1 and .token_pkce_ok == 1 and .userinfo_ok == 1' \

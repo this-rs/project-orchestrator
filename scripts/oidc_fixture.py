@@ -87,6 +87,7 @@ class Issuer:
     def config(self, old_redirect):
         return {
             "jwt_secret": secrets.token_urlsafe(32),
+            "access_token_expiry_secs": 25,
             "allowed_emails": [EMAIL],
             "root_email": EMAIL,
             "allow_registration": False,

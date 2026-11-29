@@ -196,7 +196,7 @@ def verify(args, root):
             if app.widget(label, action=True):
                 return label
         node = app.find(lambda candidate: (
-            candidate.get_role_name() in {"button", "push button"}
+            candidate.get_role_name() in {"button", "push button", "combo box"}
             and (candidate.get_name() or "").strip().endswith(f" {args.account}")
             and app.has_state(candidate, Atspi.StateType.VISIBLE)
             and candidate.get_action_iface()
@@ -236,7 +236,7 @@ def verify(args, root):
         except RuntimeError:
             app.report_visible_controls()
             raise
-    app.press(label)
+    app.press(label, pointer=True)
     driver.wait_for("the fixture e-mail in the account menu",
                     lambda: sample(lambda: app.has_text(args.email)), seconds=15)
     check_owner()
