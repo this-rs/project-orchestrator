@@ -448,7 +448,7 @@ jobs:
   # A job of its own, because `tests/obrain_migrateur_tombstone.rs` does NOT use
   # the `services:` Neo4j of `integration-tests`: it starts ITS OWN throwaway
   # container per test, on 127.0.0.1 with an ephemeral port chosen by Docker, and
-  # refuses 7687/17687/27688/27689 before any write. That needs a Docker daemon
+  # refuses 7687/17687/27687/27688/27689 before any write. That needs a Docker daemon
   # the job itself drives — a self-hosted label may expose none, so `runs-on` is
   # pinned to `ubuntu-latest`.
   # Never on pull_request: this is a qualification recipe, not a gate, and it
@@ -485,15 +485,31 @@ jobs:
         run: |
           docker pull "$PO_D02B_NEO4J_IMAGE"
           docker image inspect --format '{{json .RepoDigests}}' "$PO_D02B_NEO4J_IMAGE"
-      # Four witnesses without Neo4j or engine: they call the real `props_of`.
+      # Four D02b witnesses and the updated row guard, without a Neo4j server.
       - name: Pure witnesses (no Neo4j)
-        run: "cargo test --locked --features obrain-backend --lib storage::migrator::conv::tombstone_exact::"
-      # Two witnesses on the real path: one throwaway Neo4j per test, loopback only.
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --lib storage::migrator::conv::tombstone_exact:: 2>&1 | tee /tmp/d02b-pure.log
+          grep -E '^test result: ok\. 4 passed; 0 failed;' /tmp/d02b-pure.log
+          cargo test --locked --features obrain-backend --lib \
+            storage::migrator::tests::a_tombstone_row_preserves_nanoseconds_and_a_note_row_counts_truncation \
+            -- --exact 2>&1 | tee /tmp/d02b-row.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' /tmp/d02b-row.log
+      # The address guard and both real witnesses, each with its own loopback Neo4j.
       - name: Real witnesses (one throwaway Neo4j per test)
-        run: cargo test --locked --features obrain-backend --test obrain_migrateur_tombstone -- --ignored --test-threads=1
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test obrain_migrateur_tombstone -- \
+            --include-ignored --test-threads=1 --show-output 2>&1 | tee /tmp/d02b-real.log
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored;' /tmp/d02b-real.log
       - name: Nothing left behind
         if: always()
-        run: docker ps -a --filter 'name=po-d02b-' --format '{{.Names}} {{.Status}}'
+        run: |
+          remaining=$(docker ps -a --filter 'name=po-d02b-' --format '{{.Names}} {{.Status}}')
+          if [ -n "$remaining" ]; then
+            printf 'D02b containers remain:\n%s\n' "$remaining"
+            exit 1
+          fi
 
   # ==========================================================================
   # Desktop - the Tauri crate compiles and its tests pass

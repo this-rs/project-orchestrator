@@ -8,9 +8,8 @@
 //! there is no deletion statement of any kind in this file. Before ANY write — and before
 //! `Neo4jClient::new`, whose `init_schema` writes too — the instance is proved
 //! EMPTY (no node, no relationship, no constraint); if it is not, the test panics
-//! having written nothing. The ports 7687, 17687, 27688 and 27689 (PO's live base,
-//! the harness, the frozen G6 copy…) are refused outright and no existing container
-//! is ever addressed: only the one this test created, by its own name.
+//! having written nothing. The ports 7687, 17687, 27687, 27688 and 27689
+//! are refused outright. Container operations use the ID returned by Docker.
 //!
 //! Needs Docker and the image below; `#[ignore]`d so a plain `cargo test` never
 //! looks for either:
@@ -26,12 +25,14 @@ use ed25519_dalek::SigningKey;
 use neo4rs::{query, ConfigBuilder, Graph};
 use project_orchestrator::neo4j::client::Neo4jClient;
 use project_orchestrator::neo4j::traits::SharingStore;
-use project_orchestrator::obrain::{Creation, ObrainGraphStore, RapportOuverture};
+use project_orchestrator::obrain::{
+    base_marker_valid, Creation, ObrainGraphStore, RapportOuverture,
+};
 use project_orchestrator::reception::anchor::SignedTombstone;
 use project_orchestrator::sharing::tombstone::{
     sign_tombstone_with_key, verify_tombstone_authority, verify_tombstone_ed25519,
 };
-use project_orchestrator::storage::migrate::{Migrator, DONE_MARKER};
+use project_orchestrator::storage::migrate::Migrator;
 use project_orchestrator::storage::migrator::Neo4jToObrain;
 use std::process::Command;
 
@@ -48,7 +49,7 @@ fn image() -> String {
 }
 /// Never addressed, whatever the test: PO's live base, the harness, the frozen G6
 /// copy and its neighbour.
-const FORBIDDEN_PORTS: [u16; 4] = [7687, 17687, 27688, 27689];
+const FORBIDDEN_PORTS: [u16; 5] = [7687, 17687, 27687, 27688, 27689];
 
 /// `bolt://127.0.0.1:<port>` with a port that is not one of the forbidden ones.
 fn check_instance(uri: &str) -> Result<u16, String> {
@@ -58,18 +59,30 @@ fn check_instance(uri: &str) -> Result<u16, String> {
     let port: u16 = rest
         .parse()
         .map_err(|_| format!("{uri}: unreadable port"))?;
-    if FORBIDDEN_PORTS.contains(&port) {
-        return Err(format!("{uri}: port {port} is one of {FORBIDDEN_PORTS:?}"));
+    if port == 0 || FORBIDDEN_PORTS.contains(&port) {
+        return Err(format!("{uri}: port {port} is reserved or invalid"));
     }
     Ok(port)
+}
+
+fn instance_uri(mapping: &str) -> Result<String, String> {
+    let uri = format!("bolt://{mapping}");
+    check_instance(&uri)?;
+    Ok(uri)
 }
 
 #[test]
 fn the_instance_guard_refuses_every_known_base_and_any_non_loopback_address() {
     assert_eq!(check_instance("bolt://127.0.0.1:49153"), Ok(49153));
+    assert_eq!(
+        instance_uri("127.0.0.1:49153").as_deref(),
+        Ok("bolt://127.0.0.1:49153")
+    );
     for refused in [
+        "bolt://127.0.0.1:0",
         "bolt://127.0.0.1:7687",
         "bolt://127.0.0.1:17687",
+        "bolt://127.0.0.1:27687",
         "bolt://127.0.0.1:27688",
         "bolt://127.0.0.1:27689",
         "bolt://localhost:49153",
@@ -79,6 +92,13 @@ fn the_instance_guard_refuses_every_known_base_and_any_non_loopback_address() {
         "bolt://127.0.0.1",
     ] {
         assert!(check_instance(refused).is_err(), "{refused}");
+    }
+    for refused in [
+        "127.0.0.1:49153\n0.0.0.0:49153",
+        "[::]:49153\n127.0.0.1:49153",
+        "127.0.0.1:49153\n127.0.0.1:49154",
+    ] {
+        assert!(instance_uri(refused).is_err(), "{refused}");
     }
 }
 
@@ -95,9 +115,9 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A Neo4j this test created, and only that one. Removed on drop, by its own name.
+/// A Neo4j this test created, and only that one. Removed on drop by container ID.
 struct Throwaway {
-    name: String,
+    id: String,
     uri: String,
 }
 
@@ -106,7 +126,7 @@ impl Throwaway {
         let token = uuid::Uuid::new_v4().to_string();
         let name = format!("po-d02b-{}", &token[..8]);
         let image = image();
-        docker(&[
+        let id = docker(&[
             "run",
             "-d",
             "--rm",
@@ -120,10 +140,14 @@ impl Throwaway {
             "NEO4J_AUTH=none",
             &image,
         ]);
+        assert!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "docker run did not return a full container ID"
+        );
         // From here on the container exists: build the guard first so that every
         // failure below removes it.
         let mut me = Throwaway {
-            name: name.clone(),
+            id,
             uri: String::new(),
         };
         // STRONG ATTESTATION: the container carries the token we just generated
@@ -132,16 +156,11 @@ impl Throwaway {
             "inspect",
             "-f",
             "{{index .Config.Labels \"po.d02b.token\"}}",
-            &name,
+            &me.id,
         ]);
         assert_eq!(label, token, "not the container this test created");
-        let mapping = docker(&["port", &name, "7687/tcp"]);
-        let host_port = mapping
-            .lines()
-            .find_map(|l| l.strip_prefix("127.0.0.1:"))
-            .unwrap_or_else(|| panic!("no loopback mapping in {mapping:?}"));
-        me.uri = format!("bolt://127.0.0.1:{host_port}");
-        check_instance(&me.uri).unwrap_or_else(|why| panic!("refused: {why}"));
+        let mapping = docker(&["port", &me.id, "7687/tcp"]);
+        me.uri = instance_uri(&mapping).unwrap_or_else(|why| panic!("refused: {why}"));
         // Ready? (read-only probe)
         for _ in 0..120 {
             if let Ok(g) = try_connect(&me.uri).await {
@@ -161,10 +180,8 @@ impl Throwaway {
 
 impl Drop for Throwaway {
     fn drop(&mut self) {
-        // Only the container created by THIS test, by its own name.
-        let _ = Command::new("docker")
-            .args(["rm", "-f", &self.name])
-            .output();
+        // Only the container created by this test.
+        let _ = Command::new("docker").args(["rm", "-f", &self.id]).output();
     }
 }
 
@@ -280,6 +297,7 @@ async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening
         // Independent source proof: the server's text names the signed instant.
         let (text, ty) = server_view(&g, hash).await;
         println!("SOURCE {hash}: toString = {text} ; valueType = {ty}");
+        assert!(ty.starts_with("ZONED DATETIME"), "{hash}: {ty}");
         assert_eq!(
             DateTime::parse_from_rfc3339(&text)
                 .unwrap()
@@ -289,9 +307,14 @@ async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening
         );
         signed.push(t);
     }
-    // ALTERED: the signature of "nine" with an instant one nanosecond earlier.
-    let mut altered = signed[0].clone();
-    altered.content_hash = "altered".into();
+    // Sign this hash, then change only its instant by one nanosecond.
+    let altered = sign_tombstone_with_key(
+        &key(),
+        "altered".into(),
+        at("2026-11-20T10:00:00.123456789Z"),
+        None,
+    );
+    assert!(verify_tombstone_ed25519(&altered));
     store(&g, &altered, "2026-11-20T10:00:00.123456788Z").await;
 
     // PO's own Neo4j reader, before the copy: the reference to compare with.
@@ -305,11 +328,18 @@ async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening
 
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
-    Neo4jToObrain::new(&inst.uri, "", "")
-        .copy(&base)
+    let migrator = Neo4jToObrain::new(&inst.uri, "", "");
+    let source_counts = migrator.source_counts().await.unwrap();
+    assert_eq!(source_counts.nodes.len(), 1);
+    assert_eq!(source_counts.nodes["Tombstone"], 7);
+    assert!(source_counts.relationships.is_empty());
+    let copy = migrator
+        .copy_reporting(&base)
         .await
         .expect("an exactly representable signed instant is copied");
-    assert!(base.join(DONE_MARKER).is_file());
+    assert_eq!(copy.sub_microsecond_datetimes, 0);
+    assert!(base_marker_valid(&base));
+    assert_eq!(migrator.target_counts(&base).await.unwrap(), source_counts);
 
     let b = base.clone();
     let store = tokio::task::spawn_blocking(move || ObrainGraphStore::open(b, Creation::Interdite))
@@ -357,6 +387,7 @@ async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening
     let alt = &migrated["altered"];
     assert_eq!(alt.issued_at, at("2026-11-20T10:00:00.123456788Z"));
     assert_eq!(alt.issued_at, reference["altered"].issued_at);
+    assert_eq!(alt.signature_hex, altered.signature_hex);
     assert!(!verify_tombstone_ed25519(alt));
     assert!(!verify_tombstone_ed25519(&reference["altered"]));
 }
@@ -377,6 +408,8 @@ async fn a_signed_instant_with_a_zone_name_still_refuses_the_copy() {
     store(&g, &t, "2026-11-20T10:00:00.123456789[Europe/Paris]").await;
     let (text, ty) = server_view(&g, "zoned").await;
     println!("SOURCE zoned: toString = {text} ; valueType = {ty}");
+    assert!(ty.starts_with("ZONED DATETIME"), "{ty}");
+    assert!(text.ends_with("[Europe/Paris]"), "{text}");
 
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
@@ -386,9 +419,6 @@ async fn a_signed_instant_with_a_zone_name_still_refuses_the_copy() {
         .expect_err("a zone NAME is not kept by obrain: refused");
     let why = format!("{err:#}");
     println!("REFUSAL: {why}");
-    assert!(
-        why.contains("zone NAME") || why.contains("issued_at"),
-        "{why}"
-    );
-    assert!(!base.join(DONE_MARKER).exists());
+    assert!(why.to_ascii_lowercase().contains("zone name"), "{why}");
+    assert!(!base_marker_valid(&base));
 }
