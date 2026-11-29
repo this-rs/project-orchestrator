@@ -1,5 +1,5 @@
 use chrono::{NaiveDate, Utc};
-use neo4rs::{query, Graph};
+use neo4rs::query;
 use project_orchestrator::neo4j::{
     models::{PlanNode, ProjectNode, TaskNode},
     ChampTri, Neo4jClient, PlanStore, SensTri, TriTaches,
@@ -7,36 +7,31 @@ use project_orchestrator::neo4j::{
 use serde_json::json;
 use uuid::Uuid;
 
+// Le helper partagé D02b/T02 : un Neo4j jetable, attesté, vide, nettoyé.
+// Déclaré par un chemin explicite pour ne pas embarquer `harness`/`metamorphic`
+// dans ce binaire ; il est aussi publié par `tests/common/mod.rs`.
+#[path = "common/throwaway.rs"]
+mod throwaway;
+use throwaway::{assert_fresh, Throwaway};
+
 // The name matches the Architecture disposable runner's exact test filter.
 #[tokio::test]
-#[ignore = "requires the disposable T02 Neo4j runner"]
+#[ignore = "starts its own disposable Neo4j: needs Docker"]
 async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
-    let port: u16 = std::env::var("T02_FRESH_NEO4J_PORT")
-        .expect("use the disposable T02 runner")
-        .parse()
-        .unwrap();
-    assert!(port > 0);
-    let password =
-        std::env::var("T02_FRESH_NEO4J_PASSWORD").expect("use the disposable T02 runner");
-    let uri = format!("bolt://127.0.0.1:{port}");
-    let graph = Neo4jClient::new(&uri, "neo4j", &password).await.unwrap();
+    // L'instance est créée PAR CE TEST : port dynamique choisi par Docker
+    // (`-p 127.0.0.1::7687`), label aléatoire relu par `docker inspect`, supprimée
+    // au drop par son identifiant. Aucune base existante n'est nommée, aucune URI
+    // fournie par l'appelant.
+    let instance = Throwaway::start().await;
 
-    // Garde de fraîcheur : le runner doit être NEUF. Une base déjà peuplée est refusée avant la
-    // moindre écriture (le témoin ne doit jamais toucher une base existante).
-    {
-        let raw = Graph::new(uri.as_str(), "neo4j", password.as_str())
-            .await
-            .unwrap();
-        let mut r = raw
-            .execute(query("MATCH (n) RETURN count(n) AS c"))
-            .await
-            .unwrap();
-        let c: i64 = r.next().await.unwrap().expect("count").get("c").unwrap();
-        assert_eq!(
-            c, 0,
-            "base non vide : refus, le runner jetable doit être neuf"
-        );
-    }
+    // VACUITÉ avant toute écriture, sur une connexion NUE : `Neo4jClient::new`
+    // appelle `init_schema`, qui écrit des contraintes. Une base non vide (nœud,
+    // relation ou contrainte) est refusée ici, sans avoir rien écrit.
+    let raw = instance.graph().await;
+    assert_fresh(&raw).await;
+
+    // Le client de PO, une fois la base prouvée neuve.
+    let graph = Neo4jClient::new(&instance.uri, "", "").await.unwrap();
 
     let project_id = Uuid::new_v4();
     let project: ProjectNode = serde_json::from_value(json!({
@@ -76,9 +71,6 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
 
     // Normal creation writes "" and 0 for missing values. Only the fixture uses a
     // raw write to make row 10 stand for an older record with missing properties.
-    let raw = Graph::new(uri.as_str(), "neo4j", password.as_str())
-        .await
-        .unwrap();
     let mut result = raw
         .execute(
             query(
