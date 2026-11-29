@@ -26,7 +26,11 @@ use ed25519_dalek::SigningKey;
 use neo4rs::{query, ConfigBuilder, Graph};
 use project_orchestrator::neo4j::client::Neo4jClient;
 use project_orchestrator::neo4j::traits::SharingStore;
-use project_orchestrator::sharing::tombstone::sign_tombstone_with_key;
+use project_orchestrator::obrain::{Creation, ObrainGraphStore, RapportOuverture};
+use project_orchestrator::reception::anchor::SignedTombstone;
+use project_orchestrator::sharing::tombstone::{
+    sign_tombstone_with_key, verify_tombstone_authority, verify_tombstone_ed25519,
+};
 use project_orchestrator::storage::migrate::{Migrator, DONE_MARKER};
 use project_orchestrator::storage::migrator::Neo4jToObrain;
 use std::process::Command;
@@ -194,6 +198,26 @@ fn at(rfc3339: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+/// Store a tombstone in the source with the instant spelled `at` (any offset),
+/// with the SAME Cypher as `Neo4jClient::persist_tombstone`
+/// (`datetime($issued_at)`), parameters passed as such.
+async fn store(g: &Graph, t: &SignedTombstone, at: &str) {
+    g.run(
+        query(
+            "MERGE (t:Tombstone {content_hash: $content_hash}) \
+             SET t.issuer_did = $issuer_did, t.signature_hex = $signature_hex, \
+                 t.issued_at = datetime($issued_at), t.reason = $reason",
+        )
+        .param("content_hash", t.content_hash.clone())
+        .param("issuer_did", t.issuer_did.clone())
+        .param("signature_hex", t.signature_hex.clone())
+        .param("issued_at", at.to_string())
+        .param("reason", t.reason.clone().unwrap_or_default()),
+    )
+    .await
+    .unwrap();
+}
+
 /// The SERVER's own account of what it holds, independent of every converter:
 /// `toString` (the text) and `valueType`.
 async fn server_view(g: &Graph, hash: &str) -> (String, String) {
@@ -211,44 +235,149 @@ async fn server_view(g: &Graph, hash: &str) -> (String, String) {
     (row.get("s").unwrap(), row.get("ty").unwrap())
 }
 
-/// What the CURRENT code does with a tombstone signed at `.123456789`, on the
-/// real path. The source is written by PO's own client (`persist_tombstone`,
-/// `datetime($issued_at)`) and read back by the SERVER (`valueType`, `toString`)
-/// before the copy: the proof that it really holds nine decimals does not go
-/// through any converter.
+/// D02b, the gate of docs/migration/GATES.md (G7): sign at `.123456789`, store
+/// in Neo4j, migrate, reopen through PO, verify the instant, the signature and
+/// the authority — here for the nine-decimal case and the variants that matter.
 #[tokio::test]
 #[ignore = "needs Docker and the neo4j image: starts its own throwaway instance"]
-async fn today_a_tombstone_signed_at_nine_decimals_refuses_the_copy_by_name() {
+async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening() {
     let inst = Throwaway::start().await;
     let g = inst.graph().await;
     assert_fresh(&g).await;
     let client = Neo4jClient::new(&inst.uri, "", "").await.unwrap();
-    let signed = sign_tombstone_with_key(
-        &key(),
-        "hash-d02b-1".into(),
-        at("2026-11-20T10:00:00.123456789Z"),
-        Some("rgpd".into()),
-    );
-    client.persist_tombstone(&signed).await.unwrap();
 
-    let (s, ty) = server_view(&g, "hash-d02b-1").await;
-    println!("SOURCE toString = {s} ; valueType = {ty}");
-    assert!(
-        s.ends_with(".123456789Z"),
-        "the source keeps 9 decimals: {s}"
+    // (hash, instant SIGNED, how the SOURCE spells it)
+    let cases = [
+        ("nine", "2026-11-20T10:00:00.123456789Z", None),
+        (
+            "offset",
+            "2026-11-20T10:00:00.123456789Z",
+            Some("2026-11-20T11:00:00.123456789+01:00"),
+        ),
+        ("negative", "1969-07-20T20:17:40.999999999Z", None),
+        ("same-us-a", "2026-11-20T10:00:00.123456001Z", None),
+        ("same-us-b", "2026-11-20T10:00:00.123456999Z", None),
+        ("aligned", "2026-11-20T10:00:00.123456Z", None),
+    ];
+    let mut signed = Vec::new();
+    for (hash, instant, spelled) in cases {
+        let t = sign_tombstone_with_key(&key(), hash.into(), at(instant), Some("rgpd".into()));
+        match spelled {
+            None => client.persist_tombstone(&t).await.unwrap(), // PO's own writer
+            Some(s) => store(&g, &t, s).await,
+        }
+        // Independent source proof: the server's text names the signed instant.
+        let (text, ty) = server_view(&g, hash).await;
+        println!("SOURCE {hash}: toString = {text} ; valueType = {ty}");
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&text)
+                .unwrap()
+                .with_timezone(&Utc),
+            t.issued_at,
+            "{hash}: the source holds the signed instant"
+        );
+        signed.push(t);
+    }
+    // ALTERED: the signature of "nine" with an instant one nanosecond earlier.
+    let mut altered = signed[0].clone();
+    altered.content_hash = "altered".into();
+    store(&g, &altered, "2026-11-20T10:00:00.123456788Z").await;
+
+    // PO's own Neo4j reader, before the copy: the reference to compare with.
+    let reference: std::collections::BTreeMap<String, SignedTombstone> = client
+        .list_tombstones()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.content_hash.clone(), t))
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    Neo4jToObrain::new(&inst.uri, "", "")
+        .copy(&base)
+        .await
+        .expect("an exactly representable signed instant is copied");
+    assert!(base.join(DONE_MARKER).is_file());
+
+    let b = base.clone();
+    let store = tokio::task::spawn_blocking(move || ObrainGraphStore::open(b, Creation::Interdite))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*store.rapport_d_ouverture(), RapportOuverture::default());
+    let migrated: std::collections::BTreeMap<String, SignedTombstone> = store
+        .list_tombstones()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.content_hash.clone(), t))
+        .collect();
+    assert_eq!(migrated.len(), reference.len());
+
+    for t in &signed {
+        let h = t.content_hash.as_str();
+        let (m, r) = (&migrated[h], &reference[h]);
+        assert_eq!(
+            m.issued_at, t.issued_at,
+            "{h}: the signed instant, to the ns"
+        );
+        assert_eq!(m.issued_at, r.issued_at, "{h}: same as PO's Neo4j reader");
+        assert!(
+            verify_tombstone_ed25519(m),
+            "{h}: signature after reopening"
+        );
+        assert_eq!(
+            verify_tombstone_authority(m, Some(&t.issuer_did)),
+            Ok(()),
+            "{h}"
+        );
+        assert!(verify_tombstone_authority(m, Some("did:key:z6MkOther")).is_err());
+        assert!(verify_tombstone_authority(m, None).is_err());
+        assert!(store.is_tombstoned(h).await.unwrap(), "{h}: still revoked");
+    }
+    // Two instants in the same microsecond are still two.
+    assert_ne!(
+        migrated["same-us-a"].issued_at,
+        migrated["same-us-b"].issued_at
     );
+    // The altered one is carried as it is and does NOT verify — in the source
+    // reader and in the migrated base alike.
+    let alt = &migrated["altered"];
+    assert_eq!(alt.issued_at, at("2026-11-20T10:00:00.123456788Z"));
+    assert_eq!(alt.issued_at, reference["altered"].issued_at);
+    assert!(!verify_tombstone_ed25519(alt));
+    assert!(!verify_tombstone_ed25519(&reference["altered"]));
+}
+
+/// What does not convert exactly is still refused, by name.
+#[tokio::test]
+#[ignore = "needs Docker and the neo4j image: starts its own throwaway instance"]
+async fn a_signed_instant_with_a_zone_name_still_refuses_the_copy() {
+    let inst = Throwaway::start().await;
+    let g = inst.graph().await;
+    assert_fresh(&g).await;
+    let t = sign_tombstone_with_key(
+        &key(),
+        "zoned".into(),
+        at("2026-11-20T09:00:00.123456789Z"),
+        None,
+    );
+    store(&g, &t, "2026-11-20T10:00:00.123456789[Europe/Paris]").await;
+    let (text, ty) = server_view(&g, "zoned").await;
+    println!("SOURCE zoned: toString = {text} ; valueType = {ty}");
 
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let err = Neo4jToObrain::new(&inst.uri, "", "")
         .copy(&base)
         .await
-        .expect_err("a signed instant that the copy would truncate is refused today");
+        .expect_err("a zone NAME is not kept by obrain: refused");
     let why = format!("{err:#}");
     println!("REFUSAL: {why}");
-    assert!(why.contains("issued_at"), "the cause is named: {why}");
     assert!(
-        !base.join(DONE_MARKER).exists(),
-        "no marker: PO stays on the source"
+        why.contains("zone NAME") || why.contains("issued_at"),
+        "{why}"
     );
+    assert!(!base.join(DONE_MARKER).exists());
 }

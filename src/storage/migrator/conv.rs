@@ -12,6 +12,9 @@ use obrain_common::types::{Date, Duration, PropertyKey, Time, Timestamp, Value, 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tombstone_exact;
+
 /// What the conversion could not keep identically, by cause.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Losses {
