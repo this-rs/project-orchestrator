@@ -3,88 +3,147 @@ name: CI
 on: workflow_dispatch
 
 permissions:
+  actions: read
   contents: read
 
+env:
+  SOURCE_RUN: '46209974721'
+  BACKEND_SHA: 91456654d82deb0c815d0bec135c226abedfa2c8
+  FRONTEND_SHA: 92e025d59084aa9e612531a3dbd41412861ccbcc
+  BUILD_TARGET: x86_64-unknown-linux-gnu
+  TAURI_CLI_VERSION: '2.13.0'
+  APP_NAME: Project Orchestrator
+  APP_BIN: project-orchestrator-desktop
+  RETURN_SCHEME: holdings.ffs.project-orchestrator
+
 jobs:
-  linux-bundle:
-    if: github.ref == 'refs/heads/qa/1343-linux-bundle'
+  linux-rebundle:
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
-    env:
-      FRONTEND_SHA: 92e025d59084aa9e612531a3dbd41412861ccbcc
-      BACKEND_SHA: 91456654d82deb0c815d0bec135c226abedfa2c8
-      BUILD_TARGET: x86_64-unknown-linux-gnu
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 3
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: this-rs/project-orchestrator-frontend
-          ref: 92e025d59084aa9e612531a3dbd41412861ccbcc
-          path: qa-frontend
+          ref: ${{ env.BACKEND_SHA }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: qa-frontend/package-lock.json
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
         with:
-          shared-key: release-x86_64-unknown-linux-gnu
-          save-if: 'false'
-      - name: Install bundle dependencies
+          name: po-1343-linux-package-${{ env.BACKEND_SHA }}
+          path: ${{ runner.temp }}/po-1343-source-package
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Install Debian bundle dependencies
         run: |
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev pkg-config patchelf xdg-utils desktop-file-utils
-      - uses: ./.github/actions/nexus-fakes
-      - name: Build the exact frontend
-        working-directory: qa-frontend
+      - name: Verify the source artifact and restore its inputs
+        shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "$FRONTEND_SHA"
-          npm ci --no-audit --no-fund
-          npm run build
-          mkdir -p ../desktop/dist
-          cp -R dist/. ../desktop/dist/
-          cp ../desktop/src-tauri/splash.html ../desktop/dist/splash.html
-          sha256sum ../desktop/dist/index.html
-      - name: Prepare ONNX runtime from the release channel
-        run: |
-          scripts/prebuilt-lib.sh use ort "$BUILD_TARGET"
-          # shellcheck disable=SC2016
-          echo 'CARGO_ENCODED_RUSTFLAGS=-Clink-arg=-Wl,-rpath,$ORIGIN/../lib/Project Orchestrator' >> "$GITHUB_ENV"
-      - name: Build the exact backend and bundled tools
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/po-1343-source-package"
+          payload="$RUNNER_TEMP/po-1343-original-payload"
+          test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
+          printf '%s\n' "$BACKEND_SHA" "$FRONTEND_SHA" | cmp - "$source_dir/source-revisions.txt"
+          (cd "$source_dir" && sha256sum -c SHA256SUMS)
+          shopt -s nullglob
+          originals=("$source_dir"/*.deb)
+          test "${#originals[@]}" -eq 1
+          dpkg-deb -x "${originals[0]}" "$payload"
+          source_resources="$payload/usr/lib/$APP_NAME"
+          source_entry="$payload/usr/share/applications/$APP_NAME.desktop"
+          grep -E '^(Exec|MimeType)=' "$source_entry"
+          grep -qxF "Exec=$APP_BIN" "$source_entry"
+          sed -n 's/^MimeType=//p' "$source_entry" | tr ';' '\n' | grep -qxF "x-scheme-handler/$RETURN_SCHEME"
+
+          install -D -m 0755 "$payload/usr/bin/$APP_BIN" "target/$BUILD_TARGET/release/$APP_BIN"
+          install -d target/release desktop/dist
+          for tool in mcp_server nexus-tools; do
+            install -m 0755 "$source_resources/$tool" "target/release/$tool"
+          done
+          for library in libonnxruntime.so.1 libonnxruntime_providers_shared.so; do
+            cmp "$source_dir/$library" "$source_resources/$library"
+            install -m 0644 "$source_resources/$library" "target/release/$library"
+          done
+          cp -a "$source_resources/dist/." desktop/dist/
+          test -s desktop/dist/index.html
+          cmp "$source_resources/splash.html" desktop/src-tauri/splash.html
+          for license in LICENSE LICENSE-MIT LICENSE-EE; do
+            cmp "$source_resources/licenses/$license" "$license"
+          done
+
+          cat > desktop/src-tauri/tauri.qa.json <<'JSON'
+          {
+            "bundle": {
+              "createUpdaterArtifacts": false,
+              "resources": {
+                "../../target/release/nexus-tools": "nexus-tools",
+                "../../target/release/libonnxruntime.so.1": "libonnxruntime.so.1",
+                "../../target/release/libonnxruntime_providers_shared.so": "libonnxruntime_providers_shared.so"
+              }
+            }
+          }
+          JSON
+      - name: Rebundle the existing binary with Tauri CLI 2.13.0
+        working-directory: desktop/src-tauri
         env:
-          PO_GIT_SHA: ${{ env.BACKEND_SHA }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        shell: bash
         run: |
-          git diff --exit-code "$BACKEND_SHA" HEAD -- . ':(exclude).github/workflows/ci.yml'
-          cargo build --locked --release --target "$BUILD_TARGET" --bin mcp_server --bin orchestrator
-          install -d target/release
-          install -m 0755 "target/$BUILD_TARGET/release/mcp_server" target/release/mcp_server
-          install -m 0755 "$NEXUS_FAKES_DIR/nexus-tools" target/release/nexus-tools
-          cp -L "$ORT_LIB_LOCATION/libonnxruntime.so.1" target/release/libonnxruntime.so.1
-          cp -L "$ORT_LIB_LOCATION/libonnxruntime_providers_shared.so" target/release/libonnxruntime_providers_shared.so
-      - name: Bundle the app for the isolated desktop recipe
-        env:
-          PO_GIT_SHA: ${{ env.BACKEND_SHA }}
+          set -euo pipefail
+          cli=(npx --yes --package "@tauri-apps/cli@$TAURI_CLI_VERSION" tauri)
+          version=$("${cli[@]}" --version)
+          printf '%s\n' "$version"
+          test "$version" = "tauri-cli $TAURI_CLI_VERSION"
+          "${cli[@]}" bundle --target "$BUILD_TARGET" --bundles deb --no-sign --ci --config tauri.qa.json
+      - name: Verify generated desktop entry and unchanged payload
+        shell: bash
         run: |
-          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false,"resources":{"../../target/release/nexus-tools":"nexus-tools","../../target/release/libonnxruntime.so.1":"libonnxruntime.so.1","../../target/release/libonnxruntime_providers_shared.so":"libonnxruntime_providers_shared.so"}}}' > desktop/src-tauri/tauri.qa.json
-          cd desktop/src-tauri
-          npx --yes --package @tauri-apps/cli@2.10.0 tauri build --target "$BUILD_TARGET" --bundles deb --no-sign --ci --config tauri.qa.json -- --locked
-      - name: Stage the package and CLI for the isolated recipe
-        run: |
-          install -d "$RUNNER_TEMP/po-1343-linux"
-          install -m 0644 "target/$BUILD_TARGET/release/bundle/deb/"*.deb "$RUNNER_TEMP/po-1343-linux/"
-          install -m 0755 "target/$BUILD_TARGET/release/orchestrator" "$RUNNER_TEMP/po-1343-linux/orchestrator"
-          install -m 0755 "$NEXUS_FAKES_DIR/fake_claude" "$RUNNER_TEMP/po-1343-linux/fake_claude"
-          install -m 0644 target/release/libonnxruntime.so.1 target/release/libonnxruntime_providers_shared.so "$RUNNER_TEMP/po-1343-linux/"
-          printf '%s\n' "$BACKEND_SHA" "$FRONTEND_SHA" > "$RUNNER_TEMP/po-1343-linux/source-revisions.txt"
-          (cd "$RUNNER_TEMP/po-1343-linux" && sha256sum ./* > SHA256SUMS)
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/po-1343-source-package"
+          original="$RUNNER_TEMP/po-1343-original-payload"
+          repacked="$RUNNER_TEMP/po-1343-repacked-payload"
+          out="$RUNNER_TEMP/po-1343-linux"
+          shopt -s nullglob
+          originals=("$source_dir"/*.deb)
+          packages=("target/$BUILD_TARGET/release/bundle/deb/"*.deb)
+          test "${#originals[@]}" -eq 1
+          test "${#packages[@]}" -eq 1
+          old_package="${originals[0]}"
+          new_package="${packages[0]}"
+          for field in Package Version Architecture; do
+            test "$(dpkg-deb --field "$new_package" "$field")" = "$(dpkg-deb --field "$old_package" "$field")"
+          done
+          dpkg-deb -x "$new_package" "$repacked"
+          entry="$repacked/usr/share/applications/$APP_NAME.desktop"
+          grep -E '^(Exec|MimeType)=' "$entry"
+          grep -qxF "Exec=$APP_BIN %u" "$entry"
+          sed -n 's/^MimeType=//p' "$entry" | tr ';' '\n' | grep -qxF "x-scheme-handler/$RETURN_SCHEME"
+          cmp "$original/usr/bin/$APP_BIN" "$repacked/usr/bin/$APP_BIN"
+          diff -r "$original/usr/lib/$APP_NAME" "$repacked/usr/lib/$APP_NAME"
+
+          install -d "$out"
+          install -m 0644 "$new_package" "$out/$(basename "$old_package")"
+          cp -p "$source_dir/"{orchestrator,fake_claude,libonnxruntime.so.1,libonnxruntime_providers_shared.so,source-revisions.txt} "$out/"
+          for item in orchestrator fake_claude libonnxruntime.so.1 libonnxruntime_providers_shared.so source-revisions.txt; do
+            cmp "$source_dir/$item" "$out/$item"
+          done
+          cp "$entry" "$out/desktop-entry.txt"
+          {
+            printf 'source_run=%s\nbackend_sha=%s\nfrontend_sha=%s\ntauri_cli=%s\n' \
+              "$SOURCE_RUN" "$BACKEND_SHA" "$FRONTEND_SHA" "$TAURI_CLI_VERSION"
+            printf 'source_deb_sha256=%s\n' "$(sha256sum "$old_package" | cut -d ' ' -f 1)"
+            printf 'rebundled_deb_sha256=%s\n' "$(sha256sum "$new_package" | cut -d ' ' -f 1)"
+            printf 'desktop_binary_sha256=%s\n' "$(sha256sum "$repacked/usr/bin/$APP_BIN" | cut -d ' ' -f 1)"
+            printf 'frontend_index_sha256=%s\n' "$(sha256sum "$repacked/usr/lib/$APP_NAME/dist/index.html" | cut -d ' ' -f 1)"
+            grep -E '^(Exec|MimeType)=' "$entry"
+          } | tee "$out/rebundle-provenance.txt"
+          (cd "$out" && sha256sum ./* > SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:
           name: po-1343-linux-package-${{ env.BACKEND_SHA }}
