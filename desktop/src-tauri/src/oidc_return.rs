@@ -28,6 +28,15 @@ pub const RETURN_SCHEME: &str = "holdings.ffs.project-orchestrator";
 /// The URL carries the authorization code: it is never logged.
 pub const EVENT: &str = "po://oidc-callback";
 
+/// The schemes this build receives on a sign-in return. The web app compares a
+/// provider's `native_scheme` to this list before it takes the system-browser path:
+/// a scheme that is not announced here would never come back, so it must not be used.
+/// Announcing a scheme does not prove the OS registered it (see the platform limits).
+#[tauri::command]
+pub fn oidc_return_schemes() -> Vec<&'static str> {
+    vec![RETURN_SCHEME]
+}
+
 /// Route the deep links of this process to the main window.
 pub fn install(app: &AppHandle) {
     let handle = app.clone();

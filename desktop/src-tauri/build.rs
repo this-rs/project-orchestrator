@@ -25,6 +25,7 @@ const APP_COMMANDS: &[&str] = &[
     "probe_services",
     "test_connection_detailed",
     "open_url",
+    "oidc_return_schemes",
     "pick_directory",
     "restart_app",
     "webview_log",

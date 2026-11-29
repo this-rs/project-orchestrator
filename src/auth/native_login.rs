@@ -134,6 +134,13 @@ impl NativeRedirect {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The custom scheme the desktop must receive for this return (`holdings.ffs…`).
+    pub fn scheme(&self) -> String {
+        Url::parse(&self.0)
+            .map(|u| u.scheme().to_ascii_lowercase())
+            .unwrap_or_default()
+    }
 }
 
 /// A native client profile: a stable id and the redirect URI registered for it.

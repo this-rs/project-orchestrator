@@ -102,6 +102,11 @@ pub struct AuthProviderInfo {
     /// sign in through the system browser without any HTTP listener.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<bool>,
+    /// OIDC only, when `native`: the custom scheme the return arrives on. The desktop
+    /// announces the schemes it receives (`oidc_return_schemes`); a client takes the
+    /// native path only when its scheme is one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_scheme: Option<String>,
     /// OIDC only: the registered redirect is `http(s)`/loopback, so sign-in needs the
     /// explicit HTTP path (reconfigure the provider, or turn HTTP on). Never started
     /// silently.
@@ -222,21 +227,24 @@ pub async fn get_auth_providers(
             name: "Email & Password".to_string(),
             provider_type: "password".to_string(),
             native: None,
+            native_scheme: None,
             needs_http: None,
         });
     }
 
     // OIDC auth (explicit or legacy Google)
     if let Some(oidc) = auth_config.effective_oidc() {
-        let native = crate::auth::native_login::NativeRedirect::parse(
+        let parsed = crate::auth::native_login::NativeRedirect::parse(
             crate::auth::native_login::native_redirect_of(&oidc),
-        )
-        .is_ok();
+        );
+        let native = parsed.is_ok();
+        let native_scheme = parsed.ok().map(|r| r.scheme());
         providers.push(AuthProviderInfo {
             id: "oidc".to_string(),
             name: oidc.provider_name.clone(),
             provider_type: "oidc".to_string(),
             native: Some(native),
+            native_scheme,
             needs_http: Some(!native),
         });
     }
@@ -2776,6 +2784,8 @@ mod tests {
             .unwrap();
         assert_eq!(oidc["native"], true);
         assert_eq!(oidc["needs_http"], false);
+        // The scheme the desktop must receive, so a client can check it is announced.
+        assert_eq!(oidc["native_scheme"], "holdings.ffs.project-orchestrator");
 
         let legacy =
             get_providers_json(native_app("http://localhost:3000/auth/callback").await).await;

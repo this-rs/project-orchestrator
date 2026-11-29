@@ -200,6 +200,14 @@ fn main() {
 
     // Launch Tauri application (splash screen shows immediately)
     let app = tauri::Builder::default()
+        // Must be the first plugin. A second launch (Windows and Linux hand a deep link to
+        // a NEW process) is forwarded to this instance, which takes focus; the sign-in
+        // return then reaches it through the deep-link plugin.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -222,6 +230,7 @@ fn main() {
             net::probe_services,
             net::test_connection_detailed,
             open_url,
+            oidc_return::oidc_return_schemes,
             pick_directory,
             restart_app,
             webview_log,

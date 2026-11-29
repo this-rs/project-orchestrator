@@ -55,6 +55,9 @@ fastembed = { version = "7.3", optional = true }
 tauri-plugin-opener = "2.5.4"
 # Sign-in return on the app's custom scheme (no HTTP listener). See src/oidc_return.rs.
 tauri-plugin-deep-link = "2"
+# Forwards a deep link to the running instance on Windows and Linux (a new process
+# is started for it). Its deep-link feature hands the URL to the deep-link plugin.
+tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-websocket = "2"
 

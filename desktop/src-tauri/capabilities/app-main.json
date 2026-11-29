@@ -28,6 +28,7 @@
     "allow-install-update",
     "allow-enable-modern-window-style",
     "allow-webview-log",
+    "allow-oidc-return-schemes",
     "allow-po-transport",
     "allow-po-request",
     "allow-set-http-exposure",
