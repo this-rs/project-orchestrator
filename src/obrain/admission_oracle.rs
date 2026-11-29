@@ -235,7 +235,22 @@ pub(super) async fn reserver_barreau(
     barreau: Option<Arc<tokio::sync::Barrier>>,
 ) -> Result<Issue> {
     let emp = empreinte(contenu);
-    match reserver_jusqu_au_pending(store, cle.clone(), emp).await? {
+    let lecture = reserver_jusqu_au_pending(store, cle.clone(), emp).await?;
+    suite_apres_pending(store, cle, emp, lecture, effet, barreau).await
+}
+
+/// Suite d'une admission après l'acquittement du `Pending` : porte de durabilité,
+/// effet unique, terminal. Séparée pour que le témoin puisse suspendre une autre
+/// réservation entre l'acquittement et la porte.
+pub(super) async fn suite_apres_pending(
+    store: &ObrainGraphStore,
+    cle: Cle,
+    emp: i64,
+    lecture: Lecture,
+    effet: impl FnOnce() -> bool + Send,
+    barreau: Option<Arc<tokio::sync::Barrier>>,
+) -> Result<Issue> {
+    match lecture {
         Lecture::Existante(t) => Ok(classer(&t, emp)),
         Lecture::Creee { tour, borne } => {
             if let Some(b) = barreau {
@@ -394,6 +409,67 @@ mod tests {
         let lb = b.await.unwrap().unwrap();
         assert!(matches!(lb, Lecture::Creee { .. }));
         verifier_frame(&store, borne_a).unwrap();
+    }
+
+    /// Mutant A, de bout en bout : A est acquittée, puis B écrit sa frame et s'arrête
+    /// avant son fsync. A doit passer la porte et dispatcher EXACTEMENT une fois. Un
+    /// contrôle à la fin globale du WAL la refuserait : le compteur d'effets reste à 0.
+    /// La libération de B est envoyée par l'effet de A, ou après son retour si A
+    /// n'a pas dispatché : aucun blocage possible dans l'un ou l'autre cas.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn la_frame_b_non_fsyncee_laisse_a_dispatcher_exactement_une_fois() {
+        let (_dir, chemin, store) = base_persistante();
+        let store = Arc::new(store);
+        let emp_a = empreinte("a");
+        let lecture_a = reserver_jusqu_au_pending(&store, cle("u1", "s1", "kA"), emp_a)
+            .await
+            .unwrap();
+        let (arrivee_tx, arrivee_rx) = tokio::sync::oneshot::channel();
+        let (reprise_tx, reprise_rx) = std::sync::mpsc::channel::<()>();
+        *store.interne.pause_durabilite.lock().unwrap() = Some((arrivee_tx, reprise_rx));
+        let s2 = store.clone();
+        let b = tokio::spawn(async move {
+            reserver_jusqu_au_pending(&s2, cle("u1", "s1", "kB"), empreinte("b")).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrivee_rx)
+            .await
+            .expect("B atteint son fsync")
+            .expect("signal d'arrivée");
+        let durable = durable_octets(&store).unwrap();
+        let fin = taille_wal(&chemin).unwrap();
+        assert!(
+            durable < fin,
+            "précondition : la frame de B est écrite, non fsyncée"
+        );
+
+        let effets = Arc::new(AtomicUsize::new(0));
+        let libere = reprise_tx.clone();
+        let compteur = effets.clone();
+        let ra = suite_apres_pending(
+            &store,
+            cle("u1", "s1", "kA"),
+            emp_a,
+            lecture_a,
+            move || {
+                compteur.fetch_add(1, Ordering::SeqCst);
+                let _ = libere.send(());
+                true
+            },
+            None,
+        )
+        .await;
+        // Libère B dans le cas où A n'a pas dispatché (mutant : refus avant l'effet).
+        let _ = reprise_tx.send(());
+        let lb = b.await.unwrap().unwrap();
+        assert!(matches!(lb, Lecture::Creee { .. }));
+        // Compteur exact d'abord : un refus à tort donne « dispatch attendu 1, obtenu 0 ».
+        assert_eq!(
+            effets.load(Ordering::SeqCst),
+            1,
+            "dispatch attendu 1 pour A, obtenu {} (résultat : {ra:?})",
+            effets.load(Ordering::SeqCst)
+        );
+        assert!(ra.is_ok(), "A doit être admissible : {ra:?}");
     }
 
     /// Interruption réelle : l'enfant acquitte, dispatche (trace durable), atteint le
@@ -565,8 +641,12 @@ mod tests {
             true
         })
         .await;
-        assert!(res.is_err(), "frame non durable : aucun effet ({res:?})");
-        assert_eq!(effets, 0, "barrière de durabilité absente ou contournée");
+        // Compteur d'abord : sans barrière, l'effet part (effets = 1) et le résultat est Ok.
+        assert_eq!(
+            effets, 0,
+            "barrière de durabilité absente : effet exécuté {effets} fois (résultat : {res:?})"
+        );
+        assert!(res.is_err(), "frame non durable : refus attendu ({res:?})");
     }
 
     #[tokio::test]
