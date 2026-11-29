@@ -143,11 +143,25 @@ impl ChannelAuthority {
             return None;
         }
         let binding = agent_session_binding(&claims)?;
-        // Minted by the engine for this session, from the claims it just verified.
-        let vault =
-            generate_vault_token(&claims, &binding.session_id, secret, self.vault_ttl_secs).ok();
+        // The effective profile, exactly as the HTTP middleware computes it: a third
+        // party's `full` is what trust grants (H6), so out of trust since the token was
+        // minted it is restricted again. Decided BEFORE any vault access.
+        let mut profile = ToolProfile::from_name(binding.tool_profile.as_deref());
+        if binding.third_party
+            && profile == ToolProfile::Full
+            && agent_tokens::is_out_of_trust(&binding.session_id)
+        {
+            profile = ToolProfile::Restricted;
+        }
+        // Vault only for a profile that holds the `vault` tool, minted by the engine for
+        // this session from the claims it just verified (never taken from the peer).
+        let vault = if profile.allows_tool("vault") {
+            generate_vault_token(&claims, &binding.session_id, secret, self.vault_ttl_secs).ok()
+        } else {
+            None
+        };
         Some(ChannelCaps {
-            tool_profile: ToolProfile::from_name(binding.tool_profile.as_deref()),
+            tool_profile: profile,
             session_id: Some(binding.session_id),
             auth_token: Some(token.to_string()),
             vault_token: vault,
@@ -205,11 +219,20 @@ mod tests {
 
     /// A live signed session token, as the chat manager mints it.
     fn session_token(session: &str, profile: Option<&str>, secret: &str) -> String {
+        session_token_of(session, profile, secret, false)
+    }
+
+    fn session_token_of(
+        session: &str,
+        profile: Option<&str>,
+        secret: &str,
+        third_party: bool,
+    ) -> String {
         let binding = AgentSessionBinding {
             session_id: session.to_string(),
             ceiling: Some("default".to_string()),
             tool_profile: profile.map(str::to_string),
-            third_party: false,
+            third_party,
         };
         let (token, jti) =
             generate_session_token(&account(), Some(&binding), secret, 3600).unwrap();
@@ -297,15 +320,44 @@ mod tests {
         assert_eq!(caps.tool_profile, ToolProfile::ReadOnly);
         // The bearer the engine presents is the very token it verified.
         assert_eq!(caps.auth_token.as_deref(), Some(token.as_str()));
-        // The vault token is minted by the engine, bound to the same session.
-        let vault = caps.vault_token.expect("engine-minted vault token");
-        let claims = decode_jwt(&vault, SECRET).unwrap();
-        assert_eq!(vault_token_session(&claims), Some("caps-on-a"));
+        // A read-only profile holds no `vault` tool: no vault token.
+        assert!(caps.vault_token.is_none());
         // The validator the channel calls gives the same answer.
         let validate = authority.validator();
         assert_eq!(
             validate(&token).map(|c| c.tool_profile),
             Some(ToolProfile::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn auth_on_full_session_gets_an_engine_minted_vault_token_for_itself() {
+        let authority = on();
+        let token = session_token("caps-on-v", None, SECRET);
+        let caps = authority.authenticate(&token).unwrap();
+        let vault = caps.vault_token.expect("engine-minted vault token");
+        let claims = decode_jwt(&vault, SECRET).unwrap();
+        assert_eq!(vault_token_session(&claims), Some("caps-on-v"));
+    }
+
+    #[test]
+    fn auth_on_third_party_out_of_trust_is_restricted_and_loses_the_vault() {
+        let authority = on();
+        let token = session_token_of("caps-on-t", None, SECRET, true);
+        let trusted = authority.authenticate(&token).unwrap();
+        assert_eq!(trusted.tool_profile, ToolProfile::Full);
+        assert!(trusted.vault_token.is_some());
+        // Leaves trust: same token, narrower caps, no vault — what the protocol must
+        // notice on its next message (close or rebuild the connection's transport).
+        agent_tokens::set_out_of_trust("caps-on-t", true);
+        let out = authority.authenticate(&token).unwrap();
+        assert_eq!(out.tool_profile, ToolProfile::Restricted);
+        assert!(out.vault_token.is_none());
+        // Back in trust: full again.
+        agent_tokens::set_out_of_trust("caps-on-t", false);
+        assert_eq!(
+            authority.authenticate(&token).unwrap().tool_profile,
+            ToolProfile::Full
         );
     }
 
