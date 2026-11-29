@@ -136,7 +136,7 @@ class Settings:
             return True
         return self.find(matches)
 
-    def press(self, label, *, prefix=False, role=None):
+    def press(self, label, *, prefix=False, role=None, pointer=False):
         try:
             node = wait_for(label, lambda: self.widget(label, action=True, prefix=prefix, role=role))
         except RuntimeError:
@@ -145,6 +145,12 @@ class Settings:
         component = node.get_component_iface()
         if component and not self.has_state(node, self.atspi.StateType.SHOWING):
             component.scroll_to(self.atspi.ScrollType.ANYWHERE)
+        if pointer and component:
+            point = component.get_extents(self.atspi.CoordType.SCREEN)
+            if point.width > 0 and point.height > 0:
+                subprocess.run(["xdotool", "mousemove", str(point.x + point.width // 2),
+                                str(point.y + point.height // 2), "click", "1"], check=True, timeout=4)
+                return
         actions = node.get_action_iface()
         if not actions.do_action(0):
             raise RuntimeError(f"Accessibility action refused for {label}")
@@ -255,20 +261,20 @@ class Settings:
 
         try:
             action, field = wait_for("workspace or first workspace form", entry, seconds=85)
+            if action == "select":
+                self.press(field, role=role.LINK, pointer=True)
+                action, field = wait_for("workspace selector", selector)
+            if action == "show-form":
+                self.press(create, role=role.PUSH_BUTTON)
+                field = wait_for("workspace name", lambda: self.field("Workspace name"))
+                action = "create"
+            if action == "create":
+                self.replace_text(field, "PO 1343 Desktop QA")
+                self.press("Create workspace")
+            wait_for(TOGGLE_CHAT, lambda: self.widget(TOGGLE_CHAT, action=True))
         except RuntimeError:
             self.report_visible_controls()
             raise
-        if action == "select":
-            self.press(field, role=role.LINK)
-            action, field = wait_for("workspace selector", selector)
-        if action == "show-form":
-            self.press(create, role=role.PUSH_BUTTON)
-            field = wait_for("workspace name", lambda: self.field("Workspace name"))
-            action = "create"
-        if action == "create":
-            self.replace_text(field, "PO 1343 Desktop QA")
-            self.press("Create workspace")
-        wait_for(TOGGLE_CHAT, lambda: self.widget(TOGGLE_CHAT, action=True))
         print("Workspace: ready through the app UI", flush=True)
 
     def first_chat(self, capture):
@@ -359,9 +365,8 @@ def main():
         wait_for(f"app-owned LISTEN set {sorted(expected)}", observed)
 
     listeners(set())
-    if not args.settings_open:
-        settings.workspace()
     if verify_chat and args.chat_at == "startup":
+        settings.workspace()
         settings.first_chat(args.chat_stdin)
         listeners(set())
     settings.open(args.account, args.settings_open)
