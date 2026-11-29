@@ -119,8 +119,9 @@ async fn not_found_in_this_subtree() -> impl axum::response::IntoResponse {
 /// (sans données). Aucune route d'écriture, aucune route d'entité métier.
 #[cfg(feature = "this-mount")]
 pub fn build_this_subtree() -> Result<Router, String> {
-    this_rs::ServerBuilder::new()
-        .with_link_service(this_rs::InMemoryLinkService::new())
+    use this::prelude::{InMemoryLinkService, ServerBuilder};
+    ServerBuilder::new()
+        .with_link_service(InMemoryLinkService::new())
         .build()
         .map(|router| router.fallback(not_found_in_this_subtree))
         .map_err(|e| format!("this-rs: ServerBuilder::build a échoué : {e}"))
