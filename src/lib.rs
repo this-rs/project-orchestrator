@@ -1621,6 +1621,109 @@ fn report_canonical_path_repair(result: Result<(usize, usize)>) {
     }
 }
 
+/// Name prefix of the per-instance directory that holds a private channel socket.
+#[cfg(unix)]
+const CHANNEL_DIR_PREFIX: &str = "po-mcp-";
+
+/// `sockaddr_un.sun_path` holds 104 bytes on macOS (108 on Linux), terminator included.
+/// A longer path is refused: the OS would truncate it or fail with a message that does
+/// not name the cause.
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize = 100;
+
+/// Removes an instance's channel directory — the socket with it — when dropped.
+#[cfg(unix)]
+struct ChannelDirGuard(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for ChannelDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether no process has this pid (`kill(pid, 0)` answers `ESRCH`).
+#[cfg(unix)]
+fn pid_is_gone(pid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing; it only reports whether the process exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Remove the channel directories that belong to this user and to a process that is
+/// gone (a crash or a kill -9 skips [`ChannelDirGuard`]). Never touches a live one.
+#[cfg(unix)]
+fn sweep_stale_channel_dirs(base: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    // SAFETY: getuid has no failure mode and touches no memory.
+    let me = unsafe { libc::getuid() };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(CHANNEL_DIR_PREFIX))
+        else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<i32>().ok()) else {
+            continue;
+        };
+        let owned = entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == me);
+        if owned && pid_is_gone(pid) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Desktop without an HTTP listener: bind the private MCP channel in a directory of its
+/// own — `po-mcp-<pid>-<random>` under the user's runtime (or temp) directory, `0700`,
+/// unique per instance — so two engines never unlink each other's socket. The guard
+/// removes it with the channel. `None` (logged, directory removed) when it cannot be
+/// bound: the chats of this engine then get no MCP access, and nothing falls back to HTTP.
+/// `jwt_secret` is `Some` exactly when auth is ON.
+#[cfg(unix)]
+fn bind_private_channel(
+    jwt_secret: Option<String>,
+) -> Option<(
+    Arc<mcp::channel_caps::ChannelCaps>,
+    tokio::net::UnixListener,
+    ChannelDirGuard,
+)> {
+    let base = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    sweep_stale_channel_dirs(&base);
+    let dir = base.join(format!(
+        "{CHANNEL_DIR_PREFIX}{}-{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    // Built before anything is created in `dir`: a failure below still cleans up.
+    let guard = ChannelDirGuard(dir.clone());
+    let bound = mcp::channel::prepare_endpoint(&dir).and_then(|sock| {
+        if sock.as_os_str().len() > MAX_SOCKET_PATH {
+            anyhow::bail!(
+                "socket path is {} bytes, over the {MAX_SOCKET_PATH} the OS accepts: {}",
+                sock.as_os_str().len(),
+                sock.display()
+            );
+        }
+        mcp::channel::bind(&sock).map(|listener| (sock, listener))
+    });
+    match bound {
+        Ok((sock, listener)) => Some((
+            Arc::new(mcp::channel_caps::ChannelCaps::new(sock, jwt_secret)),
+            listener,
+            guard,
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "private MCP channel not bound; chats get no MCP access (no HTTP fallback)");
+            None
+        }
+    }
+}
+
 /// The engine's router, published to an in-process client (the desktop app).
 ///
 /// It is the very router the HTTP listener serves: same state, same handlers,
@@ -2207,6 +2310,17 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             )));
     api::routing_handlers::set_routing_store(Some(cognitive_store.clone()));
 
+    // Desktop (in-process client, no HTTP listener): the engine is "native". Its private
+    // MCP channel is bound here, before the chat manager that is told about it, and
+    // served once the router exists (below). Never a listener, never an HTTP fallback.
+    let native_desktop = options.listen.is_none() && options.publish.is_some();
+    #[cfg(unix)]
+    let private_channel = if native_desktop {
+        bind_private_channel(config.auth_config.as_ref().map(|a| a.jwt_secret.clone()))
+    } else {
+        None
+    };
+
     // Create chat manager (optional — requires Claude CLI)
     boot.start("chat");
     let chat_manager = {
@@ -2290,6 +2404,15 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         .with_vault(vault.clone())
         // A default chat goes to Claude Code only when its CLI is on this machine (B2).
         .detecting_claude_cli();
+        // Native desktop: an explicit state, whether or not the channel bound. Its
+        // children get the channel or nothing, never the HTTP loopback.
+        if native_desktop {
+            #[cfg(unix)]
+            let channel = private_channel.as_ref().map(|(caps, _, _)| caps.clone());
+            #[cfg(not(unix))]
+            let channel = None;
+            cm = cm.with_native_mcp(channel);
+        }
         // Hybrid knowledge retrieval: the same embedder the note and plan managers
         // already use feeds the dense channel of the chat's knowledge injection, so
         // a question with no keyword in common with a note still reaches it. Without
@@ -3060,6 +3183,22 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // only stages the new binary on disk for standalone deployments — the
     // running process is never restarted automatically.
     let _ = update::service::start_global(config.chat_auto_update_app == Some(true));
+
+    // Desktop: serve the private MCP channel over this engine's router. Its handshake is
+    // the session's signed token with auth ON, a minted token with auth OFF; both are
+    // checked by the same `ChannelCaps`. No socket on the network.
+    #[cfg(unix)]
+    if let Some((caps, listener, guard)) = private_channel {
+        let server = mcp::channel::ChannelServer::new(app.clone(), caps.validator());
+        tokio::spawn(async move {
+            // Dropped when the channel ends (or the runtime stops): the socket and the
+            // directory of this instance go with it.
+            let _guard = guard;
+            if let Err(e) = server.serve(listener).await {
+                tracing::error!(error = %e, "private MCP channel stopped");
+            }
+        });
+    }
 
     // The engine is ready: hand its router to the in-process client, if any.
     //
@@ -4777,6 +4916,60 @@ mod engine_exposure_tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_instance_binds_a_private_directory_of_its_own_and_the_guard_removes_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (caps_a, _listener_a, guard_a) = bind_private_channel(None).expect("first bind");
+        let (caps_b, _listener_b, guard_b) = bind_private_channel(None).expect("second bind");
+        assert_ne!(caps_a.endpoint(), caps_b.endpoint());
+        let dir_a = caps_a.endpoint().parent().unwrap().to_path_buf();
+        let dir_b = caps_b.endpoint().parent().unwrap().to_path_buf();
+        assert_ne!(dir_a, dir_b);
+        let mode = std::fs::metadata(&dir_a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "only its owner enters the directory");
+        // The second bind did not unlink the first instance's socket.
+        assert!(caps_a.endpoint().exists() && caps_b.endpoint().exists());
+        drop(guard_a);
+        assert!(
+            !dir_a.exists(),
+            "the guard removes the socket and its directory"
+        );
+        assert!(
+            caps_b.endpoint().exists(),
+            "the other instance keeps its own"
+        );
+        drop(guard_b);
+        assert!(!dir_b.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_removes_a_dead_instances_directory_and_keeps_the_live_and_foreign_ones() {
+        let base = tempfile::tempdir().unwrap();
+        let live = base.path().join(format!(
+            "{CHANNEL_DIR_PREFIX}{}-aaaaaaaa",
+            std::process::id()
+        ));
+        let dead = base
+            .path()
+            .join(format!("{CHANNEL_DIR_PREFIX}2147483646-bbbbbbbb"));
+        let foreign = base.path().join("not-ours-2147483646-cccccccc");
+        for dir in [&live, &dead, &foreign] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        sweep_stale_channel_dirs(base.path());
+        assert!(
+            live.exists(),
+            "a live instance's directory is never touched"
+        );
+        assert!(!dead.exists(), "a dead instance's directory is swept");
+        assert!(
+            foreign.exists(),
+            "only directories of this naming are candidates"
+        );
     }
 
     #[tokio::test]

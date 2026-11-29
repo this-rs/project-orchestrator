@@ -6,6 +6,7 @@
 use crate::neo4j::traits::*;
 
 pub mod channel;
+pub mod channel_caps;
 pub mod formatter;
 pub mod handlers;
 pub mod http_client;
