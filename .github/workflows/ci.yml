@@ -11,18 +11,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     env:
-      FRONTEND_SHA: 77aea47bf62a98fc4e9edd253688f3e6cfbf124d
-      BACKEND_SHA: bd84373c90400357ffedcf3a27595c81f5b66b24
+      FRONTEND_SHA: 92e025d59084aa9e612531a3dbd41412861ccbcc
+      BACKEND_SHA: 91456654d82deb0c815d0bec135c226abedfa2c8
       BUILD_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
           repository: this-rs/project-orchestrator-frontend
-          ref: 77aea47bf62a98fc4e9edd253688f3e6cfbf124d
+          ref: 92e025d59084aa9e612531a3dbd41412861ccbcc
           path: qa-frontend
           persist-credentials: false
       - uses: actions/setup-node@v7
@@ -42,6 +42,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev pkg-config patchelf xdg-utils desktop-file-utils
+      - uses: ./.github/actions/nexus-fakes
       - name: Build the exact frontend
         working-directory: qa-frontend
         run: |
@@ -65,8 +66,7 @@ jobs:
           cargo build --locked --release --target "$BUILD_TARGET" --bin mcp_server --bin orchestrator
           install -d target/release
           install -m 0755 "target/$BUILD_TARGET/release/mcp_server" target/release/mcp_server
-          scripts/build-nexus-tools.sh "$RUNNER_TEMP/nexus-tools" --target "$BUILD_TARGET" --target-dir target/nexus-tools
-          install -m 0755 "$RUNNER_TEMP/nexus-tools/bin/nexus-tools" target/release/nexus-tools
+          install -m 0755 "$NEXUS_FAKES_DIR/nexus-tools" target/release/nexus-tools
           cp -L "$ORT_LIB_LOCATION/libonnxruntime.so.1" target/release/libonnxruntime.so.1
           cp -L "$ORT_LIB_LOCATION/libonnxruntime_providers_shared.so" target/release/libonnxruntime_providers_shared.so
       - name: Bundle the app for the isolated desktop recipe
@@ -81,7 +81,9 @@ jobs:
           install -d "$RUNNER_TEMP/po-1343-linux"
           install -m 0644 "target/$BUILD_TARGET/release/bundle/deb/"*.deb "$RUNNER_TEMP/po-1343-linux/"
           install -m 0755 "target/$BUILD_TARGET/release/orchestrator" "$RUNNER_TEMP/po-1343-linux/orchestrator"
+          install -m 0755 "$NEXUS_FAKES_DIR/fake_claude" "$RUNNER_TEMP/po-1343-linux/fake_claude"
           install -m 0644 target/release/libonnxruntime.so.1 target/release/libonnxruntime_providers_shared.so "$RUNNER_TEMP/po-1343-linux/"
+          printf '%s\n' "$BACKEND_SHA" "$FRONTEND_SHA" > "$RUNNER_TEMP/po-1343-linux/source-revisions.txt"
           (cd "$RUNNER_TEMP/po-1343-linux" && sha256sum ./* > SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:
