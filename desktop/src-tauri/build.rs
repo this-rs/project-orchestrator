@@ -16,6 +16,7 @@ const APP_COMMANDS: &[&str] = &[
     "get_server_port",
     "po_transport",
     "po_request",
+    "po_save_original",
     "set_http_exposure",
     "po_ws_open",
     "po_ws_send",

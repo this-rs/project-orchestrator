@@ -28,7 +28,7 @@
 //! is on, must not reach the native transport. Each command checks the origin
 //! again, in case a capability is widened by mistake.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use project_orchestrator::inprocess::{self, CookieJar, InProcessRequest, InProcessResponse};
@@ -39,6 +39,8 @@ use tokio::sync::watch;
 
 /// How long a request waits for an engine that is still starting.
 const ENGINE_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound the first frontend probe when the splash has proceeded before startup.
+const TRANSPORT_READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The HTTP exposure of the desktop app, as configured and as applied.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -65,12 +67,18 @@ impl From<ExposureState> for HttpExposure {
     }
 }
 
+#[derive(Clone)]
+enum EngineState {
+    Starting,
+    Ready(EngineRouter),
+    Failed(String),
+}
+
 /// State shared by the startup thread and the commands.
 pub struct EngineLink {
-    publish: watch::Sender<Option<EngineRouter>>,
+    engine: watch::Sender<EngineState>,
     jar: Mutex<CookieJar>,
     http: RwLock<HttpExposure>,
-    failure: RwLock<Option<String>>,
     /// Held across the whole of an exposure change: the write of `config.yaml`
     /// and the transition of the listener are one transaction. Without it two
     /// commands can write the file in one order and take the listener in the
@@ -87,17 +95,11 @@ impl Default for EngineLink {
 impl EngineLink {
     pub fn new() -> Self {
         Self {
-            publish: watch::channel(None).0,
+            engine: watch::channel(EngineState::Starting).0,
             jar: Mutex::default(),
             http: RwLock::default(),
-            failure: RwLock::default(),
             exposure: tokio::sync::Mutex::new(()),
         }
-    }
-
-    /// The sender the engine publishes its router on.
-    pub fn publisher(&self) -> watch::Sender<Option<EngineRouter>> {
-        self.publish.clone()
     }
 
     pub fn set_http(&self, http: HttpExposure) {
@@ -106,25 +108,11 @@ impl EngineLink {
 
     /// The engine stopped (or never started): requests now fail with this.
     pub fn fail(&self, error: String) {
-        *self.failure.write().unwrap_or_else(|p| p.into_inner()) = Some(error);
+        self.engine.send_replace(EngineState::Failed(error));
     }
 
     pub fn is_published(&self) -> bool {
-        self.publish.borrow().is_some()
-    }
-
-    /// Tells when the engine publishes its router.
-    ///
-    /// Publication is independent of the splash screen: the splash may proceed
-    /// or time out before the engine is up, so nothing that matters may live in
-    /// that loop.
-    pub fn subscribe_published(&self) -> watch::Receiver<Option<EngineRouter>> {
-        self.publish.subscribe()
-    }
-
-    /// The router, once the engine published it.
-    pub fn published_router(&self) -> Option<EngineRouter> {
-        self.publish.borrow().as_ref().cloned()
+        matches!(&*self.engine.borrow(), EngineState::Ready(_))
     }
 
     /// The host's own session cookie, for a native WebSocket upgrade.
@@ -135,31 +123,8 @@ impl EngineLink {
         self.jar.lock().unwrap_or_else(|p| p.into_inner()).header()
     }
 
-    fn failure(&self) -> Option<String> {
-        self.failure
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    /// The engine's control of its HTTP listener, once the engine published.
-    fn control(&self) -> Option<Arc<ListenerControl>> {
-        self.publish
-            .borrow()
-            .as_ref()
-            .and_then(|router| router.control.clone())
-    }
-
-    /// The HTTP exposure as it actually is.
-    ///
-    /// The engine owns the listener, so its control is the source of truth as
-    /// soon as the engine is published; the mirror kept in this link covers the
-    /// window before that, where nothing can listen anyway.
-    pub fn http_state(&self) -> HttpExposure {
-        match self.control() {
-            Some(control) => HttpExposure::from(control.state()),
-            None => self.http.read().unwrap_or_else(|p| p.into_inner()).clone(),
-        }
+    fn http_state(&self) -> HttpExposure {
+        self.http.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Persist an exposure setting and apply it, as one transaction.
@@ -176,18 +141,27 @@ impl EngineLink {
         section
             .persist(yaml_path)
             .map_err(|e| IpcError::Config(e.to_string()))?;
-        Ok(self.apply_locked(section).await)
+        let control = match &*self.engine.borrow() {
+            EngineState::Ready(router) => router.control.clone(),
+            _ => None,
+        };
+        Ok(self.apply_locked(control.as_deref(), section).await)
     }
 
-    /// Apply whatever `config.yaml` says right now.
+    /// Apply the persisted exposure, then publish the engine to the window.
     ///
-    /// The file is re-read on purpose. The copy the startup thread loaded exists
-    /// only until the engine publishes; once a command has persisted a new
-    /// setting, applying the startup copy would undo the person's last choice.
-    pub async fn apply_persisted_exposure(&self, yaml_path: &std::path::Path) -> HttpExposure {
+    /// Reread under the same lock as settings writes, so an early change wins
+    /// and the first ready snapshot reflects the listener's actual state.
+    pub async fn publish_engine(
+        &self,
+        router: EngineRouter,
+        yaml_path: &std::path::Path,
+    ) -> HttpExposure {
         let _transaction = self.exposure.lock().await;
         let section = read_desktop_section(yaml_path);
-        self.apply_locked(&section).await
+        let exposure = self.apply_locked(router.control.as_deref(), &section).await;
+        self.engine.send_replace(EngineState::Ready(router));
+        exposure
     }
 
     /// Apply one exposure setting. Callers hold the transaction lock.
@@ -195,9 +169,13 @@ impl EngineLink {
     /// Never fails the caller: a setting that cannot be applied is an exposure
     /// error and it is carried by the returned state. The engine keeps serving
     /// this window either way.
-    async fn apply_locked(&self, section: &DesktopYamlConfig) -> HttpExposure {
-        let Some(control) = self.control() else {
-            let mut pending = self.http.read().unwrap_or_else(|p| p.into_inner()).clone();
+    async fn apply_locked(
+        &self,
+        control: Option<&ListenerControl>,
+        section: &DesktopYamlConfig,
+    ) -> HttpExposure {
+        let Some(control) = control else {
+            let mut pending = self.http_state();
             pending.enabled = section.http_enabled;
             pending.bind_addr = section.http_bind_addr.trim().to_string();
             pending.listening = false;
@@ -217,34 +195,30 @@ impl EngineLink {
         exposure
     }
 
-    fn transport(&self) -> TransportInfo {
-        let engine = match (self.failure(), self.publish.borrow().as_ref()) {
-            (Some(_), _) => "failed",
-            (None, Some(r)) if r.setup_only => "setup",
-            (None, Some(_)) => "ready",
-            (None, None) => "starting",
+    async fn transport(&self, timeout: Duration) -> TransportInfo {
+        let (engine, engine_error) = match self.await_engine(timeout).await {
+            EngineState::Starting => ("starting", None),
+            EngineState::Ready(router) if router.setup_only => ("setup", None),
+            EngineState::Ready(_) => ("ready", None),
+            EngineState::Failed(error) => ("failed", Some(error)),
         };
         TransportInfo {
             transport: "ipc",
             engine,
-            engine_error: self.failure(),
+            engine_error,
             http: self.http_state(),
         }
     }
 
-    async fn router(&self, timeout: Duration) -> Result<EngineRouter, IpcError> {
-        if let Some(error) = self.failure() {
-            return Err(IpcError::EngineFailed(error));
-        }
-        let mut rx = self.publish.subscribe();
-        let outcome = tokio::time::timeout(timeout, rx.wait_for(Option::is_some)).await;
-        match outcome {
-            Ok(Ok(router)) => Ok(router.as_ref().expect("waited for Some").clone()),
-            _ => Err(match self.failure() {
-                Some(error) => IpcError::EngineFailed(error),
-                None => IpcError::EngineNotReady,
-            }),
-        }
+    async fn await_engine(&self, timeout: Duration) -> EngineState {
+        let mut rx = self.engine.subscribe();
+        let _ = tokio::time::timeout(
+            timeout,
+            rx.wait_for(|state| !matches!(state, EngineState::Starting)),
+        )
+        .await;
+        let state = rx.borrow().clone();
+        state
     }
 
     /// Exchange one request with the engine (no origin check: the commands do it).
@@ -253,7 +227,11 @@ impl EngineLink {
         request: InProcessRequest,
         timeout: Duration,
     ) -> Result<InProcessResponse, IpcError> {
-        let engine = self.router(timeout).await?;
+        let engine = match self.await_engine(timeout).await {
+            EngineState::Ready(router) => router,
+            EngineState::Starting => return Err(IpcError::EngineNotReady),
+            EngineState::Failed(error) => return Err(IpcError::EngineFailed(error)),
+        };
         inprocess::dispatch(engine.router, &self.jar, request)
             .await
             .map_err(IpcError::from)
@@ -318,11 +296,12 @@ fn read_desktop_section(yaml_path: &std::path::Path) -> DesktopYamlConfig {
 ///
 /// `tauri://localhost` on macOS and Linux, `http(s)://tauri.localhost` on Windows.
 pub fn is_local_app_origin(url: &url::Url) -> bool {
-    match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" => url.host_str() == Some("tauri.localhost"),
-        _ => false,
-    }
+    url.port().is_none()
+        && match url.scheme() {
+            "tauri" => url.host_str() == Some("localhost"),
+            "http" | "https" => url.host_str() == Some("tauri.localhost"),
+            _ => false,
+        }
 }
 
 pub(crate) fn check_origin(webview: &tauri::Webview) -> Result<(), IpcError> {
@@ -338,12 +317,12 @@ pub(crate) fn check_origin(webview: &tauri::Webview) -> Result<(), IpcError> {
 
 /// Tauri command: the transport the window must use, and the HTTP exposure.
 #[tauri::command]
-pub fn po_transport(
+pub async fn po_transport(
     webview: tauri::Webview,
     link: tauri::State<'_, EngineLink>,
 ) -> Result<TransportInfo, IpcError> {
     check_origin(&webview)?;
-    Ok(link.transport())
+    Ok(link.transport(TRANSPORT_READY_TIMEOUT).await)
 }
 
 /// Tauri command: one request to the engine, without a socket.
@@ -401,6 +380,7 @@ mod tests {
             "https://accounts.google.com/o/oauth2",
             "tauri://evil.example/",
             "http://tauri.localhost.evil.example/",
+            "https://tauri.localhost:6600/",
         ] {
             assert!(!is_local_app_origin(&refused.parse().unwrap()), "{refused}");
         }
@@ -409,11 +389,11 @@ mod tests {
     #[tokio::test]
     async fn a_request_waits_for_the_engine_then_reaches_its_router() {
         let link = EngineLink::new();
-        assert_eq!(link.transport().engine, "starting");
-        let publisher = link.publisher();
+        assert_eq!(link.transport(Duration::ZERO).await.engine, "starting");
+        let publisher = link.engine.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            publisher.send_replace(Some(EngineRouter::setup_only()));
+            publisher.send_replace(EngineState::Ready(EngineRouter::setup_only()));
         });
         let resp = link
             .request(
@@ -427,7 +407,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status, 200);
-        assert_eq!(link.transport().engine, "setup");
+        assert_eq!(link.transport(Duration::ZERO).await.engine, "setup");
     }
 
     #[tokio::test]
@@ -444,6 +424,9 @@ mod tests {
                 .unwrap_err(),
             IpcError::EngineNotReady
         );
+        let probe = link.transport(Duration::from_secs(60));
+        tokio::pin!(probe);
+        assert!(futures_util::poll!(&mut probe).is_pending());
         link.fail("locked".into());
         assert_eq!(
             link.request(req, Duration::from_millis(30))
@@ -451,7 +434,11 @@ mod tests {
                 .unwrap_err(),
             IpcError::EngineFailed("locked".into())
         );
-        assert_eq!(link.transport().engine, "failed");
+        let result = tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .expect("the pending probe wakes on failure");
+        assert_eq!(result.engine, "failed");
+        assert_eq!(result.engine_error.as_deref(), Some("locked"));
         let json = serde_json::to_value(IpcError::EngineFailed("x".into())).unwrap();
         assert_eq!(
             json,
@@ -480,19 +467,15 @@ mod tests {
         path
     }
 
-    /// Publish a real control over a real router, as the engine does.
-    fn publish_control(link: &EngineLink, port: u16) -> Arc<ListenerControl> {
-        let control = ListenerControl::with_grace(
-            EngineRouter::setup_only().router,
+    fn engine_with_control(port: u16) -> EngineRouter {
+        let mut engine = EngineRouter::setup_only();
+        engine.setup_only = false;
+        engine.control = Some(ListenerControl::with_grace(
+            engine.router.clone(),
             port,
             Duration::from_millis(200),
-        );
-        link.publisher().send_replace(Some(EngineRouter {
-            router: EngineRouter::setup_only().router,
-            setup_only: false,
-            control: Some(control.clone()),
-        }));
-        control
+        ));
+        engine
     }
 
     fn on_disk(path: &std::path::Path) -> DesktopYamlConfig {
@@ -503,6 +486,44 @@ mod tests {
         .desktop
     }
 
+    #[tokio::test]
+    async fn the_first_ready_probe_includes_the_persisted_listener() {
+        let path = temp_config(
+            "first-probe",
+            "desktop:\n  http_enabled: true\n  http_bind_addr: 127.0.0.1\n",
+        );
+        let link = EngineLink::new();
+        let port = free_port();
+        let router = engine_with_control(port);
+        let control = router.control.clone().unwrap();
+
+        let transaction = link.exposure.lock().await;
+        let startup = link.publish_engine(router, &path);
+        tokio::pin!(startup);
+        assert!(futures_util::poll!(&mut startup).is_pending());
+        let probe = link.transport(Duration::from_secs(5));
+        tokio::pin!(probe);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        assert_eq!(link.transport(Duration::ZERO).await.engine, "starting");
+        drop(transaction);
+
+        let (applied, info) = tokio::join!(startup, probe);
+        assert_eq!(info.engine, "ready");
+        assert_eq!(info.http, applied);
+        assert_eq!(info.http.port, port);
+        assert!(
+            info.http.enabled && info.http.listening,
+            "{:?}",
+            info.http.error
+        );
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        control.stop().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The review's point, made executable: what `config.yaml` says, what the
     /// link reports and what the socket does are the same thing.
     #[tokio::test]
@@ -510,7 +531,9 @@ mod tests {
         let path = temp_config("agree", "setup_completed: true\nserver:\n  port: 6600\n");
         let link = EngineLink::new();
         let port = free_port();
-        let control = publish_control(&link, port);
+        let router = engine_with_control(port);
+        let control = router.control.clone().unwrap();
+        link.publish_engine(router, &path).await;
 
         let applied = link
             .set_exposure(
@@ -585,8 +608,9 @@ mod tests {
 
         // The engine publishes now and applies what the FILE says.
         let port = free_port();
-        let control = publish_control(&link, port);
-        let applied = link.apply_persisted_exposure(&path).await;
+        let router = engine_with_control(port);
+        let control = router.control.clone().unwrap();
+        let applied = link.publish_engine(router, &path).await;
         assert!(applied.enabled && applied.listening, "{:?}", applied.error);
         assert!(
             control.state().listening,

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod docker;
+mod document_download;
 mod ipc;
 mod net;
 mod oidc_return;
@@ -221,6 +222,7 @@ fn main() {
             get_server_port,
             ipc::po_transport,
             ipc::po_request,
+            document_download::po_save_original,
             ipc::set_http_exposure,
             ws_bridge::po_ws_open,
             ws_bridge::po_ws_send,
@@ -357,6 +359,14 @@ fn main() {
             // application JS (React, eventBus, wsAdapter) executes.
             .initialization_script(r#"
                 (function() {
+                    // Advertise native transport to the embedded frontend before it boots.
+                    // Tauri initializes this script again after navigation, including OAuth.
+                    var url = window.location;
+                    if ((url.protocol === 'tauri:' && url.host === 'localhost') ||
+                        ((url.protocol === 'http:' || url.protocol === 'https:') && url.host === 'tauri.localhost')) {
+                        Object.defineProperty(window, '__PO_NATIVE_TRANSPORT__', { value: true });
+                    }
+
                     // 0. macOS Tauri 2 click fix — block touch events that interfere
                     //    with mouse clicks in webviews with decorations: false.
                     //    See: https://github.com/tauri-apps/tauri/discussions/11957
@@ -415,12 +425,14 @@ fn main() {
             let handle = app.handle().clone();
             let _docker_for_transition = docker_for_setup.clone();
             std::thread::spawn(move || {
+                let link = handle.state::<ipc::EngineLink>();
                 // Ensure a config.yaml exists — generate a default one if missing
                 let config_path = setup::config_path();
                 if !config_path.exists() {
                     tracing::info!("No config.yaml found — generating default (unconfigured) config");
                     if let Err(e) = setup::generate_default_config() {
                         tracing::error!("Failed to generate default config: {}", e);
+                        link.fail(format!("Failed to generate default config: {e}"));
                         show_main_window(&handle);
                         return;
                     }
@@ -431,6 +443,7 @@ fn main() {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::error!("Failed to load config: {}", e);
+                        link.fail(format!("Failed to load config: {e}"));
                         show_main_window(&handle);
                         return;
                     }
@@ -443,7 +456,6 @@ fn main() {
                 // HTTP exposure: off unless the person turned it on (`desktop`
                 // section). The window never depends on it: it talks to the
                 // engine over IPC either way.
-                let link = handle.state::<ipc::EngineLink>();
                 let desktop = std::fs::read_to_string(&config_path)
                     .ok()
                     .and_then(|c| {
@@ -468,10 +480,13 @@ fn main() {
                     listening: false,
                     error: None,
                 });
+                // The engine hands its router to this bootstrap. The window sees it
+                // after the WebSocket bridge and the persisted exposure are ready.
+                let (publish, mut published) = tokio::sync::watch::channel(None);
                 let options = project_orchestrator::EngineOptions {
                     listen: None,
                     instance_lock: config_path.parent().map(|dir| dir.join("engine.lock")),
-                    publish: Some(link.publisher()),
+                    publish: Some(publish),
                 };
                 let engine_handle = handle.clone();
 
@@ -482,34 +497,30 @@ fn main() {
                     .and_then(|v| v.get("infra_mode").and_then(|m| m.as_str().map(String::from)))
                     .unwrap_or_else(|| "docker".to_string());
 
-                // Always start the engine (even in unconfigured mode, where it
-                // serves the setup wizard routes). No socket unless HTTP is on.
-                use std::sync::Arc;
-                use std::sync::atomic::{AtomicBool, Ordering};
-
-                let server_started = Arc::new(AtomicBool::new(false));
-                let server_started_clone = server_started.clone();
-
                 // The server's own runtime and stack (`runtime::RUNTIME_STACK_BYTES`): a bare
                 // `Runtime::new()` gives 2 MiB workers, and `block_on` polls the server on
                 // this thread, which needs the same stack (a chat turn overflowed 2 MiB).
-                project_orchestrator::runtime::spawn_with_runtime_stack("po-server", move || {
-                    let rt = project_orchestrator::runtime::build_runtime()
-                        .expect("Failed to create tokio runtime");
+                if let Err(error) = project_orchestrator::runtime::spawn_with_runtime_stack("po-server", move || {
+                    let engine_link = engine_handle.state::<ipc::EngineLink>();
+                    let rt = match project_orchestrator::runtime::build_runtime() {
+                        Ok(rt) => rt,
+                        Err(error) => {
+                            tracing::error!(%error, "Failed to create engine runtime");
+                            engine_link.fail(format!("Failed to create engine runtime: {error}"));
+                            return;
+                        }
+                    };
                     rt.block_on(async {
-                        // Signal that the runtime is up and server is about to start
-                        server_started_clone.store(true, Ordering::SeqCst);
                         if let Err(e) = project_orchestrator::start_engine(config, options).await {
                             tracing::error!("Engine error: {}", e);
-                            engine_handle.state::<ipc::EngineLink>().fail(e.to_string());
+                            engine_link.fail(e.to_string());
                         }
                     });
-                })
-                .expect("Failed to start the server thread");
-
-                // Wait for the tokio runtime to start
-                while !server_started.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }) {
+                    tracing::error!(%error, "Failed to start the engine thread");
+                    link.fail(format!("Failed to start the engine thread: {error}"));
+                    show_main_window(&handle);
+                    return;
                 }
 
                 // Publication is the only milestone that matters, and it does
@@ -521,30 +532,17 @@ fn main() {
                     let app = handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let link = app.state::<ipc::EngineLink>();
-                        let mut published = link.subscribe_published();
-                        if published.wait_for(Option::is_some).await.is_err() {
-                            return;
-                        }
-                        if let Some(router) = link.published_router() {
-                            // The WebSocket half of the same transport: the
-                            // engine's own /ws handlers, reached over a duplex
-                            // pair. The credential is the host's jar, never the
-                            // page's.
-                            ws_bridge::install(&app, router);
-                            let cookie_app = app.clone();
-                            app.state::<ws_bridge::WsBridgeState>()
-                                .set_cookie_source(std::sync::Arc::new(move || {
-                                    cookie_app
-                                        .state::<ipc::EngineLink>()
-                                        .cookie_header()
-                                }));
-                        }
-                        // What the FILE says, re-read: a command may have
-                        // persisted a choice while the engine was still
-                        // starting, and the startup copy would undo it.
-                        let exposure = link
-                            .apply_persisted_exposure(&setup::config_path())
-                            .await;
+                        let router = match published.wait_for(Option::is_some).await {
+                            Ok(value) => value.as_ref().expect("waited for Some").clone(),
+                            Err(_) => return,
+                        };
+                        ws_bridge::install(&app, router.clone());
+                        let cookie_app = app.clone();
+                        app.state::<ws_bridge::WsBridgeState>()
+                            .set_cookie_source(std::sync::Arc::new(move || {
+                                cookie_app.state::<ipc::EngineLink>().cookie_header()
+                            }));
+                        let exposure = link.publish_engine(router, &setup::config_path()).await;
                         tracing::info!(
                             enabled = exposure.enabled,
                             listening = exposure.listening,

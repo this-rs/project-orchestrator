@@ -1,5 +1,5 @@
 %% name: po-desktop-native-transport
-%% covers: backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return}.rs backend:src/{inprocess,inprocess_ws,listener}.rs backend:src/auth/native_login.rs backend:src/mcp/{channel,channel_caps,router_client,transport}.rs
+%% covers: backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return,document_download}.rs backend:src/{inprocess,inprocess_ws,listener}.rs backend:src/auth/native_login.rs backend:src/mcp/{channel,channel_caps,router_client,transport}.rs
 %% verified: e809d9333
 %% ---
 %% PROUVE : comment la fenetre du bureau atteint le moteur SANS socket, et comment
@@ -10,16 +10,16 @@
 %% NE PROUVE PAS : que l'application livree l'utilise. Le frontend (depot separe) doit
 %%   appeler les commandes ; une fenetre qui n'appelle pas `po_request` n'a pas de transport.
 %%   Ne prouve pas non plus que le binaire de bureau compile sur toutes les cibles.
-%%   Le retour OIDC n'est PAS qualifie dans le bundle empaquete (aucun fournisseur reel).
-%%   L'identite vient de l'endpoint UserInfo : ni id_token ni nonce ne sont valides.
-%%   Windows et Linux : application deja lancee, le retour exige tauri-plugin-single-instance
-%%   (absent) ; seul le demarrage a froid est relaye.
+%%   Le retour OIDC Linux est qualifie avec un vrai Chrome et un fournisseur de test.
+%%   L'identite vient de l'endpoint UserInfo. Sous Windows et Linux, le plugin
+%%   single-instance transmet le retour au processus Tauri deja ouvert.
 %%
 %% L'INVARIANT : la fenetre ne depend JAMAIS du socket. Aucun listener au demarrage ;
 %%   l'exposition HTTP est un effet de bord optionnel, et son echec ne remonte pas au moteur.
 flowchart TD
   subgraph fenetre["Fenetre principale (bundle tauri://localhost)"]
     page["page web embarquee"]
+    marker["Marqueur de transport natif<br/>injecte avant le chargement du bundle"]
   end
 
   subgraph tauri["desktop/src-tauri/src/ipc.rs — commandes natives"]
@@ -27,6 +27,7 @@ flowchart TD
     transport["po_transport<br/>%7B transport: ipc, engine: starting|setup|ready|failed,<br/>http: %7B enabled, bindAddr, port, listening, error %7D %7D"]
     request["po_request %7B request %7D<br/>method, path, headers, body|bodyBase64"]
     exposure["set_http_exposure %7B enabled, bindAddr %7D<br/>persiste PUIS applique, rend l'etat reel"]
+    download["po_save_original<br/>dialogue natif, emplacement choisi par la personne"]
   end
 
   subgraph engine["src/inprocess.rs — transport en memoire"]
@@ -47,6 +48,7 @@ flowchart TD
   end
 
   streams["les 4 routes /ws/*<br/>tache propre a chaque upgrade<br/>(axum 0.8 ne les arrete pas avec le serveur)"]
+  http_page["Page servie via HTTP<br/>retour OIDC historique sur l'origine du listener"]
 
   subgraph oidc["Retour OIDC natif — navigateur systeme, aucun listener"]
     begin["POST /auth/oidc/native/begin<br/>exige le marqueur NativeTransport :<br/>extension de requete posee par build_request,<br/>jamais un en-tete"]
@@ -68,10 +70,12 @@ flowchart TD
   channel --> authority
   authority --> client
   client --> router
+  marker --> page
   page -->|invoke| origin
   origin --> transport
   origin --> request
   origin --> exposure
+  origin --> download
   request --> dispatch
   dispatch --> jar
   dispatch --> refuse
@@ -87,7 +91,7 @@ flowchart TD
   page -->|po_ws_open %7B path, onEvent %7D| wsb
   wsb --> duplex
   duplex -->|upgrade reel| router
-  serve -.->|"repli quand ON"| duplex
+  http_page <-->|HTTP et WS sur sa propre origine| serve
   dispatch -->|marqueur NativeTransport| begin
   begin --> store
   store -->|auth_url| page

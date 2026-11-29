@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "app-main",
-  "description": "Application commands the web app calls from the main window, served from the app protocol (tauri://localhost) for its whole life. remote.json grants the same list MINUS the native transport (po_transport, po_request, set_http_exposure), which only the local origin may call; tests/desktop_acl.rs checks both.",
+  "description": "Application commands for the main window served from the app protocol. Native IPC, document downloads and HTTP exposure settings are restricted to this origin. tests/desktop_acl.rs checks the local and remote grants.",
   "windows": [
     "main"
   ],
@@ -31,6 +31,7 @@
     "allow-oidc-return-schemes",
     "allow-po-transport",
     "allow-po-request",
+    "allow-po-save-original",
     "allow-set-http-exposure",
     "allow-po-ws-open",
     "allow-po-ws-send",

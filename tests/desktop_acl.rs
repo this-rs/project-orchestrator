@@ -136,6 +136,7 @@ const WEB_APP_CALLS: &[&str] = &[
     "open_url",
     "pick_directory",
     "po_request",
+    "po_save_original",
     "po_transport",
     "po_ws_close",
     "po_ws_open",
@@ -168,6 +169,7 @@ const NOT_EXPOSED: &[&str] = &[
 /// reach when HTTP exposure is on, must never reach the engine through IPC.
 const LOCAL_ORIGIN_ONLY: &[&str] = &[
     "po_request",
+    "po_save_original",
     "po_transport",
     "po_ws_close",
     "po_ws_open",
@@ -239,9 +241,9 @@ fn the_main_window_is_granted_exactly_what_the_web_app_calls() {
 }
 
 #[test]
-fn the_embedded_backend_origin_gets_the_same_commands_as_the_local_one() {
-    // The main window is navigated to http://localhost:{port}/ after startup; it is
-    // from there that the wizard calls check_docker. Same grant on both origins.
+fn the_http_origin_receives_only_the_shared_commands() {
+    // Legacy SSO can return the main window to the HTTP listener. The native
+    // transport, downloads and exposure settings belong to the app origin.
     let remote = capability("remote.json");
     assert!(remote.remote, "remote.json is the remote-origin capability");
     assert_eq!(remote.windows, ["main"]);

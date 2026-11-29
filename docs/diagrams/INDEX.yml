@@ -68,7 +68,7 @@ diagrams:
       # Arbitrage : le retour OIDC natif (navigateur systeme -> schema de l'application)
       # traverse ce transport : le marqueur est pose par inprocess, le schema est recu par
       # oidc_return, la transaction vit dans auth/native_login. Un seul sujet, un diagramme.
-      - "backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return}.rs"
+      - "backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return,document_download}.rs"
       - "backend:src/{inprocess,inprocess_ws,listener}.rs"
       - "backend:src/auth/native_login.rs"
       - "backend:src/mcp/{channel,channel_caps,router_client,transport}.rs"
