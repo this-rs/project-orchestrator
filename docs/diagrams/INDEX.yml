@@ -481,6 +481,10 @@ diagrams:
       - "backend:docs/storage/**"
       - "backend:src/neo4j/graph_sampler.rs"
       - "backend:src/obrain/**"
+      # Les entrees Bolt des tests du migrateur : fabriquees cote adaptateur (frontiere
+      # de stockage, `xtask storage-boundary`), elles n'existent que pour la copie
+      # Neo4j -> obrain que ce diagramme porte. Aucune autre entree ne les revendique.
+      - "backend:src/neo4j/bolt_fixtures.rs"
       # Lecture des entiers non signes (compte, taille, duree) depuis le graphe : un
       # negatif est 0 ou None, jamais un geant. Transverse a tous les lecteurs src/neo4j/.
       - "backend:src/neo4j/unsigned.rs"

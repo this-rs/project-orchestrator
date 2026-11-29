@@ -1,5 +1,5 @@
 %% name: po-storage
-%% covers: backend:src/storage/** backend:src/neo4j/trajectory.rs backend:docs/storage/** backend:src/neo4j/graph_sampler.rs backend:src/obrain/** backend:src/neo4j/unsigned.rs
+%% covers: backend:src/storage/** backend:src/neo4j/trajectory.rs backend:docs/storage/** backend:src/neo4j/graph_sampler.rs backend:src/obrain/** backend:src/neo4j/bolt_fixtures.rs backend:src/neo4j/unsigned.rs
 %% verified: 1c5451eb
 %% ---
 %% PROUVE : ce que la couche de stockage PROMET au reste du backend.
@@ -14,6 +14,7 @@
 %%   build/refus_obrain.rs     — genere, depuis les contrats, les impl de refus des traits non portes ; echoue si un impl ecrit a la main omet une methode
 %%   src/neo4j/traits.rs       — trait GraphStore + StoreCapabilities (10 capacites)
 %%   src/neo4j/trajectory.rs   — pool dedie + amorcage de l'index vectoriel, dans l'adaptateur
+%%   src/neo4j/bolt_fixtures.rs — entrees Bolt des TESTS du migrateur (cfg(test) + obrain-backend), cote adaptateur : la frontiere de stockage, pas une dependance de production
 %%   src/api/handlers.rs       — /health publie storage_capabilities, garde le champ neo4j
 %%   src/events/types.rs       — TransportState : l'etat du transport vu de l'exterieur
 %%   xtask/src/storage_boundary.rs — le controle, ses modes et son fichier d'exceptions
