@@ -219,7 +219,7 @@ impl Neo4jClient {
             status: node
                 .get::<String>("status")
                 .ok()
-                .and_then(|s| serde_json::from_str(&format!("\"{}\"", s.to_lowercase())).ok())
+                .map(|s| decode_step_status(&s))
                 .unwrap_or(StepStatus::Pending),
             verification: node
                 .get::<String>("verification")
@@ -1084,5 +1084,47 @@ impl Neo4jClient {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// Décode le statut d'une étape tel qu'il est stocké (`{:?}`, donc en PascalCase :
+/// `InProgress`). Même conversion que `node_to_task` et que `step.rs` : sans elle,
+/// `InProgress` tombait sur `Pending` et masquait une progression réellement enregistrée.
+fn decode_step_status(stored: &str) -> StepStatus {
+    serde_json::from_str(&format!("\"{}\"", pascal_to_snake_case(stored)))
+        .unwrap_or(StepStatus::Pending)
+}
+
+#[cfg(test)]
+mod step_status_decode_tests {
+    use super::*;
+
+    /// Discriminant : sur l'ancien décodeur (`to_lowercase`), `InProgress` rendait
+    /// `Pending`. Chaque variante doit revenir à l'identique depuis sa forme stockée.
+    #[test]
+    fn every_step_status_round_trips_through_its_stored_form() {
+        for status in [
+            StepStatus::Pending,
+            StepStatus::InProgress,
+            StepStatus::Completed,
+            StepStatus::Skipped,
+        ] {
+            assert_eq!(decode_step_status(&format!("{status:?}")), status);
+        }
+    }
+
+    /// Parité avec le décodeur de statut de tâche (`node_to_task`) : même entrée,
+    /// même progression lue.
+    #[test]
+    fn in_progress_is_read_as_in_progress_not_pending() {
+        assert_eq!(decode_step_status("InProgress"), StepStatus::InProgress);
+        assert_ne!(decode_step_status("InProgress"), StepStatus::Pending);
+    }
+
+    /// Une valeur inconnue garde le repli `Pending` (comportement inchangé).
+    #[test]
+    fn unknown_stored_value_falls_back_to_pending() {
+        assert_eq!(decode_step_status("Bogus"), StepStatus::Pending);
+        assert_eq!(decode_step_status(""), StepStatus::Pending);
     }
 }
