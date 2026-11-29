@@ -2183,6 +2183,76 @@ impl Neo4jClient {
         Ok(())
     }
 
+    /// Store ONE attributed `user_message`: the record AND its provenance in the SAME
+    /// `CREATE` of the `HAS_EVENT` edge. One statement, so a stop never leaves the
+    /// acknowledged line without its provenance. The two properties are private to the
+    /// node: `parse_chat_event_node` reads named fields only, so no reader of the trace
+    /// sees them.
+    pub async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        let record = &event.record;
+        let q = query(
+            "MATCH (s:ChatSession {id: $session_id})
+             CREATE (s)-[:HAS_EVENT]->(e:ChatEvent {
+                 id: $id,
+                 session_id: $session_id,
+                 seq: $seq,
+                 event_type: $event_type,
+                 data: $data,
+                 created_at: $created_at,
+                 provenance_actor: $actor,
+                 provenance_visible_text: $visible_text
+             })",
+        )
+        .param("session_id", session_id.to_string())
+        .param("id", record.id.to_string())
+        .param("seq", record.seq)
+        .param("event_type", record.event_type.clone())
+        .param("data", record.data.clone())
+        .param("created_at", record.created_at.to_rfc3339())
+        .param("actor", event.provenance.actor.to_string())
+        .param("visible_text", event.visible_text.clone());
+        self.graph.run(q).await?;
+        Ok(())
+    }
+
+    /// The private provenance of one event, scoped to `(session, event)`. `None` for a
+    /// line stored without one, an unknown pair, or a stored value that does not read
+    /// back whole (an actor that is not a non-nil UUID, or no visible text).
+    pub async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        let q = query(
+            "MATCH (:ChatSession {id: $session_id})-[:HAS_EVENT]->(e:ChatEvent {id: $id})
+             RETURN e.provenance_actor AS actor, e.provenance_visible_text AS visible_text",
+        )
+        .param("session_id", session_id.to_string())
+        .param("id", event_id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        let Some(row) = result.next().await? else {
+            return Ok(None);
+        };
+        let actor = row
+            .get::<Option<String>>("actor")
+            .ok()
+            .flatten()
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .filter(|a| !a.is_nil());
+        let visible_text = row.get::<Option<String>>("visible_text").ok().flatten();
+        Ok(match (actor, visible_text) {
+            (Some(actor), Some(visible_text)) => Some(crate::chat::provenance::StoredProvenance {
+                provenance: crate::chat::provenance::TurnProvenance { actor },
+                visible_text,
+            }),
+            _ => None,
+        })
+    }
+
     /// Get chat events for a session after a given sequence number (for replay)
     pub async fn get_chat_events(
         &self,
