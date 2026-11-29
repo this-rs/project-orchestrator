@@ -817,7 +817,8 @@ pub async fn close_session(
             "reason": "no live chat manager",
         })));
     };
-    match chat_manager.close_session(&session_id.to_string()).await {
+    let session_id_str = session_id.to_string();
+    match chat_manager.close_session(&session_id_str).await {
         Ok(()) => {
             // The node survives but its live state changed: tell the UI to refresh.
             state.event_bus.emit(CrudEvent::new(
@@ -837,6 +838,11 @@ pub async fn close_session(
             {
                 return Err(AppError::NotFound(format!(
                     "Session {session_id} not found"
+                )));
+            }
+            if chat_manager.live_on_another_instance(&session_id_str).await {
+                return Err(AppError::Conflict(format!(
+                    "Session {session_id} is active on another instance"
                 )));
             }
         }

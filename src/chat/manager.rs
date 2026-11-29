@@ -20492,6 +20492,7 @@ impl ChatManager {
                 .remove(session_id)
                 .expect("same client under the write lock");
             drop(original_client);
+            crate::auth::agent_tokens::revoke_session(session_id);
             // Its NATS listeners end with it (review N1).
             session.nats_cancel.cancel();
             (
@@ -20567,7 +20568,6 @@ impl ChatManager {
     }
 
     async fn prepare_session_close(&self, session_id: &str) {
-        crate::auth::agent_tokens::revoke_session(session_id);
         if let Ok(uuid) = Uuid::parse_str(session_id) {
             self.anchor_cache.forget(uuid);
             // The first message after reopening receives a fresh context prefix.
