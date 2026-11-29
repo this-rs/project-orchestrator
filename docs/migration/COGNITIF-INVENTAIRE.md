@@ -55,6 +55,22 @@ celle ci-dessus avec le `type` de la règle.
 - Les passes d'oubli de `obrain/memoire.rs` écrivent déjà `FORGOTTEN` sans détruire ; leur ordre d'archivage
   est total et nommé dans ce module. C03 ne les rejoue pas.
 
+## Attendus et exclusions : synapses dirigées, poids f64 exact, projection q16
+
+Vérifié dans le code de ce lot, sans nouvelle règle ni store :
+
+- **Présent** : le poids d'une synapse est porté dans `attributs.weight` **comme texte exact de la source** et
+  entre dans le `hash` de contenu. Deux f64 voisins d'un ulp (`0.1` et `0.10000000000000002`) donnent deux
+  contenus (test `a_weight_is_kept_as_its_exact_text_and_distinguishes_neighbouring_f64`).
+- **Absent** : aucun champ typé de **direction** (elle n'est qu'une convention de l'`id`, `a->b`), aucun champ
+  f64 typé, **aucune projection native q16** (C05). Le manifeste C03 ne représente donc pas encore, de façon
+  séparée et vérifiable, « poids f64 exact » et « projection q16 ».
+- **Exclusion** : C03 ne calcule jamais un q16 et ne dérive jamais un poids d'un q16 ; la projection native est
+  un dérivé de C04/C05, jamais une source.
+- **Bloquant pour une conversion globale sans perte** : il faut des champs typés `de`, `vers` (membres typés par
+  UUID) et `poids_f64` (bits exacts) dans la ligne, la projection q16 restant un champ distinct produit par C05.
+  Non ajouté ici : c'est un changement de contrat à décider avec D02/C05, pas une règle de fusion.
+
 ## À instruire, non décidé ici
 
 - Le seuil « journal complet » d'un bras (`bras-routage`) demande de dater la création de chaque bras : à fixer

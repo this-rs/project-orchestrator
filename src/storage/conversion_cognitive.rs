@@ -58,7 +58,9 @@ pub enum Disposition {
     ConserverLectureSeule,
 }
 
-/// One rule of the inventory.
+/// One rule of the inventory. The fields are the documented table (`COGNITIF-INVENTAIRE.md`);
+/// only `id` is read by code, hence the allowance until a reader (D03 junction) uses the rest.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct Regle {
     /// Stable identifier, quoted by the document and by every manifest line.
@@ -462,7 +464,9 @@ mod tests {
     }
 
     fn cle(x: &EntreeSource) -> String {
-        inventorier(&[x.clone()]).unwrap().lignes[0].cle.clone()
+        inventorier(std::slice::from_ref(x)).unwrap().lignes[0]
+            .cle
+            .clone()
     }
 
     #[test]
@@ -504,6 +508,19 @@ mod tests {
         let m = inventorier(&[x]).unwrap();
         assert_eq!(m.encodage_cle, ENCODAGE_CLE);
         assert_eq!(m.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_weight_is_kept_as_its_exact_text_and_distinguishes_neighbouring_f64() {
+        // C03 carries no parsed weight and no q16 projection: the source text is hashed as is,
+        // so two f64 that differ by one ulp are two different contents (same key, refused).
+        let a = e("synapse", "n1->n2", &[("weight", "0.1")]);
+        let b = e("synapse", "n1->n2", &[("weight", "0.10000000000000002")]);
+        assert!(inventorier(&[a.clone(), b.clone()]).is_err());
+        assert_ne!(
+            inventorier(&[a]).unwrap().lignes[0].hash,
+            inventorier(&[b]).unwrap().lignes[0].hash
+        );
     }
 
     #[test]
