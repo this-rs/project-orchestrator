@@ -3,8 +3,9 @@
 # 127.0.0.1, avec un mot de passe aléatoire, lance le témoin ignoré, puis supprime le
 # conteneur. Jamais de base existante : le témoin refuse une base non vide.
 #
-# Non exécuté dans ce lot. Usage (depuis la racine du dépôt) :
-#   scripts/t02-neo4j-jetable.sh
+# Usage (depuis la racine du dépôt), de préférence par le sélecteur :
+#   scripts/t02-selecteur.sh neo4j        # équivaut à : scripts/t02-neo4j-jetable.sh
+# T02_OFFLINE=1 ajoute --offline (cache isolé local).
 set -euo pipefail
 
 command -v docker >/dev/null 2>&1 || { echo "docker requis" >&2; exit 2; }
@@ -34,7 +35,15 @@ for _ in $(seq 1 120); do
 done
 [ "$ready" = 1 ] || { echo "Neo4j jetable ne répond pas" >&2; exit 3; }
 
+CARGO_FLAGS=(--locked --jobs 1)
+if [ "${T02_OFFLINE:-0}" = 1 ]; then CARGO_FLAGS+=(--offline); fi
+
+if [ -n "${PO_THIS_MOUNT:-}" ]; then
+  echo "refus : PO_THIS_MOUNT est posé ; aucun témoin T02 n'active de route" >&2
+  exit 2
+fi
+
 T02_FRESH_NEO4J_PORT="$PORT" T02_FRESH_NEO4J_PASSWORD="$PASSWORD" \
-  cargo test --locked --offline --jobs 1 \
+  cargo test "${CARGO_FLAGS[@]}" \
     --features obrain-backend,mock-store,this-mount \
     --test t02_neo4j_typed_sort -- --ignored --nocapture
