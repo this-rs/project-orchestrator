@@ -1043,10 +1043,16 @@ impl AgentSessionHandle {
     }
 
     pub async fn emit(&self, event: ChatEvent) {
+        self.emit_with_id(event, None).await;
+    }
+
+    /// [`Self::emit`] for an event whose stored record keeps `record_id`: the `user_message`
+    /// of a turn keeps the turn id it was admitted with. `None` mints a fresh id.
+    pub async fn emit_with_id(&self, event: ChatEvent, record_id: Option<Uuid>) {
         let timing = self.tool_clock.observe(&event, chrono::Utc::now());
-        let covered = self.emit_one(event).await;
+        let covered = self.emit_one(event, record_id).await;
         if let Some(timing) = timing {
-            self.emit_one(timing).await;
+            self.emit_one(timing, None).await;
         }
         let Some((covered, cover)) = covered else {
             return;
@@ -1081,16 +1087,19 @@ impl AgentSessionHandle {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&covered);
                 let _ = self
-                    .emit_one(ChatEvent::PermissionDecision {
-                        id: covered,
-                        allow: true,
-                        scope: Some(if cover.lasting {
-                            PermissionAnswerScope::Always
-                        } else {
-                            PermissionAnswerScope::Session
-                        }),
-                        rule: Some(cover.rule),
-                    })
+                    .emit_one(
+                        ChatEvent::PermissionDecision {
+                            id: covered,
+                            allow: true,
+                            scope: Some(if cover.lasting {
+                                PermissionAnswerScope::Always
+                            } else {
+                                PermissionAnswerScope::Session
+                            }),
+                            rule: Some(cover.rule),
+                        },
+                        None,
+                    )
                     .await;
             }
             // Left waiting: the user answers it.
@@ -1113,6 +1122,7 @@ impl AgentSessionHandle {
     async fn emit_one(
         &self,
         mut event: ChatEvent,
+        record_id: Option<Uuid>,
     ) -> Option<(String, super::session_grants::Cover)> {
         self.touch();
         // Spill an oversized tool result BEFORE it reaches the transcript, the
@@ -1283,7 +1293,7 @@ impl AgentSessionHandle {
                 // engine: the reloaded thread shows no error block under it.
                 let stored = super::manager::stored_interrupted_result(&event);
                 let record = ChatEventRecord {
-                    id: Uuid::new_v4(),
+                    id: record_id.unwrap_or_else(Uuid::new_v4),
                     session_id: uuid,
                     seq: self.next_seq.fetch_add(1, Ordering::SeqCst),
                     event_type: event.event_type().to_string(),
@@ -1658,10 +1668,32 @@ impl AgentSessionHandle {
         self.send_message_relayed(text, text).await
     }
 
+    /// [`Self::send_message`] for a message whose turn id the caller admitted: the stored
+    /// `user_message` keeps that id.
+    ///
+    /// Two cases, kept apart. A message that starts its turn at once (`Admitted`, no turn
+    /// running) keeps the id. A message held behind a running turn (`Pending` in the queue)
+    /// does NOT: it carries no id into the queue, and the queue stores it under a fresh one
+    /// when it plays it. A message refused before it leaves (`/compact` during a turn) is
+    /// stored under a fresh id too. Only the queue's path is out of this slice.
+    pub async fn send_message_with_turn(self: &Arc<Self>, text: &str, turn_id: Uuid) -> Result<()> {
+        self.send_message_relayed_with_turn(text, text, Some(turn_id))
+            .await
+    }
+
     /// Sends `sent` to the model while the conversation shows and stores `shown`: a
     /// relayed history (B-SW) goes in front of the user's message without becoming
     /// part of it.
     pub async fn send_message_relayed(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
+        self.send_message_relayed_with_turn(shown, sent, None).await
+    }
+
+    async fn send_message_relayed_with_turn(
+        self: &Arc<Self>,
+        shown: &str,
+        sent: &str,
+        turn_id: Option<Uuid>,
+    ) -> Result<()> {
         // `/compact` the host runs itself (ISO3). Not behind a relayed history: the relay
         // must reach the model, so that message stays a turn.
         let compaction = if shown == sent {
@@ -1697,7 +1729,8 @@ impl AgentSessionHandle {
             }
             self.is_streaming.store(true, Ordering::SeqCst);
         }
-        self.start(PendingMessageKind::User, shown, sent).await
+        self.start(PendingMessageKind::User, shown, sent, turn_id)
+            .await
     }
 
     /// `Some(instructions)` when `text` is `/compact` and this host runs it: every
@@ -1777,7 +1810,7 @@ impl AgentSessionHandle {
             }
             self.is_streaming.store(true, Ordering::SeqCst);
         }
-        self.start(PendingMessageKind::User, content, content)
+        self.start(PendingMessageKind::User, content, content, None)
             .await
             .map(|()| false)
     }
@@ -1835,6 +1868,7 @@ impl AgentSessionHandle {
             },
             text,
             &sent,
+            None,
         )
         .await
     }
@@ -1868,7 +1902,7 @@ impl AgentSessionHandle {
             tool: None,
         })
         .await;
-        self.start(PendingMessageKind::BackgroundOutput, content, content)
+        self.start(PendingMessageKind::BackgroundOutput, content, content, None)
             .await?;
         Ok(true)
     }
@@ -1950,6 +1984,7 @@ impl AgentSessionHandle {
         kind: PendingMessageKind,
         shown: &str,
         sent: &str,
+        turn_id: Option<Uuid>,
     ) -> Result<()> {
         if kind == PendingMessageKind::User && shown == sent {
             if let Some(instructions) = self.manual_compaction(shown) {
@@ -1966,7 +2001,7 @@ impl AgentSessionHandle {
                 return Ok(());
             }
         }
-        match self.open_turn(kind, shown, sent).await {
+        match self.open_turn_with_turn(kind, shown, sent, turn_id).await {
             // `None`: stopped while it was prepared, only the queue is left to play.
             Ok(first) => {
                 let me = Arc::clone(self);
@@ -2006,6 +2041,18 @@ impl AgentSessionHandle {
         sent: &str,
     ) -> std::result::Result<Option<(nexus_claude::agent::EventStream, TurnInput)>, ProviderError>
     {
+        self.open_turn_with_turn(kind, shown, sent, None).await
+    }
+
+    /// [`Self::open_turn`] for a turn whose `user_message` keeps `turn_id` (`None`: a fresh id).
+    async fn open_turn_with_turn(
+        self: &Arc<Self>,
+        kind: PendingMessageKind,
+        shown: &str,
+        sent: &str,
+        turn_id: Option<Uuid>,
+    ) -> std::result::Result<Option<(nexus_claude::agent::EventStream, TurnInput)>, ProviderError>
+    {
         // A new turn: a watchdog armed for the previous one (its Stop, its tail) stands
         // down instead of ending this one — it compares this generation.
         self.turn_generation.fetch_add(1, Ordering::SeqCst);
@@ -2034,9 +2081,12 @@ impl AgentSessionHandle {
             // A background output was already shown when it arrived.
             PendingMessageKind::BackgroundOutput => {}
             PendingMessageKind::User => {
-                self.emit(ChatEvent::UserMessage {
-                    content: shown.to_string(),
-                })
+                self.emit_with_id(
+                    ChatEvent::UserMessage {
+                        content: shown.to_string(),
+                    },
+                    turn_id,
+                )
                 .await;
                 self.count_user_message().await;
             }
@@ -6272,6 +6322,37 @@ mod session_record_tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while provider.state.turns_started.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline, "the next turn never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The turn id the manager admitted is the id of the `user_message` the store keeps, on
+    /// the direct path (no turn running): the record carries it, not a fresh id.
+    #[tokio::test]
+    async fn a_direct_message_keeps_the_turn_id_it_was_admitted_with() {
+        let (graph, _provider, handle) = rig("native").await;
+        let turn_id = uuid::Uuid::new_v4();
+        handle
+            .send_message_with_turn("hello", turn_id)
+            .await
+            .unwrap();
+        let sid = handle.uuid.expect("a session with an id");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stored = graph.get_chat_events(sid, -1, 100).await.unwrap();
+            let users: Vec<_> = stored
+                .iter()
+                .filter(|r| r.event_type == "user_message")
+                .collect();
+            if let Some(record) = users.first() {
+                assert_eq!(users.len(), 1, "one message, one stored user_message");
+                assert_eq!(
+                    record.id, turn_id,
+                    "the stored user_message must keep the admitted turn id"
+                );
+                return;
+            }
+            assert!(Instant::now() < deadline, "no user_message was stored");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

@@ -11422,7 +11422,7 @@ impl ChatManager {
             // The turn router learns the text when the turn is prepared
             // (`ManagerTurnServices::prepare`): a queued message must not overwrite it.
             let provider_id = handle.provider_id.clone();
-            match handle.send_message(message).await {
+            match handle.send_message_with_turn(message, turn_id).await {
                 Ok(()) => return Ok(()),
                 // A terminal provider failure (out of credit, a non-retryable send
                 // error) must not end the chat: fall back to the next eligible provider
