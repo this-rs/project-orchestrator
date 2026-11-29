@@ -10,12 +10,11 @@
 //!
 //! Platform limits (see `plugins > deep-link` in tauri.conf.json):
 //! - macOS: events arrive while the app runs and on launch (`RunEvent::Opened`).
-//! - Windows and Linux: the OS starts a NEW process with the URL as argument. A cold
-//!   start is forwarded from `get_current()` below. When the app is already running,
-//!   the new process cannot hand the URL over: this needs `tauri-plugin-single-instance`
-//!   (not in this change), so the sign-in expires after 5 minutes instead.
-//! - Scheme registration: packaged installs register it (macOS Info.plist, Windows
-//!   registry at install, Linux desktop entry). A `tauri dev` run is not registered.
+//! - Windows and Linux: the OS passes the URL as a launch argument. The
+//!   single-instance plugin forwards it to the running process. On a cold start,
+//!   `get_current()` reads it below.
+//! - Scheme registration uses the installed package's integration with the OS:
+//!   macOS Info.plist, Windows registry, or a Linux desktop entry.
 
 use project_orchestrator::auth::native_login::is_return_candidate;
 use tauri::{AppHandle, Emitter, Url};
