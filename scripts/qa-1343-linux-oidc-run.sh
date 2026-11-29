@@ -112,6 +112,27 @@ if [[ -f $fixture/desktop-callback.profile ]]; then
 fi
 jq -c '.counts | {discovery,authorize_s256_state_ok,token_pkce_ok,userinfo_ok,authorize_rejected,token_rejected}' \
   "$fixture/oidc-proof.json"
+python3 - "$fixture" <<'PY'
+import csv
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+state = json.loads((root / "state.json").read_text())
+config = json.loads((root / "config/project-orchestrator/config.yaml").read_text())
+query = """OPTIONAL MATCH (u:User {email: 'po1343@example.invalid'})
+OPTIONAL MATCH (rt:RefreshToken {user_id: u.id})
+RETURN count(DISTINCT u) AS users, count(rt) AS refresh_tokens"""
+result = subprocess.run(["docker", "--context", state["context"], "exec", state["ids"][0],
+                         "cypher-shell", "-u", "neo4j", "-p", config["neo4j"]["password"],
+                         "--format", "plain", query], capture_output=True, text=True, timeout=12)
+rows = list(csv.DictReader(result.stdout.splitlines(), skipinitialspace=True))
+if result.returncode or not rows:
+    raise SystemExit("Could not count fixture users and sessions in Neo4j")
+print(json.dumps({key: int(rows[0][key]) for key in ("users", "refresh_tokens")}))
+PY
 test "$verdict" -eq 0
 jq -e '.counts | .authorize_s256_state_ok == 1 and .token_pkce_ok == 1 and .userinfo_ok == 1' \
   "$fixture/oidc-proof.json" >/dev/null

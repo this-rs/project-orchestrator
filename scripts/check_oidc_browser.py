@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
 
 
 SCHEME = "holdings.ffs.project-orchestrator"
@@ -219,6 +220,7 @@ def verify(args, root):
     action, label = driver.wait_for("Chrome protocol confirmation or signed-in account",
                                     lambda: sample(account_or_prompt), seconds=45)
     if action == "prompt":
+        time.sleep(1)
         browser.press(label, pointer=True)
         try:
             driver.wait_for("Chrome to dismiss the protocol prompt",
@@ -228,8 +230,12 @@ def verify(args, root):
             driver.wait_for("Chrome to dismiss the protocol prompt",
                             lambda: browser.widget(label, action=True) is None, seconds=6)
         print("Chrome: accepted the external-application prompt", flush=True)
-        label = driver.wait_for("the authenticated account in the original PO window",
-                                lambda: sample(account_result), seconds=45)
+        try:
+            label = driver.wait_for("the authenticated account in the original PO window",
+                                    lambda: sample(account_result), seconds=45)
+        except RuntimeError:
+            app.report_visible_controls()
+            raise
     app.press(label)
     driver.wait_for("the fixture e-mail in the account menu",
                     lambda: sample(lambda: app.has_text(args.email)), seconds=15)
