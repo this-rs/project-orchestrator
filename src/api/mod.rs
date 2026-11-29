@@ -60,6 +60,9 @@ pub mod sharing_handlers;
 pub mod skill_handlers;
 pub mod team_handlers;
 pub mod this_mount;
+/// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
+#[cfg(feature = "this-mount")]
+pub mod this_task_descripteur;
 pub mod trajectory_handlers;
 pub mod trigger_handlers;
 pub mod update_handlers;

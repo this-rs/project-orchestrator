@@ -85,7 +85,7 @@ Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (à 
 | Disque : la base pèse 35 Go sur obrain contre 12 Go sur Neo4j (mesuré le 15/11, `props.v2` ×5,3) | obrain **#181** (ouverte), tâche PO DISQUE-x3 | G7, bascule |
 | Cypher d'obrain : traversées multi-sauts et agrégats de voisinage 1 000 à 24 000× plus lents que Neo4j | obrain **#189** (ouverte) | G8 |
 | Contrats de livraison de la couche harnais ↔ frontend ↔ providers (reprise durable, garanties WASM/natif, événements, autorisations, matrice providers, livraison reproductible, contexte cognitif) | this-rs **#284 à #290** (toutes ouvertes), suivies par l'issue PO **#1246** (qualification transverse, propriétaire unique par mécanisme, porte de livraison) | hors des portes G1 à G11 |
-| Module `plan` de this-rs : descripteur, CRUD, adaptateur, écran dérivé | this-rs `main` (#234, #235, #236, fusionnées) ; **PO ne le consomme pas encore** | O-MODULE-PLAN |
+| Module `plan` de this-rs : descripteur, CRUD, adaptateur, écran dérivé | this-rs `main` (#234, #235, #236, fusionnées) ; **PO ne le consomme pas encore en production : aucune route**. T02 lot 1 (port natif `list_plan_tasks_scoped` Obrain et Neo4j, tri typé, descripteur effectif de `task`, garde d'accès) en revue, branche `feat/t02-lot1-port-plan-tasks` (PR brouillon) : 34/34 sur les quatre corpus mesurés au SHA 5e973c42 (rapport du coordinateur), témoin Neo4j jetable compilé mais non exécuté. La couche REST est un lot à part | O-MODULE-PLAN |
 | `AnalyticsStore` : 66 méthodes refusées par nom | voir le tableau V5 plus bas | G2 |
 | Instabilité de `kill9_during_creations…` | tâche TEST-KILL9-INSTABLE | G11 |
 | Copie Neo4j de référence (27688) à recréer ou verrouiller en lecture seule | tâche COPIE-REFERENCE | G6, G7 |

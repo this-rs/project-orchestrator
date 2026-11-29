@@ -92,6 +92,52 @@ impl Neo4jClient {
         Ok(tasks)
     }
 
+    /// `PlanStore::list_plan_tasks_scoped` : UNE requête, intersection projet attesté ×
+    /// plan, total et page issus du même ensemble ordonné.
+    ///
+    /// * Projet absent, plan absent, plan hors projet ou sans projet : aucune ligne →
+    ///   `None` (invisible). Plan visible sans tâche : une ligne, `total = 0` → `Some`.
+    /// * Appartenance alignée sur `Entree::appartient_a` (Obrain) : propriété
+    ///   `Plan.project_id` OU arête `HAS_PLAN`. `WITH DISTINCT p` absorbe le double lien.
+    /// * Tri `COALESCE(priority,0) DESC, created_at ASC, id ASC` (celui de
+    ///   `get_plan_tasks`), puis `collect` de cet ensemble : le moteur matérialise et trie
+    ///   TOUTES les tâches du plan (coût O(n log n) côté serveur, aucun pushdown de
+    ///   pagination) ; seule la page sort sur le réseau.
+    /// * L'ordre de `collect` après `WITH … ORDER BY` est celui d'usage de Neo4j (le
+    ///   précédent du dépôt : `plan.rs` `collect(t) AS tasks`), non une garantie
+    ///   contractuelle du langage ; le test de qualification le vérifie.
+    /// * Aucune isolation au-delà de l'ensemble matérialisé par cette requête : une
+    ///   écriture concurrente (déliaison A→B) n'est pas arbitrée ici.
+    pub async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> Result<Option<(Vec<TaskNode>, usize)>> {
+        let (debut, fin) = bornes_page(limite, decalage);
+        let cypher = cypher_plan_tasks_scoped(&tri);
+        let q = query(&cypher)
+            .param("project_id", projet_atteste.to_string())
+            .param("plan_id", plan_id.to_string())
+            .param("debut", debut)
+            .param("fin", fin);
+
+        let mut result = self.graph.execute(q).await?;
+        let Some(row) = result.next().await? else {
+            return Ok(None);
+        };
+        // Pas de repli sur « vide » : une erreur de décodage remonte.
+        let total: i64 = row.get("total")?;
+        let nodes: Vec<neo4rs::Node> = row.get("page")?;
+        let page = nodes
+            .iter()
+            .map(|n| self.node_to_task(n))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((page, usize::try_from(total)?)))
+    }
+
     /// Tasks and DEPENDS_ON edges of several plans in two grouped queries
     /// (constant, whatever the number of plans).
     pub async fn get_plans_task_graph(&self, plan_ids: &[Uuid]) -> Result<PlansTaskGraph> {
@@ -1126,5 +1172,151 @@ mod step_status_decode_tests {
     fn unknown_stored_value_falls_back_to_pending() {
         assert_eq!(decode_step_status("Bogus"), StepStatus::Pending);
         assert_eq!(decode_step_status(""), StepStatus::Pending);
+    }
+}
+
+/// Fragment `ORDER BY` fixe d'un champ et d'un sens. Seuls ces fragments entrent dans la
+/// requête : aucun texte client. Null : `Priorite` vaut 0. `due_date` absente est stockée
+/// sous NULL ou `''` : `coalesce(x, '') = ''` les réunit, et elles passent APRÈS les valeurs
+/// dans les deux sens (décision PO « absents toujours derniers »). `updated_at` est un
+/// datetime natif (jamais `''`) : `x IS NULL ASC` suffit, nuls avant les valeurs.
+fn fragment_tri(champ: ChampTri, sens: SensTri) -> &'static str {
+    use ChampTri::*;
+    use SensTri::*;
+    match (champ, sens) {
+        (Priorite, Asc) => "COALESCE(t.priority, 0) ASC",
+        (Priorite, Desc) => "COALESCE(t.priority, 0) DESC",
+        (DateEcheance, Asc) => "(coalesce(t.due_date, '') = '') ASC, coalesce(t.due_date, '') ASC",
+        (DateEcheance, Desc) => {
+            "(coalesce(t.due_date, '') = '') ASC, coalesce(t.due_date, '') DESC"
+        }
+        (CreeLe, Asc) => "t.created_at ASC",
+        (CreeLe, Desc) => "t.created_at DESC",
+        (MisAJourLe, Asc) => "t.updated_at IS NULL ASC, t.updated_at ASC",
+        (MisAJourLe, Desc) => "t.updated_at IS NULL ASC, t.updated_at DESC",
+    }
+}
+
+/// Requête unique de `list_plan_tasks_scoped`, construite à partir de fragments fixes.
+/// Zéro ligne = portée invisible. `WITH DISTINCT p, t` supprime les doublons de lignes
+/// (plusieurs `HAS_TASK` entre le même plan et la même tâche) AVANT le tri et le total.
+fn cypher_plan_tasks_scoped(tri: &TriTaches) -> String {
+    let mut ordre: Vec<&str> = tri
+        .effectives()
+        .into_iter()
+        .map(|(champ, sens)| fragment_tri(champ, sens))
+        .collect();
+    ordre.push("t.id ASC");
+    format!(
+        r#"
+    MATCH (proj:Project {{id: $project_id}})
+    MATCH (p:Plan {{id: $plan_id}})
+    WHERE p.project_id = $project_id OR (proj)-[:HAS_PLAN]->(p)
+    WITH DISTINCT p
+    OPTIONAL MATCH (p)-[:HAS_TASK]->(t:Task)
+    WITH DISTINCT p, t
+    WITH p, t ORDER BY {ordre}
+    WITH p, collect(t) AS tasks
+    WITH tasks, size(tasks) AS total
+    WITH tasks, total,
+         CASE WHEN $debut < total THEN $debut ELSE total END AS premier,
+         CASE WHEN $fin < total THEN $fin ELSE total END AS dernier
+    RETURN total, tasks[premier..dernier] AS page
+"#,
+        ordre = ordre.join(", ")
+    )
+}
+
+/// Bornes `[debut, fin)` de la page, en `i64` (type des entiers Cypher), sans
+/// débordement : un décalage ou une limite hors plage se saturent à `i64::MAX`, et
+/// `fin >= debut` toujours.
+fn bornes_page(limite: usize, decalage: usize) -> (i64, i64) {
+    let debut = i64::try_from(decalage).unwrap_or(i64::MAX);
+    let fin = debut.saturating_add(i64::try_from(limite).unwrap_or(i64::MAX));
+    (debut, fin)
+}
+
+#[cfg(test)]
+mod portee_tests {
+    use super::*;
+
+    #[test]
+    fn bornes_sans_debordement() {
+        assert_eq!(bornes_page(50, 100), (100, 150));
+        assert_eq!(bornes_page(0, 7), (7, 7));
+        assert_eq!(bornes_page(usize::MAX, usize::MAX), (i64::MAX, i64::MAX));
+        assert_eq!(bornes_page(10, usize::MAX), (i64::MAX, i64::MAX));
+    }
+
+    #[test]
+    fn ordre_par_defaut_est_l_historique_po() {
+        let c = cypher_plan_tasks_scoped(&TriTaches::default());
+        assert!(c.contains(
+            "WITH p, t ORDER BY COALESCE(t.priority, 0) DESC, t.created_at ASC, t.id ASC"
+        ));
+    }
+
+    #[test]
+    fn nuls_passes_avant_les_valeurs_dans_les_deux_sens() {
+        for sens in [SensTri::Asc, SensTri::Desc] {
+            let tri = TriTaches {
+                cles: vec![(ChampTri::DateEcheance, sens)],
+            };
+            let c = cypher_plan_tasks_scoped(&tri);
+            assert!(
+                c.contains("(coalesce(t.due_date, '') = '') ASC, coalesce(t.due_date, '') "),
+                "{sens:?}"
+            );
+            assert!(c.contains("t.id ASC"), "id en dernier recours");
+        }
+    }
+
+    #[test]
+    fn cles_repetees_ignorees_la_premiere_compte() {
+        let tri = TriTaches {
+            cles: vec![
+                (ChampTri::CreeLe, SensTri::Desc),
+                (ChampTri::CreeLe, SensTri::Asc),
+            ],
+        };
+        assert_eq!(tri.effectives(), vec![(ChampTri::CreeLe, SensTri::Desc)]);
+    }
+
+    #[test]
+    fn requete_dedoublonne_avant_tri_et_total() {
+        let c = cypher_plan_tasks_scoped(&TriTaches::default());
+        assert!(c.contains("WITH DISTINCT p, t"));
+        assert!(c.contains("size(tasks) AS total"));
+        // Les deux bornes sont ramenées à `total` avant la découpe (Neo4j 5.26 rejette
+        // les indices hors plage, y compris usize::MAX converti en i64::MAX).
+        assert!(c.contains("CASE WHEN $debut < total THEN $debut ELSE total END"));
+        assert!(c.contains("CASE WHEN $fin < total THEN $fin ELSE total END"));
+        assert!(c.contains("tasks[premier..dernier] AS page"));
+        assert!(c.contains("p.project_id = $project_id OR (proj)-[:HAS_PLAN]->(p)"));
+    }
+
+    #[test]
+    fn aucun_texte_client_dans_la_requete() {
+        // Toute clé passe par un fragment fixe : seuls les paramètres sont libres.
+        let tri = TriTaches {
+            cles: vec![
+                (ChampTri::MisAJourLe, SensTri::Desc),
+                (ChampTri::Priorite, SensTri::Asc),
+            ],
+        };
+        let c = cypher_plan_tasks_scoped(&tri);
+        let params: Vec<&str> = c
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
+            .filter(|m| m.starts_with('$'))
+            .collect();
+        for p in params {
+            assert!(
+                ["$project_id", "$plan_id", "$debut", "$fin"].contains(&p),
+                "paramètre inattendu {p}"
+            );
+        }
+        assert!(c.contains(
+            "t.updated_at IS NULL ASC, t.updated_at DESC, COALESCE(t.priority, 0) ASC, t.id ASC"
+        ));
     }
 }

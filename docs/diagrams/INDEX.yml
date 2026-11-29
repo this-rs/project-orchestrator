@@ -455,8 +455,11 @@ diagrams:
     # Proprietaire unique : le seul fichier neuf du lot T01 (montage This, opt-in). Ne couvre
     # volontairement PAS src/api/routes.rs (deja revendique par po-api) : seul le fichier neuf
     # est revendique, la couture dans create_router_with_gate est citee dans les SOURCES LUES.
+    # Lot T02 1 (#1362) : le descripteur effectif de task et la lecture gardee que ce montage
+    # servira ; aucune route ne l'appelle encore (noeud T02NOROUTE du diagramme).
     covers:
       - "backend:src/api/this_mount.rs"
+      - "backend:src/api/this_task_descripteur.rs"
   - name: po-supervision
     owner: theotime
     status: verified
