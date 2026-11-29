@@ -2588,7 +2588,10 @@ mod tests {
 
     /// Build a test router with serve_frontend enabled, pointing at a temp dir
     /// The SPA-mounted state, reused by the frontend tests and the T01 smoke.
-    async fn test_state_with_frontend(dir: &std::path::Path) -> Arc<handlers::ServerState> {
+    async fn test_state_full(
+        dir: &std::path::Path,
+        remote_mcp: crate::RemoteMcpConfig,
+    ) -> Arc<handlers::ServerState> {
         let app_state = mock_app_state();
         let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
         let watcher = Arc::new(RwLock::new(FileWatcher::new(orchestrator.clone())));
@@ -2606,7 +2609,7 @@ mod tests {
             setup_completed: true,
             server_port: 6600,
             public_url: None,
-            remote_mcp: crate::RemoteMcpConfig::default(),
+            remote_mcp,
             ingress: Default::default(),
             ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
             registry_remote_url: None,
@@ -2621,6 +2624,11 @@ mod tests {
             model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
             vault: crate::vault::VaultService::ephemeral(),
         })
+    }
+
+    /// The SPA-mounted state, reused by the frontend tests and the T01 smoke.
+    async fn test_state_with_frontend(dir: &std::path::Path) -> Arc<handlers::ServerState> {
+        test_state_full(dir, crate::RemoteMcpConfig::default()).await
     }
 
     /// Build a test router with serve_frontend enabled, pointing at a temp dir
@@ -2644,7 +2652,7 @@ mod tests {
         );
         let on = create_router_with_gate_configured(
             test_state_with_frontend(dist.path()).await,
-            gate,
+            gate.clone(),
             true,
         );
 
@@ -2665,41 +2673,76 @@ mod tests {
             (status, body)
         }
 
-        // OFF par défaut : la santé This n'existe pas, le repli SPA réel répond.
+        // OFF par défaut : le repli SPA réel sert, avec son marqueur de contenu
+        // (pas seulement « ce n'est pas This »).
         let (status, body) = raw(off.clone(), "GET", "/_framework/health").await;
-        assert_eq!(
-            status, 200,
-            "OFF : la santé This est absente, le SPA répond"
-        );
+        assert_eq!(status, 200, "OFF : le SPA répond");
         assert!(
-            !body.contains("\"status\":\"ok\""),
-            "OFF : pas de corps de santé This"
+            body.contains("SPA"),
+            "OFF : marqueur SPA attendu, corps : {body}"
         );
 
-        // ON explicite : la vraie santé publique de this-rs répond, pas le SPA.
+        // ON explicite : la vraie santé publique de this-rs, plus le SPA.
         let (status, body) = raw(on.clone(), "GET", "/_framework/health").await;
-        assert_eq!(status, 200, "ON : santé publique this-rs");
-        assert!(
-            body.contains("\"status\":\"ok\""),
-            "corps de santé : {body}"
-        );
+        assert_eq!(status, 200, "ON : santé this-rs");
+        assert!(body.contains("\"status\":\"ok\""), "corps : {body}");
+        assert!(!body.contains("SPA"), "ON : ce n'est plus le repli SPA");
 
-        // ON : une route courte inconnue du sous-arbre rend 404, PAS le repli HTML
-        // du SPA monté.
+        // ON : une route courte inconnue du sous-arbre rend 404, PAS le repli HTML.
         let (status, body) = raw(on.clone(), "GET", "/_framework/inconnu").await;
         assert_eq!(status, 404, "ON : inconnu du sous-arbre This");
-        assert!(!body.contains("<html"), "pas de repli HTML : {body}");
+        assert!(!body.contains("SPA"), "pas de repli SPA : {body}");
 
-        // Routes MCP / WS historiques : inchangées, montage ou non.
-        for (m, u) in [("POST", "/mcp"), ("GET", "/ws/events")] {
-            let (so, bo) = raw(off.clone(), m, u).await;
-            let (sn, bn) = raw(on.clone(), m, u).await;
+        // MCP réellement actif : le vrai endpoint public OAuth répond (statut
+        // attendu, pas une simple égalité), montage This ou non.
+        let on_mcp = create_router_with_gate_configured(
+            test_state_full(
+                dist.path(),
+                crate::RemoteMcpConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await,
+            gate.clone(),
+            true,
+        );
+        for app in [off.clone(), on_mcp.clone()] {
+            let (status, _) = raw(app, "GET", "/.well-known/oauth-authorization-server").await;
             assert_eq!(
-                (so, bo.as_str()),
-                (sn, bn.as_str()),
-                "{m} {u} ne doit pas être masqué par le montage"
+                status, 200,
+                "le endpoint OAuth public répond quand MCP est actif, montage ou non"
             );
         }
+
+        // WS historique : identique, montage ou non.
+        let (s_off, b_off) = raw(off.clone(), "GET", "/ws/events").await;
+        let (s_on, b_on) = raw(on.clone(), "GET", "/ws/events").await;
+        assert_eq!(
+            (s_off, b_off.as_str()),
+            (s_on, b_on.as_str()),
+            "/ws/events ne doit pas être masqué"
+        );
+
+        // Garde PO levée (lecture seule) : une écriture PO est refusée 503, la
+        // santé This répond toujours — le sous-routeur, posé APRÈS le middleware,
+        // n'est pas géré par la garde PO (limite explicite avant T02).
+        let gate_ro = crate::storage::migrate::ReadOnlyGate::new();
+        let scope = gate_ro.enter();
+        let on_ro = create_router_with_gate_configured(
+            test_state_with_frontend(dist.path()).await,
+            gate_ro.clone(),
+            true,
+        );
+        assert_eq!(
+            status_and_code(on_ro.clone(), a_write()).await,
+            (503, crate::storage::migrate::READ_ONLY_CODE.to_string()),
+            "une écriture PO est refusée quand la garde est levée"
+        );
+        let (status, body) = raw(on_ro, "GET", "/_framework/health").await;
+        assert_eq!(status, 200, "la santé This répond, garde PO levée");
+        assert!(body.contains("\"status\":\"ok\""), "corps : {body}");
+        drop(scope);
     }
 
     /// Build a test router with a specific remote MCP config and no frontend, so
