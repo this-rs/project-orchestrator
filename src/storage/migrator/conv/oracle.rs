@@ -30,11 +30,10 @@
 use super::super::props_of;
 use super::super::target::{edge_print, node_print, Props};
 use super::*;
-use neo4rs::{BoltDate, BoltList, BoltMap, BoltNull, BoltString, Row};
-use std::collections::HashMap;
+use crate::neo4j::bolt_fixtures as bolt;
 
 fn s(x: &str) -> BoltType {
-    BoltType::String(BoltString::new(x))
+    bolt::text(x)
 }
 
 fn dt(rfc3339: &str) -> chrono::DateTime<chrono::FixedOffset> {
@@ -42,23 +41,12 @@ fn dt(rfc3339: &str) -> chrono::DateTime<chrono::FixedOffset> {
 }
 
 fn bolt_dt(rfc3339: &str) -> BoltType {
-    BoltType::DateTime(neo4rs::BoltDateTime::from(dt(rfc3339)))
+    bolt::datetime(dt(rfc3339))
 }
 
 /// Run the REAL glue (`props_of`) on one entity whose properties are `entries`.
 fn convert(label: &str, entries: Vec<(&str, BoltType)>) -> (Props, Losses) {
-    let mut m = HashMap::new();
-    for (k, v) in entries {
-        m.insert(BoltString::new(k), v);
-    }
-    let row = Row::new(
-        BoltList {
-            value: vec![s("p")],
-        },
-        BoltList {
-            value: vec![BoltType::Map(BoltMap { value: m })],
-        },
-    );
+    let row = bolt::property_row(entries);
     let mut l = Losses::default();
     let props = props_of(&row, label, &mut l).expect("the case is convertible");
     (props, l)
@@ -201,7 +189,7 @@ fn a_calendar_date_is_its_signed_day_count_from_the_source() {
     for (y, m, d) in [(1969, 12, 31), (1970, 1, 1), (2026, 11, 29), (1900, 1, 1)] {
         let nd = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
         let expected = nd.signed_duration_since(epoch).num_days();
-        let (p, l) = convert("Release", vec![("on", BoltType::Date(BoltDate::from(nd)))]);
+        let (p, l) = convert("Release", vec![("on", bolt::date(nd))]);
         assert_eq!(l, Losses::default());
         let Some(Value::Date(v)) = get(&p, "on") else {
             panic!("no Date")
@@ -216,9 +204,9 @@ fn a_calendar_date_is_its_signed_day_count_from_the_source() {
 fn an_absent_property_is_not_an_empty_string_nor_an_empty_list_nor_a_null() {
     let source = vec![
         ("s", s("")),
-        ("l", BoltType::List(BoltList { value: vec![] })),
-        ("n", BoltType::Null(BoltNull)),
-        ("m", BoltType::Map(BoltMap::new())),
+        ("l", bolt::list(vec![])),
+        ("n", bolt::null()),
+        ("m", bolt::map(vec![])),
     ];
     let source_keys: std::collections::BTreeSet<&str> = source.iter().map(|(k, _)| *k).collect();
     let (props, l) = convert("Note", source);
@@ -238,13 +226,9 @@ fn an_absent_property_is_not_an_empty_string_nor_an_empty_list_nor_a_null() {
     let prints = [
         node_print("Note", 1, &Props::new()),
         node_print("Note", 1, &one("k", s(""))),
-        node_print(
-            "Note",
-            1,
-            &one("k", BoltType::List(BoltList { value: vec![] })),
-        ),
-        node_print("Note", 1, &one("k", BoltType::Null(BoltNull))),
-        node_print("Note", 1, &one("k", BoltType::Map(BoltMap::new()))),
+        node_print("Note", 1, &one("k", bolt::list(vec![]))),
+        node_print("Note", 1, &one("k", bolt::null())),
+        node_print("Note", 1, &one("k", bolt::map(vec![]))),
     ];
     let hashes: std::collections::BTreeSet<u64> = prints.iter().map(|p| p.hash).collect();
     assert_eq!(hashes.len(), prints.len(), "no two of them collapse");
@@ -256,10 +240,10 @@ fn an_absent_property_is_not_an_empty_string_nor_an_empty_list_nor_a_null() {
 
 #[test]
 fn a_list_keeps_order_and_nulls_and_a_map_is_normalised_to_sorted_keys() {
-    let list = |xs: Vec<BoltType>| BoltType::List(BoltList { value: xs });
-    let int = |i| BoltType::Integer(neo4rs::BoltInteger::new(i));
-    let ab = list(vec![int(1), BoltType::Null(BoltNull), s("a"), list(vec![])]);
-    let ba = list(vec![list(vec![]), s("a"), BoltType::Null(BoltNull), int(1)]);
+    let list = bolt::list;
+    let int = bolt::integer;
+    let ab = list(vec![int(1), bolt::null(), s("a"), list(vec![])]);
+    let ba = list(vec![list(vec![]), s("a"), bolt::null(), int(1)]);
 
     let (p, l) = convert("Note", vec![("xs", ab.clone())]);
     assert_eq!(l, Losses::default());
@@ -286,13 +270,7 @@ fn a_list_keeps_order_and_nulls_and_a_map_is_normalised_to_sorted_keys() {
     // NORMALISATION (documented): a Bolt map has no order, obrain's `Map` is a
     // BTreeMap. Whatever order the source keys came in, the output is sorted, and
     // the content is the same.
-    let mk = |keys: &[&str]| {
-        let mut m = BoltMap::new();
-        for k in keys {
-            m.put(BoltString::new(k), int(k.len() as i64));
-        }
-        BoltType::Map(m)
-    };
+    let mk = |keys: &[&str]| bolt::map(keys.iter().map(|k| (*k, int(k.len() as i64))).collect());
     let (a, la) = convert("Note", vec![("m", mk(&["zz", "a", "mmm"]))]);
     let (b, lb) = convert("Note", vec![("m", mk(&["mmm", "zz", "a"]))]);
     assert_eq!((la, lb), (Losses::default(), Losses::default()));
@@ -344,10 +322,7 @@ fn a_business_uuid_is_never_case_folded_or_reformatted() {
 
 #[test]
 fn a_duplicated_relationship_counts_twice_and_the_source_count_is_the_oracle() {
-    let (props, _) = convert(
-        "",
-        vec![("w", BoltType::Integer(neo4rs::BoltInteger::new(1)))],
-    );
+    let (props, _) = convert("", vec![("w", bolt::integer(1))]);
     // The SOURCE has two parallel (a)-[:LINKED_TO {w:1}]->(b) with no distinguishing property.
     let source_edges = 2u64;
     let one = edge_print("LINKED_TO", 1, 2, &props);

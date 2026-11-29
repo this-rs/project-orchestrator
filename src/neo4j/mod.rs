@@ -9,6 +9,9 @@ mod alert;
 pub(crate) mod analytics;
 pub(crate) mod batch;
 pub mod beliefs;
+// Test-only Bolt inputs for the migrator's tests (adapter side of the storage boundary).
+#[cfg(all(test, feature = "obrain-backend"))]
+pub(crate) mod bolt_fixtures;
 mod chat;
 pub mod client;
 mod code;
