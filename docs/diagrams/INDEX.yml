@@ -67,6 +67,7 @@ diagrams:
     covers:
       - "backend:desktop/src-tauri/src/{ipc,ws_bridge}.rs"
       - "backend:src/{inprocess,inprocess_ws,listener}.rs"
+      - "backend:src/mcp/{channel,router_client,transport}.rs"
   - name: po-activity-hub
     owner: theotime
     status: verified
@@ -312,8 +313,12 @@ diagrams:
   - name: po-mcp
     owner: theotime
     status: planned
+    # Arbitrage : les trois modules du canal natif (channel, router_client,
+    # transport) sont le transport de la fenetre vers le moteur, pas le
+    # protocole MCP — ils appartiennent a po-desktop-native-transport. Le glob
+    # ne sait pas dire « sauf », donc le reste est enumere.
     covers:
-      - "backend:src/mcp/**"
+      - "backend:src/mcp/{formatter,handlers,http_client,http_transport,mod,pipeline_handler,protocol,response_budget,server,tools}.rs"
       - "backend:src/bin/mcp_server.rs"
   - name: po-mcp-federation
     owner: theotime

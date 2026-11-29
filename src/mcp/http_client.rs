@@ -6,7 +6,9 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use super::transport::ToolTransport;
 use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -322,6 +324,51 @@ impl McpHttpClient {
                 body_excerpt
             ))
         }
+    }
+}
+
+#[async_trait]
+impl ToolTransport for McpHttpClient {
+    async fn get(&self, path: &str) -> Result<Value> {
+        McpHttpClient::get(self, path).await
+    }
+    async fn get_with_query(&self, path: &str, query: &[(String, String)]) -> Result<Value> {
+        McpHttpClient::get_with_query(self, path, query).await
+    }
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::post(self, path, body).await
+    }
+    async fn put(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::put(self, path, body).await
+    }
+    async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::patch(self, path, body).await
+    }
+    async fn delete(&self, path: &str) -> Result<Value> {
+        McpHttpClient::delete(self, path).await
+    }
+    async fn delete_with_body(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::delete_with_body(self, path, body).await
+    }
+    async fn send_if_match(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        if_match: Option<u64>,
+    ) -> Result<Value> {
+        McpHttpClient::send_if_match(self, method, path, body, if_match).await
+    }
+    async fn vault_call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        McpHttpClient::vault_call(self, method, path, body).await
+    }
+    fn tool_profile(&self) -> crate::auth::tool_profile::ToolProfile {
+        McpHttpClient::tool_profile(self)
     }
 }
 

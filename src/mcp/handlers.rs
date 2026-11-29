@@ -1,8 +1,9 @@
 //! MCP Tool handlers
 //!
-//! All tool calls are proxied to the REST API via McpHttpClient.
+//! All tool calls are dispatched through a [`ToolTransport`]: the HTTP client
+//! (external clients) or the in-process router (native desktop mode).
 //! Mega-tool names (e.g. "project") are resolved to legacy names
-//! (e.g. "list_projects") before HTTP routing.
+//! (e.g. "list_projects") before routing.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -10,8 +11,9 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use super::http_client::{
-    extract_id, extract_optional_string, extract_string, extract_string_array, McpHttpClient,
+    extract_id, extract_optional_string, extract_string, extract_string_array,
 };
+use super::transport::ToolTransport;
 use crate::graph::models::profile_by_name;
 use crate::neurons::intent::{IntentDetector, QueryIntentMode};
 
@@ -849,7 +851,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
 /// For external MCP tools (FQN format "server_id::tool_name"), the handler
 /// routes directly to the connected MCP server via the federation registry.
 pub struct ToolHandler {
-    client: McpHttpClient,
+    client: std::sync::Arc<dyn ToolTransport>,
     /// Trajectory collector for decision capture (fire-and-forget).
     /// None when collection is disabled.
     collector: Option<std::sync::Arc<neural_routing_runtime::TrajectoryCollector>>,
@@ -862,10 +864,10 @@ pub struct ToolHandler {
 }
 
 impl ToolHandler {
-    /// Create a new ToolHandler with an HTTP client.
-    pub fn new(http_client: McpHttpClient) -> Self {
+    /// Create a new ToolHandler over a transport (HTTP client or in-process router).
+    pub fn new<T: ToolTransport + 'static>(transport: T) -> Self {
         Self {
-            client: http_client,
+            client: std::sync::Arc::new(transport),
             collector: None,
             mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
             validator: crate::validate::Validator::from_env(),
@@ -873,12 +875,12 @@ impl ToolHandler {
     }
 
     /// Create a new ToolHandler with trajectory collection enabled.
-    pub fn with_collector(
-        http_client: McpHttpClient,
+    pub fn with_collector<T: ToolTransport + 'static>(
+        transport: T,
         collector: std::sync::Arc<neural_routing_runtime::TrajectoryCollector>,
     ) -> Self {
         Self {
-            client: http_client,
+            client: std::sync::Arc::new(transport),
             collector: Some(collector),
             mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
             validator: crate::validate::Validator::from_env(),
@@ -890,9 +892,9 @@ impl ToolHandler {
         self.mcp_registry = registry;
     }
 
-    /// Get the HTTP client.
-    fn http(&self) -> &McpHttpClient {
-        &self.client
+    /// Get the transport (HTTP client or in-process router).
+    fn http(&self) -> &dyn ToolTransport {
+        self.client.as_ref()
     }
 
     /// Replace the validation runner (tests inject a temp-dir validator so the
@@ -6944,6 +6946,7 @@ mod update_body_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::http_client::McpHttpClient;
     #[allow(unused_imports)]
     use serde_json::json;
 
