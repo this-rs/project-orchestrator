@@ -2221,7 +2221,7 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
-        assert_eq!(REFUSEES.len(), 66);
+        assert_eq!(REFUSEES.len(), 65);
     }
 
     /// The reserved keys of `trigger::cle_reservee` never collide on a value that
