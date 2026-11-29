@@ -134,7 +134,20 @@ impl StorageBackend {
         // returns, so nothing can write while a migration runs.
         let chosen = Self::resolve_kind(config, migrator, gate).await?;
         let built = match chosen.kind {
-            BackendKind::Default => Self::default_backend(&chosen.config).await,
+            BackendKind::Default => {
+                if let Some(path) = chosen
+                    .config
+                    .storage_obrain_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    migrate::verifier_retour_default(std::path::Path::new(&crate::expand_tilde(
+                        path,
+                    )))?;
+                }
+                Self::default_backend(&chosen.config).await
+            }
             BackendKind::Memory => Self::memory_backend(&chosen.config).await,
             BackendKind::Obrain => Self::obrain_backend(&chosen.config, chosen.scratch).await,
         };
@@ -149,8 +162,8 @@ impl StorageBackend {
     /// - the only migration is `default` → `obrain` (any other target is a
     ///   named refusal: copying into an in-memory store makes no sense);
     /// - a target already migrated (its marker) is served without a copy;
-    /// - a rollback stays on the source and says so at `error` level (the
-    ///   writes made on the target since the switch are not on the source);
+    /// - a rollback can stay on the source when the configured target has no
+    ///   unresolved authority or rollback trace;
     /// - a disposable run that fails refuses to start;
     /// - a non-disposable verification failure stays on the source, by name.
     async fn resolve_kind(
@@ -632,6 +645,135 @@ mod tests {
             from: Some("default".to_string()),
         };
         c
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    async fn adresse_du_banc(config: &mut Config) -> tokio::net::TcpListener {
+        let ecoute = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let adresse = ecoute.local_addr().unwrap();
+        config.neo4j_uri = format!("bolt://{adresse}");
+        config.neo4j_user = "fixture".into();
+        config.neo4j_password = "fixture".into();
+        config.meilisearch_url = format!("http://{adresse}");
+        config.meilisearch_key = "fixture".into();
+        ecoute
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    async fn refuser_avant_connexion(
+        config: &Config,
+        ecoute: &tokio::net::TcpListener,
+        motif: &str,
+    ) {
+        let verdict = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                arrivee = ecoute.accept() => panic!("la fabrique a atteint la sentinelle TCP: {arrivee:?}"),
+                verdict = StorageBackend::from_config(config) => verdict,
+            }
+        })
+        .await
+        .expect("la décision locale doit achever avant le délai");
+        let erreur = verdict.map(drop).unwrap_err();
+        let message = format!("{erreur:#}");
+        assert!(
+            message.contains("storage rollback refused") && message.contains(motif),
+            "{message}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn g10_from_config_refuse_une_migration_avant_le_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cible = dir.path().join("target");
+        std::fs::create_dir(&cible).unwrap();
+        let done = cible.join(DONE_MARKER);
+        let contenu =
+            br#"{"version":1,"source":"default","target":"obrain","nodes":{},"relationships":{}}"#;
+        std::fs::write(&done, contenu).unwrap();
+        let mut config = migrating_config(DEFAULT_BACKEND, dir.path());
+        let ecoute = adresse_du_banc(&mut config).await;
+
+        config.storage_migration.from = None;
+        refuser_avant_connexion(&config, &ecoute, DONE_MARKER).await;
+        config.storage_migration.from = Some(DEFAULT_BACKEND.into());
+        refuser_avant_connexion(&config, &ecoute, DONE_MARKER).await;
+        config.storage_backend = OBRAIN_BACKEND.into();
+        config.storage_migration.rollback = true;
+        refuser_avant_connexion(&config, &ecoute, DONE_MARKER).await;
+        assert_eq!(std::fs::read(&done).unwrap(), contenu);
+        assert!(!cible.join(migrate::ROLLBACK_MARKER).exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn g10_from_config_refuse_les_traces_incertaines_avant_le_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cible = dir.path().join("target");
+        std::fs::create_dir(&cible).unwrap();
+        let mut config = migrating_config(DEFAULT_BACKEND, dir.path());
+        config.storage_migration.from = None;
+        let ecoute = adresse_du_banc(&mut config).await;
+        let trace = cible.join(migrate::ROLLBACK_MARKER);
+        for contenu in [
+            b"2026-11-29T00:00:00Z".as_slice(),
+            br#"{"phase":"PREPARE"}"#,
+            &[0xff],
+        ] {
+            std::fs::write(&trace, contenu).unwrap();
+            refuser_avant_connexion(&config, &ecoute, "état de rollback non réconcilié").await;
+            assert_eq!(std::fs::read(&trace).unwrap(), contenu);
+        }
+        std::fs::remove_file(&trace).unwrap();
+        std::os::unix::fs::symlink("absent", &trace).unwrap();
+        refuser_avant_connexion(&config, &ecoute, "lien symbolique").await;
+        assert_eq!(
+            std::fs::read_link(&trace).unwrap().as_path(),
+            std::path::Path::new("absent")
+        );
+        std::fs::remove_file(&trace).unwrap();
+
+        let attestation = dir.path().join(".target.po-publish-attested");
+        std::fs::write(&attestation, b"fixture de trace").unwrap();
+        refuser_avant_connexion(&config, &ecoute, "trace de publication").await;
+        assert_eq!(std::fs::read(attestation).unwrap(), b"fixture de trace");
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn g10_from_config_legacy_vierge_atteint_la_sentinelle_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cible = dir.path().join("target");
+        let mut config = migrating_config(DEFAULT_BACKEND, dir.path());
+        config.storage_migration.from = None;
+        let chemin = config.storage_obrain_path.take();
+        // Positive control: the actual constructor does try the loopback host.
+        // Neither this test nor the listener implements a backend protocol.
+        for (i, chemin) in [None, chemin.clone(), chemin].into_iter().enumerate() {
+            if i == 2 {
+                std::fs::create_dir(&cible).unwrap();
+            }
+            config.storage_obrain_path = chemin;
+            let ecoute = adresse_du_banc(&mut config).await;
+            let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    arrivee = ecoute.accept() => arrivee.unwrap(),
+                    verdict = StorageBackend::from_config(&config) => panic!("le legacy vierge doit atteindre la sentinelle : {:?}", verdict.map(drop)),
+                }
+            })
+            .await
+            .expect("aucune connexion à la sentinelle locale");
+            assert!(client.1.ip().is_loopback());
+            if i == 2 {
+                assert!(std::fs::read_dir(&cible).unwrap().next().is_none());
+            } else {
+                assert!(!cible.exists());
+            }
+        }
     }
 
     #[tokio::test]

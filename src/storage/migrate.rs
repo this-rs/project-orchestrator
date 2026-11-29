@@ -46,10 +46,8 @@ pub const READ_ONLY_STATUS: u16 = 503;
 /// presence makes every later start serve the target without copying again.
 pub const DONE_MARKER: &str = ".po-migration-done";
 
-/// Written next to [`DONE_MARKER`] when a rollback starts the process on the
-/// source of an already migrated target: the trace that lets a later start say
-/// loudly that the writes made on the source during the rollback are not in the
-/// target it is about to serve again.
+/// Trace left next to [`DONE_MARKER`] by older binaries when a rollback opened
+/// the source. Its presence leaves the return to `default` unproved.
 pub const ROLLBACK_MARKER: &str = ".po-migration-rolled-back";
 
 /// Version of the [`DONE_MARKER`] content.
@@ -443,6 +441,119 @@ pub(crate) fn holds_anything(dest: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// A configured target with migration or rollback traces cannot clear a
+/// return to `default`. This is a read-only refusal, shared by config rollback
+/// and direct selection. It does not inspect or open the graph.
+pub(super) fn verifier_retour_default(dest: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    lire_autorite_cible(dest)
+        .with_context(|| format!("storage rollback refused for {}", dest.display()))
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[allow(clippy::unnecessary_cast)] // st_mode differs in width across targets.
+fn lire_autorite_cible(dest: &Path) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::ffi::{OsStr, OsString};
+
+    let ouvrir = |path: &Path| {
+        rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("lecture du répertoire {}", path.display()))
+    };
+    let verifier = |fd: &std::os::fd::OwnedFd, nom: &OsStr, motif: &str| match rustix::fs::statat(
+        fd,
+        nom,
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("marqueur illisible {}", nom.to_string_lossy())),
+        Ok(st) if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile => {
+            bail!("{motif} ({})", nom.to_string_lossy());
+        }
+        Ok(_) => bail!(
+            "marqueur non régulier ou lien symbolique ({})",
+            nom.to_string_lossy()
+        ),
+    };
+
+    let mut chemin = std::path::absolute(dest)?;
+    match std::fs::symlink_metadata(&chemin) {
+        Ok(_) => {
+            chemin = std::fs::canonicalize(&chemin)?;
+            let fd = ouvrir(&chemin)?;
+            // Presence is enough to refuse. No marker body is needed to clear
+            // this path, so a malformed, foreign or oversized body cannot bypass it.
+            for (nom, motif) in [
+                (ROLLBACK_MARKER, "état de rollback non réconcilié"),
+                (
+                    ".po-migration-rolled-back.tmp",
+                    "état de rollback non réconcilié",
+                ),
+                (
+                    ".po-writes-since-switch",
+                    "écritures post-bascule non réconciliées",
+                ),
+                (
+                    DONE_MARKER,
+                    "marqueur de migration présent : continuité non prouvée",
+                ),
+                (".po-migration-done.tmp", "marqueur de migration temporaire"),
+                ("po-obrain-base", "autorité Obrain indéterminée"),
+                ("po-base-id", "autorité Obrain indéterminée"),
+                ("substrate.meta", "autorité Obrain indéterminée"),
+            ] {
+                verifier(&fd, OsStr::new(nom), motif)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    if let (Some(parent), Some(nom)) = (chemin.parent(), chemin.file_name()) {
+        if !parent.try_exists()? {
+            return Ok(());
+        }
+        let fd = ouvrir(&std::fs::canonicalize(parent)?)?;
+        for suffixe in [
+            ".po-publish-attested",
+            ".po-publish-attested.tmp",
+            ".po-publish-pending",
+            ".po-publish-pending.tmp",
+        ] {
+            let mut trace = OsString::from(".");
+            trace.push(nom);
+            trace.push(suffixe);
+            verifier(
+                &fd,
+                &trace,
+                "trace de publication : autorité non réconciliée",
+            )?;
+        }
+        #[cfg(feature = "obrain-backend")]
+        {
+            let traces = super::publish::scanner_traces(&chemin)?;
+            if !traces.stagings.is_empty() || traces.temoin || traces.temoin_tmp {
+                bail!("publication inachevée : autorité non réconciliée");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn lire_autorite_cible(dest: &Path) -> anyhow::Result<()> {
+    if holds_anything(dest)? {
+        anyhow::bail!("autorité indéterminée : lecture des marqueurs indisponible");
+    }
+    Ok(())
+}
+
 /// Flush the directory entry of `dir` (a rename or a creation is durable only
 /// once its directory is).
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
@@ -600,8 +711,8 @@ async fn copy_and_verify(
 /// Run the startup migration. The caller holds `_held` (the read-only scope of
 /// the gate) until the chosen backend is built.
 ///
-/// - **rollback**: stay on the source (never a copy). In a disposable run, a
-///   refusal: a disposable environment never falls back on the real source.
+/// - **rollback**: stay on the source only when the target has no authority or
+///   rollback trace. A disposable environment never falls back on the real source.
 /// - **disposable**: copy into a fresh scratch directory and verify; ANY
 ///   failure is a refusal to start (`Err`), and the scratch is removed.
 /// - otherwise, under the cross-process [`MigrationLock`] of the target:
@@ -642,30 +753,12 @@ pub async fn run_startup_migration(
     }
 
     if req.rollback {
-        let migrated = match req.configured_dest.as_deref() {
-            Some(d) => read_marker(d).ok().flatten().is_some(),
-            None => false,
-        };
-        let reason = if migrated {
-            // The trace a later start reads: after this rollback, writes land
-            // on the source and the target stops being current.
-            if let Some(d) = req.configured_dest.as_deref() {
-                let marker = d.join(ROLLBACK_MARKER);
-                if !marker.exists() {
-                    let _ = std::fs::write(&marker, chrono::Utc::now().to_rfc3339());
-                }
-            }
-            format!(
-                "rollback demanded by configuration — staying on the source; the target was \
-                 already migrated, so every write made on '{}' since the switch is NOT visible \
-                 on the source, and every write made on the source from now on will NOT be in \
-                 the target if the rollback is later removed",
-                req.target
-            )
-        } else {
-            "rollback demanded by configuration — staying on the source".to_string()
-        };
-        return Ok(StartupOutcome::StayOnSource { reason });
+        if let Some(dest) = req.configured_dest.as_deref() {
+            verifier_retour_default(dest)?;
+        }
+        return Ok(StartupOutcome::StayOnSource {
+            reason: "rollback demanded by configuration — staying on the source".into(),
+        });
     }
 
     let Some(dest) = req.configured_dest.clone() else {
@@ -1200,7 +1293,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rollback_stays_on_the_source_and_says_writes_since_the_switch_are_lost() {
+    async fn rollback_refuses_a_migrated_target_without_creating_a_trace() {
         let gate = ReadOnlyGate::new();
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("base");
@@ -1214,8 +1307,12 @@ mod tests {
         req.rollback = true;
         let ro = gate.enter();
         let fake = Fake::new(&gate, data());
-        let reason = stay_reason(run_startup_migration(&req, &fake, &ro).await.unwrap());
-        assert!(reason.contains("NOT visible on the source"), "{reason}");
+        let err = run_startup_migration(&req, &fake, &ro).await.unwrap_err();
+        assert!(
+            err.to_string().contains("storage rollback refused"),
+            "{err:#}"
+        );
+        assert!(!dest.join(ROLLBACK_MARKER).exists());
         assert_eq!(fake.copies(), 0);
     }
 
@@ -1461,8 +1558,8 @@ mod tests {
         }
     }
 
-    /// A rollback leaves a trace; the next start that serves the marked target
-    /// says so (once), and an ordinary restart says nothing.
+    /// A trace written by an older binary is still reported on the existing
+    /// v1 target-serving path. This fixture does not perform a rollback.
     #[tokio::test]
     async fn serving_the_target_after_a_rollback_is_reported_once() {
         let gate = ReadOnlyGate::new();
@@ -1485,21 +1582,7 @@ mod tests {
             "{plain:?}"
         );
 
-        let mut rb = request(&dest);
-        rb.rollback = true;
-        let reason = stay_reason(
-            run_startup_migration(&rb, &Fake::new(&gate, data()), &ro)
-                .await
-                .unwrap(),
-        );
-        assert!(
-            reason.contains("from now on will NOT be in the target"),
-            "{reason}"
-        );
-        assert!(
-            dest.join(ROLLBACK_MARKER).is_file(),
-            "the rollback leaves a trace"
-        );
+        std::fs::write(dest.join(ROLLBACK_MARKER), "2026-11-29T00:00:00Z").unwrap();
 
         let after = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro)
             .await
