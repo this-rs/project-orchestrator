@@ -262,7 +262,11 @@ pub(super) struct EntreeDecision {
 }
 
 impl EntreeDecision {
-    fn depuis_lecteur(noeud: NodeId, projet: Option<Uuid>, get: Lecture<'_>) -> Result<Self> {
+    fn depuis_lecteur(
+        noeud: NodeId,
+        projet: Option<Uuid>,
+        get: &dyn Fn(&str) -> Option<Value>,
+    ) -> Result<Self> {
         let mut decision = lire_decision(get)?;
         let (vecteur, modele) = VecteurStocke::lire(BLOC_EMBEDDING, get);
         if let Some(modele) = modele {
@@ -886,7 +890,9 @@ impl DecisionStore for ObrainGraphStore {
             },
             None => None,
         };
-        let store = self.clone();
+        let store = Self {
+            interne: self.interne.clone(),
+        };
         let valeurs = Arc::from(query_embedding);
         tokio::task::spawn_blocking(move || {
             let requete = Embedding::nouveau(valeurs)?;
