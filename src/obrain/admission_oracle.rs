@@ -10,13 +10,19 @@
 //!     validation qui échoue n'a rien écrit, parce qu'elle précède la première écriture ;
 //!  2. `ecrire` : lecture du tuple, création du nœud, puis chaque champ posé un à un
 //!     (crash possible entre deux champs : `Interruption::AvantEtape`), puis
-//!     `rendre_durable`. Le `Pending` n'est acquitté qu'après ce fsync ;
-//!  3. contrôle du watermark WAL, puis effet (dispatch), uniquement pour l'appelant qui
-//!     vient d'acquérir la réservation fraîche ;
+//!     `rendre_durable`. Sous le même verrou, juste après ce fsync, la taille du WAL est
+//!     prise comme BORNE de CETTE frame : tout écrivain passe par le verrou, donc aucune
+//!     autre frame ne s'intercale entre le fsync et la lecture de la borne ;
+//!  3. contrôle : les octets WAL durables doivent couvrir la borne de cette réservation
+//!     (jamais la fin globale du WAL, qui peut avoir grandi depuis) ; puis effet
+//!     (dispatch), uniquement pour l'appelant qui vient d'acquérir la réservation fraîche ;
 //!  4. `ecrire` terminal (`done` ou `ambiguous`), rendu durable.
 //!
 //! Un crash entre 2 et 4 laisse un `Pending` sans terminal (ou un nœud partiel) :
 //! à la réouverture, le tuple est `Unknown` et n'est jamais rejoué.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use obrain_common::types::{NodeId, Value};
@@ -52,8 +58,9 @@ pub(super) enum Issue {
 pub(super) enum Lecture {
     /// Réservation déjà présente (quel que soit son état).
     Existante(Trouve),
-    /// Réservation fraîche : `Pending` acquitté durablement, l'effet reste à faire.
-    Creee { tour: i64 },
+    /// Réservation fraîche : `Pending` acquitté durablement. `borne` est la taille du
+    /// WAL juste après le fsync de CETTE frame, prise sous le verrou d'écriture.
+    Creee { tour: i64, borne: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +139,20 @@ fn prochain_tour(w: &Ecriture<'_>) -> i64 {
         + 1
 }
 
+/// Taille courante du fichier WAL du store (octets écrits, fsync ou non).
+fn taille_wal(chemin: &Path) -> Result<u64> {
+    Ok(std::fs::metadata(chemin.join(NOM_WAL))?.len())
+}
+
+/// Octets du WAL couverts par un fsync terminé (le watermark durable).
+fn durable_octets(store: &ObrainGraphStore) -> Result<u64> {
+    store
+        .interne
+        .db
+        .wal_octets_durables()
+        .ok_or_else(|| anyhow!("base non persistante : pas de watermark WAL"))
+}
+
 /// Étape 2 : lecture puis création sous un seul `ecrire`, acquittée après fsync.
 pub(super) async fn reserver_jusqu_au_pending(
     store: &ObrainGraphStore,
@@ -166,20 +187,11 @@ pub(super) async fn reserver_jusqu_au_pending(
             w.poser(noeud, "etat", Value::from("pending"));
             // L'acquittement : le fsync doit réussir avant que le `Pending` soit visible.
             w.rendre_durable()?;
-            Ok(Lecture::Creee { tour })
+            // Borne de CETTE frame : lue après le fsync, sous le même verrou.
+            let borne = taille_wal(&w.interne.chemin)?;
+            Ok(Lecture::Creee { tour, borne })
         })
         .await
-}
-
-/// Watermark : (octets WAL durables, taille du WAL courant).
-fn watermark(store: &ObrainGraphStore) -> Result<(u64, u64)> {
-    let durable = store
-        .interne
-        .db
-        .wal_octets_durables()
-        .ok_or_else(|| anyhow!("base non persistante : pas de watermark WAL"))?;
-    let fin = std::fs::metadata(store.interne.chemin.join(NOM_WAL))?.len();
-    Ok((durable, fin))
 }
 
 /// Étape 4 : état terminal sous verrou, durable avant de rendre la main.
@@ -199,22 +211,29 @@ pub(super) async fn terminer(store: &ObrainGraphStore, cle: Cle, ok: bool) -> Re
         .await
 }
 
-/// Admission complète : pending durable, watermark, effet unique, terminal.
-pub(super) async fn reserver(
+/// Admission complète, avec un point de rendez-vous optionnel entre le retour de
+/// l'acquittement et le contrôle de durabilité (test seulement).
+pub(super) async fn reserver_barreau(
     store: &ObrainGraphStore,
     cle: Cle,
     contenu: &str,
     effet: impl FnOnce() -> bool + Send,
+    barreau: Option<Arc<tokio::sync::Barrier>>,
 ) -> Result<Issue> {
     let emp = empreinte(contenu);
     match reserver_jusqu_au_pending(store, cle.clone(), emp).await? {
         Lecture::Existante(t) => Ok(classer(&t, emp)),
-        Lecture::Creee { tour } => {
-            let (durable, fin) = watermark(store)?;
-            if durable < fin {
+        Lecture::Creee { tour, borne } => {
+            if let Some(b) = barreau {
+                b.wait().await;
+            }
+            // La frame de CETTE réservation doit être durable avant tout effet. Une
+            // frame ultérieure d'une autre réservation ne change pas cette borne.
+            let durable = durable_octets(store)?;
+            if durable < borne {
                 bail!(
-                    "Pending acquitté mais watermark WAL non couvert ({durable} < {fin}) : \
-                     aucun effet, réconciliation"
+                    "Pending acquitté mais sa frame n'est pas durable ({durable} < borne \
+                     {borne}) : aucun effet, réconciliation"
                 );
             }
             let ok = effet();
@@ -224,6 +243,16 @@ pub(super) async fn reserver(
             Ok(Issue::Admitted { tour })
         }
     }
+}
+
+/// Admission complète sans rendez-vous.
+pub(super) async fn reserver(
+    store: &ObrainGraphStore,
+    cle: Cle,
+    contenu: &str,
+    effet: impl FnOnce() -> bool + Send,
+) -> Result<Issue> {
+    reserver_barreau(store, cle, contenu, effet, None).await
 }
 
 /// Classe une réservation existante. Un nœud partiel, ou tout état autre que
@@ -243,7 +272,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     fn cle(identite: &str, session: &str, cle: &str) -> Cle {
         Cle {
@@ -335,24 +363,126 @@ mod tests {
         assert_eq!(effets, 0, "aucun effet quand l'acquittement échoue");
     }
 
+    /// Mutant de barrière : sans fsync (`Durabilite::Aucune`, réservé aux tests), la
+    /// frame n'est pas durable. La barrière doit refuser l'effet. Si le contrôle de
+    /// borne est retiré du code, cet appel exécute l'effet et le témoin tombe rouge.
     #[tokio::test]
-    async fn le_watermark_couvre_l_acquittement_avant_l_effet() {
-        let (_dir, _chemin, store) = base_persistante();
-        // `Mutex` et non `Cell` : la fermeture d'effet doit être `Send`.
-        let mesure: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+    async fn sans_fsync_la_barriere_refuse_l_effet() {
+        let store = ObrainGraphStore::open_temporary_avec(Durabilite::Aucune)
+            .expect("base temporaire sans fsync");
+        let mut effets = 0;
         let res = reserver(&store, cle("u1", "s1", "k1"), "bonjour", || {
-            // Au moment de l'effet, le fsync du Pending doit déjà couvrir le WAL.
-            *mesure.lock().unwrap() = Some(watermark(&store).unwrap());
+            effets += 1;
+            true
+        })
+        .await;
+        assert!(res.is_err(), "frame non durable : aucun effet ({res:?})");
+        assert_eq!(effets, 0, "barrière de durabilité absente ou contournée");
+    }
+
+    #[tokio::test]
+    async fn la_borne_de_cette_frame_est_couverte_avant_l_effet() {
+        let (_dir, _chemin, store) = base_persistante();
+        let Lecture::Creee { borne, .. } =
+            reserver_jusqu_au_pending(&store, cle("u1", "s1", "k1"), empreinte("bonjour"))
+                .await
+                .unwrap()
+        else {
+            panic!("création fraîche attendue");
+        };
+        let durable = durable_octets(&store).unwrap();
+        assert!(
+            durable >= borne,
+            "frame non durable : {durable} < borne {borne}"
+        );
+    }
+
+    /// Une frame écrite APRÈS la borne d'une réservation ne doit ni fausser cette borne
+    /// ni la rendre refusée : la vérification porte sur la borne propre à la réservation.
+    #[tokio::test]
+    async fn une_frame_posterieure_ne_fausse_pas_la_borne() {
+        let (_dir, chemin, store) = base_persistante();
+        let Lecture::Creee { borne: borne_a, .. } =
+            reserver_jusqu_au_pending(&store, cle("u1", "s1", "kA"), empreinte("a"))
+                .await
+                .unwrap()
+        else {
+            panic!("création fraîche attendue pour A");
+        };
+        let Lecture::Creee { borne: borne_b, .. } =
+            reserver_jusqu_au_pending(&store, cle("u1", "s1", "kB"), empreinte("b"))
+                .await
+                .unwrap()
+        else {
+            panic!("création fraîche attendue pour B");
+        };
+        assert!(borne_b > borne_a, "B est écrite après A");
+        assert!(
+            taille_wal(&chemin).unwrap() > borne_a,
+            "la frame de B est bien présente après la borne de A"
+        );
+        let durable = durable_octets(&store).unwrap();
+        assert!(
+            durable >= borne_a,
+            "la borne de A reste couverte : {durable} < {borne_a}"
+        );
+    }
+
+    /// Deux clés distinctes : chacune atteint son rendez-vous après son acquittement,
+    /// et aucune n'exécute l'effet avant que l'autre ait acquitté.
+    #[tokio::test]
+    async fn deux_cles_distinctes_se_rejoignent_entre_retour_et_effet() {
+        let (_dir, _chemin, store) = base_persistante();
+        let barriere = Arc::new(tokio::sync::Barrier::new(2));
+        let (ea, eb) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (ra, rb) = tokio::join!(
+            reserver_barreau(
+                &store,
+                cle("u1", "s1", "kA"),
+                "a",
+                || {
+                    ea.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                Some(barriere.clone()),
+            ),
+            reserver_barreau(
+                &store,
+                cle("u1", "s1", "kB"),
+                "b",
+                || {
+                    eb.fetch_add(1, Ordering::SeqCst);
+                    true
+                },
+                Some(barriere.clone()),
+            ),
+        );
+        assert!(matches!(ra.unwrap(), Issue::Admitted { .. }), "A admise");
+        assert!(matches!(rb.unwrap(), Issue::Admitted { .. }), "B admise");
+        assert_eq!(ea.load(Ordering::SeqCst), 1);
+        assert_eq!(eb.load(Ordering::SeqCst), 1);
+        assert_eq!(compte_tours(&store), 2);
+    }
+
+    /// Doublon de même clé pendant la fenêtre : le `Pending` de A existe, B n'exécute
+    /// jamais l'effet et lit `Unknown`.
+    #[tokio::test]
+    async fn doublon_de_la_meme_cle_pendant_la_fenetre_est_unknown_sans_effet() {
+        let (_dir, _chemin, store) = base_persistante();
+        let lecture =
+            reserver_jusqu_au_pending(&store, cle("u1", "s1", "k1"), empreinte("bonjour"))
+                .await
+                .unwrap();
+        assert!(matches!(lecture, Lecture::Creee { .. }));
+        let mut effets = 0;
+        let out = reserver(&store, cle("u1", "s1", "k1"), "bonjour", || {
+            effets += 1;
             true
         })
         .await
         .unwrap();
-        assert!(matches!(res, Issue::Admitted { .. }));
-        let (durable, fin) = mesure.lock().unwrap().expect("l'effet a été mesuré");
-        assert!(
-            durable >= fin,
-            "watermark {durable} < fin WAL {fin} : Pending non durable"
-        );
+        assert!(matches!(out, Issue::Unknown { .. }), "{out:?}");
+        assert_eq!(effets, 0, "doublon pendant la fenêtre : aucun effet");
     }
 
     #[tokio::test]
