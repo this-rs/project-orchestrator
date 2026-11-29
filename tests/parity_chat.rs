@@ -191,15 +191,27 @@ struct Difference {
     expected: Value,
     /// What the capture held.
     actual: Value,
+    /// The golden had NO such field/frame (as opposed to holding `null`).
+    expected_absent: bool,
+    /// The capture had NO such field/frame (as opposed to holding `null`).
+    actual_absent: bool,
 }
 
-fn short(v: &Value) -> String {
-    if v.is_null() {
+/// `absent` = the side had no such field/frame; a real JSON `null` prints as `null`.
+fn short(v: &Value, absent: bool) -> String {
+    if absent {
         return "<absent>".to_string();
     }
     let s = serde_json::to_string(v).unwrap_or_default();
     if s.len() > 60 {
-        format!("{}…", &s[..60])
+        // Never slice mid-character: back off to the largest char boundary <= 60. A
+        // multibyte character (French, emoji) at the cut would panic and mask the very
+        // difference this string is meant to show.
+        let mut end = 60;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
     } else {
         s
     }
@@ -208,25 +220,25 @@ fn short(v: &Value) -> String {
 impl fmt::Display for Difference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.field == "<frame>" {
-            match (self.expected.is_null(), self.actual.is_null()) {
+            match (self.expected_absent, self.actual_absent) {
                 (false, true) => write!(
                     f,
                     "frame #{}: missing (golden had {}, capture ended)",
                     self.index,
-                    short(&self.expected)
+                    short(&self.expected, self.expected_absent)
                 ),
                 (true, false) => write!(
                     f,
                     "frame #{}: extra (golden ended, capture had {})",
                     self.index,
-                    short(&self.actual)
+                    short(&self.actual, self.actual_absent)
                 ),
                 _ => write!(
                     f,
                     "frame #{}: expected {}, got {}",
                     self.index,
-                    short(&self.expected),
-                    short(&self.actual)
+                    short(&self.expected, self.expected_absent),
+                    short(&self.actual, self.actual_absent)
                 ),
             }
         } else {
@@ -235,8 +247,8 @@ impl fmt::Display for Difference {
                 "frame #{} field `{}`: expected {}, got {}",
                 self.index,
                 self.field,
-                short(&self.expected),
-                short(&self.actual)
+                short(&self.expected, self.expected_absent),
+                short(&self.actual, self.actual_absent)
             )
         }
     }
@@ -267,6 +279,8 @@ fn diff_values(
                         field: join_path(path, k),
                         expected: ev.clone(),
                         actual: Value::Null,
+                        expected_absent: false,
+                        actual_absent: true,
                     }),
                 }
             }
@@ -277,6 +291,8 @@ fn diff_values(
                         field: join_path(path, k),
                         expected: Value::Null,
                         actual: av.clone(),
+                        expected_absent: true,
+                        actual_absent: false,
                     });
                 }
             }
@@ -292,12 +308,16 @@ fn diff_values(
                         field: p,
                         expected: ev.clone(),
                         actual: Value::Null,
+                        expected_absent: false,
+                        actual_absent: true,
                     }),
                     (None, Some(av)) => out.push(Difference {
                         index,
                         field: p,
                         expected: Value::Null,
                         actual: av.clone(),
+                        expected_absent: true,
+                        actual_absent: false,
                     }),
                     (None, None) => unreachable!(),
                 }
@@ -310,6 +330,8 @@ fn diff_values(
                     field: path.to_string(),
                     expected: expected.clone(),
                     actual: actual.clone(),
+                    expected_absent: false,
+                    actual_absent: false,
                 });
             }
         }
@@ -343,12 +365,16 @@ fn compare(golden: &[Value], actual: &[Value]) -> Vec<Difference> {
                 field: "<frame>".to_string(),
                 expected: ge.clone(),
                 actual: Value::Null,
+                expected_absent: false,
+                actual_absent: true,
             }),
             (None, Some(ae)) => out.push(Difference {
                 index: i,
                 field: "<frame>".to_string(),
                 expected: Value::Null,
                 actual: ae.clone(),
+                expected_absent: true,
+                actual_absent: false,
             }),
             (None, None) => unreachable!(),
         }
@@ -536,6 +562,65 @@ fn compare_detects_a_changed_stable_field() {
 }
 
 #[test]
+fn compare_distinguishes_null_from_absent_field() {
+    // Fictional frame. The golden pins `stop_reason: null`; a capture that
+    // OMITS the key is a different wire shape, not an equal one.
+    let golden = vec![json!({"type": "result", "stop_reason": null, "seq": 0})];
+    let omitted = vec![json!({"type": "result", "seq": 0})];
+    let diffs = compare(&golden, &omitted);
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_eq!(diffs[0].field, "stop_reason");
+    assert!(!diffs[0].expected_absent, "the golden HAD the key (null)");
+    assert!(diffs[0].actual_absent, "the capture lacked the key");
+    assert_eq!(
+        diffs[0].to_string(),
+        "frame #0 field `stop_reason`: expected null, got <absent>"
+    );
+
+    // Converse: the golden has no key, the capture sends an explicit null.
+    let diffs = compare(&omitted, &golden);
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert!(diffs[0].expected_absent && !diffs[0].actual_absent);
+    assert_eq!(
+        diffs[0].to_string(),
+        "frame #0 field `stop_reason`: expected <absent>, got null"
+    );
+}
+
+#[test]
+fn compare_accepts_null_against_null_and_absent_against_absent() {
+    let with_null = vec![json!({"type": "result", "stop_reason": null, "seq": 0})];
+    let without = vec![json!({"type": "result", "seq": 0})];
+    assert!(compare(&with_null, &with_null).is_empty());
+    assert!(compare(&without, &without).is_empty());
+}
+
+#[test]
+fn compare_distinguishes_null_from_a_changed_value() {
+    let golden = vec![json!({"type": "assistant_text", "content": "x", "seq": 0})];
+    let actual = vec![json!({"type": "assistant_text", "content": null, "seq": 0})];
+    let diffs = compare(&golden, &actual);
+    assert_eq!(diffs.len(), 1);
+    assert!(!diffs[0].actual_absent, "null is present, not absent");
+    assert_eq!(
+        diffs[0].to_string(),
+        "frame #0 field `content`: expected \"x\", got null"
+    );
+}
+
+#[test]
+fn compare_flags_a_swapped_event_order_with_every_seq_at_zero() {
+    // Fictional tool exchange, all live frames at seq 0 (gaps.md G6): only the
+    // stream position carries the order.
+    let a = json!({"type": "stream_delta", "text": "un ", "seq": 0});
+    let b = json!({"type": "stream_delta", "text": "deux", "seq": 0});
+    let diffs = compare(&[a.clone(), b.clone()], &[b, a]);
+    assert_eq!(diffs.len(), 2, "{diffs:?}");
+    assert_eq!((diffs[0].index, diffs[0].field.as_str()), (0, "text"));
+    assert_eq!((diffs[1].index, diffs[1].field.as_str()), (1, "text"));
+}
+
+#[test]
 fn compare_handles_interleaved_client_frames() {
     // Client frames (`$client`) interleave with server frames; they are frames
     // like any other and must be compared in position too.
@@ -593,12 +678,37 @@ fn difference_message_names_rank_field_expected_and_got() {
         field: "content".to_string(),
         expected: json!("hello"),
         actual: json!("world"),
+        expected_absent: false,
+        actual_absent: false,
     };
     let s = d.to_string();
     assert!(s.contains("#3"), "{s}");
     assert!(s.contains("content"), "{s}");
     assert!(s.contains("hello"), "{s}");
     assert!(s.contains("world"), "{s}");
+}
+
+#[test]
+fn short_truncates_on_a_char_boundary_never_mid_character() {
+    // 58 ASCII then 'é' (U+00E9, 2 bytes). serde_json wraps the value in quotes, so the
+    // serialized form is 62 bytes and byte 60 falls INSIDE 'é' (bytes 59..61). The old
+    // `&s[..60]` panicked ("byte index 60 is not a char boundary"), masking the very
+    // difference it was meant to print: a French field or a cut emoji must never hide it.
+    let v = json!(format!("{}{}", "a".repeat(58), "\u{e9}"));
+    let out = short(&v, false); // panicked before the fix
+    assert!(
+        out.ends_with('\u{2026}'),
+        "keeps the ellipsis suffix: {out}"
+    );
+    assert!(
+        std::str::from_utf8(out.as_bytes()).is_ok(),
+        "well-formed UTF-8: {out}"
+    );
+    let prefix = out.trim_end_matches('\u{2026}');
+    assert!(
+        prefix.is_ascii(),
+        "prefix stays ASCII, no split char: {prefix:?}"
+    );
 }
 
 // ===========================================================================

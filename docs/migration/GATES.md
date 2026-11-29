@@ -231,6 +231,22 @@ démontre pas une copie « strictement identique » à la source. Trois points p
    dû** : le test de bout en bout sur base jetable (signature relue par PO après migration), et
    la représentation fidèle qui permettra de lever ce refus. Un tombstone à nanosecondes dans la
    source réelle rend donc la copie **impossible**, par son nom, jusque-là.
+   **Exception de représentation (D02b, 29/11/2026, PROPOSÉE — à prouver sur le vrai chemin
+   avant de compter comme levée).** `conv::signed_instant_text` : pour la seule paire
+   `("Tombstone", "issued_at")`, un DateTime Bolt devient le texte RFC 3339 UTC à la
+   nanoseconde (`…123456789Z`) et non un `ZonedDatetime`. C'est le texte que l'écrivain obrain
+   écrit déjà (`obrain/sharing.rs::proprietes_tombe`), que le signataire met dans le payload
+   (`sharing/tombstone.rs::build_signing_payload`) et que le lecteur obrain parse à pleine
+   précision (`obrain::date_valeur`, branche chaîne) : rien n'est perdu, rien n'est compté.
+   Aucune propriété compagnon, aucune conversion générale, `ZonedDatetime` inchangé. Le garde-fou
+   #1307 (`note_signed_instant`) est **conservé** : il refuse encore ce qui n'a pas de forme
+   exacte (nom de zone, datetime locale, année hors RFC 3339). Sémantique de requête et de tri :
+   aucune lecture ne trie ni ne filtre sur ce champ (`list_tombstones` : ordre par
+   `content_hash` côté obrain, sans ordre côté Neo4j ; `is_tombstoned` n'y touche pas).
+   Preuves : sans Neo4j, `conv/tombstone_exact.rs` (vrai `props_of`, vrai signataire, vrai
+   vérificateur, vrai écrivain et vrai lecteur obrain) ; sur le vrai chemin,
+   `tests/obrain_migrateur_tombstone.rs` (Neo4j jetable → migrateur → réouverture PO), **écrit,
+   non exécuté** à la date de ce paragraphe. Le refus ne se lève qu'une fois ce test passé.
 3. **Source non gelée.** La source est lue en direct, en plusieurs phases (identifiants, structure,
    propriétés) par plages parallèles. Le verrou `LOCK_SUFFIX` est un fichier local à la machine et
    `ReadOnlyGate` est interne au processus : ni l'un ni l'autre n'arrête un écrivain externe (autre

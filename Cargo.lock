@@ -5689,6 +5689,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "obrain-cognitive"
+version = "0.0.1"
+source = "git+https://github.com/obrain-db/obrain.git?rev=345d5ea75c601802dc416333379018b5ad16f1c4#345d5ea75c601802dc416333379018b5ad16f1c4"
+dependencies = [
+ "async-trait",
+ "crossbeam",
+ "dashmap",
+ "obrain-common",
+ "obrain-core",
+ "obrain-reactive",
+ "parking_lot",
+ "rayon",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.1.3+spec-1.1.0",
+ "tracing",
+ "web-time",
+]
+[[package]]
 name = "obrain-common"
 version = "0.0.1"
 source = "git+https://github.com/obrain-db/obrain.git?rev=345d5ea75c601802dc416333379018b5ad16f1c4#345d5ea75c601802dc416333379018b5ad16f1c4"
@@ -5762,6 +5784,22 @@ dependencies = [
  "web-time",
 ]
 
+[[package]]
+name = "obrain-reactive"
+version = "0.0.1"
+source = "git+https://github.com/obrain-db/obrain.git?rev=345d5ea75c601802dc416333379018b5ad16f1c4#345d5ea75c601802dc416333379018b5ad16f1c4"
+dependencies = [
+ "arcstr",
+ "async-trait",
+ "obrain-common",
+ "obrain-core",
+ "parking_lot",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "web-time",
+]
 [[package]]
 name = "obrain-substrate"
 version = "0.0.1"
@@ -6728,6 +6766,7 @@ dependencies = [
  "nexus-claude",
  "nexus-tools",
  "notify",
+ "obrain-cognitive",
  "obrain-common",
  "obrain-core",
  "obrain-engine",
@@ -10639,6 +10678,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
+ "serde",
  "wasm-bindgen",
 ]
 

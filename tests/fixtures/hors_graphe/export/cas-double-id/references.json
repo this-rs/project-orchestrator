@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "source": "po@4a2e1b0f",
+  "format_version": "export-refs/v1",
+  "racine_id": "cas-double-id",
+  "instances_attestees": [
+    "native-temoin"
+  ],
+  "sessions": [
+    {
+      "session": "5f0a3c1e-0000-4000-8000-000000000001",
+      "instance": "native-temoin",
+      "transcript_id": "tx-double"
+    },
+    {
+      "session": "5f0a3c1e-0000-4000-8000-000000000002",
+      "instance": "native-temoin",
+      "transcript_id": "tx-double"
+    }
+  ],
+  "documents": [],
+  "pieces_jointes": []
+}

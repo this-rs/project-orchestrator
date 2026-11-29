@@ -184,7 +184,7 @@ fn lire_evenement(get: &dyn Fn(&str) -> Option<Value>) -> Result<SharingEvent> {
     })
 }
 
-fn proprietes_tombe(t: &SignedTombstone) -> Vec<(&'static str, Value)> {
+pub(crate) fn proprietes_tombe(t: &SignedTombstone) -> Vec<(&'static str, Value)> {
     vec![
         ("content_hash", Value::from(t.content_hash.clone())),
         ("issuer_did", Value::from(t.issuer_did.clone())),
@@ -198,7 +198,7 @@ fn proprietes_tombe(t: &SignedTombstone) -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn lire_tombe(get: &dyn Fn(&str) -> Option<Value>) -> Result<SignedTombstone> {
+pub(crate) fn lire_tombe(get: &dyn Fn(&str) -> Option<Value>) -> Result<SignedTombstone> {
     let hash = chaine(get, "nœud Tombstone", "content_hash")?
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("nœud Tombstone sans `content_hash`"))?;

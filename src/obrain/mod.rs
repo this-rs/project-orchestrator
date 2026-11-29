@@ -128,7 +128,7 @@ mod protocolrun;
 mod release;
 mod search;
 mod shadow;
-mod sharing;
+pub(crate) mod sharing;
 mod skill;
 mod step;
 mod synapse;

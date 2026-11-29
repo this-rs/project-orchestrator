@@ -17,18 +17,13 @@
 //!
 //! REUSED, not cloned: `props_of` (the real glue, `migrator/mod.rs`),
 //! `note_signed_instant`, `import_value`, `bolt_to_value`, `Losses`,
-//! `SIGNED_INSTANTS` and `target::{node_print, edge_print}`. Already covered by the
-//! CI in `conv.rs` / `mod.rs` (NOT repeated here): the signed `Tombstone.issued_at`
-//! refusal at .123456789 and its `Note` control
-//! (`a_signed_tombstone_instant_with_nanoseconds_refuses_the_copy`,
-//! `the_signed_instant_guard_refuses_only_what_a_signature_covers`,
-//! `a_tombstone_row_with_nanoseconds_fails_the_early_check_and_a_note_row_does_not`),
-//! the truncation of a +01:00 datetime (`a_nanosecond_datetime_is_truncated_...`),
-//! `-1` keeping its sign, the f32 vector rule, "é" and `props_of` on a non-map row.
+//! `SIGNED_INSTANTS` and `target::{node_print, edge_print}`. The guard for a
+//! narrowed signed instant is tested directly in `conv.rs`. The row test in
+//! `mod.rs` checks the D02b exact representation and its `Note` control.
 //! What this file ADDS is the source-derived expectation over the matrix below.
 
-use super::super::props_of;
 use super::super::target::{edge_print, node_print, Props};
+use super::super::{check_no_refusal, props_of};
 use super::*;
 use crate::neo4j::bolt_fixtures as bolt;
 
@@ -58,33 +53,49 @@ fn get<'a>(p: &'a Props, key: &str) -> Option<&'a Value> {
 
 // ── 1. Dates: the oracle is the source instant ─────────────────────────────
 
-/// The class a datetime must land in, computed from the SOURCE alone.
+/// The class a fixed-offset datetime must land in, computed from the source.
 #[derive(Debug, PartialEq)]
 enum Class {
     Fidelity,
     /// Documented narrowing, counted, does not refuse.
     Normalised,
-    /// The copy must fail, naming the cause.
-    Refused,
 }
 
 /// The contract (GATES.md G7, CONTRAT-DATES): a signature covers these at
 /// nanosecond precision. Declared HERE independently, then pinned to the code's
-/// own list so that a drift of either side turns this test red.
+/// own list so that a drift of either side turns this test red. D02b represents
+/// these fixed-offset instants as canonical UTC text at full precision.
 const SIGNED: &[(&str, &str)] = &[("Tombstone", "issued_at")];
 
 fn oracle(label: &str, key: &str, c: chrono::DateTime<chrono::FixedOffset>) -> (Class, i64) {
     let n = c
         .timestamp_nanos_opt()
         .expect("in the i64 nanosecond range");
+    if SIGNED.contains(&(label, key)) {
+        return (Class::Fidelity, n);
+    }
     let rem = n.rem_euclid(1000);
     let stored_micros_floor = n - rem; // obrain stores microseconds (floor)
-    let class = match (rem, SIGNED.contains(&(label, key))) {
-        (0, _) => Class::Fidelity,
-        (_, true) => Class::Refused,
-        (_, false) => Class::Normalised,
+    let class = if rem == 0 {
+        Class::Fidelity
+    } else {
+        Class::Normalised
     };
     (class, stored_micros_floor)
+}
+
+fn assert_signed_utc(props: &Props, key: &str, source_nanos: i64, why: &str) {
+    let Some(Value::String(text)) = get(props, key) else {
+        panic!("{why}: no RFC 3339 string")
+    };
+    let source_utc = chrono::DateTime::from_timestamp_nanos(source_nanos);
+    let expected = source_utc.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    assert_eq!(text.as_str(), expected, "{why}: canonical UTC bytes");
+    assert_eq!(
+        dt(text.as_str()).timestamp_nanos_opt(),
+        Some(source_nanos),
+        "{why}: signed instant to the nanosecond"
+    );
 }
 
 #[test]
@@ -94,8 +105,8 @@ fn the_signed_list_of_the_contract_is_the_one_of_the_code() {
 
 #[test]
 fn signed_and_unsigned_nine_decimal_dates_follow_the_source_derived_oracle() {
-    // (label, key, source). Nine decimals written in every row on purpose: what
-    // decides is the value of the last three, not how many digits were typed.
+    // (label, key, source). Equivalent six- and nine-digit spellings exercise
+    // the value of the last three digits as well as the differing source texts.
     let cases = [
         // unsigned
         ("Note", "created_at", "2026-11-20T10:00:00.123456789+01:00"), // normalised
@@ -104,17 +115,22 @@ fn signed_and_unsigned_nine_decimal_dates_follow_the_source_derived_oracle() {
         ("Note", "created_at", "2026-11-20T10:00:00.000000001Z"), // 1 ns: normalised
         ("Note", "created_at", "1969-07-20T20:17:40.999999999Z"), // before the epoch: floor
         // signed
-        ("Tombstone", "issued_at", "2026-11-20T10:00:00.123456789Z"), // refused
+        ("Tombstone", "issued_at", "2026-11-20T10:00:00.123456789Z"),
+        (
+            "Tombstone",
+            "issued_at",
+            "2026-11-20T11:00:00.123456789+01:00",
+        ),
         ("Tombstone", "issued_at", "2026-11-20T10:00:00.123456000Z"), // fidelity
         ("Tombstone", "issued_at", "2026-11-20T10:00:00.123456Z"),    // fidelity
-        ("Tombstone", "issued_at", "1969-07-20T20:17:40.999999999Z"), // refused (pre-epoch)
+        ("Tombstone", "issued_at", "1969-07-20T20:17:40.999999999Z"), // fidelity before the epoch
         // same nanoseconds, a key no signature covers
         ("Tombstone", "created_at", "2026-11-20T10:00:00.123456789Z"), // normalised
     ];
-    let mut seen = [0u32; 3];
+    let mut seen = [0u32; 2];
     for (label, key, src) in cases {
         let c = dt(src);
-        let (class, micros_floor) = oracle(label, key, c);
+        let (class, expected_nanos) = oracle(label, key, c);
         let (props, losses) = convert(label, vec![(key, bolt_dt(src))]);
         let why = format!("{label}.{key} = {src}");
         match class {
@@ -129,24 +145,54 @@ fn signed_and_unsigned_nine_decimal_dates_follow_the_source_derived_oracle() {
                 assert_eq!(losses.signed_instant_narrowed, 0, "{why}");
                 assert_eq!(losses.refusal(), None, "{why}: accepted, never refused");
             }
-            Class::Refused => {
-                seen[2] += 1;
-                assert_eq!(losses.signed_instant_narrowed, 1, "{why}");
-                let cause = losses
-                    .refusal()
-                    .unwrap_or_else(|| panic!("{why}: not refused"));
-                assert!(cause.contains("issued_at"), "{why}: {cause}");
-                continue; // a refused copy has no output worth comparing
-            }
+        }
+        if SIGNED.contains(&(label, key)) {
+            assert_signed_utc(&props, key, expected_nanos, &why);
+            continue;
         }
         // The value, against the SOURCE (not against another run of the converter).
         let Some(Value::ZonedDatetime(z)) = get(&props, key) else {
             panic!("{why}: no ZonedDatetime")
         };
-        assert_eq!(z.as_timestamp().as_nanos(), micros_floor, "{why}");
+        assert_eq!(z.as_timestamp().as_nanos(), expected_nanos, "{why}");
         assert_eq!(z.offset_seconds(), c.offset().local_minus_utc(), "{why}");
     }
-    assert_eq!(seen, [4, 4, 2], "every class is exercised");
+    assert_eq!(seen, [7, 4], "both fixed-offset cases are exercised");
+}
+
+#[test]
+fn a_named_zone_is_refused_for_a_note_even_when_its_offset_is_kept() {
+    // Paris is UTC+01:00 at this unambiguous winter wall time.
+    let source = dt("2026-11-20T10:00:00.123456000+01:00");
+    let (offset, offset_losses) = convert("Note", vec![("at", bolt::datetime(source))]);
+    assert_eq!(offset_losses, Losses::default());
+    check_no_refusal(&offset_losses).unwrap();
+    let Some(Value::ZonedDatetime(stored)) = get(&offset, "at") else {
+        panic!("no ZonedDatetime")
+    };
+    assert_eq!(
+        Some(stored.as_timestamp().as_nanos()),
+        source.timestamp_nanos_opt()
+    );
+    assert_eq!(stored.offset_seconds(), source.offset().local_minus_utc());
+
+    let named_zone = bolt::datetime_zone_id(source.naive_local(), "Europe/Paris");
+    let (named, named_losses) = convert("Note", vec![("at", named_zone)]);
+    assert_eq!(
+        named_losses,
+        Losses {
+            named_zone: 1,
+            ..Losses::default()
+        }
+    );
+    let why = check_no_refusal(&named_losses).unwrap_err().to_string();
+    assert!(why.contains("zone NAME"), "{why}");
+    // The tentative value retains the offset. The fingerprint cannot see the
+    // missing name, so the conversion must be stopped by the loss check.
+    assert_eq!(
+        node_print("Note", 1, &named),
+        node_print("Note", 1, &offset)
+    );
 }
 
 #[test]
@@ -370,16 +416,14 @@ fn an_output_only_fingerprint_cannot_see_what_the_source_oracle_sees() {
     assert_eq!(by_oracle, 2);
     assert_eq!(lost, by_oracle, "and the counters agree with it, exactly");
 
-    // The signed case, where the loss is not accepted: the print of a refused
-    // tombstone instant equals the print of one that is fine. Only the source
-    // side sees it, and only `Losses::refusal` stops the copy.
-    let (bad, lbad) = convert("Tombstone", vec![("issued_at", bolt_dt(sources[0]))]);
-    let ok_src = "2026-11-20T10:00:00.123456Z";
-    let (good, lgood) = convert("Tombstone", vec![("issued_at", bolt_dt(ok_src))]);
-    assert_eq!(
-        node_print("Tombstone", 1, &bad),
-        node_print("Tombstone", 1, &good)
-    );
-    assert!(lbad.refusal().is_some());
-    assert_eq!(lgood.refusal(), None);
+    // D02b preserves the three signed instants separately. First establish
+    // fidelity against the source, then check that the fingerprints see it.
+    let mut signed_hashes = std::collections::BTreeSet::new();
+    for src in sources {
+        let (p, losses) = convert("Tombstone", vec![("issued_at", bolt_dt(src))]);
+        assert_eq!(losses, Losses::default(), "{src}");
+        let source_nanos = dt(src).timestamp_nanos_opt().unwrap();
+        assert_signed_utc(&p, "issued_at", source_nanos, src);
+        assert!(signed_hashes.insert(node_print("Tombstone", 1, &p).hash));
+    }
 }
