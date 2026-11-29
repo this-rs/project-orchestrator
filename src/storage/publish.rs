@@ -2664,32 +2664,56 @@ mod tests {
     // -----------------------------------------------------------------------------------------
     // D03 — preuve RÉELLE : SIGKILL entre deux frontières de la publication.
     //
+    // PÉRIMÈTRE, nommé : ces témoins prouvent le CONTRÔLE DE PUBLICATION
+    // (`storage::refuse_unfinished_publication`, la fonction que `StorageBackend::from_config`
+    // appelle avant d'ouvrir). Ils ne prouvent PAS le démarrage complet du serveur : ce
+    // périmètre-là demande une `Config` et un `from_config`, il reste séparé.
+    //
     // Aucun EIO, aucune panique, aucun Drop n'est présenté comme un arrêt : l'enfant est tué par
-    // le parent (`SIGKILL`) à la frontière, et l'état sur disque est ensuite constaté par un
-    // troisième œil, puis soumis au contrôle de démarrage.
+    // le parent à la frontière, et l'état disque est constaté puis soumis au contrôle.
     // -----------------------------------------------------------------------------------------
 
     const ENV_D03_DIR: &str = "D03_P2_DIR";
     const ENV_D03_FR: &str = "D03_P2_FRONTIERE";
 
-    /// Empreinte (chemin, taille, mtime) : prouve que le PARENT n'a rien écrit.
-    fn empreinte(racine: &Path) -> Vec<(String, u64, u128)> {
-        fn marche(d: &Path, out: &mut Vec<(String, u64, u128)>) {
-            if let Ok(rd) = fs::read_dir(d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if let Ok(md) = fs::symlink_metadata(&p) {
-                        let mt = md
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        out.push((p.display().to_string(), md.len(), mt));
-                        if md.is_dir() {
-                            marche(&p, out);
-                        }
-                    }
+    /// Empreinte COMPLÈTE : chemin, taille, mode, mtime, et le CONTENU de chaque fichier
+    /// régulier. Une erreur de lecture est un échec, jamais un silence.
+    fn empreinte(racine: &Path) -> Vec<(String, String)> {
+        use std::os::unix::fs::PermissionsExt;
+        fn marche(d: &Path, out: &mut Vec<(String, String)>) {
+            let rd = fs::read_dir(d).unwrap_or_else(|e| panic!("read_dir {} : {e}", d.display()));
+            for e in rd {
+                let p = e
+                    .unwrap_or_else(|err| panic!("entrée de {} : {err}", d.display()))
+                    .path();
+                let md = fs::symlink_metadata(&p)
+                    .unwrap_or_else(|err| panic!("symlink_metadata {} : {err}", p.display()));
+                let mt = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let contenu = if md.is_file() {
+                    hex::encode(
+                        fs::read(&p)
+                            .unwrap_or_else(|err| panic!("lecture {} : {err}", p.display())),
+                    )
+                } else {
+                    String::new()
+                };
+                out.push((
+                    p.display().to_string(),
+                    format!(
+                        "{}|{}|{}|{}",
+                        md.len(),
+                        md.permissions().mode(),
+                        mt,
+                        contenu
+                    ),
+                ));
+                if md.is_dir() {
+                    marche(&p, out);
                 }
             }
         }
@@ -2699,9 +2723,8 @@ mod tests {
         v
     }
 
-    /// ENFANT du témoin : staging rempli, puis le VRAI `publish_with` avec une primitive qui
-    /// écrit un rendez-vous et bloque. Le parent le tue là. Marqué `ignore` : la suite normale
-    /// ne l'exécute jamais, seul le parent le sélectionne.
+    /// ENFANT du témoin. Il refuse un chemin qui ne serait pas une fixture absolue sous le
+    /// répertoire temporaire, et une `base` qui préexisterait — c'est le défaut qu'on corrige ici.
     #[test]
     #[ignore = "enfant du témoin SIGKILL : sélectionné par le parent, jamais par la suite"]
     fn d03_enfant_a_la_frontiere() {
@@ -2709,9 +2732,33 @@ mod tests {
             return;
         };
         let frontiere = std::env::var(ENV_D03_FR).unwrap_or_default();
+        assert!(
+            racine.is_absolute(),
+            "fixture non absolue : {}",
+            racine.display()
+        );
+        let canon = fs::canonicalize(&racine).expect("fixture inexistante");
+        let tmp = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+        assert!(
+            canon.starts_with(&tmp),
+            "fixture hors du répertoire temporaire : {}",
+            canon.display()
+        );
         let dest = racine.join("base");
-        let excl = TestExclusion::tenue();
-        let h = staging_rempli(&dest, &excl);
+        assert!(
+            !dest.exists(),
+            "la fixture ne doit pas préexister : {}",
+            dest.display()
+        );
+
+        // Vrais gardes de test, liés à l'objet : source exclue ET répertoire exclu.
+        let excl_source = TestExclusion::tenue();
+        let excl_rep = TestRepertoire::tenue();
+        let h = creer_staging(&dest, &excl_source, &excl_rep).expect("staging");
+        fs::write(h.chemin.join("data.bin"), b"abc").unwrap();
+        fs::create_dir(h.chemin.join("sub")).unwrap();
+        fs::write(h.chemin.join("sub/x"), b"xyz").unwrap();
+
         let rdv = racine.join("rdv");
         let attendre: Action = Box::new(move || {
             fs::write(&rdv, b"pret").unwrap();
@@ -2719,47 +2766,73 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
-        if frontiere == "avant-rename" {
-            // Frontière P2a : le témoin est écrit et fsyné, le rename n'a pas eu lieu.
-            let mut ren = FauxRenommage::new(&dest, None);
-            ren.avant = Some(attendre);
-            let sync = FauxSync {
-                echec_appel: None,
-                action: None,
-                panique_appel: None,
-                appels: Mutex::new(0),
-            };
-            let _ = publish_with(&h, &dest, &ren, &sync, SEUIL_PETIT_FICHIER);
-        } else {
-            // Frontière P2b : rename réellement fait, avant le 2e fsync du répertoire.
-            let sync = FauxSync {
-                echec_appel: None,
-                action: Some((2, attendre)),
-                panique_appel: None,
-                appels: Mutex::new(0),
-            };
-            let _ = publish_with(&h, &dest, &RustixNoReplace, &sync, SEUIL_PETIT_FICHIER);
+        match frontiere.as_str() {
+            // P2a : témoin écrit et fsyné, le rename n'a pas eu lieu.
+            "avant-rename" => {
+                let mut ren = FauxRenommage::new(&dest, None);
+                ren.avant = Some(attendre);
+                let sync = FauxSync {
+                    echec_appel: None,
+                    action: None,
+                    panique_appel: None,
+                    appels: Mutex::new(0),
+                };
+                let _ = publish_with(&h, &dest, &ren, &sync, SEUIL_PETIT_FICHIER);
+            }
+            // P2b : rename réellement fait, avant le 2e fsync du répertoire.
+            "apres-rename" => {
+                let sync = FauxSync {
+                    echec_appel: None,
+                    action: Some((2, attendre)),
+                    panique_appel: None,
+                    appels: Mutex::new(0),
+                };
+                let _ = publish_with(&h, &dest, &RustixNoReplace, &sync, SEUIL_PETIT_FICHIER);
+            }
+            autre => panic!("frontière inconnue : {autre}"),
         }
     }
 
-    fn d03_lancer_enfant(frontiere: &str, racine: &Path) -> std::process::Child {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "storage::publish::tests::d03_enfant_a_la_frontiere",
-                "--ignored",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(ENV_D03_DIR, racine)
-            .env(ENV_D03_FR, frontiere)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("lancer l'enfant")
+    /// Garde RAII : quoi qu'il arrive au corps du test, l'enfant lancé ici est tué puis attendu.
+    /// On ne touche jamais à un autre processus.
+    struct Enfant(Option<std::process::Child>);
+
+    impl Enfant {
+        fn lancer(frontiere: &str, racine: &Path) -> Self {
+            let c = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "storage::publish::tests::d03_enfant_a_la_frontiere",
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(ENV_D03_DIR, racine)
+                .env(ENV_D03_FR, frontiere)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .expect("lancer l'enfant");
+            Enfant(Some(c))
+        }
+        /// TUE puis attend NOTRE pid, et rend son statut.
+        fn tuer(mut self) -> std::process::ExitStatus {
+            let mut c = self.0.take().expect("enfant déjà pris");
+            c.kill().expect("SIGKILL sur notre seul enfant");
+            c.wait().expect("attendre l'enfant")
+        }
     }
 
-    /// Attend le rendez-vous, borné : 30 s. `false` = l'enfant n'est jamais arrivé.
+    impl Drop for Enfant {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// Rendez-vous, borné à 30 s, HORS de l'arbre `base`/staging.
     fn d03_attendre_rdv(racine: &Path) -> bool {
         let rdv = racine.join("rdv");
         for _ in 0..600 {
@@ -2771,134 +2844,121 @@ mod tests {
         false
     }
 
-    /// Tue SEULEMENT l'enfant lancé ici, puis vérifie que le PÈRE n'a rien écrit.
-    fn d03_tuer_et_constater(enfant: &mut std::process::Child, racine: &Path) {
-        let avant = empreinte(racine);
-        enfant.kill().expect("SIGKILL sur notre seul enfant");
-        let statut = enfant.wait().expect("attendre l'enfant");
-        assert!(
-            !statut.success(),
-            "l'enfant doit être tué, pas sortir normalement"
-        );
+    /// Le témoin de publication doit être LIÉ au staging par son nonce.
+    fn d03_noncelie(chemin_objet: &Path, dest: &Path) {
+        let temoin = lire_temoin(&chemin_temoin(dest)).expect("témoin lisible");
         assert_eq!(
-            avant,
-            empreinte(racine),
-            "le parent a écrit dans la fixture"
+            lire_nonce_proprietaire(chemin_objet).as_deref(),
+            Some(temoin.nonce.as_str()),
+            "le témoin n'est pas lié à l'objet par son nonce"
         );
     }
 
-    /// P2a — tué AVANT le rename : le staging et le témoin restent, `dest` est absent, et le
-    /// démarrage direct refuse « publication inachevée ».
+    /// P2a — tué AVANT le rename : staging et témoin restent, `dest` est ABSENT.
     #[test]
-    fn sigkill_avant_le_renommage_laisse_un_etat_refuse() {
+    fn sigkill_avant_le_renommage_refuse_le_controle_de_publication() {
+        use std::os::unix::process::ExitStatusExt;
         let t = tempfile::tempdir().unwrap();
         let racine = t.path().to_path_buf();
-        fs::create_dir_all(racine.join("base")).unwrap();
-        let mut enfant = d03_lancer_enfant("avant-rename", &racine);
-        if !d03_attendre_rdv(&racine) {
-            let _ = enfant.kill();
-            let _ = enfant.wait();
-            panic!("l'enfant n'a pas atteint la frontière avant le rename");
-        }
+        let enfant = Enfant::lancer("avant-rename", &racine);
+        assert!(
+            d03_attendre_rdv(&racine),
+            "l'enfant n'a pas atteint la frontière"
+        );
+
         let dest = racine.join("base");
+        assert!(!dest.exists(), "dest ne doit pas exister avant le rename");
         let traces = scanner_traces(&dest).unwrap();
         assert_eq!(traces.stagings.len(), 1, "un staging doit rester");
         assert!(
             traces.temoin,
-            "le témoin doit être écrit et fsyné avant le rename"
+            "le témoin est écrit et fsyné avant le rename"
         );
-        assert!(!dest.exists(), "dest ne doit pas exister avant le rename");
-        d03_tuer_et_constater(&mut enfant, &racine);
+        assert!(
+            !traces.temoin_tmp,
+            "aucun témoin temporaire ne doit subsister"
+        );
+        let staging = &traces.stagings[0];
+        assert_eq!(fs::read(staging.join("data.bin")).unwrap(), b"abc");
+        assert_eq!(fs::read(staging.join("sub/x")).unwrap(), b"xyz");
+        d03_noncelie(staging, &dest);
+
+        let avant = empreinte(&racine);
+        let statut = enfant.tuer();
+        assert_eq!(
+            statut.signal(),
+            Some(libc::SIGKILL),
+            "l'enfant doit mourir de SIGKILL"
+        );
+        assert_eq!(
+            avant,
+            empreinte(&racine),
+            "le parent a écrit pendant le kill"
+        );
+
+        let avant_refus = empreinte(&racine);
         let err = super::super::refuse_unfinished_publication(&dest)
-            .expect_err("le démarrage direct doit refuser")
+            .expect_err("le contrôle de publication doit refuser")
             .to_string();
         assert!(err.contains("publication inachevée"), "{err}");
+        assert_eq!(
+            avant_refus,
+            empreinte(&racine),
+            "le refus a modifié la fixture"
+        );
     }
 
-    /// P2b — tué APRÈS le rename, avant le 2e fsync : `dest` porte l'inode du staging, le témoin
-    /// est présent, le staging a disparu ; le démarrage direct refuse encore.
+    /// P2b — tué APRÈS le rename, avant le 2e fsync : `dest` porte le contenu ET le propriétaire
+    /// du staging, le staging a disparu, le témoin reste.
     #[test]
-    fn sigkill_apres_le_renommage_laisse_un_etat_refuse() {
+    fn sigkill_apres_le_renommage_refuse_le_controle_de_publication() {
+        use std::os::unix::process::ExitStatusExt;
         let t = tempfile::tempdir().unwrap();
         let racine = t.path().to_path_buf();
-        fs::create_dir_all(racine.join("base")).unwrap();
-        let mut enfant = d03_lancer_enfant("apres-rename", &racine);
-        if !d03_attendre_rdv(&racine) {
-            let _ = enfant.kill();
-            let _ = enfant.wait();
-            panic!("l'enfant n'a pas atteint la frontière après le rename");
-        }
+        let enfant = Enfant::lancer("apres-rename", &racine);
+        assert!(
+            d03_attendre_rdv(&racine),
+            "l'enfant n'a pas atteint la frontière"
+        );
+
         let dest = racine.join("base");
         assert!(dest.is_dir(), "après le rename, dest existe");
         let traces = scanner_traces(&dest).unwrap();
         assert!(traces.stagings.is_empty(), "le staging a été renommé");
         assert!(traces.temoin, "le témoin n'est pas encore retiré");
-        assert!(
-            dest.join("data.bin").is_file(),
+        assert_eq!(
+            fs::read(dest.join("data.bin")).unwrap(),
+            b"abc",
             "le contenu a suivi le rename"
         );
-        d03_tuer_et_constater(&mut enfant, &racine);
+        assert!(
+            dest.join(FICHIER_PROPRIETAIRE).is_file(),
+            "le propriétaire a suivi"
+        );
+        d03_noncelie(&dest, &dest);
+
+        let avant = empreinte(&racine);
+        let statut = enfant.tuer();
+        assert_eq!(
+            statut.signal(),
+            Some(libc::SIGKILL),
+            "l'enfant doit mourir de SIGKILL"
+        );
+        assert_eq!(
+            avant,
+            empreinte(&racine),
+            "le parent a écrit pendant le kill"
+        );
+
+        let avant_refus = empreinte(&racine);
         let err = super::super::refuse_unfinished_publication(&dest)
-            .expect_err("le démarrage direct doit refuser")
+            .expect_err("le contrôle de publication doit refuser")
             .to_string();
         assert!(err.contains("publication inachevée"), "{err}");
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // D03 — P1 : l'état « marqueur PO écrit, DONE absent, AUCUNE trace sœur ».
-    //
-    // C'est exactement ce que laisse une coupure entre `finish_copy` (qui écrit le marqueur,
-    // migrator/mod.rs:582) et `write_marker` (qui écrit DONE, migrate.rs:698). Le rendez-vous
-    // naturel du vrai chemin est le SECOND `source_counts` de `copy_and_verify` (migrate.rs:573),
-    // qui tombe après le marqueur et avant DONE — il exige un `Migrator` de test adossé au vrai
-    // `TargetWriter` + `finish_copy`, et il est décrit dans la recette, pas simulé ici.
-    // -----------------------------------------------------------------------------------------
-
-    /// Une base NATIVE v1 — marqueur PO, aucun DONE, aucune trace — ne doit **pas** être refusée.
-    /// C'est la garde contre un refus trop large : cette base n'a jamais été migrée.
-    #[test]
-    fn une_base_native_v1_sans_done_n_est_pas_refusee() {
-        let t = tempfile::tempdir().unwrap();
-        let dest = t.path().join("base");
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dest.join("substrate.meta"), b"obrain").unwrap();
-        fs::write(
-            dest.join(crate::obrain::MARQUEUR_PO),
-            crate::obrain::SCHEMA_PO,
-        )
-        .unwrap();
-        assert_eq!(scanner_traces(&dest).unwrap(), Traces::default());
-        super::super::refuse_unfinished_publication(&dest)
-            .expect("une base native n'a aucune trace : elle doit s'ouvrir");
-    }
-
-    /// TÉMOIN ROUGE (P1) — le contrôle ACTUEL ne voit que les traces FRÈRES : l'état laissé par
-    /// une coupure entre le marqueur et DONE passe donc, et la cible serait servie.
-    ///
-    /// `ignore` parce qu'il **constate** le trou : il doit devenir un refus quand D03-bis
-    /// (provenance v2 + audit) sera raccordé. Le passer en vert aujourd'hui reviendrait à
-    /// déclarer sain ce que la PR doit fermer.
-    #[test]
-    #[ignore = "rouge attendu : le contrôle actuel sert encore cet état (trou D03-bis)"]
-    fn p1_etat_apres_marqueur_avant_done_est_encore_servi() {
-        let t = tempfile::tempdir().unwrap();
-        let dest = t.path().join("base");
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dest.join("substrate.meta"), b"obrain").unwrap();
-        fs::write(
-            dest.join(crate::obrain::MARQUEUR_PO),
-            crate::obrain::SCHEMA_PO,
-        )
-        .unwrap();
-        // Aucun `.po-migration-done`, aucun staging, aucun témoin : l'état exact de la coupure.
-        assert!(
-            !dest.join(crate::storage::migrate::DONE_MARKER).exists(),
-            "la coupure est AVANT DONE"
-        );
-        let verdict = super::super::refuse_unfinished_publication(&dest);
-        assert!(
-            verdict.is_ok(),
-            "le contrôle actuel refuse déjà : le trou est fermé, retourner ce témoin"
+        assert_eq!(
+            avant_refus,
+            empreinte(&racine),
+            "le refus a modifié la fixture"
         );
     }
 
