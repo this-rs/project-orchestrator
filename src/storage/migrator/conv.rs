@@ -276,6 +276,9 @@ pub(super) fn zoned(
 }
 
 #[cfg(test)]
+mod oracle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use neo4rs::{BoltFloat, BoltInteger, BoltList, BoltString};
