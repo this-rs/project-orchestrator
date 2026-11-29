@@ -187,6 +187,7 @@ impl IndexEspaces {
 
     /// The projects linked to the workspace `id` (`BELONGS_TO_WORKSPACE`), or `None` when
     /// this backend does not hold that workspace.
+    #[cfg(test)]
     pub(super) fn projets_de_l_espace(&self, id: Uuid) -> Option<BTreeSet<Uuid>> {
         self.espaces
             .contains_key(&id)

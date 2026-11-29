@@ -123,6 +123,7 @@ mod persona;
 mod plan;
 mod planrun;
 mod project;
+#[cfg(test)]
 mod propagation;
 mod protocol;
 mod protocolrun;
@@ -601,6 +602,29 @@ pub struct ObrainGraphStore {
     interne: Arc<Interne>,
 }
 
+/// The two states that make EVERY operation of this store refuse, named the same way
+/// wherever they are read: a closed base, and a base whose last durability step failed.
+///
+/// Free function on purpose: `garde` reads them before a lock is awaited (short path),
+/// and a snapshot read reads them AGAIN under the writer lock, where a failure that
+/// happened during the wait is already published. One wording, so a caller cannot tell
+/// "refused before" from "refused after" — both mean the same thing.
+fn ferme_ou_indetermine(interne: &Interne) -> Result<()> {
+    if interne.ferme.load(Ordering::Acquire) {
+        bail!(
+            "la base obrain {} est fermée : l'opération est refusée",
+            interne.chemin.display()
+        );
+    }
+    if interne.indetermine.load(Ordering::Acquire) {
+        bail!(
+            "la base obrain {} est dans un état indéterminé (échec de durabilité) : redémarrer",
+            interne.chemin.display()
+        );
+    }
+    Ok(())
+}
+
 struct Interne {
     db: ObrainDB,
     chemin: PathBuf,
@@ -635,6 +659,10 @@ struct Interne {
     /// the observation point that lets a test wait for the read's start, not for a delay.
     #[cfg(test)]
     debut_lecture_scopee: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Signals that a snapshot read is past `garde` and about to take the writer
+    /// lock: the test then KNOWS the reader is engaged, without a timeout.
+    #[cfg(test)]
+    debut_attente_ecrivain: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// The directory itself, when the base is a throwaway one
     /// ([`ObrainGraphStore::open_temporary`]). Declared LAST: fields drop in
     /// order, so the base is closed before its directory is removed.
@@ -1207,6 +1235,8 @@ impl ObrainGraphStore {
                 pause_durabilite: Mutex::new(None),
                 #[cfg(test)]
                 debut_lecture_scopee: Mutex::new(None),
+                #[cfg(test)]
+                debut_attente_ecrivain: Mutex::new(None),
                 _jetable: jetable,
             }),
         };
@@ -1265,19 +1295,7 @@ impl ObrainGraphStore {
     }
 
     fn garde(&self) -> Result<()> {
-        if self.interne.ferme.load(Ordering::Acquire) {
-            bail!(
-                "la base obrain {} est fermée : l'opération est refusée",
-                self.interne.chemin.display()
-            );
-        }
-        if self.interne.indetermine.load(Ordering::Acquire) {
-            bail!(
-                "la base obrain {} est dans un état indéterminé (échec de durabilité) : redémarrer",
-                self.interne.chemin.display()
-            );
-        }
-        Ok(())
+        ferme_ou_indetermine(&self.interne)
     }
 
     /// Run a read, inline, under the read lock of the indexes.
@@ -1297,6 +1315,16 @@ impl ObrainGraphStore {
     /// could see half of a write. Here no write can start or be under way (PO is the one
     /// writer of the base, and every write runs under this lock), so every read of the
     /// closure sees the same base. It waits for the write under way, and holds the next.
+    ///
+    /// [`Self::garde`] runs FIRST, as a short-path refusal, and the same two states are
+    /// read AGAIN under the writer lock, before anything reads the index or the engine.
+    /// Why: the wait itself can end on a failure. A write that was under way when this
+    /// read arrived may fail its fsync, which leaves the engine mutated, the indexes on
+    /// the state BEFORE that write, and the store indeterminate — answering then would
+    /// serve a state that is neither before nor after it. Under the lock that failure is
+    /// already published (`indetermine` is set before the writer unlocks), so the refusal
+    /// is the same one every other operation gives, by name.
+    #[cfg(test)]
     async fn lire_instantane<R, F>(&self, f: F) -> Result<R>
     where
         R: Send + 'static,
@@ -1305,16 +1333,17 @@ impl ObrainGraphStore {
         self.garde()?;
         let interne = self.interne.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some(tx) = interne.debut_attente_ecrivain.lock().unwrap().take() {
+                // The reader is engaged: it is past `garde`, inside the snapshot read,
+                // and about to contend for the writer lock. A test can wait on THIS
+                // instead of inferring contention from a timeout.
+                let _ = tx.send(());
+            }
             let _ecrivain = interne
                 .ecrivain
                 .lock()
                 .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
-            if interne.ferme.load(Ordering::Acquire) {
-                bail!(
-                    "la base obrain {} est fermée : l'opération est refusée",
-                    interne.chemin.display()
-                );
-            }
+            ferme_ou_indetermine(&interne)?;
             let etat = interne
                 .etat
                 .read()

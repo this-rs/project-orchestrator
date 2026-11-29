@@ -4529,7 +4529,8 @@ mod status_display_tests {
 }
 
 // ============================================================================
-// Scoped propagation over SYNAPSE (`AnalyticsStore::propagate_scoped_activation`)
+// Scoped propagation over SYNAPSE — INTERNAL test oracle: `cfg(test)` only, no public
+// entry point, no route. These types exist for the witness in `src/obrain/propagation.rs`.
 // ============================================================================
 
 /// The ATTESTED scope of a scoped propagation: the caller (the authorization layer)
@@ -4537,6 +4538,7 @@ mod status_display_tests {
 /// the resolved projects may be reached; a note without a project never is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[cfg(test)]
 pub enum PropagationScope {
     /// One project, which the store must hold.
     Project(Uuid),
@@ -4554,6 +4556,7 @@ pub enum PropagationScope {
 /// cuts a COMPLETE result by rank (score descending, id ascending) and says how many it
 /// cut.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
 pub struct ScopedPropagation {
     pub scope: PropagationScope,
     /// Seed notes and their activation, in `(0, 1]`. Their origin (a vector search, a
@@ -4574,6 +4577,7 @@ pub struct ScopedPropagation {
 
 /// One note of a scoped activation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
 pub struct ActivatedNote {
     pub note_id: Uuid,
     pub score: f64,
@@ -4586,6 +4590,7 @@ pub struct ActivatedNote {
 /// The answer of a scoped propagation: complete over the scope, ranked, cut to
 /// `max_results`, with what was left out counted by reason (edges, not nodes).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg(test)]
 pub struct ScopedActivation {
     pub activated: Vec<ActivatedNote>,
     /// Notes reached but cut by `max_results`.

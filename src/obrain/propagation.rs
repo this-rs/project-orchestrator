@@ -1,4 +1,5 @@
-//! Scoped propagation over `SYNAPSE`: `AnalyticsStore::propagate_scoped_activation`.
+//! Scoped propagation over `SYNAPSE`: an INTERNAL test oracle (`cfg(test)`, no route,
+//! no public entry point).
 //!
 //! # Contract
 //!
@@ -54,7 +55,7 @@
 //! activated only at a qualified pin (after C02/C04). This module holds what does not
 //! depend on the walk — the neighbour provider `FournisseurVoisins` and its guards — and
 //! two consumers of it:
-//! - `marcher`: the PO rule (`apply_hop`), the answer of `propagate_scoped_activation`
+//! - `marcher`: the PO rule (`apply_hop`), the answer of `propagation_scopee`
 //!   at this pin, kept as the oracle the native walk is compared to;
 //! - `SourceNative` (tests, `obrain-cognitive` is a dev-dependency): the native
 //!   `ActivationSource` over the SAME provider.
@@ -90,7 +91,7 @@ use crate::neurons::activation::{
 };
 use crate::notes::NoteStatus;
 
-const M: &str = "AnalyticsStore::propagate_scoped_activation";
+const M: &str = "propagation scopée (témoin interne, sans entrée publique)";
 /// `Project -[HAS_NOTE]-> Note` (`note.rs`).
 const A_NOTE: &str = "HAS_NOTE";
 
@@ -417,7 +418,7 @@ impl<'a> FournisseurVoisins<'a> {
 }
 
 /// The PO rule (`apply_hop`) over the provider: the walk of
-/// `propagate_scoped_activation` at this pin.
+/// `propagation_scopee` at this pin.
 fn marcher(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<ScopedActivation> {
     let mut f = FournisseurVoisins::nouveau(db, etat, r)?;
     let mut noeud_de: HashMap<Uuid, NodeId> = HashMap::new();
@@ -519,7 +520,7 @@ mod tests {
     use crate::neo4j::traits::{AnalyticsStore, NoteStore, ProjectStore, WorkspaceStore};
     use crate::notes::{Note, NoteType};
     use crate::obrain::synapse::entre;
-    use crate::obrain::{Creation, Ecriture};
+    use crate::obrain::{Creation, Durabilite, Ecriture};
 
     fn projet(nom: &str) -> ProjectNode {
         let id = Uuid::new_v4();
@@ -682,7 +683,7 @@ mod tests {
         let m = monde().await;
         let a = m
             .store
-            .propagate_scoped_activation(&requete(
+            .propagation_scopee(&requete(
                 PropagationScope::Project(m.alpha),
                 vec![(m.g, 1.0)],
                 m.at,
@@ -710,7 +711,7 @@ mod tests {
         poser_poids(&m.store, m.f1, m.gl, Value::from(f64::NAN)).await;
         let b = m
             .store
-            .propagate_scoped_activation(&requete(
+            .propagation_scopee(&requete(
                 PropagationScope::Project(m.alpha),
                 vec![(m.g, 1.0)],
                 m.at,
@@ -725,7 +726,7 @@ mod tests {
         let m = monde().await;
         let a = m
             .store
-            .propagate_scoped_activation(&requete(
+            .propagation_scopee(&requete(
                 PropagationScope::Workspace(m.espace),
                 vec![(m.g, 1.0)],
                 m.at,
@@ -745,7 +746,7 @@ mod tests {
         // Seeded from beta, alpha's notes are reached through the same bridge.
         let b = m
             .store
-            .propagate_scoped_activation(&requete(
+            .propagation_scopee(&requete(
                 PropagationScope::Workspace(m.espace),
                 vec![(m.b1, 1.0)],
                 m.at,
@@ -770,7 +771,7 @@ mod tests {
             poser_poids(&m.store, m.g, m.f2, invalide.clone()).await;
             let err = m
                 .store
-                .propagate_scoped_activation(&requete(
+                .propagation_scopee(&requete(
                     PropagationScope::Project(m.alpha),
                     vec![(m.g, 1.0)],
                     m.at,
@@ -792,7 +793,7 @@ mod tests {
         let scope = PropagationScope::Project(m.alpha);
         let de_g = m
             .store
-            .propagate_scoped_activation(&requete(scope.clone(), vec![(m.g, 1.0)], m.at))
+            .propagation_scopee(&requete(scope.clone(), vec![(m.g, 1.0)], m.at))
             .await
             .unwrap();
         assert_eq!(
@@ -801,7 +802,7 @@ mod tests {
         );
         let de_f1 = m
             .store
-            .propagate_scoped_activation(&requete(scope, vec![(m.f1, 1.0)], m.at))
+            .propagation_scopee(&requete(scope, vec![(m.f1, 1.0)], m.at))
             .await
             .unwrap();
         assert_eq!(
@@ -858,11 +859,7 @@ mod tests {
             ),
         ];
         for (r, attendu) in cas {
-            let err = m
-                .store
-                .propagate_scoped_activation(&r)
-                .await
-                .expect_err(attendu);
+            let err = m.store.propagation_scopee(&r).await.expect_err(attendu);
             let texte = format!("{err:#}");
             assert!(texte.contains(attendu), "{attendu} : {texte}");
         }
@@ -893,7 +890,7 @@ mod tests {
             r
         };
         let err = store
-            .propagate_scoped_activation(&avec(1, 29, 100))
+            .propagation_scopee(&avec(1, 29, 100))
             .await
             .unwrap_err();
         let texte = format!("{err:#}");
@@ -901,26 +898,14 @@ mod tests {
             texte.contains("budget de 29") && texte.contains(&hub.to_string()),
             "{texte}"
         );
-        let juste = store
-            .propagate_scoped_activation(&avec(1, 30, 100))
-            .await
-            .unwrap();
+        let juste = store.propagation_scopee(&avec(1, 30, 100)).await.unwrap();
         assert_eq!((juste.activated.len(), juste.edges_examined), (31, 30));
         // Hop 2 expands the 30 leaves (one edge each, back to the visited hub).
-        assert!(store
-            .propagate_scoped_activation(&avec(2, 59, 100))
-            .await
-            .is_err());
-        let deux = store
-            .propagate_scoped_activation(&avec(2, 60, 100))
-            .await
-            .unwrap();
+        assert!(store.propagation_scopee(&avec(2, 59, 100)).await.is_err());
+        let deux = store.propagation_scopee(&avec(2, 60, 100)).await.unwrap();
         assert_eq!((deux.activated.len(), deux.edges_examined), (31, 60));
         // The cut: the seed, then the four smallest ids among equal scores.
-        let coupe = store
-            .propagate_scoped_activation(&avec(1, 30, 5))
-            .await
-            .unwrap();
+        let coupe = store.propagation_scopee(&avec(1, 30, 5)).await.unwrap();
         assert_eq!(coupe.truncated, 26);
         let ids: Vec<Uuid> = coupe.activated.iter().map(|x| x.note_id).collect();
         let mut attendu = vec![hub];
@@ -972,31 +957,18 @@ mod tests {
             "deux allocations identiques ne prouveraient rien"
         );
         let r = requete(PropagationScope::Project(p.id), vec![(g, 1.0)], at);
-        let ra = a.propagate_scoped_activation(&r).await.unwrap();
-        let rb = b.propagate_scoped_activation(&r).await.unwrap();
+        let ra = a.propagation_scopee(&r).await.unwrap();
+        let rb = b.propagation_scopee(&r).await.unwrap();
         assert_eq!(ra, rb);
         let (c1, c2) = (contribution(1.0, 0.9), contribution(1.0, 0.8));
         let convergent = (contribution(c1, 0.7) + contribution(c2, 0.6)).min(1.0);
         assert_eq!(score(&ra, t), Some((convergent, Some(f1), 2)));
         a.close().await.unwrap();
         let rouverte = ouvrir(&da.path().join("base")).await;
-        assert_eq!(rouverte.propagate_scoped_activation(&r).await.unwrap(), ra);
+        assert_eq!(rouverte.propagation_scopee(&r).await.unwrap(), ra);
         rouverte.close().await.unwrap();
         b.close().await.unwrap();
     }
-
-    #[tokio::test]
-    async fn le_defaut_du_contrat_refuse_par_son_nom() {
-        let m = crate::neo4j::mock::MockGraphStore::default();
-        let r = requete(
-            PropagationScope::Project(Uuid::new_v4()),
-            vec![(Uuid::new_v4(), 1.0)],
-            Utc::now(),
-        );
-        let err = m.propagate_scoped_activation(&r).await.unwrap_err();
-        assert!(format!("{err}").contains("propagate_scoped_activation : non porté"));
-    }
-
     // ---- the native walk over the SAME provider ---------------------------
 
     use obrain_cognitive::activation::{spread, ActivationSource, SpreadConfig};
@@ -1217,7 +1189,7 @@ mod tests {
         assert_eq!(de_x, vec![(g, 0.5)]);
 
         // 3. The PO rule over the provider: g stays at its seed score.
-        let po = store.propagate_scoped_activation(&r).await.unwrap();
+        let po = store.propagation_scopee(&r).await.unwrap();
         assert_eq!(score(&po, g), Some((1.0, None, 0)));
         assert_eq!(score(&po, a), Some((contribution(1.0, 0.9), Some(g), 1)));
         assert_eq!(po.activated.len(), 2);
@@ -1300,7 +1272,7 @@ mod tests {
         }
         store.create_synapses(g, &[(a, 0.9)]).await.unwrap();
         let r = requete(PropagationScope::Project(p.id), vec![(g, 1.0)], at);
-        let avant = store.propagate_scoped_activation(&r).await.unwrap();
+        let avant = store.propagation_scopee(&r).await.unwrap();
         let ids = |v: &ScopedActivation| {
             v.activated
                 .iter()
@@ -1329,7 +1301,7 @@ mod tests {
         let mut lecture = {
             let s = store.clone();
             let r = r.clone();
-            tokio::spawn(async move { s.propagate_scoped_activation(&r).await })
+            tokio::spawn(async move { s.propagation_scopee(&r).await })
         };
         tokio::task::spawn_blocking(move || {
             debut_rx.recv_timeout(std::time::Duration::from_secs(30))
@@ -1355,6 +1327,101 @@ mod tests {
             ids(&apres),
             HashSet::from([g, a, x]),
             "le nouvel état, après acquittement"
+        );
+    }
+
+    /// A reader ENGAGED before the failure: it is past `garde`, inside `lire_instantane`,
+    /// waiting on the writer lock a paused write holds. When that write's fsync FAILS, the
+    /// engine is mutated and the indexes still show the state before it — answering would
+    /// serve a state that is neither. The reader must refuse BY NAME and answer nothing.
+    ///
+    /// This is the case `garde` alone cannot cover: it ran BEFORE the wait, when the store
+    /// was still healthy. Only the re-check under the writer lock sees the failure.
+    #[tokio::test]
+    async fn un_lecteur_engage_avant_l_echec_de_durabilite_est_refuse_par_son_nom() {
+        // 1. A base seeded with a WORKING durability step, then closed: the failure is
+        //    injected afterwards on the same base, so the only failing write is the one
+        //    under test.
+        let dir = tempfile::tempdir().unwrap();
+        let chemin = dir.path().join("c05-indetermine");
+        let at = Utc::now() - Duration::days(1);
+        let (pa, g, x) = (projet("indetermine"), uuid(0x71), uuid(0x72));
+        {
+            let store =
+                ObrainGraphStore::open_avec(&chemin, Creation::Permise, Durabilite::Wal).unwrap();
+            store.create_project(&pa).await.unwrap();
+            for n in [note(Some(pa.id), g), note(Some(pa.id), x)] {
+                store.create_note(&n).await.unwrap();
+            }
+            store.close().await.unwrap();
+        }
+
+        // 2. Reopened with a durability step that FAILS. The pause hook stops the write
+        //    just before that step, so the test decides when it fails.
+        let store = std::sync::Arc::new(
+            ObrainGraphStore::open_avec(&chemin, Creation::Interdite, Durabilite::EchoueAPourTest)
+                .unwrap(),
+        );
+        let r = requete(PropagationScope::Project(pa.id), vec![(g, 1.0)], at);
+
+        let (arrivee, attente) = tokio::sync::oneshot::channel();
+        let (reprendre, reprise) = std::sync::mpsc::channel();
+        *store.interne.pause_durabilite.lock().unwrap() = Some((arrivee, reprise));
+        // `create_synapses` is the write the existing pause witness uses: it is KNOWN to
+        // go through `rendre_durable`, so the pause and the injected failure land there.
+        let ecrivain = {
+            let s = store.clone();
+            tokio::spawn(async move { s.create_synapses(g, &[(x, 0.5)]).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), attente)
+            .await
+            .expect("l'écriture n'a pas atteint sa durabilité")
+            .unwrap();
+
+        // 3. The reader ENGAGES: the signal comes from inside `lire_instantane`, past
+        //    `garde`, right before the writer lock it cannot take. A timeout alone would
+        //    not prove contention, so the test waits on THIS.
+        let (engage_tx, engage_rx) = std::sync::mpsc::channel();
+        *store.interne.debut_attente_ecrivain.lock().unwrap() = Some(engage_tx);
+        let lecture = {
+            let s = store.clone();
+            let r = r.clone();
+            tokio::spawn(async move { s.propagation_scopee(&r).await })
+        };
+        tokio::task::spawn_blocking(move || {
+            engage_rx.recv_timeout(std::time::Duration::from_secs(30))
+        })
+        .await
+        .unwrap()
+        .expect("la lecture ne s'est pas engagée dans l'instantané");
+        assert!(
+            store.interne.ecrivain.try_lock().is_err(),
+            "le verrou d'écrivain doit être tenu par l'écriture en pause"
+        );
+        assert!(
+            !lecture.is_finished(),
+            "la lecture a répondu avant l'échec de durabilité"
+        );
+
+        // 4. The writer is released: ITS fsync FAILS, the store becomes indeterminate.
+        reprendre.send(()).unwrap();
+        let echec = ecrivain.await.unwrap().unwrap_err();
+        assert!(
+            format!("{echec:#}").contains("INDÉTERMINÉ"),
+            "l'écriture doit nommer l'état indéterminé : {echec:#}"
+        );
+
+        // 5. The reader takes the lock and REFUSES BY NAME, answering nothing: the index
+        //    it would have read shows the state BEFORE the failed write.
+        let refus = lecture.await.unwrap().unwrap_err();
+        let msg = format!("{refus:#}");
+        assert!(
+            msg.contains("indéterminé"),
+            "refus nommé attendu, obtenu : {msg}"
+        );
+        assert!(
+            msg.contains("durabilité"),
+            "le refus doit nommer la cause : {msg}"
         );
     }
 }
