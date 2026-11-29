@@ -119,6 +119,7 @@ pub async fn ws_chat(
     Path(session_id): Path<String>,
     Query(query): Query<WsChatQuery>,
     headers: HeaderMap,
+    stop: crate::listener::MaybeStop,
 ) -> Result<impl IntoResponse, AppError> {
     let pre_upgrade_start = tokio::time::Instant::now();
 
@@ -175,7 +176,7 @@ pub async fn ws_chat(
     Ok(match auth_result {
         CookieAuthResult::Authenticated(claims) => ws
             .on_upgrade(move |socket| {
-                handle_ws_chat_preauthed(socket, state, session_id, last_event, claims, beat)
+                handle_ws_chat_preauthed(socket, state, session_id, last_event, claims, beat, stop)
             })
             .into_response(),
         CookieAuthResult::Invalid(reason) => {
@@ -195,6 +196,7 @@ async fn handle_ws_chat_preauthed(
     last_event: i64,
     claims: Claims,
     beat: Beat,
+    stop: crate::listener::MaybeStop,
 ) {
     let t0 = tokio::time::Instant::now();
     // Wait for client "ready" signal before sending auth_ok
@@ -210,7 +212,7 @@ async fn handle_ws_chat_preauthed(
         elapsed_ms = t0.elapsed().as_millis() as u64,
         "⏱ ready handshake completed"
     );
-    handle_ws_chat_loop(socket, state, session_id, last_event, claims, beat).await;
+    handle_ws_chat_loop(socket, state, session_id, last_event, claims, beat, stop).await;
 }
 
 /// Adapts the WebSocket's bounded sink to the shared [`FrameSink`] trait, so
@@ -239,6 +241,7 @@ async fn handle_ws_chat_loop(
     last_event: i64,
     claims: Claims,
     beat: Beat,
+    stop: crate::listener::MaybeStop,
 ) {
     let (ws_sender_raw, mut ws_receiver) = socket.split();
     let mut ws_sender = super::ws_liveness::BoundedSink::new(ws_sender_raw);
@@ -382,6 +385,15 @@ async fn handle_ws_chat_loop(
         // `biased`: read what the client sent BEFORE judging a missed Pong, so a
         // Pong that arrived while the loop was busy is never lost to the tick.
         biased;
+        // The listener that owns this connection is closing (HTTP exposure
+        // turned off): end the stream instead of outliving the server. Axum
+        // runs an upgraded connection in a task of its own, so stopping the
+        // serve future alone would leave this socket open.
+        _ = crate::listener::stop_requested(stop.0.as_ref()) => {
+            tracing::debug!("listener closed: ending the stream");
+            break;
+        }
+
 
 
         // Handle incoming messages from the client

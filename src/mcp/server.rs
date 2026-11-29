@@ -6,13 +6,12 @@ use crate::neo4j::traits::*;
 
 use super::formatter::json_to_compact;
 use super::handlers::ToolHandler;
-use super::http_client::McpHttpClient;
 use super::protocol::*;
 use super::tools::all_tools;
+use super::transport::ToolTransport;
 use crate::auth::tool_profile::ToolProfile;
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
 use tracing::{debug, error, info, warn};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -29,10 +28,10 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Create a new MCP server that proxies all tool calls to the REST API.
-    pub fn new(http_client: McpHttpClient) -> Self {
-        let tool_profile = http_client.tool_profile();
-        let tool_handler = ToolHandler::new(http_client);
+    /// Create a new MCP server over a transport (HTTP client or in-process router).
+    pub fn new<T: ToolTransport + 'static>(transport: T) -> Self {
+        let tool_profile = transport.tool_profile();
+        let tool_handler = ToolHandler::new(transport);
         Self {
             tool_handler,
             initialized: false,
@@ -40,46 +39,44 @@ impl McpServer {
         }
     }
 
-    /// Run the server, reading from stdin and writing to stdout
+    /// Run the MCP loop over process stdin/stdout (the packaged stdio binary).
     pub async fn run(&mut self) -> Result<()> {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let reader = BufReader::new(stdin.lock());
-        let mut writer = stdout.lock();
+        let reader = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut writer = tokio::io::stdout();
+        self.run_on(reader, &mut writer).await
+    }
 
-        info!("MCP server starting on stdio");
+    /// Run the MCP loop over any `AsyncRead`/`AsyncWrite`: stdin/stdout for the
+    /// packaged binary, or an in-memory duplex / provider-supplied IPC for tests
+    /// and native embeds. The backend hop is decided by the transport, not here.
+    pub async fn run_on<R, W>(&mut self, reader: R, mut writer: W) -> Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    error!("Failed to read line: {}", e);
-                    break;
-                }
-            };
-
+        info!("MCP server starting (async IO)");
+        let mut lines = reader.lines();
+        while let Some(line) = lines.next_line().await? {
             if line.is_empty() {
                 continue;
             }
-
             debug!("Received: {}", line);
-
-            let response = self.handle_message(&line).await;
-
-            if let Some(resp) = response {
+            if let Some(resp) = self.handle_message(&line).await {
                 let json = serde_json::to_string(&resp)?;
                 debug!("Sending: {}", json);
-                writeln!(writer, "{}", json)?;
-                writer.flush()?;
+                writer.write_all(json.as_bytes()).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await?;
             }
         }
-
         info!("MCP server shutting down");
         Ok(())
     }
 
     /// Handle a single JSON-RPC message
-    async fn handle_message(&mut self, message: &str) -> Option<JsonRpcResponse> {
+    pub(crate) async fn handle_message(&mut self, message: &str) -> Option<JsonRpcResponse> {
         // Parse the request
         let request: JsonRpcRequest = match serde_json::from_str(message) {
             Ok(r) => r,
@@ -295,12 +292,39 @@ impl<T> Pipe for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::router_client::RouterClient;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
 
     fn call(name: &str, action: Option<&str>) -> ToolCallParams {
         let arguments = action.map(|a| json!({ "action": a }));
         serde_json::from_value(json!({ "name": name, "arguments": arguments })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stream_only_writes_newline_delimited_responses_for_requests() {
+        let mut server = McpServer::new(RouterClient::new(axum::Router::new(), None));
+        let input = concat!(
+            "\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n"
+        );
+        let mut output = Vec::new();
+        server.run_on(input.as_bytes(), &mut output).await.unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.ends_with('\n'));
+        let replies: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
     }
 
     #[test]

@@ -557,7 +557,7 @@ jobs:
         run: >-
           cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop
           --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
-          --test prompt_completeness --test routing_metamorphic
+          --test prompt_completeness --test routing_metamorphic --test desktop_acl
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
@@ -576,6 +576,7 @@ jobs:
       #   p2p_integration, p2p_http_exchange: P2P pipeline + two local axum servers
       #   prompt_completeness: tool-reference/group coverage guard
       #   routing_metamorphic: RoutingProvider invariance harness
+      #   desktop_acl: desktop command grants checked against the manifest
       # Deliberately NOT run here (all #[ignore]d, need live resources):
       #   mcp_federation_integration: real remote MCP servers over the network
       # (cancel-tools / cancel-task end to end run in the lib step above: src/chat/cancel_e2e_tests.rs,
@@ -690,7 +691,8 @@ jobs:
             --test neo4j_note_consent --test neo4j_decision_project --test neural_routing_indexes \
             --test neo4j_synapse_shadow --test store_conformance --test code_graph_stable_key \
             --test file_paths --test neural_routing_sampler --test note_sweep \
-            --test neo4j_integer_fidelity
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
 
   # ==========================================================================
   # API Tests - Downloads pre-built binary, requires Neo4j and Meilisearch
@@ -1012,7 +1014,8 @@ jobs:
             --test neural_routing_sampler \
             --test store_conformance \
             --test note_sweep \
-            --test neo4j_integer_fidelity
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
 
       # (4) Merge every run above into one lcov.
       - name: Merge coverage runs into a single lcov
