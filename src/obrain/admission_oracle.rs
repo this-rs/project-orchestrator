@@ -115,8 +115,8 @@ fn trouver(w: &Ecriture<'_>, cle: &Cle) -> Option<Trouve> {
         {
             return Some(Trouve {
                 noeud,
-                tour: n.get_property("tour").and_then(|v| v.as_i64()),
-                empreinte: n.get_property("empreinte").and_then(|v| v.as_i64()),
+                tour: n.get_property("tour").and_then(|v| v.as_int64()),
+                empreinte: n.get_property("empreinte").and_then(|v| v.as_int64()),
                 etat: texte("etat"),
             });
         }
@@ -132,7 +132,7 @@ fn prochain_tour(w: &Ecriture<'_>) -> i64 {
         .into_iter()
         .filter_map(|noeud| {
             w.db.get_node(noeud)
-                .and_then(|n| n.get_property("tour").and_then(|v| v.as_i64()))
+                .and_then(|n| n.get_property("tour").and_then(|v| v.as_int64()))
         })
         .max()
         .unwrap_or(0)
