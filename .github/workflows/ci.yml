@@ -605,6 +605,12 @@ jobs:
           # this step and fails it on any leak; its report is kept below.
           PO_EVAL_REPORT: ${{ github.workspace }}/target/eval-transverse/report.json
 
+      # T01 — le montage This est type-vérifié par clippy (--all-features) mais
+      # jamais JOUÉ ici (ce job tourne en features par défaut). Ce pas l'exécute.
+      # `--locked` valide au passage que le lock conservateur est à jour.
+      - name: Run the This-mount qualification (feature ON)
+        run: cargo test --locked --features this-mount --lib api::this_mount
+
       - name: Keep the T9 evaluation report
         if: always()
         uses: actions/upload-artifact@v7

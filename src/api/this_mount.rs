@@ -28,6 +28,27 @@
 //! (`RestExposure::build_router`), qui entreraient en collision avec celles de
 //! PO. `nest` garde l'arbre This dans son sous-arbre.
 //!
+//! # La preuve de santé, et rien d'autre
+//!
+//! This arme son autorisation par défaut (`authorize: true`) et son propre
+//! garde-fou d'écriture (`fence_writes: true`). La **seule** route publique
+//! garantie est [`THIS_HEALTH_PATH`] (`GET /health` → `{"status":"ok"}`). Le
+//! catalogue étant vide dans ce lot, **aucune route d'entité ni d'écriture
+//! n'existe** : une écriture ne peut pas passer. La preuve tient donc sur :
+//! santé publique 200, écriture refusée (405), inconnu 404 sans repli SPA.
+//!
+//! # Porte avant T02 — l'ordre des couches
+//!
+//! `create_router_with_gate` applique ses couches (garde de lecture seule,
+//! `TraceLayer`, CORS) **puis** `with_state`, et le `nest` arrive **après**. Le
+//! sous-arbre This n'hérite donc **pas** de la garde de lecture seule de PO, de
+//! la trace ni du CORS. C'est voulu pour ce lot : le catalogue est vide, il n'y
+//! a rien à écrire, et This porte ses propres `authorize` / `fence_writes`.
+//! **Avant que T02 branche un store métier**, cet ordre doit être revu : un
+//! chemin d'écriture dans le sous-arbre exigerait la trace et la garde PO, ou
+//! une décision explicite qu'il n'en a pas besoin. Porte inscrite ici, pas
+//! supposée.
+//!
 //! # Ce que ce module ne fait pas, volontairement
 //!
 //! - aucune route historique déplacée ; aucune règle d'autorisation touchée :
@@ -42,18 +63,13 @@ use axum::Router;
 /// Préfixe de l'arbre This. **Distinct de `/_this`**, qui appartient au framework.
 pub const THIS_MOUNT_PREFIX: &str = "/_framework";
 
-/// Route de qualification, relative à l'arbre This : elle devient
-/// `/_framework/qualification`.
-pub const THIS_QUALIFICATION_PATH: &str = "/qualification";
-
-/// Corps de la route de qualification. Statique : elle ne prouve pas que This
-/// fonctionne, elle prouve que **son arbre est monté à cet endroit du routeur**.
-pub const THIS_QUALIFICATION_BODY: &str = "this-mount: ok";
+/// La route de santé publique de This, relative à l'arbre : elle devient
+/// `/_framework/health`. C'est la seule route de preuve de ce lot.
+pub const THIS_HEALTH_PATH: &str = "/health";
 
 /// Interrupteur d'exécution. Absent ⇒ rien n'est monté.
 pub const THIS_MOUNT_ENV: &str = "PO_THIS_MOUNT";
 
-/// Le pin de `this-rs` que cette couture compile (même valeur que `pins.toml`).
 /// Le rev de `this-rs` que cette couture compile — le plus petit rev du vertical
 /// (porte `this-module-plan` et `this-module-sdk`, T02). Même valeur que
 /// `pins.toml` et que la dépendance de `Cargo.toml` ; un test le vérifie.
@@ -95,27 +111,12 @@ async fn not_found_in_this_subtree() -> impl axum::response::IntoResponse {
 /// Construit l'arbre This au pin compilé.
 ///
 /// Aucun module n'est enregistré : le catalogue est vide, donc This ne sert que
-/// sa propre surface (`/_this/...`, health, liens) et la route de qualification.
+/// sa propre surface — `/_this/...`, la santé `/health` et `/healthz`, les liens
+/// (sans données). Aucune route d'écriture, aucune route d'entité métier.
 #[cfg(feature = "this-mount")]
 pub fn build_this_subtree() -> Result<Router, String> {
-    use axum::routing::get;
-
-    let qualification = Router::new().route(
-        THIS_QUALIFICATION_PATH,
-        get(|| async {
-            (
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    "text/plain; charset=utf-8",
-                )],
-                THIS_QUALIFICATION_BODY,
-            )
-        }),
-    );
-
     this_rs::ServerBuilder::new()
         .with_link_service(this_rs::InMemoryLinkService::new())
-        .with_custom_routes(qualification)
         .build()
         .map(|router| router.fallback(not_found_in_this_subtree))
         .map_err(|e| format!("this-rs: ServerBuilder::build a échoué : {e}"))
@@ -176,14 +177,11 @@ mod tests {
             .fallback(|| async { ([("content-type", "text/html")], SPA_MARKER) })
     }
 
-    /// Un sous-arbre de la forme de celui que `build_this_subtree` rend : la route
-    /// de qualification, plus un 404 interne qui ne remonte pas au SPA.
+    /// Un sous-arbre de la forme de celui que `build_this_subtree` rend : la
+    /// santé publique en GET, et un 404 interne qui ne remonte pas au SPA.
     fn this_shaped_subtree() -> Router {
         Router::new()
-            .route(
-                THIS_QUALIFICATION_PATH,
-                get(|| async { THIS_QUALIFICATION_BODY }),
-            )
+            .route(THIS_HEALTH_PATH, get(|| async { "{\"status\":\"ok\"}" }))
             .fallback(not_found_in_this_subtree)
     }
 
@@ -214,12 +212,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_off_mount_leaves_the_router_identical() {
-        // Éteint, `/_framework/qualification` n'existe pas : c'est le SPA qui
-        // répond, exactement comme avant la couture.
+        // Éteint, `/_framework/health` n'existe pas : c'est le SPA qui répond,
+        // exactement comme avant la couture.
         let (status, body) = call(
             mount_if(po_shaped_router(), false, None),
             Method::GET,
-            "/_framework/qualification",
+            "/_framework/health",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -230,11 +228,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mounted_subtree_answers_the_qualification_route() {
+    async fn a_mounted_subtree_answers_its_public_health() {
         let app = mount_if(po_shaped_router(), true, Some(this_shaped_subtree()));
-        let (status, body) = call(app, Method::GET, "/_framework/qualification").await;
+        let (status, body) = call(app, Method::GET, "/_framework/health").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, THIS_QUALIFICATION_BODY);
+        assert!(
+            body.contains("\"status\":\"ok\""),
+            "la santé publique répond : {body}"
+        );
     }
 
     #[tokio::test]
@@ -287,25 +288,41 @@ mod tests {
         assert_eq!(on_ws, "ws-po");
     }
 
-    /// Avec la feature, le pin compilé doit réellement construire un arbre, et sa
-    /// route de qualification doit répondre. C'est la preuve que le pin permet le
+    /// Avec la feature, le pin compilé doit réellement construire un arbre : la
+    /// **santé publique** répond 200, une écriture est refusée (405), et une route
+    /// inconnue rend 404 sans repli SPA. C'est la preuve que le pin permet le
     /// montage — pas seulement que la couture existe.
     #[cfg(feature = "this-mount")]
     #[tokio::test]
     async fn the_compiled_pin_builds_a_this_subtree() {
-        let subtree = build_this_subtree().expect("le pin 61040a2c doit construire un arbre");
+        let subtree = build_this_subtree().expect("le pin 99e58ed4 doit construire un arbre");
         let app = mount_if(po_shaped_router(), true, Some(subtree));
 
-        let (status, body) = call(app.clone(), Method::GET, "/_framework/qualification").await;
-        assert_eq!(status, StatusCode::OK, "la route de qualification répond");
-        assert_eq!(body, THIS_QUALIFICATION_BODY);
+        // vraie santé publique de this-rs
+        let (status, body) = call(app.clone(), Method::GET, "/_framework/health").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "la santé publique de this-rs répond"
+        );
+        assert!(
+            body.contains("\"status\":\"ok\""),
+            "corps de santé : {body}"
+        );
 
+        // refus d'écriture : la santé n'accepte que GET, et aucune route
+        // d'entité n'existe (catalogue vide)
+        let (status, _) = call(app.clone(), Method::POST, "/_framework/health").await;
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "aucune écriture n'est servie"
+        );
+
+        // route inconnue courte → 404, pas le repli SPA
         let (status, body) = call(app, Method::GET, "/_framework/inconnu").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(
-            !body.contains(SPA_MARKER),
-            "pas de repli SPA dans le sous-arbre"
-        );
+        assert!(!body.contains(SPA_MARKER), "pas de repli SPA : {body}");
     }
 
     /// **Unicité des révisions Cargo** : le rev de `this-rs` est déclaré une fois,

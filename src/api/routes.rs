@@ -209,6 +209,13 @@ pub fn create_router_with_gate(
     // Lot T01 — montage This, désactivé par défaut (voir `api::this_mount`).
     // AVANT `attach_frontend` : le repli SPA ne doit jamais répondre à la place
     // d'un chemin du sous-arbre This.
+    //
+    // PORTE (avant T02) : ce `nest` arrive APRÈS la garde de lecture seule, la
+    // trace et le CORS. Le sous-arbre This n'en hérite donc PAS. Correct ici —
+    // catalogue vide, aucune écriture possible, et This arme ses propres
+    // `authorize`/`fence_writes`. Avant qu'un store métier y soit branché, cet
+    // ordre des couches doit être revu (voir `api::this_mount`, section
+    // « Porte avant T02 »).
     let router = crate::api::this_mount::mount_if_enabled(router);
 
     attach_frontend(router, &state)
