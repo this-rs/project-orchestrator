@@ -678,7 +678,7 @@ jobs:
           cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop
           --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
           --test prompt_completeness --test routing_metamorphic --test parity_chat
-          --test t04a_identite_et_ordre_rpc
+          --test t04a_identite_et_ordre_rpc --test desktop_acl
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
@@ -735,6 +735,7 @@ jobs:
       #   p2p_integration, p2p_http_exchange: P2P pipeline + two local axum servers
       #   prompt_completeness: tool-reference/group coverage guard
       #   routing_metamorphic: RoutingProvider invariance harness
+      #   desktop_acl: desktop command grants checked against the manifest
       #   t04a_identite_et_ordre_rpc: T04a — identité métier + forme/corrélation des ids JSON-RPC (pur logiciel, aucun service)
       # Deliberately NOT run here (all #[ignore]d, need live resources):
       #   mcp_federation_integration: real remote MCP servers over the network
@@ -850,7 +851,8 @@ jobs:
             --test neo4j_note_consent --test neo4j_decision_project --test neural_routing_indexes \
             --test neo4j_synapse_shadow --test store_conformance --test code_graph_stable_key \
             --test file_paths --test neural_routing_sampler --test note_sweep \
-            --test neo4j_integer_fidelity
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
 
   # ==========================================================================
   # Obrain backend — the one job that COMPILES AND RUNS the `obrain-backend`
@@ -1278,7 +1280,8 @@ jobs:
             --test neural_routing_sampler \
             --test store_conformance \
             --test note_sweep \
-            --test neo4j_integer_fidelity
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
 
       # (4) Merge every run above into one lcov.
       - name: Merge coverage runs into a single lcov

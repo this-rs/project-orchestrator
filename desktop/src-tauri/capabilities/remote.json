@@ -55,6 +55,7 @@
     "allow-check-update",
     "allow-install-update",
     "allow-enable-modern-window-style",
-    "allow-webview-log"
+    "allow-webview-log",
+    "allow-oidc-return-schemes"
   ]
 }

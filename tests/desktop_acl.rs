@@ -118,10 +118,11 @@ fn splash_calls() -> BTreeSet<String> {
 /// console bridge of the initialization script in `main.rs` calls in that window.
 ///
 /// The web app lives in another repository, so this list is kept by hand: a command
-/// the web app starts to call must be added here AND to `app-main.json` and
-/// `remote.json`, which is exactly the decision this test forces.
+/// the web app starts to call must be added here and to `app-main.json`.
+/// `LOCAL_ORIGIN_ONLY` records which commands stay out of `remote.json`.
 const WEB_APP_CALLS: &[&str] = &[
     "check_cli_status",
+    "check_codex_status",
     "check_docker",
     "check_embedding_model",
     "check_update",
@@ -132,11 +133,19 @@ const WEB_APP_CALLS: &[&str] = &[
     "get_server_port",
     "install_cli",
     "install_update",
+    "oidc_return_schemes",
     "open_docker_desktop",
     "open_url",
     "pick_directory",
+    "po_request",
+    "po_save_original",
+    "po_transport",
+    "po_ws_close",
+    "po_ws_open",
+    "po_ws_send",
     "read_config",
     "restart_app",
+    "set_http_exposure",
     "setup_claude_code",
     "test_connection",
     "test_connection_detailed",
@@ -155,6 +164,19 @@ const NOT_EXPOSED: &[&str] = &[
     "get_service_logs",
     "reposition_traffic_lights",
     "stop_docker_services",
+];
+
+/// Commands available only to the embedded app, including the native transport
+/// and the setup wizard's local Codex probe.
+const LOCAL_ORIGIN_ONLY: &[&str] = &[
+    "check_codex_status",
+    "po_request",
+    "po_save_original",
+    "po_transport",
+    "po_ws_close",
+    "po_ws_open",
+    "po_ws_send",
+    "set_http_exposure",
 ];
 
 fn owned(list: &[&str]) -> BTreeSet<String> {
@@ -221,16 +243,34 @@ fn the_main_window_is_granted_exactly_what_the_web_app_calls() {
 }
 
 #[test]
-fn the_embedded_backend_origin_gets_the_same_commands_as_the_local_one() {
-    // The main window is navigated to http://localhost:{port}/ after startup; it is
-    // from there that the wizard calls check_docker. Same grant on both origins.
+fn the_http_origin_receives_only_the_shared_commands() {
+    // Legacy SSO can return the main window to the HTTP listener. The native
+    // transport, downloads and exposure settings belong to the app origin.
     let remote = capability("remote.json");
     assert!(remote.remote, "remote.json is the remote-origin capability");
     assert_eq!(remote.windows, ["main"]);
-    assert_eq!(
-        remote.app_commands,
-        capability("app-main.json").app_commands
-    );
+    let local: BTreeSet<String> = capability("app-main.json")
+        .app_commands
+        .difference(&owned(LOCAL_ORIGIN_ONLY))
+        .cloned()
+        .collect();
+    assert_eq!(remote.app_commands, local);
+}
+
+#[test]
+fn app_only_commands_are_never_granted_to_an_http_origin() {
+    let remote = capability("remote.json");
+    let main = capability("app-main.json");
+    for command in LOCAL_ORIGIN_ONLY {
+        assert!(
+            main.app_commands.contains(*command),
+            "{command} missing from app-main.json"
+        );
+        assert!(
+            !remote.app_commands.contains(*command),
+            "{command} is granted to the remote (HTTP) origin"
+        );
+    }
 }
 
 #[test]

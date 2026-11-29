@@ -72,6 +72,7 @@ pub async fn ws_events(
     State(state): State<OrchestratorState>,
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
+    stop: crate::listener::MaybeStop,
 ) -> impl IntoResponse {
     let entity_filter: Option<HashSet<String>> = query.entity_types.map(|types| {
         types
@@ -175,6 +176,7 @@ pub async fn ws_events(
                     chat_subs,
                     claims,
                     beat,
+                    stop,
                 )
             })
             .into_response()
@@ -259,6 +261,7 @@ async fn handle_ws_preauthed(
     chat_subs: Vec<(String, broadcast::Receiver<ChatEvent>)>,
     claims: Claims,
     beat: super::ws_liveness::Beat,
+    stop: crate::listener::MaybeStop,
 ) {
     // Wait for client "ready" signal before sending auth_ok
     super::ws_auth::wait_ready_then_auth_ok(&mut socket, &claims, None).await;
@@ -271,6 +274,7 @@ async fn handle_ws_preauthed(
         chat_subs,
         claims,
         beat,
+        stop,
     )
     .await;
 }
@@ -404,6 +408,7 @@ async fn handle_ws_loop(
     mut chat_subs: Vec<(String, broadcast::Receiver<ChatEvent>)>,
     claims: Claims,
     beat: super::ws_liveness::Beat,
+    stop: crate::listener::MaybeStop,
 ) {
     let (ws_sender_raw, mut ws_receiver) = socket.split();
     let mut ws_sender = super::ws_liveness::BoundedSink::new(ws_sender_raw);
@@ -435,6 +440,15 @@ async fn handle_ws_loop(
         // `biased`: read what the client sent BEFORE judging a missed Pong, so a
         // Pong that arrived while the loop was busy is never lost to the tick.
         biased;
+        // The listener that owns this connection is closing (HTTP exposure
+        // turned off): end the stream instead of outliving the server. Axum
+        // runs an upgraded connection in a task of its own, so stopping the
+        // serve future alone would leave this socket open.
+        _ = crate::listener::stop_requested(stop.0.as_ref()) => {
+            tracing::debug!("listener closed: ending the stream");
+            break;
+        }
+
 
 
         // Handle incoming messages from the client (Pong, Close)

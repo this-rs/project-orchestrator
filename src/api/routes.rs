@@ -484,6 +484,16 @@ fn bounded_public_routes() -> Router<OrchestratorState> {
         // OIDC generic routes
         .route("/auth/oidc", get(auth_handlers::oidc_login))
         .route("/auth/oidc/callback", post(auth_handlers::oidc_callback))
+        // Native sign-in (system browser, no listener). Both routes refuse any request
+        // that did not enter through the in-process transport marker.
+        .route(
+            "/auth/oidc/native/begin",
+            post(auth_handlers::native_oidc_begin),
+        )
+        .route(
+            "/auth/oidc/native/complete",
+            post(auth_handlers::native_oidc_complete),
+        )
         // Legacy Google routes (alias → same underlying OIDC flow for google_login,
         // google_callback kept for direct Google OAuth backward compat)
         .route("/auth/google", get(auth_handlers::google_login))
