@@ -2695,19 +2695,24 @@ mod tests {
 
         // MCP réellement actif : le vrai endpoint public OAuth répond (statut
         // attendu, pas une simple égalité), montage This ou non.
+        // Le cas de contrôle du endpoint OAuth : MCP ACTIF, This ÉTEINT — distinct
+        // de `off` (MCP désactivé, repli SPA). Les deux actifs doivent répondre
+        // 200, quel que soit le montage This.
+        let mcp_on = || crate::RemoteMcpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let off_mcp = create_router_with_gate_configured(
+            test_state_full(dist.path(), mcp_on()).await,
+            gate.clone(),
+            false,
+        );
         let on_mcp = create_router_with_gate_configured(
-            test_state_full(
-                dist.path(),
-                crate::RemoteMcpConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
-            .await,
+            test_state_full(dist.path(), mcp_on()).await,
             gate.clone(),
             true,
         );
-        for app in [off.clone(), on_mcp.clone()] {
+        for app in [off_mcp.clone(), on_mcp.clone()] {
             let (status, _) = raw(app, "GET", "/.well-known/oauth-authorization-server").await;
             assert_eq!(
                 status, 200,
