@@ -21,11 +21,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
+
+import export_hors_graphe_manifest as exporteur
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURE = REPO / "tests" / "fixtures" / "hors_graphe" / "export"
@@ -48,7 +53,8 @@ def verifier(condition: bool, libelle: str, detail: str = "") -> None:
 
 
 def lancer(cas: str, sortie: Path, *supplement: str, racine: Path | None = None,
-           references: Path | None = None, source: str = SOURCE) -> subprocess.CompletedProcess:
+           references: Path | None = None, source: str = SOURCE,
+           empreinte_refs: str | None = None) -> subprocess.CompletedProcess:
     racine = racine if racine is not None else FIXTURE / cas
     references = references if references is not None else racine / "references.json"
     argv = [sys.executable, str(OUTIL),
@@ -57,6 +63,7 @@ def lancer(cas: str, sortie: Path, *supplement: str, racine: Path | None = None,
             "--source", source,
             "--format", FORMAT,
             "--sortie", str(sortie),
+            "--references-sha256", empreinte_refs or hashlib.sha256(references.read_bytes()).hexdigest(),
             "--racine-id", cas]
     argv.extend(supplement)
     return subprocess.run(argv, capture_output=True, text=True)
@@ -154,7 +161,7 @@ def cas_refus(tmp: Path) -> None:
                  f"{cas}: refus identique aux deux passes")
 
     # Racine absente.
-    r = lancer("cas-valide", tmp / "absente.json", racine=tmp / "nulle-part")
+    r = lancer("cas-valide", tmp / "absente.json", racine=tmp / "nulle-part", empreinte_refs="0" * 64)
     verifier(r.returncode == 3 and "provenance-absente" in r.stderr,
              "source absente: provenance-absente", r.stderr.strip()[:200])
 
@@ -184,11 +191,149 @@ def cas_profil_actif(tmp: Path) -> None:
     r = subprocess.run([sys.executable, str(OUTIL), "--racine", str(profil),
                         "--references", str(profil / "references.json"),
                         "--source", SOURCE, "--format", FORMAT,
+                        "--racine-id", "profil-factice", "--references-sha256", "0" * 64,
                         "--sortie", str(tmp / "profil.json"), "--home", str(home)],
                        capture_output=True, text=True)
     verifier(r.returncode == 3 and "racine-profil-actif" in r.stderr,
              "racine = profil actif: refus", r.stderr.strip()[:200])
     verifier(not (tmp / "profil.json").exists(), "profil actif: aucun manifeste ecrit")
+
+
+def cas_reprise_attestee(tmp: Path) -> None:
+    racine = tmp / "copie-attestee"
+    shutil.copytree(FIXTURE / "cas-valide", racine)
+    references = racine / "references.json"
+    refs = json.loads(references.read_text())
+    repris, absent = refs["sessions"]
+    transcript = racine / "native-transcripts" / repris["instance"] / f"{repris['transcript_id']}.json"
+    refs["racine_id"] = "copie-attestee"
+    projet = "5f0a3c1e-0000-4000-8000-00000000b001"
+    repris.update(sha256=hashlib.sha256(transcript.read_bytes()).hexdigest(),
+                  taille=transcript.stat().st_size, projet=projet)
+    absent["projet"] = projet
+    document = refs["documents"][0]
+    document["projet"] = projet
+    piece = refs["pieces_jointes"][0]
+    piece["document"] = document["document"]
+
+    def exporter(cas: str, attendu: tuple[str, str], classe: str, ident: str) -> None:
+        references.write_text(json.dumps(refs))
+        sortie = tmp / f"attestation-{cas}.json"
+        r = lancer("copie-attestee", sortie, racine=racine)
+        verifier(r.returncode == 0, f"{cas}: export nominal", r.stderr.strip())
+        if r.returncode == 0:
+            e = next(e for e in json.loads(sortie.read_text())["entrees"]
+                     if (e["classe"], e["id"]) == (classe, ident))
+            verifier((e["disposition"], e["raison"]) == attendu,
+                     f"{cas}: {attendu}", str((e["disposition"], e["raison"])))
+
+    classe = "transcription-native"
+    ident = repris["transcript_id"]
+    exporter("conforme", ("reprise", "presente-et-conforme"), classe, ident)
+    contenu = transcript.read_bytes()
+    transcript.write_bytes(b" " + contenu[1:])
+    exporter("transcript-divergent", ("incompatible", "hash-divergent"), classe, ident)
+    transcript.write_bytes(contenu)
+    taille = repris["taille"]
+    repris["taille"] += 1
+    exporter("taille-transcript-divergente", ("incompatible", "hash-divergent"), classe, ident)
+    repris["taille"] = taille
+    sha = repris.pop("sha256")
+    exporter("transcript-sans-preuve", ("lecture_seule", "empreinte-non-calculable"), classe, ident)
+    repris["sha256"] = sha
+    refs["racine_id"] = "autre-copie"
+    references.write_text(json.dumps(refs))
+    refus = tmp / "attestation-racine-divergente.json"
+    r = lancer("copie-attestee", refus, racine=racine)
+    verifier(r.returncode == 3 and "provenance-divergente" in r.stderr and not refus.exists(),
+             "racine hors attestation: refus avant lecture des artefacts", r.stderr.strip())
+    refs["racine_id"] = "copie-attestee"
+
+    references.write_text(json.dumps(refs))
+    empreinte_refs = hashlib.sha256(references.read_bytes()).hexdigest()
+    references.write_text(json.dumps(refs) + "\n")
+    refus = tmp / "attestation-empreinte-divergente.json"
+    r = lancer("copie-attestee", refus, racine=racine, empreinte_refs=empreinte_refs)
+    verifier(r.returncode == 3 and "provenance-divergente" in r.stderr and not refus.exists(),
+             "la copie ne se donne pas sa propre attestation", r.stderr.strip())
+
+    classe = "piece-jointe-message"
+    ident = piece["piece"]
+    document["taille"] += 1
+    exporter("document-divergent", ("incompatible", "hash-divergent"), classe, ident)
+    document["taille"] -= 1
+    piece["document"] = "5f0a3c1e-0000-4000-8000-00000000d002"
+    exporter("document-inconnu", ("incompatible", "portee-non-attestee"), classe, ident)
+    piece["document"] = document["document"]
+    autre_projet = "5f0a3c1e-0000-4000-8000-00000000b002"
+    document["projet"] = autre_projet
+    exporter("document-autre-projet", ("incompatible", "portee-non-attestee"), classe, ident)
+    document["projet"] = projet
+    references.write_text(json.dumps(refs))
+
+    dossier = transcript.parent
+    fichiers_exclus = {"identity.key", "substrate.wal", "coffre-fictif", "alias.json", "signal.json"}
+    (racine / "substrate.wal").write_bytes(b"journal fictif")
+    (racine / "coffre-fictif").write_bytes(b"valeur fictive")
+    exterieur = tmp / "hors-copie-fictif.json"
+    exterieur.write_bytes(b"octets fictifs hors copie")
+    (dossier / "alias.json").symlink_to(exterieur)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(dossier / "signal.json")
+    orphelin = "tx-orphelin-0005.json"
+    fichiers_exclus |= {orphelin, exterieur.name}
+    ouverts = []
+    ouvrir_path = Path.open
+    ouvrir_os = os.open
+
+    def controler_ouverture(path: str | Path) -> None:
+        nom = Path(path).name
+        ouverts.append(nom)
+        if nom in fichiers_exclus:
+            raise AssertionError(f"ouverture inattendue: {nom}")
+
+    def ouvrir_path_verifie(path: Path, *args, **kwargs):
+        controler_ouverture(path)
+        return ouvrir_path(path, *args, **kwargs)
+
+    def ouvrir_os_verifie(path, *args, **kwargs):
+        controler_ouverture(path)
+        return ouvrir_os(path, *args, **kwargs)
+
+    args = Namespace(racine=str(racine), references=str(references), source=SOURCE,
+                     format=FORMAT, racine_id="copie-attestee", sortie=str(tmp / "garde.json"),
+                     references_sha256=hashlib.sha256(references.read_bytes()).hexdigest(), home=None)
+    try:
+        with patch.object(Path, "open", ouvrir_path_verifie), patch.object(os, "open", ouvrir_os_verifie):
+            manifeste = exporteur.construire(args)
+    except AssertionError as e:
+        verifier(False, "lecture limitée aux seules références attestées", str(e))
+    else:
+        blob = document["sha256"]
+        verifier(ouverts.count(blob) == 1, "la pièce ne relit pas le blob", str(ouverts))
+        nommes = {e["id"]: e for e in manifeste["entrees"] if e["raison"] == "orphelin"}
+        e = nommes.get(f"native-transcripts/{repris['instance']}/{orphelin}")
+        verifier(e is not None and e["taille"] is None and e["sha256"] is None,
+                 "orphelin: métadonnées uniquement")
+        verifier(not any(Path(nom).name in fichiers_exclus - {orphelin} for nom in nommes),
+                 "orphelins exclus: liens, types spéciaux, WAL et coffre")
+
+    types_refuses = ["alias"]
+    if hasattr(os, "mkfifo"):
+        types_refuses.append("signal")
+    for ident_refuse in types_refuses:
+        repris["transcript_id"] = ident_refuse
+        references.write_text(json.dumps(refs))
+        args.references_sha256 = hashlib.sha256(references.read_bytes()).hexdigest()
+        try:
+            with patch.object(Path, "open", ouvrir_path_verifie), patch.object(os, "open", ouvrir_os_verifie):
+                exporteur.construire(args)
+        except exporteur.Refus as e:
+            verifier(e.raison == "fichier-non-regulier", f"référence {ident_refuse}: refus avant ouverture")
+        except AssertionError as e:
+            verifier(False, f"référence {ident_refuse}: aucune ouverture", str(e))
+        else:
+            verifier(False, f"référence {ident_refuse}: refus attendu")
 
 
 def main() -> int:
@@ -201,6 +346,7 @@ def main() -> int:
         cas_instance_non_attestee(tmp)
         cas_refus(tmp)
         cas_profil_actif(tmp)
+        cas_reprise_attestee(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

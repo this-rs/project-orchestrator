@@ -2,14 +2,18 @@
   "schema_version": 1,
   "source": "po@4a2e1b0f",
   "format_version": "export-refs/v1",
+  "racine_id": "cas-valide",
   "instances_attestees": [
     "native-temoin"
   ],
   "sessions": [
     {
       "session": "5f0a3c1e-0000-4000-8000-000000000001",
+      "projet": "5f0a3c1e-0000-4000-8000-00000000b001",
       "instance": "native-temoin",
-      "transcript_id": "tx-temoin-0001"
+      "transcript_id": "tx-temoin-0001",
+      "sha256": "bb394e13874148ca9d47b9c018c0c099771d0135503b4f6878f4e092c3bdd302",
+      "taille": 254
     },
     {
       "session": "5f0a3c1e-0000-4000-8000-000000000002",
@@ -20,6 +24,7 @@
   "documents": [
     {
       "document": "5f0a3c1e-0000-4000-8000-00000000d001",
+      "projet": "5f0a3c1e-0000-4000-8000-00000000b001",
       "sha256": "77433fbe49ebeca6edb5b39df684589eb722650c130f970b77199d4a829d8f20",
       "taille": 51
     }
@@ -27,6 +32,7 @@
   "pieces_jointes": [
     {
       "piece": "5f0a3c1e-0000-4000-8000-00000000a001",
+      "document": "5f0a3c1e-0000-4000-8000-00000000d001",
       "session": "5f0a3c1e-0000-4000-8000-000000000001",
       "sha256": "77433fbe49ebeca6edb5b39df684589eb722650c130f970b77199d4a829d8f20"
     }

@@ -41,6 +41,7 @@ RAISONS = (
     "provenance-divergente",
     "hors-racine",
     "racine-profil-actif",
+    "fichier-non-regulier",
 )
 
 # Un secret ne se manifeste jamais au-dela du NOM de sa reference.
@@ -59,12 +60,16 @@ class Refus(Exception):
         self.detail = detail
 
 
-def empreinte(chemin: Path) -> str:
+def empreinte_flux(f) -> str:
     h = hashlib.sha256()
-    with chemin.open("rb") as f:
-        for bloc in iter(lambda: f.read(1 << 20), b""):
-            h.update(bloc)
+    for bloc in iter(lambda: f.read(1 << 20), b""):
+        h.update(bloc)
     return h.hexdigest()
+
+
+def empreinte(chemin: Path) -> str:
+    with chemin.open("rb") as f:
+        return empreinte_flux(f)
 
 
 def resoudre_sous(racine: Path, relatif: str | None) -> Path | None:
@@ -122,7 +127,8 @@ def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dic
             return "incompatible", "fichier-absent"
         return "lecture_seule", "absent"
     # R6 — les octets ne sont pas ceux enregistres : jamais une reprise.
-    if constat_["hash"] != h:
+    if constat_["hash"] != h or (artefact.get("taille") is not None
+                                 and constat_["taille"] != artefact["taille"]):
         return "incompatible", "hash-divergent"
     # R7 — une transcription ne reprend que si son instance est encore declaree.
     if classe == "transcription-native" and artefact.get("instance") not in instances:

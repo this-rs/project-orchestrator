@@ -186,24 +186,28 @@ qui lit une **copie gelée** et écrit le manifeste, sans jamais toucher au prof
 python3 scripts/export_hors_graphe_manifest.py \
     --racine <copie-gelee> --references <references.json> \
     --source 'po@4a2e1b0f' --format 'export-refs/v1' \
-    --sortie <manifeste.json> [--racine-id <etiquette>]
+    --racine-id <etiquette-attestee> --references-sha256 <empreinte-attestee> \
+    --sortie <manifeste.json>
 ```
 
-- **Racine** : fournie et attestée par l'appelant ; le champ `racine_id` du manifeste est une
-  **étiquette**, jamais un chemin absolu.
-- **Références exportées** (`references.json`) : sessions (`session`, `instance`, `transcript_id`),
-  documents (`document`, `sha256`), pièces jointes (`piece`, `session`, `sha256`) et
-  `instances_attestees`. **Aucune base n'est ouverte** : la source est un fichier.
-- **Source et format** : `--source` et `--format` sont obligatoires et doivent concorder avec les
-  références, sinon `provenance-absente` / `provenance-divergente`.
+- `references.json` est un fichier régulier à la racine de la copie gelée. Il lie `source`,
+  `format_version` et `racine_id`. L'appelant fournit ces trois valeurs ainsi que le SHA-256
+  **attendu**, issu de l'attestation D01/D02. L'exporteur vérifie les octets avant de lire les
+  artefacts. L'identité de racine désigne une copie logique. Le gel et la confiance dans
+  l'attestation restent la responsabilité du producteur et de l'appelant.
+- Les sessions portent `session`, `projet`, `instance`, `transcript_id`, `sha256` et `taille`.
+  Les documents portent `document`, `projet`, `sha256` et `taille`. Les pièces jointes portent
+  `piece`, `session` et l'UUID `document`. Si une pièce fournit également `sha256` ou `taille`,
+  ces valeurs doivent concorder avec le document. `instances_attestees` borne les instances.
 - **Sortie** : écrite hors de la copie (sinon `hors-racine`) et hors du profil vivant.
 
 ## Ce que l'exporteur n'ouvre jamais
 
-Ni clé, ni coffre, ni WAL. Un fichier dont le nom est un secret (`identity.key`, `identity.key.tmp`,
-`.key.tmp`) devient une entrée `cle-identite` en `secret-hors-manifeste` **sans longueur ni empreinte** :
-le fichier n'est pas lu, même pour le mesurer. Les classes `coffre-secrets` et `journal-obrain-wal`
-restent hors procédure : l'exporteur ne les ouvre pas, il les refuse.
+Les lectures d'artefacts suivent uniquement les chemins des transcriptions et blobs reconnus, par
+descripteurs POSIX ancrés à la racine. Les liens symboliques, fichiers multiliés et types spéciaux
+sont refusés avant lecture. Les noms de clé reconnus à la racine sont recensés avec la raison
+`secret-hors-manifeste`, sans longueur ni empreinte. Les coffres et WAL sont hors des arborescences
+parcourues. L'inventaire des orphelins consulte uniquement leurs noms et types.
 
 Aucun octet, aucun contenu, aucun chemin absolu ne sortent : ni dans le manifeste (chemins relatifs,
 `taille`, `sha256`), ni sur la sortie standard (des comptes et le digest du manifeste).
@@ -217,29 +221,35 @@ empreinte divergente y donne `hash-divergent`, une instance retirée `instance-a
 
 Deux ajouts propres à la mesure, et nommés comme tels :
 
-- une transcription **absente** n'est pas « lecture seule » mais `fichier-absent` : la classe est
-  *requise*, donc R5 s'applique sans passer par R4 (il n'y a pas d'empreinte enregistrée à comparer) ;
-- la classe `fichier-non-reference` désigne un fichier présent qu'aucune référence ne nomme ; il sort en
-  `orphelin`, `lecture_seule`, jamais en `reprise`.
+- Une transcription requise absente reçoit `incompatible` avec `fichier-absent`, même si son
+  empreinte attendue manque. Une transcription présente sans preuve externe complète reçoit
+  `lecture_seule` avec `empreinte-non-calculable`. Un écart de taille ou de SHA-256 reçoit
+  `incompatible` avec `hash-divergent`.
+- Une pièce hérite du verdict du document désigné dans le même projet. L'exporteur vérifie le
+  blob via le document. Un lien document ou session manquant ou de portée différente reçoit
+  `incompatible` avec `portee-non-attestee`.
+- Un fichier régulier reconnu et non référencé sort en `lecture_seule` avec `orphelin`, sans
+  taille ni SHA-256.
 
 ## Refus nommés (aucun manifeste écrit)
 
 | Raison | Cas |
 | --- | --- |
-| `provenance-absente` | racine absente, `--source` ou `--format` vide, références absentes |
-| `provenance-divergente` | la source ou le format des références ne concorde pas avec l'appel |
+| `provenance-absente` | racine, source, format, identité de racine, références ou SHA-256 d'attestation absent |
+| `provenance-divergente` | identité, format ou empreinte des références divergents, métadonnées invalides |
 | `racine-profil-actif` | la racine ou la sortie chevauche le profil PO **vivant** |
 | `hors-racine` | chemin qui sort de la copie (référence ou sortie) |
 | `double-id` | deux entrées de même `(classe, id)` |
-| `procedure-sans-hash` | document ou pièce jointe sans `sha256` |
+| `procedure-sans-hash` | document sans `sha256` |
 | `portee-non-attestee` | session, instance ou identifiant manquant dans les références |
+| `fichier-non-regulier` | lien, type spécial ou changement d'identité sur le chemin d'un fichier référencé |
 
 Un refus est **déterministe** : deux passes donnent le même code et le même message, et aucun manifeste
 n'est laissé derrière (écriture par fichier temporaire puis renommage).
 
 ## Épreuve sur fixtures synthétiques
 
-`python3 scripts/check_export_hors_graphe.py` — 56 contrôles, aucune donnée réelle :
+`python3 scripts/check_export_hors_graphe.py` utilise uniquement des fichiers synthétiques.
 
 - **deux sorties octet-identiques** sur le cas nominal (même `sha256` de fichier) ;
 - manifeste et journaux **sans contenu** : ni `Question`/`Reponse`, ni octet de blob, ni marqueur de clé,
@@ -248,6 +258,9 @@ n'est laissé derrière (écriture par fichier temporaire puis renommage).
   pièce jointe liée à son blob, procédure sans hash, chemin hors racine, racine = profil actif ;
 - gardes éprouvées par mutation : retirer la garde du profil, le refus `procedure-sans-hash`, l'exclusion
   des clés, ou injecter un horodatage fait **rougir** la vérification.
+- Les contrôles d'ouverture vérifient que l'orphelin et les fichiers exclus ne sont jamais ouverts
+  et que la pièce jointe ne relit pas le blob. Les tests d'attestation distinguent métadonnées
+  absentes, empreinte de référence divergente et contenu du transcript divergent.
 
 ## Couture réelle avec H03, et preuve qui restera à faire
 
