@@ -206,6 +206,11 @@ fn build_request(
             [127, 0, 0, 1],
             0,
         ))));
+    // Trust frontier of the native transport. `build_request` is reached only from
+    // `dispatch`, i.e. from the desktop's IPC after its origin check; the HTTP listener
+    // never builds its requests here. The native OIDC routes accept a request only
+    // when this marker is present, and a header can never set it.
+    crate::auth::native_login::NativeTransport::mark(request.extensions_mut());
     Ok(request)
 }
 
@@ -311,6 +316,47 @@ mod tests {
                 "/events",
                 get(|| async { ([(header::CONTENT_TYPE, "text/event-stream")], "data: x\n\n") }),
             )
+    }
+
+    /// Answers whether the request carries the native transport marker.
+    fn marker_probe() -> axum::Router {
+        axum::Router::new().route(
+            "/probe",
+            get(|parts: axum::http::request::Parts| async move {
+                if crate::auth::native_login::NativeTransport::is_present(&parts.extensions) {
+                    "native"
+                } else {
+                    "other"
+                }
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_the_in_process_transport_carries_the_native_marker() {
+        // Through the IPC path: marked.
+        let jar = Mutex::default();
+        let via_ipc = dispatch(marker_probe(), &jar, req("GET", "/probe"))
+            .await
+            .unwrap();
+        assert_eq!(via_ipc.body.as_deref(), Some("native"));
+
+        // The same router reached the way the HTTP listener serves a request: not marked,
+        // and a header claiming the transport changes nothing.
+        let http = marker_probe()
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .header("x-po-native", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(http.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"other");
     }
 
     fn req(method: &str, path: &str) -> InProcessRequest {
