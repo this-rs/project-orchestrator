@@ -1193,6 +1193,11 @@ pub struct ChatManager {
     /// Secrets vault: mints the per-session vault token and masks agent output.
     /// None in tests and when the server runs without one.
     pub(crate) vault: Option<Arc<crate::vault::VaultService>>,
+    /// How the `mcp_server` children reach this engine: loopback HTTP, or (native
+    /// desktop, no HTTP listener) the private channel, or nothing if it did not bind.
+    /// An explicit state, set by the bootstrap and independent of the bind: native
+    /// never carries `PO_SERVER_URL`; see `po_mcp_env` and `mcp_http_url`.
+    pub(crate) mcp_transport: crate::mcp::channel_caps::McpTransport,
     /// Per-turn model routing (`full` mode): the shared decider and the router of each
     /// live session. Empty until [`ChatManager::with_turn_decider`].
     pub(crate) turn_routing: Arc<super::agent_hooks::TurnRouting>,
@@ -4020,6 +4025,7 @@ impl ChatManager {
             memory_config: None,
             event_emitter: None,
             vault: None,
+            mcp_transport: crate::mcp::channel_caps::McpTransport::Http,
             nats: None,
             chat_transport: None,
             permission_config,
@@ -4144,6 +4150,7 @@ impl ChatManager {
             memory_config: Some(memory_config),
             event_emitter: None,
             vault: None,
+            mcp_transport: crate::mcp::channel_caps::McpTransport::Http,
             nats: None,
             chat_transport: None,
             permission_config,
@@ -4801,6 +4808,24 @@ impl ChatManager {
     pub fn with_vault(mut self, vault: Arc<crate::vault::VaultService>) -> Self {
         self.vault = Some(vault);
         self
+    }
+
+    /// Native desktop: this engine has no HTTP listener, so its `mcp_server` children
+    /// reach it through the private channel, or through nothing when `channel` is
+    /// `None` (it did not bind). Either way the HTTP loopback is never offered.
+    pub fn with_native_mcp(
+        mut self,
+        channel: Option<Arc<crate::mcp::channel_caps::ChannelAuthority>>,
+    ) -> Self {
+        self.mcp_transport = crate::mcp::channel_caps::McpTransport::Native(channel);
+        self
+    }
+
+    /// `PO_SERVER_URL` for a child: the loopback URL of an HTTP engine, never in
+    /// native mode (the child would fall back to a port nobody opened, or someone else's).
+    pub(crate) fn mcp_http_url(&self) -> Option<String> {
+        (!self.mcp_transport.is_native())
+            .then(|| format!("http://127.0.0.1:{}", self.config.server_port))
     }
 
     /// Set the NATS emitter for cross-instance chat event publishing.
@@ -7166,12 +7191,12 @@ impl ChatManager {
             );
         }
 
-        // PO_SERVER_URL is always injected — mcp_server runs as an HTTP proxy
-        // regardless of whether auth is enabled.
-        env.insert(
-            "PO_SERVER_URL".into(),
-            format!("http://127.0.0.1:{}", self.config.server_port),
-        );
+        // PO_SERVER_URL is injected whether auth is enabled or not — mcp_server runs as an
+        // HTTP proxy — except in native desktop mode, which has no HTTP listener: there
+        // it is never set, whatever happens to the private channel (see below).
+        if let Some(url) = self.mcp_http_url() {
+            env.insert("PO_SERVER_URL".into(), url);
+        }
 
         // Inject session token only when auth is enabled (jwt_secret present)
         // AND user claims are available.
@@ -7251,6 +7276,52 @@ impl ChatManager {
         // to tasks/plans without the agent needing to pass session_id explicitly.
         if let Some(sid) = session_id {
             env.insert("PO_SESSION_ID".into(), sid.to_string());
+        }
+
+        // Native desktop: the child reaches the engine over the private channel or not at
+        // all. `PO_SERVER_URL` was never set above, so no state below — channel unbound,
+        // no session to bind a token to, auth ON without claims — leaves a loopback
+        // fallback. Fail closed: a handshake token is needed. Auth ON: the signed session
+        // token already in `env`. Auth OFF: a token minted for this session, so that
+        // closing the session revokes it. Without one, no endpoint is handed out.
+        if self.mcp_transport.is_native() {
+            // Marked, so the child never reaches HTTP even if its environment holds
+            // `PO_SERVER_URL` (a `.env` in the chat's directory is read by the binary).
+            env.insert(
+                crate::mcp::channel_caps::TRANSPORT_ENV.into(),
+                crate::mcp::channel_caps::NATIVE_TRANSPORT.into(),
+            );
+            let handshake = match (env.get("PO_AUTH_TOKEN").cloned(), session_id) {
+                (Some(token), _) => Some(token),
+                (None, Some(sid)) => self.mcp_transport.authority().and_then(|caps| {
+                    let profile = crate::auth::tool_profile::ToolProfile::from_name(tool_profile);
+                    caps.mint_offline(sid, profile)
+                }),
+                (None, None) => None,
+            };
+            match (self.mcp_transport.authority(), handshake) {
+                (Some(caps), Some(token)) => {
+                    let vault = env.get("PO_VAULT_TOKEN").cloned();
+                    env.extend(crate::mcp::channel::po_mcp_env(
+                        caps.endpoint(),
+                        &token,
+                        session_id,
+                        vault.as_deref(),
+                        tool_profile,
+                    ));
+                }
+                (channel, _) => {
+                    // Nothing to hand out: drop the credentials too, so the child cannot
+                    // present them anywhere else.
+                    env.remove("PO_AUTH_TOKEN");
+                    env.remove("PO_VAULT_TOKEN");
+                    tracing::warn!(
+                        bound_session = ?session_id,
+                        channel_bound = channel.is_some(),
+                        "native MCP: no private channel for this session — the MCP server gets no engine access (no HTTP fallback)"
+                    );
+                }
+            }
         }
         env
     }
@@ -7348,6 +7419,13 @@ impl ChatManager {
             None => perm_config.to_nexus_mode(),
         };
 
+        // A server entry only when it can reach the engine: native without a channel for
+        // this session gets none (its child would only fail, and no endpoint is handed out).
+        let po_wired = matches!(
+            &mcp_config,
+            McpServerConfig::Stdio { env: Some(env), .. }
+                if env.contains_key(crate::mcp::channel::CHANNEL_ENV) || env.contains_key("PO_SERVER_URL")
+        );
         let mut builder = ClaudeCodeOptions::builder()
             .cwd(cwd)
             .system_prompt(system_prompt)
@@ -7362,8 +7440,10 @@ impl ChatManager {
             // The MCP config holds the session token: hand it to the CLI in a
             // 0600 file removed with the session, not on its command line
             // (where `ps` shows it to any process of the same user).
-            .mcp_config_via_file(true)
-            .add_mcp_server("project-orchestrator", mcp_config);
+            .mcp_config_via_file(true);
+        if po_wired {
+            builder = builder.add_mcp_server("project-orchestrator", mcp_config);
+        }
 
         // `auto` is a sentinel, not a model name (see [`is_auto_model`]): left unset the CLI
         // uses the account's default instead of a `--model auto` it would reject. A named
@@ -7412,10 +7492,11 @@ impl ChatManager {
         // which needs these two. The value then flows through a pipe, never
         // through the model's context.
         if let Some(t) = vault_token {
-            builder = builder.env("PO_VAULT_TOKEN", &t).env(
-                "PO_SERVER_URL",
-                format!("http://127.0.0.1:{}", self.config.server_port),
-            );
+            builder = builder.env("PO_VAULT_TOKEN", &t);
+            // No loopback URL in native desktop mode: there is no listener to reach.
+            if let Some(url) = self.mcp_http_url() {
+                builder = builder.env("PO_SERVER_URL", url);
+            }
         }
 
         // The CLI inherits the server's whole environment, and so does every
@@ -18089,7 +18170,10 @@ impl ChatManager {
         let vault_token = po_env
             .as_ref()
             .and_then(|env| env.get("PO_VAULT_TOKEN").cloned());
-        if let Some(env) = po_env {
+        // Wired only: see `po_wired` in `build_options`.
+        if let Some(env) = po_env.filter(|env| {
+            env.contains_key(crate::mcp::channel::CHANNEL_ENV) || env.contains_key("PO_SERVER_URL")
+        }) {
             spec.mcp_servers.insert(
                 PO_MCP_SERVER.to_string(),
                 McpServerSpec::Stdio {
@@ -18261,10 +18345,10 @@ impl ChatManager {
             }
             if let Some(token) = vault_token {
                 spec.env.set.insert("PO_VAULT_TOKEN".to_string(), token);
-                spec.env.set.insert(
-                    "PO_SERVER_URL".to_string(),
-                    format!("http://127.0.0.1:{}", self.config.server_port),
-                );
+                // No loopback URL in native desktop mode: there is no listener to reach.
+                if let Some(url) = self.mcp_http_url() {
+                    spec.env.set.insert("PO_SERVER_URL".to_string(), url);
+                }
             }
         }
         // A runner session (`plan run`, a protocol executor) is read here, before `hooks` moves:

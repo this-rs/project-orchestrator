@@ -2,11 +2,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod docker;
+mod document_download;
+mod ipc;
 mod net;
+mod oidc_return;
 mod plugins;
 mod setup;
 mod tray;
 mod updater;
+mod ws_bridge;
 
 use project_orchestrator::Config;
 use tauri::Manager;
@@ -24,7 +28,7 @@ static BACKEND_PORT: std::sync::atomic::AtomicU16 =
 /// The backend thread polls this flag before calling `show_main_window()`.
 static SPLASH_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How long the desktop thread waits for the backend's HTTP listener before moving on.
+/// How long the desktop thread waits for the engine to be ready before moving on.
 const BACKEND_LISTEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where the wait for the backend's HTTP listener stands.
@@ -34,7 +38,7 @@ enum BackendWait {
     Keep,
     /// The splash signalled `proceed_to_main` ("Continue anyway" or a finished check): stop now.
     SplashProceeded,
-    /// The backend did not answer within `BACKEND_LISTEN_TIMEOUT`.
+    /// The engine was not ready within `BACKEND_LISTEN_TIMEOUT`.
     TimedOut,
 }
 
@@ -75,21 +79,33 @@ fn proceed_to_main() {
 /// - `services.neo4j`: "connected" | "disconnected"
 /// - `services.meilisearch`: "connected" | "disconnected"
 ///
-/// Returns `null` if the server is not reachable yet.
+/// Returns `null` if the engine is not ready yet. Answered in-process (the
+/// engine's own `/health` route), so it works with no HTTP listener. `port` is
+/// accepted for the splash's existing call and ignored.
 #[tauri::command]
-async fn check_health(port: u16) -> Result<Option<serde_json::Value>, String> {
-    let url = format!("http://localhost:{}/health", port);
-    match reqwest::get(&url).await {
-        Ok(resp) => match resp.json::<serde_json::Value>().await {
-            Ok(body) => Ok(Some(body)),
-            Err(_) => Ok(Some(serde_json::json!({"status": "ok"}))),
-        },
+async fn check_health(
+    link: tauri::State<'_, ipc::EngineLink>,
+    port: Option<u16>,
+) -> Result<Option<serde_json::Value>, String> {
+    let _ = port;
+    let request = project_orchestrator::inprocess::InProcessRequest {
+        method: "GET".into(),
+        path: "/health".into(),
+        ..Default::default()
+    };
+    match link.request(request, std::time::Duration::ZERO).await {
+        Ok(resp) => Ok(Some(
+            resp.body
+                .as_deref()
+                .and_then(|b| serde_json::from_str(b).ok())
+                .unwrap_or_else(|| serde_json::json!({"status": "ok"})),
+        )),
         Err(e) => {
             // The splash polls every 200 ms: say why once, not 600 times.
             static REPORTED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!("check_health {} failed: {}", url, e);
+                tracing::info!("check_health: engine not ready yet ({e:?})");
             }
             Ok(None)
         }
@@ -185,19 +201,38 @@ fn main() {
 
     // Launch Tauri application (splash screen shows immediately)
     let app = tauri::Builder::default()
+        // Must be the first plugin. A second launch (Windows and Linux hand a deep link to
+        // a NEW process) is forwarded to this instance, which takes focus; the sign-in
+        // return then reaches it through the deep-link plugin.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_websocket::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(docker_manager)
+        .manage(ipc::EngineLink::new())
+        .manage(ws_bridge::WsBridgeState::new())
         .invoke_handler(tauri::generate_handler![
             get_server_port,
+            ipc::po_transport,
+            ipc::po_request,
+            document_download::po_save_original,
+            ipc::set_http_exposure,
+            ws_bridge::po_ws_open,
+            ws_bridge::po_ws_send,
+            ws_bridge::po_ws_close,
             proceed_to_main,
             check_health,
             net::probe_services,
             net::test_connection_detailed,
             open_url,
+            oidc_return::oidc_return_schemes,
             pick_directory,
             restart_app,
             webview_log,
@@ -237,6 +272,8 @@ fn main() {
         ])
         .setup(move |app| {
             style_splash_window(app.handle());
+            // Sign-in return (system browser → custom scheme). No listener.
+            oidc_return::install(app.handle());
             // Create system tray
             if let Err(e) = tray::create_tray(app.handle()) {
                 tracing::warn!("Failed to create system tray: {}", e);
@@ -299,6 +336,17 @@ fn main() {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("Project Orchestrator")
+            .on_page_load(|webview, payload| {
+                // A reload replaces the page: the sockets it opened belong to
+                // the page that is gone. Closing them here is what keeps a
+                // silent chat stream from surviving its window.
+                if payload.event() == tauri::webview::PageLoadEvent::Started {
+                    let app = webview.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        app.state::<ws_bridge::WsBridgeState>().close_all().await;
+                    });
+                }
+            })
             .inner_size(1280.0, 800.0)
             .min_inner_size(900.0, 600.0)
             .resizable(true)
@@ -311,6 +359,14 @@ fn main() {
             // application JS (React, eventBus, wsAdapter) executes.
             .initialization_script(r#"
                 (function() {
+                    // Advertise native transport to the embedded frontend before it boots.
+                    // Tauri initializes this script again after navigation, including OAuth.
+                    var url = window.location;
+                    if ((url.protocol === 'tauri:' && url.host === 'localhost') ||
+                        ((url.protocol === 'http:' || url.protocol === 'https:') && url.host === 'tauri.localhost')) {
+                        Object.defineProperty(window, '__PO_NATIVE_TRANSPORT__', { value: true });
+                    }
+
                     // 0. macOS Tauri 2 click fix — block touch events that interfere
                     //    with mouse clicks in webviews with decorations: false.
                     //    See: https://github.com/tauri-apps/tauri/discussions/11957
@@ -369,12 +425,14 @@ fn main() {
             let handle = app.handle().clone();
             let _docker_for_transition = docker_for_setup.clone();
             std::thread::spawn(move || {
+                let link = handle.state::<ipc::EngineLink>();
                 // Ensure a config.yaml exists — generate a default one if missing
                 let config_path = setup::config_path();
                 if !config_path.exists() {
                     tracing::info!("No config.yaml found — generating default (unconfigured) config");
                     if let Err(e) = setup::generate_default_config() {
                         tracing::error!("Failed to generate default config: {}", e);
+                        link.fail(format!("Failed to generate default config: {e}"));
                         show_main_window(&handle);
                         return;
                     }
@@ -385,6 +443,7 @@ fn main() {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::error!("Failed to load config: {}", e);
+                        link.fail(format!("Failed to load config: {e}"));
                         show_main_window(&handle);
                         return;
                     }
@@ -394,6 +453,43 @@ fn main() {
                 BACKEND_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
                 let is_configured = config.setup_completed;
 
+                // HTTP exposure: off unless the person turned it on (`desktop`
+                // section). The window never depends on it: it talks to the
+                // engine over IPC either way.
+                let desktop = std::fs::read_to_string(&config_path)
+                    .ok()
+                    .and_then(|c| {
+                        project_orchestrator::yaml::from_str::<project_orchestrator::YamlConfig>(&c)
+                            .ok()
+                    })
+                    .map(|y| y.desktop)
+                    .unwrap_or_default();
+                // HTTP exposure is no longer decided at startup. The engine
+                // starts with NO listener — the window reaches it in-process —
+                // and the persisted `desktop` section is applied to it right
+                // after it publishes its router. A port that is already taken
+                // therefore costs the exposure, and never the engine: before
+                // this, the bind happened first and its error was recorded as an
+                // engine failure, which took the local transport down with it.
+                // The mirror the window reads until the engine publishes; it
+                // drives nothing. The applied state comes from the file below.
+                link.set_http(ipc::HttpExposure {
+                    enabled: desktop.http_enabled,
+                    bind_addr: desktop.http_bind_addr.clone(),
+                    port,
+                    listening: false,
+                    error: None,
+                });
+                // The engine hands its router to this bootstrap. The window sees it
+                // after the WebSocket bridge and the persisted exposure are ready.
+                let (publish, mut published) = tokio::sync::watch::channel(None);
+                let options = project_orchestrator::EngineOptions {
+                    listen: None,
+                    instance_lock: config_path.parent().map(|dir| dir.join("engine.lock")),
+                    publish: Some(publish),
+                };
+                let engine_handle = handle.clone();
+
                 // Read infra_mode from the YAML config (defaults to "docker")
                 let infra_mode = std::fs::read_to_string(&config_path)
                     .ok()
@@ -401,43 +497,69 @@ fn main() {
                     .and_then(|v| v.get("infra_mode").and_then(|m| m.as_str().map(String::from)))
                     .unwrap_or_else(|| "docker".to_string());
 
-                // Always start the backend server (even in unconfigured mode)
-                // In unconfigured mode it runs no-auth so the setup wizard can load
-                use std::sync::Arc;
-                use std::sync::atomic::{AtomicBool, Ordering};
-
-                let server_started = Arc::new(AtomicBool::new(false));
-                let server_started_clone = server_started.clone();
-
                 // The server's own runtime and stack (`runtime::RUNTIME_STACK_BYTES`): a bare
                 // `Runtime::new()` gives 2 MiB workers, and `block_on` polls the server on
                 // this thread, which needs the same stack (a chat turn overflowed 2 MiB).
-                project_orchestrator::runtime::spawn_with_runtime_stack("po-server", move || {
-                    let rt = project_orchestrator::runtime::build_runtime()
-                        .expect("Failed to create tokio runtime");
+                if let Err(error) = project_orchestrator::runtime::spawn_with_runtime_stack("po-server", move || {
+                    let engine_link = engine_handle.state::<ipc::EngineLink>();
+                    let rt = match project_orchestrator::runtime::build_runtime() {
+                        Ok(rt) => rt,
+                        Err(error) => {
+                            tracing::error!(%error, "Failed to create engine runtime");
+                            engine_link.fail(format!("Failed to create engine runtime: {error}"));
+                            return;
+                        }
+                    };
                     rt.block_on(async {
-                        // Signal that the runtime is up and server is about to start
-                        server_started_clone.store(true, Ordering::SeqCst);
-                        if let Err(e) = project_orchestrator::start_server(config).await {
-                            tracing::error!("Server error: {}", e);
+                        if let Err(e) = project_orchestrator::start_engine(config, options).await {
+                            tracing::error!("Engine error: {}", e);
+                            engine_link.fail(e.to_string());
                         }
                     });
-                })
-                .expect("Failed to start the server thread");
-
-                // Wait for the tokio runtime to start
-                while !server_started.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }) {
+                    tracing::error!(%error, "Failed to start the engine thread");
+                    link.fail(format!("Failed to start the engine thread: {error}"));
+                    show_main_window(&handle);
+                    return;
                 }
 
-                // Poll /health until the server is listening.
+                // Publication is the only milestone that matters, and it does
+                // not belong to the splash: "Continue anyway" and the timeout
+                // both leave the loop below WITHOUT the router, and everything
+                // installed there was silently skipped. This task waits on the
+                // publication itself.
+                {
+                    let app = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let link = app.state::<ipc::EngineLink>();
+                        let router = match published.wait_for(Option::is_some).await {
+                            Ok(value) => value.as_ref().expect("waited for Some").clone(),
+                            Err(_) => return,
+                        };
+                        ws_bridge::install(&app, router.clone());
+                        let cookie_app = app.clone();
+                        app.state::<ws_bridge::WsBridgeState>()
+                            .set_cookie_source(std::sync::Arc::new(move || {
+                                cookie_app.state::<ipc::EngineLink>().cookie_header()
+                            }));
+                        let exposure = link.publish_engine(router, &setup::config_path()).await;
+                        tracing::info!(
+                            enabled = exposure.enabled,
+                            listening = exposure.listening,
+                            addr = %exposure.bind_addr,
+                            port = exposure.port,
+                            error = ?exposure.error,
+                            "HTTP exposure applied"
+                        );
+                    });
+                }
+
+                // Wait until the engine publishes its router (ready to serve).
                 tracing::info!(
-                    "Waiting for backend on port {} (configured: {}, infra: {})...",
-                    port,
+                    "Waiting for the engine (configured: {}, infra: {}, http: none (in-process))...",
                     is_configured,
                     infra_mode
                 );
-                let health_url = format!("http://localhost:{}/health", port);
                 let start = std::time::Instant::now();
 
                 loop {
@@ -455,20 +577,15 @@ fn main() {
                             break;
                         }
                         BackendWait::TimedOut => {
-                            tracing::error!("Backend HTTP listener did not start within 30 seconds");
+                            tracing::error!("The engine was not ready within 30 seconds");
                             break;
                         }
                         BackendWait::Keep => {}
                     }
-                    // We only check that the HTTP listener is up (any response),
-                    // NOT that services are connected. /health may return 503 when
-                    // Neo4j is still starting — that's fine, the Docker health loop
-                    // below handles service readiness.
-                    if reqwest::blocking::get(&health_url).is_ok() {
-                        tracing::info!(
-                            "Backend HTTP ready in {:?}",
-                            start.elapsed()
-                        );
+                    // Published = the router is built (services may still be
+                    // connecting: the splash's health loop handles readiness).
+                    if link.is_published() {
+                        tracing::info!("Engine ready in {:?}", start.elapsed());
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -520,6 +637,20 @@ fn main() {
         {
             if !has_visible_windows {
                 tray::show_main_window(_app);
+            }
+        }
+
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } = &event
+        {
+            if label == "main" {
+                let app = _app.clone();
+                let state = app.state::<ws_bridge::WsBridgeState>();
+                // Nothing may outlive the window that opened it.
+                tauri::async_runtime::block_on(state.close_all());
             }
         }
 
@@ -594,18 +725,11 @@ fn style_splash_window(handle: &tauri::AppHandle) {
 
 /// Close the splash screen and show the main application window.
 ///
-/// The main window was initially created with `WebviewUrl::App("index.html")` to
-/// get an instant load while the backend starts. Now that the backend is confirmed
-/// healthy, we navigate the webview to `http://localhost:{port}/` so that all
-/// subsequent requests (REST, WS tickets, OIDC) are **same-origin**.
-///
-/// This is critical for auth: HttpOnly cookies set by `/auth/callback` are scoped
-/// to `localhost` — they are only sent on same-origin requests. From `tauri://`,
-/// `fetch(http://localhost:…)` is cross-origin and `SameSite=Lax` cookies are NOT
-/// sent, which breaks `/auth/refresh` (no cookie → no JWT → no WS ticket → 401).
-///
-/// The `capabilities/remote.json` grants full Tauri IPC permissions (invoke,
-/// event:listen, plugins) on `http://localhost:*` so everything keeps working.
+/// The main window stays on the embedded bundle (`tauri://localhost`) for its
+/// whole life and talks to the engine over IPC (`ipc.rs`): it is never
+/// navigated to an HTTP origin, even when HTTP exposure is on, so the listener
+/// may sit on any interface the person picks. Session cookies are kept
+/// natively by the IPC transport instead of the webview's cookie store.
 fn show_main_window(handle: &tauri::AppHandle) {
     // Close splash screen
     if let Some(splash) = handle.get_webview_window("splashscreen") {
@@ -616,27 +740,6 @@ fn show_main_window(handle: &tauri::AppHandle) {
 
     // Show main window
     if let Some(main_window) = handle.get_webview_window("main") {
-        // Navigate to the backend HTTP origin so all requests are same-origin.
-        // The backend serves the SPA (SERVE_FRONTEND=true), so this loads the
-        // exact same React app but from http://localhost:{port}/ instead of
-        // tauri://localhost/index.html.
-        //
-        // Cache-buster: append ?v=<version> so WKWebView treats each app version
-        // as a distinct URL. Without this, the WebKit cache (stored in
-        // ~/Library/WebKit/, NOT inside the .app bundle) can serve stale
-        // index.html from a previous version even after reinstalling the app.
-        let port = BACKEND_PORT.load(std::sync::atomic::Ordering::Relaxed);
-        let version = env!("CARGO_PKG_VERSION");
-        let http_url = format!("http://localhost:{}/?v={}", port, version);
-        tracing::info!(
-            "Navigating main window to {} (same-origin for cookies)",
-            http_url
-        );
-        if let Ok(url) = http_url.parse() {
-            if let Err(e) = main_window.navigate(url) {
-                tracing::error!("Failed to navigate main window to {}: {}", http_url, e);
-            }
-        }
         // On macOS, apply native rounded corners + dark background BEFORE showing
         // the window to avoid any flash of white/square corners.
         // This does the same work as the JS `enableModernWindowStyle()` plugin,

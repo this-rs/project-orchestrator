@@ -93,6 +93,13 @@ tokio-util = { workspace = true }
 
 # Web framework for webhook listener
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
+# The in-process WebSocket bridge (src/inprocess_ws) serves the engine's own
+# router with upgrades enabled over a `tokio::io::duplex` pair: HTTP/1 with
+# upgrade support on the server half, a real WebSocket client on the other.
+# Both are already in the lock tree through axum — these two lines only make
+# them nameable; no version moves.
+hyper = { version = "1.10", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["cors", "trace", "fs", "set-header", "timeout"] }
 
@@ -170,6 +177,10 @@ zeroize = { version = "1", features = ["derive", "serde"] }
 semver = "1"
 rayon = "1.10"
 futures = { workspace = true }
+# The client half of the in-process WebSocket bridge (src/inprocess_ws), and the
+# real WebSocket client the chat-handler tests already used. Same pin and
+# features as before: it was a dev-dependency, it is now on the desktop's path.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 async-trait = { workspace = true }
 
 # HTTP client (for CLI) — rustls-only for cross-compilation (no OpenSSL dependency)
@@ -367,9 +378,6 @@ nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "b211a2e0b12
 # d'usage les liera plus tard, avec ses propres dépendances optionnelles.
 this-module-plan = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
 this-module-sdk  = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
-# A real WebSocket client, to test the chat handler end to end (already in the lock
-# tree through axum).
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 # C05 (plan bf3ab074), TEST SEULEMENT : le vrai `ActivationSource` / `spread` pour le port de
 # voisinage de `src/obrain/synapse.rs`. Même rev que `obrain-engine`, sans ses features par
 # défaut, `synapse` seul (garde `cfg` d'`activation.rs`). Ni `obrain-engine/cognitive`, ni

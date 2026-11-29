@@ -56,6 +56,22 @@ diagrams:
     # sur la taxonomie CRUD, et un seul fichier le porte : le reporter et sa cadence.
     covers:
       - "backend:src/events/ingestion.rs"
+  - name: po-desktop-native-transport
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-desktop-native-transport.mmd
+    # Arbitrage : la fenetre du bureau n'est ni une route HTTP (po-api) ni le chat
+    # (po-chat-*) : c'est le transport natif entre la page embarquee et le moteur, plus
+    # l'ecoute HTTP vue comme une ressource qu'on allume. Trois fichiers, un sujet :
+    # la commande Tauri, l'echange en memoire, et le controle du listener.
+    covers:
+      # Arbitrage : le retour OIDC natif (navigateur systeme -> schema de l'application)
+      # traverse ce transport : le marqueur est pose par inprocess, le schema est recu par
+      # oidc_return, la transaction vit dans auth/native_login. Un seul sujet, un diagramme.
+      - "backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return,document_download}.rs"
+      - "backend:src/{inprocess,inprocess_ws,listener}.rs"
+      - "backend:src/auth/native_login.rs"
+      - "backend:src/mcp/{channel,channel_caps,router_client,transport}.rs"
   - name: po-activity-hub
     owner: theotime
     status: verified
@@ -240,7 +256,10 @@ diagrams:
       - "backend:docker-compose*.yml"
       - "backend:config.yaml.example"
       - "backend:packaging/**"
-      - "backend:desktop/src-tauri/{tauri.conf.json,src/**}"
+      # Arbitrage : le transport natif (ipc.rs) a son propre diagramme,
+      # po-desktop-native-transport. Ce qui reste ici est le demarrage et le
+      # packaging de l'application.
+      - "backend:desktop/src-tauri/{tauri.conf.json,src/{main,setup,tray,docker,net,updater}.rs}"
       - "backend:scripts/build-desktop.sh"
       - "backend:scripts/third-party-licenses.sh"
       - "backend:about.toml"
@@ -302,8 +321,12 @@ diagrams:
   - name: po-mcp
     owner: theotime
     status: planned
+    # Arbitrage : les trois modules du canal natif (channel, router_client,
+    # transport) sont le transport de la fenetre vers le moteur, pas le
+    # protocole MCP — ils appartiennent a po-desktop-native-transport. Le glob
+    # ne sait pas dire « sauf », donc le reste est enumere.
     covers:
-      - "backend:src/mcp/**"
+      - "backend:src/mcp/{formatter,handlers,http_client,http_transport,mod,pipeline_handler,protocol,response_budget,server,tools}.rs"
       - "backend:src/bin/mcp_server.rs"
   - name: po-mcp-federation
     owner: theotime

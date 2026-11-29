@@ -6,7 +6,9 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use super::transport::ToolTransport;
 use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -325,6 +327,51 @@ impl McpHttpClient {
     }
 }
 
+#[async_trait]
+impl ToolTransport for McpHttpClient {
+    async fn get(&self, path: &str) -> Result<Value> {
+        McpHttpClient::get(self, path).await
+    }
+    async fn get_with_query(&self, path: &str, query: &[(String, String)]) -> Result<Value> {
+        McpHttpClient::get_with_query(self, path, query).await
+    }
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::post(self, path, body).await
+    }
+    async fn put(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::put(self, path, body).await
+    }
+    async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::patch(self, path, body).await
+    }
+    async fn delete(&self, path: &str) -> Result<Value> {
+        McpHttpClient::delete(self, path).await
+    }
+    async fn delete_with_body(&self, path: &str, body: &Value) -> Result<Value> {
+        McpHttpClient::delete_with_body(self, path, body).await
+    }
+    async fn send_if_match(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        if_match: Option<u64>,
+    ) -> Result<Value> {
+        McpHttpClient::send_if_match(self, method, path, body, if_match).await
+    }
+    async fn vault_call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        McpHttpClient::vault_call(self, method, path, body).await
+    }
+    fn tool_profile(&self) -> crate::auth::tool_profile::ToolProfile {
+        McpHttpClient::tool_profile(self)
+    }
+}
+
 // ── Arg extraction helpers ──────────────────────────────────────────────────
 
 /// Extract a required string field from tool arguments.
@@ -478,6 +525,33 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         McpHttpClient::new(base_url, Some("test-token".to_string()))
+    }
+
+    #[tokio::test]
+    async fn transport_preserves_conditional_http_updates() {
+        let client = make_test_server(axum::routing::patch(
+            |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                let version = headers["if-match"].to_str().unwrap();
+                let authorization = headers["authorization"].to_str().unwrap();
+                axum::Json(
+                    json!({"version": version, "authorization": authorization, "body": body}),
+                )
+            },
+        ))
+        .await;
+        let body = json!({"title": "sample"});
+        let response = ToolTransport::send_if_match(
+            &client,
+            reqwest::Method::PATCH,
+            "/test",
+            Some(&body),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["version"], "\"2\"");
+        assert_eq!(response["authorization"], "Bearer test-token");
+        assert_eq!(response["body"], body);
     }
 
     #[tokio::test]
