@@ -342,6 +342,12 @@ proc-macro2 = { version = "1", optional = true }
 # `mock-store` feature above). A dev-dependency on self is how Cargo enables a feature for
 # tests only; binaries and `cargo build` never see it.
 project-orchestrator = { path = ".", features = ["mock-store"] }
+# T02 (tranche lue) — dépendances de test du témoin, épinglées au SHA exact `this` 99e58ed4
+# (le plus petit qui expose PlanModule + plan-store + écran + ServerBuilder). NE PAS
+# remonter ce pin générique : pins.toml (61040a2c) et les raccords Cargo de T01 restent intacts.
+this-module-plan = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
+this-module-sdk = { git = "https://github.com/this-rs/this.git", rev = "99e58ed47b8a08a88a678f59fad943a63f6a86ff" }
+
 tokio-test = "0.4"
 # Paused clock for the periodic update-check test
 tokio = { workspace = true, features = ["test-util"] }
