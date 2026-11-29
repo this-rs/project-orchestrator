@@ -227,7 +227,7 @@ def launch(args):
     binary = args.binary.resolve(strict=True)
     env = {name: os.environ[name] for name in ("HOME", "USER", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY",
            "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "GDK_BACKEND", "NO_AT_BRIDGE",
-           "ACCESSIBILITY_ENABLED", "LANG") if name in os.environ}
+           "ACCESSIBILITY_ENABLED", "LANG", "XDG_CURRENT_DESKTOP") if name in os.environ}
     env.update({"PATH": f"{root / 'bin'}:/usr/bin:/bin", "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data"),
         "XDG_STATE_HOME": str(root / "state"), "TMPDIR": str(root / "runtime"),

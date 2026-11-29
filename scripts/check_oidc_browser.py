@@ -110,6 +110,21 @@ def chrome_accessible_pid(atspi, profile):
     return None
 
 
+def chrome_processes(profile):
+    marker = os.fsencode(f"--user-data-dir={profile}")
+    found = []
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            if ((process / "exe").resolve(strict=True).name == "chrome"
+                    and marker in (process / "cmdline").read_bytes().split(b"\0")):
+                found.append(int(process.name))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    return found
+
+
 def verify(args, root):
     import gi
     gi.require_version("Atspi", "2.0")
@@ -146,10 +161,15 @@ def verify(args, root):
     signin = f"Sign in with {args.provider}"
     driver.wait_for(signin, lambda: sample(lambda: app.widget(signin, action=True)), seconds=65)
     check_owner()
-    app.press(signin)
-    chrome_pid = driver.wait_for("the isolated system browser",
-                                 lambda: sample(lambda: chrome_accessible_pid(Atspi, root / "oidc-chrome")),
-                                 seconds=35)
+    app.press(signin, pointer=True)
+    try:
+        chrome_pid = driver.wait_for("the isolated system browser",
+                                     lambda: sample(lambda: chrome_accessible_pid(Atspi, root / "oidc-chrome")),
+                                     seconds=35)
+    except RuntimeError:
+        app.report_visible_controls()
+        print(f"Chrome processes using this profile: {chrome_processes(root / 'oidc-chrome')}", flush=True)
+        raise
     if chrome_pid == args.pid:
         raise RuntimeError("Expected a separate Chrome process")
     print(f"Chrome: observed system browser PID {chrome_pid}", flush=True)
@@ -158,7 +178,7 @@ def verify(args, root):
         driver.wait_for("provider continue action",
                         lambda: sample(lambda: browser.widget(args.continue_label, action=True)),
                         seconds=35)
-        browser.press(args.continue_label)
+        browser.press(args.continue_label, pointer=True)
 
     def account_menu():
         for label in (f"Account menu for {args.account}", args.account):
@@ -189,7 +209,7 @@ def verify(args, root):
     action, label = driver.wait_for("Chrome protocol confirmation or signed-in account",
                                     lambda: sample(account_or_prompt), seconds=45)
     if action == "prompt":
-        browser.press(label)
+        browser.press(label, pointer=True)
         print("Chrome: accepted the external-application prompt", flush=True)
         label = driver.wait_for("the authenticated account in the original PO window",
                                 lambda: sample(account_result), seconds=45)

@@ -4,7 +4,7 @@ set -euo pipefail
 artifact=$(realpath "$1")
 script_dir="$GITHUB_WORKSPACE/scripts"
 export PO1343_DISPOSABLE_LINUX=1 GDK_BACKEND=x11 NO_AT_BRIDGE=0 ACCESSIBILITY_ENABLED=1
-export LANG=C.UTF-8
+export LANG=C.UTF-8 XDG_CURRENT_DESKTOP=GNOME
 
 if [[ ${RUNNER_ENVIRONMENT:-} != github-hosted || ${RUNNER_OS:-} != Linux ]]; then
   echo 'This recipe requires an isolated hosted Linux runner.' >&2
@@ -83,8 +83,8 @@ grep -q '^oidc-ready ' "$fixture/issuer.log"
 verdict=0
 dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24' \
   bash "$0" "$artifact" ui "$fixture" "$desktop_binary" || verdict=$?
-jq -c '{authorize_s256_state_ok,token_pkce_ok,userinfo_ok,authorize_rejected,token_rejected}' \
+jq -c '.counts | {discovery,authorize_s256_state_ok,token_pkce_ok,userinfo_ok,authorize_rejected,token_rejected}' \
   "$fixture/oidc-proof.json"
 test "$verdict" -eq 0
-jq -e '.authorize_s256_state_ok == 1 and .token_pkce_ok == 1 and .userinfo_ok == 1' \
+jq -e '.counts | .authorize_s256_state_ok == 1 and .token_pkce_ok == 1 and .userinfo_ok == 1' \
   "$fixture/oidc-proof.json" >/dev/null
