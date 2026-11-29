@@ -411,7 +411,7 @@ jobs:
   # FULL tier only, like Build: it compiles the library once more.
   desktop:
     name: Desktop (Tauri)
-    if: (github.base_ref == 'main' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main'
+    if: (github.base_ref == 'main' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qa/1343-combined')
     runs-on: ubuntu-latest
     # Un job figé ne doit pas tenir un lanceur 6 h (défaut GitHub).
     timeout-minutes: 45
