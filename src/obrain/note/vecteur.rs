@@ -5,12 +5,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{lecteur, Ecriture, EntreeNote, IndexNotes, Note, NoteStatus, ObrainGraphStore};
+use super::{lecteur, Ecriture, EntreeNote, IndexNotes, Note, ObrainGraphStore};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use obrain_common::types::Value;
 use obrain_core::index::vector::dot_product;
 use uuid::Uuid;
+
+use crate::neo4j::models::NoteEmbeddingPoint;
 
 // A single journaled property replaces the vector, model and timestamp together.
 // A top-level Value::Vector on the pinned Obrain writes a WAL frame without its
@@ -151,10 +153,44 @@ impl IndexNotes {
         Ok(entree.vecteur.pour(id)?.map(|v| v.valeurs.to_vec()))
     }
 
-    pub(in crate::obrain) fn avec_vecteur(&self, id: Uuid) -> bool {
+    pub(in crate::obrain) fn avec_vecteur_actif(&self, id: Uuid) -> bool {
         self.par_id
             .get(&id)
-            .is_some_and(|e| !matches!(e.vecteur, VecteurNote::Absent))
+            .is_some_and(|e| e.statut_vecteur_actif && !matches!(e.vecteur, VecteurNote::Absent))
+    }
+
+    /// The visualization's UUID-ordered sample. Like Neo4j, apply the limit
+    /// to active notes with an embedding before skipping unreadable values.
+    /// Every field comes from the published note index.
+    pub(in crate::obrain) fn projeter_vecteurs(
+        &self,
+        projet: Uuid,
+        limit: usize,
+    ) -> Vec<NoteEmbeddingPoint> {
+        self.par_projet
+            .get(&projet)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.par_id.get(id))
+            .filter(|e| e.statut_vecteur_actif && !matches!(e.vecteur, VecteurNote::Absent))
+            .take(limit)
+            .filter_map(|e| match &e.vecteur {
+                VecteurNote::Present(v) => Some(NoteEmbeddingPoint {
+                    id: e.note.id,
+                    embedding: v.valeurs.to_vec(),
+                    note_type: e.type_projection.clone(),
+                    importance: e.importance_projection.as_deref().unwrap_or("medium").into(),
+                    energy: e.energie_projection,
+                    tags: e.note.tags.clone(),
+                    content_preview: e.note.content.chars().take(120).collect(),
+                }),
+                VecteurNote::Illisible(erreur) => {
+                    tracing::warn!(note_id = %e.note.id, %erreur, "Skipping note with unparseable embedding");
+                    None
+                }
+                VecteurNote::Absent => None,
+            })
+            .collect()
     }
 
     pub(super) fn chercher_vecteurs(
@@ -181,10 +217,7 @@ impl IndexNotes {
         };
         let mut scores: Vec<(&EntreeNote, f64)> = Vec::new();
         for entree in ids.filter_map(|id| self.par_id.get(id)) {
-            if !matches!(
-                entree.note.status,
-                NoteStatus::Active | NoteStatus::NeedsReview
-            ) {
+            if !entree.statut_vecteur_actif {
                 continue;
             }
             let Some(score) = entree

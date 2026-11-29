@@ -1194,7 +1194,6 @@ pub(super) const REFUSEES: &[&str] = &[
     "AnalyticsStore::get_context_cards_batch",
     "AnalyticsStore::find_isomorphic_groups",
     "AnalyticsStore::has_context_cards",
-    "AnalyticsStore::get_note_embeddings_for_project",
     "AnalyticsStore::list_project_symbols",
     "AnalyticsStore::get_project_inheritance_edges",
     "AnalyticsStore::get_entity_neighborhood",
@@ -1935,7 +1934,7 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
         limit: usize,
     ) -> Result<Vec<NoteEmbeddingPoint>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_note_embeddings_for_project").into())
+        self.lire(|_, etat| Ok(etat.notes.projeter_vecteurs(project_id, limit)))
     }
 
     // ---- sub-lot A5 ----

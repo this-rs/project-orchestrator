@@ -1746,15 +1746,7 @@ async fn what_is_not_ported_still_refuses_by_name() {
             "{nom} must not be refused"
         );
     }
-    assert_eq!(refusees_analytics().len(), 81);
-    assert_eq!(
-        servent
-            .iter()
-            .filter(|m| m.starts_with("AnalyticsStore::"))
-            .count(),
-        64,
-        "25 (A1) + 1 (`run_data_migrations`) + 23 (A2) + 15 (`tests/obrain_memoire.rs`)"
-    );
+    // The full AnalyticsStore catalogue is checked in obrain_analytics.rs.
 }
 
 /// `update_energy_scores` cut at every engine write: the stamp is written BEFORE the energy, so

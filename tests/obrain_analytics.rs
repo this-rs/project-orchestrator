@@ -2,7 +2,7 @@
 //! backend does. Persistence across a close and a reopen, an update cut at every
 //! engine write and reopened (the update marker), a duplicated `WORKS_ON` edge, the
 //! quarantine of an unreadable node (its key reserved), the refusal of an absent
-//! target, and the 66 refusals named. The behaviour shared with Neo4j and the mock
+//! target, and the remaining refusals named. The behaviour shared with Neo4j and the mock
 //! is in `tests/store_conformance.rs` (`analytics_checks!`).
 #![cfg(feature = "obrain-backend")]
 
@@ -695,8 +695,180 @@ async fn reserved_keys_do_not_collide() {
         .is_err());
 }
 
-/// The 104 methods of the other sub-lots refuse by their own name, and none is
-/// counted as serving.
+#[tokio::test]
+async fn note_embedding_projection_preserves_the_project_sample_after_reopen() {
+    use project_orchestrator::notes::{Note, NoteImportance, NoteStatus, NoteType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let a = a_project();
+    let b = a_project();
+    let apercu = format!("{}é", "界".repeat(119));
+    let mut active = Note::new(
+        Some(a.id),
+        NoteType::Tip,
+        format!("{apercu}suite"),
+        "alice".into(),
+    );
+    active.importance = NoteImportance::High;
+    active.energy = 0.75;
+    active.tags = vec!["projection".into()];
+    let note = |project, content: &str| {
+        Note::new(project, NoteType::Context, content.into(), "alice".into())
+    };
+    let mut corrupt = note(Some(a.id), "corrupt embedding");
+    let mut review = note(Some(a.id), "needs review");
+    review.status = NoteStatus::NeedsReview;
+    let mut archived = note(Some(a.id), "archived");
+    archived.status = NoteStatus::Archived;
+    let mut unknown_status = note(Some(a.id), "unknown status");
+    let mut absent = note(Some(a.id), "no embedding");
+    let mut foreign = note(Some(b.id), "foreign project");
+    let mut global = note(None, "global");
+    for (n, id) in [
+        (&mut active, 10),
+        (&mut corrupt, 20),
+        (&mut review, 30),
+        (&mut archived, 4),
+        (&mut unknown_status, 5),
+        (&mut absent, 6),
+        (&mut foreign, 2),
+        (&mut global, 1),
+    ] {
+        n.id = Uuid::from_u128(id);
+    }
+
+    let store = open(&base).await;
+    store.create_project(&a).await.unwrap();
+    store.create_project(&b).await.unwrap();
+    // Insert primary candidates in reverse UUID order.
+    for n in [
+        &review,
+        &corrupt,
+        &active,
+        &archived,
+        &unknown_status,
+        &absent,
+        &foreign,
+        &global,
+    ] {
+        store.create_note(n).await.unwrap();
+    }
+    for n in [
+        &review,
+        &active,
+        &archived,
+        &unknown_status,
+        &foreign,
+        &global,
+    ] {
+        store
+            .set_note_embedding(n.id, &[1.0, 2.0], "fixture")
+            .await
+            .unwrap();
+    }
+    store.close().await.unwrap();
+
+    let corrupt_id = corrupt.id.to_string();
+    let review_id = review.id.to_string();
+    let unknown_id = unknown_status.id.to_string();
+    write_foreign(&base, move |db| {
+        for id in db.store().nodes_by_label("Note") {
+            let node = db.get_node(id).unwrap();
+            let note_id = node.get_property("id").and_then(Value::as_str).unwrap();
+            if note_id == corrupt_id {
+                db.set_node_property(id, "embedding", Value::Bool(true));
+            } else if note_id == review_id {
+                db.remove_node_property(id, "energy");
+                db.set_node_property(id, "note_type", Value::from("legacy kind"));
+                db.set_node_property(id, "importance", Value::from("legacy importance"));
+            } else if note_id == unknown_id {
+                db.set_node_property(id, "status", Value::from("invalid status"));
+            }
+        }
+    })
+    .await;
+
+    let store = open(&base).await;
+    assert!(store.get_note_embedding(corrupt.id).await.is_err());
+    let project = &store as &dyn AnalyticsStore;
+    let projection = project
+        .get_note_embeddings_for_project(a.id, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        projection.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![active.id, review.id]
+    );
+    let first = &projection[0];
+    assert_eq!(first.embedding, vec![1.0, 2.0]);
+    assert_eq!(first.note_type, "tip");
+    assert_eq!(first.importance, "high");
+    assert_eq!(first.energy, 0.75);
+    assert_eq!(first.tags, vec!["projection".to_string()]);
+    assert_eq!(first.content_preview, apercu);
+    assert_eq!(projection[1].note_type, "legacy kind");
+    assert_eq!(projection[1].importance, "legacy importance");
+    assert_eq!(
+        projection[1].energy, 0.5,
+        "legacy default for a missing energy"
+    );
+    assert_eq!(
+        project
+            .get_note_embeddings_for_project(a.id, 2)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![active.id],
+        "the skipped corrupt row still occupies its slot within the UUID-ordered sample"
+    );
+    assert!(project
+        .get_note_embeddings_for_project(a.id, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(project
+        .get_note_embeddings_for_project(Uuid::new_v4(), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        project
+            .get_note_embeddings_for_project(b.id, 10)
+            .await
+            .unwrap()[0]
+            .id,
+        foreign.id
+    );
+    assert_eq!(
+        store
+            .get_note(unknown_status.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        NoteStatus::Active,
+        "the ordinary note reader normalizes the legacy status"
+    );
+    // Repair the malformed vector to exercise status filtering in vector search.
+    store
+        .set_note_embedding(corrupt.id, &[1.0, 2.0], "fixture")
+        .await
+        .unwrap();
+    let hits = store
+        .vector_search_notes(&[1.0, 2.0], 10, Some(a.id), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|(note, _)| note.id).collect::<Vec<_>>(),
+        vec![review.id, corrupt.id, active.id]
+    );
+    store.close().await.unwrap();
+}
+
+/// Other sub-lots still refuse by name and are excluded from the served methods.
 #[tokio::test]
 async fn the_other_sub_lots_refuse_by_name() {
     let store = ObrainGraphStore::open_temporary().unwrap();
@@ -712,10 +884,6 @@ async fn the_other_sub_lots_refuse_by_name() {
             assert!(refusees_analytics().contains(&$name));
         }};
     }
-    refuse!(
-        store.get_note_embeddings_for_project(id, 10),
-        "AnalyticsStore::get_note_embeddings_for_project"
-    );
     refuse!(
         store.get_project_import_edges(id),
         "AnalyticsStore::get_project_import_edges"
@@ -737,7 +905,7 @@ async fn the_other_sub_lots_refuse_by_name() {
         store.causal_walk("Note", "x", 2),
         "AnalyticsStore::causal_walk"
     );
-    assert_eq!(refusees_analytics().len(), 66);
+    assert_eq!(refusees_analytics().len(), 65);
     assert!(refusees_analytics()
         .iter()
         .all(|m| m.starts_with("AnalyticsStore::")));
@@ -747,12 +915,7 @@ async fn the_other_sub_lots_refuse_by_name() {
         .iter()
         .filter(|m| m.starts_with("AnalyticsStore::"))
         .count();
-    assert_eq!(
-        n, 79,
-        "25 (A1) + 23 (A2, `tests/obrain_neural.rs`) + 15 (memory and maintenance, \
-         `tests/obrain_memoire.rs`) + 15 (agents and views, `tests/obrain_agents.rs`) \
-         serve and `run_data_migrations` answers its no-migration"
-    );
+    assert_eq!(n, 80, "the previous 79 methods plus the projection");
     // The one that cannot refuse says what it is.
     assert!(store.run_data_migrations().await.is_empty());
     assert!(store.health_check().await.unwrap());
