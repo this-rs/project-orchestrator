@@ -407,13 +407,7 @@ async fn list_page_bornee_avec_total_et_offset_sans_charger_le_projet() {
     let mut ids = Vec::new();
     for i in 0..150 {
         let id = format!("550e8400-e29b-41d4-a716-44665544{i:04}");
-        let n = plan_age(
-            &id,
-            &format!("p-{i}"),
-            i as i32,
-            PlanStatus::InProgress,
-            i as i64,
-        );
+        let n = plan_age(&id, &format!("p-{i}"), i, PlanStatus::InProgress, i as i64);
         ids.push(n.id);
         store.plans.write().await.insert(n.id, n);
     }

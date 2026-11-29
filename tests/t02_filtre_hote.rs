@@ -122,6 +122,8 @@ fn schema() -> QuerySchema {
 }
 
 /// La requête telle que le REST la construit : `parse_legacy`, page 1-based.
+// `ContractError` est le type d'erreur de l'hôte (152 octets), rendu tel quel par `parse_legacy`.
+#[allow(clippy::result_large_err)]
 fn requete(
     schema: &QuerySchema,
     filtre: Option<&str>,

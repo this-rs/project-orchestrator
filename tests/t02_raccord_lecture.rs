@@ -87,9 +87,9 @@ const PROJET_B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae8";
 /// Le refus de portée, calqué sur `AppError` : `BadRequest` (400) pour absent/invalide,
 /// `NotFound` (404) pour inexistant/autre-projet, `Internal` (500) pour une erreur store.
 enum Portee {
-    Valide(Uuid),
+    Valide,
     Refus(Refus),
-    Store(String),
+    Store,
 }
 
 enum Refus {
@@ -102,10 +102,10 @@ enum Refus {
 impl Portee {
     fn statut(&self) -> StatusCode {
         match self {
-            Portee::Valide(_) => StatusCode::OK,
+            Portee::Valide => StatusCode::OK,
             Portee::Refus(Refus::Absente | Refus::Invalide) => StatusCode::BAD_REQUEST,
             Portee::Refus(Refus::Inexistante | Refus::AutreProjet) => StatusCode::NOT_FOUND,
-            Portee::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Portee::Store => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
@@ -124,7 +124,7 @@ async fn resoudre_portee(
         return Portee::Refus(Refus::Invalide);
     };
     match store.get_plan(id).await {
-        Err(e) => Portee::Store(e.to_string()),
+        Err(_) => Portee::Store,
         Ok(None) => Portee::Refus(Refus::Inexistante),
         Ok(Some(plan)) => {
             // Portée, pas indice : un plan d'un AUTRE projet est invisible (404), même
@@ -132,7 +132,7 @@ async fn resoudre_portee(
             if plan.project_id != Some(projet_atteste) {
                 Portee::Refus(Refus::AutreProjet)
             } else {
-                Portee::Valide(id)
+                Portee::Valide
             }
         }
     }
@@ -215,7 +215,7 @@ async fn changement_de_portee_entre_deux_lectures_fuit() {
     // 1. Portée résolue : plan dans A, porteur A → valide.
     assert!(matches!(
         resoudre_portee(&store, Some(PLAN), a).await,
-        Portee::Valide(_)
+        Portee::Valide
     ));
 
     // 2. ENTRE les deux lectures, le plan passe dans B (re-link côté store).
@@ -254,7 +254,7 @@ async fn get_plan_tasks_charge_tout_le_plan_pas_une_page_bornee() {
     let mut ids = Vec::new();
     for i in 0..150 {
         let id = format!("550e8400-e29b-41d4-a716-44665544{i:04}");
-        let n = tache(&id, Some(i as i32), TaskStatus::Pending);
+        let n = tache(&id, Some(i), TaskStatus::Pending);
         ids.push(n.id);
         store.tasks.write().await.insert(n.id, n);
     }

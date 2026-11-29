@@ -43,6 +43,12 @@
 //! `require_auth` / `Claims` / `AuthContext`, projection JSON) appartient au témoin HTTP et au
 //! lot qui montera le module ; elle appelle [`lire_requete_typee`] et ne le duplique pas.
 
+// `ContractError` est le type d'erreur de l'hôte (This, 152 octets) : `parse_legacy`, `check` et
+// `ContractError::framework` le rendent tel quel, et le REST le convertit en statut HTTP. Le
+// boxer ici n'ajouterait qu'une allocation à la frontière, sans en réduire la taille côté hôte ;
+// ces fonctions sont des chemins de refus et de traduction, pas une lecture chaude.
+#![allow(clippy::result_large_err)]
+
 use async_trait::async_trait;
 use this::descriptor::engine::query::{check, parse_legacy};
 use this::descriptor::framework::codes;
