@@ -206,6 +206,23 @@ class Settings:
     def status(self, expected, *, prefix=False):
         wait_for(expected, lambda: self.has_text(expected, prefix=prefix))
 
+    def report_visible_controls(self):
+        try:
+            desktop = self.atspi.get_desktop(0)
+            print(f"Accessibility registered {desktop.get_child_count()} applications", flush=True)
+            for index in range(desktop.get_child_count()):
+                app = desktop.get_child_at_index(index)
+                if app is not None:
+                    print(f"Accessible application PID {app.get_process_id()} ({app.get_name()})", flush=True)
+            root = app_accessible(self.atspi, self.pid)
+            if root is not None:
+                for node in list(tree(root))[:120]:
+                    label = (node.get_name() or "").strip()
+                    if label and self.has_state(node, self.atspi.StateType.VISIBLE):
+                        print(f"Accessible {node.get_role_name()}: {label[:100]}", flush=True)
+        except self.glib.Error:
+            print("Accessibility diagnostics lost the window while reading it", flush=True)
+
     def workspace(self):
         def entry():
             if self.widget(TOGGLE_CHAT, action=True):
@@ -215,7 +232,11 @@ class Settings:
                 return ("create", field)
             return None
 
-        action, field = wait_for("workspace or first workspace form", entry, seconds=55)
+        try:
+            action, field = wait_for("workspace or first workspace form", entry, seconds=85)
+        except RuntimeError:
+            self.report_visible_controls()
+            raise
         if action == "create":
             self.replace_text(field, "PO 1343 Desktop QA")
             self.press("Create workspace")

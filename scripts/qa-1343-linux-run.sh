@@ -37,6 +37,12 @@ if [[ ${2:-} == ui ]]; then
   fixture=$3
   binary=$4
   port=$(jq -er .app_port "$fixture/state.json")
+  export XDG_RUNTIME_DIR="$fixture/session-runtime"
+  install -d -m 0700 "$XDG_RUNTIME_DIR"
+  for property in IsEnabled ScreenReaderEnabled; do
+    gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+      --method org.freedesktop.DBus.Properties.Set org.a11y.Status "$property" '<true>' >/dev/null
+  done
   openbox > "$RUNNER_TEMP/po1343-openbox.log" 2>&1 &
   python3 "$fixture_script" run "$fixture" app "$binary" > "$fixture/app-launcher.log" 2>&1 &
   launcher=$!
@@ -48,8 +54,14 @@ if [[ ${2:-} == ui ]]; then
   }
   trap stop_app EXIT
   app_pid=$(wait_pid app "$fixture/app-launcher.log" "$launcher")
-  /usr/bin/python3 "$ui_script" "$app_pid" "$binary" "$port" --expected-sha "$BACKEND_SHA" \
-    --verify-chat --chat-at bind-conflict
+  if ! /usr/bin/python3 "$ui_script" "$app_pid" "$binary" "$port" --expected-sha "$BACKEND_SHA" \
+    --verify-chat --chat-at bind-conflict; then
+    printf 'Window IDs belonging to app PID %s\n' "$app_pid"
+    xdotool search --onlyvisible --pid "$app_pid" || true
+    printf 'Packaged app startup milestones\n'
+    grep -oE 'Failed to load config|Engine error:|panic|HTTP exposure applied|Splash screen signaled ready|No config.yaml found|MCP server path|Frontend dist path|Engine ready|main window' "$fixture/app.log" | sort | uniq -c || true
+    exit 1
+  fi
   shopt -s nullglob
   for _ in {1..24}; do
     proofs=("$fixture"/mcp-proof.*.json)
@@ -91,18 +103,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24' \
-  bash "$0" "$artifact" ui "$fixture" "$desktop_binary"
-
-proofs=("$fixture"/mcp-proof.*.json)
-if [[ ${#proofs[@]} -eq 0 ]]; then
-  echo 'The packaged sidecar did not produce a session transport verdict.' >&2
-  exit 1
+acceptance=0
+if dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24' \
+  bash "$0" "$artifact" ui "$fixture" "$desktop_binary"; then
+  proofs=("$fixture"/mcp-proof.*.json)
+  if [[ ${#proofs[@]} -eq 0 ]]; then
+    echo 'The packaged sidecar did not produce a session transport verdict.' >&2
+    acceptance=1
+  elif jq -e -s --arg sidecar "$sidecar_sha" \
+    'any(.[]; .result == "pass" and .sidecar_sha256 == $sidecar and .session_transport == "native-unix" and .project_list == "allowed")' \
+    "${proofs[@]}" >/dev/null; then
+    printf 'Packaged MCP served a session-scoped project list over its private socket\n'
+  else
+    jq -c '{result,category}' "${proofs[@]}"
+    acceptance=1
+  fi
+else
+  acceptance=1
 fi
-jq -e -s --arg sidecar "$sidecar_sha" \
-  'any(.[]; .result == "pass" and .sidecar_sha256 == $sidecar and .session_transport == "native-unix" and .project_list == "allowed")' \
-  "${proofs[@]}" >/dev/null || { jq -c '{result,category}' "${proofs[@]}"; exit 1; }
-printf 'Packaged MCP served a session-scoped project list over its private socket\n'
 
 python3 "$fixture_script" run "$fixture" cli "$artifact/orchestrator" \
   > "$fixture/cli-launcher.log" 2>&1 &
@@ -116,3 +134,4 @@ curl --noproxy '*' -fsS --max-time 5 "$base/api/version" | jq -e --arg sha "$BAC
 listeners=$(lsof -nP -a -p "$cli_pid" -iTCP -sTCP:LISTEN -Fn | sed -n 's/^n//p')
 test "$listeners" = "127.0.0.1:$cli_port"
 printf 'CLI serve bound 127.0.0.1:%s on PID %s and reports the expected Git revision\n' "$cli_port" "$cli_pid"
+exit "$acceptance"
