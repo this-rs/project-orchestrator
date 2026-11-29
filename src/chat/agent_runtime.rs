@@ -1049,10 +1049,24 @@ impl AgentSessionHandle {
     /// [`Self::emit`] for an event whose stored record keeps `record_id`: the `user_message`
     /// of a turn keeps the turn id it was admitted with. `None` mints a fresh id.
     pub async fn emit_with_id(&self, event: ChatEvent, record_id: Option<Uuid>) {
+        self.emit_stamped(
+            event,
+            crate::chat::provenance::TurnStamp {
+                id: record_id,
+                attribution: None,
+            },
+        )
+        .await;
+    }
+
+    /// [`Self::emit`] for the `user_message` of a turn: its stored record keeps the turn id
+    /// it was admitted with and, for a person's direct message, its provenance — written
+    /// in the SAME write as the line (`store_attributed_chat_event`), never a second one.
+    pub async fn emit_stamped(&self, event: ChatEvent, stamp: crate::chat::provenance::TurnStamp) {
         let timing = self.tool_clock.observe(&event, chrono::Utc::now());
-        let covered = self.emit_one(event, record_id).await;
+        let covered = self.emit_one(event, stamp).await;
         if let Some(timing) = timing {
-            self.emit_one(timing, None).await;
+            self.emit_one(timing, Default::default()).await;
         }
         let Some((covered, cover)) = covered else {
             return;
@@ -1098,7 +1112,7 @@ impl AgentSessionHandle {
                             }),
                             rule: Some(cover.rule),
                         },
-                        None,
+                        Default::default(),
                     )
                     .await;
             }
@@ -1122,7 +1136,7 @@ impl AgentSessionHandle {
     async fn emit_one(
         &self,
         mut event: ChatEvent,
-        record_id: Option<Uuid>,
+        stamp: crate::chat::provenance::TurnStamp,
     ) -> Option<(String, super::session_grants::Cover)> {
         self.touch();
         // Spill an oversized tool result BEFORE it reaches the transcript, the
@@ -1293,7 +1307,7 @@ impl AgentSessionHandle {
                 // engine: the reloaded thread shows no error block under it.
                 let stored = super::manager::stored_interrupted_result(&event);
                 let record = ChatEventRecord {
-                    id: record_id.unwrap_or_else(Uuid::new_v4),
+                    id: stamp.id.unwrap_or_else(Uuid::new_v4),
                     session_id: uuid,
                     seq: self.next_seq.fetch_add(1, Ordering::SeqCst),
                     event_type: event.event_type().to_string(),
@@ -1313,13 +1327,30 @@ impl AgentSessionHandle {
                 // scheduler round-trip that reorders what the clients see (measured: the
                 // `tools_cancelled` of a cancel racing the end of its turn was overtaken by
                 // the turn's own events and never read).
+                // A person's direct message: the line AND its provenance in one write. A
+                // stamp on another event type is not a provenance (`AttributedChatEvent`
+                // refuses it): that line is stored as before. A failed attributed write is
+                // NOT retried unattributed — that could store the line twice; it fails like
+                // any store write, with a warning.
+                let attributed = stamp.attribution.and_then(|a| {
+                    crate::chat::provenance::AttributedChatEvent::new(
+                        record.clone(),
+                        a.provenance,
+                        a.visible_text,
+                    )
+                    .ok()
+                });
                 persisted = Some(super::post_stream::spawn_write(
                     self.session_id.clone(),
                     "chat_event",
                     {
                         let graph = Arc::clone(&self.graph);
                         async move {
-                            if let Err(e) = graph.store_chat_events(uuid, vec![record]).await {
+                            let stored = match attributed {
+                                Some(event) => graph.store_attributed_chat_event(uuid, event).await,
+                                None => graph.store_chat_events(uuid, vec![record]).await,
+                            };
+                            if let Err(e) = stored {
                                 tracing::warn!(error = %e, "storing a chat event failed");
                             }
                             Ok(())
@@ -1677,22 +1708,43 @@ impl AgentSessionHandle {
     /// when it plays it. A message refused before it leaves (`/compact` during a turn) is
     /// stored under a fresh id too. Only the queue's path is out of this slice.
     pub async fn send_message_with_turn(self: &Arc<Self>, text: &str, turn_id: Uuid) -> Result<()> {
-        self.send_message_relayed_with_turn(text, text, Some(turn_id))
-            .await
+        self.send_message_attributed(text, turn_id, None).await
+    }
+
+    /// [`Self::send_message_with_turn`] for a person's direct message: `attribution` (the
+    /// author established at the ingress and the typed text) is written with the line, in
+    /// the same write. Same two cases: a message queued behind a running turn carries
+    /// neither its id nor its provenance into the queue (the queue's path, T3).
+    pub async fn send_message_attributed(
+        self: &Arc<Self>,
+        text: &str,
+        turn_id: Uuid,
+        attribution: Option<crate::chat::provenance::TurnAttribution>,
+    ) -> Result<()> {
+        self.send_message_relayed_with_turn(
+            text,
+            text,
+            crate::chat::provenance::TurnStamp {
+                id: Some(turn_id),
+                attribution,
+            },
+        )
+        .await
     }
 
     /// Sends `sent` to the model while the conversation shows and stores `shown`: a
     /// relayed history (B-SW) goes in front of the user's message without becoming
     /// part of it.
     pub async fn send_message_relayed(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
-        self.send_message_relayed_with_turn(shown, sent, None).await
+        self.send_message_relayed_with_turn(shown, sent, Default::default())
+            .await
     }
 
     async fn send_message_relayed_with_turn(
         self: &Arc<Self>,
         shown: &str,
         sent: &str,
-        turn_id: Option<Uuid>,
+        stamp: crate::chat::provenance::TurnStamp,
     ) -> Result<()> {
         // `/compact` the host runs itself (ISO3). Not behind a relayed history: the relay
         // must reach the model, so that message stays a turn.
@@ -1729,7 +1781,7 @@ impl AgentSessionHandle {
             }
             self.is_streaming.store(true, Ordering::SeqCst);
         }
-        self.start(PendingMessageKind::User, shown, sent, turn_id)
+        self.start(PendingMessageKind::User, shown, sent, stamp)
             .await
     }
 
@@ -1810,9 +1862,14 @@ impl AgentSessionHandle {
             }
             self.is_streaming.store(true, Ordering::SeqCst);
         }
-        self.start(PendingMessageKind::User, content, content, None)
-            .await
-            .map(|()| false)
+        self.start(
+            PendingMessageKind::User,
+            content,
+            content,
+            Default::default(),
+        )
+        .await
+        .map(|()| false)
     }
 
     /// Queues a system hint for after the running turn, without interrupting it;
@@ -1868,7 +1925,7 @@ impl AgentSessionHandle {
             },
             text,
             &sent,
-            None,
+            Default::default(),
         )
         .await
     }
@@ -1902,8 +1959,13 @@ impl AgentSessionHandle {
             tool: None,
         })
         .await;
-        self.start(PendingMessageKind::BackgroundOutput, content, content, None)
-            .await?;
+        self.start(
+            PendingMessageKind::BackgroundOutput,
+            content,
+            content,
+            Default::default(),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -1984,7 +2046,7 @@ impl AgentSessionHandle {
         kind: PendingMessageKind,
         shown: &str,
         sent: &str,
-        turn_id: Option<Uuid>,
+        stamp: crate::chat::provenance::TurnStamp,
     ) -> Result<()> {
         if kind == PendingMessageKind::User && shown == sent {
             if let Some(instructions) = self.manual_compaction(shown) {
@@ -2001,7 +2063,7 @@ impl AgentSessionHandle {
                 return Ok(());
             }
         }
-        match self.open_turn_with_turn(kind, shown, sent, turn_id).await {
+        match self.open_turn_with_turn(kind, shown, sent, stamp).await {
             // `None`: stopped while it was prepared, only the queue is left to play.
             Ok(first) => {
                 let me = Arc::clone(self);
@@ -2041,16 +2103,18 @@ impl AgentSessionHandle {
         sent: &str,
     ) -> std::result::Result<Option<(nexus_claude::agent::EventStream, TurnInput)>, ProviderError>
     {
-        self.open_turn_with_turn(kind, shown, sent, None).await
+        self.open_turn_with_turn(kind, shown, sent, Default::default())
+            .await
     }
 
-    /// [`Self::open_turn`] for a turn whose `user_message` keeps `turn_id` (`None`: a fresh id).
+    /// [`Self::open_turn`] for a turn whose `user_message` keeps what `stamp` carries: the
+    /// admitted turn id (else a fresh one) and the provenance of a direct message.
     async fn open_turn_with_turn(
         self: &Arc<Self>,
         kind: PendingMessageKind,
         shown: &str,
         sent: &str,
-        turn_id: Option<Uuid>,
+        stamp: crate::chat::provenance::TurnStamp,
     ) -> std::result::Result<Option<(nexus_claude::agent::EventStream, TurnInput)>, ProviderError>
     {
         // A new turn: a watchdog armed for the previous one (its Stop, its tail) stands
@@ -2081,11 +2145,11 @@ impl AgentSessionHandle {
             // A background output was already shown when it arrived.
             PendingMessageKind::BackgroundOutput => {}
             PendingMessageKind::User => {
-                self.emit_with_id(
+                self.emit_stamped(
                     ChatEvent::UserMessage {
                         content: shown.to_string(),
                     },
-                    turn_id,
+                    stamp,
                 )
                 .await;
                 self.count_user_message().await;
@@ -6353,6 +6417,47 @@ mod session_record_tests {
                 return;
             }
             assert!(Instant::now() < deadline, "no user_message was stored");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A person's direct message: its line keeps the admitted id AND its provenance (the
+    /// typed text, not the composed one), read back through the private reader only; the
+    /// ordinary reader shows one line, without the provenance.
+    #[tokio::test]
+    async fn a_direct_attributed_message_stores_its_provenance_with_the_line() {
+        let (graph, _provider, handle) = rig("native").await;
+        let turn_id = uuid::Uuid::new_v4();
+        let actor = uuid::Uuid::new_v4();
+        let attribution = crate::chat::provenance::TurnAttribution {
+            provenance: crate::chat::provenance::TurnProvenance { actor },
+            visible_text: "typed text".to_string(),
+        };
+        handle
+            .send_message_attributed("composed text", turn_id, Some(attribution))
+            .await
+            .unwrap();
+        let sid = handle.uuid.expect("a session with an id");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(read) = graph.get_chat_event_provenance(sid, turn_id).await.unwrap() {
+                assert_eq!(read.provenance.actor, actor);
+                assert_eq!(read.visible_text, "typed text");
+                let stored = graph.get_chat_events(sid, -1, 100).await.unwrap();
+                let users: Vec<_> = stored
+                    .iter()
+                    .filter(|r| r.event_type == "user_message")
+                    .collect();
+                assert_eq!(users.len(), 1, "one line, written once");
+                assert_eq!(users[0].id, turn_id);
+                assert!(!users[0].data.contains(&actor.to_string()));
+                assert!(!users[0].data.contains("typed text"));
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no attributed user_message was stored"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

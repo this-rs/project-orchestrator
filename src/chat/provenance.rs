@@ -103,6 +103,15 @@ impl TurnAttribution {
     }
 }
 
+/// Ce que la ligne `user_message` d'un tour garde de son admission : l'id du tour (sinon un
+/// id neuf) et, pour la parole directe d'une personne, sa provenance (écrite dans la même
+/// écriture que la ligne). `Default` : ni l'un ni l'autre, le comportement historique.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnStamp {
+    pub id: Option<Uuid>,
+    pub attribution: Option<TurnAttribution>,
+}
+
 /// Ce que la surface de lecture privée rend pour une ligne attribuée. `None` côté lecteur
 /// pour toute ligne stockée sans provenance (tout l'historique).
 #[derive(Debug, Clone, PartialEq, Eq)]
