@@ -11,8 +11,14 @@ use crate::neo4j::traits::*;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::native_login::{Begun, NativeLoginError, NativeLoginStore, NATIVE_PROFILE_ID};
+use super::native_login::{
+    native_redirect_of, Begun, NativeLoginError, NativeLoginStore, NATIVE_PROFILE_ID,
+};
 use crate::{AuthConfig, OidcConfig};
+
+/// Authorization-request parameters owned by the sign-in transaction. A configured
+/// `extra_auth_params` entry with one of these names is ignored (case-insensitive).
+const RESERVED_AUTH_PARAMS: [&str; 3] = ["state", "code_challenge", "code_challenge_method"];
 
 // Google OIDC endpoints (used for legacy config compatibility)
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -151,8 +157,23 @@ impl OidcClient {
         provider_key: &str,
         config_params: &std::collections::HashMap<String, String>,
     ) -> Vec<(String, String)> {
+        // `state`, `code_challenge` and `code_challenge_method` belong to the sign-in
+        // transaction: a configured extra of the same name would give the URL two values
+        // and let the provider pick the wrong one. They are dropped, whatever their case.
         let mut params: Vec<(String, String)> = config_params
             .iter()
+            .filter(|(k, _)| {
+                let reserved = RESERVED_AUTH_PARAMS
+                    .iter()
+                    .any(|r| k.trim().eq_ignore_ascii_case(r));
+                if reserved {
+                    tracing::warn!(
+                        param = %k,
+                        "ignoring extra_auth_params entry reserved for the sign-in transaction"
+                    );
+                }
+                !reserved
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
@@ -192,7 +213,7 @@ impl OidcClient {
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
-            native_logins: NativeLoginStore::for_redirect(&config.redirect_uri),
+            native_logins: NativeLoginStore::for_redirect(native_redirect_of(config)),
             scopes: config.scopes.clone(),
             extra_auth_params,
             http_client: reqwest::Client::new(),
@@ -231,7 +252,7 @@ impl OidcClient {
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
-            native_logins: NativeLoginStore::for_redirect(&config.redirect_uri),
+            native_logins: NativeLoginStore::for_redirect(native_redirect_of(config)),
             scopes: config.scopes.clone(),
             extra_auth_params,
             http_client: client,
@@ -586,6 +607,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -633,6 +655,7 @@ mod tests {
                 scopes: "openid email profile".to_string(),
                 discovery_url: None,
                 extra_auth_params: Default::default(),
+                native_redirect_uri: None,
             }),
             google_client_id: None,
             google_client_secret: None,
@@ -777,6 +800,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -813,6 +837,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -840,6 +865,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -867,6 +893,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: params,
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -878,6 +905,120 @@ mod tests {
         // Google defaults also present (not overridden)
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("prompt=consent"));
+    }
+
+    const WEB_REDIRECT: &str = "https://ffs.dev/auth/callback";
+    const NATIVE_REDIRECT: &str = "holdings.ffs.project-orchestrator:/oidc/callback";
+
+    fn pkce_test_config(extras: &[(&str, &str)], native_redirect_uri: Option<&str>) -> OidcConfig {
+        OidcConfig {
+            provider_key: None,
+            provider_name: "Okta".to_string(),
+            client_id: "id".to_string(),
+            client_secret: "secret".to_string(),
+            redirect_uri: WEB_REDIRECT.to_string(),
+            auth_endpoint: Some("https://okta.example.com/authorize".to_string()),
+            token_endpoint: Some("https://okta.example.com/token".to_string()),
+            userinfo_endpoint: Some("https://okta.example.com/userinfo".to_string()),
+            scopes: "openid email profile".to_string(),
+            discovery_url: None,
+            extra_auth_params: extras
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            native_redirect_uri: native_redirect_uri.map(str::to_string),
+        }
+    }
+
+    /// How many times `name` appears as a query parameter name of `url`.
+    fn param_count(url: &str, name: &str) -> usize {
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .filter(|(k, _)| k == name)
+            .count()
+    }
+
+    #[test]
+    fn extra_auth_params_cannot_override_the_transaction_parameters() {
+        let client = OidcClient::from_config(&pkce_test_config(
+            &[
+                ("state", "attacker"),
+                ("STATE", "attacker-upper"),
+                ("Code_Challenge", "attacker"),
+                (" code_challenge_method ", "plain"),
+                ("login_hint", "user@example.com"),
+            ],
+            Some(NATIVE_REDIRECT),
+        ))
+        .unwrap();
+
+        let (begun, url) = client.native_begin().unwrap();
+        for name in ["state", "code_challenge", "code_challenge_method"] {
+            assert_eq!(
+                param_count(&url, name),
+                1,
+                "{name} must appear exactly once: {url}"
+            );
+        }
+        let parsed = url::Url::parse(&url).unwrap();
+        let get = |n: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(get("state").as_deref(), Some(begun.state.as_str()));
+        assert_eq!(get("code_challenge_method").as_deref(), Some("S256"));
+        assert_eq!(
+            get("code_challenge").as_deref(),
+            Some(begun.code_challenge.as_str())
+        );
+        // Unrelated extras still pass through.
+        assert_eq!(get("login_hint").as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn a_dedicated_native_redirect_keeps_the_web_callback_of_the_same_deployment() {
+        let client =
+            OidcClient::from_config(&pkce_test_config(&[], Some(NATIVE_REDIRECT))).unwrap();
+        assert!(client.native_enabled());
+
+        // The web flow is untouched: same redirect, no PKCE or state added.
+        let web = url::Url::parse(&client.auth_url()).unwrap();
+        let redirect = web
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(redirect.as_deref(), Some(WEB_REDIRECT));
+        assert_eq!(param_count(client.auth_url().as_str(), "code_challenge"), 0);
+
+        // The native flow returns on the dedicated scheme.
+        let (begun, native_url) = client.native_begin().unwrap();
+        assert_eq!(begun.redirect_uri, NATIVE_REDIRECT);
+        let native_redirect = url::Url::parse(&native_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(native_redirect.as_deref(), Some(NATIVE_REDIRECT));
+    }
+
+    #[test]
+    fn a_web_only_deployment_has_no_native_profile() {
+        let client = OidcClient::from_config(&pkce_test_config(&[], None)).unwrap();
+        assert!(!client.native_enabled());
+        assert_eq!(
+            client.native_begin().unwrap_err(),
+            NativeLoginError::UnknownProfile
+        );
+        // A native redirect that is not an acceptable custom scheme is not used either.
+        let loopback = OidcClient::from_config(&pkce_test_config(
+            &[],
+            Some("http://127.0.0.1:8080/auth/callback"),
+        ))
+        .unwrap();
+        assert!(!loopback.native_enabled());
     }
 
     #[test]
@@ -898,6 +1039,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: params,
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();

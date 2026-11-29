@@ -183,6 +183,17 @@ impl CodeExchange for OidcClient {
     }
 }
 
+/// The redirect URI an OIDC client offers for the native flow: the dedicated
+/// `native_redirect_uri` when configured, else the web `redirect_uri` (so a deployment
+/// that registered only a custom scheme still works). It may still be refused by
+/// [`NativeRedirect::parse`], which leaves the client on the HTTP path.
+pub fn native_redirect_of(config: &crate::OidcConfig) -> &str {
+    config
+        .native_redirect_uri
+        .as_deref()
+        .unwrap_or(&config.redirect_uri)
+}
+
 /// Authorization URL for an opened transaction, built by the OIDC client.
 pub fn authorization_url(client: &OidcClient, begun: &Begun) -> String {
     client.auth_url_with_pkce(&begun.redirect_uri, &begun.state, &begun.code_challenge)
@@ -213,6 +224,46 @@ fn base_uri(url: &Url) -> String {
     base.set_query(None);
     base.set_fragment(None);
     base.to_string()
+}
+
+/// The security-relevant parts of a callback URL, read strictly.
+struct ParsedCallback {
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+impl ParsedCallback {
+    /// Refuses (as `Malformed`): a fragment (the code flow answers in the query), a
+    /// security parameter given more than once — names compared case-insensitively
+    /// after percent-decoding, so `state`, `State` and `%73tate` all count — an
+    /// answer carrying both `code` and `error`, and a missing or empty `state`.
+    fn from_url(url: &Url) -> Result<Self, NativeLoginError> {
+        const SECURITY: [&str; 5] = ["state", "code", "error", "error_description", "error_uri"];
+
+        if url.fragment().is_some() {
+            return Err(NativeLoginError::Malformed);
+        }
+        let mut seen: HashMap<&'static str, String> = HashMap::new();
+        for (name, value) in url.query_pairs() {
+            let name = name.to_ascii_lowercase();
+            if let Some(known) = SECURITY.iter().find(|k| **k == name) {
+                if seen.insert(*known, value.into_owned()).is_some() {
+                    return Err(NativeLoginError::Malformed);
+                }
+            }
+        }
+        let state = seen
+            .remove("state")
+            .filter(|s| !s.is_empty())
+            .ok_or(NativeLoginError::Malformed)?;
+        let code = seen.remove("code");
+        let error = seen.remove("error");
+        if code.is_some() && error.is_some() {
+            return Err(NativeLoginError::Malformed);
+        }
+        Ok(Self { state, code, error })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -335,13 +386,11 @@ impl NativeLoginStore {
         exchange: &E,
         now: Instant,
     ) -> Result<OidcUserInfo, NativeLoginError> {
+        // Strict parse first. A malformed callback is refused before any transaction is
+        // looked up, so a crafted URL cannot be used to spend a pending sign-in.
         let received = Url::parse(received_url).map_err(|_| NativeLoginError::Malformed)?;
-        let params: HashMap<String, String> = received.query_pairs().into_owned().collect();
-        let state = params
-            .get("state")
-            .filter(|s| !s.is_empty())
-            .ok_or(NativeLoginError::Malformed)?;
-        let key = slot_key(state);
+        let callback = ParsedCallback::from_url(&received)?;
+        let key = slot_key(&callback.state);
 
         let (redirect_uri, code_verifier) = {
             let mut slots = self.lock();
@@ -374,16 +423,16 @@ impl NativeLoginStore {
             }
         };
 
-        if let Some(error) = params.get("error") {
-            return Err(NativeLoginError::ProviderDenied(error.clone()));
+        if let Some(error) = callback.error {
+            return Err(NativeLoginError::ProviderDenied(error));
         }
-        let code = params
-            .get("code")
+        let code = callback
+            .code
             .filter(|c| !c.is_empty())
             .ok_or(NativeLoginError::Malformed)?;
 
         exchange
-            .exchange(code, &redirect_uri, &code_verifier)
+            .exchange(&code, &redirect_uri, &code_verifier)
             .await
             .map_err(|e| NativeLoginError::Exchange(format!("{e:#}")))
     }
@@ -673,6 +722,106 @@ mod tests {
             NativeLoginError::Malformed
         );
         assert_eq!(ex.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn duplicated_security_parameters_are_refused_without_spending_the_transaction() {
+        let store = store();
+        let begun = store.begin("desktop").unwrap();
+        let ex = FakeExchange::ok();
+        let s = &begun.state;
+
+        for url in [
+            // duplicated state, a second value that is not the pending one
+            format!("{REDIRECT}?state={s}&state=other&code=abc"),
+            format!("{REDIRECT}?state=other&state={s}&code=abc"),
+            // case and percent-encoding variants of the same name
+            format!("{REDIRECT}?state={s}&State=other&code=abc"),
+            format!("{REDIRECT}?state={s}&%73tate=other&code=abc"),
+            // duplicated code, error
+            format!("{REDIRECT}?state={s}&code=a&code=b"),
+            format!("{REDIRECT}?state={s}&error=access_denied&error=x"),
+            // an answer cannot be both a code and an error
+            format!("{REDIRECT}?state={s}&code=abc&error=access_denied"),
+            // empty state
+            format!("{REDIRECT}?state=&code=abc"),
+        ] {
+            assert_eq!(
+                store.complete(&url, &ex).await.unwrap_err(),
+                NativeLoginError::Malformed,
+                "{url}"
+            );
+        }
+        assert_eq!(ex.calls(), 0);
+
+        // None of that spent the transaction: the genuine callback still completes.
+        let user = store
+            .complete(&callback(s, "&code=abc"), &ex)
+            .await
+            .unwrap();
+        assert_eq!(user.external_id, "sub-abc");
+        assert_eq!(ex.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fragment_in_the_callback_is_refused_without_spending_the_transaction() {
+        let store = store();
+        let begun = store.begin("desktop").unwrap();
+        let ex = FakeExchange::ok();
+        for tail in ["#code=evil", "&code=abc#state=other", "&code=abc#"] {
+            let url = format!("{REDIRECT}?state={}{tail}", begun.state);
+            assert_eq!(
+                store.complete(&url, &ex).await.unwrap_err(),
+                NativeLoginError::Malformed,
+                "{url}"
+            );
+        }
+        assert_eq!(ex.calls(), 0);
+        assert!(store
+            .complete(&callback(&begun.state, "&code=abc"), &ex)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn unrelated_repeated_parameters_do_not_break_a_genuine_callback() {
+        let store = store();
+        let begun = store.begin("desktop").unwrap();
+        let ex = FakeExchange::ok();
+        let url = callback(
+            &begun.state,
+            "&code=abc&iss=https%3A%2F%2Fa&iss=b&scope=x&scope=y",
+        );
+        assert!(store.complete(&url, &ex).await.is_ok());
+    }
+
+    #[test]
+    fn the_native_redirect_is_the_dedicated_one_else_the_web_one() {
+        let mut config = crate::OidcConfig {
+            provider_key: None,
+            provider_name: "Okta".into(),
+            client_id: "id".into(),
+            client_secret: "s".into(),
+            redirect_uri: "https://ffs.dev/auth/callback".into(),
+            auth_endpoint: None,
+            token_endpoint: None,
+            userinfo_endpoint: None,
+            scopes: "openid".into(),
+            discovery_url: None,
+            extra_auth_params: Default::default(),
+            native_redirect_uri: None,
+        };
+        // Web only: the web redirect is offered, and refused by the native parser.
+        assert_eq!(native_redirect_of(&config), "https://ffs.dev/auth/callback");
+        assert!(NativeRedirect::parse(native_redirect_of(&config)).is_err());
+        // Dedicated native redirect wins and the web one is untouched.
+        config.native_redirect_uri = Some(REDIRECT.into());
+        assert_eq!(native_redirect_of(&config), REDIRECT);
+        assert_eq!(config.redirect_uri, "https://ffs.dev/auth/callback");
+        // A native-only deployment (custom scheme as the only redirect) still works.
+        config.native_redirect_uri = None;
+        config.redirect_uri = REDIRECT.into();
+        assert!(NativeRedirect::parse(native_redirect_of(&config)).is_ok());
     }
 
     #[tokio::test]

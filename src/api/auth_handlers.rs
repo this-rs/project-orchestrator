@@ -228,7 +228,10 @@ pub async fn get_auth_providers(
 
     // OIDC auth (explicit or legacy Google)
     if let Some(oidc) = auth_config.effective_oidc() {
-        let native = crate::auth::native_login::NativeRedirect::parse(&oidc.redirect_uri).is_ok();
+        let native = crate::auth::native_login::NativeRedirect::parse(
+            crate::auth::native_login::native_redirect_of(&oidc),
+        )
+        .is_ok();
         providers.push(AuthProviderInfo {
             id: "oidc".to_string(),
             name: oidc.provider_name.clone(),
@@ -749,11 +752,12 @@ fn native_error_response(err: &crate::auth::native_login::NativeLoginError) -> R
 
 /// The native routes exist only on the in-process transport: the marker is set by the
 /// engine's own dispatch, never read from a header or any other client-supplied field.
-fn require_native_transport(parts: &axum::http::request::Parts) -> Result<(), Response> {
+/// Returns the refusal to send, or `None` when the request came through that transport.
+fn native_transport_refusal(parts: &axum::http::request::Parts) -> Option<Response> {
     if crate::auth::native_login::NativeTransport::is_present(&parts.extensions) {
-        Ok(())
+        None
     } else {
-        Err(native_refusal(
+        Some(native_refusal(
             axum::http::StatusCode::FORBIDDEN,
             "native_transport_only",
             "native sign-in is only available on the in-process transport",
@@ -770,7 +774,7 @@ pub async fn native_oidc_begin(
     State(state): State<OrchestratorState>,
     parts: axum::http::request::Parts,
 ) -> Response {
-    if let Err(refusal) = require_native_transport(&parts) {
+    if let Some(refusal) = native_transport_refusal(&parts) {
         return refusal;
     }
     let Some(client) = state.oidc_client.as_ref() else {
@@ -800,7 +804,7 @@ pub async fn native_oidc_complete(
     parts: axum::http::request::Parts,
     Json(req): Json<NativeCompleteRequest>,
 ) -> Result<Response, AppError> {
-    if let Err(refusal) = require_native_transport(&parts) {
+    if let Some(refusal) = native_transport_refusal(&parts) {
         return Ok(refusal);
     }
     let auth_config = state
@@ -2561,6 +2565,7 @@ mod tests {
                 scopes: "openid email profile".to_string(),
                 discovery_url: None,
                 extra_auth_params: Default::default(),
+                native_redirect_uri: None,
             }),
             google_client_id: None,
             google_client_secret: None,
@@ -2596,6 +2601,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         }
     }
 
@@ -2604,7 +2610,9 @@ mod tests {
         let mut config = auth_config_with_root();
         config.oidc = Some(oidc_config_for(redirect));
         let mut state = make_server_state(Some(config)).await;
-        state.oidc_client = Some(std::sync::Arc::new(
+        std::sync::Arc::get_mut(&mut state)
+            .expect("make_server_state returns a fresh, unshared state")
+            .oidc_client = Some(std::sync::Arc::new(
             crate::auth::oidc::OidcClient::from_config(&oidc_config_for(redirect)).unwrap(),
         ));
         Router::new()
@@ -2779,6 +2787,76 @@ mod tests {
         let password = providers.iter().find(|p| p["id"] == "password").unwrap();
         assert!(password.get("native").is_none());
         assert!(password.get("needs_http").is_none());
+    }
+
+    /// Router for a deployment that keeps its web callback AND registers a dedicated
+    /// native redirect on the same provider client.
+    async fn dedicated_native_app(web: &str, native: &str) -> Router {
+        let mut oidc = oidc_config_for(web);
+        oidc.native_redirect_uri = Some(native.to_string());
+        let mut config = auth_config_with_root();
+        config.oidc = Some(oidc.clone());
+        let mut state = make_server_state(Some(config)).await;
+        std::sync::Arc::get_mut(&mut state)
+            .expect("make_server_state returns a fresh, unshared state")
+            .oidc_client = Some(std::sync::Arc::new(
+            crate::auth::oidc::OidcClient::from_config(&oidc).unwrap(),
+        ));
+        Router::new()
+            .route("/auth/providers", get(get_auth_providers))
+            .route("/auth/oidc", get(oidc_login))
+            .route("/auth/oidc/native/begin", post(native_oidc_begin))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_native_redirect_leaves_the_web_login_of_the_same_deployment_intact() {
+        let app = dedicated_native_app("https://ffs.dev/auth/callback", NATIVE_REDIRECT).await;
+
+        // Providers: the desktop can sign in natively, no HTTP path needed.
+        let providers = get_providers_json(app.clone()).await;
+        let oidc = providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "oidc")
+            .unwrap();
+        assert_eq!(oidc["native"], true);
+        assert_eq!(oidc["needs_http"], false);
+
+        // Web login (GET /auth/oidc) still returns the web redirect and no PKCE.
+        let (status, web) = status_and_json(
+            app.clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/auth/oidc")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let web_url = web["auth_url"].as_str().unwrap();
+        assert!(web_url.contains(&format!(
+            "redirect_uri={}",
+            urlencoding::encode("https://ffs.dev/auth/callback")
+        )));
+        assert!(!web_url.contains("code_challenge"));
+
+        // Native begin returns on the dedicated scheme.
+        let (status, native) = status_and_json(
+            app.oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(native["auth_url"].as_str().unwrap().contains(&format!(
+            "redirect_uri={}",
+            urlencoding::encode(NATIVE_REDIRECT)
+        )));
     }
 
     // ------------------------------------------------------------------

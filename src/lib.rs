@@ -902,6 +902,16 @@ pub struct OidcConfig {
     /// when provider_key is "google" unless explicitly overridden here.
     #[serde(default)]
     pub extra_auth_params: std::collections::HashMap<String, String>,
+    /// Redirect URI registered at the provider for the native desktop sign-in (system
+    /// browser, no HTTP listener): a reverse-DNS custom scheme such as
+    /// `holdings.ffs.project-orchestrator:/oidc/callback`.
+    ///
+    /// Kept apart from `redirect_uri` so one deployment serves both: the web callback
+    /// stays on `redirect_uri`, the desktop returns on this one. When unset, a
+    /// `redirect_uri` that is itself a native custom scheme is used; an `http(s)` or
+    /// loopback `redirect_uri` never is, and keeps the explicit HTTP path.
+    #[serde(default)]
+    pub native_redirect_uri: Option<String>,
 }
 
 fn default_access_token_expiry() -> u64 {
@@ -960,6 +970,7 @@ impl AuthConfig {
                     provider_name: "Google".to_string(),
                     scopes: "openid email profile".to_string(),
                     extra_auth_params: Default::default(),
+                    native_redirect_uri: None,
                 })
             }
             _ => None,
