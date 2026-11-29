@@ -403,6 +403,9 @@ pub fn engine_counts(dest: &Path) -> Result<(BTreeMap<String, u64>, BTreeMap<Str
     Ok((nodes, links))
 }
 
+#[cfg(all(test, unix))]
+mod mesure_volume;
+
 #[cfg(test)]
 mod tests {
     use super::*;
