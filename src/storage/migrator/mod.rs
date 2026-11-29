@@ -187,9 +187,18 @@ fn props_of(row: &Row, label: &str, losses: &mut Losses) -> Result<Props> {
     };
     let mut props = Props::with_capacity(map.value.len());
     for (k, v) in &map.value {
-        let value = import_value(k.value.as_str(), v, losses)
-            .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
-        conv::note_signed_instant(label, k.value.as_str(), v, losses);
+        // D02b: a signed instant that has an exact representation takes it
+        // (conv::signed_instant_text); everything else — and the #1307 guard —
+        // follows the general rule below, unchanged.
+        let value = match conv::signed_instant_text(label, k.value.as_str(), v) {
+            Some(exact) => exact,
+            None => {
+                let value = import_value(k.value.as_str(), v, losses)
+                    .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
+                conv::note_signed_instant(label, k.value.as_str(), v, losses);
+                value
+            }
+        };
         props.push((intern(&k.value), value));
     }
     Ok(props)
@@ -695,11 +704,10 @@ mod tests {
         assert!(props_of(&empty, "", &mut l).unwrap().is_empty());
     }
 
-    /// The glue, not only the guard: a row read from the source as a `Tombstone`
-    /// whose `issued_at` has nanoseconds fails the early refusal check by name,
-    /// and the same row under another label does not.
+    /// The row converter preserves all nanoseconds of the signed property.
+    /// The same property on another label follows the counted narrowing rule.
     #[test]
-    fn a_tombstone_row_with_nanoseconds_fails_the_early_check_and_a_note_row_does_not() {
+    fn a_tombstone_row_preserves_nanoseconds_and_a_note_row_counts_truncation() {
         let mut props = std::collections::HashMap::new();
         props.insert(
             neo4rs::BoltString::new("issued_at"),
@@ -713,9 +721,14 @@ mod tests {
         );
 
         let mut l = Losses::default();
-        props_of(&r, "Tombstone", &mut l).unwrap();
-        let err = check_no_refusal(&l).unwrap_err().to_string();
-        assert!(err.contains("issued_at"), "{err}");
+        let converted = props_of(&r, "Tombstone", &mut l).unwrap();
+        let [("issued_at", obrain_common::types::Value::String(instant))] = converted.as_slice()
+        else {
+            panic!("unexpected Tombstone properties: {converted:?}");
+        };
+        assert_eq!(instant.as_str(), "2026-11-20T10:00:00.123456789Z");
+        check_no_refusal(&l).unwrap();
+        assert_eq!(l, Losses::default());
 
         let mut l = Losses::default();
         props_of(&r, "Note", &mut l).unwrap();

@@ -449,6 +449,78 @@ jobs:
         run: node --test scripts/forbidden/check-forbidden-tokens.test.mjs
 
   # ==========================================================================
+  # Obrain migrator - witnesses on real throwaway containers (ON DEMAND ONLY)
+  # ==========================================================================
+  # A job of its own, because `tests/obrain_migrateur_tombstone.rs` does NOT use
+  # the `services:` Neo4j of `integration-tests`: it starts ITS OWN throwaway
+  # container per test, on 127.0.0.1 with an ephemeral port chosen by Docker, and
+  # refuses 7687/17687/27687/27688/27689 before any write. That needs a Docker daemon
+  # the job itself drives — a self-hosted label may expose none, so `runs-on` is
+  # pinned to `ubuntu-latest`.
+  # Never on pull_request: this is a qualification recipe, not a gate, and it
+  # must not queue behind PR traffic. Dispatch it on the branch of the lot.
+  # The image is the frozen mirror of `.github/ci-images.txt` (digest-pinned and
+  # PRIVATE), so `packages: read` and a registry login are mandatory — which is
+  # also why an anonymous Docker Hub pull is not an option here.
+  obrain-migrateur-reel:
+    name: Obrain migrator - witnesses on throwaway containers
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'this-rs/project-orchestrator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      # A digest, not a tag: the image CI runs is the one that was verified.
+      PO_D02B_NEO4J_IMAGE: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/test-profile
+      - uses: ./.github/actions/pinned-toolchain-only
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+      - name: Log in to the private image mirror
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Pull the frozen image and print its digests
+        run: |
+          docker pull "$PO_D02B_NEO4J_IMAGE"
+          docker image inspect --format '{{json .RepoDigests}}' "$PO_D02B_NEO4J_IMAGE"
+      # D02b witnesses, the row guard and the source-derived oracle, without Neo4j.
+      - name: Pure witnesses (no Neo4j)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --lib storage::migrator::conv::tombstone_exact:: 2>&1 | tee /tmp/d02b-pure.log
+          grep -E '^test result: ok\. 4 passed; 0 failed;' /tmp/d02b-pure.log
+          cargo test --locked --features obrain-backend --lib \
+            storage::migrator::tests::a_tombstone_row_preserves_nanoseconds_and_a_note_row_counts_truncation \
+            -- --exact 2>&1 | tee /tmp/d02b-row.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' /tmp/d02b-row.log
+          cargo test --locked --features obrain-backend --lib \
+            storage::migrator::conv::oracle:: 2>&1 | tee /tmp/d02b-oracle.log
+          grep -E '^test result: ok\. 10 passed; 0 failed;' /tmp/d02b-oracle.log
+      # The address guard and both real witnesses, each with its own loopback Neo4j.
+      - name: Real witnesses (one throwaway Neo4j per test)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test obrain_migrateur_tombstone -- \
+            --include-ignored --test-threads=1 --show-output 2>&1 | tee /tmp/d02b-real.log
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored;' /tmp/d02b-real.log
+      - name: Nothing left behind
+        if: always()
+        run: |
+          remaining=$(docker ps -a --filter 'name=po-d02b-' --format '{{.Names}} {{.Status}}')
+          if [ -n "$remaining" ]; then
+            printf 'D02b containers remain:\n%s\n' "$remaining"
+            exit 1
+          fi
+
+  # ==========================================================================
   # Desktop - the Tauri crate compiles and its tests pass
   # ==========================================================================
   # Every other job excludes project-orchestrator-desktop (it needs the WebKitGTK

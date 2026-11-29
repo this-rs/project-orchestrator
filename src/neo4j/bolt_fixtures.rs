@@ -8,7 +8,8 @@
 //! of it reaches a production build, and no driver type is re-exported.
 
 use neo4rs::{
-    BoltDate, BoltDateTime, BoltInteger, BoltList, BoltMap, BoltNull, BoltString, BoltType, Row,
+    BoltDate, BoltDateTime, BoltDateTimeZoneId, BoltInteger, BoltList, BoltLocalDateTime, BoltMap,
+    BoltNull, BoltString, BoltType, Row,
 };
 
 pub(crate) fn text(x: &str) -> BoltType {
@@ -39,6 +40,18 @@ pub(crate) fn map(entries: Vec<(&str, BoltType)>) -> BoltType {
 /// A Bolt DateTime (instant + offset), as Neo4j sends a `datetime`.
 pub(crate) fn datetime(c: chrono::DateTime<chrono::FixedOffset>) -> BoltType {
     BoltType::DateTime(BoltDateTime::from(c))
+}
+
+/// A Bolt LocalDateTime: a wall clock with NO instant (no offset). The copy has
+/// nothing to convert exactly — the refusal of `#1307` must survive.
+pub(crate) fn local_datetime(naive: chrono::NaiveDateTime) -> BoltType {
+    BoltType::LocalDateTime(BoltLocalDateTime::from(naive))
+}
+
+/// A Bolt DateTime carrying a zone NAME (`Europe/Paris`): the instant is there,
+/// the zone is a name obrain does not keep — only the offset survives.
+pub(crate) fn datetime_zone_id(naive: chrono::NaiveDateTime, zone: &str) -> BoltType {
+    BoltType::DateTimeZoneId(BoltDateTimeZoneId::from((naive, zone)))
 }
 
 pub(crate) fn date(d: chrono::NaiveDate) -> BoltType {
