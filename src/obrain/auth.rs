@@ -1706,6 +1706,7 @@ mod tests {
         let seconde = chrono::Duration::seconds(1);
         for (hash, instant, valide) in [
             ("empreinte-valide", expiration - seconde, true),
+            ("empreinte-a-echeance", expiration, true),
             ("empreinte-expiree", expiration + seconde, false),
         ] {
             store
