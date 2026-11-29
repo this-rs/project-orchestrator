@@ -370,6 +370,11 @@ this-module-sdk  = { git = "https://github.com/this-rs/this.git", rev = "99e58ed
 # A real WebSocket client, to test the chat handler end to end (already in the lock
 # tree through axum).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+# C05 (plan bf3ab074), TEST SEULEMENT : le vrai `ActivationSource` / `spread` pour le port de
+# voisinage de `src/obrain/synapse.rs`. Même rev que `obrain-engine`, sans ses features par
+# défaut, `synapse` seul (garde `cfg` d'`activation.rs`). Ni `obrain-engine/cognitive`, ni
+# activation : aucun binaire ni `cargo build` ne le voit.
+obrain-cognitive = { git = "https://github.com/obrain-db/obrain.git", rev = "345d5ea75c601802dc416333379018b5ad16f1c4", default-features = false, features = ["synapse"] }
 
 [[bin]]
 name = "orchestrator"

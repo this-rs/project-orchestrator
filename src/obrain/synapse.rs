@@ -1615,3 +1615,817 @@ impl ObrainGraphStore {
         .await
     }
 }
+
+// ============================================================================
+// C05 — tranche PO, TEST SEULEMENT : le vrai `spread` sur les synapses de PO
+// ============================================================================
+
+/// C05 (plan bf3ab074). Le rappel par propagation sur les arêtes `SYNAPSE` que
+/// PO écrit aujourd'hui, par le VRAI `obrain_cognitive::activation::spread`
+/// (dépendance de DEV, feature `synapse` seule). Rien n'est branché en
+/// production, rien n'écrit la colonne native.
+///
+/// # Contrat de conversion et de validation (lecture)
+///
+/// - **Source du poids** : la propriété d'arête `weight` (f64) écrite par
+///   `synapses_creer_entre`, rendue telle quelle (aucune quantification).
+/// - **Jamais la colonne native** : `SynapseStore` lit `EdgeRecord.weight_u16`,
+///   que PO n'écrit pas. Mesuré au même pin (banc C05 `decalage_poids.rs`,
+///   14d03cc08) : propriété `0.9`, lecteur natif `0.0`.
+/// - **Validation** : un poids absent, non numérique, non fini ou hors `[0, 1]`
+///   est une erreur nommée, jamais un zéro ni une borne.
+/// - **Orientation** : PO écrit une arête par sens ; le port lit `Outgoing`
+///   seul, chaque voisin une fois, avec le poids DE CE SENS.
+/// - **Portée avant production** : le `project_id` du voisin est lu au nœud et
+///   comparé AVANT de lire le poids et de rendre le voisin. La graine elle-même
+///   est vérifiée avant `spread`.
+/// - **Pas de carte partielle** : `ActivationSource::neighbors` rend un `Vec`.
+///   Le port garde, par appel de `rappeler`, la première erreur ; ensuite il ne
+///   rend plus rien, et `rappeler` refuse la carte entière.
+///
+/// # Limites d'`aretes_de` (ce que « filtrer avant » veut dire)
+///
+/// `aretes_de` HYDRATE chaque arête `SYNAPSE` du nœud (`lire_arete` copie toutes
+/// les propriétés, `weight` compris) AVANT que la portée du voisin soit connue.
+/// Le vrai filtre précède la VALIDATION du poids et la PROPAGATION, pas sa
+/// LECTURE : le poids d'une arête hors périmètre est lu en mémoire, jamais
+/// validé, jamais rendu à `spread`. Conséquence nommée : une arête listée mais
+/// illisible (arête pendante) fait échouer le parcours même si son voisin est hors
+/// périmètre — la portée n'est pas un bouclier contre une erreur de lecture.
+/// Prouvé par `le_poids_hors_perimetre_est_hydrate_mais_jamais_valide`.
+///
+/// # Conversion vers le natif : pas de conversion globale muette
+///
+/// L'ancienne lecture peut porter DEUX poids f64 directionnels distincts pour
+/// une paire ; `SynapseKey` natif ne garde qu'une paire NON DIRIGÉE en Q0.16.
+/// L'essai (`essai_sur_copie_*`) ne fait que classer, sur une COPIE jetable :
+/// candidates = paires réciproques de même poids, les deux bouts dans le projet
+/// autorisé ; tout le reste est compté par motif (asymétrie, périmètre, données
+/// invalides). Il n'écrit ni colonne ni propriété : la représentation durable
+/// des paires directionnelles n'est pas choisie ici (besoin amont).
+///
+/// # Critères de parité (non atteints)
+///
+/// 1. même ensemble de voisins, au périmètre près ;
+/// 2. `q16(w) = round_demi_hors_zéro(f32(w) · 65535)` (règle mesurée au banc,
+///    verdict 3faafcef), écart `≤ 1/(2·65535)` ;
+/// 3. aucune arête PO à colonne nulle quand `weight > 0` — ROUGE aujourd'hui.
+///
+/// # Défaut amont connu
+///
+/// `mark_visited` (activation.rs, pin 345d5ea7) indexe `id + hop·max_hop` : un
+/// rappel borné en sauts dépend de l'ordre des NodeId. Le trajet n'est prouvé
+/// ici que sur une fixture dont les bits sont vérifiés distincts ; le témoin
+/// d'invariance reste ROUGE (`#[ignore]`) jusqu'au correctif amont.
+#[cfg(test)]
+mod c05_port {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use obrain_cognitive::activation::{spread, ActivationMap, ActivationSource, SpreadConfig};
+
+    use super::*;
+    use crate::neo4j::models::{ProjectNode, ProjectProfile};
+    use crate::neo4j::traits::{AnalyticsStore, NoteStore, ProjectStore};
+    use crate::notes::NoteType;
+    use crate::obrain::Creation;
+
+    /// La configuration du banc C05 (`c05-native-witness`, `recall::config`).
+    fn config() -> SpreadConfig {
+        SpreadConfig {
+            max_hops: 3,
+            min_propagated_energy: 0.01,
+            decay_factor: 0.6,
+            activation_threshold: 0.0,
+            max_activated_nodes: 0,
+            causal_boost: 1.0,
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Avis {
+        voisin: NodeId,
+        projet: Option<String>,
+        admis: bool,
+    }
+
+    /// Le poids d'une arête PO, validé : nombre fini dans `[0, 1]`.
+    fn poids_valide(a: &Arete) -> Result<f64> {
+        let w = a.poids()?;
+        if !w.is_finite() || !(0.0..=1.0).contains(&w) {
+            bail!(
+                "arête {SYNAPSE} {:?} → {:?} : `weight` {w} hors [0, 1]",
+                a.de,
+                a.vers
+            );
+        }
+        Ok(w)
+    }
+
+    /// Le helper PO, FAILLIBLE : les voisins admis de `n`, triés par UUID.
+    /// La portée est lue et journalisée avant toute lecture de poids.
+    fn voisins_admis(
+        db: &ObrainDB,
+        n: NodeId,
+        perimetre: &str,
+        journal: &mut Vec<Avis>,
+    ) -> Result<Vec<(NodeId, f64)>> {
+        let mut admis: Vec<(Uuid, NodeId, f64)> = Vec::new();
+        for a in aretes_de(db, n, Direction::Outgoing, SYNAPSE)? {
+            let autre = a.vers;
+            if autre == n {
+                continue;
+            }
+            let projet = projet_du_noeud(db, autre)?;
+            let ok = projet.as_deref() == Some(perimetre);
+            journal.push(Avis {
+                voisin: autre,
+                projet,
+                admis: ok,
+            });
+            if !ok {
+                continue;
+            }
+            admis.push((id_du_noeud(db, autre)?, autre, poids_valide(&a)?));
+        }
+        admis.sort_by_key(|(u, _, _)| *u);
+        Ok(admis.into_iter().map(|(_, n, w)| (n, w)).collect())
+    }
+
+    /// L'état d'UN rappel. `Mutex` et non `RefCell` : le trait impose
+    /// `Send + Sync`. Pas d'instantané préconstruit : il lirait le poids de
+    /// voisins que la portée refuse, et au-delà de ce que `spread` visite.
+    #[derive(Default)]
+    struct EtatRappel {
+        journal: Vec<Avis>,
+        erreur: Option<anyhow::Error>,
+        appels_apres_erreur: usize,
+    }
+
+    struct PortPo<'a> {
+        db: &'a ObrainDB,
+        perimetre: String,
+        etat: Mutex<EtatRappel>,
+    }
+
+    impl ActivationSource for PortPo<'_> {
+        fn neighbors(&self, n: NodeId) -> Vec<(NodeId, f64)> {
+            let mut e = self.etat.lock().unwrap_or_else(|p| p.into_inner());
+            if e.erreur.is_some() {
+                e.appels_apres_erreur += 1;
+                return Vec::new();
+            }
+            let EtatRappel {
+                journal, erreur, ..
+            } = &mut *e;
+            match voisins_admis(self.db, n, &self.perimetre, journal) {
+                Ok(v) => v,
+                Err(x) => {
+                    *erreur = Some(x);
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// LA porte de sortie : graine autorisée vérifiée AVANT `spread`, carte
+    /// refusée entière si une lecture a échoué pendant le parcours.
+    fn rappeler(
+        db: &ObrainDB,
+        graine: NodeId,
+        perimetre: &str,
+    ) -> Result<(ActivationMap, EtatRappel)> {
+        if genre_de(db, graine)? != Some(Genre::Note) {
+            bail!("graine {graine:?} refusée : pas une note");
+        }
+        match projet_du_noeud(db, graine)? {
+            Some(p) if p == perimetre => {}
+            autre => bail!("graine {graine:?} refusée : projet {autre:?} hors du périmètre"),
+        }
+        let port = PortPo {
+            db,
+            perimetre: perimetre.to_string(),
+            etat: Mutex::default(),
+        };
+        let carte = spread(&[(graine, 1.0)], &port, &config());
+        let mut etat = port.etat.into_inner().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = etat.erreur.take() {
+            let mut cles: Vec<NodeId> = carte.keys().copied().collect();
+            cles.sort_unstable();
+            return Err(e.context(format!(
+                "carte partielle de {} nœuds {cles:?} refusée ({} appels après l'erreur)",
+                carte.len(),
+                etat.appels_apres_erreur
+            )));
+        }
+        Ok((carte, etat))
+    }
+
+    fn projet(nom: &str) -> ProjectNode {
+        let id = Uuid::new_v4();
+        ProjectNode {
+            id,
+            name: nom.into(),
+            slug: format!("c05-{nom}-{id}"),
+            root_path: String::new(),
+            description: None,
+            created_at: Utc::now(),
+            last_synced: None,
+            analytics_computed_at: None,
+            last_co_change_computed_at: None,
+            default_note_energy: None,
+            scaffolding_override: None,
+            sharing_policy: None,
+            watch_enabled: false,
+            profile: ProjectProfile::Software,
+        }
+    }
+
+    fn note(p: Option<Uuid>, t: &str) -> Note {
+        Note::new(p, NoteType::Observation, t.into(), "c05".into())
+    }
+
+    /// Le NodeId d'une note, résolu par son UUID dans l'index de ce backend.
+    fn noeud(store: &ObrainGraphStore, id: Uuid) -> NodeId {
+        store
+            .lire(|_, etat| Ok(noeud_de_note(etat, id, "c05")?.expect("note indexée")))
+            .unwrap()
+    }
+
+    /// Réécrit le poids d'UN sens, par le point de passage unique.
+    async fn poser_poids(store: &ObrainGraphStore, de: Uuid, vers: Uuid, v: Value) {
+        let (a, b) = (noeud(store, de), noeud(store, vers));
+        let e = store
+            .lire(|db, _| Ok(entre(db, a, b, SYNAPSE)?[0].id))
+            .unwrap();
+        store
+            .ecrire(
+                || (),
+                move |(), w: &mut Ecriture<'_>| {
+                    w.poser_arete(e, "weight", v);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    struct Monde {
+        store: ObrainGraphStore,
+        alpha: Uuid,
+        graine: Uuid,
+        f1: Uuid,
+        f2: Uuid,
+        b1: Uuid,
+        globale: Uuid,
+    }
+
+    /// Deux projets, de vraies notes (UUID, `project_id`), les synapses posées
+    /// par l'adaptateur (`create_synapses`, les deux sens). `f1–b1` traverse
+    /// vers beta ; `f1–globale` vise une note sans projet.
+    async fn monde() -> Monde {
+        let store = ObrainGraphStore::open_temporary().unwrap();
+        let (pa, pb) = (projet("alpha"), projet("beta"));
+        store.create_project(&pa).await.unwrap();
+        store.create_project(&pb).await.unwrap();
+        let (graine, f1, f2) = (
+            note(Some(pa.id), "graine"),
+            note(Some(pa.id), "f1"),
+            note(Some(pa.id), "f2"),
+        );
+        let b1 = note(Some(pb.id), "pont b1");
+        let globale = note(None, "globale");
+        for n in [&graine, &f1, &f2, &b1, &globale] {
+            store.create_note(n).await.unwrap();
+        }
+        store
+            .create_synapses(graine.id, &[(f1.id, 0.9), (f2.id, 0.8)])
+            .await
+            .unwrap();
+        store
+            .create_synapses(f1.id, &[(b1.id, 0.95), (globale.id, 0.7)])
+            .await
+            .unwrap();
+        Monde {
+            store,
+            alpha: pa.id,
+            graine: graine.id,
+            f1: f1.id,
+            f2: f2.id,
+            b1: b1.id,
+            globale: globale.id,
+        }
+    }
+
+    // ---- le helper faillible --------------------------------------------
+
+    #[tokio::test]
+    async fn le_poids_rendu_est_la_propriete_weight_exacte() {
+        let m = monde().await;
+        let (g, f1, f2) = (
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.f2),
+        );
+        let v = m
+            .store
+            .lire(|db, _| voisins_admis(db, g, &m.alpha.to_string(), &mut Vec::new()))
+            .unwrap();
+        let mut attendu = vec![(m.f1, f1, 0.9), (m.f2, f2, 0.8)];
+        attendu.sort_by_key(|(u, _, _)| *u);
+        assert_eq!(
+            v,
+            attendu
+                .into_iter()
+                .map(|(_, n, w)| (n, w))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn le_projet_est_filtre_avant_de_produire_un_voisin() {
+        let m = monde().await;
+        let (f1, g, b1, gl) = (
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.b1),
+            noeud(&m.store, m.globale),
+        );
+        let (v, journal, sortantes) = m
+            .store
+            .lire(|db, _| {
+                let sortantes: Vec<NodeId> = aretes_de(db, f1, Direction::Outgoing, SYNAPSE)?
+                    .iter()
+                    .map(|a| a.vers)
+                    .collect();
+                let mut journal = Vec::new();
+                let v = voisins_admis(db, f1, &m.alpha.to_string(), &mut journal)?;
+                Ok((v, journal, sortantes))
+            })
+            .unwrap();
+        assert!(
+            sortantes.contains(&b1) && sortantes.contains(&gl),
+            "{sortantes:?}"
+        );
+        assert_eq!(v, vec![(g, 0.9)], "seule la graine alpha est produite");
+        let avis = |n: NodeId| journal.iter().find(|a| a.voisin == n).cloned();
+        assert_eq!(
+            avis(b1).map(|a| (a.projet.is_some(), a.admis)),
+            Some((true, false))
+        );
+        assert_eq!(avis(gl).map(|a| (a.projet, a.admis)), Some((None, false)));
+    }
+
+    #[tokio::test]
+    async fn un_voisin_par_paire_malgre_les_deux_sens_ecrits() {
+        let m = monde().await;
+        let (g, f1) = (noeud(&m.store, m.graine), noeud(&m.store, m.f1));
+        let (sortant, entrant) = m
+            .store
+            .lire(|db, _| {
+                Ok((
+                    entre(db, g, f1, SYNAPSE)?.len(),
+                    entre(db, f1, g, SYNAPSE)?.len(),
+                ))
+            })
+            .unwrap();
+        assert_eq!((sortant, entrant), (1, 1));
+        let v = m
+            .store
+            .lire(|db, _| voisins_admis(db, g, &m.alpha.to_string(), &mut Vec::new()))
+            .unwrap();
+        assert_eq!(v.iter().filter(|(n, _)| *n == f1).count(), 1);
+        // Poids DIFFÉRENTS dans les deux sens : chaque sens rend le sien, sans
+        // moyenne ni choix (le port ne lit que le sens sortant).
+        poser_poids(&m.store, m.f1, m.graine, Value::Float64(0.5)).await;
+        let (de_g, de_f1) = m
+            .store
+            .lire(|db, _| {
+                let p = m.alpha.to_string();
+                Ok((
+                    voisins_admis(db, g, &p, &mut Vec::new())?,
+                    voisins_admis(db, f1, &p, &mut Vec::new())?,
+                ))
+            })
+            .unwrap();
+        let poids =
+            |v: &[(NodeId, f64)], n: NodeId| v.iter().find(|(x, _)| *x == n).map(|(_, w)| *w);
+        assert_eq!(poids(&de_g, f1), Some(0.9), "graine → f1");
+        assert_eq!(poids(&de_f1, g), Some(0.5), "f1 → graine");
+    }
+
+    /// `aretes_de` lit la propriété d'une arête hors périmètre ; la validation du
+    /// poids et la propagation viennent après la portée, et ne la voient jamais.
+    #[tokio::test]
+    async fn le_poids_hors_perimetre_est_hydrate_mais_jamais_valide() {
+        let m = monde().await;
+        poser_poids(&m.store, m.f1, m.b1, Value::from("illisible")).await;
+        let (f1, g, b1) = (
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.b1),
+        );
+        let v = m
+            .store
+            .lire(|db, _| {
+                let brutes = aretes_de(db, f1, Direction::Outgoing, SYNAPSE)?;
+                let pont = brutes
+                    .iter()
+                    .find(|a| a.vers == b1)
+                    .expect("arête du pont hydratée par aretes_de");
+                assert!(pont.poids().is_err(), "la propriété illisible a été lue");
+                voisins_admis(db, f1, &m.alpha.to_string(), &mut Vec::new())
+            })
+            .unwrap();
+        assert_eq!(v, vec![(g, 0.9)], "le pont n'est ni validé ni rendu");
+    }
+
+    #[test]
+    fn un_poids_absent_non_numerique_ou_hors_borne_refuse() {
+        let arete = |w: Option<Value>| Arete {
+            id: EdgeId(1),
+            de: NodeId(1),
+            vers: NodeId(2),
+            p: w.into_iter().map(|v| ("weight".to_string(), v)).collect(),
+        };
+        assert_eq!(poids_valide(&arete(Some(Value::from(0.7)))).unwrap(), 0.7);
+        for refus in [
+            None,
+            Some(Value::from("0.7")),
+            Some(Value::from(f64::NAN)),
+            Some(Value::from(1.5)),
+            Some(Value::from(-0.1)),
+        ] {
+            assert!(
+                poids_valide(&arete(refus.clone())).is_err(),
+                "{refus:?} accepté"
+            );
+        }
+    }
+
+    // ---- le vrai spread -----------------------------------------------------
+
+    /// Trajet prouvé sur une fixture SANS collision de bit, vérifiée avant :
+    /// si les NodeId alloués collisionnent, le test le dit au lieu de changer
+    /// l'attendu. Énergies calculées à la main avec les poids f64 DIRECTIONNELS
+    /// (q16 donnerait f1 = 0,540004… : écart ≥ 4e-6, très au-dessus de 1e-12).
+    #[tokio::test]
+    async fn spread_reel_sur_fixture_sans_collision() {
+        let m = monde().await;
+        let (g, f1, f2, b1, gl) = (
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.f2),
+            noeud(&m.store, m.b1),
+            noeud(&m.store, m.globale),
+        );
+        // Les (nœud, saut) que spread marque ici : graine/0, f1/1, f2/1, graine/2.
+        let bits: Vec<u64> = [(g, 0u64), (f1, 1), (f2, 1), (g, 2)]
+            .iter()
+            .map(|(n, h)| n.0 + h * 3)
+            .collect();
+        let mut uniques = bits.clone();
+        uniques.sort_unstable();
+        uniques.dedup();
+        assert_eq!(
+            uniques.len(),
+            bits.len(),
+            "fixture en collision de bit {bits:?} : ce trajet ne prouverait rien (défaut amont)"
+        );
+
+        let (carte, etat) = m
+            .store
+            .lire(|db, _| rappeler(db, g, &m.alpha.to_string()))
+            .unwrap();
+        let mut cles: Vec<NodeId> = carte.keys().copied().collect();
+        cles.sort_unstable();
+        let mut attendu = vec![g, f1, f2];
+        attendu.sort_unstable();
+        assert_eq!(
+            cles, attendu,
+            "b1 et la note globale ne doivent jamais entrer"
+        );
+        assert!(!carte.contains_key(&b1) && !carte.contains_key(&gl));
+        let (e_f1, e_f2) = (0.9 * 0.6, 0.8 * 0.6);
+        // La file suit le tri par UUID : le PREMIER de f1/f2 réempile la graine au
+        // saut 2 ; l'autre n'ajoute que son énergie (bit graine/2 déjà marqué).
+        let retour = if m.f1 < m.f2 {
+            e_f1 * 0.9 * 0.6
+        } else {
+            e_f2 * 0.8 * 0.6
+        };
+        let attendu_g = 1.0 + e_f1 * 0.9 * 0.6 + e_f2 * 0.8 * 0.6;
+        for (n, e) in [
+            (g, attendu_g),
+            (f1, e_f1 + retour * 0.9 * 0.6),
+            (f2, e_f2 + retour * 0.8 * 0.6),
+        ] {
+            assert!(
+                (carte[&n] - e).abs() < 1e-12,
+                "{n:?} : {} vs {e}",
+                carte[&n]
+            );
+        }
+        assert!(etat.journal.iter().any(|a| a.voisin == b1 && !a.admis));
+        assert!(etat
+            .journal
+            .iter()
+            .any(|a| a.voisin == gl && a.projet.is_none() && !a.admis));
+    }
+
+    #[tokio::test]
+    async fn une_graine_hors_perimetre_est_refusee_avant_spread() {
+        let m = monde().await;
+        let alpha = m.alpha.to_string();
+        for graine in [m.b1, m.globale] {
+            let n = noeud(&m.store, graine);
+            let err = m
+                .store
+                .lire(|db, _| rappeler(db, n, &alpha))
+                .err()
+                .expect("graine hors périmètre acceptée");
+            assert!(err.to_string().contains("graine"), "{err:#}");
+        }
+    }
+
+    /// Une lecture invalide AU MILIEU du parcours, sur une chaîne
+    /// graine → f1 → f2 → f3 dont l'arête f2 → f3 est illisible. À l'erreur,
+    /// la carte tient EXACTEMENT les trois nœuds {graine, f1, f2} (f3 n'est
+    /// jamais atteint) : elle est refusée entière, ses trois clés nommées. Une
+    /// carte « non vide » (la graine seule) ne suffirait pas à le prouver.
+    #[tokio::test]
+    async fn une_erreur_en_cours_de_parcours_refuse_la_carte_partielle() {
+        let store = ObrainGraphStore::open_temporary().unwrap();
+        let pa = projet("alpha");
+        store.create_project(&pa).await.unwrap();
+        let (graine, f1, f2, f3) = (
+            note(Some(pa.id), "graine"),
+            note(Some(pa.id), "f1"),
+            note(Some(pa.id), "f2"),
+            note(Some(pa.id), "f3"),
+        );
+        for n in [&graine, &f1, &f2, &f3] {
+            store.create_note(n).await.unwrap();
+        }
+        store
+            .create_synapses(graine.id, &[(f1.id, 0.9)])
+            .await
+            .unwrap();
+        store.create_synapses(f1.id, &[(f2.id, 0.8)]).await.unwrap();
+        store.create_synapses(f2.id, &[(f3.id, 0.7)]).await.unwrap();
+        poser_poids(&store, f2.id, f3.id, Value::from("illisible")).await;
+        let (g, n1, n2) = (
+            noeud(&store, graine.id),
+            noeud(&store, f1.id),
+            noeud(&store, f2.id),
+        );
+        // Les (nœud, saut) marqués avant l'erreur : graine/0, f1/1, graine/2,
+        // f2/2, f1/3. Une collision de bit rendrait le décompte sans valeur.
+        let bits: Vec<u64> = [(g, 0u64), (n1, 1), (g, 2), (n2, 2), (n1, 3)]
+            .iter()
+            .map(|(n, h)| n.0 + h * 3)
+            .collect();
+        let mut uniques = bits.clone();
+        uniques.sort_unstable();
+        uniques.dedup();
+        assert_eq!(
+            uniques.len(),
+            bits.len(),
+            "fixture en collision de bit {bits:?} : ce trajet ne prouverait rien (défaut amont)"
+        );
+
+        let err = store
+            .lire(|db, _| rappeler(db, g, &pa.id.to_string()))
+            .err()
+            .expect("carte partielle acceptée");
+        let texte = format!("{err:#}");
+        let mut attendu = vec![g, n1, n2];
+        attendu.sort_unstable();
+        assert!(
+            texte.contains(&format!("carte partielle de 3 nœuds {attendu:?} refusée")),
+            "trois nœuds exacts attendus : {texte}"
+        );
+        assert!(texte.contains("n'est pas un nombre"), "{texte}");
+        // Après l'erreur, au plus l'expansion de la graine réempilée au saut 2
+        // (selon l'ordre des UUID) : jamais d'autre lecture.
+        assert!(
+            texte.contains("(0 appels après") || texte.contains("(1 appels après"),
+            "{texte}"
+        );
+    }
+
+    /// ROUGE attendu au pin, même collision qu'au banc C05 (`collision_visite`,
+    /// ca3e1f192), par le vrai `spread` lié à PO. Ne pas l'« arranger » :
+    /// il passe au vert avec le correctif amont, pas avant.
+    #[test]
+    #[ignore = "défaut amont obrain mark_visited (id + hop·max_hop) : rouge au pin 345d5ea7"]
+    fn invariance_amont_du_parcours_a_l_ordre_des_ids() {
+        struct Chaine(Vec<(u64, u64)>);
+        impl ActivationSource for Chaine {
+            fn neighbors(&self, n: NodeId) -> Vec<(NodeId, f64)> {
+                self.0
+                    .iter()
+                    .filter(|(a, _)| *a == n.0)
+                    .map(|(_, b)| (NodeId(*b), 1.0))
+                    .collect()
+            }
+        }
+        let atteint = |a: u64, b: u64| {
+            spread(
+                &[(NodeId(7), 1.0)],
+                &Chaine(vec![(7, a), (a, b), (b, 100)]),
+                &config(),
+            )
+            .contains_key(&NodeId(100))
+        };
+        assert!(atteint(6, 30), "témoin sans collision");
+        assert!(
+            atteint(6, 3),
+            "b=3 au saut 2 masqué par a=6 au saut 1 (bit 9)"
+        );
+    }
+
+    // ---- l'essai de conversion, sur copie jetable, sans écriture -------------
+
+    #[derive(Debug, Default, PartialEq)]
+    struct Essai {
+        /// (uuid min, uuid max, poids f64 commun, q16).
+        candidates: Vec<(Uuid, Uuid, f64, u16)>,
+        asymetrie: usize,
+        perimetre: usize,
+        invalides: usize,
+    }
+
+    /// La règle mesurée au banc : f32, produit en f32, arrondi demi hors zéro.
+    fn q16(w: f64) -> u16 {
+        f64::from((w as f32) * 65535.0_f32).round() as u16
+    }
+
+    /// Classe les paires `SYNAPSE` touchant `noeuds` (qui doit être TOUTES les
+    /// notes de la base : un bout absent ferait voir une paire à un seul sens).
+    fn classer(db: &ObrainDB, noeuds: &[NodeId], perimetre: &str) -> Result<Essai> {
+        let mut paires: BTreeMap<(u64, u64), (Vec<Arete>, Vec<Arete>)> = BTreeMap::new();
+        for &n in noeuds {
+            for a in aretes_de(db, n, Direction::Outgoing, SYNAPSE)? {
+                if a.vers == a.de {
+                    continue;
+                }
+                let cle = (a.de.0.min(a.vers.0), a.de.0.max(a.vers.0));
+                let cote = paires.entry(cle).or_default();
+                if a.de.0 == cle.0 {
+                    cote.0.push(a);
+                } else {
+                    cote.1.push(a);
+                }
+            }
+        }
+        let mut essai = Essai::default();
+        for ((x, y), (ab, ba)) in paires {
+            let (x, y) = (NodeId(x), NodeId(y));
+            // Périmètre d'abord : aucun poids d'une paire refusée n'est lu.
+            let dedans = |n| projet_du_noeud(db, n).map(|p| p.as_deref() == Some(perimetre));
+            if !(dedans(x)? && dedans(y)?) {
+                essai.perimetre += 1;
+                continue;
+            }
+            if ab.len() > 1 || ba.len() > 1 {
+                essai.invalides += 1; // arêtes parallèles : aucune n'est choisie
+                continue;
+            }
+            let (Some(a), Some(b)) = (ab.first(), ba.first()) else {
+                essai.asymetrie += 1; // un seul sens
+                continue;
+            };
+            let (Ok(wa), Ok(wb)) = (poids_valide(a), poids_valide(b)) else {
+                essai.invalides += 1;
+                continue;
+            };
+            if wa.to_bits() != wb.to_bits() {
+                essai.asymetrie += 1; // deux poids directionnels distincts
+                continue;
+            }
+            let (ux, uy) = (id_du_noeud(db, x)?, id_du_noeud(db, y)?);
+            let (u1, u2) = if ux < uy { (ux, uy) } else { (uy, ux) };
+            essai.candidates.push((u1, u2, wa, q16(wa)));
+        }
+        essai.candidates.sort_by_key(|(a, b, _, _)| (*a, *b));
+        Ok(essai)
+    }
+
+    async fn ouvrir(chemin: &Path) -> ObrainGraphStore {
+        let chemin = chemin.to_path_buf();
+        tokio::task::spawn_blocking(move || ObrainGraphStore::open(chemin, Creation::Permise))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn copier(de: &Path, vers: &Path) {
+        std::fs::create_dir_all(vers).unwrap();
+        for e in std::fs::read_dir(de).unwrap() {
+            let e = e.unwrap();
+            let cible = vers.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copier(&e.path(), &cible);
+            } else {
+                std::fs::copy(e.path(), &cible).unwrap();
+            }
+        }
+    }
+
+    /// Chaque arête SYNAPSE des notes, (de, vers, valeur brute de `weight`).
+    fn poids_bruts(store: &ObrainGraphStore, notes: &[Uuid]) -> Vec<(Uuid, Uuid, Option<Value>)> {
+        let mut v = Vec::new();
+        for &u in notes {
+            let n = noeud(store, u);
+            for a in store
+                .lire(|db, _| aretes_de(db, n, Direction::Outgoing, SYNAPSE))
+                .unwrap()
+            {
+                let vers = store.lire(|db, _| id_du_noeud(db, a.vers)).unwrap();
+                v.push((u, vers, a.get("weight").cloned()));
+            }
+        }
+        v.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        v
+    }
+
+    #[tokio::test]
+    async fn essai_sur_copie_classe_les_paires_sans_rien_ecrire() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, copie) = (dir.path().join("source"), dir.path().join("copie"));
+        let (pa, pb) = (projet("alpha"), projet("beta"));
+        let (g, f1, f2, f3) = (
+            note(Some(pa.id), "g"),
+            note(Some(pa.id), "f1"),
+            note(Some(pa.id), "f2"),
+            note(Some(pa.id), "f3"),
+        );
+        let (b1, gl) = (note(Some(pb.id), "b1"), note(None, "globale"));
+        let notes = [g.id, f1.id, f2.id, f3.id, b1.id, gl.id];
+        {
+            let s = ouvrir(&source).await;
+            s.create_project(&pa).await.unwrap();
+            s.create_project(&pb).await.unwrap();
+            for n in [&g, &f1, &f2, &f3, &b1, &gl] {
+                s.create_note(n).await.unwrap();
+            }
+            // 2 candidates, 2 hors périmètre, 1 asymétrique, 1 invalide.
+            s.create_synapses(g.id, &[(f1.id, 0.9), (f2.id, 0.8), (f3.id, 0.5)])
+                .await
+                .unwrap();
+            s.create_synapses(f1.id, &[(b1.id, 0.95), (gl.id, 0.7)])
+                .await
+                .unwrap();
+            s.create_synapses(f2.id, &[(f3.id, 0.6)]).await.unwrap();
+            poser_poids(&s, f3.id, f2.id, Value::from(0.65)).await;
+            poser_poids(&s, g.id, f3.id, Value::from("illisible")).await;
+            s.close().await.unwrap();
+        }
+        let avant = {
+            let s = ouvrir(&source).await;
+            let p = poids_bruts(&s, &notes);
+            s.close().await.unwrap();
+            p
+        };
+        copier(&source, &copie);
+
+        let mut essais = Vec::new();
+        for _ in 0..2 {
+            // Rejeu : fermer, rouvrir la COPIE, reclasser.
+            let s = ouvrir(&copie).await;
+            let ids: Vec<NodeId> = notes.iter().map(|u| noeud(&s, *u)).collect();
+            essais.push(
+                s.lire(|db, _| classer(db, &ids, &pa.id.to_string()))
+                    .unwrap(),
+            );
+            s.close().await.unwrap();
+        }
+        assert_eq!(
+            essais[0], essais[1],
+            "rejeu non idempotent après réouverture"
+        );
+        let e = &essais[0];
+        let paire = |a: Uuid, b: Uuid| if a < b { (a, b) } else { (b, a) };
+        let mut attendu = vec![
+            (paire(g.id, f1.id), 0.9, 58982u16),
+            (paire(g.id, f2.id), 0.8, 52428u16),
+        ];
+        attendu.sort_by_key(|(p, _, _)| *p);
+        assert_eq!(
+            e.candidates,
+            attendu
+                .into_iter()
+                .map(|((a, b), w, q)| (a, b, w, q))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!((e.perimetre, e.asymetrie, e.invalides), (2, 1, 1), "{e:?}");
+
+        // Les f64 d'origine, source ET copie, sont intacts : l'essai n'écrit rien.
+        for base in [&source, &copie] {
+            let s = ouvrir(base).await;
+            assert_eq!(poids_bruts(&s, &notes), avant, "{base:?} modifiée");
+            s.close().await.unwrap();
+        }
+    }
+}
