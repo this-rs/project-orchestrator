@@ -3943,47 +3943,59 @@ impl AgentRuntime {
         Ok(handle)
     }
 
-    /// Closes a session: tells the provider, announces `session_closed` (A45),
-    /// forgets it.
+    /// Closes a session and announces that it closed.
     pub async fn close(&self, session_id: &str) -> Result<()> {
-        self.close_inner(session_id, true, "closed").await
+        self.close_with_reason(session_id, "closed").await
     }
 
-    /// [`Self::close`] with the reason the clients are told (`process_died` for a provider whose
-    /// process is gone).
+    /// Closes a session and announces the given reason.
     pub async fn close_with_reason(&self, session_id: &str, reason: &str) -> Result<()> {
         self.close_inner(session_id, true, reason).await
     }
 
-    /// [`Self::close`] without announcing `session_closed`: an in-place provider switch, whose
-    /// same thread must see only `provider_switched`, never `session_closed`.
+    /// An in-place provider switch announces only `provider_switched`.
     pub async fn close_for_switch(&self, session_id: &str) -> Result<()> {
         self.close_inner(session_id, false, "closed").await
     }
 
     async fn close_inner(&self, session_id: &str, announce: bool, reason: &str) -> Result<()> {
-        // The engines this session was launched with are gone with it: a later question about a
-        // search must not name an origin nothing runs (`nexus_tools::remember_search_origins`).
-        super::provider::nexus_tools::forget_search_origins(session_id);
         let handle = self
-            .sessions
-            .write()
+            .get(session_id)
             .await
-            .remove(session_id)
-            .ok_or_else(|| anyhow!("Session {} not found or inactive", session_id))?;
+            .ok_or_else(|| super::manager::SessionNotActive(session_id.to_owned()))?;
+        self.detach_for_close(&handle).await?;
+        Self::finish_close(&handle, announce, reason).await;
+        Ok(())
+    }
+
+    /// Removes exactly the handle observed by the caller.
+    pub(crate) async fn detach_for_close(&self, handle: &Arc<AgentSessionHandle>) -> Result<()> {
+        let session_id = &handle.session_id;
+        let mut sessions = self.sessions.write().await;
+        if !sessions
+            .get(session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, handle))
+        {
+            return Err(super::manager::SessionNotActive(session_id.clone()).into());
+        }
         handle.closed.cancel();
+        super::provider::nexus_tools::forget_search_origins(session_id);
+        sessions.remove(session_id);
+        Ok(())
+    }
+
+    pub(crate) async fn finish_close(handle: &AgentSessionHandle, announce: bool, reason: &str) {
         // Last chance for a token the provider named outside any turn end.
         handle.sync_resume_token().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), handle.session.close()).await;
         if announce {
             handle
                 .emit(ChatEvent::SessionClosed {
-                    session_id: session_id.to_string(),
+                    session_id: handle.session_id.clone(),
                     reason: Some(reason.to_string()),
                 })
                 .await;
         }
-        Ok(())
     }
 }
 
@@ -9243,8 +9255,13 @@ mod provider_dead_tests {
             .close_with_reason("s", crate::episodes::models::close_reason::PROCESS_DIED)
             .await
             .expect("the harvested session is closed");
-        assert!(!runtime.owns("s").await, "the handle left the live table");
-
+        let resumed = adopting(&runtime, &provider).await;
+        let error = runtime
+            .detach_for_close(&handle)
+            .await
+            .expect_err("a stale close cannot take the resumed handle");
+        assert!(error.is::<super::super::manager::SessionNotActive>());
+        assert!(Arc::ptr_eq(&resumed, &runtime.get("s").await.unwrap()));
         // The turn's watchdog fires on the turn that session was holding.
         assert!(
             !handle.abandon_turn(generation).await,

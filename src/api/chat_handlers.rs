@@ -817,16 +817,31 @@ pub async fn close_session(
             "reason": "no live chat manager",
         })));
     };
-    chat_manager
-        .close_session(&session_id.to_string())
-        .await
-        .map_err(AppError::Internal)?;
-    // The node survives but its live state changed: tell the UI to refresh.
-    state.event_bus.emit(CrudEvent::new(
-        EntityType::ChatSession,
-        CrudAction::Updated,
-        session_id.to_string(),
-    ));
+    match chat_manager.close_session(&session_id.to_string()).await {
+        Ok(()) => {
+            // The node survives but its live state changed: tell the UI to refresh.
+            state.event_bus.emit(CrudEvent::new(
+                EntityType::ChatSession,
+                CrudAction::Updated,
+                session_id.to_string(),
+            ));
+        }
+        Err(error) if error.is::<crate::chat::manager::SessionNotActive>() => {
+            if state
+                .orchestrator
+                .neo4j_arc()
+                .get_chat_session(session_id)
+                .await
+                .map_err(AppError::Internal)?
+                .is_none()
+            {
+                return Err(AppError::NotFound(format!(
+                    "Session {session_id} not found"
+                )));
+            }
+        }
+        Err(error) => return Err(AppError::Internal(error)),
+    };
     Ok(Json(serde_json::json!({ "closed": true })))
 }
 
@@ -4639,14 +4654,15 @@ mod tests {
             "the session is live"
         );
 
-        let (status, body) = call(
-            &h.app,
-            auth_post(&format!("/api/chat/sessions/{sid}/close"), "{}"),
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["closed"], true);
+        let endpoint = format!("/api/chat/sessions/{sid}/close");
+        let (first, second) = tokio::join!(
+            call(&h.app, auth_post(&endpoint, "{}")),
+            call(&h.app, auth_post(&endpoint, "{}"))
+        );
+        for (status, body) in [first, second] {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["closed"], true);
+        }
         assert_eq!(
             h.manager.active_session_count().await,
             0,
@@ -4656,6 +4672,32 @@ mod tests {
             h.graph.get_chat_session(sid).await.unwrap().is_some(),
             "the node and its transcript survive: a later message resumes it"
         );
+    }
+
+    #[tokio::test]
+    async fn close_repeatedly_succeeds_for_a_persisted_inactive_session() {
+        let h = action_harness(None).await;
+        let sid = seed_session(&h).await;
+        let endpoint = format!("/api/chat/sessions/{sid}/close");
+
+        for _ in 0..2 {
+            let (status, body) = call(&h.app, auth_post(&endpoint, "{}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["closed"], true);
+        }
+        assert!(h.graph.get_chat_session(sid).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn close_returns_not_found_for_an_unknown_session() {
+        let h = action_harness(None).await;
+        let sid = Uuid::new_v4();
+        let (status, _) = call(
+            &h.app,
+            auth_post(&format!("/api/chat/sessions/{sid}/close"), "{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     // ====================================================================
