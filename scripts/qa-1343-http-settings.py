@@ -195,12 +195,20 @@ class Settings:
 
     def replace_text(self, node, text):
         component = node.get_component_iface()
-        if not component or not component.grab_focus():
+        if not component:
             raise RuntimeError(f"Could not focus the field for {text}")
+        point = component.get_extents(self.atspi.CoordType.SCREEN)
+        if point.width <= 0 or point.height <= 0:
+            raise RuntimeError("The target entry has no visible bounds")
+        subprocess.run(["xdotool", "mousemove", str(point.x + point.width // 2),
+                        str(point.y + point.height // 2), "click", "1"], check=True, timeout=4)
         # Actual X11 key events also go through React's controlled input handler.
         subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True, timeout=4)
         subprocess.run(["xdotool", "type", "--clearmodifiers", "--", text],
                        check=True, timeout=4)
+        readable = node.get_text_iface()
+        if readable is not None:
+            wait_for("the text typed into the app", lambda: self.atspi.Text.get_text(readable, 0, -1) == text)
 
     def field(self, label, *, multiline=False, placeholder=None, within=None):
         def matches(node):
