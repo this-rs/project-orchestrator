@@ -1331,7 +1331,10 @@ impl AgentSessionHandle {
                 // stamp on another event type is not a provenance (`AttributedChatEvent`
                 // refuses it): that line is stored as before. A failed attributed write is
                 // NOT retried unattributed — that could store the line twice; it fails like
-                // any store write, with a warning.
+                // any store write, with a warning, and then the line AND its provenance are
+                // LOST: nothing waits for this write before the turn's effects. Waiting for
+                // it before any effect belongs to T4's explicit admission path; the
+                // historical ACK (`routed`, `turn_id`) and the live event are unchanged here.
                 let attributed = stamp.attribution.and_then(|a| {
                     crate::chat::provenance::AttributedChatEvent::new(
                         record.clone(),
