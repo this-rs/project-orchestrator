@@ -13,7 +13,7 @@ version = 1
 [repo.this]
 path = "this-rs/this"
 url  = "https://github.com/this-rs/this.git"
-rev  = "99e58ed47b8a08a88a678f59fad943a63f6a86ff"
+rev  = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 
 # Same sha as the `obrain-engine` / `obrain-common` git dependencies of Cargo.toml (feature
 # `obrain-backend`): the build fetches that rev, and the sibling checkout read alongside is
