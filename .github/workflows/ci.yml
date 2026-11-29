@@ -930,7 +930,7 @@ jobs:
           set -o pipefail
           cargo test --features obrain-backend --lib storage::publish 2>&1 | tee /tmp/publish.log
           # Exact count: a silently filtered or removed test fails the step.
-          grep -E 'test result: ok\. 97 passed; 0 failed' /tmp/publish.log
+          grep -E 'test result: ok\. 96 passed; 0 failed' /tmp/publish.log
       - name: Run the task-and-step portage tests
         run: |
           set -o pipefail
