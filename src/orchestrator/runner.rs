@@ -9605,6 +9605,54 @@ mod tests {
         assert_eq!(paths.len(), 2, "one node per file: {paths:?}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn unchanged_file_retries_after_its_first_symbol_write_failed() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("reprise.rs");
+        std::fs::write(&file, "pub fn temoin_reprise() {}\n").unwrap();
+        let path = file.to_str().unwrap();
+
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-symboles");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+        graph
+            .fail_next_function_upsert
+            .store(true, Ordering::SeqCst);
+
+        let error = orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("première écriture de Function interrompue"));
+        assert!(graph.functions.read().await.is_empty());
+        assert!(
+            search.code_documents.read().await.is_empty(),
+            "la génération incomplète ne doit pas être publiée dans la recherche"
+        );
+
+        // Diagnostic du rouge actuel, sans imposer de garder le File après le refus.
+        let hash = graph.files.read().await.get(path).map(|f| f.hash.clone());
+        let retried = orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert!(
+            retried,
+            "le fichier inchangé doit être reparsé après la panne du symbole (hash resté : {hash:?})"
+        );
+        let functions = graph.functions.read().await;
+        assert_eq!(functions.len(), 1);
+        assert!(functions.values().any(|f| f.name == "temoin_reprise"));
+        let documents = search.code_documents.read().await;
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].path, path);
+    }
+
     /// A relative path is anchored on the working directory, then cleaned.
     #[test]
     fn normalize_path_anchors_a_relative_path_on_the_working_directory() {
