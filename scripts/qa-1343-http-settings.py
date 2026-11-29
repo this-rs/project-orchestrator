@@ -110,9 +110,9 @@ class Settings:
     def __init__(self, atspi, glib, pid):
         self.atspi, self.glib, self.pid = atspi, glib, pid
 
-    def find(self, predicate):
+    def find(self, predicate, within=None):
         try:
-            root = app_accessible(self.atspi, self.pid)
+            root = within() if within is not None else app_accessible(self.atspi, self.pid)
             if root is None:
                 return None
             return next((node for node in tree(root) if predicate(node)), None)
@@ -123,7 +123,7 @@ class Settings:
     def has_state(self, node, state):
         return node.get_state_set().contains(state)
 
-    def widget(self, label, *, action=False, prefix=False, role=None):
+    def widget(self, label, *, action=False, prefix=False, role=None, within=None):
         def matches(node):
             name = (node.get_name() or node.get_description() or "").strip()
             if not (name.startswith(label) if prefix else name == label):
@@ -134,11 +134,11 @@ class Settings:
                 return self.has_state(node, self.atspi.StateType.VISIBLE) and self.has_state(
                     node, self.atspi.StateType.SENSITIVE) and bool(node.get_action_iface())
             return True
-        return self.find(matches)
+        return self.find(matches, within)
 
-    def press(self, label, *, prefix=False, role=None, pointer=False):
+    def press(self, label, *, prefix=False, role=None, pointer=False, within=None):
         try:
-            node = wait_for(label, lambda: self.widget(label, action=True, prefix=prefix, role=role))
+            node = wait_for(label, lambda: self.widget(label, action=True, prefix=prefix, role=role, within=within))
         except RuntimeError:
             self.report_visible_controls()
             raise
@@ -202,9 +202,9 @@ class Settings:
         subprocess.run(["xdotool", "type", "--clearmodifiers", "--", text],
                        check=True, timeout=4)
 
-    def field(self, label, *, multiline=False, placeholder=None):
+    def field(self, label, *, multiline=False, placeholder=None, within=None):
         def matches(node):
-            if not node.get_editable_text_iface() or not self.has_state(node, self.atspi.StateType.SENSITIVE):
+            if node.get_role_name() not in {"entry", "text"} and not node.get_editable_text_iface():
                 return False
             names = {(node.get_name() or "").strip(), (node.get_description() or "").strip()}
             attributes = node.get_attributes() or {}
@@ -212,11 +212,18 @@ class Settings:
             if label in names or (placeholder and placeholder in names):
                 return True
             return multiline and self.has_state(node, self.atspi.StateType.MULTI_LINE)
-        return self.find(matches)
+        return self.find(matches, within)
+
+    def http_controls(self):
+        return self.find(lambda node: node.get_role_name() == "landmark" and node.get_name() == "HTTP server")
+
+    def save_http(self):
+        self.press("Save", pointer=True, within=self.http_controls)
 
     def set_address(self, address):
         try:
-            field = wait_for("Listening address", lambda: self.field("Listening address", placeholder="127.0.0.1"))
+            field = wait_for("Listening address", lambda: self.field(
+                "Listening address", placeholder="127.0.0.1", within=self.http_controls))
         except RuntimeError:
             self.report_visible_controls()
             raise
@@ -382,21 +389,21 @@ def main():
     settings.toggle(True)
     settings.set_address("127.0.0.999")
     settings.status("Enter a valid IPv4 or IPv6 address.")
-    if settings.widget("Save", action=True):
+    if settings.widget("Save", action=True, within=settings.http_controls):
         raise RuntimeError("Settings allowed the invalid address to be saved")
     listeners(set())
     print("Invalid address: validation error, Save unavailable and no TCP listener", flush=True)
     for address in addresses:
         settings.toggle(True)
         settings.set_address(address)
-        settings.press("Save")
+        settings.save_http()
         display = f"[{address}]" if ":" in address else address
         settings.status(f"Listening on {display}:{args.port}.")
         listeners({(address, args.port)})
         check_http(address, args.port, args.expected_sha)
         print(f"ON: real health answered on {display}:{args.port} with the same PID", flush=True)
         settings.toggle(False)
-        settings.press("Save")
+        settings.save_http()
         settings.status(OFF_STATUS)
         listeners(set())
         print("OFF again: same PID and no listener", flush=True)
@@ -411,7 +418,7 @@ def main():
         blocker.listen(1)
         settings.toggle(True)
         settings.set_address(address)
-        settings.press("Save")
+        settings.save_http()
         settings.status("Could not listen:", prefix=True)
         listeners(set())
         print("Bind conflict: Settings showed the error with no app listener", flush=True)
@@ -422,7 +429,7 @@ def main():
             listeners(set())
             settings.open(args.account, args.settings_open)
         settings.toggle(False)
-        settings.press("Save")
+        settings.save_http()
         settings.status(OFF_STATUS)
         listeners(set())
         print("Bind conflict: Settings IPC recovered while the blocker stayed active", flush=True)
