@@ -26,6 +26,10 @@ if [[ ${2:-} == ui ]]; then
   done
   openbox > "$RUNNER_TEMP/po1343-oidc-openbox.log" 2>&1 &
   /usr/bin/python3 "$script_dir/check_oidc_browser.py" "$fixture" "$binary" prepare
+  gio mime x-scheme-handler/holdings.ffs.project-orchestrator
+  dbus-monitor --session --profile "type='method_call',interface='org.SingleInstance.DBus',member='ExecuteCallback'" \
+    > "$fixture/desktop-callback.profile" 2>/dev/null &
+  monitor=$!
   python3 "$script_dir/fixture.py" run "$fixture" app "$binary" > "$fixture/app-launcher.log" 2>&1 &
   launcher=$!
   stop_app() {
@@ -33,6 +37,8 @@ if [[ ${2:-} == ui ]]; then
     pid=$(read_pid "$fixture/app-launcher.log")
     if [[ -n $pid ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
     wait "$launcher" 2>/dev/null || true
+    kill -TERM "$monitor" 2>/dev/null || true
+    wait "$monitor" 2>/dev/null || true
   }
   trap stop_app EXIT
   app_pid=
@@ -80,9 +86,15 @@ for _ in {1..100}; do
 done
 grep -q '^oidc-ready ' "$fixture/issuer.log"
 
+export XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
+export XDG_CACHE_HOME="$fixture/cache" XDG_STATE_HOME="$fixture/state"
 verdict=0
 dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24' \
   bash "$0" "$artifact" ui "$fixture" "$desktop_binary" || verdict=$?
+if [[ -f $fixture/desktop-callback.profile ]]; then
+  callbacks=$(grep -c 'ExecuteCallback' "$fixture/desktop-callback.profile" || true)
+  printf 'D-Bus calls forwarding a secondary app launch: %s\n' "$callbacks"
+fi
 jq -c '.counts | {discovery,authorize_s256_state_ok,token_pkce_ok,userinfo_ok,authorize_rejected,token_rejected}' \
   "$fixture/oidc-proof.json"
 test "$verdict" -eq 0
