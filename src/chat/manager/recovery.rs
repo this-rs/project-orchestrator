@@ -642,7 +642,7 @@ impl ChatManager {
 
     /// Whether another instance answers for this session on NATS: it is live there. No bus,
     /// or no answer within the request's timeout: not live elsewhere.
-    async fn live_on_another_instance(&self, session_id: &str) -> bool {
+    pub(crate) async fn live_on_another_instance(&self, session_id: &str) -> bool {
         match &self.nats {
             Some(nats) => nats.request_streaming_snapshot(session_id).await.is_some(),
             None => false,
