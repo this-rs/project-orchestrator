@@ -37,7 +37,37 @@ use tokio::sync::Semaphore;
 
 /// Validates a channel handshake credential and returns the session's tool
 /// profile (`None` refuses the connection). The bootstrap supplies it.
-pub type ChannelValidator = Arc<dyn Fn(&str) -> Option<ToolProfile> + Send + Sync>;
+/// The engine's validated view of a channel session, returned by the bootstrap
+/// validator. It carries the canonical session link and the auth/vault means the
+/// engine wants [`RouterClient`] to present — none of which the peer can forge.
+/// This is the coordination type with the bootstrap (`8acd2cf3` `ChannelCaps`).
+#[derive(Clone)]
+pub struct ChannelCaps {
+    /// The session's tool profile (the gate; ReadOnly in auth OFF included).
+    pub tool_profile: ToolProfile,
+    /// Canonical session id → `X-Session-Id`, so tool calls link to the session
+    /// even in auth OFF (no token to derive it from).
+    pub session_id: Option<String>,
+    /// Bearer the engine presents to its router (`None` = anonymous / no auth).
+    pub auth_token: Option<String>,
+    /// Dedicated vault token, used only by `vault_call` (a channel never sets the
+    /// env token the HTTP client used to read).
+    pub vault_token: Option<String>,
+}
+
+impl ChannelCaps {
+    /// Caps carrying only a profile (convenience for tests / no-session embeds).
+    pub fn for_profile(tool_profile: ToolProfile) -> Self {
+        Self {
+            tool_profile,
+            session_id: None,
+            auth_token: None,
+            vault_token: None,
+        }
+    }
+}
+
+pub type ChannelValidator = Arc<dyn Fn(&str) -> Option<ChannelCaps> + Send + Sync>;
 
 /// Env var naming the private channel the engine serves.
 pub const CHANNEL_ENV: &str = "PO_MCP_CHANNEL";
@@ -73,6 +103,14 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             buf.extend_from_slice(&available[..pos]);
             reader.consume(pos + 1);
+            // The bound must hold on the TOTAL, not only on newline-less chunks:
+            // a line whose newline arrives after the cap is over-limit too.
+            if buf.len() > max {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "json-rpc line exceeds the channel frame bound",
+                ));
+            }
             return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
         }
         buf.extend_from_slice(available);
@@ -102,7 +140,7 @@ impl ChannelServer {
     /// supplies it (JWT verify in auth ON, a per-run credential in auth OFF).
     pub fn new(
         router: axum::Router,
-        validator: impl Fn(&str) -> Option<ToolProfile> + Send + Sync + 'static,
+        validator: impl Fn(&str) -> Option<ChannelCaps> + Send + Sync + 'static,
     ) -> Self {
         Self {
             router,
@@ -156,15 +194,24 @@ async fn serve_connection(
                 return Err(anyhow!("channel handshake missing or malformed"))
             }
         };
-    let profile = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
+    let caps = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
 
     // The engine runs the SAME McpServer/ToolHandler as the stdio binary, but
     // its transport is the in-process router (no listener), scoped to the
-    // session's validated profile.
-    let transport = RouterClient::new(router, Some(token)).with_profile(profile);
+    // ENGINE-derived caps: profile, canonical session link, auth/vault means.
+    let transport = RouterClient::new(router, caps.auth_token.clone())
+        .with_profile(caps.tool_profile)
+        .with_session_id(caps.session_id.clone())
+        .with_vault_token(caps.vault_token.clone());
     let mut server = McpServer::new(transport);
 
     loop {
+        // Revocation on an ALREADY-OPEN connection: a session closed under a
+        // live pipe must stop being served before the next message.
+        if validator(&token).is_none() {
+            tracing::info!("private channel capability no longer valid; closing");
+            break;
+        }
         let line = match tokio::time::timeout(
             IDLE_TIMEOUT,
             read_line_bounded(&mut reader, MAX_LINE),
@@ -176,6 +223,12 @@ async fn serve_connection(
         };
         if line.is_empty() {
             continue;
+        }
+        // Re-check BEFORE serving: a capability revoked while the pipe stayed open
+        // (even during this read) must not serve this call.
+        if validator(&token).is_none() {
+            tracing::info!("private channel capability no longer valid; closing");
+            break;
         }
         if let Some(resp) = server.handle_message(&line).await {
             let json = serde_json::to_string(&resp).context("serialize json-rpc response")?;
@@ -370,10 +423,17 @@ async fn serve_connection_pipe(
             Ok(Ok(Some(line))) => line.trim().to_string(),
             _ => return Err(anyhow!("channel handshake missing or malformed")),
         };
-    let profile = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
-    let transport = RouterClient::new(router, Some(token)).with_profile(profile);
+    let caps = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
+    let transport = RouterClient::new(router, caps.auth_token.clone())
+        .with_profile(caps.tool_profile)
+        .with_session_id(caps.session_id.clone())
+        .with_vault_token(caps.vault_token.clone());
     let mut handler = McpServer::new(transport);
     loop {
+        if validator(&token).is_none() {
+            tracing::info!("private channel capability no longer valid; closing");
+            break;
+        }
         let line = match tokio::time::timeout(
             IDLE_TIMEOUT,
             read_line_bounded(&mut reader, MAX_LINE),
@@ -385,6 +445,10 @@ async fn serve_connection_pipe(
         };
         if line.is_empty() {
             continue;
+        }
+        if validator(&token).is_none() {
+            tracing::info!("private channel capability no longer valid; closing");
+            break;
         }
         if let Some(resp) = handler.handle_message(&line).await {
             let json = serde_json::to_string(&resp).context("serialize json-rpc response")?;
@@ -451,6 +515,7 @@ mod tests {
     use crate::neo4j::mock::MockGraphStore;
     use crate::test_helpers::{router_with_auth, test_bearer_token};
     use serde_json::Value;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -467,7 +532,7 @@ mod tests {
         serde_json::from_str(&line).unwrap()
     }
 
-    async fn spawn_engine(profile: ToolProfile) -> (PathBuf, String) {
+    async fn spawn_engine(profile: ToolProfile) -> (PathBuf, String, Arc<AtomicBool>) {
         let dir = tempfile::tempdir().unwrap();
         let keep = dir.path().to_path_buf();
         std::mem::forget(dir); // keep the 0700 dir alive for the test
@@ -479,11 +544,24 @@ mod tests {
             .unwrap()
             .to_string();
         let expect = token.clone();
-        let server = ChannelServer::new(router, move |t: &str| (t == expect).then_some(profile));
+        let caps_token = token.clone();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let rev = revoked.clone();
+        let server = ChannelServer::new(router, move |t: &str| {
+            if rev.load(Ordering::SeqCst) {
+                return None;
+            }
+            (t == expect).then(|| ChannelCaps {
+                tool_profile: profile,
+                session_id: None,
+                auth_token: Some(caps_token.clone()),
+                vault_token: None,
+            })
+        });
         tokio::spawn(async move {
             let _ = server.serve(listener).await;
         });
-        (sock, token)
+        (sock, token, revoked)
     }
 
     async fn handshake(
@@ -502,7 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn engine_serves_the_mcp_server_over_the_channel() {
-        let (sock, token) = spawn_engine(ToolProfile::Full).await;
+        let (sock, token, _rev) = spawn_engine(ToolProfile::Full).await;
         let (mut reader, mut w) = handshake(&sock, &token).await;
         let init = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
         assert_eq!(init["result"]["serverInfo"]["name"], "project-orchestrator");
@@ -527,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn readonly_profile_refuses_a_write_over_the_channel() {
-        let (sock, token) = spawn_engine(ToolProfile::ReadOnly).await;
+        let (sock, token, _rev) = spawn_engine(ToolProfile::ReadOnly).await;
         let (mut reader, mut w) = handshake(&sock, &token).await;
         let _ = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
         let refused = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project","arguments":{"action":"create","name":"x"}}}"#).await;
@@ -541,8 +619,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_closes_an_open_connection() {
+        let (sock, token, revoked) = spawn_engine(ToolProfile::Full).await;
+        let (mut reader, mut w) = handshake(&sock, &token).await;
+        let init = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
+        assert_eq!(init["result"]["serverInfo"]["name"], "project-orchestrator");
+        // Revoke the capability while the connection is OPEN.
+        revoked.store(true, Ordering::SeqCst);
+        // The next message must NOT be served: the engine closes the connection.
+        w.write_all(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project","arguments":{"action":"list"}}}"#.as_bytes()).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("engine must respond or close within 5s")
+        .unwrap();
+        assert_eq!(
+            n, 0,
+            "a revoked capability must close an open connection, got {line:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn bad_handshake_is_refused() {
-        let (sock, _t) = spawn_engine(ToolProfile::Full).await;
+        let (sock, _t, _rev) = spawn_engine(ToolProfile::Full).await;
         let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
@@ -551,6 +655,24 @@ mod tests {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await.unwrap();
         assert_eq!(n, 0, "engine must close on a bad handshake, got {line:?}");
+    }
+
+    #[tokio::test]
+    async fn framing_refuses_oversize_line_even_ending_in_newline() {
+        // The newline branch must honour the TOTAL bound, not only newline-less
+        // chunks: a line whose newline arrives after the cap is over-limit.
+        let (mut a, b) = tokio::io::duplex(64);
+        let mut b = BufReader::new(b);
+        let writer = async {
+            let _ = a.write_all(&vec![b'x'; MAX_LINE]).await;
+            let _ = a.write_all(b"yy\n").await;
+        };
+        let reader = async { read_line_bounded(&mut b, MAX_LINE).await };
+        let (_, r) = tokio::join!(writer, reader);
+        assert!(
+            r.is_err(),
+            "a line ending in newline must still respect the bound"
+        );
     }
 
     #[tokio::test]

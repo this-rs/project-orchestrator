@@ -18,7 +18,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use project_orchestrator::auth::tool_profile::ToolProfile;
-use project_orchestrator::mcp::channel::{bind, prepare_endpoint, ChannelServer};
+use project_orchestrator::mcp::channel::{bind, prepare_endpoint, ChannelCaps, ChannelServer};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -69,11 +69,17 @@ async fn spawn_engine(profile: ToolProfile) -> (PathBuf, String, Arc<AtomicBool>
 
     let tok = capability.clone();
     let rev = revoked.clone();
+    let carrier = capability.clone();
     let validator = move |t: &str| {
         if rev.load(Ordering::SeqCst) {
             None
         } else if t == tok {
-            Some(profile)
+            Some(ChannelCaps {
+                tool_profile: profile,
+                session_id: Some(carrier.clone()),
+                auth_token: Some(carrier.clone()),
+                vault_token: None,
+            })
         } else {
             None
         }
