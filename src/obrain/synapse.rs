@@ -1643,6 +1643,17 @@ impl ObrainGraphStore {
 ///   Le port garde, par appel de `rappeler`, la première erreur ; ensuite il ne
 ///   rend plus rien, et `rappeler` refuse la carte entière.
 ///
+/// # Limites d'`aretes_de` (ce que « filtrer avant » veut dire)
+///
+/// `aretes_de` HYDRATE chaque arête `SYNAPSE` du nœud (`lire_arete` copie toutes
+/// les propriétés, `weight` compris) AVANT que la portée du voisin soit connue.
+/// Le vrai filtre précède la VALIDATION du poids et la PROPAGATION, pas sa
+/// LECTURE : le poids d'une arête hors périmètre est lu en mémoire, jamais
+/// validé, jamais rendu à `spread`. Conséquence nommée : une arête listée mais
+/// illisible (arête pendante) fait échouer le parcours même si son voisin est hors
+/// périmètre — la portée n'est pas un bouclier contre une erreur de lecture.
+/// Prouvé par `le_poids_hors_perimetre_est_hydrate_mais_jamais_valide`.
+///
 /// # Conversion vers le natif : pas de conversion globale muette
 ///
 /// L'ancienne lecture peut porter DEUX poids f64 directionnels distincts pour
@@ -1799,8 +1810,10 @@ mod c05_port {
         let carte = spread(&[(graine, 1.0)], &port, &config());
         let mut etat = port.etat.into_inner().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = etat.erreur.take() {
+            let mut cles: Vec<NodeId> = carte.keys().copied().collect();
+            cles.sort_unstable();
             return Err(e.context(format!(
-                "carte partielle de {} nœuds refusée ({} appels après l'erreur)",
+                "carte partielle de {} nœuds {cles:?} refusée ({} appels après l'erreur)",
                 carte.len(),
                 etat.appels_apres_erreur
             )));
@@ -1982,6 +1995,49 @@ mod c05_port {
             .lire(|db, _| voisins_admis(db, g, &m.alpha.to_string(), &mut Vec::new()))
             .unwrap();
         assert_eq!(v.iter().filter(|(n, _)| *n == f1).count(), 1);
+        // Poids DIFFÉRENTS dans les deux sens : chaque sens rend le sien, sans
+        // moyenne ni choix (le port ne lit que le sens sortant).
+        poser_poids(&m.store, m.f1, m.graine, Value::Float64(0.5)).await;
+        let (de_g, de_f1) = m
+            .store
+            .lire(|db, _| {
+                let p = m.alpha.to_string();
+                Ok((
+                    voisins_admis(db, g, &p, &mut Vec::new())?,
+                    voisins_admis(db, f1, &p, &mut Vec::new())?,
+                ))
+            })
+            .unwrap();
+        let poids =
+            |v: &[(NodeId, f64)], n: NodeId| v.iter().find(|(x, _)| *x == n).map(|(_, w)| *w);
+        assert_eq!(poids(&de_g, f1), Some(0.9), "graine → f1");
+        assert_eq!(poids(&de_f1, g), Some(0.5), "f1 → graine");
+    }
+
+    /// `aretes_de` lit la propriété d'une arête hors périmètre ; la validation du
+    /// poids et la propagation viennent après la portée, et ne la voient jamais.
+    #[tokio::test]
+    async fn le_poids_hors_perimetre_est_hydrate_mais_jamais_valide() {
+        let m = monde().await;
+        poser_poids(&m.store, m.f1, m.b1, Value::from("illisible")).await;
+        let (f1, g, b1) = (
+            noeud(&m.store, m.f1),
+            noeud(&m.store, m.graine),
+            noeud(&m.store, m.b1),
+        );
+        let v = m
+            .store
+            .lire(|db, _| {
+                let brutes = aretes_de(db, f1, Direction::Outgoing, SYNAPSE)?;
+                let pont = brutes
+                    .iter()
+                    .find(|a| a.vers == b1)
+                    .expect("arête du pont hydratée par aretes_de");
+                assert!(pont.poids().is_err(), "la propriété illisible a été lue");
+                voisins_admis(db, f1, &m.alpha.to_string(), &mut Vec::new())
+            })
+            .unwrap();
+        assert_eq!(v, vec![(g, 0.9)], "le pont n'est ni validé ni rendu");
     }
 
     #[test]
@@ -2092,22 +2148,70 @@ mod c05_port {
         }
     }
 
-    /// Une lecture invalide AU MILIEU du parcours : la carte, non vide, est
-    /// refusée entière ; le port ne rend plus rien après l'erreur.
+    /// Une lecture invalide AU MILIEU du parcours, sur une chaîne
+    /// graine → f1 → f2 → f3 dont l'arête f2 → f3 est illisible. À l'erreur,
+    /// la carte tient EXACTEMENT les trois nœuds {graine, f1, f2} (f3 n'est
+    /// jamais atteint) : elle est refusée entière, ses trois clés nommées. Une
+    /// carte « non vide » (la graine seule) ne suffirait pas à le prouver.
     #[tokio::test]
     async fn une_erreur_en_cours_de_parcours_refuse_la_carte_partielle() {
-        let m = monde().await;
-        poser_poids(&m.store, m.f1, m.graine, Value::from("illisible")).await;
-        let g = noeud(&m.store, m.graine);
-        let err = m
-            .store
-            .lire(|db, _| rappeler(db, g, &m.alpha.to_string()))
+        let store = ObrainGraphStore::open_temporary().unwrap();
+        let pa = projet("alpha");
+        store.create_project(&pa).await.unwrap();
+        let (graine, f1, f2, f3) = (
+            note(Some(pa.id), "graine"),
+            note(Some(pa.id), "f1"),
+            note(Some(pa.id), "f2"),
+            note(Some(pa.id), "f3"),
+        );
+        for n in [&graine, &f1, &f2, &f3] {
+            store.create_note(n).await.unwrap();
+        }
+        store
+            .create_synapses(graine.id, &[(f1.id, 0.9)])
+            .await
+            .unwrap();
+        store.create_synapses(f1.id, &[(f2.id, 0.8)]).await.unwrap();
+        store.create_synapses(f2.id, &[(f3.id, 0.7)]).await.unwrap();
+        poser_poids(&store, f2.id, f3.id, Value::from("illisible")).await;
+        let (g, n1, n2) = (
+            noeud(&store, graine.id),
+            noeud(&store, f1.id),
+            noeud(&store, f2.id),
+        );
+        // Les (nœud, saut) marqués avant l'erreur : graine/0, f1/1, graine/2,
+        // f2/2, f1/3. Une collision de bit rendrait le décompte sans valeur.
+        let bits: Vec<u64> = [(g, 0u64), (n1, 1), (g, 2), (n2, 2), (n1, 3)]
+            .iter()
+            .map(|(n, h)| n.0 + h * 3)
+            .collect();
+        let mut uniques = bits.clone();
+        uniques.sort_unstable();
+        uniques.dedup();
+        assert_eq!(
+            uniques.len(),
+            bits.len(),
+            "fixture en collision de bit {bits:?} : ce trajet ne prouverait rien (défaut amont)"
+        );
+
+        let err = store
+            .lire(|db, _| rappeler(db, g, &pa.id.to_string()))
             .err()
             .expect("carte partielle acceptée");
         let texte = format!("{err:#}");
-        assert!(texte.contains("carte partielle"), "{texte}");
+        let mut attendu = vec![g, n1, n2];
+        attendu.sort_unstable();
+        assert!(
+            texte.contains(&format!("carte partielle de 3 nœuds {attendu:?} refusée")),
+            "trois nœuds exacts attendus : {texte}"
+        );
         assert!(texte.contains("n'est pas un nombre"), "{texte}");
-        assert!(!texte.contains("carte partielle de 0 nœuds"), "{texte}");
+        // Après l'erreur, au plus l'expansion de la graine réempilée au saut 2
+        // (selon l'ordre des UUID) : jamais d'autre lecture.
+        assert!(
+            texte.contains("(0 appels après") || texte.contains("(1 appels après"),
+            "{texte}"
+        );
     }
 
     /// ROUGE attendu au pin, même collision qu'au banc C05 (`collision_visite`,
