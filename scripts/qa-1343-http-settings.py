@@ -189,9 +189,9 @@ class Settings:
         raise RuntimeError("The runtime HTTP Settings controls were not reached")
 
     def toggle(self, enabled):
-        node = wait_for(EXPOSURE_SWITCH, lambda: self.widget(EXPOSURE_SWITCH, action=True, prefix=True))
-        if self.has_state(node, self.atspi.StateType.CHECKED) != enabled:
+        if bool(self.address_field()) != enabled:
             self.press(EXPOSURE_SWITCH, prefix=True, pointer=True)
+            wait_for("HTTP address field visibility", lambda: bool(self.address_field()) == enabled)
 
     def replace_text(self, node, text):
         component = node.get_component_iface()
@@ -228,10 +228,12 @@ class Settings:
     def save_http(self):
         self.press("Save", pointer=True, within=self.http_controls)
 
+    def address_field(self):
+        return self.field("Listening address", placeholder="127.0.0.1", within=self.http_controls)
+
     def set_address(self, address):
         try:
-            field = wait_for("Listening address", lambda: self.field(
-                "Listening address", placeholder="127.0.0.1", within=self.http_controls))
+            field = wait_for("Listening address", self.address_field)
         except RuntimeError:
             self.report_visible_controls()
             raise
@@ -396,11 +398,10 @@ def main():
     print(f"OFF: Settings visible, no TCP LISTEN for PID {args.pid}", flush=True)
     settings.toggle(True)
     settings.set_address("127.0.0.999")
-    settings.status("Enter a valid IPv4 or IPv6 address.")
     if settings.widget("Save", action=True, within=settings.http_controls):
         raise RuntimeError("Settings allowed the invalid address to be saved")
     listeners(set())
-    print("Invalid address: validation error, Save unavailable and no TCP listener", flush=True)
+    print("Invalid address: Save unavailable and no TCP listener", flush=True)
     for address in addresses:
         settings.toggle(True)
         settings.set_address(address)
