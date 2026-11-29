@@ -628,11 +628,12 @@ mod tests {
             .iter()
             .any(|t| t["name"] == "project"));
         let got = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project","arguments":{"action":"list"}}}"#).await;
-        let text = got["result"]["content"][0]["text"].as_str().unwrap_or("");
-        assert!(
-            text.contains("\"total\"") || text.contains("projects"),
-            "read reached the engine: {text}"
-        );
+        let text = got["result"]["content"][0]["text"]
+            .as_str()
+            .expect("project list response text");
+        let page: Value = crate::yaml::from_str(text).expect("structured project list");
+        assert_eq!(page["total"], 0);
+        assert_eq!(page["items"], serde_json::json!([]));
     }
 
     #[tokio::test]
