@@ -95,6 +95,7 @@ def load_driver(path):
 def chrome_accessible_pid(atspi, profile):
     desktop = atspi.get_desktop(0)
     marker = os.fsencode(f"--user-data-dir={profile}")
+    candidates = []
     for index in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(index)
         if app is None:
@@ -102,12 +103,15 @@ def chrome_accessible_pid(atspi, profile):
         pid = app.get_process_id()
         process = Path(f"/proc/{pid}")
         try:
-            if ((process / "exe").resolve(strict=True).name == "chrome"
-                    and marker in (process / "cmdline").read_bytes().split(b"\0")):
+            if (process / "exe").resolve(strict=True).name != "chrome":
+                continue
+            if marker in (process / "cmdline").read_bytes().split(b"\0"):
                 return pid
+            if app.get_name() == "Google Chrome":
+                candidates.append(pid)
         except (FileNotFoundError, PermissionError):
             continue
-    return None
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def chrome_processes(profile):
@@ -161,6 +165,8 @@ def verify(args, root):
     signin = f"Sign in with {args.provider}"
     driver.wait_for(signin, lambda: sample(lambda: app.widget(signin, action=True)), seconds=65)
     check_owner()
+    if chrome_accessible_pid(Atspi, root / "oidc-chrome") is not None:
+        raise RuntimeError("The isolated display already contains a browser")
     app.press(signin, pointer=True)
     try:
         chrome_pid = driver.wait_for("the isolated system browser",
