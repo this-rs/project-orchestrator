@@ -1,0 +1,62 @@
+%% name: po-this-mount
+%% covers: backend:src/api/this_mount.rs
+%% verified: 2017b45f
+%% ---
+%% PROUVE : où et quand l'arbre This est monté à côté d'Axum (lot T01, O-THISRS-1, PR #1354) :
+%%   éteint par défaut, deux fois (feature Cargo `this-mount`, puis variable `PO_THIS_MOUNT`) ;
+%%   monté sous `/_framework` par `nest`, AVANT `attach_frontend`, donc devant le repli SPA ;
+%%   les routes REST, MCP et WebSocket de PO restent servies par PO, montage ou non.
+%%   Relu contre le code de la branche feat/t01-this-mount-pr (2017b45f).
+%% ---
+%% SOURCES LUES :
+%%   src/api/this_mount.rs (enabled_from, mount_if, mount_if_enabled_with, build_this_subtree,
+%%   not_found_in_this_subtree, tests), src/api/routes.rs (create_router_with_gate,
+%%   create_router_with_gate_configured, test the_real_composer_mounts_this_only_when_asked),
+%%   Cargo.toml (feature this-mount, dépendance optionnelle this-rs), pins.toml ([repo.this]).
+%% ---
+%% NON ETABLI :
+%%   le sous-arbre This n'hérite PAS de la garde de lecture seule, de la trace ni du CORS de PO
+%%   (le `nest` arrive après ces couches). Voulu pour ce lot (catalogue vide, aucune route
+%%   d'écriture) mais à REVOIR avant que T02 branche un store métier ; le test ci-dessous le
+%%   constate (santé This 200 garde levée) sans le justifier pour la suite ;
+%%   le build par défaut (OFF) n'est prouvé ici que par ses tests et par le graphe Cargo ; le
+%%   verdict CI du pas OFF n'est pas relevé dans ce diagramme ;
+%%   `fence_writes` de This n'est armé que sous la feature `obrain` avec un store : absent ici ;
+%%   l'erreur nommée de build_this_subtree sans la feature : aucun test ne l'exerce (lue dans le code) ;
+%%   la CI rejoue les tests ON et OFF sur le SHA publié ; ce diagramme n'en tient pas lieu.
+%% ---
+%% LEGENDE
+%%   ✅ vérifié (le nœud dit par quel test)  ⚪ autre domaine  ⚠️ limite connue ou non couvert par un test
+
+flowchart TD
+    subgraph legend["Légende"]
+        direction LR
+        L1["✅ vérifié par test"]
+        L2["⚪ autre domaine"]
+        L3["⚠️ limite connue ou non couvert"]
+    end
+
+    ROUTER["⚪ create_router_with_gate (routes.rs) : lit l'interrupteur et délègue à create_router_with_gate_configured"]
+    LAYERS["⚪ routes PO REST, /mcp, /ws/* puis couches : garde lecture seule, trace, CORS"]
+    FEATURE{"feature Cargo this-mount compilée ?"}
+    OFFC["⚠️ non : this-rs n'est pas dans le graphe Cargo (cargo tree -i this-rs ne le trouve pas) ;<br/>build_this_subtree rend une erreur nommée : AUCUN test ne l'exerce ;<br/>le pin reste unique entre Cargo.toml, pins.toml et THIS_PIN ;<br/>test: the_pin_is_unique_across_manifest_and_constant"]
+    ENV{"PO_THIS_MOUNT = 1, true ou yes ?"}
+    OFFR["✅ non : routeur rendu tel quel, le SPA répond sur /_framework/health ;<br/>test: the_mount_is_off_unless_explicitly_asked_for, an_off_mount_leaves_the_router_identical"]
+    BUILD["✅ oui : build_this_subtree (ServerBuilder, InMemoryLinkService, catalogue vide) ;<br/>échec de construction : warn et routeur PO inchangé ;<br/>test: the_compiled_pin_builds_a_this_subtree (feature ON)"]
+    NEST["✅ nest sous /_framework, AVANT attach_frontend ;<br/>GET /_framework/health 200, route inconnue 404 sans repli SPA ;<br/>test: a_mounted_subtree_answers_its_public_health, an_unknown_route_in_the_this_subtree_is_404_and_not_the_spa"]
+    PREFIX["✅ /_this reste au framework, hors du préfixe monté : le SPA répond ;<br/>test: the_mount_does_not_claim_this_s_own_prefix"]
+    SPA["⚪ attach_frontend : repli SPA pour tout le reste"]
+    COEX["✅ POST /mcp et GET /ws/events : réponses identiques avec ou sans montage ;<br/>endpoint OAuth public 200 MCP actif, montage ou non ;<br/>test: mcp_and_ws_are_not_masked_by_the_mount, the_real_composer_mounts_this_only_when_asked (feature ON)"]
+    GAP["⚠️ le sous-arbre This ne passe pas par la garde lecture seule de PO ;<br/>garde levée : écriture PO 503, santé This 200 ;<br/>test: the_real_composer_mounts_this_only_when_asked (constat, pas une justification)"]
+
+    ROUTER --> LAYERS --> FEATURE
+    FEATURE -- non --> OFFC --> NEST_SKIP["routeur inchangé"]
+    FEATURE -- oui --> ENV
+    ENV -- non --> OFFR --> NEST_SKIP
+    ENV -- oui --> BUILD --> NEST --> SPA
+    NEST_SKIP --> SPA
+    NEST --> PREFIX
+    LAYERS --> COEX
+    NEST --> GAP
+
+    style GAP fill:#fff3cd,stroke:#b58105

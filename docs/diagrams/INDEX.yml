@@ -445,6 +445,15 @@ diagrams:
     covers:
       - "backend:src/fd_guard.rs"
       - "backend:src/api/ws_liveness.rs"
+  - name: po-this-mount
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-this-mount.mmd
+    # Proprietaire unique : le seul fichier neuf du lot T01 (montage This, opt-in). Ne couvre
+    # volontairement PAS src/api/routes.rs (deja revendique par po-api) : seul le fichier neuf
+    # est revendique, la couture dans create_router_with_gate est citee dans les SOURCES LUES.
+    covers:
+      - "backend:src/api/this_mount.rs"
   - name: po-supervision
     owner: theotime
     status: verified
