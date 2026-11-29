@@ -871,7 +871,13 @@ mod tests {
         // hold is that the bridge reports the engine's own refusal — and never
         // hangs — and that no connection leaked.
         assert!(
-            matches!(error, WsError::Refused { status: 401 | 404, .. }),
+            matches!(
+                error,
+                WsError::Refused {
+                    status: 401 | 404,
+                    ..
+                }
+            ),
             "{error}"
         );
         assert_eq!(bridge.open_count(), 0);
