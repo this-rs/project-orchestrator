@@ -259,10 +259,15 @@ fn projet() -> Uuid {
     Uuid::parse_str(PROJET).unwrap()
 }
 
-/// Plafond de page : au-delà, la page est refusée avant le cast `usize → i64` du store.
-/// Neo4j cast `limit`/`offset` en `i64` (`SKIP`/`LIMIT`) : un `usize` trop grand devient
+/// Plafond de page : **100**, la valeur réelle de PO et du pin This.
+///
+/// La route historique refuse `limit > 100` (`PaginationParams::validate`, 400) et le pin
+/// This a `MAX_LIMIT = 100`, refusé par `check` (`QUERY_PAGE_OUT_OF_RANGE`). Publié à 1000,
+/// ce plafond promettait une borne que PO n'a pas.
+///
+/// Neo4j caste `limit`/`offset` en `i64` (`SKIP`/`LIMIT`) : un `usize` trop grand devient
 /// négatif. On borne donc AVANT le cast, et on couvre les deux hors-plages.
-const LIMITE_MAX: usize = 1000;
+const LIMITE_MAX: usize = 100;
 
 fn bornes(limit: usize, offset: usize) -> Result<(), String> {
     if limit == 0 || limit > LIMITE_MAX {
