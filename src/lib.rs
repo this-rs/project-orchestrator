@@ -1621,21 +1621,23 @@ fn report_canonical_path_repair(result: Result<(usize, usize)>) {
     }
 }
 
-/// Name prefix of the per-instance directory that holds a private channel socket.
-#[cfg(unix)]
+/// Name prefix of the per-instance directory that holds a private channel endpoint.
 const CHANNEL_DIR_PREFIX: &str = "po-mcp-";
 
+/// The listener the channel server serves: a Unix socket, or the name of a local named pipe.
+#[cfg(unix)]
+type PrivateListener = tokio::net::UnixListener;
+#[cfg(windows)]
+type PrivateListener = String;
+
 /// `sockaddr_un.sun_path` holds 104 bytes on macOS (108 on Linux), terminator included.
-/// A longer path is refused: the OS would truncate it or fail with a message that does
-/// not name the cause.
+/// A longer path is refused: the OS would truncate it or fail without naming the cause.
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 
-/// Removes an instance's channel directory — the socket with it — when dropped.
-#[cfg(unix)]
+/// Removes an instance's channel directory — the endpoint with it — when dropped.
 struct ChannelDirGuard(std::path::PathBuf);
 
-#[cfg(unix)]
 impl Drop for ChannelDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -1678,21 +1680,47 @@ fn sweep_stale_channel_dirs(base: &std::path::Path) {
     }
 }
 
-/// Desktop without an HTTP listener: bind the private MCP channel in a directory of its
-/// own — `po-mcp-<pid>-<random>` under the user's runtime (or temp) directory, `0700`,
-/// unique per instance — so two engines never unlink each other's socket. The guard
-/// removes it with the channel. `None` (logged, directory removed) when it cannot be
-/// bound: the chats of this engine then get no MCP access, and nothing falls back to HTTP.
-/// `jwt_secret` is `Some` exactly when auth is ON.
+/// Create and bind the endpoint of this platform: a `0700` socket inside `dir` on Unix,
+/// a local named pipe (`\\.\pipe\...`, first instance only) on Windows.
 #[cfg(unix)]
+fn bind_endpoint(dir: &std::path::Path) -> anyhow::Result<(std::path::PathBuf, PrivateListener)> {
+    let sock = mcp::channel::prepare_endpoint(dir)?;
+    if sock.as_os_str().len() > MAX_SOCKET_PATH {
+        anyhow::bail!(
+            "socket path is {} bytes, over the {MAX_SOCKET_PATH} the OS accepts: {}",
+            sock.as_os_str().len(),
+            sock.display()
+        );
+    }
+    let listener = mcp::channel::bind(&sock)?;
+    Ok((sock, listener))
+}
+
+#[cfg(windows)]
+fn bind_endpoint(dir: &std::path::Path) -> anyhow::Result<(std::path::PathBuf, PrivateListener)> {
+    let name = mcp::channel::prepare_endpoint(dir)?;
+    let listener = mcp::channel::bind(&name)?;
+    Ok((std::path::PathBuf::from(&listener), listener))
+}
+
+/// Desktop without an HTTP listener: bind the private MCP channel in a directory of its
+/// own — `po-mcp-<pid>-<random>` under the user's runtime (or temp) directory — so two
+/// engines never unlink each other's endpoint. The guard removes it with the channel.
+/// `None` (logged) when it cannot be bound: the chats of this engine then get no MCP
+/// access, and nothing falls back to HTTP. `jwt_secret` is `Some` exactly when auth is ON.
 fn bind_private_channel(
     jwt_secret: Option<String>,
+    vault_ttl_secs: u64,
 ) -> Option<(
-    Arc<mcp::channel_caps::ChannelCaps>,
-    tokio::net::UnixListener,
+    Arc<mcp::channel_caps::ChannelAuthority>,
+    PrivateListener,
     ChannelDirGuard,
 )> {
+    #[cfg(unix)]
     let base = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    #[cfg(windows)]
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
     sweep_stale_channel_dirs(&base);
     let dir = base.join(format!(
         "{CHANNEL_DIR_PREFIX}{}-{}",
@@ -1701,19 +1729,13 @@ fn bind_private_channel(
     ));
     // Built before anything is created in `dir`: a failure below still cleans up.
     let guard = ChannelDirGuard(dir.clone());
-    let bound = mcp::channel::prepare_endpoint(&dir).and_then(|sock| {
-        if sock.as_os_str().len() > MAX_SOCKET_PATH {
-            anyhow::bail!(
-                "socket path is {} bytes, over the {MAX_SOCKET_PATH} the OS accepts: {}",
-                sock.as_os_str().len(),
-                sock.display()
-            );
-        }
-        mcp::channel::bind(&sock).map(|listener| (sock, listener))
-    });
-    match bound {
-        Ok((sock, listener)) => Some((
-            Arc::new(mcp::channel_caps::ChannelCaps::new(sock, jwt_secret)),
+    match bind_endpoint(&dir) {
+        Ok((endpoint, listener)) => Some((
+            Arc::new(mcp::channel_caps::ChannelAuthority::new(
+                endpoint,
+                jwt_secret,
+                vault_ttl_secs,
+            )),
             listener,
             guard,
         )),
@@ -2314,12 +2336,6 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // MCP channel is bound here, before the chat manager that is told about it, and
     // served once the router exists (below). Never a listener, never an HTTP fallback.
     let native_desktop = options.listen.is_none() && options.publish.is_some();
-    #[cfg(unix)]
-    let private_channel = if native_desktop {
-        bind_private_channel(config.auth_config.as_ref().map(|a| a.jwt_secret.clone()))
-    } else {
-        None
-    };
 
     // Create chat manager (optional — requires Claude CLI)
     boot.start("chat");
@@ -2391,6 +2407,15 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         if let Some(ref auth) = config.auth_config {
             chat_config.jwt_secret = Some(auth.jwt_secret.clone());
         }
+        // Native desktop: bind the private channel now that the session TTL is known.
+        let private_channel = if native_desktop {
+            bind_private_channel(
+                config.auth_config.as_ref().map(|a| a.jwt_secret.clone()),
+                chat_config.session_token_expiry_secs,
+            )
+        } else {
+            None
+        };
         let mut cm = chat::ChatManager::new(
             orchestrator.neo4j_arc(),
             orchestrator.meili_arc(),
@@ -2407,10 +2432,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         // Native desktop: an explicit state, whether or not the channel bound. Its
         // children get the channel or nothing, never the HTTP loopback.
         if native_desktop {
-            #[cfg(unix)]
-            let channel = private_channel.as_ref().map(|(caps, _, _)| caps.clone());
-            #[cfg(not(unix))]
-            let channel = None;
+            let channel = private_channel
+                .as_ref()
+                .map(|(authority, _, _)| authority.clone());
             cm = cm.with_native_mcp(channel);
         }
         // Hybrid knowledge retrieval: the same embedder the note and plan managers
@@ -3187,9 +3211,8 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // Desktop: serve the private MCP channel over this engine's router. Its handshake is
     // the session's signed token with auth ON, a minted token with auth OFF; both are
     // checked by the same `ChannelCaps`. No socket on the network.
-    #[cfg(unix)]
-    if let Some((caps, listener, guard)) = private_channel {
-        let server = mcp::channel::ChannelServer::new(app.clone(), caps.validator());
+    if let Some((authority, listener, guard)) = private_channel {
+        let server = mcp::channel::ChannelServer::new(app.clone(), authority.validator());
         tokio::spawn(async move {
             // Dropped when the channel ends (or the runtime stops): the socket and the
             // directory of this instance go with it.
@@ -4922,8 +4945,8 @@ mod engine_exposure_tests {
     #[tokio::test]
     async fn each_instance_binds_a_private_directory_of_its_own_and_the_guard_removes_it() {
         use std::os::unix::fs::PermissionsExt;
-        let (caps_a, _listener_a, guard_a) = bind_private_channel(None).expect("first bind");
-        let (caps_b, _listener_b, guard_b) = bind_private_channel(None).expect("second bind");
+        let (caps_a, _listener_a, guard_a) = bind_private_channel(None, 3600).expect("first bind");
+        let (caps_b, _listener_b, guard_b) = bind_private_channel(None, 3600).expect("second bind");
         assert_ne!(caps_a.endpoint(), caps_b.endpoint());
         let dir_a = caps_a.endpoint().parent().unwrap().to_path_buf();
         let dir_b = caps_b.endpoint().parent().unwrap().to_path_buf();

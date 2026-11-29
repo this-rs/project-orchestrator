@@ -4808,7 +4808,7 @@ impl ChatManager {
     /// `None` (it did not bind). Either way the HTTP loopback is never offered.
     pub fn with_native_mcp(
         mut self,
-        channel: Option<Arc<crate::mcp::channel_caps::ChannelCaps>>,
+        channel: Option<Arc<crate::mcp::channel_caps::ChannelAuthority>>,
     ) -> Self {
         self.mcp_transport = crate::mcp::channel_caps::McpTransport::Native(channel);
         self
@@ -7276,15 +7276,21 @@ impl ChatManager {
         // token already in `env`. Auth OFF: a token minted for this session, so that
         // closing the session revokes it. Without one, no endpoint is handed out.
         if self.mcp_transport.is_native() {
+            // Marked, so the child never reaches HTTP even if its environment holds
+            // `PO_SERVER_URL` (a `.env` in the chat's directory is read by the binary).
+            env.insert(
+                crate::mcp::channel_caps::TRANSPORT_ENV.into(),
+                crate::mcp::channel_caps::NATIVE_TRANSPORT.into(),
+            );
             let handshake = match (env.get("PO_AUTH_TOKEN").cloned(), session_id) {
                 (Some(token), _) => Some(token),
-                (None, Some(sid)) => self.mcp_transport.channel().and_then(|caps| {
+                (None, Some(sid)) => self.mcp_transport.authority().and_then(|caps| {
                     let profile = crate::auth::tool_profile::ToolProfile::from_name(tool_profile);
                     caps.mint_offline(sid, profile)
                 }),
                 (None, None) => None,
             };
-            match (self.mcp_transport.channel(), handshake) {
+            match (self.mcp_transport.authority(), handshake) {
                 (Some(caps), Some(token)) => {
                     let vault = env.get("PO_VAULT_TOKEN").cloned();
                     env.extend(crate::mcp::channel::po_mcp_env(
@@ -7404,6 +7410,13 @@ impl ChatManager {
             None => perm_config.to_nexus_mode(),
         };
 
+        // A server entry only when it can reach the engine: native without a channel for
+        // this session gets none (its child would only fail, and no endpoint is handed out).
+        let po_wired = matches!(
+            &mcp_config,
+            McpServerConfig::Stdio { env: Some(env), .. }
+                if env.contains_key(crate::mcp::channel::CHANNEL_ENV) || env.contains_key("PO_SERVER_URL")
+        );
         let mut builder = ClaudeCodeOptions::builder()
             .cwd(cwd)
             .system_prompt(system_prompt)
@@ -7418,8 +7431,10 @@ impl ChatManager {
             // The MCP config holds the session token: hand it to the CLI in a
             // 0600 file removed with the session, not on its command line
             // (where `ps` shows it to any process of the same user).
-            .mcp_config_via_file(true)
-            .add_mcp_server("project-orchestrator", mcp_config);
+            .mcp_config_via_file(true);
+        if po_wired {
+            builder = builder.add_mcp_server("project-orchestrator", mcp_config);
+        }
 
         // `auto` is a sentinel, not a model name (see [`is_auto_model`]): left unset the CLI
         // uses the account's default instead of a `--model auto` it would reject. A named
@@ -18111,7 +18126,10 @@ impl ChatManager {
         let vault_token = po_env
             .as_ref()
             .and_then(|env| env.get("PO_VAULT_TOKEN").cloned());
-        if let Some(env) = po_env {
+        // Wired only: see `po_wired` in `build_options`.
+        if let Some(env) = po_env.filter(|env| {
+            env.contains_key(crate::mcp::channel::CHANNEL_ENV) || env.contains_key("PO_SERVER_URL")
+        }) {
             spec.mcp_servers.insert(
                 PO_MCP_SERVER.to_string(),
                 McpServerSpec::Stdio {
@@ -23480,10 +23498,11 @@ mod tests {
 
     // ── Native desktop: the private channel or nothing, never the HTTP loopback ──
 
-    fn native_caps(secret: Option<&str>) -> Arc<crate::mcp::channel_caps::ChannelCaps> {
-        Arc::new(crate::mcp::channel_caps::ChannelCaps::new(
+    fn native_authority(secret: Option<&str>) -> Arc<crate::mcp::channel_caps::ChannelAuthority> {
+        Arc::new(crate::mcp::channel_caps::ChannelAuthority::new(
             std::path::PathBuf::from("/tmp/po-mcp-native-test.sock"),
             secret.map(str::to_string),
+            3600,
         ))
     }
 
@@ -23509,19 +23528,25 @@ mod tests {
             .await;
         assert!(env.contains_key("PO_SERVER_URL"));
         assert!(!env.contains_key("PO_MCP_CHANNEL"));
+        assert!(!env.contains_key(crate::mcp::channel_caps::TRANSPORT_ENV));
         assert!(manager.mcp_http_url().is_some());
     }
 
     #[tokio::test]
     async fn native_off_hands_the_channel_and_a_revocable_identity_never_the_url() {
         let state = mock_app_state();
-        let caps = native_caps(None);
+        let authority = native_authority(None);
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
-            .with_native_mcp(Some(caps.clone()));
+            .with_native_mcp(Some(authority.clone()));
         let env = manager
             .po_mcp_env(None, None, Some("native-off-s1"), Some("read_only"), false)
             .await;
         assert!(!env.contains_key("PO_SERVER_URL"), "{:?}", env.keys());
+        assert_eq!(
+            env.get(crate::mcp::channel_caps::TRANSPORT_ENV)
+                .map(String::as_str),
+            Some("native")
+        );
         assert_eq!(
             env.get("PO_MCP_CHANNEL").map(String::as_str),
             Some("/tmp/po-mcp-native-test.sock")
@@ -23529,22 +23554,22 @@ mod tests {
         let token = env
             .get("PO_AUTH_TOKEN")
             .expect("a token minted for the session");
-        let identity = caps.authenticate(token, None).expect("live handshake");
-        assert_eq!(identity.session_id, "native-off-s1");
+        let caps = authority.authenticate(token).expect("live handshake");
+        assert_eq!(caps.session_id.as_deref(), Some("native-off-s1"));
         assert_eq!(
-            identity.profile,
+            caps.tool_profile,
             crate::auth::tool_profile::ToolProfile::ReadOnly
         );
         // Closing the session revokes the capability.
         crate::auth::agent_tokens::revoke_session("native-off-s1");
-        assert!(caps.authenticate(token, None).is_none());
+        assert!(authority.authenticate(token).is_none());
     }
 
     #[tokio::test]
     async fn native_off_without_a_session_gets_no_endpoint_and_no_url() {
         let state = mock_app_state();
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
-            .with_native_mcp(Some(native_caps(None)));
+            .with_native_mcp(Some(native_authority(None)));
         let env = manager.po_mcp_env(None, None, None, None, false).await;
         for key in ["PO_SERVER_URL", "PO_MCP_CHANNEL", "PO_AUTH_TOKEN"] {
             assert!(
@@ -23564,6 +23589,12 @@ mod tests {
         let env = manager
             .po_mcp_env(None, None, Some("native-unbound-s1"), None, false)
             .await;
+        // Marked native even with nothing to hand out, so the child never reaches HTTP.
+        assert_eq!(
+            env.get(crate::mcp::channel_caps::TRANSPORT_ENV)
+                .map(String::as_str),
+            Some("native")
+        );
         for key in ["PO_SERVER_URL", "PO_MCP_CHANNEL", "PO_AUTH_TOKEN"] {
             assert!(
                 !env.contains_key(key),
@@ -23578,9 +23609,9 @@ mod tests {
         let state = mock_app_state();
         let mut config = test_config();
         config.jwt_secret = Some("native-on-secret".to_string());
-        let caps = native_caps(Some("native-on-secret"));
+        let authority = native_authority(Some("native-on-secret"));
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config)
-            .with_native_mcp(Some(caps.clone()));
+            .with_native_mcp(Some(authority.clone()));
         let claims = native_claims();
         let env = manager
             .po_mcp_env(None, Some(&claims), Some("native-on-s1"), None, false)
@@ -23588,11 +23619,11 @@ mod tests {
         assert!(!env.contains_key("PO_SERVER_URL"), "{:?}", env.keys());
         assert!(env.contains_key("PO_MCP_CHANNEL"));
         let token = env.get("PO_AUTH_TOKEN").expect("the signed session token");
-        let identity = caps.authenticate(token, None).expect("live handshake");
-        assert_eq!(identity.session_id, "native-on-s1");
-        assert_eq!(identity.subject.as_deref(), Some("native-user"));
+        let caps = authority.authenticate(token).expect("live handshake");
+        assert_eq!(caps.session_id.as_deref(), Some("native-on-s1"));
+        assert_eq!(caps.auth_token.as_deref(), Some(token.as_str()));
         crate::auth::agent_tokens::revoke_session("native-on-s1");
-        assert!(caps.authenticate(token, None).is_none());
+        assert!(authority.authenticate(token).is_none());
     }
 
     #[tokio::test]
@@ -23600,8 +23631,8 @@ mod tests {
         let state = mock_app_state();
         let mut config = test_config();
         config.jwt_secret = Some("native-on-secret".to_string());
-        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config)
-            .with_native_mcp(None);
+        let manager =
+            ChatManager::new_without_memory(state.neo4j, state.meili, config).with_native_mcp(None);
         let claims = native_claims();
         let env = manager
             .po_mcp_env(None, Some(&claims), Some("native-on-s2"), None, false)

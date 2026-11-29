@@ -62,6 +62,14 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The engine marked this child native (no HTTP listener there): never HTTP, whatever
+    // its environment holds (a `.env` in the chat's directory may supply PO_SERVER_URL).
+    if project_orchestrator::mcp::channel_caps::native_marked(|k| std::env::var(k).ok()) {
+        anyhow::bail!(
+            "Native desktop: the engine's private channel is not reachable (PO_MCP_CHANNEL unset). There is no HTTP fallback."
+        );
+    }
+
     // HTTP mode is the explicit opt-in (standalone / server enabled). No HTTP
     // fallback when neither variable is set: a desktop OFF install has a channel.
     let http_client = match McpHttpClient::from_env() {

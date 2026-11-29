@@ -1,28 +1,40 @@
-//! Session capabilities of the engine's private channel (desktop, no HTTP listener).
+//! Engine-side authority of the private channel (desktop, no HTTP listener).
 //!
-//! The channel ([`super::channel`]) carries MCP JSON-RPC and knows nothing of
-//! sessions. This module decides who may connect, and as whom:
+//! The channel ([`super::channel`]) carries MCP JSON-RPC. Who may connect, and as
+//! whom, is decided here: [`ChannelAuthority::authenticate`] turns a handshake
+//! credential into the engine's own [`ChannelCaps`] (profile, canonical session,
+//! bearer and vault token the ENGINE presents). The peer supplies only the credential.
 //!
-//! - **auth ON**: the handshake credential is the session's signed JWT
-//!   (`PO_AUTH_TOKEN`). It is verified with the engine secret, must be an agent
-//!   session token, and its `jti` must be live in [`agent_tokens`]. When the peer
-//!   also presents its vault token, that one must verify and be bound to the SAME
-//!   session. `close_session` revokes the session token like any other.
+//! - **auth ON**: the credential is the session's signed JWT (`PO_AUTH_TOKEN`). It is
+//!   verified with the engine secret, must be an agent session token, and its `jti`
+//!   must be live in [`agent_tokens`]. The bearer the engine presents is that token;
+//!   the vault token is minted by the ENGINE for the same session, never taken from
+//!   the peer. `close_session` revokes the session, and the channel re-checks on
+//!   every message.
 //! - **auth OFF**: there is no secret to sign with, so the engine mints an opaque
-//!   per-session token, registers it in [`agent_tokens`] under its session (the same
-//!   revocation path), and keeps the identity it was minted with. A token that was
-//!   not minted here is never accepted, and a vault token is refused (none exists).
+//!   per-session token, registered in [`agent_tokens`] under its session. It carries
+//!   the profile and session it was minted with, and no bearer and no vault token.
 //!
-//! Neither mode opens an HTTP listener or falls back to one: [`McpTransport`] is the
-//! explicit state the chat manager reads, and it does not depend on the channel
-//! having bound.
+//! Neither mode opens an HTTP listener or falls back to one.
 
 use crate::auth::agent_tokens;
-use crate::auth::jwt::{agent_session_binding, decode_jwt, vault_token_session};
+use crate::auth::jwt::{agent_session_binding, decode_jwt, generate_vault_token};
 use crate::auth::tool_profile::ToolProfile;
+use crate::mcp::channel::ChannelCaps;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Marker the engine sets on every native child. A child that carries it never
+/// reaches the engine over HTTP, whatever else its environment holds (a `.env` in
+/// the chat's directory, for instance, can supply `PO_SERVER_URL`).
+pub const TRANSPORT_ENV: &str = "PO_MCP_TRANSPORT";
+pub const NATIVE_TRANSPORT: &str = "native";
+
+/// Whether the environment marks the child as native. `get` reads one variable.
+pub fn native_marked(get: impl Fn(&str) -> Option<String>) -> bool {
+    get(TRANSPORT_ENV).as_deref() == Some(NATIVE_TRANSPORT)
+}
 
 /// How the `mcp_server` children of an engine reach it.
 #[derive(Clone, Default)]
@@ -31,9 +43,8 @@ pub enum McpTransport {
     #[default]
     Http,
     /// Native desktop (no HTTP listener): the private channel, or NOTHING when it
-    /// could not be bound. Never `PO_SERVER_URL`: an HTTP fallback would reach a
-    /// port nobody opened, or someone else's.
-    Native(Option<Arc<ChannelCaps>>),
+    /// could not be bound. Never `PO_SERVER_URL`.
+    Native(Option<Arc<ChannelAuthority>>),
 }
 
 impl McpTransport {
@@ -41,24 +52,12 @@ impl McpTransport {
         matches!(self, Self::Native(_))
     }
 
-    pub fn channel(&self) -> Option<&Arc<ChannelCaps>> {
+    pub fn authority(&self) -> Option<&Arc<ChannelAuthority>> {
         match self {
-            Self::Native(channel) => channel.as_ref(),
+            Self::Native(authority) => authority.as_ref(),
             Self::Http => None,
         }
     }
-}
-
-/// Who a validated handshake is: the canonical session identity, not only a profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChannelIdentity {
-    /// The chat session the credential is bound to.
-    pub session_id: String,
-    /// The tool profile the session was granted.
-    pub profile: ToolProfile,
-    /// The account behind the session (auth ON). `None` in auth OFF.
-    pub subject: Option<String>,
-    pub email: Option<String>,
 }
 
 #[derive(Clone)]
@@ -67,32 +66,34 @@ struct Minted {
     profile: ToolProfile,
 }
 
-/// What the engine offers its private channel: where it listens, the secret that
-/// signs session tokens (auth ON), and the tokens it minted while auth is OFF.
-pub struct ChannelCaps {
+/// The engine's channel authority: where it listens, the secret that signs session
+/// tokens (auth ON), the lifetime of the vault tokens it mints, and the tokens it
+/// minted while auth is OFF.
+pub struct ChannelAuthority {
     endpoint: PathBuf,
     jwt_secret: Option<String>,
+    vault_ttl_secs: u64,
     minted: Mutex<HashMap<String, Minted>>,
 }
 
-impl ChannelCaps {
+impl ChannelAuthority {
     /// `jwt_secret` is `Some` exactly when auth is ON.
-    pub fn new(endpoint: PathBuf, jwt_secret: Option<String>) -> Self {
+    pub fn new(endpoint: PathBuf, jwt_secret: Option<String>, vault_ttl_secs: u64) -> Self {
         Self {
             endpoint,
             jwt_secret,
+            vault_ttl_secs,
             minted: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The socket the channel server listens on (`PO_MCP_CHANNEL` for the child).
+    /// The endpoint the channel server listens on (`PO_MCP_CHANNEL` for the child).
     pub fn endpoint(&self) -> &Path {
         &self.endpoint
     }
 
     /// Mint a handshake token for one session, with auth OFF. Revoked with the
-    /// session through [`agent_tokens::revoke_session`]. `None` in auth ON: a token
-    /// there is the signed one, never this.
+    /// session through [`agent_tokens::revoke_session`]. `None` in auth ON.
     pub fn mint_offline(&self, session_id: &str, profile: ToolProfile) -> Option<String> {
         if self.jwt_secret.is_some() {
             return None;
@@ -116,84 +117,76 @@ impl ChannelCaps {
         Some(token)
     }
 
-    /// Validate a handshake and return the canonical identity it stands for.
-    /// `vault_token` is the peer's `PO_VAULT_TOKEN`, when it presents one.
-    pub fn authenticate(&self, token: &str, vault_token: Option<&str>) -> Option<ChannelIdentity> {
+    /// Turn a handshake credential into the engine's own caps, or refuse it.
+    pub fn authenticate(&self, token: &str) -> Option<ChannelCaps> {
         match &self.jwt_secret {
-            Some(secret) => authenticate_jwt(token, vault_token, secret),
+            Some(secret) => self.authenticate_jwt(token, secret),
             None => {
-                if vault_token.is_some() || !agent_tokens::is_live(token) {
+                if !agent_tokens::is_live(token) {
                     return None;
                 }
                 let minted = self.minted.lock().ok()?.get(token)?.clone();
-                Some(ChannelIdentity {
-                    session_id: minted.session_id,
-                    profile: minted.profile,
-                    subject: None,
-                    email: None,
+                Some(ChannelCaps {
+                    tool_profile: minted.profile,
+                    session_id: Some(minted.session_id),
+                    auth_token: None,
+                    vault_token: None,
                 })
             }
         }
     }
 
-    /// The handshake validator the current [`super::channel::ChannelServer`] ABI
-    /// takes: the profile of the identity [`Self::authenticate`] returns.
-    pub fn validator(
-        self: &Arc<Self>,
-    ) -> impl Fn(&str) -> Option<ToolProfile> + Send + Sync + 'static {
-        let caps = Arc::clone(self);
-        move |token: &str| {
-            caps.authenticate(token, None)
-                .map(|identity| identity.profile)
-        }
-    }
-}
-
-fn authenticate_jwt(
-    token: &str,
-    vault_token: Option<&str>,
-    secret: &str,
-) -> Option<ChannelIdentity> {
-    let claims = decode_jwt(token, secret).ok()?;
-    let jti = claims.jti.as_deref()?;
-    if !agent_tokens::is_live(jti) {
-        return None;
-    }
-    let binding = agent_session_binding(&claims)?;
-    if let Some(vault) = vault_token {
-        let vault_claims = decode_jwt(vault, secret).ok()?;
-        if vault_token_session(&vault_claims)? != binding.session_id {
+    fn authenticate_jwt(&self, token: &str, secret: &str) -> Option<ChannelCaps> {
+        let claims = decode_jwt(token, secret).ok()?;
+        let jti = claims.jti.as_deref()?;
+        if !agent_tokens::is_live(jti) {
             return None;
         }
+        let binding = agent_session_binding(&claims)?;
+        // Minted by the engine for this session, from the claims it just verified.
+        let vault =
+            generate_vault_token(&claims, &binding.session_id, secret, self.vault_ttl_secs).ok();
+        Some(ChannelCaps {
+            tool_profile: ToolProfile::from_name(binding.tool_profile.as_deref()),
+            session_id: Some(binding.session_id),
+            auth_token: Some(token.to_string()),
+            vault_token: vault,
+        })
     }
-    Some(ChannelIdentity {
-        profile: ToolProfile::from_name(binding.tool_profile.as_deref()),
-        session_id: binding.session_id,
-        subject: Some(claims.sub.clone()),
-        email: Some(claims.email.clone()),
-    })
+
+    /// The validator the current [`super::channel::ChannelServer`] takes. The channel
+    /// calls it on every message, so a revoked session stops at once.
+    pub fn validator(
+        self: &Arc<Self>,
+    ) -> impl Fn(&str) -> Option<ChannelCaps> + Send + Sync + 'static {
+        let authority = Arc::clone(self);
+        move |token: &str| authority.authenticate(token)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::jwt::{
-        generate_session_token, generate_vault_token, AgentSessionBinding, Claims,
+        generate_session_token, vault_token_session, AgentSessionBinding, Claims,
     };
 
     const SECRET: &str = "channel-caps-test-secret";
+    const TTL: u64 = 3600;
 
-    fn off() -> Arc<ChannelCaps> {
-        Arc::new(ChannelCaps::new(
+    fn off() -> Arc<ChannelAuthority> {
+        Arc::new(ChannelAuthority::new(
             PathBuf::from("/tmp/unused-po-mcp.sock"),
             None,
+            TTL,
         ))
     }
 
-    fn on() -> Arc<ChannelCaps> {
-        Arc::new(ChannelCaps::new(
+    fn on() -> Arc<ChannelAuthority> {
+        Arc::new(ChannelAuthority::new(
             PathBuf::from("/tmp/unused-po-mcp.sock"),
             Some(SECRET.to_string()),
+            TTL,
         ))
     }
 
@@ -211,7 +204,7 @@ mod tests {
     }
 
     /// A live signed session token, as the chat manager mints it.
-    fn session_token(session: &str, profile: Option<&str>) -> String {
+    fn session_token(session: &str, profile: Option<&str>, secret: &str) -> String {
         let binding = AgentSessionBinding {
             session_id: session.to_string(),
             ceiling: Some("default".to_string()),
@@ -219,114 +212,126 @@ mod tests {
             third_party: false,
         };
         let (token, jti) =
-            generate_session_token(&account(), Some(&binding), SECRET, 3600).unwrap();
+            generate_session_token(&account(), Some(&binding), secret, 3600).unwrap();
         agent_tokens::register(&jti, Some(session));
         token
     }
 
     #[test]
-    fn transport_defaults_to_http_and_native_is_explicit_without_a_channel() {
+    fn native_is_marked_by_the_engine_and_a_decoy_url_changes_nothing() {
+        let marked = |k: &str| match k {
+            TRANSPORT_ENV => Some(NATIVE_TRANSPORT.to_string()),
+            // A decoy the child's `.env` could supply: it must not win.
+            "PO_SERVER_URL" => Some("http://127.0.0.1:9".to_string()),
+            _ => None,
+        };
+        assert!(native_marked(marked));
+        assert!(!native_marked(|_| None));
+        assert!(!native_marked(
+            |k| (k == TRANSPORT_ENV).then(|| "http".to_string())
+        ));
+    }
+
+    #[test]
+    fn transport_defaults_to_http_and_native_is_explicit_without_an_authority() {
         assert!(!McpTransport::default().is_native());
         let unbound = McpTransport::Native(None);
         assert!(unbound.is_native(), "native does not depend on the bind");
-        assert!(unbound.channel().is_none());
-        assert!(McpTransport::Native(Some(off())).channel().is_some());
-        assert!(McpTransport::Http.channel().is_none());
+        assert!(unbound.authority().is_none());
+        assert!(McpTransport::Native(Some(off())).authority().is_some());
+        assert!(McpTransport::Http.authority().is_none());
     }
 
     #[test]
-    fn auth_off_accepts_only_a_minted_live_token_as_its_session() {
-        let caps = off();
-        let token = caps
+    fn auth_off_caps_carry_the_minted_session_and_profile_and_nothing_else() {
+        let authority = off();
+        let token = authority
             .mint_offline("caps-off-a", ToolProfile::ReadOnly)
             .unwrap();
-        let identity = caps.authenticate(&token, None).expect("minted token");
-        assert_eq!(identity.session_id, "caps-off-a");
-        assert_eq!(identity.profile, ToolProfile::ReadOnly);
-        assert_eq!(identity.subject, None);
-        assert_eq!(caps.authenticate("not-minted-here", None), None);
-        assert_eq!(caps.authenticate("", None), None);
-    }
-
-    #[test]
-    fn auth_off_refuses_a_vault_token_there_is_none_to_present() {
-        let caps = off();
-        let token = caps.mint_offline("caps-off-v", ToolProfile::Full).unwrap();
-        assert_eq!(caps.authenticate(&token, Some("any")), None);
+        let caps = authority.authenticate(&token).expect("minted token");
+        assert_eq!(caps.session_id.as_deref(), Some("caps-off-a"));
+        assert_eq!(caps.tool_profile, ToolProfile::ReadOnly);
+        assert!(caps.auth_token.is_none() && caps.vault_token.is_none());
+        assert!(authority.authenticate("not-minted-here").is_none());
+        assert!(authority.authenticate("").is_none());
     }
 
     #[test]
     fn auth_off_token_is_revoked_with_its_session() {
-        let caps = off();
-        let token = caps
+        let authority = off();
+        let token = authority
             .mint_offline("caps-off-b", ToolProfile::Restricted)
             .unwrap();
-        assert!(caps.authenticate(&token, None).is_some());
+        assert!(authority.authenticate(&token).is_some());
         agent_tokens::revoke_session("caps-off-b");
-        assert_eq!(caps.authenticate(&token, None), None);
+        assert!(authority.authenticate(&token).is_none());
         // Minting again prunes the dead one: the map does not grow with closed sessions.
-        let _ = caps.mint_offline("caps-off-b2", ToolProfile::Full);
-        assert_eq!(caps.minted.lock().unwrap().len(), 1);
+        let _ = authority.mint_offline("caps-off-b2", ToolProfile::Full);
+        assert_eq!(authority.minted.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn auth_off_tokens_are_distinct_per_mint() {
-        let caps = off();
-        let a = caps.mint_offline("caps-off-c", ToolProfile::Full).unwrap();
-        let b = caps.mint_offline("caps-off-c", ToolProfile::Full).unwrap();
+        let authority = off();
+        let a = authority
+            .mint_offline("caps-off-c", ToolProfile::Full)
+            .unwrap();
+        let b = authority
+            .mint_offline("caps-off-c", ToolProfile::Full)
+            .unwrap();
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
     }
 
     #[test]
     fn auth_on_never_mints_an_offline_token() {
-        assert_eq!(on().mint_offline("caps-on-m", ToolProfile::Full), None);
+        assert!(on().mint_offline("caps-on-m", ToolProfile::Full).is_none());
     }
 
     #[test]
-    fn auth_on_returns_the_canonical_identity_of_a_live_session_token() {
-        let caps = on();
-        let token = session_token("caps-on-a", Some("read_only"));
-        let identity = caps.authenticate(&token, None).expect("signed live token");
-        assert_eq!(identity.session_id, "caps-on-a");
-        assert_eq!(identity.profile, ToolProfile::ReadOnly);
-        assert_eq!(identity.subject.as_deref(), Some("user-1"));
-        assert_eq!(identity.email.as_deref(), Some("user@example.test"));
-        // The current ABI gets the same profile.
-        assert_eq!((caps.validator())(&token), Some(ToolProfile::ReadOnly));
-    }
-
-    #[test]
-    fn auth_on_a_token_without_profile_is_full_and_a_revoked_one_is_refused() {
-        let caps = on();
-        let token = session_token("caps-on-b", None);
+    fn auth_on_caps_are_the_engine_view_of_a_live_signed_session() {
+        let authority = on();
+        let token = session_token("caps-on-a", Some("read_only"), SECRET);
+        let caps = authority.authenticate(&token).expect("signed live token");
+        assert_eq!(caps.session_id.as_deref(), Some("caps-on-a"));
+        assert_eq!(caps.tool_profile, ToolProfile::ReadOnly);
+        // The bearer the engine presents is the very token it verified.
+        assert_eq!(caps.auth_token.as_deref(), Some(token.as_str()));
+        // The vault token is minted by the engine, bound to the same session.
+        let vault = caps.vault_token.expect("engine-minted vault token");
+        let claims = decode_jwt(&vault, SECRET).unwrap();
+        assert_eq!(vault_token_session(&claims), Some("caps-on-a"));
+        // The validator the channel calls gives the same answer.
+        let validate = authority.validator();
         assert_eq!(
-            caps.authenticate(&token, None).unwrap().profile,
+            validate(&token).map(|c| c.tool_profile),
+            Some(ToolProfile::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn auth_on_token_without_profile_is_full_and_a_revoked_one_is_refused() {
+        let authority = on();
+        let token = session_token("caps-on-b", None, SECRET);
+        assert_eq!(
+            authority.authenticate(&token).unwrap().tool_profile,
             ToolProfile::Full
         );
         agent_tokens::revoke_session("caps-on-b");
-        assert_eq!(caps.authenticate(&token, None), None);
+        assert!(authority.authenticate(&token).is_none());
     }
 
     #[test]
-    fn auth_on_checks_the_vault_token_is_bound_to_the_same_session() {
-        let caps = on();
-        let token = session_token("caps-on-c", None);
-        let same = generate_vault_token(&account(), "caps-on-c", SECRET, 3600).unwrap();
-        let other = generate_vault_token(&account(), "someone-else", SECRET, 3600).unwrap();
-        let forged = generate_vault_token(&account(), "caps-on-c", "another-secret", 3600).unwrap();
-        assert!(caps.authenticate(&token, Some(&same)).is_some());
-        assert_eq!(caps.authenticate(&token, Some(&other)), None);
-        assert_eq!(caps.authenticate(&token, Some(&forged)), None);
-        // A session token is not a vault token.
-        assert_eq!(caps.authenticate(&token, Some(&token)), None);
+    fn auth_on_refuses_a_token_signed_with_another_secret() {
+        let forged = session_token("caps-on-f", None, "another-secret");
+        assert!(on().authenticate(&forged).is_none());
     }
 
     #[test]
     fn auth_on_refuses_garbage_and_an_offline_token() {
-        let caps = on();
-        assert_eq!(caps.authenticate("garbage", None), None);
+        let authority = on();
+        assert!(authority.authenticate("garbage").is_none());
         let offline = off().mint_offline("caps-on-d", ToolProfile::Full).unwrap();
-        assert_eq!(caps.authenticate(&offline, None), None);
+        assert!(authority.authenticate(&offline).is_none());
     }
 }
