@@ -178,6 +178,10 @@ def verify(args, root):
         raise
     if chrome_pid == args.pid:
         raise RuntimeError("Expected a separate Chrome process")
+    browser_env = dict(entry.split(b"=", 1) for entry in Path(f"/proc/{chrome_pid}/environ").read_bytes().split(b"\0") if b"=" in entry)
+    for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        print(f"Chrome uses the test environment for {key}: "
+              f"{browser_env.get(os.fsencode(key)) == os.fsencode(os.environ.get(key, ''))}", flush=True)
     print(f"Chrome: observed system browser PID {chrome_pid}", flush=True)
     browser = driver.Settings(Atspi, GLib, chrome_pid)
     if args.continue_label:
@@ -216,6 +220,13 @@ def verify(args, root):
                                     lambda: sample(account_or_prompt), seconds=45)
     if action == "prompt":
         browser.press(label, pointer=True)
+        try:
+            driver.wait_for("Chrome to dismiss the protocol prompt",
+                            lambda: browser.widget(label, action=True) is None, seconds=4)
+        except RuntimeError:
+            browser.press(label)
+            driver.wait_for("Chrome to dismiss the protocol prompt",
+                            lambda: browser.widget(label, action=True) is None, seconds=6)
         print("Chrome: accepted the external-application prompt", flush=True)
         label = driver.wait_for("the authenticated account in the original PO window",
                                 lambda: sample(account_result), seconds=45)

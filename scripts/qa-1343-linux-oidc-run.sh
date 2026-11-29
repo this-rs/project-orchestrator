@@ -49,6 +49,21 @@ if [[ ${2:-} == ui ]]; then
     sleep .25
   done
   [[ -n $app_pid ]]
+  for _ in {1..50}; do
+    owner=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+      --method org.freedesktop.DBus.NameHasOwner holdings.ffs.project-orchestrator.SingleInstance)
+    if [[ $owner == '(true,)' ]]; then break; fi
+    sleep .2
+  done
+  if gio open 'holdings.ffs.project-orchestrator:/oidc/callback?state=qa-probe-not-a-login&code=placeholder'; then
+    for _ in {1..16}; do
+      if grep -q ExecuteCallback "$fixture/desktop-callback.profile"; then break; fi
+      sleep .25
+    done
+    printf 'D-Bus calls after an OS-only dummy URI: %s\n' "$(grep -c ExecuteCallback "$fixture/desktop-callback.profile" || true)"
+  else
+    echo 'GIO could not launch the handler with a dummy URI' >&2
+  fi
   /usr/bin/python3 "$script_dir/check_oidc_browser.py" "$fixture" "$binary" verify "$app_pid" \
     "$script_dir/qa-1343-http-settings.py" --provider 'PO fixture OIDC' --account 'PO Fixture' \
     --email 'po1343@example.invalid' --continue-label 'Continue to Project Orchestrator'
