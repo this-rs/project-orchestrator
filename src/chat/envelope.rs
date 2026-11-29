@@ -560,7 +560,7 @@ pub trait LiveSessions: Send + Sync {
 #[async_trait::async_trait]
 impl LiveSessions for ChatManager {
     async fn is_active(&self, session_id: &str) -> bool {
-        self.is_session_active(session_id).await
+        self.is_session_live_for_delegation(session_id).await
     }
     async fn is_working(&self, session_id: &str) -> bool {
         self.is_session_working(session_id).await
