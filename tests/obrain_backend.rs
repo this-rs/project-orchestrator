@@ -3699,39 +3699,58 @@ mod with_the_feature {
 
     #[tokio::test]
     async fn decision_embedding_keeps_raw_values_and_model_after_reopen() {
-        use project_orchestrator::neo4j::traits::DecisionStore;
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("decisions");
-        let store = ObrainGraphStore::open(&base, Creation::Permise).unwrap();
-        let decision = a_decision("à vectoriser");
-        store.create_decision_global(&decision, None).await.unwrap();
-        assert_eq!(
-            store.get_decisions_without_embedding().await.unwrap(),
-            vec![(
-                decision.id,
-                decision.description.clone(),
-                decision.rationale.clone(),
-            )]
-        );
-        let vecteur = vec![3.0, -2.0];
-        store
-            .set_decision_embedding(decision.id, &vecteur, "fixture-v1")
-            .await
-            .unwrap();
-        assert!(store
-            .set_decision_embedding(decision.id, &[f32::NAN, 2.0], "refus")
-            .await
-            .is_err());
-        store.close().await.unwrap();
-        drop(store);
+        const ENV: &str = "OBRAIN_PO_TEST_ENFANT_DECISION_VECTOR";
+        let vecteur = vec![0.125; 768];
+        if let Ok(dir) = std::env::var(ENV) {
+            let dir = std::path::PathBuf::from(dir);
+            let store = open(&dir.join("base")).await;
+            let decision = a_decision("à vectoriser");
+            store.create_decision_global(&decision, None).await.unwrap();
+            assert_eq!(
+                store.get_decisions_without_embedding().await.unwrap(),
+                vec![(decision.id, decision.description, decision.rationale)]
+            );
+            let avant = store.flushs_complets();
+            store
+                .set_decision_embedding(decision.id, &vec![0.0625; vecteur.len()], "premier")
+                .await
+                .unwrap();
+            store
+                .set_decision_embedding(decision.id, &vecteur, "remplacement")
+                .await
+                .unwrap();
+            assert!(store
+                .set_decision_embedding(decision.id, &[f32::NAN, 2.0], "refus")
+                .await
+                .is_err());
+            assert_eq!(store.flushs_complets(), avant);
+            std::fs::write(dir.join("pret.tmp"), decision.id.to_string()).unwrap();
+            std::fs::rename(dir.join("pret.tmp"), dir.join("pret")).unwrap();
+            std::future::pending::<()>().await;
+            return;
+        }
 
-        let store = ObrainGraphStore::open(&base, Creation::Interdite).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = GardeEnfant(lancer_enfant(
+            "with_the_feature::decision_embedding_keeps_raw_values_and_model_after_reopen",
+            ENV,
+            dir.path(),
+            &[],
+        ));
+        attendre(&dir.path().join("pret"), "l'acquittement de l'embedding").await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let id = std::fs::read_to_string(dir.path().join("pret"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let store = open(&dir.path().join("base")).await;
         assert_eq!(
-            store.get_decision_embedding(decision.id).await.unwrap(),
+            store.get_decision_embedding(id).await.unwrap(),
             Some(vecteur)
         );
-        let relue = store.get_decision(decision.id).await.unwrap().unwrap();
-        assert_eq!(relue.embedding_model.as_deref(), Some("fixture-v1"));
+        let relue = store.get_decision(id).await.unwrap().unwrap();
+        assert_eq!(relue.embedding_model.as_deref(), Some("remplacement"));
         assert!(store
             .get_decisions_without_embedding()
             .await
@@ -3796,7 +3815,7 @@ mod with_the_feature {
         for (cle, valeur) in [
             ("id", Uuid::new_v4().to_string()),
             ("description", "fixture".into()),
-            ("status", "pending".into()),
+            ("status", "Pending".into()),
             ("created_at", Utc::now().to_rfc3339()),
         ] {
             db.set_node_property(tache, cle, Value::from(valeur));
@@ -4084,6 +4103,11 @@ mod with_the_feature {
         let store = open(&base).await;
         assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
         assert!(store.get_decision(id).await.unwrap().is_some());
+        assert!(store
+            .get_decisions_without_embedding()
+            .await
+            .unwrap()
+            .is_empty());
         let err = store.delete_decision(id).await.unwrap_err();
         assert!(format!("{err:#}").contains("refusé"), "{err:#}");
         assert!(store.get_decision(id).await.unwrap().is_some());

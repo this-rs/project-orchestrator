@@ -35,9 +35,8 @@
 //! - `create_decision_global` with a `project_id` whose project this backend
 //!   does not hold is refused (Neo4j errors too, with its own message);
 //! - `get_decision_project_id` / `get_decision_project_ids` resolve only the
-//!   direct `HAS_DECISION` edge: the task chain (`Decision←Task←Plan←Project`)
-//!   cannot exist here because the task-bound `create_decision` is refused, so
-//!   a decision's only project is the one it was attached to at creation;
+//!   direct `HAS_DECISION` edge. Vector search also uses the task links already
+//!   present in imported data;
 //! - an embedding write saves the raw vector, model and timestamp as one
 //!   journaled value. Both formats of imported embeddings are read at open;
 //! - `decided_at` is stored as an RFC 3339 **string**; Neo4j stores a `datetime`
@@ -857,7 +856,10 @@ impl DecisionStore for ObrainGraphStore {
                 .decisions
                 .par_id
                 .values()
-                .filter(|e| matches!(e.vecteur, VecteurStocke::Absent))
+                .filter(|e| {
+                    !etat.decisions.reserves.contains(&e.decision.id)
+                        && matches!(e.vecteur, VecteurStocke::Absent)
+                })
                 .map(|e| {
                     let d = &e.decision;
                     (d.id, d.description.clone(), d.rationale.clone())
