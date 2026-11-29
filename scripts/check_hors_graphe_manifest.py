@@ -24,15 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from hors_graphe_commun import (  # noqa: E402
-    DISPOSITIONS,
-    RAISONS,
-    Refus,
-    charger_manifeste,
-    constat,
-    decider,
-    resoudre_sous,
-)
+import hors_graphe_commun as commun  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURE = REPO / "tests" / "fixtures" / "hors_graphe"
@@ -43,13 +35,13 @@ CHAMPS_OBLIGATOIRES = ("classe", "id", "source", "portee", "chemin", "hash", "ta
 
 def resoudre(racine: Path, relatif: str | None) -> Path | None:
     try:
-        return resoudre_sous(racine, relatif)
-    except Refus as refus:
+        return commun.resoudre_sous(racine, relatif)
+    except commun.Refus as refus:
         raise SystemExit(f"chemin hors racine temoin refuse: {refus.detail}") from refus
 
 
 def charger() -> tuple[dict, dict, Path]:
-    manifeste = charger_manifeste(FIXTURE / "manifeste.v1.json")
+    manifeste = commun.charger_manifeste(FIXTURE / "manifeste.v1.json")
     racine = (REPO / manifeste["racine_temoin"]).resolve()
     if not racine.is_dir() or FIXTURE.resolve() not in racine.parents:
         raise SystemExit(f"racine temoin hors du perimetre autorise: {racine}")
@@ -71,17 +63,20 @@ def verifier(manifeste: dict, racine: Path) -> list[dict]:
         if cle in vus:
             raise SystemExit(f"cle dupliquee dans le manifeste: {cle}")
         vus.add(cle)
-        cible = resoudre(racine, artefact["chemin"])
-        c = constat(cible)
-        # Une empreinte enregistree ne vaut que si la taille concorde aussi.
-        disposition, raison = decider(artefact, catalogue, instances, c)
-        if disposition == "reprise" and c["present"] and c["taille"] != artefact["taille"]:
-            disposition, raison = "incompatible", "hash-divergent"
+        regle = catalogue[artefact["classe"]]
+        refus = commun.refus_avant_constat(artefact["classe"], regle)
+        if refus is None:
+            c = commun.constat(resoudre(racine, artefact["chemin"]))
+            disposition, raison = commun.decider_apres_constat(artefact, regle, instances, c)
+            present = c["present"]
+        else:
+            disposition, raison = refus
+            present = None
         verdicts.append(
             {
                 "cle": cle,
                 "chemin": artefact["chemin"],
-                "present": c["present"],
+                "present": present,
                 "disposition": disposition,
                 "raison": raison,
                 "attendu": artefact["attendu"],
@@ -92,19 +87,25 @@ def verifier(manifeste: dict, racine: Path) -> list[dict]:
 
 def orphelins(manifeste: dict, racine: Path) -> list[dict]:
     nommes = set()
+    exclus = set()
     for artefact in manifeste["artefacts"]:
-        if artefact["chemin"]:
-            nommes.add(str(resoudre(racine, artefact["chemin"])))
+        chemin = artefact["chemin"]
+        if not chemin:
+            continue
+        classe = artefact["classe"]
+        if commun.refus_avant_constat(classe, manifeste["catalogue"][classe]) is None:
+            nommes.add(resoudre(racine, chemin))
+        else:
+            exclus.add(Path(chemin).as_posix())
     trouves = []
     for fichier in sorted(racine.rglob("*")):
-        if not fichier.is_file():
-            continue
-        if str(fichier.resolve()) in nommes:
+        relatif = fichier.relative_to(racine).as_posix()
+        if relatif in exclus or not fichier.is_file() or fichier.resolve() in nommes:
             continue
         trouves.append(
             {
-                "cle": f"orphelin/{fichier.relative_to(racine).as_posix()}",
-                "chemin": fichier.relative_to(racine).as_posix(),
+                "cle": f"orphelin/{relatif}",
+                "chemin": relatif,
                 "present": True,
                 "disposition": "lecture_seule",
                 "raison": "orphelin",
@@ -143,8 +144,8 @@ def controler_document() -> list[str]:
     if not DOC.is_file():
         return [f"document absent: {DOC}"]
     texte = DOC.read_text(encoding="utf-8")
-    erreurs = [f"raison non citee par le document: {r}" for r in RAISONS if r not in texte]
-    erreurs += [f"disposition non citee par le document: {d}" for d in DISPOSITIONS if d not in texte]
+    erreurs = [f"raison non citee par le document: {r}" for r in commun.RAISONS if r not in texte]
+    erreurs += [f"disposition non citee par le document: {d}" for d in commun.DISPOSITIONS if d not in texte]
     return erreurs
 
 
@@ -197,7 +198,7 @@ def main(argv: list[str]) -> int:
     erreurs += controler_document()
 
     tous = verdicts + trouves
-    resume = {d: sum(1 for v in tous if v["disposition"] == d) for d in DISPOSITIONS}
+    resume = {d: sum(1 for v in tous if v["disposition"] == d) for d in commun.DISPOSITIONS}
 
     if args.json:
         print(json.dumps(

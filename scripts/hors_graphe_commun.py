@@ -101,18 +101,22 @@ def constat(cible: Path | None) -> dict:
     return {"present": True, "hash": empreinte(cible), "taille": cible.stat().st_size}
 
 
-def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dict) -> tuple[str, str]:
-    """La chaine de regles du document, dans l'ordre. Chaque retour est nomme."""
-    classe = artefact["classe"]
-    regle = catalogue[classe]
-    h = (artefact.get("hash") or {}).get("valeur")
-
+def refus_avant_constat(classe: str, regle: dict) -> tuple[str, str] | None:
+    """R1 et R2 ne necessitent aucun acces au chemin de l'artefact."""
     # R1 — un secret ne se copie ni ne s'empreint, quoi qu'il arrive ensuite.
     if classe in SECRET_CLASSES:
         return "incompatible", "secret-hors-manifeste"
     # R2 — une classe que PO ne possede pas ne s'ouvre que par la procedure de son proprietaire.
     if regle["disposition_nominale"] == "incompatible":
         return "incompatible", "hors-procedure"
+    return None
+
+
+def decider_apres_constat(
+    artefact: dict, regle: dict, instances: list[str], constat_: dict,
+) -> tuple[str, str]:
+    """R3 a R8, une fois les refus sans lecture ecartes."""
+    h = (artefact.get("hash") or {}).get("valeur")
     # R3 — un derive se reconstruit ; ses octets ne l'attestent jamais.
     if regle["derivable"]:
         return "reconstitution", "reconstruit-depuis-la-source"
@@ -127,10 +131,16 @@ def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dic
             return "incompatible", "fichier-absent"
         return "lecture_seule", "absent"
     # R6 — les octets ne sont pas ceux enregistres : jamais une reprise.
-    if constat_["hash"] != h or (artefact.get("taille") is not None
-                                 and constat_["taille"] != artefact["taille"]):
+    if constat_["hash"] != h or constat_["taille"] != artefact["taille"]:
         return "incompatible", "hash-divergent"
     # R7 — une transcription ne reprend que si son instance est encore declaree.
-    if classe == "transcription-native" and artefact.get("instance") not in instances:
+    if artefact["classe"] == "transcription-native" and artefact.get("instance") not in instances:
         return "lecture_seule", "instance-absente"
     return regle["disposition_nominale"], "presente-et-conforme"
+
+
+def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dict) -> tuple[str, str]:
+    """La chaine complete pour les appelants disposant deja d'un constat admissible."""
+    classe = artefact["classe"]
+    regle = catalogue[classe]
+    return refus_avant_constat(classe, regle) or decider_apres_constat(artefact, regle, instances, constat_)
