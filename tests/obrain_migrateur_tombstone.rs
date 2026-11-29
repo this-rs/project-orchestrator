@@ -35,7 +35,17 @@ use project_orchestrator::storage::migrate::{Migrator, DONE_MARKER};
 use project_orchestrator::storage::migrator::Neo4jToObrain;
 use std::process::Command;
 
+/// The local recipe's image. The tests assert nothing about the version: only
+/// what Neo4j stores for a `datetime` at nine decimals.
 const IMAGE: &str = "neo4j:5.26.20-community";
+
+/// The image actually run. `PO_D02B_NEO4J_IMAGE` lets CI substitute the FROZEN
+/// mirror (`ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0e…`, see
+/// `.github/ci-images.txt`), which is digest-pinned and read with the workflow
+/// token: the mirror exists because an anonymous Docker Hub pull is rate-limited.
+fn image() -> String {
+    std::env::var("PO_D02B_NEO4J_IMAGE").unwrap_or_else(|_| IMAGE.to_string())
+}
 /// Never addressed, whatever the test: PO's live base, the harness, the frozen G6
 /// copy and its neighbour.
 const FORBIDDEN_PORTS: [u16; 4] = [7687, 17687, 27688, 27689];
@@ -95,6 +105,7 @@ impl Throwaway {
     async fn start() -> Self {
         let token = uuid::Uuid::new_v4().to_string();
         let name = format!("po-d02b-{}", &token[..8]);
+        let image = image();
         docker(&[
             "run",
             "-d",
@@ -107,7 +118,7 @@ impl Throwaway {
             "127.0.0.1::7687",
             "-e",
             "NEO4J_AUTH=none",
-            IMAGE,
+            &image,
         ]);
         // From here on the container exists: build the guard first so that every
         // failure below removes it.

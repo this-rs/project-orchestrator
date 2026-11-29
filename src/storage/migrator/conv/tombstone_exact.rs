@@ -9,14 +9,13 @@
 
 use super::super::props_of;
 use super::*;
+use crate::neo4j::bolt_fixtures as bolt;
 use crate::obrain::sharing::{lire_tombe, proprietes_tombe};
 use crate::reception::anchor::SignedTombstone;
 use crate::sharing::tombstone::{
     sign_tombstone_with_key, verify_tombstone_authority, verify_tombstone_ed25519,
 };
 use ed25519_dalek::SigningKey;
-use neo4rs::{BoltDateTimeZoneId, BoltList, BoltLocalDateTime, BoltMap, BoltString, Row};
-use std::collections::HashMap;
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7u8; 32])
@@ -30,30 +29,10 @@ fn utc(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
     fixed(rfc3339).with_timezone(&chrono::Utc)
 }
 
-fn bolt(c: chrono::DateTime<chrono::FixedOffset>) -> BoltType {
-    BoltType::DateTime(neo4rs::BoltDateTime::from(c))
-}
-
-fn text(x: &str) -> BoltType {
-    BoltType::String(BoltString::new(x))
-}
-
 /// The real glue on one node of `label`.
 fn convert(label: &str, entries: Vec<(&str, BoltType)>) -> Result<(Props, Losses), String> {
-    let mut m = HashMap::new();
-    for (k, v) in entries {
-        m.insert(BoltString::new(k), v);
-    }
-    let row = Row::new(
-        BoltList {
-            value: vec![text("p")],
-        },
-        BoltList {
-            value: vec![BoltType::Map(BoltMap { value: m })],
-        },
-    );
     let mut l = Losses::default();
-    props_of(&row, label, &mut l)
+    props_of(&bolt::property_row(entries), label, &mut l)
         .map(|p| (p, l))
         .map_err(|e| e.to_string())
 }
@@ -78,11 +57,11 @@ fn source_of(
     source_instant: chrono::DateTime<chrono::FixedOffset>,
 ) -> Vec<(&'static str, BoltType)> {
     vec![
-        ("content_hash", text(&signed.content_hash)),
-        ("issuer_did", text(&signed.issuer_did)),
-        ("signature_hex", text(&signed.signature_hex)),
-        ("reason", text(signed.reason.as_deref().unwrap_or(""))),
-        ("issued_at", bolt(source_instant)),
+        ("content_hash", bolt::text(&signed.content_hash)),
+        ("issuer_did", bolt::text(&signed.issuer_did)),
+        ("signature_hex", bolt::text(&signed.signature_hex)),
+        ("reason", bolt::text(signed.reason.as_deref().unwrap_or(""))),
+        ("issued_at", bolt::datetime(source_instant)),
     ]
 }
 
@@ -230,11 +209,7 @@ fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
     };
 
     // A LOCAL datetime has no instant to sign: refused, as before.
-    let (_, l) = convert(
-        "Tombstone",
-        with_issued(BoltType::LocalDateTime(BoltLocalDateTime::from(naive))),
-    )
-    .unwrap();
+    let (_, l) = convert("Tombstone", with_issued(bolt::local_datetime(naive))).unwrap();
     assert_eq!(l.local_datetime, 1);
     assert!(l.refusal().is_some());
 
@@ -242,10 +217,7 @@ fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
     // or the cause is counted) — never turned into an exact text.
     match convert(
         "Tombstone",
-        with_issued(BoltType::DateTimeZoneId(BoltDateTimeZoneId::from((
-            naive,
-            "Europe/Paris",
-        )))),
+        with_issued(bolt::datetime_zone_id(naive, "Europe/Paris")),
     ) {
         Err(_) => {}
         Ok((p, l)) => {
@@ -258,7 +230,7 @@ fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
     // carried unchanged.
     let (p, l) = convert(
         "Tombstone",
-        with_issued(text("2026-11-20T10:00:00.123456789Z")),
+        with_issued(bolt::text("2026-11-20T10:00:00.123456789Z")),
     )
     .unwrap();
     assert_eq!(l, Losses::default());
@@ -271,7 +243,7 @@ fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
     // anywhere else follow the general rule (a counted microsecond truncation).
     let nanos = fixed("2026-11-20T10:00:00.123456789Z");
     for (label, k) in [("Note", "issued_at"), ("Tombstone", "created_at")] {
-        let (p, l) = convert(label, vec![(k, bolt(nanos))]).unwrap();
+        let (p, l) = convert(label, vec![(k, bolt::datetime(nanos))]).unwrap();
         assert!(
             matches!(get(&p, k), Some(Value::ZonedDatetime(_))),
             "{label}.{k}"
@@ -284,7 +256,7 @@ fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
     assert!(signed_instant_text(
         "Tombstone",
         "issued_at",
-        &bolt(
+        &bolt::datetime(
             chrono::NaiveDate::from_ymd_opt(10_000, 1, 1)
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
