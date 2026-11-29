@@ -51,11 +51,15 @@ async fn main() -> Result<()> {
     if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
         init_logging();
         info!("MCP server in native relay mode (private channel, no HTTP)");
-        project_orchestrator::mcp::channel::relay(endpoint, token).await?;
-        // The relay's stdin reader may still hold a blocking read on an open stdin
-        // (tokio::io::stdin cannot cancel a pending blocking read); exit hard so a
-        // lingering read cannot stall runtime shutdown or the parent's EOF wait.
-        std::process::exit(0);
+        // The stdin read is blocking and cannot be cancelled by Tokio. Exit directly
+        // on both outcomes so a lingering read cannot stall the parent's EOF wait.
+        match project_orchestrator::mcp::channel::relay(endpoint, token).await {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                error!("MCP native relay failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // The engine marked this child native, yet handed it no channel (bind failed, no
