@@ -2337,6 +2337,17 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // served once the router exists (below). Never a listener, never an HTTP fallback.
     let native_desktop = options.listen.is_none() && options.publish.is_some();
 
+    // Native desktop: bind the private channel at engine scope, so the serve step below
+    // can use it. The session TTL is the one `ChatConfig::from_env` gives the chat block.
+    let private_channel = if native_desktop {
+        bind_private_channel(
+            config.auth_config.as_ref().map(|a| a.jwt_secret.clone()),
+            chat::ChatConfig::from_env().session_token_expiry_secs,
+        )
+    } else {
+        None
+    };
+
     // Create chat manager (optional — requires Claude CLI)
     boot.start("chat");
     let chat_manager = {
@@ -2407,15 +2418,6 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         if let Some(ref auth) = config.auth_config {
             chat_config.jwt_secret = Some(auth.jwt_secret.clone());
         }
-        // Native desktop: bind the private channel now that the session TTL is known.
-        let private_channel = if native_desktop {
-            bind_private_channel(
-                config.auth_config.as_ref().map(|a| a.jwt_secret.clone()),
-                chat_config.session_token_expiry_secs,
-            )
-        } else {
-            None
-        };
         let mut cm = chat::ChatManager::new(
             orchestrator.neo4j_arc(),
             orchestrator.meili_arc(),
