@@ -3754,6 +3754,22 @@ impl ChatStore for Neo4jClient {
         self.store_chat_events(session_id, events).await
     }
 
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> anyhow::Result<()> {
+        self.store_attributed_chat_event(session_id, event).await
+    }
+
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> anyhow::Result<Option<crate::chat::provenance::StoredProvenance>> {
+        self.get_chat_event_provenance(session_id, event_id).await
+    }
+
     async fn get_chat_events(
         &self,
         session_id: Uuid,

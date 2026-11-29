@@ -11413,6 +11413,21 @@ impl ChatManager {
         message: &str,
         turn_id: Uuid,
     ) -> Result<()> {
+        self.send_message_with_turn_id_attributed(session_id, message, turn_id, None)
+            .await
+    }
+
+    /// [`Self::send_message_with_turn_id`] for a person's direct message. Only the
+    /// agent-runtime arm writes `attribution` (with the line, in one write); every other
+    /// arm — a provider move, a fallback provider, the Claude Code CLI path — stores the
+    /// line as before, without provenance.
+    pub async fn send_message_with_turn_id_attributed(
+        &self,
+        session_id: &str,
+        message: &str,
+        turn_id: Uuid,
+        attribution: Option<super::provenance::TurnAttribution>,
+    ) -> Result<()> {
         // Mode `full`: the turn may belong to another provider. A move sends the message
         // to the new session, so this one starts no turn.
         if self.move_provider_before_turn(session_id, message).await {
@@ -11422,7 +11437,10 @@ impl ChatManager {
             // The turn router learns the text when the turn is prepared
             // (`ManagerTurnServices::prepare`): a queued message must not overwrite it.
             let provider_id = handle.provider_id.clone();
-            match handle.send_message(message).await {
+            match handle
+                .send_message_attributed(message, turn_id, attribution)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 // A terminal provider failure (out of credit, a non-retryable send
                 // error) must not end the chat: fall back to the next eligible provider
@@ -12665,6 +12683,21 @@ impl ChatManager {
         content: &str,
         claims: Option<&crate::auth::jwt::Claims>,
     ) -> std::result::Result<(DeliveryRoute, Uuid), MessageDeliveryError> {
+        self.route_user_message_attributed(session_id, content, claims, None)
+            .await
+    }
+
+    /// [`Self::route_user_message`] for a direct ingress (REST, WS without the queue) that
+    /// established the author (`TurnAttribution::from_ingress`). The attribution reaches
+    /// only the local agent-runtime arm; the remote, resume and fallback arms deliver the
+    /// message as before, without provenance (never re-derived there).
+    pub async fn route_user_message_attributed(
+        &self,
+        session_id: &str,
+        content: &str,
+        claims: Option<&crate::auth::jwt::Claims>,
+        attribution: Option<super::provenance::TurnAttribution>,
+    ) -> std::result::Result<(DeliveryRoute, Uuid), MessageDeliveryError> {
         // One turn = one stable id, minted here and persisted with the
         // `user_message` event whichever route delivers it. A retry of the same
         // send reuses the id the caller holds: it never mints a second turn.
@@ -12681,7 +12714,7 @@ impl ChatManager {
         let from = self.resume_point(session_id).await;
         if self.is_session_active(session_id).await {
             match self
-                .send_message_with_turn_id(session_id, content, turn_id)
+                .send_message_with_turn_id_attributed(session_id, content, turn_id, attribution)
                 .await
             {
                 Ok(()) => return Ok((DeliveryRoute::Local, turn_id)),

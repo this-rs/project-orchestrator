@@ -2930,6 +2930,95 @@ impl ChatStore for ObrainGraphStore {
         .await
     }
 
+    /// The record and its provenance are properties of ONE node, set between the
+    /// `BROUILLON` marker and its removal by the same `creer_noeud`, then made durable
+    /// by the same `rendre_durable` and indexed by the same step as `store_chat_events`.
+    /// An interruption leaves a draft (purged when the store reopens) or the whole line.
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        self.ecrire(
+            move || event,
+            move |event, w: &mut Ecriture<'_>| {
+                let existe = w.index()?.chat.sessions.contains_key(&session_id);
+                if !existe {
+                    return Ok(());
+                }
+                let mut proprietes = proprietes_evenement(session_id, &event.record);
+                proprietes.push((
+                    crate::chat::provenance::PROVENANCE_ACTOR_KEY,
+                    Value::from(event.provenance.actor.to_string()),
+                ));
+                proprietes.push((
+                    crate::chat::provenance::PROVENANCE_VISIBLE_TEXT_KEY,
+                    Value::from(event.visible_text.clone()),
+                ));
+                let noeud = creer_noeud(w, EVENEMENT, proprietes)?;
+                w.rendre_durable()?;
+                let mut etat = w.index_mut()?;
+                let vec = etat.chat.evenements.entry(session_id).or_default();
+                vec.push(EntreeEvenement {
+                    noeud,
+                    evenement: event.record,
+                });
+                vec.sort_by(|a, b| a.evenement.seq.cmp(&b.evenement.seq));
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Private read, scoped to `(session, event)`: the properties are read from the
+    /// node itself, never from the indexed record, so the ordinary readers stay blind.
+    /// Two lines of the pair are ambiguous and refused; the decoding is the shared one
+    /// (`decode_stored_provenance`: absent, valid, or refused).
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{
+            decode_stored_provenance, RawProp, PROVENANCE_ACTOR_KEY, PROVENANCE_VISIBLE_TEXT_KEY,
+        };
+        self.lire(move |db, etat| {
+            let lignes: Vec<&EntreeEvenement> = etat
+                .chat
+                .evenements
+                .get(&session_id)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.evenement.id == event_id)
+                .collect();
+            let entree = match lignes.as_slice() {
+                [] => return Ok(None),
+                [entree] => *entree,
+                _ => {
+                    return Err(anyhow!(
+                        "{} lignes portent l'événement {event_id} de la session {session_id} : ambigu, refusé",
+                        lignes.len()
+                    ))
+                }
+            };
+            let n = db.get_node(entree.noeud).ok_or_else(|| {
+                anyhow!("nœud indexé {:?} mais absent de la base", entree.noeud)
+            })?;
+            let brut = |cle: &str| match n.get_property(cle) {
+                None | Some(Value::Null) => RawProp::Absent,
+                Some(v) => v
+                    .as_str()
+                    .map(|s| RawProp::Text(s.to_string()))
+                    .unwrap_or(RawProp::NotText),
+            };
+            decode_stored_provenance(
+                &entree.evenement.event_type,
+                brut(PROVENANCE_ACTOR_KEY),
+                brut(PROVENANCE_VISIBLE_TEXT_KEY),
+            )
+        })
+    }
+
     async fn get_chat_events(
         &self,
         session_id: Uuid,
@@ -3750,6 +3839,210 @@ mod tests {
             store.close().await.unwrap();
         }
         assert!(atteints >= 7, "{atteints} points atteints");
+    }
+
+    fn attribue(
+        session_id: Uuid,
+        seq: i64,
+        actor: Uuid,
+        texte: &str,
+    ) -> crate::chat::provenance::AttributedChatEvent {
+        crate::chat::provenance::AttributedChatEvent::new(
+            evenement(session_id, seq),
+            crate::chat::provenance::TurnProvenance { actor },
+            texte.to_string(),
+        )
+        .unwrap()
+    }
+
+    /// P1: the provenance of an attributed line is private (no ordinary reader carries
+    /// it), durable (read back after the store was closed and reopened), scoped to the
+    /// `(session, event)` pair, and `None` for a line stored without one (the history).
+    #[tokio::test]
+    async fn p1_provenance_privee_durable_et_bornee_a_la_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = ouvrir(&base);
+        let s = Uuid::new_v4();
+        let autre = Uuid::new_v4();
+        let acteur = Uuid::new_v4();
+        store.create_chat_session(&session(s)).await.unwrap();
+        store.create_chat_session(&session(autre)).await.unwrap();
+        let attribuee = attribue(s, 1, acteur, "texte-visible-p1");
+        let id_attribuee = attribuee.record.id;
+        store
+            .store_attributed_chat_event(s, attribuee)
+            .await
+            .unwrap();
+        let historique = evenement(s, 2);
+        let id_historique = historique.id;
+        store.store_chat_events(s, vec![historique]).await.unwrap();
+        store.close().await.unwrap();
+        drop(store);
+
+        let store = ouvrir(&base);
+        assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+        let lue = store
+            .get_chat_event_provenance(s, id_attribuee)
+            .await
+            .unwrap()
+            .expect("the provenance survives the reopening");
+        assert_eq!(lue.provenance.actor, acteur);
+        assert_eq!(lue.visible_text, "texte-visible-p1");
+        assert!(
+            store
+                .get_chat_event_provenance(s, id_historique)
+                .await
+                .unwrap()
+                .is_none(),
+            "a line stored without provenance reads back None"
+        );
+        assert!(
+            store
+                .get_chat_event_provenance(autre, id_attribuee)
+                .await
+                .unwrap()
+                .is_none(),
+            "scoped to the session: another session's pair answers None"
+        );
+        assert!(store
+            .get_chat_event_provenance(s, Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_none());
+        // No ordinary reader carries it.
+        let evts = store.get_chat_events(s, 0, 10).await.unwrap();
+        assert_eq!(evts.len(), 2);
+        let vu = format!("{evts:?}");
+        assert!(!vu.contains("texte-visible-p1"), "{vu}");
+        assert!(!vu.contains(&acteur.to_string()), "{vu}");
+        store.close().await.unwrap();
+    }
+
+    /// P2 — INJECTED interruption then CLEAN close (not a process kill): an attributed line
+    /// whose creation stopped before each write step is absent, or whole WITH its
+    /// provenance, once the store reopens. The record and the provenance are properties of
+    /// one node written under one draft marker. A SIGKILL of the process is T4's witness,
+    /// separate from this one.
+    #[tokio::test]
+    async fn p2_interruption_injectee_puis_close_evenement_attribue_jamais_sans_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let acteur = Uuid::new_v4();
+        let mut atteints = 0;
+        for k in 1..=30 {
+            let base = dir.path().join(format!("p{k}"));
+            let store = ouvrir(&base);
+            let s = Uuid::new_v4();
+            store.create_chat_session(&session(s)).await.unwrap();
+            let ev = attribue(s, 1, acteur, "texte-visible-p2");
+            let id = ev.record.id;
+            store.interrompre_au_prochain(Interruption::AvantEtape(k));
+            let issue = store.store_attributed_chat_event(s, ev).await;
+            store.close().await.unwrap();
+            drop(store);
+            if issue.is_ok() {
+                break;
+            }
+            atteints += 1;
+            let store = ouvrir(&base);
+            assert!(
+                store.rapport_d_ouverture().en_quarantaine.is_empty(),
+                "k={k} : {:?}",
+                store.rapport_d_ouverture().en_quarantaine
+            );
+            let evts = store.get_chat_events(s, 0, 10).await.unwrap();
+            assert!(evts.len() <= 1, "k={k} : {evts:?}");
+            if let Some(e) = evts.first() {
+                assert_eq!(e.id, id, "k={k}");
+                let lue = store.get_chat_event_provenance(s, id).await.unwrap();
+                assert_eq!(
+                    lue.map(|p| (p.provenance.actor, p.visible_text)),
+                    Some((acteur, "texte-visible-p2".to_string())),
+                    "k={k} : a visible line without its provenance"
+                );
+            }
+            store.close().await.unwrap();
+        }
+        assert!(atteints >= 9, "{atteints} points atteints");
+    }
+
+    /// P3: two lines of the same `(session, event id)` make the private read ambiguous:
+    /// refused, never one of them picked.
+    #[tokio::test]
+    async fn p3_deux_lignes_du_meme_evenement_refusees_comme_ambigues() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ouvrir(&dir.path().join("base"));
+        let s = Uuid::new_v4();
+        store.create_chat_session(&session(s)).await.unwrap();
+        let premiere = attribue(s, 1, Uuid::new_v4(), "a");
+        let id = premiere.record.id;
+        let mut seconde = attribue(s, 2, Uuid::new_v4(), "b");
+        seconde.record.id = id;
+        store
+            .store_attributed_chat_event(s, premiere)
+            .await
+            .unwrap();
+        store.store_attributed_chat_event(s, seconde).await.unwrap();
+        assert!(store.get_chat_event_provenance(s, id).await.is_err());
+        store.close().await.unwrap();
+    }
+
+    /// P4: deleting the events of a session deletes their provenance with their nodes,
+    /// now and after the store reopens.
+    #[tokio::test]
+    async fn p4_suppression_des_evenements_emporte_la_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = ouvrir(&base);
+        let s = Uuid::new_v4();
+        store.create_chat_session(&session(s)).await.unwrap();
+        let ev = attribue(s, 1, Uuid::new_v4(), "a");
+        let id = ev.record.id;
+        store.store_attributed_chat_event(s, ev).await.unwrap();
+        assert!(store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .is_some());
+        store.delete_chat_events(s).await.unwrap();
+        assert!(store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .is_none());
+        store.close().await.unwrap();
+        drop(store);
+        let store = ouvrir(&base);
+        assert!(store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .is_none());
+        store.close().await.unwrap();
+    }
+
+    /// P5: an attachment-only turn has an authentically empty typed text: it reads back
+    /// `Some("")` after reopening, distinct from a historical line (`None`).
+    #[tokio::test]
+    async fn p5_texte_tape_vide_relu_vide_distinct_de_l_historique() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = ouvrir(&base);
+        let s = Uuid::new_v4();
+        store.create_chat_session(&session(s)).await.unwrap();
+        let ev = attribue(s, 1, Uuid::new_v4(), "");
+        let id = ev.record.id;
+        store.store_attributed_chat_event(s, ev).await.unwrap();
+        store.close().await.unwrap();
+        drop(store);
+        let store = ouvrir(&base);
+        let lue = store
+            .get_chat_event_provenance(s, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lue.visible_text, "");
+        store.close().await.unwrap();
     }
 
     /// C2: a setting whose creation was interrupted never reads back `""`.
