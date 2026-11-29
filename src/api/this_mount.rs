@@ -35,10 +35,26 @@
 //! store (builder.rs:1230-1240 au pin) : le montage T01 est in-memory, sans
 //! garde d'écriture. `POST /health → 405` prouve la méthode du probe, pas la
 //! garde de toutes les écritures. La **seule** route publique
-//! garantie est [`THIS_HEALTH_PATH`] (`GET /health` → `{"status":"ok"}`). Le
-//! catalogue étant vide dans ce lot, **aucune route d'entité ni d'écriture
-//! n'existe** : une écriture ne peut pas passer. La preuve tient donc sur :
-//! santé publique 200, écriture refusée (405), inconnu 404 sans repli SPA.
+//! garantie est [`THIS_HEALTH_PATH`] (`GET /health` → `{"status":"ok"}`).
+//!
+//! **Rectification (relue au pin 99e58ed4).** Le catalogue vide supprime les routes
+//! d'**entité**, pas les routes de **lien** : `RestExposure::build_router` monte
+//! toujours `build_link_routes` (`src/server/router.rs`), qui enregistre, même sans
+//! entité, `POST /{entity_type}/{entity_id}/{route_name}` (`create_linked_entity`) et
+//! `POST|PUT|DELETE /{source_type}/{source_id}/{route_name}/{target_id}`
+//! (`create_link`, `update_link`, `delete_link`). Ces routes **existent donc** dans le
+//! sous-arbre. Ce qui empêche une écriture n'est pas leur absence : c'est la couche
+//! d'autorisation de This, **armée par défaut** (`authorize: true`), où « l'abstention
+//! est un refus » hors des chemins déclarés publics (`/health`, `/healthz`, `/auth/`) —
+//! 403, en-tête `x-this-rs-authz: deny-abstain`
+//! (`server/middleware/authorization.rs`, `authorization_middleware`, branche
+//! `Decision::Abstain`). Un chemin dont le premier segment n'est le pluriel d'aucune
+//! entité enregistrée s'abstient. Désarmer cette couche
+//! (`ServerBuilder::without_authorization`) rouvrirait ces routes sur un store
+//! in-memory. La preuve tient donc sur : santé publique 200, écriture de santé 405
+//! (la méthode du probe seulement), **écritures de lien 403 sans aucun lien créé**
+//! (`link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing`,
+//! feature ON), inconnu 404 sans repli SPA.
 //!
 //! # Porte avant T02 — l'ordre des couches
 //!
@@ -52,6 +68,18 @@
 //! chemin d'écriture dans le sous-arbre exigerait la trace et la garde PO, ou
 //! une décision explicite qu'il n'en a pas besoin. Porte inscrite ici, pas
 //! supposée.
+//!
+//! **Ce que T02 devra brancher, explicitement** — rien de ceci n'est hérité
+//! automatiquement par les routes métier du nouveau sous-arbre :
+//! - le **principal PO** (l'identité de l'appelant, aujourd'hui portée par la couche
+//!   d'authentification de PO) : This ne le voit pas, son mappage d'identité reste à
+//!   fournir (`with_principal_mapping_shared`) ;
+//! - le **scope** et les politiques `auth:` des routes métier (sans politique
+//!   déclarée, l'abstention reste un refus) ;
+//! - la **garde d'écriture** : celle de PO (`ReadOnlyGate`) ne s'applique pas ici
+//!   (constat : garde levée, écriture PO 503, santé This 200), et `fence_writes` de This
+//!   n'est armé que sous `obrain` avec un store ;
+//! - le **CORS** et la **trace** de PO, posés avant le `nest`.
 //!
 //! # Ce que ce module ne fait pas, volontairement
 //!
@@ -115,13 +143,24 @@ async fn not_found_in_this_subtree() -> impl axum::response::IntoResponse {
 /// Construit l'arbre This au pin compilé.
 ///
 /// Aucun module n'est enregistré : le catalogue est vide, donc This ne sert que
-/// sa propre surface — `/_this/...`, la santé `/health` et `/healthz`, les liens
-/// (sans données). Aucune route d'écriture, aucune route d'entité métier.
+/// sa propre surface — `/_this/...`, la santé `/health` et `/healthz`, et les
+/// routes de **lien** génériques (sans données). Aucune route d'entité métier.
+/// Les routes de lien en écriture (POST, PUT, DELETE) **existent** mais sont
+/// refusées par l'autorisation de This (voir la rectification en tête de module).
 #[cfg(feature = "this-mount")]
 pub fn build_this_subtree() -> Result<Router, String> {
-    use this::prelude::{InMemoryLinkService, ServerBuilder};
+    build_this_subtree_over(this::prelude::InMemoryLinkService::new())
+}
+
+/// Même construction, avec le service de liens **fourni** : c'est ce qui permet à un
+/// test d'observer, sur le même magasin partagé (`InMemoryLinkService` est `Clone` et
+/// partage son état), qu'aucun lien n'a été écrit. Aucun changement de comportement
+/// pour [`build_this_subtree`].
+#[cfg(feature = "this-mount")]
+fn build_this_subtree_over(links: this::prelude::InMemoryLinkService) -> Result<Router, String> {
+    use this::prelude::ServerBuilder;
     ServerBuilder::new()
-        .with_link_service(InMemoryLinkService::new())
+        .with_link_service(links)
         .build()
         .map(|router| router.fallback(not_found_in_this_subtree))
         .map_err(|e| format!("this-rs: ServerBuilder::build a échoué : {e}"))
@@ -323,19 +362,110 @@ mod tests {
             "corps de santé : {body}"
         );
 
-        // refus d'écriture : la santé n'accepte que GET, et aucune route
-        // d'entité n'existe (catalogue vide)
+        // la santé n'accepte que GET : ceci prouve la méthode du probe, PAS la
+        // garde des écritures (les routes de lien en écriture existent et sont
+        // refusées par l'autorisation : voir le test dédié)
         let (status, _) = call(app.clone(), Method::POST, "/_framework/health").await;
         assert_eq!(
             status,
             StatusCode::METHOD_NOT_ALLOWED,
-            "aucune écriture n'est servie"
+            "la santé n'accepte que GET"
         );
 
         // route inconnue courte → 404, pas le repli SPA
         let (status, body) = call(app, Method::GET, "/_framework/inconnu").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.contains(SPA_MARKER), "pas de repli SPA : {body}");
+    }
+
+    /// **Écritures de lien sous le montage** : avec le pin compilé, les routes de lien
+    /// en écriture EXISTENT (`create_linked_entity`, `create_link`, `update_link`,
+    /// `delete_link`, `server/router.rs` au pin) et c'est l'autorisation de This qui les
+    /// refuse — 403, `x-this-rs-authz: deny-abstain` — sans qu'aucun lien soit écrit.
+    ///
+    /// Les URL ont la **forme exacte** des routes enregistrées (UUID réels, 3 et 4
+    /// segments) : un 403 ne peut donc pas venir d'une URL mal formée. Le témoin de
+    /// contrôle l'établit : une forme qu'aucune route ne reconnaît rend le 404 du
+    /// repli du sous-arbre, pas un 403.
+    #[cfg(feature = "this-mount")]
+    #[tokio::test]
+    async fn link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing() {
+        use this::prelude::{InMemoryLinkService, LinkService};
+
+        let links = InMemoryLinkService::new();
+        let subtree = build_this_subtree_over(links.clone())
+            .expect("le pin 99e58ed4 doit construire un arbre");
+        let app = mount_if(po_shaped_router(), true, Some(subtree));
+
+        async fn send(
+            app: Router,
+            method: Method,
+            uri: &str,
+        ) -> (StatusCode, Option<String>, String) {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("requête");
+            let resp = app.oneshot(req).await.expect("le routeur répond");
+            let status = resp.status();
+            let authz = resp
+                .headers()
+                .get("x-this-rs-authz")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("corps");
+            (status, authz, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        let (source, target) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let four = format!("/_framework/users/{source}/cars-owned/{target}");
+        let three = format!("/_framework/users/{source}/cars-owned");
+        let writes = [
+            (Method::POST, four.clone()), // create_link
+            (Method::PUT, four.clone()),  // update_link
+            (Method::DELETE, four),       // delete_link
+            (Method::POST, three),        // create_linked_entity
+        ];
+        for (method, uri) in writes {
+            let (status, authz, body) = send(app.clone(), method.clone(), &uri).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} : refusé par l'autorisation de This, corps : {body}"
+            );
+            assert_eq!(
+                authz.as_deref(),
+                Some("deny-abstain"),
+                "{method} {uri} : c'est bien la couche d'autorisation de This qui répond"
+            );
+            assert!(
+                !body.contains(SPA_MARKER),
+                "{method} {uri} : pas de repli SPA : {body}"
+            );
+        }
+
+        // Non-mutation : le magasin partagé n'a reçu aucun lien.
+        assert!(
+            links.list().await.expect("liste").is_empty(),
+            "aucune écriture de lien n'a abouti"
+        );
+
+        // Témoin de contrôle : une forme qu'aucune route ne reconnaît n'est PAS un 403 —
+        // c'est le 404 du repli du sous-arbre. Le 403 ci-dessus vient donc bien d'une
+        // route reconnue puis refusée, pas d'un chemin inconnu.
+        let (status, authz, _) = send(app.clone(), Method::POST, "/_framework/inconnu").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(authz, None, "le repli n'est pas la couche d'autorisation");
+
+        // Contrôles PO inchangés : /mcp et /ws/events répondent comme sans montage.
+        let (status, body) = call(app.clone(), Method::POST, "/mcp").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "mcp-po"));
+        let (status, body) = call(app, Method::GET, "/ws/events").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ws-po"));
     }
 
     /// **Unicité des révisions Cargo** : le rev de `this-rs` est déclaré une fois,

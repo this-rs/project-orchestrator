@@ -224,7 +224,8 @@ pub(crate) fn create_router_with_gate_configured(
     //
     // PORTE (avant T02) : ce `nest` arrive APRÈS la garde de lecture seule, la
     // trace et le CORS. Le sous-arbre This n'en hérite donc PAS. Correct ici —
-    // catalogue vide, aucune écriture possible, et This arme `authorize` (son
+    // catalogue vide, aucune route d'entité (les routes de LIEN en écriture existent mais
+    // sont refusées par l'autorisation de This, 403 — voir `api::this_mount`), et This arme `authorize` (son
     // `fence_writes` n'est armé que sous `obrain` avec store, absent ici). Avant
     // qu'un store métier y soit branché, cet
     // ordre des couches doit être revu (voir `api::this_mount`, section

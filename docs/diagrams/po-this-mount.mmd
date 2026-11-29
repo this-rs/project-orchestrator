@@ -1,12 +1,13 @@
 %% name: po-this-mount
 %% covers: backend:src/api/this_mount.rs
-%% verified: 2017b45f
+%% verified: 74cbad0c
 %% ---
 %% PROUVE : où et quand l'arbre This est monté à côté d'Axum (lot T01, O-THISRS-1, PR #1354) :
 %%   éteint par défaut, deux fois (feature Cargo `this-mount`, puis variable `PO_THIS_MOUNT`) ;
 %%   monté sous `/_framework` par `nest`, AVANT `attach_frontend`, donc devant le repli SPA ;
 %%   les routes REST, MCP et WebSocket de PO restent servies par PO, montage ou non.
-%%   Relu contre le code de la branche feat/t01-this-mount-pr (2017b45f).
+%%   Relu contre le code de la branche feat/t01-this-mount-pr (74cbad0c) ; le test des écritures de
+%%   lien est ÉCRIT après ce sha et n'a pas encore été exécuté (voir NON ETABLI).
 %% ---
 %% SOURCES LUES :
 %%   src/api/this_mount.rs (enabled_from, mount_if, mount_if_enabled_with, build_this_subtree,
@@ -16,11 +17,17 @@
 %% ---
 %% NON ETABLI :
 %%   le sous-arbre This n'hérite PAS de la garde de lecture seule, de la trace ni du CORS de PO
-%%   (le `nest` arrive après ces couches). Voulu pour ce lot (catalogue vide, aucune route
-%%   d'écriture) mais à REVOIR avant que T02 branche un store métier ; le test ci-dessous le
+%%   (le `nest` arrive après ces couches). Voulu pour ce lot (catalogue vide, aucune route d'entité) mais à REVOIR avant que T02 branche un store métier ; le test ci-dessous le
 %%   constate (santé This 200 garde levée) sans le justifier pour la suite ;
 %%   le build par défaut (OFF) n'est prouvé ici que par ses tests et par le graphe Cargo ; le
 %%   verdict CI du pas OFF n'est pas relevé dans ce diagramme ;
+%%   les routes de LIEN en écriture (POST, PUT, DELETE) EXISTENT dans le sous-arbre au pin 99e58ed4
+%%   (server/router.rs, build_link_routes, monté même sans entité) : seul le refus par défaut de
+%%   l'autorisation de This (armée par défaut, abstention = refus) les empêche d'écrire. Le test
+%%   link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing (feature ON)
+%%   est écrit, formaté, NON COMPILÉ ni exécuté à ce jour ; la CI le jouera ;
+%%   T02 devra brancher explicitement le principal PO, le scope, la garde d'écriture, le CORS et la
+%%   trace sur ses routes métier : le sous-arbre ne les hérite pas ;
 %%   `fence_writes` de This n'est armé que sous la feature `obrain` avec un store : absent ici ;
 %%   l'erreur nommée de build_this_subtree sans la feature : aucun test ne l'exerce (lue dans le code) ;
 %%   la CI rejoue les tests ON et OFF sur le SHA publié ; ce diagramme n'en tient pas lieu.
@@ -47,6 +54,7 @@ flowchart TD
     PREFIX["✅ /_this reste au framework, hors du préfixe monté : le SPA répond ;<br/>test: the_mount_does_not_claim_this_s_own_prefix"]
     SPA["⚪ attach_frontend : repli SPA pour tout le reste"]
     COEX["✅ POST /mcp et GET /ws/events : réponses identiques avec ou sans montage ;<br/>endpoint OAuth public 200 MCP actif, montage ou non ;<br/>test: mcp_and_ws_are_not_masked_by_the_mount, the_real_composer_mounts_this_only_when_asked (feature ON)"]
+    LINKW["⚠️ routes de lien POST, PUT, DELETE présentes même catalogue vide (build_link_routes, pin 99e58ed4) ;<br/>refusées par l'autorisation de This : 403, x-this-rs-authz: deny-abstain, aucun lien écrit ;<br/>test: link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing (écrit, NON exécuté à ce jour)"]
     GAP["⚠️ le sous-arbre This ne passe pas par la garde lecture seule de PO ;<br/>garde levée : écriture PO 503, santé This 200 ;<br/>test: the_real_composer_mounts_this_only_when_asked (constat, pas une justification)"]
 
     ROUTER --> LAYERS --> FEATURE
@@ -58,5 +66,7 @@ flowchart TD
     NEST --> PREFIX
     LAYERS --> COEX
     NEST --> GAP
+    NEST --> LINKW
 
     style GAP fill:#fff3cd,stroke:#b58105
+    style LINKW fill:#fff3cd,stroke:#b58105
