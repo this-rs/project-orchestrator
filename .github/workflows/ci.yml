@@ -17,7 +17,7 @@ jobs:
   linux-ui:
     if: github.ref == 'refs/heads/qa/1343-linux-ui'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       BACKEND_SHA: 91456654d82deb0c815d0bec135c226abedfa2c8
       FRONTEND_SHA: 92e025d59084aa9e612531a3dbd41412861ccbcc
@@ -27,12 +27,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: po-1343-linux-package-${{ env.BACKEND_SHA }}
-          path: ${{ runner.temp }}/po-1343-linux
-          run-id: ${{ inputs.package_run }}
-          github-token: ${{ github.token }}
       - name: Prepare the application and accessible display
         run: |
           sudo apt-get -o Acquire::Retries=5 update
@@ -47,5 +41,27 @@ jobs:
           trap 'docker --context default logout ghcr.io >/dev/null' EXIT
           docker --context default pull "$QA_NEO4J"
           docker --context default pull "$QA_MEILI"
+      - name: Wait for the exact package build
+        timeout-minutes: 40
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.package_run }}
+        run: |
+          [[ $PACKAGE_RUN =~ ^[0-9]+$ ]]
+          while true; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN")
+            jq -e '.head_branch == "qa/1343-linux-bundle"' <<< "$run" >/dev/null
+            if jq -e '.status == "completed"' <<< "$run" >/dev/null; then
+              jq -e '.conclusion == "success"' <<< "$run" >/dev/null
+              break
+            fi
+            sleep 15
+          done
+      - uses: actions/download-artifact@v8
+        with:
+          name: po-1343-linux-package-${{ env.BACKEND_SHA }}
+          path: ${{ runner.temp }}/po-1343-linux
+          run-id: ${{ inputs.package_run }}
+          github-token: ${{ github.token }}
       - name: Exercise the installed package with a fresh profile
         run: bash scripts/qa-1343-linux-run.sh "$RUNNER_TEMP/po-1343-linux"
