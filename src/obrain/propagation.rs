@@ -1273,4 +1273,69 @@ mod tests {
             "{texte}"
         );
     }
+
+    /// The writer is held between its engine writes and its fsync (the pause of
+    /// `rendre_durable`). A scoped read must NOT answer in that window: it waits on the
+    /// writer lock, then answers the NEW state once the write is acknowledged. It never
+    /// answers the old state from the engine (which already shows the write) nor a mix.
+    /// Note: the old-state answer requested for this window is not what this design does;
+    /// the read blocks instead, which is the snapshot guarantee.
+    #[tokio::test]
+    async fn la_lecture_attend_l_acquittement_d_une_ecriture_pas_encore_durable() {
+        let at = Utc::now() - Duration::days(1);
+        let store = std::sync::Arc::new(ObrainGraphStore::open_temporary().unwrap());
+        let p = projet("durable");
+        store.create_project(&p).await.unwrap();
+        let (g, a, x) = (uuid(0x51), uuid(0x52), uuid(0x53));
+        for n in [
+            note(Some(p.id), g),
+            note(Some(p.id), a),
+            note(Some(p.id), x),
+        ] {
+            store.create_note(&n).await.unwrap();
+        }
+        store.create_synapses(g, &[(a, 0.9)]).await.unwrap();
+        let r = requete(PropagationScope::Project(p.id), vec![(g, 1.0)], at);
+        let avant = store.propagate_scoped_activation(&r).await.unwrap();
+        let ids = |v: &ScopedActivation| {
+            v.activated
+                .iter()
+                .map(|x| x.note_id)
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(ids(&avant), HashSet::from([g, a]));
+
+        let (arrivee, attente) = tokio::sync::oneshot::channel();
+        let (reprendre, reprise) = std::sync::mpsc::channel();
+        *store.interne.pause_durabilite.lock().unwrap() = Some((arrivee, reprise));
+        let ecrivain = {
+            let s = store.clone();
+            tokio::spawn(async move { s.create_synapses(g, &[(x, 0.5)]).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), attente)
+            .await
+            .expect("l'écrivain n'a pas atteint la durabilité")
+            .unwrap();
+
+        let mut lecture = {
+            let s = store.clone();
+            let r = r.clone();
+            tokio::spawn(async move { s.propagate_scoped_activation(&r).await })
+        };
+        let pendant =
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut lecture).await;
+        assert!(
+            pendant.is_err(),
+            "la lecture a répondu pendant que l'écriture n'était pas durable"
+        );
+
+        reprendre.send(()).unwrap();
+        ecrivain.await.unwrap().unwrap();
+        let apres = lecture.await.unwrap().unwrap();
+        assert_eq!(
+            ids(&apres),
+            HashSet::from([g, a, x]),
+            "le nouvel état, après acquittement"
+        );
+    }
 }
