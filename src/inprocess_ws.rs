@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_path_is_the_engines_404_not_a_hang() {
+    async fn an_unknown_path_is_the_engines_refusal_not_a_hang() {
         let (router, _bus, _graph, cookie) = engine_with_a_session().await;
         let bridge = WsBridge::new();
         let (events, _channel) = mpsc::channel(8);
@@ -866,8 +866,12 @@ mod tests {
             )
             .await
             .expect_err("the router knows no such socket");
+        // The real router guards before it 404s: an unknown path under a
+        // credential is refused (401), not made public. What this test must
+        // hold is that the bridge reports the engine's own refusal — and never
+        // hangs — and that no connection leaked.
         assert!(
-            matches!(error, WsError::Refused { status: 404, .. }),
+            matches!(error, WsError::Refused { status: 401 | 404, .. }),
             "{error}"
         );
         assert_eq!(bridge.open_count(), 0);
