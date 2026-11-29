@@ -1,13 +1,19 @@
 %% name: po-desktop-native-transport
-%% covers: backend:desktop/src-tauri/src/{ipc,ws_bridge}.rs backend:src/{inprocess,inprocess_ws,listener}.rs
-%% verified: 7eb5e27f3
+%% covers: backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return}.rs backend:src/{inprocess,inprocess_ws,listener}.rs backend:src/auth/native_login.rs
+%% verified: e809d9333
 %% ---
 %% PROUVE : comment la fenetre du bureau atteint le moteur SANS socket, et comment
-%%   l'ecoute HTTP devient une ressource qu'on allume et qu'on eteint.
+%%   l'ecoute HTTP devient une ressource qu'on allume et qu'on eteint. Et comment la
+%%   connexion OIDC revient du navigateur systeme sur le schema de l'application, sans
+%%   listener : transaction a usage unique, PKCE S256, marqueur de transport natif.
 %%
 %% NE PROUVE PAS : que l'application livree l'utilise. Le frontend (depot separe) doit
 %%   appeler les commandes ; une fenetre qui n'appelle pas `po_request` n'a pas de transport.
 %%   Ne prouve pas non plus que le binaire de bureau compile sur toutes les cibles.
+%%   Le retour OIDC n'est PAS qualifie dans le bundle empaquete (aucun fournisseur reel).
+%%   L'identite vient de l'endpoint UserInfo : ni id_token ni nonce ne sont valides.
+%%   Windows et Linux : application deja lancee, le retour exige tauri-plugin-single-instance
+%%   (absent) ; seul le demarrage a froid est relaye.
 %%
 %% L'INVARIANT : la fenetre ne depend JAMAIS du socket. Aucun listener au demarrage ;
 %%   l'exposition HTTP est un effet de bord optionnel, et son echec ne remonte pas au moteur.
@@ -42,6 +48,15 @@ flowchart TD
 
   streams["les 4 routes /ws/*<br/>tache propre a chaque upgrade<br/>(axum 0.8 ne les arrete pas avec le serveur)"]
 
+  subgraph oidc["Retour OIDC natif — navigateur systeme, aucun listener"]
+    begin["POST /auth/oidc/native/begin<br/>exige le marqueur NativeTransport :<br/>extension de requete posee par build_request,<br/>jamais un en-tete"]
+    store["src/auth/native_login.rs — NativeLoginStore<br/>state a usage unique (garde hache), verifier PKCE<br/>gardé dans le moteur, expiration 5 min,<br/>rejeu, redirection exacte"]
+    browser["navigateur systeme<br/>open_url(auth_url) · PKCE S256"]
+    scheme["desktop/src-tauri/src/oidc_return.rs<br/>deep link holdings.ffs.project-orchestrator:/oidc/callback<br/>is_return_candidate : schema enregistre, sans hote"]
+    complete["POST /auth/oidc/native/complete %7B url %7D<br/>parseur strict : doublons, fragment, code+error<br/>refuses AVANT de depenser la transaction"]
+    exchange["echange du code avec le verifier<br/>identite par UserInfo, puis la fin de login<br/>du callback web (cookie dans le jar)"]
+  end
+
   page -->|invoke| origin
   origin --> transport
   origin --> request
@@ -62,6 +77,16 @@ flowchart TD
   wsb --> duplex
   duplex -->|upgrade reel| router
   serve -.->|"repli quand ON"| duplex
+  dispatch -->|marqueur NativeTransport| begin
+  begin --> store
+  store -->|auth_url| page
+  page -->|open_url| browser
+  browser -->|"redirection enregistree"| scheme
+  scheme -.->|"po://oidc-callback %7B url %7D, jamais journalise"| page
+  page -->|po_request| complete
+  complete --> store
+  store --> exchange
+  exchange --> jar
 
   note1["OFF par defaut : aucun socket, pas meme loopback.<br/>ON : IP choisie (loopback proposee), jamais remplacee en silence."]
   note2["Ce que ce listener n'installe pas : le plafond de connexions<br/>et la quota fd_guard du serveur autonome (orchestrator serve)."]
