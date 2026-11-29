@@ -360,7 +360,12 @@ mod tests {
             .lines()
             .skip_while(|l| !l.trim_start().starts_with("[repo.this]"))
             .skip(1)
-            .find(|l| l.trim_start().starts_with("rev = "))
+            // `pins.toml` aligne ses `=` (`rev  = "…"`) : on ne présume pas l'espacement.
+            .find(|l| {
+                let l = l.trim_start();
+                l.strip_prefix("rev")
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            })
             .and_then(|l| l.split('"').nth(1))
             .expect("pins.toml doit déclarer le rev du repo.this");
         assert_eq!(rev_in_pins, THIS_PIN, "pins.toml et THIS_PIN divergent");
