@@ -82,6 +82,10 @@ sur Windows).
 | R8 | sinon | la disposition nominale de la classe | `presente-et-conforme` |
 | R9 | fichier présent qu'aucune entrée ne nomme | `lecture_seule` | `orphelin` |
 
+R1 et R2 s'appliquent avant la résolution du chemin et le calcul d'empreinte.
+La sortie JSON indique `"present": null` pour ces entrées, dont la présence
+n'a pas été vérifiée.
+
 Deux invariants en découlent, et le vérificateur les contrôle après coup
 (`controler_reprises`) : **une `reprise` exige présence ET empreinte enregistrée ET concordance ET
 classe reprenable** ; et **rien d'absent, d'orphelin, de secret ou de divergent n'est jamais une

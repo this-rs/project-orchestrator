@@ -91,18 +91,22 @@ def constat(cible: Path | None) -> dict:
     return {"present": True, "hash": empreinte(cible), "taille": cible.stat().st_size}
 
 
-def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dict) -> tuple[str, str]:
-    """La chaine de regles du document, dans l'ordre. Chaque retour est nomme."""
-    classe = artefact["classe"]
-    regle = catalogue[classe]
-    h = (artefact.get("hash") or {}).get("valeur")
-
+def refus_avant_constat(classe: str, regle: dict) -> tuple[str, str] | None:
+    """R1 et R2 ne necessitent aucun acces au chemin de l'artefact."""
     # R1 — un secret ne se copie ni ne s'empreint, quoi qu'il arrive ensuite.
     if classe in SECRET_CLASSES:
         return "incompatible", "secret-hors-manifeste"
     # R2 — une classe que PO ne possede pas ne s'ouvre que par la procedure de son proprietaire.
     if regle["disposition_nominale"] == "incompatible":
         return "incompatible", "hors-procedure"
+    return None
+
+
+def decider_apres_constat(
+    artefact: dict, regle: dict, instances: list[str], constat_: dict
+) -> tuple[str, str]:
+    """Regles R3 a R8, une fois R1 et R2 ecartees."""
+    h = (artefact.get("hash") or {}).get("valeur")
     # R3 — un derive se reconstruit ; ses octets ne l'attestent jamais.
     if regle["derivable"]:
         return "reconstitution", "reconstruit-depuis-la-source"
@@ -117,10 +121,10 @@ def decider(artefact: dict, catalogue: dict, instances: list[str], constat_: dic
             return "incompatible", "fichier-absent"
         return "lecture_seule", "absent"
     # R6 — les octets ne sont pas ceux enregistres : jamais une reprise.
-    if constat_["hash"] != h:
+    if constat_["hash"] != h or constat_["taille"] != artefact["taille"]:
         return "incompatible", "hash-divergent"
     # R7 — une transcription ne reprend que si son instance est encore declaree.
-    if classe == "transcription-native" and artefact.get("instance") not in instances:
+    if artefact["classe"] == "transcription-native" and artefact.get("instance") not in instances:
         return "lecture_seule", "instance-absente"
     return regle["disposition_nominale"], "presente-et-conforme"
 
@@ -140,17 +144,20 @@ def verifier(manifeste: dict, racine: Path) -> list[dict]:
         if cle in vus:
             raise SystemExit(f"cle dupliquee dans le manifeste: {cle}")
         vus.add(cle)
-        cible = resoudre(racine, artefact["chemin"])
-        c = constat(cible)
-        # Une empreinte enregistree ne vaut que si la taille concorde aussi.
-        disposition, raison = decider(artefact, catalogue, instances, c)
-        if disposition == "reprise" and c["present"] and c["taille"] != artefact["taille"]:
-            disposition, raison = "incompatible", "hash-divergent"
+        regle = catalogue[artefact["classe"]]
+        refus = refus_avant_constat(artefact["classe"], regle)
+        if refus is None:
+            c = constat(resoudre(racine, artefact["chemin"]))
+            disposition, raison = decider_apres_constat(artefact, regle, instances, c)
+            present = c["present"]
+        else:
+            disposition, raison = refus
+            present = None
         verdicts.append(
             {
                 "cle": cle,
                 "chemin": artefact["chemin"],
-                "present": c["present"],
+                "present": present,
                 "disposition": disposition,
                 "raison": raison,
                 "attendu": artefact["attendu"],
@@ -161,19 +168,25 @@ def verifier(manifeste: dict, racine: Path) -> list[dict]:
 
 def orphelins(manifeste: dict, racine: Path) -> list[dict]:
     nommes = set()
+    exclus = set()
     for artefact in manifeste["artefacts"]:
-        if artefact["chemin"]:
-            nommes.add(str(resoudre(racine, artefact["chemin"])))
+        chemin = artefact["chemin"]
+        if not chemin:
+            continue
+        classe = artefact["classe"]
+        if refus_avant_constat(classe, manifeste["catalogue"][classe]) is None:
+            nommes.add(resoudre(racine, chemin))
+        else:
+            exclus.add(Path(chemin).as_posix())
     trouves = []
     for fichier in sorted(racine.rglob("*")):
-        if not fichier.is_file():
-            continue
-        if str(fichier.resolve()) in nommes:
+        relatif = fichier.relative_to(racine).as_posix()
+        if relatif in exclus or not fichier.is_file() or fichier.resolve() in nommes:
             continue
         trouves.append(
             {
-                "cle": f"orphelin/{fichier.relative_to(racine).as_posix()}",
-                "chemin": fichier.relative_to(racine).as_posix(),
+                "cle": f"orphelin/{relatif}",
+                "chemin": relatif,
                 "present": True,
                 "disposition": "lecture_seule",
                 "raison": "orphelin",
