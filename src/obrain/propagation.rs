@@ -394,7 +394,7 @@ impl<'a> FournisseurVoisins<'a> {
         let mut vus: HashSet<NodeId> = HashSet::new();
         let mut admis = Vec::new();
         for (v, e) in aretes {
-            if !self.db.store().edge_type(e).is_some_and(|t| &*t == SYNAPSE) || v == n {
+            if self.db.store().edge_type(e).is_none_or(|t| &*t != SYNAPSE) || v == n {
                 continue;
             }
             if !vus.insert(v) {
@@ -1014,11 +1014,10 @@ mod tests {
         }
     }
 
-    fn rappel_natif(
-        db: &ObrainDB,
-        etat: &Etat,
-        r: &ScopedPropagation,
-    ) -> Result<(HashMap<Uuid, f64>, Comptes, HashMap<Uuid, NodeId>)> {
+    /// Résultat du rappel natif : scores, comptes et correspondance UUID → nœud.
+    type RappelNatif = (HashMap<Uuid, f64>, Comptes, HashMap<Uuid, NodeId>);
+
+    fn rappel_natif(db: &ObrainDB, etat: &Etat, r: &ScopedPropagation) -> Result<RappelNatif> {
         let mut f = FournisseurVoisins::nouveau(db, etat, r)?;
         let mut uuid_de = HashMap::new();
         let mut sources = Vec::new();
