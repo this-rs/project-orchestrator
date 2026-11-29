@@ -599,7 +599,7 @@ jobs:
         run: >-
           cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop
           --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
-          --test prompt_completeness --test routing_metamorphic
+          --test prompt_completeness --test routing_metamorphic --test parity_chat
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.

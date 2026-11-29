@@ -204,7 +204,14 @@ fn short(v: &Value, absent: bool) -> String {
     }
     let s = serde_json::to_string(v).unwrap_or_default();
     if s.len() > 60 {
-        format!("{}…", &s[..60])
+        // Never slice mid-character: back off to the largest char boundary <= 60. A
+        // multibyte character (French, emoji) at the cut would panic and mask the very
+        // difference this string is meant to show.
+        let mut end = 60;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
     } else {
         s
     }
@@ -679,6 +686,29 @@ fn difference_message_names_rank_field_expected_and_got() {
     assert!(s.contains("content"), "{s}");
     assert!(s.contains("hello"), "{s}");
     assert!(s.contains("world"), "{s}");
+}
+
+#[test]
+fn short_truncates_on_a_char_boundary_never_mid_character() {
+    // 58 ASCII then 'é' (U+00E9, 2 bytes). serde_json wraps the value in quotes, so the
+    // serialized form is 62 bytes and byte 60 falls INSIDE 'é' (bytes 59..61). The old
+    // `&s[..60]` panicked ("byte index 60 is not a char boundary"), masking the very
+    // difference it was meant to print: a French field or a cut emoji must never hide it.
+    let v = json!(format!("{}{}", "a".repeat(58), "\u{e9}"));
+    let out = short(&v, false); // panicked before the fix
+    assert!(
+        out.ends_with('\u{2026}'),
+        "keeps the ellipsis suffix: {out}"
+    );
+    assert!(
+        std::str::from_utf8(out.as_bytes()).is_ok(),
+        "well-formed UTF-8: {out}"
+    );
+    let prefix = out.trim_end_matches('\u{2026}');
+    assert!(
+        prefix.is_ascii(),
+        "prefix stays ASCII, no split char: {prefix:?}"
+    );
 }
 
 // ===========================================================================
