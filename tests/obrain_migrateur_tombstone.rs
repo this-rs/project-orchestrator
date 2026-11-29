@@ -330,8 +330,15 @@ async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening
     let base = dir.path().join("base");
     let migrator = Neo4jToObrain::new(&inst.uri, "", "");
     let source_counts = migrator.source_counts().await.unwrap();
-    assert_eq!(source_counts.nodes.len(), 1);
-    assert_eq!(source_counts.nodes["Tombstone"], 7);
+    // Neo4jClient::new seeds the built-in profiles on the empty source.
+    let expected_nodes = std::collections::BTreeMap::from([
+        (
+            "AnalysisProfile".to_owned(),
+            project_orchestrator::graph::models::builtin_profiles().len(),
+        ),
+        ("Tombstone".to_owned(), 7),
+    ]);
+    assert_eq!(source_counts.nodes, expected_nodes);
     assert!(source_counts.relationships.is_empty());
     let copy = migrator
         .copy_reporting(&base)
