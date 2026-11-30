@@ -133,21 +133,24 @@ impl StorageBackend {
         // creates every route and background writer after `AppState::new`
         // returns, so nothing can write while a migration runs.
         let chosen = Self::resolve_kind(config, migrator, gate).await?;
-        let built = match chosen.kind {
-            BackendKind::Default => {
-                if let Some(path) = chosen
-                    .config
-                    .storage_obrain_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                {
-                    migrate::verifier_retour_default(std::path::Path::new(&crate::expand_tilde(
-                        path,
-                    )))?;
-                }
-                Self::default_backend(&chosen.config).await
+        // Refuse an unproved return to the default (Neo4j) backend BEFORE the
+        // factory builds it. Kept before the match so the arm below stays the
+        // exact `BackendKind::Default => Self::default_backend(` form the
+        // migration gate (G3) tripwire looks for — the check is a refusal that
+        // runs first, not a change to which backend the default builds.
+        if matches!(chosen.kind, BackendKind::Default) {
+            if let Some(path) = chosen
+                .config
+                .storage_obrain_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                migrate::verifier_retour_default(std::path::Path::new(&crate::expand_tilde(path)))?;
             }
+        }
+        let built = match chosen.kind {
+            BackendKind::Default => Self::default_backend(&chosen.config).await,
             BackendKind::Memory => Self::memory_backend(&chosen.config).await,
             BackendKind::Obrain => Self::obrain_backend(&chosen.config, chosen.scratch).await,
         };
