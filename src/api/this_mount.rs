@@ -89,8 +89,26 @@
 //!   Plan) qui branche un store. Ici **aucun module This n'est enregistré** : le
 //!   `InMemoryLinkService` satisfait le constructeur et ne stocke rien ;
 //! - aucune bascule : `PO_THIS_MOUNT` est le seul interrupteur.
+//!
+//! # T02.5a — la première route métier, et ce qu'elle emprunte à la porte ci-dessus
+//!
+//! [`route_projet`] ajoute **une** route PO au sous-arbre, par `merge` APRÈS
+//! `ServerBuilder::build` : `GET /_framework/projects/{project_id}/tasks`. Elle n'enregistre
+//! **aucun** module This (pas de `register_module`, pas de catalogue descriptor-only, pas de
+//! `EntityCreator` artificiel) : au pin compilé, `EntityFetcher::list_query` ne reçoit pas
+//! l'appelant et l'enregistrement descriptor-only exige un store pour les cinq entités.
+//! La route porte donc **sa propre** couche `require_auth` PO (le `nest` est hors de la
+//! couche `protected`), et un refus explicite si `auth_config` est `None` (dans ce mode,
+//! `require_auth` seul laisserait passer l'anonyme). Lecture seule : la garde d'écriture
+//! PO n'a rien à garder ici. Trace et CORS restent ceux de la porte (non hérités).
 
 use axum::Router;
+
+use super::handlers::OrchestratorState;
+
+/// T02.5a — la route PO `GET /projects/{project_id}/tasks` du sous-arbre (contrat D1).
+#[cfg(feature = "this-mount")]
+pub mod route_projet;
 
 /// Préfixe de l'arbre This. **Distinct de `/_this`**, qui appartient au framework.
 pub const THIS_MOUNT_PREFIX: &str = "/_framework";
@@ -208,6 +226,92 @@ pub fn mount_if_enabled_with(router: Router, enabled: bool) -> Router {
             router
         }
     }
+}
+
+/// Le composeur réel (`create_router_with_gate_configured`) passe par ici : comme
+/// [`mount_if_enabled_with`], plus la route PO de [`route_projet`] dans le même sous-arbre,
+/// branchée sur le store de `state`. Éteint, le routeur est rendu **tel quel** ; allumé mais
+/// non compilable (ou route non constructible), il est rendu tel quel en le disant.
+pub fn mount_if_enabled_with_state(
+    router: Router,
+    enabled: bool,
+    state: &OrchestratorState,
+) -> Router {
+    mount_if_enabled_with_state_impl(router, enabled, state)
+}
+
+/// Le lecteur du sous-arbre selon la feature : le store de `state` quand `this-mount` est
+/// compilé ; sinon le montage T01 d'avant, qui n'a aucune route PO (donc aucun lecteur).
+#[cfg(feature = "this-mount")]
+fn mount_if_enabled_with_state_impl(
+    router: Router,
+    enabled: bool,
+    state: &OrchestratorState,
+) -> Router {
+    mount_if_enabled_with_lecteur(
+        router,
+        enabled,
+        state,
+        route_projet::lecteur_du_store(state),
+    )
+}
+
+#[cfg(not(feature = "this-mount"))]
+fn mount_if_enabled_with_state_impl(
+    router: Router,
+    enabled: bool,
+    state: &OrchestratorState,
+) -> Router {
+    let _ = state;
+    mount_if_enabled_with(router, enabled)
+}
+
+/// Le MÊME montage, avec le lecteur **injecté** : c'est le point d'injection du banc HTTP
+/// (`route_projet::tests`), qui compte les appels et rend la page du port SANS que le
+/// `MockGraphStore` global porte `list_plan_tasks_scoped` — son défaut `Err(non porté)` est
+/// le témoin de `t02_port_scoped_ouvert` et de `t02_queryschema_tri`. Un seul chemin de
+/// composition, aucune variante de production.
+#[cfg(feature = "this-mount")]
+pub fn mount_if_enabled_with_lecteur(
+    router: Router,
+    enabled: bool,
+    state: &OrchestratorState,
+    lecteur: std::sync::Arc<dyn crate::api::this_task_descripteur::LectureTachesScopee>,
+) -> Router {
+    if !enabled {
+        return router;
+    }
+    match build_this_subtree_with_po_routes(state, lecteur) {
+        Ok(subtree) => {
+            tracing::info!(
+                prefix = THIS_MOUNT_PREFIX,
+                pin = THIS_PIN,
+                "montage This activé (avec la route PO projects/{{project_id}}/tasks)"
+            );
+            mount_if(router, true, Some(subtree))
+        }
+        Err(why) => {
+            tracing::warn!(
+                %why,
+                "montage This demandé mais impossible ; routeur PO inchangé"
+            );
+            router
+        }
+    }
+}
+
+/// L'arbre This du pin, puis la route PO par `merge` : les couches de This (autorisation,
+/// `fence_writes`) ne s'appliquent qu'aux routes déjà présentes au `build`, donc **pas** à
+/// la route PO, qui porte les siennes (voir [`route_projet`]). Le repli 404 du sous-arbre
+/// reste celui de This (un seul `fallback` entre les deux routeurs).
+#[cfg(feature = "this-mount")]
+fn build_this_subtree_with_po_routes(
+    state: &OrchestratorState,
+    lecteur: std::sync::Arc<dyn crate::api::this_task_descripteur::LectureTachesScopee>,
+) -> Result<Router, String> {
+    let this = build_this_subtree()?;
+    let po = route_projet::routeur(state.clone(), lecteur)?;
+    Ok(this.merge(po))
 }
 
 #[cfg(test)]

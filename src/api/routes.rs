@@ -226,11 +226,14 @@ pub(crate) fn create_router_with_gate_configured(
     // trace et le CORS. Le sous-arbre This n'en hérite donc PAS. Correct ici —
     // catalogue vide, aucune route d'entité (les routes de LIEN en écriture existent mais
     // sont refusées par l'autorisation de This, 403 — voir `api::this_mount`), et This arme `authorize` (son
-    // `fence_writes` n'est armé que sous `obrain` avec store, absent ici). Avant
-    // qu'un store métier y soit branché, cet
-    // ordre des couches doit être revu (voir `api::this_mount`, section
-    // « Porte avant T02 »).
-    let router = crate::api::this_mount::mount_if_enabled_with(router, this_mount_enabled);
+    // `fence_writes` n'est armé que sous `obrain` avec store, absent ici).
+    //
+    // T02.5a : la seule route métier du sous-arbre, `GET /_framework/projects/{project_id}/tasks`
+    // (lecture seule), porte SA PROPRE couche `require_auth` et refuse `auth_config = None`
+    // (`api::this_mount::route_projet`) : elle n'hérite pas de `protected`, et le dit. L'ordre
+    // global des couches n'est pas déplacé ici.
+    let router =
+        crate::api::this_mount::mount_if_enabled_with_state(router, this_mount_enabled, &state);
 
     attach_frontend(router, &state)
 }

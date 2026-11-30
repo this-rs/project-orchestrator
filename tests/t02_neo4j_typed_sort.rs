@@ -1,5 +1,5 @@
 use chrono::{NaiveDate, Utc};
-use neo4rs::{query, Graph};
+use neo4rs::query;
 use project_orchestrator::neo4j::{
     models::{PlanNode, ProjectNode, TaskNode},
     ChampTri, Neo4jClient, PlanStore, SensTri, TriTaches,
@@ -7,36 +7,31 @@ use project_orchestrator::neo4j::{
 use serde_json::json;
 use uuid::Uuid;
 
+// Le helper partagé D02b/T02 : un Neo4j jetable, attesté, vide, nettoyé.
+// Déclaré par un chemin explicite pour ne pas embarquer `harness`/`metamorphic`
+// dans ce binaire ; il est aussi publié par `tests/common/mod.rs`.
+#[path = "common/throwaway.rs"]
+mod throwaway;
+use throwaway::{assert_fresh, Throwaway};
+
 // The name matches the Architecture disposable runner's exact test filter.
 #[tokio::test]
-#[ignore = "requires the disposable T02 Neo4j runner"]
+#[ignore = "starts its own disposable Neo4j: needs Docker"]
 async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
-    let port: u16 = std::env::var("T02_FRESH_NEO4J_PORT")
-        .expect("use the disposable T02 runner")
-        .parse()
-        .unwrap();
-    assert!(port > 0);
-    let password =
-        std::env::var("T02_FRESH_NEO4J_PASSWORD").expect("use the disposable T02 runner");
-    let uri = format!("bolt://127.0.0.1:{port}");
-    let graph = Neo4jClient::new(&uri, "neo4j", &password).await.unwrap();
+    // L'instance est créée PAR CE TEST : port dynamique choisi par Docker
+    // (`-p 127.0.0.1::7687`), label aléatoire relu par `docker inspect`, supprimée
+    // au drop par son identifiant. Aucune base existante n'est nommée, aucune URI
+    // fournie par l'appelant.
+    let instance = Throwaway::start().await;
 
-    // Garde de fraîcheur : le runner doit être NEUF. Une base déjà peuplée est refusée avant la
-    // moindre écriture (le témoin ne doit jamais toucher une base existante).
-    {
-        let raw = Graph::new(uri.as_str(), "neo4j", password.as_str())
-            .await
-            .unwrap();
-        let mut r = raw
-            .execute(query("MATCH (n) RETURN count(n) AS c"))
-            .await
-            .unwrap();
-        let c: i64 = r.next().await.unwrap().expect("count").get("c").unwrap();
-        assert_eq!(
-            c, 0,
-            "base non vide : refus, le runner jetable doit être neuf"
-        );
-    }
+    // VACUITÉ avant toute écriture, sur une connexion NUE : `Neo4jClient::new`
+    // appelle `init_schema`, qui écrit des contraintes. Une base non vide (nœud,
+    // relation ou contrainte) est refusée ici, sans avoir rien écrit.
+    let raw = instance.graph().await;
+    assert_fresh(&raw).await;
+
+    // Le client de PO, une fois la base prouvée neuve.
+    let graph = Neo4jClient::new(instance.uri(), "", "").await.unwrap();
 
     let project_id = Uuid::new_v4();
     let project: ProjectNode = serde_json::from_value(json!({
@@ -76,9 +71,6 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
 
     // Normal creation writes "" and 0 for missing values. Only the fixture uses a
     // raw write to make row 10 stand for an older record with missing properties.
-    let raw = Graph::new(uri.as_str(), "neo4j", password.as_str())
-        .await
-        .unwrap();
     let mut result = raw
         .execute(
             query(
@@ -157,6 +149,99 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
     // Le même tri passe par le chemin de l'hôte : `query_from_args` (this) construit la requête
     // typée, `lire_requete_typee` (PO) la revérifie avec le descripteur effectif commun, puis
     // appelle le store. Attendu : priorité ASC puis date DESC, égalités par id, nuls à la fin.
+    // ----------------------------------------------------------------------------------
+    // CONTRAT HISTORIQUE de `/api/tasks` (`list_all_tasks_filtered`), conservé tel quel :
+    // * plan inconnu  -> 200, page vide et total 0 : le plan est un FILTRE (`MATCH`), pas
+    //   une autorisation, donc « invisible » ne veut pas dire 404 ;
+    // * `sort_by` inconnu -> ACCEPTÉ (pas de refus). MESURÉ : l'ordre n'est PAS celui
+    //   par défaut (défaut 30,50,20,10,40 ; inconnu 30,10,20,50,40), cf. l'assertion plus bas.
+    // Un 404 ou un 400 propre à une nouvelle route This ne se transpose pas ici sans
+    // décision produit : ces deux-là sont le contrat de l'ancienne route et restent.
+    // ----------------------------------------------------------------------------------
+    let inconnu = Uuid::new_v4();
+    let (page_inconnue, total_inconnu) = graph
+        .list_all_tasks_filtered(
+            Some(inconnu),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            0,
+            None,
+            "desc",
+        )
+        .await
+        .unwrap();
+    assert!(page_inconnue.is_empty(), "plan inconnu : page vide");
+    assert_eq!(total_inconnu, 0, "plan inconnu : total 0");
+
+    let defaut = graph
+        .list_all_tasks_filtered(
+            Some(plan.id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            0,
+            None,
+            "desc",
+        )
+        .await
+        .unwrap()
+        .0;
+    let tri_inconnu = graph
+        .list_all_tasks_filtered(
+            Some(plan.id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            0,
+            Some("ghost"),
+            "desc",
+        )
+        .await
+        .unwrap()
+        .0;
+    let defaut_ids: Vec<Uuid> = defaut.iter().map(|t| t.task.id).collect();
+    let inconnu_ids: Vec<Uuid> = tri_inconnu.iter().map(|t| t.task.id).collect();
+    assert_eq!(defaut_ids.len(), 5, "le plan porte ses 5 tâches");
+    // MESURÉ (Neo4j 5.26.20, fixture ci-dessus) : un `sort_by` inconnu est ACCEPTÉ (pas de
+    // refus) mais son ordre N'EST PAS celui par défaut.
+    //   défaut (`sort_by = None`) : 30, 50, 20, 10, 40
+    //   inconnu (`sort_by = "ghost"`) : 30, 10, 20, 50, 40
+    // Cause, `src/neo4j/task.rs` : la branche `_` du `match` porte déjà
+    // « COALESCE(t.priority, 0) DESC, t.created_at », et `order_dir` vaut « DESC » dès que
+    // `sort_by.is_some()` ; le défaut, lui, n'ajoute AUCUNE direction (`order_dir = ""`,
+    // direction implicite ASC). Le second critère s'inverse donc.
+    // L'assertion porte sur l'ENSEMBLE, pas sur l'ordre : elle ne fige pas ce défaut et ne
+    // casse pas le jour où quelqu'un aligne le repli sur le défaut.
+    assert_eq!(
+        inconnu_ids.len(),
+        5,
+        "repli : la page est complète, pas refusée"
+    );
+    let mut trie = inconnu_ids.clone();
+    let mut defaut_trie = defaut_ids.clone();
+    trie.sort();
+    defaut_trie.sort();
+    assert_eq!(
+        trie, defaut_trie,
+        "repli : le même ensemble de tâches, sans refus"
+    );
+
     #[cfg(feature = "this-mount")]
     {
         use project_orchestrator::api::this_task_descripteur::{
@@ -168,10 +253,12 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
         use this_module_plan::PlanModule;
         use this_module_sdk::Module;
 
-        // Autorité de fixture : la session a CE projet et le droit de lister. Pas un service
-        // d'autorisation de production.
-        struct Autorite(Uuid);
-        impl AutoriteTaches for Autorite {
+        // Porteur de SESSION, pas une liste de droits : il dit seulement « session
+        // authentifiée dont le projet est celui-ci ». Aucun refus n'est asserté ici, parce
+        // que la politique PO n'a AUCUN droit par projet (mesuré) et qu'en inventer un est
+        // une décision produit, hors de ce témoin.
+        struct Session(Uuid);
+        impl AutoriteTaches for Session {
             fn projet_pour_plan(&self, _plan: Uuid) -> Result<ProjetAutorise, ContractError> {
                 autoriser(&[self.0], self.0)
             }
@@ -181,7 +268,7 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
         let desc = descripteur_effectif(&manifeste).unwrap();
         let schema = schema_task(&desc).unwrap();
         let entite = desc.entity("task").expect("entité task");
-        let autorite = Autorite(project_id);
+        let autorite = Session(project_id);
         let attendu: [&[u128]; 3] = [&[40, 50], &[10, 20], &[30]];
         for (page_index, ids) in attendu.iter().enumerate() {
             let requete = query_from_args(
@@ -200,22 +287,6 @@ async fn a_scoped_neo4j_page_preserves_the_visible_plan_and_total() {
                 page.iter().map(|t| t.id.as_u128()).eq(ids.iter().copied()),
                 "hôte, page {page_index}: {page:?}"
             );
-        }
-        // Un plan d'un AUTRE projet est invisible : 404, pas une page vide.
-        let autre_projet = Autorite(Uuid::new_v4());
-        let requete = query_from_args(
-            Some(entite),
-            Some(json!({"plan": plan.id})),
-            None,
-            Some(2),
-            None,
-        )
-        .expect("filtre valide par l'hôte");
-        match lire_requete_typee(&graph, &schema, &requete, &autre_projet).await {
-            Err(project_orchestrator::api::this_task_descripteur::ErreurLecture::Contrat(e)) => {
-                assert_eq!(e.http_status_code().as_u16(), 404)
-            }
-            autre => panic!("plan d'un autre projet : 404 attendu, obtenu {autre:?}"),
         }
     }
 }

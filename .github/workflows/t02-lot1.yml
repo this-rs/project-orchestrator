@@ -23,6 +23,7 @@ on:
       - src/obrain/task.rs
       - src/obrain/plan.rs
       - tests/t02_*.rs
+      - tests/common/throwaway.rs
       - scripts/t02-*.sh
       - .github/workflows/t02-lot1.yml
   workflow_dispatch:
@@ -48,7 +49,15 @@ jobs:
   corpora:
     name: T02 Rust corpora (5)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # MESURÉ (run 46241620687, tête 411cba314) : le job a duré 44 min 32 s pour un
+    # plafond de 45 min, dont 43 min 57 s de COMPILATION à froid dans le seul corpus
+    # `port` (1,5 s de tests) et 2 à 5 s par corpus suivant. Le journal dit
+    # « No cache found. » : la clé `ci-obrain-*` de cette voie n'est jamais écrite
+    # (`save-if: false`, et aucun cache de ce nom n'existe), donc elle ne restaure
+    # rien. Relever le plafond ne corrige pas la cause : il retire le risque de
+    # rouge dû au bruit machine pendant qu'on mesure le cache séparément. Marge
+    # retenue : 60 min, soit ~35 % au-dessus du pire relevé.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -75,8 +84,11 @@ jobs:
 
   neo4j-jetable:
     name: T02 disposable Neo4j witness
-    # Explicit only: never on a pull request, never in the cold run. A fresh container, a random
-    # password and a free local port; the witness refuses a database that is not empty.
+    # Explicit only: never on a pull request, never in the cold run. The WITNESS owns its
+    # instance (`tests/common/throwaway.rs`): Docker picks a dynamic host port on loopback, a
+    # random label is read back by `docker inspect`, emptiness (nodes, relationships,
+    # constraints) is proved before any write, and the container is removed on drop. No
+    # password, no caller-supplied URI, no existing database named.
     if: github.event_name == 'workflow_dispatch' && inputs.neo4j
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -98,4 +110,8 @@ jobs:
           cache-workspace-crates: false
 
       - name: Run the disposable Neo4j witness
+        # The frozen mirror, when the repository variable is set; empty falls back to
+        # the local image name inside the witness.
+        env:
+          PO_THROWAWAY_NEO4J_IMAGE: ${{ vars.T02_NEO4J_IMAGE }}
         run: scripts/t02-selecteur.sh neo4j

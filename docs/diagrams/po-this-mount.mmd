@@ -1,6 +1,6 @@
 %% name: po-this-mount
-%% covers: backend:src/api/this_mount.rs backend:src/api/this_task_descripteur.rs
-%% verified: e0814a93
+%% covers: backend:src/api/this_mount.rs backend:src/api/this_mount/** backend:src/api/this_task_descripteur.rs
+%% verified: f68c07eb
 %% ---
 %% PROUVE : où et quand l'arbre This est monté à côté d'Axum (lot T01, O-THISRS-1, PR #1354) :
 %%   éteint par défaut, deux fois (feature Cargo `this-mount`, puis variable `PO_THIS_MOUNT`) ;
@@ -12,7 +12,12 @@
 %%   Le test des écritures de lien a été EXÉCUTÉ et vert : CI 46223684227 (succès, sha 432f59666,
 %%   job Unit Tests, `link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing ... ok`).
 %%   Lot T02 1 (this_task_descripteur.rs) : le descripteur effectif de `task` et la lecture scopée
-%%   gardée que le futur catalogue servira ; AUCUNE route ne l'appelle encore (catalogue vide).
+%%   gardée ; le catalogue de This reste VIDE (aucun module enregistré).
+%%   Lot T02 5a (#1392, route_projet.rs) : le sous-arbre porte sa PREMIÈRE route métier,
+%%   GET /_framework/projects/{project_id}/tasks, montée par `merge` APRÈS ServerBuilder::build
+%%   — donc hors des couches de This — et sous les couches D1 de PO. RE-relu à f68c07eb, où
+%%   route_projet.rs existe et où les témoins cités ci-dessous sont écrits. Les fichiers du
+%%   montage ont UN propriétaire : cette entrée, dont le covers est un glob sur le répertoire.
 %% ---
 %% SOURCES LUES :
 %%   src/api/this_mount.rs (enabled_from, mount_if, mount_if_enabled_with, build_this_subtree,
@@ -22,7 +27,11 @@
 %%   src/api/this_task_descripteur.rs (surcharger_task, descripteur_effectif, schema_task,
 %%   extraire_plan, AutoriteTaches, autoriser, lire_requete_typee, tri_depuis_cles, pagination),
 %%   tests/t02_queryschema_tri.rs, tests/t02_filtre_hote.rs, tests/t02_host_lecture.rs
-%%   (exécutés 34/34 au sha 5e973c42 avec le port scopé, rapport du coordinateur, plan bf3ab074).
+%%   (exécutés 34/34 au sha 5e973c42 avec le port scopé, rapport du coordinateur, plan bf3ab074) ;
+%%   src/api/this_mount/route_projet.rs (CHEMIN_TACHES, REFUS_SANS_AUTH, schema_effectif,
+%%   LecteurStore, ProjetExplicite, Etat/Params, routeur, exiger_auth_configuree, lister) et son
+%%   module de tests (banc du mock : LecteurBanc, deux projets, trois plans dont un lié par
+%%   HAS_PLAN seul), relus à f68c07eb.
 %% ---
 %% NON ETABLI :
 %%   le sous-arbre This n'hérite PAS de la garde de lecture seule, de la trace ni du CORS de PO
@@ -35,8 +44,13 @@
 %%   l'autorisation de This (armée par défaut, abstention = refus) les empêche d'écrire. Le test
 %%   (feature ON) est vert en CI au sha 432f59666 ; il prouve le refus, pas une garde PO dédiée ;
 %%   le module T02 n'est enregistré dans AUCUN catalogue : ni route d'entité, ni EntityFetcher ;
-%%   sa garde (projet de session, refus avant le store) n'est prouvée qu'en témoins, pas en HTTP ;
-%%   le montage REST (require_auth, AuthContext, 401/403/400/404/200) est le lot suivant ;
+%%   la route PO n'est PAS le montage REST de This : c'est un sous-routeur Axum `merge` qui porte
+%%   ses propres couches ; un catalogue This (EntityFetcher/creator, /_this) reste à faire ;
+%%   les témoins HTTP de la route tournent sur le BANC du mock (LecteurBanc), pas contre Neo4j ni
+%%   Obrain : les deux adaptateurs réels gardent leurs témoins propres (t02_neo4j_typed_sort,
+%%   t02_adapter_plan_read) ; le verdict CI du pas ON sur cette tête n'est pas relevé ici ;
+%%   aucun droit PAR PROJET n'existe chez PO (mesuré) : la route n'en invente pas, et le projet
+%%   du chemin n'est qu'une portée attestée par le store (relation projet–plan), pas une ACL ;
 %%   T02 devra brancher explicitement le principal PO, le scope, la garde d'écriture, le CORS et la
 %%   trace sur ses routes métier : le sous-arbre ne les hérite pas ;
 %%   `fence_writes` de This n'est armé que sous la feature `obrain` avec un store : absent ici ;
@@ -69,7 +83,11 @@ flowchart TD
     T02DESC["✅ descripteur effectif de task (this_task_descripteur.rs) : name hérité non triable ni filtrable, plan filtrable Eq seul ;<br/>une seule valeur pour le catalogue et le QuerySchema ;<br/>test: un_seul_descripteur_pour_le_catalogue_et_le_schema, effectif_refuse_name_en_400_tri_et_filtre"]
     T02READ["✅ lire_requete_typee : check, extraire_plan, tri, pagination (400) puis AutoriteTaches (403) puis UN appel scopé (404 ou page et total) ;<br/>le projet vient de l'autorité, jamais de la requête ;<br/>test: t02_filtre_hote (un_plan_d_un_autre_projet_est_404_avec_un_seul_appel_scope, la_page_2_triee_rend_le_vrai_total_en_un_seul_appel_scope)"]
     T02STORE["⚪ PlanStore::list_plan_tasks_scoped (Obrain, Neo4j) : autre domaine"]
-    T02NOROUTE["⚠️ AUCUNE route ne l'appelle : le catalogue de build_this_subtree reste vide ;<br/>EntityFetcher, require_auth et statuts HTTP = lot REST suivant"]
+    T02ROUTE["✅ PREMIÈRE route métier du sous-arbre : GET /_framework/projects/{project_id}/tasks (route_projet.rs) ;<br/>merge APRÈS ServerBuilder::build, donc hors des couches de This : elle porte les siennes ;<br/>test: le_vrai_composeur_monte_la_route_a_cote_de_la_sante_this (feature ON)"]
+    T02AUTH["✅ JWT PO obligatoire : 401 sans jeton ; 401 NOMMÉ si auth_config est absent<br/>(ce mode laisserait passer l'appelant anonyme) ; aucun appel au store ;<br/>test: refus_sans_jwt_et_sans_configuration_auth_avant_tout_appel_store"]
+    T02D1["✅ la route : parse_legacy (forme, schéma, filtre, tri, page) => 400 SANS toucher le store ;<br/>puis le PROJET DU CHEMIN (ProjetExplicite) — jamais dérivé du plan, aucun droit par projet inventé ;<br/>puis UN appel ; store muet ou couple incohérent => 404 this.entity.not_found ;<br/>test: requetes_invalides_refusees_avant_tout_appel_store, parent_absent_ou_couple_projet_plan_incoherent_rend_404_apres_un_seul_appel"]
+    T02PAGE["✅ forme de g_list : data + pagination{page, limit, total, total_pages} ;<br/>total exact, page tranchée du MÊME ensemble ordonné ; page 0 -> 1, limite bornée à 100 ;<br/>test: page_total_et_ordre_sont_ceux_du_port_ligne_a_ligne, normalisation_de_g_list_page_zero_vaut_un_et_la_limite_est_bornee_a_cent"]
+    T02CATALOGUE["⚠️ le catalogue de build_this_subtree reste VIDE : aucun module enregistré, donc ni route d'entité ni /_this publié ;<br/>la route PO est un sous-routeur Axum, pas une entité This ; EntityFetcher/creator et catalogue = lot suivant"]
     GAP["⚠️ le sous-arbre This ne passe pas par la garde lecture seule de PO ;<br/>garde levée : écriture PO 503, santé This 200 ;<br/>test: the_real_composer_mounts_this_only_when_asked (constat, pas une justification)"]
 
     ROUTER --> LAYERS --> FEATURE
@@ -83,9 +101,14 @@ flowchart TD
     NEST --> GAP
     NEST --> LINKW
     T02DESC --> T02READ --> T02STORE
-    BUILD -.->|catalogue vide : pas encore enregistré| T02NOROUTE
-    T02NOROUTE -.-> T02DESC
+    NEST --> T02ROUTE
+    T02ROUTE --> T02AUTH --> T02D1
+    T02D1 --> T02PAGE
+    T02D1 -->|UN appel scopé| T02STORE
+    T02D1 -.->|la route délègue au lecteur partagé| T02READ
+    T02DESC -.->|même surcharge, même schéma| T02READ
+    BUILD -.->|catalogue vide : aucun module enregistré| T02CATALOGUE
 
     style GAP fill:#fff3cd,stroke:#b58105
     style LINKW fill:#fff3cd,stroke:#b58105
-    style T02NOROUTE fill:#fff3cd,stroke:#b58105
+    style T02CATALOGUE fill:#fff3cd,stroke:#b58105
