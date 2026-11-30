@@ -475,13 +475,17 @@ diagrams:
     owner: theotime
     status: verified
     file: docs/diagrams/po-this-mount.mmd
-    # Proprietaire unique : le seul fichier neuf du lot T01 (montage This, opt-in). Ne couvre
-    # volontairement PAS src/api/routes.rs (deja revendique par po-api) : seul le fichier neuf
-    # est revendique, la couture dans create_router_with_gate est citee dans les SOURCES LUES.
-    # Lot T02 1 (#1362) : le descripteur effectif de task et la lecture gardee que ce montage
-    # servira ; aucune route ne l'appelle encore (noeud T02NOROUTE du diagramme).
+    # Proprietaire unique : le montage This et tout ce qui vit dans son sous-arbre. Ne couvre
+    # volontairement PAS src/api/routes.rs (deja revendique par po-api) : la couture dans
+    # create_router_with_gate est citee dans les SOURCES LUES du diagramme.
+    # Lot T02 1 (#1362) : le descripteur effectif de task et la lecture gardee.
+    # Lot T02 5a (#1392) : la PREMIERE route metier du sous-arbre, route_projet.rs
+    # (`GET /_framework/projects/{project_id}/tasks`, contrat D1), montee par `merge` apres le
+    # build de This. Le glob revendique le repertoire : une ligne par nouveau fichier ferait
+    # courir le plafond d'orphelins apres chaque PR, alors que le sujet est le meme (le montage).
     covers:
       - "backend:src/api/this_mount.rs"
+      - "backend:src/api/this_mount/**"
       - "backend:src/api/this_task_descripteur.rs"
   - name: po-supervision
     owner: theotime
