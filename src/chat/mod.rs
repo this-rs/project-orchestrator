@@ -64,6 +64,7 @@ pub mod prompt_sections;
 pub mod provider;
 #[cfg(test)]
 mod refs_wiring_tests;
+pub mod relaunch;
 pub mod relay;
 pub mod residence;
 pub(crate) mod resume_guard;
