@@ -42,6 +42,10 @@ pub mod close_reason {
     /// The session was torn down for an in-place provider switch. It writes no episode:
     /// the same thread must see only `provider_switched`.
     pub const SWITCHED: &str = "switched";
+    /// The runtime released a session whose mission was over (its turn ended, nothing
+    /// awaited a person, no child live): `ChatManager::release_done_sessions`. Not a
+    /// person's decision, and not an idle eviction: it must not read as `user_closed`.
+    pub const DONE: &str = "done";
     /// Not a close. The episode was taken on demand (`POST /api/episodes/collect` with a
     /// `session_id`) while the session was still running on this instance: it is in
     /// progress, and the snapshot says so instead of inventing an ending.
@@ -58,6 +62,7 @@ pub mod close_reason {
         PROCESS_DIED,
         SUBAGENT_FINISHED,
         SWITCHED,
+        DONE,
         OPEN,
         UNKNOWN,
     ];

@@ -779,6 +779,37 @@ mod tests {
         assert!(result.is_err(), "must fail for an unknown session");
     }
 
+    /// A session the runtime releases because its mission is over is closed with the reason
+    /// `done`, never `user_closed`: the episode and the `session_closed` event must not
+    /// claim a person closed it.
+    #[tokio::test]
+    async fn a_session_released_as_done_is_closed_with_reason_done() {
+        let manager = make_manager();
+        let id = Uuid::new_v4().to_string();
+        test_support::insert_live_session_without_cli(&manager, &id).await;
+        let mut rx = manager.active_sessions.read().await[&id]
+            .events_tx
+            .subscribe();
+        let later = finish_a_turn(&manager, &id).await;
+        assert_eq!(
+            manager.release_done_sessions_at(later).await,
+            vec![id.clone()]
+        );
+        let mut reasons = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::chat::types::ChatEvent::SessionClosed { reason, .. } = ev {
+                reasons.push(reason);
+            }
+        }
+        assert_eq!(
+            reasons,
+            vec![Some(
+                crate::episodes::models::close_reason::DONE.to_string()
+            )],
+            "a released session must announce reason `done`"
+        );
+    }
+
     /// SEG-1b: a team message to a session released as Done tries to resume it (as a
     /// person's message would) instead of reporting it missing. Here the resume itself
     /// fails (no stored session, no CLI): the error says so.
