@@ -483,6 +483,9 @@ diagrams:
     # (`GET /_framework/projects/{project_id}/tasks`, contrat D1), montee par `merge` apres le
     # build de This. Le glob revendique le repertoire : une ligne par nouveau fichier ferait
     # courir le plafond d'orphelins apres chaque PR, alors que le sujet est le meme (le montage).
+    # Lot T02 5b : catalogue.rs (projection du descripteur de plan, GET /_framework/catalogue/plan)
+    # et auth_sous_arbre.rs (les deux couches D1, partagees par les deux routes) tombent sous le
+    # meme glob. Le diagramme les documente — et dit qu'aucune de leurs preuves n'est executee.
     covers:
       - "backend:src/api/this_mount.rs"
       - "backend:src/api/this_mount/**"

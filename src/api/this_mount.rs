@@ -101,6 +101,22 @@
 //! couche `protected`), et un refus explicite si `auth_config` est `None` (dans ce mode,
 //! `require_auth` seul laisserait passer l'anonyme). Lecture seule : la garde d'écriture
 //! PO n'a rien à garder ici. Trace et CORS restent ceux de la porte (non hérités).
+//!
+//! # T02.5b — le catalogue, et la porte mise en commun
+//!
+//! Deuxième route métier du sous-arbre : `GET /_framework/catalogue/plan`, portée par
+//! [`catalogue`]. Elle publie la **projection** du descripteur du module Plan — `task` et
+//! `plan` (référence), la vue liste, les dix politiques standard explicites — et rien de ce
+//! que PO ne sert. Le schéma qui valide la lecture et celui que le catalogue implique
+//! sortent de la **même** projection : `build_this_subtree_with_po_routes` l'appelle une
+//! fois et la passe aux deux routeurs.
+//!
+//! Les deux couches d'authentification ne sont plus recopiées : elles vivent dans
+//! [`auth_sous_arbre::couches_d1`], et toute route ajoutée au sous-arbre doit passer par
+//! là. Une projection invalide (référence orpheline, forme refusée) fait échouer le
+//! montage — fail-closed : le sous-arbre n'est pas monté, et le journal dit pourquoi.
+//! Ce que ce lot ne fait pas : aucun `/_this` publié, aucun OpenAPI, aucun rendu de vue
+//! (`this-ui` reçoit un `Snapshot` de l'hôte et ne charge aucune ligne lui-même).
 
 use axum::Router;
 
@@ -109,6 +125,16 @@ use super::handlers::OrchestratorState;
 /// T02.5a — la route PO `GET /projects/{project_id}/tasks` du sous-arbre (contrat D1).
 #[cfg(feature = "this-mount")]
 pub mod route_projet;
+
+/// T02.5b — le catalogue du montage : la projection du descripteur du module Plan, publiée
+/// par `GET /catalogue/plan`. Même porte D1 que la lecture, même projection pour son schéma.
+#[cfg(feature = "this-mount")]
+pub mod catalogue;
+
+/// Les deux couches d'authentification du sous-arbre, partagées par toutes ses routes
+/// métier : une route ajoutée demain hérite de la même porte au lieu de la recopier.
+#[cfg(feature = "this-mount")]
+pub(crate) mod auth_sous_arbre;
 
 /// Préfixe de l'arbre This. **Distinct de `/_this`**, qui appartient au framework.
 pub const THIS_MOUNT_PREFIX: &str = "/_framework";
@@ -286,7 +312,7 @@ pub fn mount_if_enabled_with_lecteur(
             tracing::info!(
                 prefix = THIS_MOUNT_PREFIX,
                 pin = THIS_PIN,
-                "montage This activé (avec la route PO projects/{{project_id}}/tasks)"
+                "montage This activé (routes PO projects/{{project_id}}/tasks et catalogue/plan)"
             );
             mount_if(router, true, Some(subtree))
         }
@@ -310,8 +336,13 @@ fn build_this_subtree_with_po_routes(
     lecteur: std::sync::Arc<dyn crate::api::this_task_descripteur::LectureTachesScopee>,
 ) -> Result<Router, String> {
     let this = build_this_subtree()?;
-    let po = route_projet::routeur(state.clone(), lecteur)?;
-    Ok(this.merge(po))
+    // UN seul appel au manifeste pour les deux routes : le schéma de validation de la
+    // lecture et le document du catalogue sortent de la MÊME projection, donc ne peuvent
+    // pas diverger. Une projection invalide fait échouer le montage ici (fail-closed).
+    let projection = std::sync::Arc::new(catalogue::Projection::construire()?);
+    let taches = route_projet::routeur_avec(state.clone(), lecteur, projection.schema())?;
+    let catalogue_po = catalogue::routeur(state.clone(), projection);
+    Ok(this.merge(taches).merge(catalogue_po))
 }
 
 #[cfg(test)]
