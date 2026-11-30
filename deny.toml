@@ -118,6 +118,17 @@ name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
+# `this-module-plan` 0.1.0 omet `license` dans son Cargo.toml, alors que la source qu'il
+# désigne le déclare MIT : this-rs/this @4638d3d8, README lignes 869-871, et LICENSE-MIT
+# (blob ad245cad, 1077 octets, identique à main 804). Ce n'est donc pas une licence
+# inventée : le fichier est lu dans le crate lui-même, résolu depuis le dossier de son
+# Cargo.toml (cargo-deny 0.20.2, gather.rs:172-193) — d'où le chemin relatif en ../../.
+# MIT est déjà autorisé par ce fichier ; aucune allowlist n'est desserrée ici.
+[[licenses.clarify]]
+crate = "this-module-plan@0.1.0"
+expression = "MIT"
+license-files = [{ path = "../../LICENSE-MIT", hash = 0x2c39b3be }]
+
 [sources]
 # Refuse arbitrary alternative crates registries.
 unknown-registry = "deny"
