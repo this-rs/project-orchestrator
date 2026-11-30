@@ -36,8 +36,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::extract::{Path, Query, Request, State};
-use axum::middleware::{from_fn_with_state, Next};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -47,16 +46,14 @@ use this::core::errors::ApiError;
 use this::descriptor::engine::query::parse_legacy;
 use this::descriptor::query::{Page, QuerySchema};
 use this::descriptor::ContractError;
-use this_module_plan::PlanModule;
-use this_module_sdk::Module as _;
 use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
+use crate::api::this_mount::auth_sous_arbre::couches_d1;
 use crate::api::this_task_descripteur::{
-    autoriser, descripteur_effectif, extraire_plan, lire_requete_typee, schema_task,
-    AutoriteTaches, ErreurLecture, LectureTachesScopee, ProjetAutorise,
+    autoriser, extraire_plan, lire_requete_typee, AutoriteTaches, ErreurLecture,
+    LectureTachesScopee, ProjetAutorise,
 };
-use crate::auth::middleware::require_auth;
 use crate::neo4j::models::TaskNode;
 use crate::neo4j::{GraphStore, TriTaches};
 
@@ -67,15 +64,14 @@ pub const CHEMIN_TACHES: &str = "/projects/{project_id}/tasks";
 pub const REFUS_SANS_AUTH: &str = "montage This : la route projects/{project_id}/tasks exige \
                                    un JWT PO, et l'authentification PO n'est pas configurée";
 
-/// Le descripteur effectif, relu du manifeste RÉEL du module Plan
-/// (`PlanModule::manifest()`), puis le `QuerySchema` de `task` qui en dérive : c'est le
-/// schéma de **validation de cette route**. Le catalogue This, lui, reste **vide** (aucun
-/// `register_module` ici) : publier un catalogue générique est T02.5b, hors de ce module.
+/// Le `QuerySchema` de `task`, dérivé de la **projection** publiée par
+/// [`crate::api::this_mount::catalogue`] : le schéma qui valide cette route et celui que le
+/// catalogue implique sont la MÊME valeur, donc ils ne peuvent pas divergier. Le catalogue
+/// This générique reste vide (aucun `register_module` ici) : ce que PO publie, c'est sa
+/// projection, sous `/_framework/catalogue/plan`.
 pub fn schema_effectif() -> Result<QuerySchema, String> {
-    let manifeste = serde_json::to_string(&PlanModule::manifest())
-        .map_err(|e| format!("manifeste du module Plan non sérialisable : {e}"))?;
-    let descripteur = descripteur_effectif(&manifeste)?;
-    schema_task(&descripteur)
+    let projection = crate::api::this_mount::catalogue::Projection::construire()?;
+    Ok((*projection.schema()).clone())
 }
 
 /// Le store PO vu comme le lecteur étroit de [`lire_requete_typee`]. Un `Arc<dyn GraphStore>`
@@ -151,24 +147,24 @@ pub fn routeur(
     lecteur: Arc<dyn LectureTachesScopee>,
 ) -> Result<Router, String> {
     let schema = Arc::new(schema_effectif()?);
-    Ok(Router::new()
-        .route(CHEMIN_TACHES, get(lister))
-        .with_state(Etat { lecteur, schema })
-        .layer(from_fn_with_state(po.clone(), require_auth))
-        .layer(from_fn_with_state(po, exiger_auth_configuree)))
+    routeur_avec(po, lecteur, schema)
 }
 
-/// Sans `auth_config`, `require_auth` laisse passer un appelant anonyme : cette route
-/// l'interdit, par son nom, avant même d'appeler `require_auth`.
-async fn exiger_auth_configuree(
-    State(po): State<OrchestratorState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if po.auth_config.is_none() {
-        return AppError::Unauthorized(REFUS_SANS_AUTH.to_string()).into_response();
-    }
-    next.run(req).await
+/// Le même routeur, avec le schéma DÉJÀ dérivé de la projection partagée : c'est ce que le
+/// montage réel utilise, pour n'appeler le manifeste qu'UNE fois pour les deux routes.
+/// Les couches D1 sont celles de `couches_d1`, communes au catalogue.
+pub fn routeur_avec(
+    po: OrchestratorState,
+    lecteur: Arc<dyn LectureTachesScopee>,
+    schema: Arc<QuerySchema>,
+) -> Result<Router, String> {
+    Ok(couches_d1(
+        Router::new()
+            .route(CHEMIN_TACHES, get(lister))
+            .with_state(Etat { lecteur, schema }),
+        po,
+        REFUS_SANS_AUTH,
+    ))
 }
 
 /// `GET /projects/{project_id}/tasks` : `parse_legacy` (forme et schéma, 400 nommé), puis le
@@ -228,7 +224,7 @@ async fn lister(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Témoins HTTP du routeur, sur le **banc** du mock : le lecteur de recette est LOCAL à ce
     //! module ([`LecteurBanc`]), il compte les appels et rend la page du port. Le
     //! `MockGraphStore` GLOBAL garde son défaut `Err(non porté)` — c'est le témoin de
@@ -254,7 +250,9 @@ mod tests {
     };
     use crate::AuthConfig;
     use axum::body::Body;
-    use axum::http::{HeaderMap, Method, StatusCode};
+    // `Request` vient d'ici, pas de `super::*` : le module de production ne l'importe plus
+    // (l'extraction D1 a été extraite dans `auth_sous_arbre`), et le banc l'utilise.
+    use axum::http::{HeaderMap, Method, Request, StatusCode};
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use this::descriptor::framework::codes;
@@ -386,7 +384,10 @@ mod tests {
     }
 
     /// Un `ServerState` PO sur le mock, avec l'authentification demandée.
-    async fn etat_po(auth: Option<AuthConfig>, graph: Arc<MockGraphStore>) -> OrchestratorState {
+    pub(crate) async fn etat_po(
+        auth: Option<AuthConfig>,
+        graph: Arc<MockGraphStore>,
+    ) -> OrchestratorState {
         let orchestrator = Arc::new(
             Orchestrator::new(mock_app_state_with_graph(graph))
                 .await
@@ -425,12 +426,12 @@ mod tests {
     }
 
     /// Un routeur de la forme de celui de PO : le repli SPA répond 200 en HTML à tout.
-    fn routeur_po_de_forme() -> Router {
+    pub(crate) fn routeur_po_de_forme() -> Router {
         Router::new().fallback(|| async { ([("content-type", "text/html")], SPA) })
     }
 
     /// Un JWT PO valide pour `test_auth_config()`.
-    fn jeton() -> String {
+    pub(crate) fn jeton() -> String {
         encode_jwt(
             Uuid::new_v4(),
             "temoin@fixture.test",
@@ -442,7 +443,7 @@ mod tests {
     }
 
     /// Le filtre `{"plan": "<uuid>"}` encodé pour l'URL (sans dépendance d'encodage).
-    fn filtre_plan(plan: Uuid) -> String {
+    pub(crate) fn filtre_plan(plan: Uuid) -> String {
         format!("%7B%22plan%22%3A%22{plan}%22%7D")
     }
 
@@ -456,7 +457,11 @@ mod tests {
         }
     }
 
-    async fn appel(app: &Router, uri: &str, jeton: Option<&str>) -> (StatusCode, Value, HeaderMap) {
+    pub(crate) async fn appel(
+        app: &Router,
+        uri: &str,
+        jeton: Option<&str>,
+    ) -> (StatusCode, Value, HeaderMap) {
         let mut req = Request::builder().method(Method::GET).uri(uri);
         if let Some(j) = jeton {
             req = req.header("authorization", format!("Bearer {j}"));
@@ -477,15 +482,15 @@ mod tests {
     }
 
     /// Deux projets, trois plans, et les tâches qui les distinguent.
-    struct Banc {
-        graph: Arc<MockGraphStore>,
+    pub(crate) struct Banc {
+        pub(crate) graph: Arc<MockGraphStore>,
         compteur: Arc<LecteurBanc>,
         app: Router,
-        jeton: String,
-        projet_a: Uuid,
+        pub(crate) jeton: String,
+        pub(crate) projet_a: Uuid,
         projet_b: Uuid,
         /// Dans A par `project_id` ; cinq tâches de priorités 1..=5.
-        plan_a: Uuid,
+        pub(crate) plan_a: Uuid,
         /// Dans B par `project_id` ; une tâche.
         plan_b: Uuid,
         /// Sans `project_id`, lié à A par HAS_PLAN seul ; deux tâches de même priorité.
@@ -497,12 +502,18 @@ mod tests {
     }
 
     impl Banc {
-        fn appels(&self) -> usize {
+        pub(crate) fn appels(&self) -> usize {
             self.compteur.appels()
+        }
+
+        /// Le lecteur compteur, en trait-objet : les témoins du catalogue montent les DEUX
+        /// routes sans connaître le type privé du banc.
+        pub(crate) fn lecteur(&self) -> Arc<dyn LectureTachesScopee> {
+            self.compteur.clone()
         }
     }
 
-    async fn banc(auth: Option<AuthConfig>) -> Banc {
+    pub(crate) async fn banc(auth: Option<AuthConfig>) -> Banc {
         let graph = Arc::new(MockGraphStore::new());
         let projet_a = test_project_named("Projet A");
         let projet_b = test_project_named("Projet B");
@@ -621,24 +632,44 @@ mod tests {
     async fn requetes_invalides_refusees_avant_tout_appel_store() {
         let b = banc(Some(test_auth_config())).await;
         let autre = Uuid::new_v4();
-        let invalides: Vec<(String, &str)> = vec![
-            (url(b.projet_a, None, ""), "aucun filtre"),
-            (url(b.projet_a, Some(b.plan_a), "&sort=status"), "tri non porté (status)"),
-            (url(b.projet_a, Some(b.plan_a), "&sort=name"), "tri hérité surchargé (name)"),
-            (url(b.projet_a, Some(b.plan_a), "&sort=title"), "tri non porté (title)"),
+        // Le troisième membre est le code EXACT attendu, quand il est connu. On n'accepte
+        // jamais « un 4xx » : un 404 de plan inconnu, un 403 ou un 500 ne doivent pas passer
+        // pour un refus de requête.
+        let invalides: Vec<(String, &str, Option<&str>)> = vec![
+            (url(b.projet_a, None, ""), "aucun filtre", None),
+            (
+                url(b.projet_a, Some(b.plan_a), "&sort=status"),
+                "tri non porté (status)",
+                Some(codes::QUERY_FIELD_NOT_SORTABLE),
+            ),
+            (
+                url(b.projet_a, Some(b.plan_a), "&sort=name"),
+                "tri hérité surchargé (name)",
+                Some(codes::QUERY_FIELD_NOT_SORTABLE),
+            ),
+            (
+                url(b.projet_a, Some(b.plan_a), "&sort=title"),
+                "tri non porté (title)",
+                Some(codes::QUERY_FIELD_NOT_SORTABLE),
+            ),
             (
                 format!(
                     "{THIS_MOUNT_PREFIX}/projects/{}/tasks?filter=%7B%22id%22%3A%22{autre}%22%7D",
                     b.projet_a
                 ),
                 "filtre résiduel (id)",
+                Some(codes::QUERY_FIELD_NOT_FILTERABLE),
             ),
             (
+                // L'oracle du filtre COMPOSÉ : le schéma resserré refuse `id` AVANT que
+                // `extraire_plan` ne voie un filtre composé. C'est l'ordre réel : le code est
+                // donc celui du schéma, pas le message « aucun filtre composé ».
                 format!(
                     "{THIS_MOUNT_PREFIX}/projects/{}/tasks?filter=%7B%22plan%22%3A%22{}%22%2C%22id%22%3A%22{autre}%22%7D",
                     b.projet_a, b.plan_a
                 ),
-                "filtre composé",
+                "filtre composé (plan + id)",
+                Some(codes::QUERY_FIELD_NOT_FILTERABLE),
             ),
             (
                 format!(
@@ -646,19 +677,28 @@ mod tests {
                     b.projet_a
                 ),
                 "plan non UUID",
+                None,
             ),
-            (url(b.projet_a, Some(b.plan_a), "&limit=abc"), "limite non numérique"),
+            (
+                url(b.projet_a, Some(b.plan_a), "&limit=abc"),
+                "limite non numérique",
+                None,
+            ),
             (
                 format!(
                     "{THIS_MOUNT_PREFIX}/projects/pas-un-uuid/tasks?filter={}",
                     filtre_plan(b.plan_a)
                 ),
                 "projet non UUID",
+                None,
             ),
         ];
-        for (uri, quoi) in invalides {
+        for (uri, quoi, code) in invalides {
             let (status, body, _) = appel(&b.app, &uri, Some(&b.jeton)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{quoi} : {body}");
+            if let Some(attendu) = code {
+                assert_eq!(body["code"], json!(attendu), "{quoi} : {body}");
+            }
         }
         assert_eq!(
             b.appels(),
