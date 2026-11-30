@@ -36,47 +36,75 @@
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use project_orchestrator::mcp::{McpHttpClient, McpServer};
 use tracing::{error, info};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load .env if present
+    // NATIVE MODE IS DECIDED BEFORE dotenv: the engine injects PO_MCP_CHANNEL into
+    // the REAL environment; a leftover .env must never flip the child to HTTP, nor
+    // to a decoy PO_SERVER_URL. If the channel is set but its endpoint is
+    // unavailable, the relay errors and the process exits — never an HTTP fallback.
+    #[cfg(any(unix, windows))]
+    if let Some((endpoint, token)) = project_orchestrator::mcp::channel::endpoint_from_env() {
+        init_logging();
+        info!("MCP server in native relay mode (private channel, no HTTP)");
+        // The stdin read is blocking and cannot be cancelled by Tokio. Exit directly
+        // on both outcomes so a lingering read cannot stall the parent's EOF wait.
+        match project_orchestrator::mcp::channel::relay(endpoint, token).await {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                error!("MCP native relay failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // The engine marked this child native, yet handed it no channel (bind failed, no
+    // token for the session): refuse HERE, from the real environment and before
+    // dotenv, so a `.env` in the chat's directory can never supply a PO_SERVER_URL.
+    if project_orchestrator::mcp::channel_caps::native_marked(|k| std::env::var(k).ok()) {
+        init_logging();
+        anyhow::bail!(
+            "Native desktop: the engine's private channel is not reachable (PO_MCP_CHANNEL unset). There is no HTTP fallback."
+        );
+    }
+
+    // Standalone / server mode is the explicit opt-in; dotenv may supply
+    // PO_SERVER_URL here (it never decides the native path above).
     let _ = dotenvy::dotenv();
+    init_logging();
 
-    // Initialize logging (to stderr to keep stdout clean for MCP)
-    tracing_subscriber::registry()
-        .with(fmt::layer().with_writer(std::io::stderr))
-        .with(EnvFilter::from_default_env().add_directive("project_orchestrator=info".parse()?))
-        .init();
-
-    // Create HTTP client from environment
-    let http_client = McpHttpClient::from_env().ok_or_else(|| {
-        anyhow!(
-            "PO_SERVER_URL environment variable is required.\n\
-             The MCP server operates as an HTTP proxy to the REST API.\n\
-             Set PO_SERVER_URL to the orchestrator server URL (e.g. http://127.0.0.1:8080)."
-        )
-    })?;
-
-    info!("MCP server starting in HTTP proxy mode");
-    let auth_source = if std::env::var("PO_AUTH_TOKEN").is_ok_and(|v| !v.is_empty()) {
-        "PO_AUTH_TOKEN"
-    } else if std::env::var("PO_JWT_SECRET").is_ok_and(|v| !v.is_empty()) {
-        "PO_JWT_SECRET (auto-generated)"
-    } else {
-        "none"
+    let http_client = match McpHttpClient::from_env() {
+        Some(client) => client,
+        None => anyhow::bail!(
+            "Neither PO_MCP_CHANNEL (native) nor PO_SERVER_URL (HTTP) is set. \
+             A desktop install exposes a private channel; a standalone server sets PO_SERVER_URL. \
+             There is no HTTP fallback in desktop OFF mode."
+        ),
     };
-    info!("Proxying tool calls to REST API (auth={})", auth_source);
-
+    info!("MCP server in HTTP mode (PO_SERVER_URL)");
     let mut server = McpServer::new(http_client);
-
     if let Err(e) = server.run().await {
         error!("MCP server error: {}", e);
         return Err(e);
     }
-
     Ok(())
+}
+
+/// Initialise stderr logging. `try_init` keeps a double call harmless; the native
+/// and HTTP branches are mutually exclusive.
+fn init_logging() {
+    let _ = tracing_subscriber::registry()
+        .with(fmt::layer().with_writer(std::io::stderr))
+        .with(
+            EnvFilter::from_default_env().add_directive(
+                "project_orchestrator=info"
+                    .parse()
+                    .expect("static directive"),
+            ),
+        )
+        .try_init();
 }

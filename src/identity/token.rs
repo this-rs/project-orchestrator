@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn test_create_and_verify_token() {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let did_key = "did:key:z6MkTest123";
 
         let token = create_token(&signing_key, did_key, "p2p-sync", None, None)
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_token_with_custom_duration() {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
 
         let token = create_token(
             &signing_key,
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn test_token_with_custom_claims() {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let mut custom = HashMap::new();
         custom.insert("peer_id".to_string(), serde_json::json!("alice"));
         custom.insert("sync_version".to_string(), serde_json::json!(3));
@@ -223,8 +223,8 @@ mod tests {
 
     #[test]
     fn test_wrong_key_verification() {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
-        let wrong_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
+        let wrong_key = SigningKey::generate(&mut rand::rng());
 
         let token = create_token(&signing_key, "did:key:z6MkTest", "test", None, None)
             .expect("should create token");
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn test_invalid_token_format() {
-        let key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let key = SigningKey::generate(&mut rand::rng());
         let result = verify_token("not-a-valid-token", &key.verifying_key());
         assert!(result.is_err());
     }
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn test_token_without_exp_is_rejected() {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let mut claims = Claims::new().unwrap();
         claims.issuer("did:key:z6MkTest123").unwrap();
         claims.subject("p2p-sync").unwrap();
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn test_token_without_iat_is_rejected() {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let mut claims = Claims::new().unwrap();
         claims.issuer("did:key:z6MkTest123").unwrap();
         claims.subject("p2p-sync").unwrap();

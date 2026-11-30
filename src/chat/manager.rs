@@ -462,6 +462,10 @@ pub(crate) fn tracks_own_objectives(has_spawner: bool) -> bool {
     !has_spawner
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Session {0} not found or inactive")]
+pub(crate) struct SessionNotActive(pub String);
+
 /// An active chat session with a live Claude CLI subprocess
 pub struct ActiveSession {
     /// The model's context window (tokens) the session was opened with, `None` when
@@ -1188,6 +1192,11 @@ pub struct ChatManager {
     /// Secrets vault: mints the per-session vault token and masks agent output.
     /// None in tests and when the server runs without one.
     pub(crate) vault: Option<Arc<crate::vault::VaultService>>,
+    /// How the `mcp_server` children reach this engine: loopback HTTP, or (native
+    /// desktop, no HTTP listener) the private channel, or nothing if it did not bind.
+    /// An explicit state, set by the bootstrap and independent of the bind: native
+    /// never carries `PO_SERVER_URL`; see `po_mcp_env` and `mcp_http_url`.
+    pub(crate) mcp_transport: crate::mcp::channel_caps::McpTransport,
     /// Per-turn model routing (`full` mode): the shared decider and the router of each
     /// live session. Empty until [`ChatManager::with_turn_decider`].
     pub(crate) turn_routing: Arc<super::agent_hooks::TurnRouting>,
@@ -4015,6 +4024,7 @@ impl ChatManager {
             memory_config: None,
             event_emitter: None,
             vault: None,
+            mcp_transport: crate::mcp::channel_caps::McpTransport::Http,
             nats: None,
             permission_config,
             config_yaml_path: None,
@@ -4138,6 +4148,7 @@ impl ChatManager {
             memory_config: Some(memory_config),
             event_emitter: None,
             vault: None,
+            mcp_transport: crate::mcp::channel_caps::McpTransport::Http,
             nats: None,
             permission_config,
             config_yaml_path: None,
@@ -4794,6 +4805,24 @@ impl ChatManager {
     pub fn with_vault(mut self, vault: Arc<crate::vault::VaultService>) -> Self {
         self.vault = Some(vault);
         self
+    }
+
+    /// Native desktop: this engine has no HTTP listener, so its `mcp_server` children
+    /// reach it through the private channel, or through nothing when `channel` is
+    /// `None` (it did not bind). Either way the HTTP loopback is never offered.
+    pub fn with_native_mcp(
+        mut self,
+        channel: Option<Arc<crate::mcp::channel_caps::ChannelAuthority>>,
+    ) -> Self {
+        self.mcp_transport = crate::mcp::channel_caps::McpTransport::Native(channel);
+        self
+    }
+
+    /// `PO_SERVER_URL` for a child: the loopback URL of an HTTP engine, never in
+    /// native mode (the child would fall back to a port nobody opened, or someone else's).
+    pub(crate) fn mcp_http_url(&self) -> Option<String> {
+        (!self.mcp_transport.is_native())
+            .then(|| format!("http://127.0.0.1:{}", self.config.server_port))
     }
 
     /// Set the NATS emitter for cross-instance chat event publishing.
@@ -7157,12 +7186,12 @@ impl ChatManager {
             );
         }
 
-        // PO_SERVER_URL is always injected — mcp_server runs as an HTTP proxy
-        // regardless of whether auth is enabled.
-        env.insert(
-            "PO_SERVER_URL".into(),
-            format!("http://127.0.0.1:{}", self.config.server_port),
-        );
+        // PO_SERVER_URL is injected whether auth is enabled or not — mcp_server runs as an
+        // HTTP proxy — except in native desktop mode, which has no HTTP listener: there
+        // it is never set, whatever happens to the private channel (see below).
+        if let Some(url) = self.mcp_http_url() {
+            env.insert("PO_SERVER_URL".into(), url);
+        }
 
         // Inject session token only when auth is enabled (jwt_secret present)
         // AND user claims are available.
@@ -7242,6 +7271,52 @@ impl ChatManager {
         // to tasks/plans without the agent needing to pass session_id explicitly.
         if let Some(sid) = session_id {
             env.insert("PO_SESSION_ID".into(), sid.to_string());
+        }
+
+        // Native desktop: the child reaches the engine over the private channel or not at
+        // all. `PO_SERVER_URL` was never set above, so no state below — channel unbound,
+        // no session to bind a token to, auth ON without claims — leaves a loopback
+        // fallback. Fail closed: a handshake token is needed. Auth ON: the signed session
+        // token already in `env`. Auth OFF: a token minted for this session, so that
+        // closing the session revokes it. Without one, no endpoint is handed out.
+        if self.mcp_transport.is_native() {
+            // Marked, so the child never reaches HTTP even if its environment holds
+            // `PO_SERVER_URL` (a `.env` in the chat's directory is read by the binary).
+            env.insert(
+                crate::mcp::channel_caps::TRANSPORT_ENV.into(),
+                crate::mcp::channel_caps::NATIVE_TRANSPORT.into(),
+            );
+            let handshake = match (env.get("PO_AUTH_TOKEN").cloned(), session_id) {
+                (Some(token), _) => Some(token),
+                (None, Some(sid)) => self.mcp_transport.authority().and_then(|caps| {
+                    let profile = crate::auth::tool_profile::ToolProfile::from_name(tool_profile);
+                    caps.mint_offline(sid, profile)
+                }),
+                (None, None) => None,
+            };
+            match (self.mcp_transport.authority(), handshake) {
+                (Some(caps), Some(token)) => {
+                    let vault = env.get("PO_VAULT_TOKEN").cloned();
+                    env.extend(crate::mcp::channel::po_mcp_env(
+                        caps.endpoint(),
+                        &token,
+                        session_id,
+                        vault.as_deref(),
+                        tool_profile,
+                    ));
+                }
+                (channel, _) => {
+                    // Nothing to hand out: drop the credentials too, so the child cannot
+                    // present them anywhere else.
+                    env.remove("PO_AUTH_TOKEN");
+                    env.remove("PO_VAULT_TOKEN");
+                    tracing::warn!(
+                        bound_session = ?session_id,
+                        channel_bound = channel.is_some(),
+                        "native MCP: no private channel for this session — the MCP server gets no engine access (no HTTP fallback)"
+                    );
+                }
+            }
         }
         env
     }
@@ -7339,6 +7414,13 @@ impl ChatManager {
             None => perm_config.to_nexus_mode(),
         };
 
+        // A server entry only when it can reach the engine: native without a channel for
+        // this session gets none (its child would only fail, and no endpoint is handed out).
+        let po_wired = matches!(
+            &mcp_config,
+            McpServerConfig::Stdio { env: Some(env), .. }
+                if env.contains_key(crate::mcp::channel::CHANNEL_ENV) || env.contains_key("PO_SERVER_URL")
+        );
         let mut builder = ClaudeCodeOptions::builder()
             .cwd(cwd)
             .system_prompt(system_prompt)
@@ -7353,8 +7435,10 @@ impl ChatManager {
             // The MCP config holds the session token: hand it to the CLI in a
             // 0600 file removed with the session, not on its command line
             // (where `ps` shows it to any process of the same user).
-            .mcp_config_via_file(true)
-            .add_mcp_server("project-orchestrator", mcp_config);
+            .mcp_config_via_file(true);
+        if po_wired {
+            builder = builder.add_mcp_server("project-orchestrator", mcp_config);
+        }
 
         // `auto` is a sentinel, not a model name (see [`is_auto_model`]): left unset the CLI
         // uses the account's default instead of a `--model auto` it would reject. A named
@@ -7403,10 +7487,11 @@ impl ChatManager {
         // which needs these two. The value then flows through a pipe, never
         // through the model's context.
         if let Some(t) = vault_token {
-            builder = builder.env("PO_VAULT_TOKEN", &t).env(
-                "PO_SERVER_URL",
-                format!("http://127.0.0.1:{}", self.config.server_port),
-            );
+            builder = builder.env("PO_VAULT_TOKEN", &t);
+            // No loopback URL in native desktop mode: there is no listener to reach.
+            if let Some(url) = self.mcp_http_url() {
+                builder = builder.env("PO_SERVER_URL", url);
+            }
         }
 
         // The CLI inherits the server's whole environment, and so does every
@@ -15003,49 +15088,59 @@ impl ChatManager {
         }
     }
 
-    /// Whether the session is working: a turn running (or a mirrored turn) or a background
-    /// task its provider still reports. An active session that does neither has answered
-    /// and only waits for its next message or for the idle cleanup.
+    /// Whether a newly opened child can still start its first turn.
+    pub(crate) async fn is_session_live_for_delegation(&self, session_id: &str) -> bool {
+        if let Some(handle) = self.agent_runtime.get(session_id).await {
+            return !handle.provider_death_announced();
+        }
+        let pid = self
+            .active_sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|session| session.child_pid);
+        pid.is_some_and(|pid| process_alive(pid) != Some(false))
+    }
+
+    /// Whether the session has a running turn, queued messages, or background tasks.
+    /// Confirmed process death takes precedence over activity left in the handle
+    /// while the watchdog removes it.
     pub async fn is_session_working(&self, session_id: &str) -> bool {
-        if self.is_session_streaming(session_id).await {
+        if let Some(handle) = self.agent_runtime.get(session_id).await {
+            return !handle.provider_death_announced()
+                && (self.mirrors.is_open(session_id)
+                    || handle.is_streaming.load(Ordering::SeqCst)
+                    || handle.queued_len().await > 0
+                    || !handle.active_background_tasks().await.is_empty());
+        }
+        if self.mirrors.is_open(session_id) {
             return true;
         }
-        if let Some(handle) = self.agent_runtime.get(session_id).await {
-            // A message waiting in the queue is work too (#1188 §1a): the session is between
-            // two turns, not idle. Agent engine: not covered by a test (its queue is private
-            // to `agent_runtime` and only fills while a turn streams).
-            return handle.queued_len().await > 0
-                || !handle.active_background_tasks().await.is_empty();
-        }
-        let tasks = {
-            let sessions = self.active_sessions.read().await;
-            sessions.get(session_id).map(|s| {
+        let tasks = self
+            .active_sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|session| {
                 (
-                    s.active_background_tasks.clone(),
-                    s.cli_background_tasks.clone(),
-                    s.child_pid,
-                    s.pending_messages.clone(),
+                    session.active_background_tasks.clone(),
+                    session.cli_background_tasks.clone(),
+                    session.child_pid,
+                    session.pending_messages.clone(),
+                    session.is_streaming.load(Ordering::SeqCst),
                 )
-            })
+            });
+        let Some((background, cli_background, child_pid, pending, streaming)) = tasks else {
+            return false;
         };
-        match tasks {
-            Some((background, cli_background, child_pid, pending)) => {
-                let cli_count = cli_background.load(Ordering::Relaxed);
-                // A dead CLI (zombie or reaped) cannot have live background tasks; its last
-                // reported count is stale. Clear it so the session frees its child slot
-                // instead of holding it until the idle-cleanup timeout (ZOMBIE-CLI).
-                if cli_count > 0 && process_alive(child_pid) == Some(false) {
-                    cli_background.store(0, Ordering::Relaxed);
-                    // The queue is read after the counter is cleared (#1188 §1a).
-                    return !pending.lock().await.is_empty() || !background.lock().await.is_empty();
-                }
-                // A queued message will open a turn: the session is not over (#1188 §1a).
-                !pending.lock().await.is_empty()
-                    || !background.lock().await.is_empty()
-                    || cli_count > 0
-            }
-            None => false,
+        if process_alive(child_pid) == Some(false) {
+            cli_background.store(0, Ordering::Relaxed);
+            return false;
         }
+        streaming
+            || cli_background.load(Ordering::Relaxed) > 0
+            || !pending.lock().await.is_empty()
+            || !background.lock().await.is_empty()
     }
 
     /// Check if a session is currently streaming
@@ -15332,9 +15427,20 @@ impl ChatManager {
                 killed_pids: diagnostic.map(|d| d.killed_pids).unwrap_or_default(),
             });
         }
+        self.interrupt_legacy(session_id, kill_tools, None).await
+    }
+
+    async fn interrupt_legacy(
+        &self,
+        session_id: &str,
+        kill_tools: bool,
+        closing_client: Option<&Arc<Mutex<InteractiveClient>>>,
+    ) -> Result<InterruptOutcome> {
         let (interrupt_flag, interrupt_token, stdin_tx, child_pid) = {
             let sessions = self.active_sessions.read().await;
-            match sessions.get(session_id) {
+            match sessions.get(session_id).filter(|session| {
+                closing_client.is_none_or(|client| Arc::ptr_eq(client, &session.client))
+            }) {
                 Some(s) => (
                     Some(s.interrupt_flag.clone()),
                     Some(s.interrupt_token.clone()),
@@ -15417,7 +15523,9 @@ impl ChatManager {
             // in its post-stream steps, or wedged on an await inside the loop
             // body — ignores it, and `is_streaming` would stay true for good.
             // The watchdog gives it `INTERRUPT_GRACE` to end, then ends it.
-            self.spawn_interrupt_watchdog(session_id, INTERRUPT_GRACE);
+            if closing_client.is_none() {
+                self.spawn_interrupt_watchdog(session_id, INTERRUPT_GRACE);
+            }
         } else {
             debug!(
                 session_id = %session_id,
@@ -15425,9 +15533,9 @@ impl ChatManager {
             );
         }
 
-        // Always publish interrupt to NATS so the owning instance (if remote) also stops.
-        // This is fire-and-forget — no-op if NATS is not configured.
-        if let Some(ref nats) = self.nats {
+        // An ordinary Stop can route to another instance. A close targets one local
+        // incarnation and must not interrupt a replacement via NATS.
+        if let Some(nats) = self.nats.as_ref().filter(|_| closing_client.is_none()) {
             nats.publish_interrupt(session_id);
             if !outcome.delivered {
                 outcome.routed = "nats".to_string();
@@ -18045,7 +18153,10 @@ impl ChatManager {
         let vault_token = po_env
             .as_ref()
             .and_then(|env| env.get("PO_VAULT_TOKEN").cloned());
-        if let Some(env) = po_env {
+        // Wired only: see `po_wired` in `build_options`.
+        if let Some(env) = po_env.filter(|env| {
+            env.contains_key(crate::mcp::channel::CHANNEL_ENV) || env.contains_key("PO_SERVER_URL")
+        }) {
             spec.mcp_servers.insert(
                 PO_MCP_SERVER.to_string(),
                 McpServerSpec::Stdio {
@@ -18217,10 +18328,10 @@ impl ChatManager {
             }
             if let Some(token) = vault_token {
                 spec.env.set.insert("PO_VAULT_TOKEN".to_string(), token);
-                spec.env.set.insert(
-                    "PO_SERVER_URL".to_string(),
-                    format!("http://127.0.0.1:{}", self.config.server_port),
-                );
+                // No loopback URL in native desktop mode: there is no listener to reach.
+                if let Some(url) = self.mcp_http_url() {
+                    spec.env.set.insert("PO_SERVER_URL".to_string(), url);
+                }
             }
         }
         // A runner session (`plan run`, a protocol executor) is read here, before `hooks` moves:
@@ -19770,9 +19881,10 @@ impl ChatManager {
             self.cancelled_parents.mark(session_id);
         }
         let mut result = self.close_session_inner(session_id).await;
-        // The neutral directory (if the session had one) goes with the session; a resume
-        // makes it again.
-        super::neutral_place::remove_for(session_id);
+        if result.is_ok() {
+            // A resume creates its own directory again.
+            super::neutral_place::remove_for(session_id);
+        }
         if !cascade {
             return result;
         }
@@ -20345,52 +20457,37 @@ impl ChatManager {
         announce: bool,
         reason: &str,
     ) -> Result<()> {
-        if let Ok(uuid) = Uuid::parse_str(session_id) {
-            self.anchor_cache.forget(uuid);
-            // A reopened session starts with an empty prefix: everything is delivered
-            // again rather than pointed at a message nobody kept.
-            super::residence::global().forget(uuid);
-        }
-        // Any close but the Done release (which marks the session AFTER this) ends the
-        // team's right to resume it.
+        // Even an already inactive session released as Done loses the right to resume
+        // through a team message when it is explicitly closed.
         self.released_done
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
-        self.turn_routing.remove(session_id);
-        self.close_routing_decision(session_id).await;
-        let objective_state = self
-            .objective_ledgers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .map(|ledger| ledger.state().clone());
-        debug!(%session_id, objective_state = ?objective_state, "objective ledger at close");
-        if self.agent_runtime.owns(session_id).await {
+        if let Some(handle) = self.agent_runtime.get(session_id).await {
+            self.agent_runtime.detach_for_close(&handle).await?;
             self.agent_modes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(session_id);
-            crate::auth::agent_tokens::revoke_session(session_id);
-            // Every instance learns the session is gone, as on the legacy path: the
-            // `session_closed` the runtime emits is published like every event. A quiet
-            // close (an in-place switch) skips that announcement.
+            self.prepare_session_close(session_id).await;
+            super::agent_runtime::AgentRuntime::finish_close(&handle, announce, reason).await;
             if announce {
-                self.agent_runtime
-                    .close_with_reason(session_id, reason)
-                    .await?;
                 self.record_close_episode(session_id, reason);
-            } else {
-                self.agent_runtime.close_for_switch(session_id).await?;
             }
             return Ok(());
         }
-        // 0. The session's MCP token dies with it — before anything that can
-        //    fail, so a half-closed session never leaves a usable token behind.
-        crate::auth::agent_tokens::revoke_session(session_id);
 
-        // 1. Interrupt first (session still in map so interrupt() can find it)
-        self.interrupt(session_id).await.ok();
+        let original_client = self
+            .active_sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|session| Arc::clone(&session.client))
+            .ok_or_else(|| SessionNotActive(session_id.to_owned()))?;
+        // 1. Interrupt the captured client while its stream can still observe the flag.
+        self.interrupt_legacy(session_id, true, Some(&original_client))
+            .await
+            .ok();
 
         // 2. Brief wait for stream loop to break
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -20398,9 +20495,19 @@ impl ChatManager {
         // 3. Remove session from active map
         let (client, protocol_run_id, protocol_state, events_tx) = {
             let mut sessions = self.active_sessions.write().await;
+            // Another close can win while we wait for the stream. A new client may
+            // already have resumed the transcript by then.
+            let same_client = sessions
+                .get(session_id)
+                .is_some_and(|session| Arc::ptr_eq(&session.client, &original_client));
+            if !same_client {
+                return Err(SessionNotActive(session_id.to_owned()).into());
+            }
             let session = sessions
                 .remove(session_id)
-                .ok_or_else(|| anyhow!("Session {} not found or inactive", session_id))?;
+                .expect("same client under the write lock");
+            drop(original_client);
+            crate::auth::agent_tokens::revoke_session(session_id);
             // Its NATS listeners end with it (review N1).
             session.nats_cancel.cancel();
             (
@@ -20410,6 +20517,7 @@ impl ChatManager {
                 session.events_tx,
             )
         };
+        self.prepare_session_close(session_id).await;
         self.notify_attention(session_id, AttentionReason::SessionInactive);
 
         // A45: tell every client (and every instance) the session is gone. A quiet close
@@ -20472,6 +20580,16 @@ impl ChatManager {
         }
 
         Ok(())
+    }
+
+    async fn prepare_session_close(&self, session_id: &str) {
+        if let Ok(uuid) = Uuid::parse_str(session_id) {
+            self.anchor_cache.forget(uuid);
+            // The first message after reopening receives a fresh context prefix.
+            super::residence::global().forget(uuid);
+        }
+        self.turn_routing.remove(session_id);
+        self.close_routing_decision(session_id).await;
     }
 
     /// Start a background task that cleans up timed-out sessions
@@ -23424,6 +23542,161 @@ mod tests {
                 assert!(env.contains_key("PO_SERVER_URL"));
             }
             _ => panic!("Expected Stdio MCP config"),
+        }
+    }
+
+    // ── Native desktop: the private channel or nothing, never the HTTP loopback ──
+
+    fn native_authority(secret: Option<&str>) -> Arc<crate::mcp::channel_caps::ChannelAuthority> {
+        Arc::new(crate::mcp::channel_caps::ChannelAuthority::new(
+            std::path::PathBuf::from("/tmp/po-mcp-native-test.sock"),
+            secret.map(str::to_string),
+            3600,
+        ))
+    }
+
+    fn native_claims() -> crate::auth::jwt::Claims {
+        crate::auth::jwt::Claims {
+            sub: "native-user".into(),
+            email: "native@example.test".into(),
+            name: "Native".into(),
+            iat: 0,
+            exp: 0,
+            token_type: None,
+            scope: None,
+            jti: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_engine_keeps_the_loopback_url_and_no_channel() {
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+        let env = manager
+            .po_mcp_env(None, None, Some("http-s1"), None, false)
+            .await;
+        assert!(env.contains_key("PO_SERVER_URL"));
+        assert!(!env.contains_key("PO_MCP_CHANNEL"));
+        assert!(!env.contains_key(crate::mcp::channel_caps::TRANSPORT_ENV));
+        assert!(manager.mcp_http_url().is_some());
+    }
+
+    #[tokio::test]
+    async fn native_off_hands_the_channel_and_a_revocable_identity_never_the_url() {
+        let state = mock_app_state();
+        let authority = native_authority(None);
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+            .with_native_mcp(Some(authority.clone()));
+        let env = manager
+            .po_mcp_env(None, None, Some("native-off-s1"), Some("read_only"), false)
+            .await;
+        assert!(!env.contains_key("PO_SERVER_URL"), "{:?}", env.keys());
+        assert_eq!(
+            env.get(crate::mcp::channel_caps::TRANSPORT_ENV)
+                .map(String::as_str),
+            Some("native")
+        );
+        assert_eq!(
+            env.get("PO_MCP_CHANNEL").map(String::as_str),
+            Some("/tmp/po-mcp-native-test.sock")
+        );
+        let token = env
+            .get("PO_AUTH_TOKEN")
+            .expect("a token minted for the session");
+        let caps = authority.authenticate(token).expect("live handshake");
+        assert_eq!(caps.session_id.as_deref(), Some("native-off-s1"));
+        assert_eq!(
+            caps.tool_profile,
+            crate::auth::tool_profile::ToolProfile::ReadOnly
+        );
+        // Closing the session revokes the capability.
+        crate::auth::agent_tokens::revoke_session("native-off-s1");
+        assert!(authority.authenticate(token).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_off_without_a_session_gets_no_endpoint_and_no_url() {
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+            .with_native_mcp(Some(native_authority(None)));
+        let env = manager.po_mcp_env(None, None, None, None, false).await;
+        for key in ["PO_SERVER_URL", "PO_MCP_CHANNEL", "PO_AUTH_TOKEN"] {
+            assert!(
+                !env.contains_key(key),
+                "{key} must not be set: {:?}",
+                env.keys()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_state_does_not_depend_on_the_bind() {
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+            .with_native_mcp(None);
+        assert!(manager.mcp_http_url().is_none());
+        let env = manager
+            .po_mcp_env(None, None, Some("native-unbound-s1"), None, false)
+            .await;
+        // Marked native even with nothing to hand out, so the child never reaches HTTP.
+        assert_eq!(
+            env.get(crate::mcp::channel_caps::TRANSPORT_ENV)
+                .map(String::as_str),
+            Some("native")
+        );
+        for key in ["PO_SERVER_URL", "PO_MCP_CHANNEL", "PO_AUTH_TOKEN"] {
+            assert!(
+                !env.contains_key(key),
+                "{key} must not be set: {:?}",
+                env.keys()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_on_hands_the_signed_session_token_over_the_channel() {
+        let state = mock_app_state();
+        let mut config = test_config();
+        config.jwt_secret = Some("native-on-secret".to_string());
+        let authority = native_authority(Some("native-on-secret"));
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config)
+            .with_native_mcp(Some(authority.clone()));
+        let claims = native_claims();
+        let env = manager
+            .po_mcp_env(None, Some(&claims), Some("native-on-s1"), None, false)
+            .await;
+        assert!(!env.contains_key("PO_SERVER_URL"), "{:?}", env.keys());
+        assert!(env.contains_key("PO_MCP_CHANNEL"));
+        let token = env.get("PO_AUTH_TOKEN").expect("the signed session token");
+        let caps = authority.authenticate(token).expect("live handshake");
+        assert_eq!(caps.session_id.as_deref(), Some("native-on-s1"));
+        assert_eq!(caps.auth_token.as_deref(), Some(token.as_str()));
+        crate::auth::agent_tokens::revoke_session("native-on-s1");
+        assert!(authority.authenticate(token).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_on_with_the_channel_unbound_drops_the_credentials_and_the_url() {
+        let state = mock_app_state();
+        let mut config = test_config();
+        config.jwt_secret = Some("native-on-secret".to_string());
+        let manager =
+            ChatManager::new_without_memory(state.neo4j, state.meili, config).with_native_mcp(None);
+        let claims = native_claims();
+        let env = manager
+            .po_mcp_env(None, Some(&claims), Some("native-on-s2"), None, false)
+            .await;
+        for key in [
+            "PO_SERVER_URL",
+            "PO_MCP_CHANNEL",
+            "PO_AUTH_TOKEN",
+            "PO_VAULT_TOKEN",
+        ] {
+            assert!(
+                !env.contains_key(key),
+                "{key} must not be set: {:?}",
+                env.keys()
+            );
         }
     }
 
@@ -31929,7 +32202,25 @@ mod tests {
         .await
         .expect("the out-of-band death reaches the handle");
 
-        // The watchdog closes the dead child, freeing the parent's slot.
+        // A dead provider can leave streaming and background work in its snapshot. Even
+        // during the startup grace period, a new delegation must see room before cleanup.
+        handle.is_streaming.store(true, Ordering::SeqCst);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::chat::envelope::resolve_envelope(
+                manager.graph.as_ref(),
+                manager.as_ref(),
+                &parent,
+                None,
+                manager.max_live_children(),
+            ),
+        )
+        .await
+        .expect("the quota check answers promptly")
+        .expect("a dead child no longer holds the slot");
+        assert!(manager.agent_runtime.owns(&child).await);
+
+        // The watchdog still closes the provider and removes the live entry.
         let closed = manager.close_sessions_of_dead_clis().await;
         assert_eq!(closed, vec![child.clone()], "the dead child is closed");
 
@@ -40879,7 +41170,7 @@ mod tests {
 
         // Patch child_pid to a known-dead pid (0 is never a real process).
         // We reconstruct the session with child_pid set directly.
-        let (mut dead_session, msgs) = create_dummy_session(false, "", vec![]);
+        let (mut dead_session, msgs) = create_dummy_session(true, "", vec![]);
         dead_session.child_pid = Some(reaped_pid());
         dead_session
             .cli_background_tasks

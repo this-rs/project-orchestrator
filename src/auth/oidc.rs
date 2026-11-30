@@ -11,7 +11,14 @@ use crate::neo4j::traits::*;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use super::native_login::{
+    native_redirect_of, Begun, NativeLoginError, NativeLoginStore, NATIVE_PROFILE_ID,
+};
 use crate::{AuthConfig, OidcConfig};
+
+/// Authorization-request parameters owned by the sign-in transaction. A configured
+/// `extra_auth_params` entry with one of these names is ignored (case-insensitive).
+const RESERVED_AUTH_PARAMS: [&str; 3] = ["state", "code_challenge", "code_challenge_method"];
 
 // Google OIDC endpoints (used for legacy config compatibility)
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -124,6 +131,9 @@ pub struct OidcClient {
     client_id: String,
     client_secret: String,
     redirect_uri: String,
+    /// Single-use sign-in transactions for the native (no-listener) flow. Enabled only
+    /// when `redirect_uri` is a registered custom-scheme URI; otherwise it has no profile.
+    native_logins: NativeLoginStore,
     scopes: String,
     /// Extra query parameters appended to the authorization URL.
     /// Allows provider-specific params (e.g. `access_type=offline` for Google)
@@ -147,8 +157,23 @@ impl OidcClient {
         provider_key: &str,
         config_params: &std::collections::HashMap<String, String>,
     ) -> Vec<(String, String)> {
+        // `state`, `code_challenge` and `code_challenge_method` belong to the sign-in
+        // transaction: a configured extra of the same name would give the URL two values
+        // and let the provider pick the wrong one. They are dropped, whatever their case.
         let mut params: Vec<(String, String)> = config_params
             .iter()
+            .filter(|(k, _)| {
+                let reserved = RESERVED_AUTH_PARAMS
+                    .iter()
+                    .any(|r| k.trim().eq_ignore_ascii_case(r));
+                if reserved {
+                    tracing::warn!(
+                        param = %k,
+                        "ignoring extra_auth_params entry reserved for the sign-in transaction"
+                    );
+                }
+                !reserved
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
@@ -188,6 +213,7 @@ impl OidcClient {
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
+            native_logins: NativeLoginStore::for_redirect(native_redirect_of(config)),
             scopes: config.scopes.clone(),
             extra_auth_params,
             http_client: reqwest::Client::new(),
@@ -226,6 +252,7 @@ impl OidcClient {
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
+            native_logins: NativeLoginStore::for_redirect(native_redirect_of(config)),
             scopes: config.scopes.clone(),
             extra_auth_params,
             http_client: client,
@@ -259,6 +286,7 @@ impl OidcClient {
             client_id: client_id.clone(),
             client_secret: client_secret.clone(),
             redirect_uri: redirect_uri.clone(),
+            native_logins: NativeLoginStore::for_redirect(redirect_uri),
             scopes: "openid email profile".to_string(),
             extra_auth_params: vec![
                 ("access_type".to_string(), "offline".to_string()),
@@ -334,6 +362,51 @@ impl OidcClient {
         url
     }
 
+    /// The redirect URI registered for this client.
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// True when this client's registered redirect is a native custom-scheme URI, so it
+    /// can sign in through the system browser without any HTTP listener. A client whose
+    /// redirect is `http(s)` (web, or a Desktop loopback client) stays on the HTTP path.
+    pub fn native_enabled(&self) -> bool {
+        self.native_logins.is_enabled()
+    }
+
+    /// Open a native sign-in: the browser URL and the transaction handle for the shell.
+    pub fn native_begin(&self) -> Result<(Begun, String), NativeLoginError> {
+        let begun = self.native_logins.begin(NATIVE_PROFILE_ID)?;
+        let url = self.auth_url_with_pkce(&begun.redirect_uri, &begun.state, &begun.code_challenge);
+        Ok((begun, url))
+    }
+
+    /// Finish a native sign-in from the callback URL the shell received.
+    pub async fn native_complete(
+        &self,
+        callback_url: &str,
+    ) -> Result<OidcUserInfo, NativeLoginError> {
+        self.native_logins.complete(callback_url, self).await
+    }
+
+    /// Authorization URL for the PKCE native flow (RFC 7636, method S256).
+    ///
+    /// `state` is the single-use transaction handle, `code_challenge` is
+    /// `BASE64URL(SHA256(code_verifier))`. Both are percent-encoded here.
+    pub fn auth_url_with_pkce(
+        &self,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+    ) -> String {
+        format!(
+            "{}&state={}&code_challenge={}&code_challenge_method=S256",
+            self.auth_url_with_redirect(redirect_uri),
+            urlencoding::encode(state),
+            urlencoding::encode(code_challenge),
+        )
+    }
+
     /// Returns true if this client is configured for Google (legacy or explicit).
     #[cfg(test)]
     fn is_google_provider(&self) -> bool {
@@ -358,17 +431,43 @@ impl OidcClient {
         code: &str,
         redirect_uri: &str,
     ) -> Result<OidcUserInfo> {
+        self.exchange_code_inner(code, redirect_uri, None).await
+    }
+
+    /// PKCE variant of [`Self::exchange_code_with_redirect`]: sends the `code_verifier`
+    /// whose S256 challenge was sent in the authorization URL (RFC 7636 §4.5).
+    pub async fn exchange_code_with_pkce(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<OidcUserInfo> {
+        self.exchange_code_inner(code, redirect_uri, Some(code_verifier))
+            .await
+    }
+
+    async fn exchange_code_inner(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+    ) -> Result<OidcUserInfo> {
+        let mut form: Vec<(&str, &str)> = vec![
+            ("code", code),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ];
+        if let Some(verifier) = code_verifier {
+            form.push(("code_verifier", verifier));
+        }
+
         // Step 1: Exchange code for access token
         let token_response = self
             .http_client
             .post(&self.token_endpoint)
-            .form(&[
-                ("code", code),
-                ("client_id", &self.client_id),
-                ("client_secret", &self.client_secret),
-                ("redirect_uri", redirect_uri),
-                ("grant_type", "authorization_code"),
-            ])
+            .form(&form)
             .send()
             .await
             .context("Failed to request OIDC token")?;
@@ -508,6 +607,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -555,6 +655,7 @@ mod tests {
                 scopes: "openid email profile".to_string(),
                 discovery_url: None,
                 extra_auth_params: Default::default(),
+                native_redirect_uri: None,
             }),
             google_client_id: None,
             google_client_secret: None,
@@ -699,6 +800,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -735,6 +837,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -762,6 +865,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: Default::default(),
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -789,6 +893,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: params,
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -800,6 +905,124 @@ mod tests {
         // Google defaults also present (not overridden)
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("prompt=consent"));
+    }
+
+    const WEB_REDIRECT: &str = "https://ffs.dev/auth/callback";
+    const NATIVE_REDIRECT: &str = "holdings.ffs.project-orchestrator:/oidc/callback";
+
+    fn pkce_test_config(extras: &[(&str, &str)], native_redirect_uri: Option<&str>) -> OidcConfig {
+        OidcConfig {
+            provider_key: None,
+            provider_name: "Okta".to_string(),
+            client_id: "id".to_string(),
+            client_secret: "secret".to_string(),
+            redirect_uri: WEB_REDIRECT.to_string(),
+            auth_endpoint: Some("https://okta.example.com/authorize".to_string()),
+            token_endpoint: Some("https://okta.example.com/token".to_string()),
+            userinfo_endpoint: Some("https://okta.example.com/userinfo".to_string()),
+            scopes: "openid email profile".to_string(),
+            discovery_url: None,
+            extra_auth_params: extras
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            native_redirect_uri: native_redirect_uri.map(str::to_string),
+        }
+    }
+
+    /// How many times `name` appears as a query parameter name of `url`.
+    fn param_count(url: &str, name: &str) -> usize {
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .filter(|(k, _)| k == name)
+            .count()
+    }
+
+    #[test]
+    fn extra_auth_params_cannot_override_the_transaction_parameters() {
+        let client = OidcClient::from_config(&pkce_test_config(
+            &[
+                ("state", "attacker"),
+                ("STATE", "attacker-upper"),
+                ("Code_Challenge", "attacker"),
+                (" code_challenge_method ", "plain"),
+                ("login_hint", "user@example.com"),
+            ],
+            Some(NATIVE_REDIRECT),
+        ))
+        .unwrap();
+
+        let (begun, url) = client.native_begin().unwrap();
+        for name in ["state", "code_challenge", "code_challenge_method"] {
+            assert_eq!(
+                param_count(&url, name),
+                1,
+                "{name} must appear exactly once: {url}"
+            );
+        }
+        let parsed = url::Url::parse(&url).unwrap();
+        let get = |n: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(get("state").as_deref(), Some(begun.state.as_str()));
+        assert_eq!(get("code_challenge_method").as_deref(), Some("S256"));
+        assert_eq!(
+            get("code_challenge").as_deref(),
+            Some(begun.code_challenge.as_str())
+        );
+        // Unrelated extras still pass through.
+        assert_eq!(get("login_hint").as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn a_dedicated_native_redirect_keeps_the_web_callback_of_the_same_deployment() {
+        let client =
+            OidcClient::from_config(&pkce_test_config(&[], Some(NATIVE_REDIRECT))).unwrap();
+        assert!(client.native_enabled());
+
+        // The web flow is untouched: same redirect, no PKCE or state added.
+        let web = url::Url::parse(&client.auth_url()).unwrap();
+        let redirect = web
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(redirect.as_deref(), Some(WEB_REDIRECT));
+        assert_eq!(param_count(client.auth_url().as_str(), "code_challenge"), 0);
+
+        // The native flow returns on the dedicated scheme.
+        let (begun, native_url) = client.native_begin().unwrap();
+        assert_eq!(begun.redirect_uri, NATIVE_REDIRECT);
+        assert_eq!(
+            crate::auth::native_login::authorization_url(&client, &begun),
+            native_url
+        );
+        let native_redirect = url::Url::parse(&native_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(native_redirect.as_deref(), Some(NATIVE_REDIRECT));
+    }
+
+    #[test]
+    fn a_web_only_deployment_has_no_native_profile() {
+        let client = OidcClient::from_config(&pkce_test_config(&[], None)).unwrap();
+        assert!(!client.native_enabled());
+        assert_eq!(
+            client.native_begin().unwrap_err(),
+            NativeLoginError::UnknownProfile
+        );
+        // A native redirect that is not an acceptable custom scheme is not used either.
+        let loopback = OidcClient::from_config(&pkce_test_config(
+            &[],
+            Some("http://127.0.0.1:8080/auth/callback"),
+        ))
+        .unwrap();
+        assert!(!loopback.native_enabled());
     }
 
     #[test]
@@ -820,6 +1043,7 @@ mod tests {
             scopes: "openid email profile".to_string(),
             discovery_url: None,
             extra_auth_params: params,
+            native_redirect_uri: None,
         };
 
         let client = OidcClient::from_config(&config).unwrap();
@@ -833,64 +1057,60 @@ mod tests {
         assert!(!url.contains("prompt=consent"));
     }
 
-    #[test]
-    fn test_oidc_userinfo_parse_error_no_pii_leak() {
-        // Simulate a body that contains PII but is not valid RawOidcUserInfo
-        // (e.g., missing required "sub" field)
-        let pii_body = r#"{
-            "email": "secret-user@company.com",
-            "name": "John Secret",
-            "picture": "https://example.com/secret-photo.jpg"
-        }"#;
+    #[tokio::test]
+    async fn invalid_userinfo_from_provider_reports_metadata_without_private_claims() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let result: Result<RawOidcUserInfo, _> = serde_json::from_str(pii_body);
-        assert!(result.is_err(), "Should fail without 'sub' claim");
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fixture-access",
+                "token_type": "Bearer",
+            })))
+            .expect(2)
+            .mount(&provider)
+            .await;
 
-        // Build the error message the same way exchange_code_with_redirect does
-        let err = result.unwrap_err();
-        let error_message = format!(
-            "Failed to parse OIDC userinfo response (provider: {}, body_len: {}, content_type: {}): {}",
-            "TestProvider", pii_body.len(), "application/json", err
-        );
+        let mut config = pkce_test_config(&[], None);
+        config.token_endpoint = Some(format!("{}/token", provider.uri()));
+        config.userinfo_endpoint = Some(format!("{}/userinfo", provider.uri()));
+        let client = OidcClient::from_config(&config).unwrap();
 
-        // Verify no PII leaks in the error message
-        assert!(
-            !error_message.contains("secret-user@company.com"),
-            "Error message must not contain email PII"
-        );
-        assert!(
-            !error_message.contains("John Secret"),
-            "Error message must not contain name PII"
-        );
-        assert!(
-            !error_message.contains("secret-photo"),
-            "Error message must not contain picture URL PII"
-        );
-        // Verify safe metadata IS present
-        assert!(error_message.contains("TestProvider"));
-        assert!(error_message.contains("body_len:"));
-        assert!(error_message.contains("content_type:"));
-    }
+        let private_claim = "fixture-private@example.test";
+        let cases = [
+            (
+                format!(r#"{{"email":"{private_claim}","name":"Fixture Account"}}"#),
+                "application/json",
+            ),
+            (
+                format!("<html><body>{private_claim}</body></html>"),
+                "text/html",
+            ),
+        ];
+        for (body, media_type) in cases {
+            let body_len = body.len();
+            let _userinfo = Mock::given(method("GET"))
+                .and(path("/userinfo"))
+                .and(header("authorization", "Bearer fixture-access"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, media_type))
+                .expect(1)
+                .mount_as_scoped(&provider)
+                .await;
 
-    #[test]
-    fn test_oidc_userinfo_parse_error_invalid_json_no_pii_leak() {
-        // Non-JSON body (e.g., HTML error page) — should not leak content either
-        let html_body = "<html><body>Error: user secret-user@evil.com not found</body></html>";
-
-        let result: Result<RawOidcUserInfo, _> = serde_json::from_str(html_body);
-        assert!(result.is_err());
-
-        let err = result.unwrap_err();
-        let error_message = format!(
-            "Failed to parse OIDC userinfo response (provider: {}, body_len: {}, content_type: {}): {}",
-            "TestProvider", html_body.len(), "text/html", err
-        );
-
-        // The serde error itself should not contain the full body
-        assert!(
-            !error_message.contains("secret-user@evil.com"),
-            "Error message must not contain email from HTML body"
-        );
+            let error = client
+                .exchange_code("fixture-code")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Failed to parse OIDC userinfo response"));
+            assert!(error.contains("provider: Okta"));
+            assert!(error.contains(&format!("body_len: {body_len}")));
+            assert!(error.contains(&format!("content_type: {media_type}")));
+            assert!(!error.contains(private_claim));
+            assert!(!error.contains("Fixture Account"));
+        }
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub async fn ws_run(
     Path(run_id): Path<Uuid>,
     Query(query): Query<WsRunQuery>,
     headers: HeaderMap,
+    stop: crate::listener::MaybeStop,
 ) -> Result<impl IntoResponse, StatusCode> {
     let beat = super::ws_liveness::Beat::from_headers(&headers);
     let neo4j = state.orchestrator.neo4j_arc();
@@ -62,7 +63,8 @@ pub async fn ws_run(
     match auth_result {
         CookieAuthResult::Authenticated(claims) => {
             info!(email = %claims.email, run_id = %run_id, "WS /ws/run: authenticated, upgrading");
-            Ok(ws.on_upgrade(move |socket| handle_run_ws(socket, state, run_id, claims, beat)))
+            Ok(ws
+                .on_upgrade(move |socket| handle_run_ws(socket, state, run_id, claims, beat, stop)))
         }
         CookieAuthResult::Invalid(reason) => {
             warn!(reason = %reason, "WS /ws/run: auth REJECTED (401)");
@@ -113,6 +115,7 @@ async fn handle_run_ws(
     run_id: Uuid,
     claims: Claims,
     beat: super::ws_liveness::Beat,
+    stop: crate::listener::MaybeStop,
 ) {
     // Wait for client "ready" signal (must be done before split)
     let mut socket = socket;
@@ -151,6 +154,15 @@ async fn handle_run_ws(
         // `biased`: read what the client sent BEFORE judging a missed Pong, so a
         // Pong that arrived while the loop was busy is never lost to the tick.
         biased;
+        // The listener that owns this connection is closing (HTTP exposure
+        // turned off): end the stream instead of outliving the server. Axum
+        // runs an upgraded connection in a task of its own, so stopping the
+        // serve future alone would leave this socket open.
+        _ = crate::listener::stop_requested(stop.0.as_ref()) => {
+            tracing::debug!("listener closed: ending the stream");
+            break;
+        }
+
 
 
         // Handle client messages (ping/pong, close)

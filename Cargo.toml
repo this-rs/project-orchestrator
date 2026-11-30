@@ -93,6 +93,13 @@ tokio-util = { workspace = true }
 
 # Web framework for webhook listener
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
+# The in-process WebSocket bridge (src/inprocess_ws) serves the engine's own
+# router with upgrades enabled over a `tokio::io::duplex` pair: HTTP/1 with
+# upgrade support on the server half, a real WebSocket client on the other.
+# Both are already in the lock tree through axum — these two lines only make
+# them nameable; no version moves.
+hyper = { version = "1.10", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["cors", "trace", "fs", "set-header", "timeout"] }
 
@@ -170,6 +177,10 @@ zeroize = { version = "1", features = ["derive", "serde"] }
 semver = "1"
 rayon = "1.10"
 futures = { workspace = true }
+# The client half of the in-process WebSocket bridge (src/inprocess_ws), and the
+# real WebSocket client the chat-handler tests already used. Same pin and
+# features as before: it was a dev-dependency, it is now on the desktop's path.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 async-trait = { workspace = true }
 
 # HTTP client (for CLI) — rustls-only for cross-compilation (no OpenSSL dependency)
@@ -188,7 +199,7 @@ jsonwebtoken = { version = "12" }
 bcrypt = "0.19"
 
 # P2P Identity (M4)
-ed25519-dalek = { version = "2.1", features = ["serde", "rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["serde", "rand_core"] }
 rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
 pasetors = "0.8"
 multibase = "0.9"
@@ -225,7 +236,11 @@ dirs = "6"
 regex = "1.12.3"
 
 # NATS message broker (inter-process event sync)
-async-nats = "0.53"
+# PO connects by server URL and does not configure NKey credentials.
+async-nats = { version = "0.53", default-features = false, features = [
+    "server_2_10", "server_2_11", "server_2_12", "server_2_14",
+    "service", "ring", "jetstream", "crypto", "object-store", "kv", "websockets", "nuid",
+] }
 
 # Config
 dotenvy = "0.15"
@@ -330,9 +345,6 @@ nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "b211a2e0b1
 # token the backend signs is the one the server accepts, and that a tool outside it never runs.
 # Same pin as above (which contains nexus-tools, #68); adds the test tools.
 nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "b211a2e0b12b0f2ed3d2c1ce0beeccfbf51016a2", features = ["test-tools"] }
-# A real WebSocket client, to test the chat handler end to end (already in the lock
-# tree through axum).
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 
 [[bin]]
 name = "orchestrator"

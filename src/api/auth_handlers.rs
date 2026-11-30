@@ -98,6 +98,20 @@ pub struct AuthProviderInfo {
     pub name: String,
     #[serde(rename = "type")]
     pub provider_type: String,
+    /// OIDC only: the registered redirect is a native custom scheme, so the desktop can
+    /// sign in through the system browser without any HTTP listener.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<bool>,
+    /// OIDC only, when `native`: the custom scheme the return arrives on. The desktop
+    /// announces the schemes it receives (`oidc_return_schemes`); a client takes the
+    /// native path only when its scheme is one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_scheme: Option<String>,
+    /// OIDC only: the registered redirect is `http(s)`/loopback, so sign-in needs the
+    /// explicit HTTP path (reconfigure the provider, or turn HTTP on). Never started
+    /// silently.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_http: Option<bool>,
 }
 
 /// Response for GET /auth/providers — discovery endpoint
@@ -212,15 +226,26 @@ pub async fn get_auth_providers(
             id: "password".to_string(),
             name: "Email & Password".to_string(),
             provider_type: "password".to_string(),
+            native: None,
+            native_scheme: None,
+            needs_http: None,
         });
     }
 
     // OIDC auth (explicit or legacy Google)
     if let Some(oidc) = auth_config.effective_oidc() {
+        let parsed = crate::auth::native_login::NativeRedirect::parse(
+            crate::auth::native_login::native_redirect_of(&oidc),
+        );
+        let native = parsed.is_ok();
+        let native_scheme = parsed.ok().map(|r| r.scheme());
         providers.push(AuthProviderInfo {
             id: "oidc".to_string(),
             name: oidc.provider_name.clone(),
             provider_type: "oidc".to_string(),
+            native: Some(native),
+            native_scheme,
+            needs_http: Some(!native),
         });
     }
 
@@ -627,6 +652,17 @@ pub async fn oidc_callback(
         AppError::BadRequest("OIDC code exchange failed".to_string())
     })?;
 
+    finish_oidc_login(&state, auth_config, oidc_user).await
+}
+
+/// Shared tail of every OIDC sign-in (web callback and native return): email policy,
+/// user upsert, access JWT and refresh cookie. One path, so the policy and the
+/// session contract cannot drift between the two entry points.
+async fn finish_oidc_login(
+    state: &OrchestratorState,
+    auth_config: &AuthConfig,
+    oidc_user: crate::auth::oidc::OidcUserInfo,
+) -> Result<Response, AppError> {
     // 2. Check email restrictions (domain + individual whitelist)
     if !auth_config.is_email_allowed(&oidc_user.email) {
         return Err(AppError::Forbidden(
@@ -661,7 +697,7 @@ pub async fn oidc_callback(
     .map_err(AppError::Internal)?;
 
     // 5. Generate refresh token + Set-Cookie
-    let cookie = create_refresh_token_and_cookie(&state, auth_config, user.id).await?;
+    let cookie = create_refresh_token_and_cookie(state, auth_config, user.id).await?;
 
     Ok(auth_response_with_cookie(
         AuthTokenResponse {
@@ -670,6 +706,133 @@ pub async fn oidc_callback(
         },
         cookie,
     ))
+}
+
+// ----------------------------------------------------------------------------
+// Native OIDC sign-in (system browser, no HTTP listener)
+// ----------------------------------------------------------------------------
+
+/// Request body for POST /auth/oidc/native/complete
+#[derive(Debug, Deserialize)]
+pub struct NativeCompleteRequest {
+    /// The full callback URL the shell received on the registered custom scheme.
+    pub url: String,
+}
+
+/// Response for POST /auth/oidc/native/begin
+#[derive(Debug, Serialize)]
+pub struct NativeBeginResponse {
+    /// Provider URL to open in the system browser.
+    pub auth_url: String,
+    /// Single-use transaction handle (also carried back in the callback URL).
+    pub state: String,
+    pub expires_in: u64,
+}
+
+/// `{error, code}` refusal for the native routes. The code is stable for the shell.
+fn native_refusal(status: axum::http::StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": message, "code": code })),
+    )
+        .into_response()
+}
+
+fn native_error_response(err: &crate::auth::native_login::NativeLoginError) -> Response {
+    use crate::auth::native_login::NativeLoginError as E;
+    use axum::http::StatusCode;
+    let status = match err {
+        E::UnknownProfile | E::RefusedRedirect(_) => StatusCode::CONFLICT,
+        E::TooManyPending => StatusCode::TOO_MANY_REQUESTS,
+        E::ProviderDenied(_) => StatusCode::FORBIDDEN,
+        E::Exchange(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    // The provider's own text (token endpoint body, error parameter) is never echoed:
+    // the stable code says what happened, like the web callback's generic message.
+    let message = match err {
+        E::Exchange(_) => "code exchange failed".to_string(),
+        E::ProviderDenied(_) => "provider refused the sign-in".to_string(),
+        other => other.to_string(),
+    };
+    native_refusal(status, err.code(), &message)
+}
+
+/// The native routes exist only on the in-process transport: the marker is set by the
+/// engine's own dispatch, never read from a header or any other client-supplied field.
+/// Returns the refusal to send, or `None` when the request came through that transport.
+fn native_transport_refusal(parts: &axum::http::request::Parts) -> Option<Response> {
+    if crate::auth::native_login::NativeTransport::is_present(&parts.extensions) {
+        None
+    } else {
+        Some(native_refusal(
+            axum::http::StatusCode::FORBIDDEN,
+            "native_transport_only",
+            "native sign-in is only available on the in-process transport",
+        ))
+    }
+}
+
+/// POST /auth/oidc/native/begin — open a native sign-in transaction.
+///
+/// Returns the provider URL for the system browser. The PKCE verifier stays in the
+/// engine. A client whose registered redirect is `http(s)` or loopback answers 409
+/// `unknown_profile`: it needs the explicit HTTP path.
+pub async fn native_oidc_begin(
+    State(state): State<OrchestratorState>,
+    parts: axum::http::request::Parts,
+) -> Response {
+    if let Some(refusal) = native_transport_refusal(&parts) {
+        return refusal;
+    }
+    let Some(client) = state.oidc_client.as_ref() else {
+        return native_refusal(
+            axum::http::StatusCode::FORBIDDEN,
+            "oidc_not_configured",
+            "OIDC authentication is not configured",
+        );
+    };
+    match client.native_begin() {
+        Ok((begun, auth_url)) => Json(NativeBeginResponse {
+            auth_url,
+            state: begun.state,
+            expires_in: begun.expires_in.as_secs(),
+        })
+        .into_response(),
+        Err(e) => native_error_response(&e),
+    }
+}
+
+/// POST /auth/oidc/native/complete — finish a native sign-in from the callback URL.
+///
+/// Validates state, expiry, replay and the exact registered redirect, exchanges the
+/// code with the PKCE verifier, then runs the same tail as the web callback.
+pub async fn native_oidc_complete(
+    State(state): State<OrchestratorState>,
+    parts: axum::http::request::Parts,
+    Json(req): Json<NativeCompleteRequest>,
+) -> Result<Response, AppError> {
+    if let Some(refusal) = native_transport_refusal(&parts) {
+        return Ok(refusal);
+    }
+    let auth_config = state
+        .auth_config
+        .as_ref()
+        .ok_or_else(|| AppError::Forbidden("Authentication not configured".to_string()))?;
+    let Some(client) = state.oidc_client.as_ref() else {
+        return Ok(native_refusal(
+            axum::http::StatusCode::FORBIDDEN,
+            "oidc_not_configured",
+            "OIDC authentication is not configured",
+        ));
+    };
+    match client.native_complete(&req.url).await {
+        Ok(oidc_user) => finish_oidc_login(&state, auth_config, oidc_user).await,
+        Err(e) => {
+            tracing::warn!(code = e.code(), "native OIDC sign-in refused");
+            Ok(native_error_response(&e))
+        }
+    }
 }
 
 /// GET /auth/me — Returns the authenticated user's info.
@@ -2410,6 +2573,7 @@ mod tests {
                 scopes: "openid email profile".to_string(),
                 discovery_url: None,
                 extra_auth_params: Default::default(),
+                native_redirect_uri: None,
             }),
             google_client_id: None,
             google_client_secret: None,
@@ -2424,6 +2588,541 @@ mod tests {
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0]["name"], "Okta");
         assert_eq!(providers[0]["type"], "oidc");
+    }
+
+    // ------------------------------------------------------------------
+    // Native OIDC sign-in (system browser, no HTTP listener)
+    // ------------------------------------------------------------------
+
+    const NATIVE_REDIRECT: &str = "holdings.ffs.project-orchestrator:/oidc/callback";
+
+    fn oidc_config_for(redirect: &str) -> crate::OidcConfig {
+        crate::OidcConfig {
+            provider_key: None,
+            provider_name: "Okta".to_string(),
+            client_id: "okta-id".to_string(),
+            client_secret: "okta-secret".to_string(),
+            redirect_uri: redirect.to_string(),
+            auth_endpoint: Some("https://okta.example.com/authorize".to_string()),
+            token_endpoint: Some("https://okta.example.com/token".to_string()),
+            userinfo_endpoint: Some("https://okta.example.com/userinfo".to_string()),
+            scopes: "openid email profile".to_string(),
+            discovery_url: None,
+            extra_auth_params: Default::default(),
+            native_redirect_uri: None,
+        }
+    }
+
+    /// Router with the providers and native routes, an OIDC client registered on `redirect`.
+    async fn native_app(redirect: &str) -> Router {
+        let mut config = auth_config_with_root();
+        config.oidc = Some(oidc_config_for(redirect));
+        let mut state = make_server_state(Some(config)).await;
+        std::sync::Arc::get_mut(&mut state)
+            .expect("make_server_state returns a fresh, unshared state")
+            .oidc_client = Some(std::sync::Arc::new(
+            crate::auth::oidc::OidcClient::from_config(&oidc_config_for(redirect)).unwrap(),
+        ));
+        Router::new()
+            .route("/auth/providers", get(get_auth_providers))
+            .route("/auth/oidc/native/begin", post(native_oidc_begin))
+            .route("/auth/oidc/native/complete", post(native_oidc_complete))
+            .with_state(state)
+    }
+
+    fn native_post(uri: &str, body: &str, in_process: bool) -> HttpRequest<Body> {
+        let mut req = HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        if in_process {
+            crate::auth::native_login::NativeTransport::mark(req.extensions_mut());
+        }
+        req
+    }
+
+    async fn status_and_json(resp: axum::response::Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn native_routes_refuse_a_request_that_did_not_enter_in_process() {
+        let app = native_app(NATIVE_REDIRECT).await;
+        for uri in ["/auth/oidc/native/begin", "/auth/oidc/native/complete"] {
+            let (status, json) = status_and_json(
+                app.clone()
+                    .oneshot(native_post(uri, r#"{"url":"x:/y?state=z"}"#, false))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(json["code"], "native_transport_only", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_routes_do_not_trust_a_header_claiming_the_native_transport() {
+        let app = native_app(NATIVE_REDIRECT).await;
+        let mut req = native_post("/auth/oidc/native/begin", "{}", false);
+        for name in ["x-po-native", "x-native-transport", "x-po-ipc", "origin"] {
+            req.headers_mut().insert(name, "true".parse().unwrap());
+        }
+        let (status, json) = status_and_json(app.oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["code"], "native_transport_only");
+    }
+
+    #[tokio::test]
+    async fn native_begin_returns_a_pkce_url_on_the_registered_scheme() {
+        let app = native_app(NATIVE_REDIRECT).await;
+        let (status, json) = status_and_json(
+            app.oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let url = json["auth_url"].as_str().unwrap();
+        let state = json["state"].as_str().unwrap();
+        assert!(url.starts_with("https://okta.example.com/authorize?"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("code_challenge="));
+        assert!(url.contains(&format!("state={state}")));
+        assert!(url.contains(&format!(
+            "redirect_uri={}",
+            urlencoding::encode(NATIVE_REDIRECT)
+        )));
+        assert!(
+            !url.contains("code_verifier"),
+            "the verifier never leaves the engine"
+        );
+        assert_eq!(json["expires_in"], 300);
+    }
+
+    #[tokio::test]
+    async fn native_begin_for_a_loopback_registered_client_needs_the_http_path() {
+        // A Desktop-type client registered on a loopback redirect cannot return to a
+        // custom scheme: it is refused here and stays on the explicit HTTP path.
+        let app = native_app("http://127.0.0.1:8080/auth/oidc/callback").await;
+        let (status, json) = status_and_json(
+            app.oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json["code"], "unknown_profile");
+    }
+
+    #[tokio::test]
+    async fn native_complete_refuses_a_forged_wrong_redirect_and_replayed_callback() {
+        let app = native_app(NATIVE_REDIRECT).await;
+
+        // Forged state: no transaction.
+        let (status, json) = status_and_json(
+            app.clone()
+                .oneshot(native_post(
+                    "/auth/oidc/native/complete",
+                    &format!(r#"{{"url":"{NATIVE_REDIRECT}?state=forged&code=abc"}}"#),
+                    true,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["code"], "unknown_transaction");
+
+        // A real transaction, returned on another path: refused, and spent.
+        let (_, begun) = status_and_json(
+            app.clone()
+                .oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let state = begun["state"].as_str().unwrap();
+        let wrong = format!(
+            r#"{{"url":"holdings.ffs.project-orchestrator:/elsewhere?state={state}&code=abc"}}"#
+        );
+        let (status, json) = status_and_json(
+            app.clone()
+                .oneshot(native_post("/auth/oidc/native/complete", &wrong, true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["code"], "redirect_mismatch");
+
+        let right = format!(r#"{{"url":"{NATIVE_REDIRECT}?state={state}&code=abc"}}"#);
+        let (status, json) = status_and_json(
+            app.oneshot(native_post("/auth/oidc/native/complete", &right, true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["code"], "replayed");
+    }
+
+    #[tokio::test]
+    async fn providers_report_native_or_needs_http_for_the_oidc_entry_only() {
+        let native = get_providers_json(native_app(NATIVE_REDIRECT).await).await;
+        let oidc = native["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "oidc")
+            .unwrap();
+        assert_eq!(oidc["native"], true);
+        assert_eq!(oidc["needs_http"], false);
+        // The scheme the desktop must receive, so a client can check it is announced.
+        assert_eq!(oidc["native_scheme"], "holdings.ffs.project-orchestrator");
+
+        let legacy =
+            get_providers_json(native_app("http://localhost:3000/auth/callback").await).await;
+        let providers = legacy["providers"].as_array().unwrap();
+        let oidc = providers.iter().find(|p| p["id"] == "oidc").unwrap();
+        assert_eq!(oidc["native"], false);
+        assert_eq!(oidc["needs_http"], true);
+        // The password entry carries neither field: existing consumers are unchanged.
+        let password = providers.iter().find(|p| p["id"] == "password").unwrap();
+        assert!(password.get("native").is_none());
+        assert!(password.get("needs_http").is_none());
+    }
+
+    /// Router for a deployment that keeps its web callback AND registers a dedicated
+    /// native redirect on the same provider client.
+    async fn dedicated_native_app(web: &str, native: &str) -> Router {
+        let mut oidc = oidc_config_for(web);
+        oidc.native_redirect_uri = Some(native.to_string());
+        let mut config = auth_config_with_root();
+        config.oidc = Some(oidc.clone());
+        let mut state = make_server_state(Some(config)).await;
+        std::sync::Arc::get_mut(&mut state)
+            .expect("make_server_state returns a fresh, unshared state")
+            .oidc_client = Some(std::sync::Arc::new(
+            crate::auth::oidc::OidcClient::from_config(&oidc).unwrap(),
+        ));
+        Router::new()
+            .route("/auth/providers", get(get_auth_providers))
+            .route("/auth/oidc", get(oidc_login))
+            .route("/auth/oidc/native/begin", post(native_oidc_begin))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_native_redirect_leaves_the_web_login_of_the_same_deployment_intact() {
+        let app = dedicated_native_app("https://ffs.dev/auth/callback", NATIVE_REDIRECT).await;
+
+        // Providers: the desktop can sign in natively, no HTTP path needed.
+        let providers = get_providers_json(app.clone()).await;
+        let oidc = providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "oidc")
+            .unwrap();
+        assert_eq!(oidc["native"], true);
+        assert_eq!(oidc["needs_http"], false);
+
+        // Web login (GET /auth/oidc) still returns the web redirect and no PKCE.
+        let (status, web) = status_and_json(
+            app.clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri("/auth/oidc")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let web_url = web["auth_url"].as_str().unwrap();
+        assert!(web_url.contains(&format!(
+            "redirect_uri={}",
+            urlencoding::encode("https://ffs.dev/auth/callback")
+        )));
+        assert!(!web_url.contains("code_challenge"));
+
+        // Native begin returns on the dedicated scheme.
+        let (status, native) = status_and_json(
+            app.oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(native["auth_url"].as_str().unwrap().contains(&format!(
+            "redirect_uri={}",
+            urlencoding::encode(NATIVE_REDIRECT)
+        )));
+    }
+
+    async fn oidc_callback_test_app(config: AuthConfig) -> (Router, OrchestratorState) {
+        let client = if config.oidc.is_some() {
+            Some(Arc::new(
+                crate::auth::oidc::OidcClient::from_auth_config(&config)
+                    .await
+                    .unwrap(),
+            ))
+        } else {
+            None
+        };
+        let mut state = make_server_state(Some(config)).await;
+        Arc::get_mut(&mut state).unwrap().oidc_client = client;
+        let app = Router::new()
+            .route("/auth/oidc/callback", post(oidc_callback))
+            .route("/auth/oidc/native/begin", post(native_oidc_begin))
+            .route("/auth/oidc/native/complete", post(native_oidc_complete))
+            .with_state(state.clone());
+        (app, state)
+    }
+
+    async fn begin_oidc_for_test(app: &Router) -> serde_json::Value {
+        let response = app
+            .clone()
+            .oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+            .await
+            .unwrap();
+        let (status, body) = status_and_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    }
+
+    async fn complete_oidc_for_test(app: &Router, state: &str, callback_query: &str) -> Response {
+        let url = format!("{NATIVE_REDIRECT}?state={state}&{callback_query}");
+        let body = serde_json::json!({ "url": url }).to_string();
+        app.clone()
+            .oneshot(native_post("/auth/oidc/native/complete", &body, true))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovered_oidc_provider_shares_identity_and_refresh_contract_between_native_and_web()
+    {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        let base = provider.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "userinfo_endpoint": format!("{base}/userinfo"),
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fixture-access",
+                "token_type": "Bearer",
+            })))
+            .expect(3)
+            .mount(&provider)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/userinfo"))
+            .and(header("authorization", "Bearer fixture-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sub": "fixture-subject",
+                "email": "native@example.test",
+                "name": "Fixture Account",
+            })))
+            .expect(3)
+            .mount(&provider)
+            .await;
+
+        let web_origin = "https://alternate.example.test";
+        let web_redirect = "https://po.example.test/auth/callback";
+        let mut oidc = oidc_config_for(web_redirect);
+        oidc.native_redirect_uri = Some(NATIVE_REDIRECT.to_string());
+        oidc.discovery_url = Some(format!("{base}/.well-known/openid-configuration"));
+        oidc.auth_endpoint = None;
+        oidc.token_endpoint = None;
+        oidc.userinfo_endpoint = None;
+        let mut config = test_auth_config();
+        config.allowed_email_domain = Some("example.test".to_string());
+        config.additional_origins = vec![web_origin.to_string()];
+        config.oidc = Some(oidc);
+        let (app, state) = oidc_callback_test_app(config).await;
+
+        let begun = begin_oidc_for_test(&app).await;
+        let authorize = url::Url::parse(begun["auth_url"].as_str().unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> = authorize.query_pairs().collect();
+        assert_eq!(authorize.path(), "/authorize");
+        assert_eq!(params["redirect_uri"], NATIVE_REDIRECT);
+        let challenge = &params["code_challenge"];
+        let native =
+            complete_oidc_for_test(&app, begun["state"].as_str().unwrap(), "code=native").await;
+        let mut responses = vec![native];
+        for (code, origin) in [("web-static", None), ("web-dynamic", Some(web_origin))] {
+            let body = serde_json::json!({ "code": code, "origin": origin }).to_string();
+            responses.push(
+                app.clone()
+                    .oneshot(native_post("/auth/oidc/callback", &body, false))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let user = state
+            .orchestrator
+            .neo4j()
+            .get_user_by_provider_id("oidc", "fixture-subject")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut refresh_tokens = std::collections::HashSet::new();
+        for response in responses {
+            let cookie = response.headers()[SET_COOKIE].to_str().unwrap().to_string();
+            assert!(cookie.contains("HttpOnly"));
+            assert!(cookie.contains("SameSite=Lax"));
+            let raw_token = cookie
+                .strip_prefix("refresh_token=")
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let stored = state
+                .orchestrator
+                .neo4j()
+                .validate_refresh_token(&refresh::hash_token(raw_token))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.user_id, user.id);
+            assert!(refresh_tokens.insert(raw_token.to_string()));
+            let (status, body) = status_and_json(response).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["user"]["id"], user.id.to_string());
+            assert_eq!(body["user"]["email"], "native@example.test");
+            assert_eq!(body["user"]["name"], "Fixture Account");
+            let claims =
+                crate::auth::jwt::decode_jwt(body["token"].as_str().unwrap(), TEST_SECRET).unwrap();
+            assert_eq!(claims.sub, user.id.to_string());
+            assert_eq!(claims.email, user.email);
+        }
+
+        let requests = provider.received_requests().await.unwrap();
+        let forms: Vec<std::collections::HashMap<_, _>> = requests
+            .iter()
+            .filter(|req| req.url.path() == "/token")
+            .map(|req| url::form_urlencoded::parse(&req.body).collect())
+            .collect();
+        assert_eq!(forms.len(), 3);
+        for (form, code, redirect) in [
+            (&forms[0], "native", NATIVE_REDIRECT),
+            (&forms[1], "web-static", web_redirect),
+            (
+                &forms[2],
+                "web-dynamic",
+                "https://alternate.example.test/auth/callback",
+            ),
+        ] {
+            assert_eq!(form["code"], code);
+            assert_eq!(form["redirect_uri"], redirect);
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["client_id"], "okta-id");
+        }
+        assert_eq!(
+            crate::auth::native_login::s256_challenge(&forms[0]["code_verifier"]),
+            challenge.as_ref()
+        );
+        assert!(!forms[1].contains_key("code_verifier"));
+        assert!(!forms[2].contains_key("code_verifier"));
+    }
+
+    #[tokio::test]
+    async fn oidc_native_provider_errors_are_redacted_and_issue_no_session() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        const PROVIDER_DETAIL: &str = "private-fixture-detail";
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(PROVIDER_DETAIL))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        let mut oidc = oidc_config_for(NATIVE_REDIRECT);
+        oidc.token_endpoint = Some(format!("{}/token", provider.uri()));
+        let mut config = test_auth_config();
+        config.oidc = Some(oidc);
+        let (app, _) = oidc_callback_test_app(config).await;
+
+        for (query, expected_status, expected_code) in [
+            (
+                "error=private-fixture-detail",
+                StatusCode::FORBIDDEN,
+                "provider_denied",
+            ),
+            (
+                "code=fixture-code",
+                StatusCode::BAD_GATEWAY,
+                "exchange_failed",
+            ),
+        ] {
+            let begun = begin_oidc_for_test(&app).await;
+            let response =
+                complete_oidc_for_test(&app, begun["state"].as_str().unwrap(), query).await;
+            assert!(!response.headers().contains_key(SET_COOKIE));
+            let (status, body) = status_and_json(response).await;
+            assert_eq!(status, expected_status);
+            assert_eq!(body["code"], expected_code);
+            assert!(!body.to_string().contains(PROVIDER_DETAIL));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_oidc_routes_refuse_a_missing_provider() {
+        let (app, _) = oidc_callback_test_app(test_auth_config()).await;
+        for uri in ["/auth/oidc/native/begin", "/auth/oidc/native/complete"] {
+            let response = app
+                .clone()
+                .oneshot(native_post(
+                    uri,
+                    r#"{"url":"com.example.po:/oidc/callback"}"#,
+                    true,
+                ))
+                .await
+                .unwrap();
+            let (status, body) = status_and_json(response).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["code"], "oidc_not_configured");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_oidc_begin_caps_pending_transactions() {
+        let app = native_app(NATIVE_REDIRECT).await;
+        for _ in 0..crate::auth::native_login::MAX_PENDING {
+            begin_oidc_for_test(&app).await;
+        }
+
+        let response = app
+            .oneshot(native_post("/auth/oidc/native/begin", "{}", true))
+            .await
+            .unwrap();
+        let (status, body) = status_and_json(response).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["code"], "too_many_pending");
     }
 
     // ------------------------------------------------------------------
