@@ -93,7 +93,7 @@ mod tests {
         assert!(history.is_empty());
 
         // Generate key 1, sign a message, then rotate
-        let key1 = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let key1 = SigningKey::generate(&mut rand::rng());
         let message = b"signed before rotation";
         let sig1 = key1.sign(message);
 
@@ -112,8 +112,8 @@ mod tests {
     fn test_multiple_rotations() {
         let mut history = KeyHistory::default();
 
-        let key1 = SigningKey::generate(&mut &mut rand_core_06::OsRng);
-        let key2 = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let key1 = SigningKey::generate(&mut rand::rng());
+        let key2 = SigningKey::generate(&mut rand::rng());
 
         let msg1 = b"message from key 1";
         let msg2 = b"message from key 2";
@@ -133,7 +133,7 @@ mod tests {
         let mut history = KeyHistory::default();
 
         for i in 0..3 {
-            let key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+            let key = SigningKey::generate(&mut rand::rng());
             history.archive(key.verifying_key());
             assert_eq!(history.archived_keys.last().unwrap().key_id, i);
         }
@@ -142,8 +142,8 @@ mod tests {
     #[test]
     fn test_all_verifying_keys() {
         let mut history = KeyHistory::default();
-        let key1 = SigningKey::generate(&mut &mut rand_core_06::OsRng);
-        let key2 = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let key1 = SigningKey::generate(&mut rand::rng());
+        let key2 = SigningKey::generate(&mut rand::rng());
 
         history.archive(key1.verifying_key());
         history.archive(key2.verifying_key());
