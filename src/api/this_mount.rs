@@ -105,7 +105,7 @@ pub const THIS_MOUNT_ENV: &str = "PO_THIS_MOUNT";
 /// Le rev de `this-rs` que cette couture compile — le plus petit rev du vertical
 /// (porte `this-module-plan` et `this-module-sdk`, T02). Même valeur que
 /// `pins.toml` et que la dépendance de `Cargo.toml` ; un test le vérifie.
-pub const THIS_PIN: &str = "99e58ed47b8a08a88a678f59fad943a63f6a86ff";
+pub const THIS_PIN: &str = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b";
 
 /// Lecture de l'interrupteur, **pure** : testable sans muter l'environnement.
 pub fn enabled_from(value: Option<&str>) -> bool {

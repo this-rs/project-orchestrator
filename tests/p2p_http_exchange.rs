@@ -337,7 +337,8 @@ async fn test_full_skill_exchange_over_http() {
     let bob = spawn_node("bob").await;
 
     // --- Alice side: create and sign an envelope ---
-    let alice_signing_key = SigningKey::generate(&mut rand_core_06::OsRng);
+    let alice_signing_key =
+        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
     let envelope = build_test_envelope(
         &alice_signing_key,
         "Use UNWIND for batch Neo4j inserts to avoid N+1 patterns",
@@ -500,7 +501,8 @@ async fn test_tombstone_propagation_over_http() {
     let bob = spawn_node("bob").await;
 
     // Alice creates and signs an envelope
-    let alice_key = SigningKey::generate(&mut rand_core_06::OsRng);
+    let alice_key =
+        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
     let envelope = build_test_envelope(
         &alice_key,
         "Deprecated pattern — do not use",

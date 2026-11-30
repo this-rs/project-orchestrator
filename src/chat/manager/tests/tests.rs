@@ -10039,7 +10039,25 @@ async fn a_delegation_refused_by_a_dead_child_succeeds_again_after_the_watchdog_
     .await
     .expect("the out-of-band death reaches the handle");
 
-    // The watchdog closes the dead child, freeing the parent's slot.
+    // A dead provider can leave streaming and background work in its snapshot. Even
+    // during the startup grace period, a new delegation must see room before cleanup.
+    handle.is_streaming.store(true, Ordering::SeqCst);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::chat::envelope::resolve_envelope(
+            manager.graph.as_ref(),
+            manager.as_ref(),
+            &parent,
+            None,
+            manager.max_live_children(),
+        ),
+    )
+    .await
+    .expect("the quota check answers promptly")
+    .expect("a dead child no longer holds the slot");
+    assert!(manager.agent_runtime.owns(&child).await);
+
+    // The watchdog still closes the provider and removes the live entry.
     let closed = manager.close_sessions_of_dead_clis().await;
     assert_eq!(closed, vec![child.clone()], "the dead child is closed");
 
@@ -18920,7 +18938,7 @@ async fn a_zombie_cli_is_not_counted_as_working() {
 
     // Patch child_pid to a known-dead pid (0 is never a real process).
     // We reconstruct the session with child_pid set directly.
-    let (mut dead_session, msgs) = create_dummy_session(false, "", vec![]);
+    let (mut dead_session, msgs) = create_dummy_session(true, "", vec![]);
     dead_session.child_pid = Some(reaped_pid());
     dead_session
         .cli_background_tasks
