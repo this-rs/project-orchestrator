@@ -199,7 +199,7 @@ jsonwebtoken = { version = "12" }
 bcrypt = "0.19"
 
 # P2P Identity (M4)
-ed25519-dalek = { version = "2.1", features = ["serde", "rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["serde", "rand_core"] }
 rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
 pasetors = "0.8"
 multibase = "0.9"
@@ -236,7 +236,11 @@ dirs = "6"
 regex = "1.12.3"
 
 # NATS message broker (inter-process event sync)
-async-nats = "0.53"
+# PO connects by server URL and does not configure NKey credentials.
+async-nats = { version = "0.53", default-features = false, features = [
+    "server_2_10", "server_2_11", "server_2_12", "server_2_14",
+    "service", "ring", "jetstream", "crypto", "object-store", "kv", "websockets", "nuid",
+] }
 
 # Config
 dotenvy = "0.15"

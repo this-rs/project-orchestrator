@@ -90,7 +90,7 @@ mod tests {
 
     /// Helper: create a validly-signed test envelope.
     fn make_signed_envelope() -> (DistillationEnvelope, SigningKey) {
-        let signing_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let did = crate::identity::did::to_did_key(&signing_key.verifying_key());
 
         let lesson = DistilledLesson {
@@ -198,7 +198,7 @@ mod tests {
     fn test_verify_wrong_key_signature() {
         let (mut envelope, _) = make_signed_envelope();
         // Sign with a different key
-        let other_key = SigningKey::generate(&mut &mut rand_core_06::OsRng);
+        let other_key = SigningKey::generate(&mut rand::rng());
         let bad_sig = other_key.sign(envelope.meta.content_hash.as_bytes());
         envelope.trust_proof.signature_hex = hex::encode(bad_sig.to_bytes());
         let result = verify_envelope(&envelope);
