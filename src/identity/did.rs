@@ -77,8 +77,7 @@ mod tests {
 
     #[test]
     fn test_did_key_roundtrip() {
-        let signing_key =
-            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let verifying_key = signing_key.verifying_key();
 
         let did = to_did_key(&verifying_key);
@@ -96,8 +95,7 @@ mod tests {
 
     #[test]
     fn test_did_key_format() {
-        let signing_key =
-            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let did = to_did_key(&signing_key.verifying_key());
 
         // Pattern: did:key:z followed by base58btc characters

@@ -63,8 +63,7 @@ struct StoredIdentity {
 impl InstanceIdentity {
     /// Generate a new random identity.
     pub fn generate() -> Self {
-        let signing_key =
-            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let verifying_key = signing_key.verifying_key();
         let did_key = did::to_did_key(&verifying_key);
 
@@ -236,8 +235,7 @@ impl InstanceIdentity {
         self.key_history.archive(old_verifying_key);
 
         // Generate new keypair
-        self.signing_key =
-            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+        self.signing_key = SigningKey::generate(&mut rand::rng());
         self.verifying_key = self.signing_key.verifying_key();
         self.did_key = did::to_did_key(&self.verifying_key);
 

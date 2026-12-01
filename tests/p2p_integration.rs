@@ -98,8 +98,7 @@ fn test_full_p2p_cycle() {
     // Note: create_envelope hashes anonymized_content, but verify_envelope hashes
     // the lesson JSON. For the full pipeline test, we build a correctly-signed
     // envelope that verify_envelope can validate.
-    let alice_key =
-        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+    let alice_key = SigningKey::generate(&mut rand::rng());
     let envelope = build_signed_envelope(
         &alice_key,
         DistilledLesson {
@@ -163,8 +162,7 @@ fn test_full_p2p_cycle() {
 #[test]
 fn test_tampered_envelope_rejected() {
     // 1. Alice creates a valid envelope
-    let alice_key =
-        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+    let alice_key = SigningKey::generate(&mut rand::rng());
     let lesson = DistilledLesson {
         abstract_pattern: "Always validate inputs at boundaries".to_string(),
         domain_tags: vec!["rust".to_string(), "validation".to_string()],
@@ -258,8 +256,7 @@ fn test_privacy_gate_blocks_secrets() {
 #[test]
 fn test_low_relevance_rejected() {
     // 1. Alice creates an envelope about kubernetes
-    let alice_key =
-        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+    let alice_key = SigningKey::generate(&mut rand::rng());
     let lesson = DistilledLesson {
         abstract_pattern: "Use resource limits in Kubernetes deployments".to_string(),
         domain_tags: vec![
@@ -317,8 +314,7 @@ fn test_low_relevance_rejected() {
 #[test]
 fn test_tombstone_revocation() {
     // 1. Create an envelope and process it
-    let alice_key =
-        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+    let alice_key = SigningKey::generate(&mut rand::rng());
     let lesson = DistilledLesson {
         abstract_pattern: "Index all foreign keys".to_string(),
         domain_tags: vec!["rust".to_string(), "database".to_string()],
@@ -453,8 +449,7 @@ fn test_trust_scoring_integration() {
 
 #[test]
 fn test_receive_envelope_full_pipeline() {
-    let alice_key =
-        SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+    let alice_key = SigningKey::generate(&mut rand::rng());
     let lesson = DistilledLesson {
         abstract_pattern: "Use connection pooling for database access".to_string(),
         domain_tags: vec![

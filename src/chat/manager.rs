@@ -20060,6 +20060,21 @@ impl ChatManager {
             .await
     }
 
+    /// Closes a session the runtime released itself because its mission was over, with the
+    /// reason `done`. Same cleanup as [`Self::close_session`] (the neutral directory goes
+    /// too: `close_session_because` alone would leave it behind), only the reason differs.
+    pub(crate) async fn close_session_released_done(&self, session_id: &str) -> Result<()> {
+        let result = self
+            .close_session_inner_with(
+                session_id,
+                true,
+                crate::episodes::models::close_reason::DONE,
+            )
+            .await;
+        super::neutral_place::remove_for(session_id);
+        result
+    }
+
     /// Closes the legacy sessions whose CLI process is gone, with the typed reason
     /// `process_died` on their `session_closed`. Returns the ids closed.
     ///
@@ -20924,7 +20939,7 @@ impl ChatManager {
             let reason = still.states.get(&id).map(|v| v.reason.clone());
             info!(session_id = %sid, reason = ?reason, "Session done: its mission is over, releasing it");
             let legacy = !self.agent_runtime.owns(&sid).await;
-            match self.close_session(&sid).await {
+            match self.close_session_released_done(&sid).await {
                 Ok(()) => {
                     if legacy {
                         self.released_done
