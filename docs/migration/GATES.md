@@ -52,7 +52,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** sur SearchStore (#1251) : ouverture, filtre par projet, suppression |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
 | G10 | retour arrière | une bascule qui ne perd aucune écriture en silence : le rollback rejoue ce qui a un inverse prouvé, refuse le reste par son nom et désigne le repli (restauration de sauvegarde) | tests de `storage::migrate` et `storage::mod` (fusionnés par #1248) | **rouge, conception arrêtée le 24/11 (`9bbbbbb1`)** : journal des écritures au point d'écriture unique + **refus nommé par domaine** + détection des écrivains inconnus (#1270, écrite non branchée) livrés en premier — le vert signifie « aucune perte silencieuse », pas « retour arrière à chaud dans tous les cas » ; rejeu des domaines à inverse prouvé ensuite |
-| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **ouvert** : `kill9_during_creations…` instable (tâche `TEST-KILL9-INSTABLE`) ; `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou` exclu de la CI (horloge) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 ; `obrain::chat::tests::c5_empreinte_publie_le_updated_at_ecrit` dépend d'un `sleep` de 5 ms (horloge), non exclu |
+| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **ouvert** : `kill9_during_creations…` instable (tâche `TEST-KILL9-INSTABLE`) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 ; `obrain::chat::tests::c5_empreinte_publie_le_updated_at_ecrit` dépend d'un `sleep` de 5 ms (horloge), non exclu |
 
 ## Détail des portes automatisées
 
@@ -391,10 +391,10 @@ et écarte la ligne de journal tronquée avant de la lire. Ce que cela ne prouve
 soit devenu stable — il n'a pas été re-mesuré en boucle depuis ; le statut « ouvert » tient
 jusqu'à cette mesure. Une porte instable ne prouve rien.
 
-Exclu du job Obrain backend tant qu'il dépend de l'horloge :
-`obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou`. Le test de visibilité
-avant durabilité de `obrain::commit` tourne désormais en CI (il ne tournait dans aucun job) : il se
-synchronise par un crochet de test au lieu d'une fenêtre de temps.
+Le job Obrain backend exécute `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou`
+avec une horloge déterministe. Le test vérifie la prise du verrou au moment de lire l'heure ainsi que
+le résultat de la rotation de part et d'autre de l'expiration. Le test de visibilité avant durabilité
+de `obrain::commit` se synchronise par un crochet de test.
 
 ## Règles de contrôle
 
