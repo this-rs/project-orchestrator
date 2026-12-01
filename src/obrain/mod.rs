@@ -1055,6 +1055,21 @@ impl ObrainGraphStore {
         creer: bool,
         jetable: Option<tempfile::TempDir>,
     ) -> Result<Self> {
+        // `creer` comes from `garde_fou_d_ouverture`, run a moment ago on a
+        // directory seen empty. An old base can land at `chemin` in between
+        // (another process, a restore, a hand-made directory): `ObrainDB::open`
+        // MIGRATES an older-format base in place (proven chain: open →
+        // SubstrateFile::open → open_inner(Exclusive) → migrer_repertoire). PO
+        // must never rewrite a base it did not create here. So re-run the guard
+        // right before opening: a base that appeared is opened at the CURRENT
+        // format only (an older one is refused, not migrated), and a non-empty
+        // non-base directory is refused. This closes the create-vs-migrate race
+        // to the guard→open instant.
+        let creer = if creer {
+            Self::garde_fou_d_ouverture(&chemin, Creation::Permise)?
+        } else {
+            false
+        };
         let db = if creer {
             ObrainDB::open(&chemin)
         } else {
@@ -1511,6 +1526,39 @@ mod tests {
             );
             assert_eq!(std::fs::read(&meta_path).unwrap(), meta);
         }
+    }
+
+    #[test]
+    fn a_base_that_appears_after_the_guard_is_never_migrated() {
+        // TOCTOU the author asked to secure: `garde_fou_d_ouverture` sees an
+        // empty directory and decides `creer = true`; a v3 PO base then lands at
+        // the path BEFORE the open. `ObrainDB::open` (the create path) migrates
+        // an older format in place, which would rewrite a base PO never created
+        // here. `ouvrir` re-runs the guard right before opening, so the base
+        // that appeared is opened at the CURRENT format only — an older one is
+        // refused, never migrated.
+        let dir = tempfile::tempdir().unwrap();
+        // A real v4 PO base, then its header downgraded to v3 — exactly the base
+        // that "appears" after the guard ran on an empty directory.
+        drop(ObrainGraphStore::open(dir.path(), Creation::Permise).unwrap());
+        let meta_path = dir.path().join("substrate.meta");
+        let mut meta = std::fs::read(&meta_path).unwrap();
+        assert_eq!(&meta[8..12], &4u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(&meta_path, &meta).unwrap();
+
+        // The stale `creer = true` a caller got from the guard a moment ago.
+        let error = ObrainGraphStore::ouvrir(dir.path().to_path_buf(), Durabilite::Wal, true, None)
+            .err()
+            .expect("a base that appeared after the guard must never be migrated");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported format version 3 (expected 4)"),
+            "{error}"
+        );
+        // Nothing was rewritten: the header is still the v3 one.
+        assert_eq!(std::fs::read(&meta_path).unwrap(), meta);
     }
 
     #[test]
