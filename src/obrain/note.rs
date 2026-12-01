@@ -541,6 +541,18 @@ impl IndexNotes {
         self.par_id.get(&id).map(|e| e.noeud)
     }
 
+    /// The note this backend holds under `id`, and its node (none for an unknown id).
+    #[cfg(test)]
+    pub(super) fn note_et_noeud(&self, id: Uuid) -> Option<(&Note, NodeId)> {
+        self.par_id.get(&id).map(|e| (&e.note, e.noeud))
+    }
+
+    /// Whether `id` is reserved: a `Note` node of this id was quarantined at open.
+    #[cfg(test)]
+    pub(super) fn reservee(&self, id: Uuid) -> bool {
+        self.reserves.contains(&id)
+    }
+
     /// Whether a held note is current knowledge, as `get_persona_subgraph` reads it in
     /// Neo4j: status `active` or `needs_review`, and not superseded.
     pub(super) fn est_courante(&self, id: Uuid) -> bool {
