@@ -88,10 +88,11 @@ def load_agent_executions(path):
 def join_summary(by, runs, n_exec, n_null, sids):
     """[R] Couverture de la jointure session -> (run, task, provider) pour les runs
     FOURNIS. Un sid n'est mappé QUE s'il égale un AgentExecution.session_id ; sinon
-    ABSENT (jamais deviné). Un sid touchant >1 (run, task) distinct est AMBIGU,
-    jamais réduit. Aucune extrapolation aux runs non fournis."""
+    ABSENT (jamais deviné). Un sid touchant >1 triplet (run, task, provider) distinct
+    est AMBIGU : deux fournisseurs pour un même run/task ne sont jamais réduits au
+    premier. Aucune extrapolation aux runs non fournis."""
     mapped = [s for s in sids if s in by]
-    ambiguous = sorted({s for s in mapped if len({(r, t) for (r, t, _) in by[s]}) > 1})
+    ambiguous = sorted({s for s in mapped if len(set(by[s])) > 1})
     amb = set(ambiguous)
     unique = sorted(s for s in mapped if s not in amb)
     absent = sorted(s for s in sids if s not in by)
@@ -532,14 +533,33 @@ def selftest():
     if error_pct is not None or scored:
         fails.append("un autre fichier de la session a servi à ajuster ses propres prix")
     # jointure: ingestion des réponses par run (session_id/task_id/run_id/provider_id),
-    # sans extrapolation : s1 unique (r1), s2 ambigu (r1+r2), s3 absent, +1 exécution null.
+    # sans extrapolation : s1 unique (r1), s2 ambigu (r1+r2), s3 absent, +1 null ;
+    # s4 = MÊME run/task mais DEUX fournisseurs -> ambigu, jamais réduit au premier.
     by = {"s1": [("r1", "t1", "p1")],
-          "s2": [("r1", "t1", "p1"), ("r2", "t2", "p1")]}
-    jj = join_summary(by, {"r1", "r2"}, 3, 1, ["s1", "s2", "s3"])
-    if not (jj["unique"] == ["s1"] and jj["ambiguous"] == ["s2"]
+          "s2": [("r1", "t1", "p1"), ("r2", "t2", "p1")],
+          "s4": [("r3", "t3", "p1"), ("r3", "t3", "p2")]}
+    jj = join_summary(by, {"r1", "r2", "r3"}, 5, 1, ["s1", "s2", "s3", "s4"])
+    if not (jj["unique"] == ["s1"] and jj["ambiguous"] == ["s2", "s4"]
             and jj["absent"] == ["s3"] and jj["n_null"] == 1
-            and jj["graph_sessions"] == 2 and jj["exec"] == 3):
-        fails.append(f"la jointure session->run/task ne classe pas correctement: {jj}")
+            and jj["graph_sessions"] == 3 and jj["exec"] == 5):
+        fails.append(f"la jointure ne classe pas correctement (dont 2 fournisseurs): {jj}")
+    # parseur fichier (load_agent_executions) : dict ET liste, + exécution à session nulle.
+    tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump({"run-a": [
+        {"run_id": "run-a", "task_id": "ta", "session_id": "sa", "provider_id": "pa"},
+        {"run_id": "run-a", "task_id": "ta", "session_id": None, "provider_id": "pa"}]}, tf)
+    tf.close()
+    tfl = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump([{"run_id": "run-b", "task_id": "tb", "session_id": "sb", "provider_id": "pb"}], tfl)
+    tfl.close()
+    bd, rn, ne, nn = load_agent_executions(tf.name)
+    bl, rl, nel, nnl = load_agent_executions(tfl.name)
+    os.unlink(tf.name)
+    os.unlink(tfl.name)
+    if not (bd == {"sa": [("run-a", "ta", "pa")]} and rn == {"run-a"} and ne == 2 and nn == 1):
+        fails.append(f"load_agent_executions(dict) faux: {bd} {rn} {ne} {nn}")
+    if not (bl == {"sb": [("run-b", "tb", "pb")]} and rl == {"run-b"} and nel == 1 and nnl == 0):
+        fails.append(f"load_agent_executions(liste) faux: {bl} {rl} {nel} {nnl}")
     for msg in fails:
         print("ÉCHEC:", msg)
     print("selftest OK" if not fails else f"selftest : {len(fails)} échec(s)")
@@ -550,7 +570,11 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     if "--agent-executions" in sys.argv:
-        path = sys.argv[sys.argv.index("--agent-executions") + 1]
+        i = sys.argv.index("--agent-executions")
+        if i + 1 >= len(sys.argv):
+            print("erreur: --agent-executions exige un chemin de fichier JSON", file=sys.stderr)
+            return 2
+        path = sys.argv[i + 1]
         by, runs, n_exec, n_null = load_agent_executions(path)
         join_report(by, runs, n_exec, n_null, [sid for sid, _ in sessions()])
         return 0

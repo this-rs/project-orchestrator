@@ -106,8 +106,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn make_signed_envelope(tags: Vec<String>) -> DistillationEnvelope {
-        let signing_key =
-            SigningKey::generate(&mut ed25519_dalek::rand_core::UnwrapErr(rand::rngs::SysRng));
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let did = crate::identity::did::to_did_key(&signing_key.verifying_key());
 
         let lesson = DistilledLesson {
