@@ -930,7 +930,7 @@ jobs:
           set -o pipefail
           cargo test --features obrain-backend --lib storage::publish 2>&1 | tee /tmp/publish.log
           # Exact count: a silently filtered or removed test fails the step.
-          grep -E 'test result: ok\. 92 passed; 0 failed' /tmp/publish.log
+          grep -E 'test result: ok\. 96 passed; 0 failed' /tmp/publish.log
       - name: Run the task-and-step portage tests
         run: |
           set -o pipefail
@@ -949,6 +949,13 @@ jobs:
           cargo test --locked --features obrain-backend --test conversion_cognitive_temoin 2>&1 | tee /tmp/c03-temoin.log
           # Exact count: a silently filtered or removed test fails the step.
           grep -E 'test result: ok\. 17 passed; 0 failed' /tmp/c03-temoin.log
+      # D03: a direct start never serves a target whose publication is unfinished
+      # (staging or pending witness beside it). Exact count, like the publication step.
+      - name: Run the direct-start unfinished-publication witness
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_d03_direct_start_staging 2>&1 | tee /tmp/d03.log
+          grep -E 'test result: ok\. 1 passed; 0 failed' /tmp/d03.log
 
       # Unit tests inside src/obrain are not included by the integration-test
       # binaries above, nor by the default-feature unit test job. The auth test
