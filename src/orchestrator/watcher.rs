@@ -723,17 +723,10 @@ async fn flush_pending_files(
         };
 
         for path_str in stored_paths(&policy, &files) {
-            // Remove from Neo4j (File node + all children symbols + relationships)
-            if let Err(e) = orchestrator.neo4j().delete_file(&path_str).await {
+            if let Err(e) = orchestrator.delete_indexed_file(&path_str, false).await {
                 tracing::warn!("Failed to delete {} from Neo4j: {}", path_str, e);
                 errors += 1;
                 continue;
-            }
-
-            // Remove from Meilisearch search index
-            if let Err(e) = orchestrator.meili().delete_code(&path_str).await {
-                tracing::warn!("Failed to delete {} from Meilisearch: {}", path_str, e);
-                // Non-fatal: Neo4j is source of truth, Meili is secondary index
             }
 
             deleted += 1;
@@ -826,15 +819,8 @@ async fn flush_pending_files(
         // No project: the canonical form, like the orphan syncs.
         let none = crate::neo4j::file_uid::PathPolicy::none();
         for path_str in stored_paths(&none, &orphan_deletions) {
-            if let Err(e) = orchestrator.neo4j().delete_file(&path_str).await {
+            if let Err(e) = orchestrator.delete_indexed_file(&path_str, true).await {
                 tracing::warn!("Failed to delete orphan {} from Neo4j: {}", path_str, e);
-            }
-            if let Err(e) = orchestrator.meili().delete_code(&path_str).await {
-                tracing::warn!(
-                    "Failed to delete orphan {} from Meilisearch: {}",
-                    path_str,
-                    e
-                );
             }
         }
     }
@@ -2622,6 +2608,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         orch: Arc<crate::orchestrator::runner::Orchestrator>,
         neo4j: Arc<crate::neo4j::mock::MockGraphStore>,
+        search: Arc<crate::meilisearch::mock::MockSearchStore>,
         ctx: ProjectContext,
         project_map: Arc<RwLock<HashMap<PathBuf, ProjectContext>>>,
         real: PathBuf,
@@ -2636,7 +2623,7 @@ mod tests {
         std::fs::create_dir_all(real.join("src")).unwrap();
         let link = tmp.path().join("declared-link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let (state, neo4j, _meili) = crate::test_helpers::mock_app_state_with_stores();
+        let (state, neo4j, search) = crate::test_helpers::mock_app_state_with_stores();
         let orch = Arc::new(
             crate::orchestrator::runner::Orchestrator::new(state)
                 .await
@@ -2659,6 +2646,7 @@ mod tests {
             real,
             orch,
             neo4j,
+            search,
             _tmp: tmp,
         }
     }
@@ -2717,6 +2705,79 @@ mod tests {
         );
         assert!(!files.contains_key(&orphan_file), "orphan: canonical form");
         assert!(files.contains_key(&kept), "an unrelated file is untouched");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_watched_deletion_waits_for_indexing_and_removes_the_published_file() {
+        use crate::neo4j::traits::CodeStore;
+
+        let t = linked_flush().await;
+        let source = t.real.join("src/racing.rs");
+        let stored = format!("{}/src/racing.rs", t.declared);
+        std::fs::write(&source, "pub fn racing_symbol() {}\n").unwrap();
+        let search = t.search.code_documents.write().await;
+        let orch = Arc::clone(&t.orch);
+        let pid = t.ctx.project_id;
+        let sync_path = source.clone();
+        let sync = tokio::spawn(async move {
+            orch.sync_file_for_project(&sync_path, Some(pid), Some("flush"))
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let symbol_names = t.neo4j.get_file_symbol_names(&stored).await.unwrap();
+                if symbol_names
+                    .functions
+                    .iter()
+                    .any(|name| name == "racing_symbol")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the graph never reached staging");
+        assert!(t
+            .neo4j
+            .get_file(&stored)
+            .await
+            .unwrap()
+            .unwrap()
+            .hash
+            .is_empty());
+        std::fs::remove_file(&source).unwrap();
+
+        let mut pending_files = HashMap::new();
+        let mut pending_deletions =
+            HashMap::from([(pid, (t.ctx.clone(), HashSet::from([source])))]);
+        let mut pending_orphans = HashSet::new();
+        let mut pending_orphan_deletions = HashSet::new();
+        let mut flush = std::pin::pin!(flush_pending_files(
+            &mut pending_files,
+            &mut pending_deletions,
+            &mut pending_orphans,
+            &mut pending_orphan_deletions,
+            &t.orch,
+            &t.project_map,
+        ));
+        assert!(futures::poll!(flush.as_mut()).is_pending());
+        assert!(t.neo4j.get_file(&stored).await.unwrap().is_some());
+
+        drop(search);
+        assert!(sync.await.unwrap().unwrap());
+        flush.await;
+        assert!(t.neo4j.get_file(&stored).await.unwrap().is_none());
+        assert!(t
+            .neo4j
+            .get_file_symbol_names(&stored)
+            .await
+            .unwrap()
+            .functions
+            .is_empty());
+        assert!(t.search.code_documents.read().await.is_empty());
     }
 
     /// Sans lecture possible de la politique de chemins, une suppression est

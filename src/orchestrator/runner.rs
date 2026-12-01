@@ -2057,6 +2057,20 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .await
     }
 
+    /// Serialize graph and search deletion with both code ingestion paths.
+    pub(super) async fn delete_indexed_file(&self, path: &str, orphan: bool) -> Result<()> {
+        let _sync = self.code_sync.lock().await;
+        let graph = self.state.neo4j.delete_file(path).await;
+        // Orphan cleanup also attempts the search deletion if the graph fails.
+        if graph.is_err() && !orphan {
+            return graph;
+        }
+        if let Err(error) = self.state.meili.delete_code(path).await {
+            tracing::warn!(%path, %error, "Failed to remove deleted file from the search index");
+        }
+        graph
+    }
+
     /// Sync a single file with force option (skip hash check when force=true)
     pub async fn sync_file_for_project_with_options(
         &self,
@@ -4721,6 +4735,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     ///    and it must keep its code index (the obrain graph refuses the cascade).
     /// 4. Emit CrudEvent with slug in payload
     pub async fn delete_project(&self, id: Uuid) -> Result<()> {
+        let _sync = self.code_sync.lock().await;
         // Lookup project before deleting — we need the name and slug
         let project = self
             .neo4j()
@@ -4752,6 +4767,16 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .with_payload(serde_json::Value::Object(payload)),
         );
         Ok(())
+    }
+
+    /// Remove the graph and search data for code ingestion in one writer scope.
+    pub async fn cleanup_sync_data(&self) -> Result<i64> {
+        let _sync = self.code_sync.lock().await;
+        let deleted = self.neo4j().cleanup_sync_data().await?;
+        if let Err(error) = self.meili().delete_all_code().await {
+            tracing::warn!(%error, "Failed to clean Meilisearch code index");
+        }
+        Ok(deleted)
     }
 
     // --- Plans (link/unlink only — CRUD is in PlanManager) ---

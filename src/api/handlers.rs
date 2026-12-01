@@ -4781,11 +4781,7 @@ pub async fn migrate_calls_confidence(
 pub async fn cleanup_sync_data(
     State(state): State<OrchestratorState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let deleted = state.orchestrator.neo4j().cleanup_sync_data().await?;
-    // Also clean ALL Meilisearch code documents to avoid stale/duplicate entries
-    if let Err(e) = state.orchestrator.meili().delete_all_code().await {
-        tracing::warn!("Failed to clean Meilisearch code index: {}", e);
-    }
+    let deleted = state.orchestrator.cleanup_sync_data().await?;
     Ok(Json(serde_json::json!({
         "deleted_count": deleted,
         "message": "Sync data and Meilisearch code index cleaned. Run sync_project to rebuild."
