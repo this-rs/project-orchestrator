@@ -80,6 +80,42 @@ pub fn is_live(jti: &str) -> bool {
 static TOOLS_LIVE: LazyLock<RwLock<std::collections::HashSet<String>>> =
     LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
 
+/// Sessions whose **vault token** is live (decision 5f…, lot 1 of #1398). Kept apart from
+/// [`LIVE`] for the same reason as [`TOOLS_LIVE`]: `LIVE` is keyed by `jti`, and `register`
+/// there supersedes the session's other tokens — a vault `jti` in it would revoke the very
+/// `agent_session` token of the same session.
+///
+/// Keyed by SESSION, not by `jti`, on purpose: the native channel mints a vault token on
+/// EVERY message (`mcp::channel_caps`), so a `jti`-keyed registry would grow without bound.
+/// Here the entry is one per session whatever the number of mints, and revocation — which is
+/// per session, at close — loses nothing.
+static VAULT_LIVE: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Record that a session holds a vault token. Idempotent: the native channel calls it on
+/// every message it serves.
+pub fn register_vault(session_id: &str) {
+    VAULT_LIVE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.to_string());
+}
+
+/// Whether a session may present a vault token: it holds one, and it has not been closed.
+/// Fail closed — an unknown session is not live.
+pub fn vault_live(session_id: &str) -> bool {
+    VAULT_LIVE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(session_id)
+}
+
+/// Number of live vault sessions — for the bound test only.
+#[cfg(test)]
+pub fn vault_live_count() -> usize {
+    VAULT_LIVE.read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// Registers the `nexus-tools` profile token minted for a session. A new one (the session is
 /// resumed, the process restarted) replaces the previous: the key is per process.
 pub fn register_tools(session_id: &str) {
@@ -174,9 +210,15 @@ pub fn must_confine_unscoped(session_id: &str) -> bool {
         .is_some_and(|live| !live)
 }
 
-/// Revoke every token minted for a session: the `agent_session` JWTs and the `nexus-tools`
-/// profile token. Returns how many were revoked.
+/// Revoke every token minted for a session: the `agent_session` JWTs, the `nexus-tools`
+/// profile token and the vault token. Returns how many were revoked.
 pub fn revoke_session(session_id: &str) -> usize {
+    let vault = usize::from(
+        VAULT_LIVE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id),
+    );
     set_out_of_trust(session_id, false);
     set_person_trust(session_id, false);
     UNSCOPED
@@ -192,7 +234,7 @@ pub fn revoke_session(session_id: &str) -> usize {
     let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let before = live.len();
     live.retain(|_, s| s.as_deref() != Some(session_id));
-    before - live.len() + tools
+    before - live.len() + tools + vault
 }
 
 /// Revoke the token `jti` minted for `session_id` — and only it: another token of the
@@ -251,6 +293,33 @@ mod tests {
     #[test]
     fn an_unknown_token_is_not_live() {
         assert!(!is_live("never-registered"));
+    }
+
+    /// #1398 : the vault token has its own liveness, keyed by session — and it
+    /// must survive a resume (which mints a new agent token) to die only when
+    /// the session closes.
+    #[test]
+    fn the_vault_token_lives_and_dies_with_its_session_alone() {
+        let sid = "sess-vault-a";
+        register_vault(sid);
+        assert!(vault_live(sid));
+
+        // A resume mints a new agent_session token for the same session; that
+        // `register` supersedes the session's tokens in LIVE and must leave the
+        // vault family alone.
+        register("jti-vault-a", Some(sid));
+        assert!(vault_live(sid), "a resume must not revoke the vault token");
+
+        // Closing the session revokes both credentials of the session.
+        assert_eq!(revoke_session(sid), 2, "agent token + vault token");
+        assert!(!vault_live(sid));
+        assert!(!is_live("jti-vault-a"));
+    }
+
+    /// Fail closed: a session nobody registered has no vault access at all.
+    #[test]
+    fn an_unknown_session_has_no_vault_access() {
+        assert!(!vault_live("never-registered-vault"));
     }
 
     #[test]

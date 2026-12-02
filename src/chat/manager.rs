@@ -7253,7 +7253,12 @@ impl ChatManager {
                     secret,
                     self.config.session_token_expiry_secs,
                 ) {
-                    Ok(t) => Some(t),
+                    Ok(t) => {
+                        // Registered so it can be REVOKED at close (#1398): the
+                        // token's only bound used to be its expiry.
+                        crate::auth::agent_tokens::register_vault(sid);
+                        Some(t)
+                    }
                     Err(e) => {
                         tracing::warn!("Failed to mint vault token: {e} — no vault access");
                         None

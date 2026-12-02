@@ -540,12 +540,25 @@ pub async fn enforce_token_policy(
     // A vault token lives in an agent's shell environment. It opens the
     // agent read path and nothing else — otherwise that shell would hold a
     // key to the whole API.
-    if crate::auth::jwt::vault_token_session(claims).is_some()
-        && !path.starts_with(VAULT_AGENT_PATH_PREFIX)
-    {
-        return Err(AppError::Forbidden(
-            "vault tokens are only valid for reading granted secrets".to_string(),
-        ));
+    if let Some(session) = crate::auth::jwt::vault_token_session(claims) {
+        // The PATH decides first, so a vault token used out of its scope keeps
+        // answering 403 whatever its session's state (the contract `api::auth_handlers`
+        // pins for the WebSocket ticket).
+        if !path.starts_with(VAULT_AGENT_PATH_PREFIX) {
+            return Err(AppError::Forbidden(
+                "vault tokens are only valid for reading granted secrets".to_string(),
+            ));
+        }
+        // ...and then LIVENESS: only while the session it was minted for is
+        // alive. Before #1398 its sole bound was `exp` — a session closed in
+        // the meantime kept a working key to its granted secrets for the rest
+        // of the day, and no lifetime could be raised safely because nothing
+        // could cut this token short.
+        if !crate::auth::agent_tokens::vault_live(session) {
+            return Err(AppError::Unauthorized(
+                "vault token revoked: its session is closed".to_string(),
+            ));
+        }
     }
 
     Ok(())
@@ -957,6 +970,53 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// #1398 : a vault token's only bound used to be its expiry, so a session
+    /// closed under it kept a working key to its granted secrets. Liveness is
+    /// now read BEFORE any secret is served.
+    #[tokio::test]
+    async fn a_vault_token_is_refused_unless_its_session_is_live() {
+        let auth = test_auth_config();
+        let state = make_server_state(Some(test_auth_config())).await;
+        let sid = uuid::Uuid::new_v4().to_string();
+        let human = Claims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            email: "alice@ffs.holdings".to_string(),
+            name: "Alice".to_string(),
+            iat: 0,
+            exp: 0,
+            token_type: None,
+            scope: None,
+            jti: None,
+        };
+        let token =
+            crate::auth::jwt::generate_vault_token(&human, &sid, TEST_SECRET, 3600).unwrap();
+        let claims = decode_jwt(&token, TEST_SECRET).unwrap();
+        let path = format!("{VAULT_AGENT_PATH_PREFIX}secrets/SOME_KEY");
+
+        // Never registered: no secret, whatever the token says.
+        assert!(
+            enforce_token_policy(&state, &auth, &claims, &path)
+                .await
+                .is_err(),
+            "an unregistered session must not read secrets"
+        );
+
+        // Registered at spawn: the vault path is open.
+        crate::auth::agent_tokens::register_vault(&sid);
+        enforce_token_policy(&state, &auth, &claims, &path)
+            .await
+            .expect("a live session reads its granted secrets");
+
+        // Closed: the very same token is dead, at once.
+        crate::auth::agent_tokens::revoke_session(&sid);
+        assert!(
+            enforce_token_policy(&state, &auth, &claims, &path)
+                .await
+                .is_err(),
+            "a closed session must not keep a working vault key"
+        );
     }
 
     /// #1398 : an agent whose session token expired must be told WHY and what
