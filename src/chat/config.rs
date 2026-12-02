@@ -209,7 +209,10 @@ pub struct ChatConfig {
     pub auto_continue: bool,
     /// Retry configuration for transient API errors (5xx)
     pub retry: RetryConfig,
-    /// PATH to inject into the Claude Code subprocess. When Some, overrides the inherited PATH.
+    /// The PATH every provider process is given: the Claude Code CLI, the native harness,
+    /// `codex`, an ACP agent. When `Some` it replaces the inherited one — a server started
+    /// by launchd otherwise hands its children the bare `/usr/bin:/bin:/usr/sbin:/sbin`,
+    /// where a Homebrew `codex` does not exist (MESURÉ le 02/12/2026).
     /// Colon-separated on Unix (e.g. "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin").
     pub process_path: Option<String>,
     /// Absolute path to the Claude CLI binary. When Some, skips find_claude_cli() lookup.

@@ -708,8 +708,14 @@ pub struct CodexStatus {
 /// Read-only probe of the `codex` program: it looks it up on the PATH and runs
 /// `codex --version` with a 5-second bound. It never installs anything.
 pub async fn check_codex_status() -> CodexStatus {
-    let path = std::env::var_os("PATH")
-        .and_then(|paths| find_program_in(&paths, "codex", PROGRAM_SUFFIXES));
+    // The operator's PATH first (the one the provider processes get): a server started by
+    // launchd has the bare `/usr/bin:/bin`, where a Homebrew `codex` does not exist. Without
+    // this, the setup page says "not installed" while a Codex session finds it — MESURÉ le
+    // 02/12/2026, `codex` in `/opt/homebrew/bin`.
+    let paths = crate::chat::process_env::operator_path()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let path = paths.and_then(|paths| find_program_in(&paths, "codex", PROGRAM_SUFFIXES));
     probe_codex_program(path).await
 }
 

@@ -5125,6 +5125,10 @@ impl ChatManager {
 
     /// Update the process PATH used by Claude CLI subprocesses.
     pub async fn update_process_path(&self, path: Option<String>) {
+        // The factories that start `codex` / an ACP agent have no manager at hand, and
+        // they read the operator's PATH from `chat::process_env`: one value, written here
+        // and read there, so a probe and a session cannot disagree.
+        super::process_env::set_operator_path(path.clone());
         self.env_config.write().await.process_path = path;
     }
 
