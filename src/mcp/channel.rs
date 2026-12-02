@@ -74,6 +74,33 @@ pub const CHANNEL_ENV: &str = "PO_MCP_CHANNEL";
 /// Handshake credential (the session token; the engine names it `PO_AUTH_TOKEN`).
 pub const HANDSHAKE_TOKEN_ENV: &str = "PO_AUTH_TOKEN";
 
+/// JSON-RPC method a peer uses to replace the credential of an OPEN connection
+/// (#1398, lot 3). The native channel has no `401` to answer: renewal is
+/// announced here, before any tool call is served, and the connection keeps
+/// going instead of being dropped when the previous token leaves its window.
+pub const RENEW_METHOD: &str = "auth/renew";
+
+/// The credential a `renew` line carries, and the JSON-RPC id to answer with.
+fn renew_request(line: &str) -> Option<(serde_json::Value, String)> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("method")?.as_str()? != RENEW_METHOD {
+        return None;
+    }
+    let token = value
+        .get("params")?
+        .get("token")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return None;
+    }
+    Some((
+        value.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        token,
+    ))
+}
+
 /// Largest accepted JSON-RPC line, in bytes (a longer line refuses the peer).
 pub const MAX_LINE: usize = 1024 * 1024;
 /// Concurrent private-channel connections the engine will serve.
@@ -194,15 +221,19 @@ async fn serve_connection(
                 return Err(anyhow!("channel handshake missing or malformed"));
             }
         };
-    let caps = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
+    let mut token = token;
+    let mut caps = validator(&token).ok_or_else(|| anyhow!("channel handshake rejected"))?;
 
     // The engine runs the SAME McpServer/ToolHandler as the stdio binary, but
     // its transport is the in-process router (no listener), scoped to the
     // ENGINE-derived caps: profile, canonical session link, auth/vault means.
-    let transport = RouterClient::new(router, caps.auth_token.clone())
+    let transport = RouterClient::new(router.clone(), caps.auth_token.clone())
         .with_profile(caps.tool_profile)
         .with_session_id(caps.session_id.clone())
         .with_vault_token(caps.vault_token.clone());
+    // The connection's downstream credential, replaceable in place: rebuilding
+    // the MCP server to change it would drop the protocol's init state.
+    let token_handle = transport.token_handle();
     let mut server = McpServer::new(transport);
 
     loop {
@@ -222,6 +253,45 @@ async fn serve_connection(
             _ => break, // EOF, idle timeout or frame error → drop the connection
         };
         if line.is_empty() {
+            continue;
+        }
+        // A RENEWAL names a new credential for THIS connection (#1398, lot 3).
+        // Handled before anything is served, and refused — closing — when it
+        // names another session or another profile: a credential replaces, it
+        // never grants nor reshapes.
+        if let Some((id, fresh)) = renew_request(&line) {
+            // Same session, SAME profile: a credential replaces another, it never
+            // changes what the connection is allowed to do. Anything else closes.
+            let accepted = validator(&fresh).filter(|next| {
+                next.session_id == caps.session_id && next.tool_profile == caps.tool_profile
+            });
+            match accepted {
+                Some(next) => {
+                    *token_handle.write().unwrap_or_else(|e| e.into_inner()) =
+                        next.auth_token.clone();
+                    token = fresh;
+                    caps = next;
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "renewed": true },
+                    });
+                    let json =
+                        serde_json::to_string(&resp).context("serialize renewal response")?;
+                    writer
+                        .write_all(json.as_bytes())
+                        .await
+                        .context("write renewal response")?;
+                    writer.write_all(b"\n").await.context("write frame end")?;
+                    writer.flush().await.context("flush renewal response")?;
+                }
+                None => {
+                    tracing::warn!(
+                        "private channel renewal refused (another session or a wider profile); closing"
+                    );
+                    break;
+                }
+            }
             continue;
         }
         // Re-validate BEFORE serving: a revoked capability, OR an effective profile
@@ -276,12 +346,47 @@ pub async fn relay(endpoint: String, token: String) -> Result<()> {
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
 
+    // Renewal pickup (#1398, lot 3): the same file the HTTP client re-reads on a
+    // 401. The native channel has no 401 to answer, so the fresh credential is
+    // PRESENTED on the open connection — before the previous one leaves its
+    // grace window — and the server swaps it in place.
+    let token_file = std::env::var("PO_TOKEN_FILE")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let mut presented = token.clone();
+
     // Two directions, run together; the first to close ends the relay.
     let to_channel = async {
-        while let Some(line) = read_line_bounded(&mut stdin, MAX_LINE).await? {
-            chan_w.write_all(line.as_bytes()).await?;
-            chan_w.write_all(b"\n").await?;
-            chan_w.flush().await?;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                line = read_line_bounded(&mut stdin, MAX_LINE) => {
+                    let Some(line) = line? else { break };
+                    chan_w.write_all(line.as_bytes()).await?;
+                    chan_w.write_all(b"\n").await?;
+                    chan_w.flush().await?;
+                }
+                _ = ticker.tick() => {
+                    let Some(path) = token_file.as_deref() else { continue };
+                    let Ok(raw) = std::fs::read_to_string(path) else { continue };
+                    let fresh = raw.trim();
+                    if fresh.is_empty() || fresh == presented {
+                        continue;
+                    }
+                    let line = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": RENEW_METHOD,
+                        "params": { "token": fresh },
+                    })
+                    .to_string();
+                    chan_w.write_all(line.as_bytes()).await?;
+                    chan_w.write_all(b"\n").await?;
+                    chan_w.flush().await?;
+                    presented = fresh.to_string();
+                }
+            }
         }
         Ok::<(), std::io::Error>(())
     };
@@ -596,6 +701,45 @@ mod tests {
         (sock, token, revoked)
     }
 
+    /// An engine whose validator knows an explicit set of handshake credentials,
+    /// each with its session and profile — what a renewal test needs (several
+    /// valid tokens for the same session, or for another one).
+    async fn spawn_engine_tokens(
+        tokens: Vec<(&'static str, Option<&'static str>, ToolProfile)>,
+    ) -> PathBuf {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        let sock = prepare_endpoint(&keep).unwrap();
+        let listener = bind(&sock).unwrap();
+        let router = router_with_auth(Arc::new(MockGraphStore::new())).await;
+        let bearer = test_bearer_token()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_string();
+        let known: Vec<(String, Option<String>, ToolProfile)> = tokens
+            .into_iter()
+            .map(|(name, session, profile)| {
+                (name.to_string(), session.map(str::to_string), profile)
+            })
+            .collect();
+        let server = ChannelServer::new(router, move |candidate: &str| {
+            known
+                .iter()
+                .find(|(name, _, _)| name == candidate)
+                .map(|(_, session, profile)| ChannelCaps {
+                    tool_profile: *profile,
+                    session_id: session.clone(),
+                    auth_token: Some(bearer.clone()),
+                    vault_token: None,
+                })
+        });
+        tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        sock
+    }
+
     async fn handshake(
         sock: &std::path::Path,
         token: &str,
@@ -675,6 +819,104 @@ mod tests {
             n, 0,
             "a revoked capability must close an open connection, got {line:?}"
         );
+    }
+
+    /// #1398, lot 3 : the native channel has no 401 to answer, so a renewed
+    /// credential is PRESENTED on the open connection and swapped in place — the
+    /// connection keeps serving instead of being dropped when the previous
+    /// token leaves its grace window.
+    #[tokio::test]
+    async fn a_renewal_replaces_the_credential_of_an_open_connection() {
+        let sock = spawn_engine_tokens(vec![
+            ("s1-old", Some("s1"), ToolProfile::Full),
+            ("s1-new", Some("s1"), ToolProfile::Full),
+        ])
+        .await;
+        let (mut reader, mut w) = handshake(&sock, "s1-old").await;
+        let _ = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
+
+        let renewed = roundtrip(
+            &mut reader,
+            &mut w,
+            r#"{"jsonrpc":"2.0","id":9,"method":"auth/renew","params":{"token":"s1-new"}}"#,
+        )
+        .await;
+        assert_eq!(renewed["result"]["renewed"], true, "got {renewed}");
+
+        // The SAME connection still serves, now under the new credential.
+        let got = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"project","arguments":{"action":"list"}}}"#).await;
+        let text = got["result"]["content"][0]["text"]
+            .as_str()
+            .expect("project list response text");
+        let page: Value = crate::yaml::from_str(text).expect("structured project list");
+        assert_eq!(page["total"], 0);
+    }
+
+    /// A credential REPLACES, it never grants: a renewal naming another session
+    /// is refused and the connection closes.
+    #[tokio::test]
+    async fn a_renewal_naming_another_session_is_refused() {
+        let sock = spawn_engine_tokens(vec![
+            ("s1-old", Some("s1"), ToolProfile::Full),
+            ("s2-new", Some("s2"), ToolProfile::Full),
+        ])
+        .await;
+        let (mut reader, mut w) = handshake(&sock, "s1-old").await;
+        let _ = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
+
+        w.write_all(
+            r#"{"jsonrpc":"2.0","id":9,"method":"auth/renew","params":{"token":"s2-new"}}"#
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("engine must close within 5s")
+        .unwrap();
+        assert_eq!(
+            n, 0,
+            "another session's credential must close, got {line:?}"
+        );
+    }
+
+    /// ...and neither does it widen: a renewal asking for a broader profile than
+    /// the connection holds is refused.
+    #[tokio::test]
+    async fn a_renewal_that_widens_the_profile_is_refused() {
+        let sock = spawn_engine_tokens(vec![
+            ("s1-old", Some("s1"), ToolProfile::ReadOnly),
+            ("s1-wider", Some("s1"), ToolProfile::Full),
+        ])
+        .await;
+        let (mut reader, mut w) = handshake(&sock, "s1-old").await;
+        let _ = roundtrip(&mut reader, &mut w, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#).await;
+
+        w.write_all(
+            r#"{"jsonrpc":"2.0","id":9,"method":"auth/renew","params":{"token":"s1-wider"}}"#
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("engine must close within 5s")
+        .unwrap();
+        assert_eq!(n, 0, "a widening renewal must close, got {line:?}");
     }
 
     #[tokio::test]
