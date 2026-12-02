@@ -85,6 +85,76 @@ impl Default for StoreCapabilities {
     }
 }
 
+/// A single capability a caller can require of a store, drawn from the three
+/// whose absence would otherwise yield silently-wrong results rather than a
+/// loud failure. Deliberately narrower than the full [`StoreCapabilities`]
+/// manifest: these are the only capabilities a method must assert before
+/// building a query that depends on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// The engine can search by embedding similarity (a vector index or an
+    /// in-memory cosine scan both qualify).
+    VectorSearch,
+    /// The engine enforces composite (multi-property) uniqueness constraints.
+    CompositeUnique,
+    /// The engine performs datetime arithmetic inside queries
+    /// (`datetime() - duration(...)`).
+    DatetimeArithmetic,
+}
+
+impl Capability {
+    /// The manifest key this capability corresponds to, for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::VectorSearch => "vector_search",
+            Capability::CompositeUnique => "composite_unique",
+            Capability::DatetimeArithmetic => "datetime_arithmetic",
+        }
+    }
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A required capability the backend does not provide. Names the backend *and*
+/// the capability, so the failure is loud and attributable instead of a silent
+/// wrong answer.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("backend `{backend}` does not support the `{capability}` capability")]
+pub struct MissingCapability {
+    /// The name of the backend that refused (e.g. `"Neo4j"`, `"mock"`).
+    pub backend: String,
+    /// The capability that was required but is not supported.
+    pub capability: Capability,
+}
+
+impl StoreCapabilities {
+    /// Whether this manifest declares the given capability.
+    pub fn supports(&self, cap: Capability) -> bool {
+        match cap {
+            Capability::VectorSearch => self.vector_search,
+            Capability::CompositeUnique => self.composite_unique,
+            Capability::DatetimeArithmetic => self.datetime_arithmetic,
+        }
+    }
+
+    /// Assert that `cap` is supported, naming `backend` in the error so the
+    /// refusal is attributable.
+    pub fn require(&self, backend: &str, cap: Capability) -> Result<(), MissingCapability> {
+        if self.supports(cap) {
+            Ok(())
+        } else {
+            Err(MissingCapability {
+                backend: backend.to_owned(),
+                capability: cap,
+            })
+        }
+    }
+}
+
 /// Abstract interface for all graph database operations.
 ///
 /// Every public async method of `Neo4jClient` (excluding `new`, `init_schema`,
@@ -936,6 +1006,61 @@ pub trait CodeStore: Send + Sync {
 // Plan domain
 // ============================================================================
 
+/// Champ de tri de [`PlanStore::list_plan_tasks_scoped`]. Exactement les champs que le
+/// QuerySchema du pin `99e58ed` accepte pour `task` : `priority` et `due_date` (déclarés
+/// triables), `created_at` et `updated_at` (champs de base triables, non redéclarés).
+/// `status` n'a PAS de variante : son refus est porté par le QuerySchema de l'hôte, avant
+/// l'appel au store (`this.query.field_not_sortable`), et le type ne l'admet pas non plus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChampTri {
+    /// `COALESCE(priority, 0)` : null vaut 0, comme dans l'ordre historique PO.
+    Priorite,
+    /// `due_date`. Null avant les valeurs, quel que soit le sens.
+    DateEcheance,
+    /// `created_at`, jamais null.
+    CreeLe,
+    /// `updated_at`. Null avant les valeurs, quel que soit le sens.
+    MisAJourLe,
+}
+
+/// Sens d'un champ de tri.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensTri {
+    Asc,
+    Desc,
+}
+
+/// Tri demandé : clés ordonnées, puis `id` ASC en dernier recours, toujours.
+///
+/// `cles` vide = ordre historique PO : `priority` coalesce 0 DESC, `created_at` ASC, `id`
+/// ASC (celui de `get_plan_tasks`). Une clé répétée est ignorée (la première compte).
+/// Aucun texte client n'entre dans une requête : chaque clé est un variant fixe.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TriTaches {
+    pub cles: Vec<(ChampTri, SensTri)>,
+}
+
+impl TriTaches {
+    /// Clés effectives, dédoublonnées, sans l'`id` (implicite) ; l'ordre historique si vide.
+    pub fn effectives(&self) -> Vec<(ChampTri, SensTri)> {
+        if self.cles.is_empty() {
+            return vec![
+                (ChampTri::Priorite, SensTri::Desc),
+                (ChampTri::CreeLe, SensTri::Asc),
+            ];
+        }
+        let mut vues: Vec<ChampTri> = Vec::new();
+        let mut out = Vec::new();
+        for (champ, sens) in &self.cles {
+            if !vues.contains(champ) {
+                vues.push(*champ);
+                out.push((*champ, *sens));
+            }
+        }
+        out
+    }
+}
+
 /// The planning domain: plans and their tasks, steps, day plan and constraints.
 ///
 /// `GraphStore` is its supertrait: a consumer keeps calling these methods on a
@@ -999,6 +1124,35 @@ pub trait PlanStore: Send + Sync {
 
     /// Get tasks for a plan
     async fn get_plan_tasks(&self, plan_id: Uuid) -> Result<Vec<TaskNode>>;
+
+    /// La plus petite lecture scopée des tâches d'un plan, sur le **même snapshot** :
+    /// l'intersection d'un projet **attesté** (identité du porteur résolue par l'hôte —
+    /// jamais un getter, ni un claim PO inexistant, ni un filtre demandé au SDK) et d'un
+    /// plan, triée et paginée en un seul passage.
+    ///
+    /// * `None` : la portée est invisible (projet absent, plan absent, plan hors projet,
+    ///   ou plan sans projet) → l'hôte répond `NotFound`.
+    /// * `Some((page, total))` : la portée est visible ; `page` est la page triée selon
+    ///   `tri` (ordre historique PO si `tri` est vide : `priority` coalesce 0 DESC,
+    ///   `created_at` ASC, `id` ASC), `total` le compte complet (fiable).
+    ///
+    /// Défaut : **non porté**. Chaque moteur fournit sa version — Obrain en une seule
+    /// `lire` de l'index publié (`plans.par_id`, `projets.contient`, `Entree::appartient_a`,
+    /// `IndexTaches::plan_complet`, refs par plan), Neo4j en une requête paramétrée
+    /// intersectant projet attesté et plan. Aucune API globale ni large trait.
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> Result<Option<(Vec<TaskNode>, usize)>> {
+        let _ = (projet_atteste, plan_id, tri, limite, decalage);
+        Err(anyhow::anyhow!(
+            "PlanStore::list_plan_tasks_scoped non porté (source-only)"
+        ))
+    }
 
     /// Get full task details including steps, decisions, dependencies, and modified files
     async fn get_task_with_full_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>>;
@@ -3650,6 +3804,37 @@ pub trait ChatStore: Send + Sync {
     async fn store_chat_events(&self, session_id: Uuid, events: Vec<ChatEventRecord>)
         -> Result<()>;
 
+    /// Store ONE `user_message` row together with the provenance of its author, in the
+    /// SAME write: never a second write, which a stop between the two would lose after
+    /// the message was acknowledged. A store that cannot do it atomically refuses (this
+    /// default): the caller keeps the unattributed [`Self::store_chat_events`], and the
+    /// provenance is never written apart. Existing callers are unchanged.
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        let _ = (session_id, event);
+        Err(anyhow::anyhow!(
+            "this store cannot store an attributed chat event atomically"
+        ))
+    }
+
+    /// The provenance stored with the event `event_id` of `session_id`: a private read,
+    /// scoped to that pair (another session's event id answers `None`). `None` too for
+    /// every event stored without a provenance, which is all the history. `Err` when two
+    /// lines carry the pair (ambiguous) or the stored value is partial or invalid
+    /// (`crate::chat::provenance::decode_stored_provenance`): never read as an absence.
+    /// The ordinary readers of the trace (`get_chat_events*`) never carry it.
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        let _ = (session_id, event_id);
+        Ok(None)
+    }
+
     /// Get chat events for a session after a given sequence number (for replay)
     async fn get_chat_events(
         &self,
@@ -5107,5 +5292,82 @@ mod tests {
                 .expect("bool");
             assert!(!v, "default capability `{key}` must be false");
         }
+    }
+
+    #[test]
+    fn require_refuses_and_names_backend_and_capability() {
+        let caps = StoreCapabilities::default(); // everything false
+        let err = caps
+            .require("test-backend", Capability::DatetimeArithmetic)
+            .expect_err("a missing capability must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("test-backend"),
+            "error must name the backend: {msg}"
+        );
+        assert!(
+            msg.contains("datetime_arithmetic"),
+            "error must name the capability: {msg}"
+        );
+    }
+
+    #[test]
+    fn require_accepts_a_supported_capability() {
+        let caps = StoreCapabilities {
+            vector_search: true,
+            ..Default::default()
+        };
+        assert!(
+            caps.require("test-backend", Capability::VectorSearch)
+                .is_ok(),
+            "a supported capability must be accepted"
+        );
+        assert!(
+            caps.require("test-backend", Capability::CompositeUnique)
+                .is_err(),
+            "an unsupported capability must still refuse"
+        );
+    }
+
+    #[test]
+    fn supports_mirrors_the_manifest_flags() {
+        let empty = StoreCapabilities::default();
+        assert!(!empty.supports(Capability::VectorSearch));
+        assert!(!empty.supports(Capability::CompositeUnique));
+        assert!(!empty.supports(Capability::DatetimeArithmetic));
+        let caps = StoreCapabilities {
+            vector_search: true,
+            composite_unique: true,
+            datetime_arithmetic: true,
+            ..Default::default()
+        };
+        assert!(caps.supports(Capability::VectorSearch));
+        assert!(caps.supports(Capability::CompositeUnique));
+        assert!(caps.supports(Capability::DatetimeArithmetic));
+    }
+
+    #[test]
+    fn mock_backend_refuses_what_it_does_not_do() {
+        // The mock advertises no datetime arithmetic and no composite
+        // uniqueness (it is an in-memory store); `require` must refuse them by
+        // name, while accepting the vector search it does perform.
+        let caps = crate::neo4j::mock::MockGraphStore::default().capabilities();
+        let err = caps
+            .require("mock", Capability::CompositeUnique)
+            .expect_err("the mock must refuse composite uniqueness");
+        assert!(err.to_string().contains("mock"), "names the backend: {err}");
+        assert!(
+            err.to_string().contains("composite_unique"),
+            "names the capability: {err}"
+        );
+        assert!(
+            caps.require("mock", Capability::DatetimeArithmetic)
+                .is_err(),
+            "the mock must refuse datetime arithmetic"
+        );
+        assert!(
+            caps.require("mock", Capability::VectorSearch).is_ok(),
+            "the mock does perform vector search"
+        );
     }
 }

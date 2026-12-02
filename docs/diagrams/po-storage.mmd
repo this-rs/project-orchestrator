@@ -1,6 +1,6 @@
 %% name: po-storage
-%% covers: backend:src/storage.rs backend:src/neo4j/trajectory.rs backend:docs/storage/** backend:src/neo4j/graph_sampler.rs backend:src/neo4j/unsigned.rs
-%% verified: 1c5451eb
+%% covers: backend:src/storage/** backend:src/neo4j/trajectory.rs backend:docs/storage/** backend:src/neo4j/graph_sampler.rs backend:src/obrain/** backend:src/neo4j/bolt_fixtures.rs backend:src/neo4j/unsigned.rs
+%% verified: 60986ad1
 %% ---
 %% PROUVE : ce que la couche de stockage PROMET au reste du backend.
 %%   Un seul point de composition choisit un adaptateur ; partout ailleurs le code ne
@@ -8,9 +8,16 @@
 %%   Le perimetre de la promesse est borne par un controle executable, pas par une note.
 %% ---
 %% SOURCES LUES :
-%%   src/storage.rs            — StorageBackend::from_config, select_backend, DEFAULT_BACKEND
+%%   src/storage/mod.rs        — StorageBackend::from_config, select_backend, BackendKind {Default, Memory, Obrain}
+%%   src/obrain/mod.rs         — ObrainGraphStore (ecrivain unique + index sous verrou court, fsync WAL par ecriture, flush complet pour les valeurs en colonne blob, garde-fou d ouverture), NonPorte, magasins qui refusent
+%%   src/obrain/project.rs     — ProjectStore porte par l API Rust d obrain, creation atomique par ordre (marqueur brouillon pose en premier, retire en dernier), index Uuid vers NodeId reconstruit a l ouverture qui repare et met en quarantaine
+%%   src/obrain/note/vecteur.rs — embedding de note journalise par bloc ; filtre de portee avant score exact SIMD ; projection du meme index publie
+%%   src/obrain/vecteur.rs — format WAL des embeddings Note et Decision, lecture des formats historiques et produit scalaire SIMD
+%%   src/obrain/search.rs     — index textuel construit sur la meme base embarquee
+%%   build/refus_obrain.rs     — genere, depuis les contrats, les impl de refus des traits non portes ; echoue si un impl ecrit a la main omet une methode
 %%   src/neo4j/traits.rs       — trait GraphStore + StoreCapabilities (10 capacites)
 %%   src/neo4j/trajectory.rs   — pool dedie + amorcage de l'index vectoriel, dans l'adaptateur
+%%   src/neo4j/bolt_fixtures.rs — entrees Bolt des TESTS du migrateur (cfg(test) + obrain-backend), cote adaptateur : la frontiere de stockage, pas une dependance de production
 %%   src/api/handlers.rs       — /health publie storage_capabilities, garde le champ neo4j
 %%   src/events/types.rs       — TransportState : l'etat du transport vu de l'exterieur
 %%   xtask/src/storage_boundary.rs — le controle, ses modes et son fichier d'exceptions
@@ -18,7 +25,7 @@
 flowchart TD
     subgraph composition["point de composition unique"]
         CFG["Config<br/>storage.backend (defaut : adaptateur courant)"]
-        FAB["StorageBackend::from_config()<br/>src/storage.rs"]
+        FAB["StorageBackend::from_config()<br/>src/storage/mod.rs"]
         CFG --> FAB
     end
 
@@ -32,6 +39,22 @@ flowchart TD
     APP["managers, handlers, runner, CLI"] -. "ne nomment que des traits" .-> G
     APP -.-> S
     APP -.-> T
+
+    subgraph obrain["backend obrain (feature obrain-backend, storage.backend = obrain)"]
+        OG["ObrainGraphStore<br/>src/obrain/mod.rs<br/>base embarquee, PO ecrivain unique"]
+        OP["ProjectStore porte<br/>src/obrain/project.rs<br/>API Rust, index Uuid vers NodeId"]
+        OV["NoteStore<br/>embedding, modele et date journalises ensemble<br/>portee avant score exact et projection"]
+        OS["ObrainSearchStore<br/>index textuel de la meme base"]
+        OR["Contrats non portes : NonPorte<br/>impl generes depuis les contrats"]
+        OG --> OP
+        OG --> OV
+        OG --> OS
+        OG --> OR
+    end
+    FAB -- "BackendKind::Obrain<br/>chemin absolu : storage.obrain_path, sans defaut ;<br/>creation : storage.obrain_create seulement" --> OG
+    OG -. "est un" .-> G
+    OS -. "est un" .-> S
+    OR -. "trajets de persistance encore refuses" .-> T
 
     HEALTH["/health"] --> CAPS
     HEALTH --> TS["TransportState<br/>Disabled / Connected / Disconnected / Unknown"]

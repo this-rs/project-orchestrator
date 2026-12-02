@@ -302,7 +302,7 @@ impl Neo4jClient {
                     r#"
                     MATCH (s:ChatSession {{project_slug: $slug}})
                     WHERE true{detached_filter}
-                    RETURN s ORDER BY s.updated_at DESC
+                    RETURN s ORDER BY s.updated_at DESC, s.id DESC
                     SKIP $offset LIMIT $limit
                     "#,
                 ))
@@ -325,7 +325,7 @@ impl Neo4jClient {
                     MATCH (s:ChatSession)
                     WHERE (s.workspace_slug = $ws
                        OR (s.project_slug IS NOT NULL AND s.project_slug IN ws_project_slugs)){detached_filter}
-                    RETURN s ORDER BY s.updated_at DESC
+                    RETURN s ORDER BY s.updated_at DESC, s.id DESC
                     SKIP $offset LIMIT $limit
                     "#,
                 ))
@@ -350,7 +350,7 @@ impl Neo4jClient {
                     r#"
                     MATCH (s:ChatSession)
                     WHERE true{detached_filter}
-                    RETURN s ORDER BY s.updated_at DESC
+                    RETURN s ORDER BY s.updated_at DESC, s.id DESC
                     SKIP $offset LIMIT $limit
                     "#,
                 ))
@@ -914,7 +914,7 @@ impl Neo4jClient {
                      YIELD node AS e, score \
                      WHERE e.project_id = $pid AND (e)-[:EPISODE_OF]->(:ChatSession) \
                      RETURN e.payload AS payload, score \
-                     ORDER BY score DESC LIMIT $limit",
+                     ORDER BY score DESC, e.id DESC LIMIT $limit",
                 )
                 .param("k", k)
                 .param("embedding", embedding.to_vec())
@@ -1653,7 +1653,7 @@ impl Neo4jClient {
             .execute(
                 query(
                     "MATCH (e:SessionEpisode {project_id: $pid})-[:EPISODE_OF]->(:ChatSession) \
-                     RETURN e.payload AS payload ORDER BY e.collected_at DESC LIMIT $limit",
+                     RETURN e.payload AS payload ORDER BY e.collected_at DESC, e.id DESC LIMIT $limit",
                 )
                 .param("pid", project_id.to_string())
                 .param("limit", limit as i64),
@@ -1687,7 +1687,7 @@ impl Neo4jClient {
                    AND s.spawned_by IS NOT NULL
                    AND s.spawned_by <> ''
                    AND s.spawned_by CONTAINS $parent_id)
-            RETURN s ORDER BY s.created_at ASC
+            RETURN s ORDER BY s.created_at ASC, s.id ASC
             "#,
         )
         .param("parent_id", parent_id.to_string());
@@ -1861,7 +1861,7 @@ impl Neo4jClient {
                    CASE WHEN size(rels) > 0 THEN rels[size(rels)-1].task_id ELSE null END AS task_id,
                    depth,
                    child.created_at AS created_at
-            ORDER BY depth ASC, child.created_at ASC
+            ORDER BY depth ASC, child.created_at ASC, child.id ASC
             "#,
         )
         .param("id", session_id.to_string());
@@ -1917,7 +1917,7 @@ impl Neo4jClient {
             MATCH path = (s:ChatSession {id: $id})-[:SPAWNED_BY*0..10]->(root:ChatSession)
             WHERE NOT (root)-[:SPAWNED_BY]->()
             RETURN root.id AS root_id
-            ORDER BY length(path) DESC
+            ORDER BY length(path) DESC, root.id DESC
             LIMIT 1
             "#,
         )
@@ -1949,7 +1949,7 @@ impl Neo4jClient {
                    r.type AS spawn_type,
                    r.task_id AS task_id,
                    child.created_at AS created_at
-            ORDER BY child.created_at ASC
+            ORDER BY child.created_at ASC, child.id ASC
             "#,
         )
         .param("run_id", run_id.to_string());
@@ -2002,7 +2002,7 @@ impl Neo4jClient {
                    s.model AS model,
                    s.spawned_by AS spawned_by_json,
                    s.created_at AS created_at
-            ORDER BY s.created_at ASC
+            ORDER BY s.created_at ASC, s.id ASC
             "#,
         )
         .param("run_id", run_id.to_string());
@@ -2181,6 +2181,82 @@ impl Neo4jClient {
         }
 
         Ok(())
+    }
+
+    /// Store ONE attributed `user_message`: the record AND its provenance in the SAME
+    /// `CREATE` of the `HAS_EVENT` edge. One statement, so a stop never leaves the
+    /// acknowledged line without its provenance. The two properties are private to the
+    /// node: `parse_chat_event_node` reads named fields only, so no reader of the trace
+    /// sees them.
+    pub async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        let record = &event.record;
+        let q = query(
+            "MATCH (s:ChatSession {id: $session_id})
+             CREATE (s)-[:HAS_EVENT]->(e:ChatEvent {
+                 id: $id,
+                 session_id: $session_id,
+                 seq: $seq,
+                 event_type: $event_type,
+                 data: $data,
+                 created_at: $created_at,
+                 provenance_actor: $actor,
+                 provenance_visible_text: $visible_text
+             })",
+        )
+        .param("session_id", session_id.to_string())
+        .param("id", record.id.to_string())
+        .param("seq", record.seq)
+        .param("event_type", record.event_type.clone())
+        .param("data", record.data.clone())
+        .param("created_at", record.created_at.to_rfc3339())
+        .param("actor", event.provenance.actor.to_string())
+        .param("visible_text", event.visible_text.clone());
+        self.graph.run(q).await?;
+        Ok(())
+    }
+
+    /// The private provenance of one event, scoped to `(session, event)`. `None` for an
+    /// unknown pair or a line stored without one (the history). Two lines of the pair are
+    /// ambiguous and refused; a partial or invalid stored value is refused by the shared
+    /// decoding (`decode_stored_provenance`), never read as an absence.
+    pub async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{decode_stored_provenance, RawProp};
+        let q = query(
+            "MATCH (:ChatSession {id: $session_id})-[:HAS_EVENT]->(e:ChatEvent {id: $id})
+             RETURN e.event_type AS event_type,
+                    e.provenance_actor AS actor,
+                    e.provenance_visible_text AS visible_text",
+        )
+        .param("session_id", session_id.to_string())
+        .param("id", event_id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        let mut rows = Vec::new();
+        while let Some(row) = result.next().await? {
+            rows.push(row);
+        }
+        let row = match rows.as_slice() {
+            [] => return Ok(None),
+            [row] => row,
+            _ => anyhow::bail!(
+                "{} lines carry the event id {event_id} in session {session_id}: ambiguous, refused",
+                rows.len()
+            ),
+        };
+        let brut = |cle: &str| match row.get::<Option<String>>(cle) {
+            Ok(None) => RawProp::Absent,
+            Ok(Some(s)) => RawProp::Text(s),
+            Err(_) => RawProp::NotText,
+        };
+        let event_type: String = row.get("event_type")?;
+        decode_stored_provenance(&event_type, brut("actor"), brut("visible_text"))
     }
 
     /// Get chat events for a session after a given sequence number (for replay)
@@ -2551,7 +2627,7 @@ impl Neo4jClient {
                    WHEN e:Enum THEN e.file_path
                    ELSE null
               END AS file_path
-            ORDER BY r.mention_count DESC
+            ORDER BY r.mention_count DESC, COALESCE(e.id, e.path) DESC
             "#
         } else {
             r#"
@@ -2577,7 +2653,7 @@ impl Neo4jClient {
                    WHEN e:Enum THEN e.file_path
                    ELSE null
               END AS file_path
-            ORDER BY r.mention_count DESC
+            ORDER BY r.mention_count DESC, COALESCE(e.id, e.path) DESC
             "#
         };
 
@@ -2612,14 +2688,14 @@ impl Neo4jClient {
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:HAS_CHAT_SESSION]->(s:ChatSession)
-            WITH s ORDER BY s.created_at DESC LIMIT $max_sessions
+            WITH s ORDER BY s.created_at DESC, s.id DESC LIMIT $max_sessions
             MATCH (s)-[:DISCUSSED]->(f:File)
             WITH DISTINCT f
             MATCH (f)-[cc:CO_CHANGED]->(f2:File)
             WHERE cc.count >= 2
             AND NOT f2 = f
             WITH f2.path AS path, max(cc.count) AS count, max(toString(cc.last_at)) AS last_at
-            ORDER BY count DESC
+            ORDER BY count DESC, path DESC
             LIMIT $max_results
             RETURN path, count, last_at
             "#,
@@ -2667,7 +2743,7 @@ impl Neo4jClient {
                 WHERE e.event_type IN ['user_message', 'assistant_text']
                 WITH s, collect(e.data) AS messages
                 RETURN s.id AS session_id, messages
-                ORDER BY s.created_at ASC
+                ORDER BY s.created_at ASC, s.id ASC
                 SKIP $offset
                 LIMIT $limit
                 "#,
@@ -2794,7 +2870,7 @@ impl Neo4jClient {
                     cs.total_cost_usd AS total_cost_usd,
                     toString(cs.created_at) AS created_at,
                     [(cs)-[:SPAWNED_BY]->(p:ChatSession) | p.id][0] AS parent_id
-             ORDER BY cs.updated_at DESC
+             ORDER BY cs.updated_at DESC, cs.id DESC
              LIMIT $lim",
         )
         .param("pid", pid.clone())
@@ -2878,7 +2954,7 @@ impl Neo4jClient {
              WHERE cs.id IN $session_ids
              WITH cs, d, target,
                   labels(target) AS target_labels
-             ORDER BY d.mention_count DESC
+             ORDER BY d.mention_count DESC, COALESCE(target.id, target.path, target.name) DESC
              WITH cs,
                   collect({
                     entity_type: target_labels[0],
@@ -3068,7 +3144,7 @@ impl Neo4jClient {
 
             MATCH (s:ChatSession {id: sid})
             RETURN s, source
-            ORDER BY s.created_at DESC
+            ORDER BY s.created_at DESC, s.id DESC
             "#,
         )
         .param("plan_id", plan_id.to_string());
@@ -3113,7 +3189,7 @@ impl Neo4jClient {
 
             MATCH (s:ChatSession {id: sid})
             RETURN s, source
-            ORDER BY s.created_at DESC
+            ORDER BY s.created_at DESC, s.id DESC
             "#,
         )
         .param("task_id", task_id.to_string());

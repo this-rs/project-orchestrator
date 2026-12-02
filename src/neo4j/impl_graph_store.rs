@@ -1050,6 +1050,17 @@ impl PlanStore for Neo4jClient {
     async fn get_plan_tasks(&self, plan_id: Uuid) -> anyhow::Result<Vec<TaskNode>> {
         self.get_plan_tasks(plan_id).await
     }
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> anyhow::Result<Option<(Vec<TaskNode>, usize)>> {
+        Neo4jClient::list_plan_tasks_scoped(self, projet_atteste, plan_id, tri, limite, decalage)
+            .await
+    }
 
     async fn get_task_with_full_details(
         &self,
@@ -3752,6 +3763,22 @@ impl ChatStore for Neo4jClient {
         events: Vec<ChatEventRecord>,
     ) -> anyhow::Result<()> {
         self.store_chat_events(session_id, events).await
+    }
+
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> anyhow::Result<()> {
+        self.store_attributed_chat_event(session_id, event).await
+    }
+
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> anyhow::Result<Option<crate::chat::provenance::StoredProvenance>> {
+        self.get_chat_event_provenance(session_id, event_id).await
     }
 
     async fn get_chat_events(

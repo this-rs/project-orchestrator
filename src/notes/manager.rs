@@ -191,6 +191,10 @@ impl NoteManager {
         }
     }
 
+    fn auto_connect_synapses_enabled(&self) -> bool {
+        self.synapse_config.enabled && self.neo4j.capabilities().supports(Capability::VectorSearch)
+    }
+
     /// Automatically create synapses between a note and its semantically similar neighbors.
     ///
     /// This is a best-effort, fire-and-forget operation: it runs after the note is
@@ -204,7 +208,7 @@ impl NoteManager {
     fn spawn_auto_connect_synapses(&self, note_id: Uuid, content: &str, project_id: Option<Uuid>) {
         // Skip if no embedding provider or synapses disabled
         let provider = match &self.embedding_provider {
-            Some(p) if self.synapse_config.enabled => p.clone(),
+            Some(p) if self.auto_connect_synapses_enabled() => p.clone(),
             _ => return,
         };
 
@@ -672,7 +676,7 @@ impl NoteManager {
                 // synapse graph toward zero (breaking skill detection). Better to
                 // keep slightly-stale synapses than to wipe them irrecoverably;
                 // the SynapseReplenishCheck refreshes them from stored embeddings.
-                if self.synapse_config.enabled && self.embedding_provider.is_some() {
+                if self.auto_connect_synapses_enabled() && self.embedding_provider.is_some() {
                     if let Err(e) = self.neo4j.delete_synapses(id).await {
                         tracing::warn!(
                             note_id = %id,
@@ -1970,6 +1974,11 @@ impl NoteManager {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         project_id: Option<Uuid>,
     ) -> Result<SynapseBackfillProgress> {
+        // Backfill creates cognitive edges. A backend can already supply note
+        // embeddings while its end-to-end activation is still unqualified.
+        self.neo4j
+            .capabilities()
+            .require("GraphStore", Capability::VectorSearch)?;
         let batch_size = if batch_size == 0 { 50 } else { batch_size };
         let max_neighbors = if max_neighbors == 0 {
             10

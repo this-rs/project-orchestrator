@@ -2,14 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, "integ/**"]
+    branches: [main, "integ/**", "consolidation/**"]
   pull_request:
     # integ/<lot>: integration branches. A lot's PRs merge there after review on the FAST tier
     # (lint, security, unit, integration); the lot reaches main through ONE PR integ/<lot> -> main,
     # which runs everything (build, API, coverage and the parity matrix). See the FULL-tier `if`.
     # ready_for_review: marking a draft PR into main as ready is what starts its FULL tier.
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, "integ/**"]
+    branches: [main, "integ/**", "consolidation/**"]
   # Cold run: nothing restored from any cache (see "Cache policy" below).
   schedule:
     - cron: "17 3 * * *"
@@ -310,6 +310,12 @@ jobs:
       - name: Embedded frontend carries the frames the backend uses
         run: scripts/check-dist-contract.sh dist
 
+      - name: Qualify off-graph artifact export
+        run: |
+          python3 -B scripts/check_hors_graphe_manifest.py
+          python3 -B scripts/test_check_hors_graphe_manifest.py
+          python3 -B scripts/check_export_hors_graphe.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -356,6 +362,48 @@ jobs:
       - name: storage-boundary — pilote hors adaptateur
         run: cargo xtask storage-boundary --strict
 
+      # ts-dto : le contrat REST front ↔ back (objectif O1). En CI le checkout
+      # frontend est ABSENT du disque (dépôt séparé) : le portillon parse et
+      # engendre quand même les 25 types (garde-fou contre un crash du
+      # parseur) puis sort 0 — comme path-pins. Sur une machine de dev avec le
+      # frontend en vis-à-vis, il compare le généré au commité et sort 1 en
+      # nommant le fichier et le champ qui dérivent.
+      - name: ts-dto — les DTO TypeScript suivent les types serde
+        run: cargo xtask ts-dto --check
+
+      # ----------------------------------------------------------------------
+      # Deux portillons de la branche de consolidation. Ils vivent dans le job
+      # « Lint & Format », qui est déjà un check requis sur main : ils sont donc
+      # bloquants par héritage, sans toucher à la protection de branche.
+      #
+      # containment : la branche doit CONTENIR origin/main. C'est la règle 2 de
+      # CONSOLIDATION.md — main redescend dans la branche chaque semaine, jamais
+      # l'inverse. Sans cette étape, une branche de plusieurs mois dérive sans
+      # que personne ne le voie et n'est plus fusible le jour où elle marche :
+      # c'est exactement ce qui est arrivé à `consolidation/obrain`.
+      #
+      # path-pins : les voisins (this, obrain, atelier) sont épinglés dans
+      # pins.toml. En CI ils sont ABSENTS du disque : le portillon le dit et sort
+      # 0. Ce qu'il vérifie ici reste utile — qu'aucune dépendance `path = "..…"`
+      # ne référence un dépôt non épinglé. Il devient pleinement actif sur une
+      # machine de développement, où les voisins existent.
+      - name: containment — la branche contient main
+        run: cargo xtask containment
+      - name: path-pins — les voisins sont à leur commit épinglé
+        run: cargo xtask path-pins
+      # Cliquet de la migration Neo4j → obrain (docs/migration/GATES.md, G2-G3) :
+      # un trait de contrat porté à la main ne peut pas perdre son port, et le
+      # backend par défaut reste neo4j tant que la migration n'est pas finie.
+      - name: migration-gate — les traits portés ne régressent pas, le défaut reste neo4j
+        # Rend son verdict même si une étape précédente a échoué. La base est la
+        # cible de la PR (ou le commit précédent sur un push) : une ligne retirée
+        # du cliquet depuis cette base est refusée. Vide (schedule, dispatch) =
+        # pas de comparaison. fetch-depth: 0 rend la base résoluble.
+        if: ${{ !cancelled() }}
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: cargo xtask migration-gate --strict --base "$GATE_BASE"
+
       # Index des diagrammes (docs/diagrams/INDEX.yml). Node est deja sur les
       # runners ubuntu-latest : pas de setup-node, pas de package.json, pas de
       # nouvelle chaine d'outils dans un depot Rust.
@@ -399,6 +447,78 @@ jobs:
 
       - name: Test the forbidden-token checker
         run: node --test scripts/forbidden/check-forbidden-tokens.test.mjs
+
+  # ==========================================================================
+  # Obrain migrator - witnesses on real throwaway containers (ON DEMAND ONLY)
+  # ==========================================================================
+  # A job of its own, because `tests/obrain_migrateur_tombstone.rs` does NOT use
+  # the `services:` Neo4j of `integration-tests`: it starts ITS OWN throwaway
+  # container per test, on 127.0.0.1 with an ephemeral port chosen by Docker, and
+  # refuses 7687/17687/27687/27688/27689 before any write. That needs a Docker daemon
+  # the job itself drives — a self-hosted label may expose none, so `runs-on` is
+  # pinned to `ubuntu-latest`.
+  # Never on pull_request: this is a qualification recipe, not a gate, and it
+  # must not queue behind PR traffic. Dispatch it on the branch of the lot.
+  # The image is the frozen mirror of `.github/ci-images.txt` (digest-pinned and
+  # PRIVATE), so `packages: read` and a registry login are mandatory — which is
+  # also why an anonymous Docker Hub pull is not an option here.
+  obrain-migrateur-reel:
+    name: Obrain migrator - witnesses on throwaway containers
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'this-rs/project-orchestrator'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      # A digest, not a tag: the image CI runs is the one that was verified.
+      PO_D02B_NEO4J_IMAGE: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/test-profile
+      - uses: ./.github/actions/pinned-toolchain-only
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+      - name: Log in to the private image mirror
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Pull the frozen image and print its digests
+        run: |
+          docker pull "$PO_D02B_NEO4J_IMAGE"
+          docker image inspect --format '{{json .RepoDigests}}' "$PO_D02B_NEO4J_IMAGE"
+      # D02b witnesses, the row guard and the source-derived oracle, without Neo4j.
+      - name: Pure witnesses (no Neo4j)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --lib storage::migrator::conv::tombstone_exact:: 2>&1 | tee /tmp/d02b-pure.log
+          grep -E '^test result: ok\. 4 passed; 0 failed;' /tmp/d02b-pure.log
+          cargo test --locked --features obrain-backend --lib \
+            storage::migrator::tests::a_tombstone_row_preserves_nanoseconds_and_a_note_row_counts_truncation \
+            -- --exact 2>&1 | tee /tmp/d02b-row.log
+          grep -E '^test result: ok\. 1 passed; 0 failed;' /tmp/d02b-row.log
+          cargo test --locked --features obrain-backend --lib \
+            storage::migrator::conv::oracle:: 2>&1 | tee /tmp/d02b-oracle.log
+          grep -E '^test result: ok\. 10 passed; 0 failed;' /tmp/d02b-oracle.log
+      # The address guard and both real witnesses, each with its own loopback Neo4j.
+      - name: Real witnesses (one throwaway Neo4j per test)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test obrain_migrateur_tombstone -- \
+            --include-ignored --test-threads=1 --show-output 2>&1 | tee /tmp/d02b-real.log
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored;' /tmp/d02b-real.log
+      - name: Nothing left behind
+        if: always()
+        run: |
+          remaining=$(docker ps -a --filter 'name=po-d02b-' --format '{{.Names}} {{.Status}}')
+          if [ -n "$remaining" ]; then
+            printf 'D02b containers remain:\n%s\n' "$remaining"
+            exit 1
+          fi
 
   # ==========================================================================
   # Desktop - the Tauri crate compiles and its tests pass
@@ -506,7 +626,7 @@ jobs:
     runs-on: ${{ (vars.CI_SELF_HOSTED_LABEL != '' && needs.resolve-runner.outputs.unit == 'true' && github.event_name != 'schedule' && !inputs.fresh && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('{0}-unit', vars.CI_SELF_HOSTED_LABEL) || 'ubuntu-latest' }}
     # A hung test used to hold a job for 1-2 hours; nextest kills it after 5 min (see
     # .config/nextest.toml), this is the backstop.
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -557,11 +677,50 @@ jobs:
         run: >-
           cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop
           --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
-          --test prompt_completeness --test routing_metamorphic --test desktop_acl
+          --test prompt_completeness --test routing_metamorphic --test parity_chat
+          --test t04a_identite_et_ordre_rpc --test desktop_acl
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
           PO_EVAL_REPORT: ${{ github.workspace }}/target/eval-transverse/report.json
+
+      # T01 — qualification OFF (features par défaut, le build livré). Elle démontre :
+      # (1) `this-rs` n'est PAS dans le graphe NORMAL compilé — sans activation il
+      #     n'existe pas. `cargo tree` DOIT réussir (un échec du tool n'est pas une
+      #     absence) : on capture sa sortie, on vérifie le code, que la liste n'est pas
+      #     vide et qu'elle contient bien le paquet racine, PUIS on cherche `this-rs v` ;
+      # (2) le défaut OFF, la cohérence du pin et le non-masquage de /mcp et /ws
+      #     (api::this_mount : les 8 cas ON moins `the_compiled_pin_builds_a_this_subtree`,
+      #     qui exige la feature) ;
+      # (3) le REST/MCP/WS historique (api::routes), inchangé ;
+      # (4) le lock n'a pas bougé APRÈS les tests.
+      # nextest ci-dessus joue déjà ces tests ; ce pas les NOMME et ajoute (1) et (4).
+      - name: Run the This-mount qualification (feature OFF)
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          tree="$RUNNER_TEMP/this-mount-off-tree.txt"
+          cargo tree --locked -p project-orchestrator -e normal --prefix none --format '{p}' > "$tree"
+          [ -s "$tree" ] || { echo "::error::cargo tree n'a rien rendu"; exit 1; }
+          grep -q '^project-orchestrator v' "$tree" || { echo "::error::cargo tree n'a pas listé le paquet racine"; exit 1; }
+          if grep -q '^this-rs v' "$tree"; then
+            echo "::error::this-rs est dans le graphe sans la feature this-mount"; exit 1
+          fi
+          cargo test --locked --lib api::this_mount
+          cargo test --locked --lib api::routes
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock modifié par la qualification OFF"; exit 1; }
+
+      # T01 — le montage This est type-vérifié par clippy (--all-features) mais
+      # jamais JOUÉ ici (ce job tourne en features par défaut). Ces pas l'exécutent :
+      # (1) la couture + le pin + la preuve santé dans api::this_mount ;
+      # (2) le smoke du vrai composeur (routes). `--locked` valide le lock, et le
+      # `git diff --exit-code` atteste qu'aucun pas antérieur (nextest) ne l'a
+      # réécrit avant nous — sinon --locked passerait contre un lock modifié.
+      - name: Run the This-mount qualification (feature ON)
+        run: |
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          cargo test --locked --features this-mount --lib api::this_mount
+          cargo test --locked --features this-mount --lib the_real_composer_mounts_this_only_when_asked
 
       - name: Keep the T9 evaluation report
         if: always()
@@ -577,6 +736,7 @@ jobs:
       #   prompt_completeness: tool-reference/group coverage guard
       #   routing_metamorphic: RoutingProvider invariance harness
       #   desktop_acl: desktop command grants checked against the manifest
+      #   t04a_identite_et_ordre_rpc: T04a — identité métier + forme/corrélation des ids JSON-RPC (pur logiciel, aucun service)
       # Deliberately NOT run here (all #[ignore]d, need live resources):
       #   mcp_federation_integration: real remote MCP servers over the network
       # (cancel-tools / cancel-task end to end run in the lib step above: src/chat/cancel_e2e_tests.rs,
@@ -693,6 +853,117 @@ jobs:
             --test file_paths --test neural_routing_sampler --test note_sweep \
             --test neo4j_integer_fidelity \
             --test mcp_native_channel
+
+  # ==========================================================================
+  # Obrain backend — the one job that COMPILES AND RUNS the `obrain-backend`
+  # feature. Without it nothing executes src/obrain/: clippy --all-features
+  # compiles it, nextest runs the default features, and the assertion that counts
+  # the refused methods (tests/obrain_backend.rs) would protect nothing.
+  #
+  # No service: every base is a temporary directory, and the obrain conformance
+  # checks (every `obrain_*` module of tests/store_conformance.rs: one per ported
+  # domain, plus `obrain_transverse` for the cross-domain checks) need neither Neo4j
+  # nor Meilisearch (the `mock_*`/`neo4j_*` halves run in the jobs that have them).
+  # The filter was `obrain_project::` alone (10 tests): widened to `obrain_` (101
+  # tests measured on 23/11/2026: 97 per-domain, plus the 4 cross-domain checks
+  # of `obrain_transverse`) so the obrain leg of the conformance gate
+  # (docs/migration/GATES.md, G4) actually runs.
+  # The kill -9 and inter-process tests re-execute this test binary as their child.
+  # ==========================================================================
+  obrain-backend:
+    name: Obrain backend
+    runs-on: ubuntu-latest
+    # A cold build compiles both the integration binaries and the library test harness.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      - name: Run the obrain backend tests and its share of the conformance suite
+        run: |
+          cargo test --features obrain-backend --test obrain_backend --test store_conformance \
+            --example obrain_mesures -- obrain_ with_the_feature an_unknown
+
+      # The task-and-step portage suite had no job at all, and it was measured
+      # red for a while without anybody seeing it (16/11/2026: three tests,
+      # including one that asserted the full flush per blob-sized write that
+      # obrain #172/#175 and the removal of `flush_complet` had just retired).
+      # A portage suite nothing runs is worse than no suite: it reads as
+      # coverage. No filter: every test of the file runs, and the compilation is
+      # already warm from the step above.
+      # `obrain_dates` rides along: it proves a migrated `ZonedDatetime` is READ
+      # (not replaced by `Utc::now()`), and the two suites are the same kind of
+      # guard — a portage behaviour nothing else asserts.
+      # THREE invocations, not one. In `cargo test <FILTER> --lib --test A --test B`
+      # the positional FILTER applies to EVERY target, so `storage::migrator`
+      # filtered out all of `obrain_taches` and `obrain_dates` (measured on
+      # 7beae326: 0 run, the rest "filtered out") while the step stayed green.
+      # Each step also checks that the tests really RAN: a green run that ran
+      # nothing is the failure this step exists to prevent.
+      - name: Run the migrator unit tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --lib storage::migrator 2>&1 | tee /tmp/migrator.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/migrator.log
+      # Fail-closed publication components (storage::publish, not wired into startup): the
+      # positional filter of the step above does not match them, so they get their own step.
+      # Update the expected count below when tests are added or removed. The filter is a
+      # SUBSTRING of the test path (it would also match e.g. `storage::publisher`).
+      - name: Run the publication component tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --lib storage::publish 2>&1 | tee /tmp/publish.log
+          # Exact count: a silently filtered or removed test fails the step.
+          grep -E 'test result: ok\. 96 passed; 0 failed' /tmp/publish.log
+      - name: Run the task-and-step portage tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_taches 2>&1 | tee /tmp/taches.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/taches.log
+      - name: Run the date portage tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_dates 2>&1 | tee /tmp/dates.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/dates.log
+      # C03: the cognitive-conversion witness runs here, whole (module tests included through
+      # `#[path]`). No nextest selector lists it, so a green CI proved nothing about it.
+      - name: Run the cognitive conversion witness
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test conversion_cognitive_temoin 2>&1 | tee /tmp/c03-temoin.log
+          # Exact count: a silently filtered or removed test fails the step.
+          grep -E 'test result: ok\. 17 passed; 0 failed' /tmp/c03-temoin.log
+      # D03: a direct start never serves a target whose publication is unfinished
+      # (staging or pending witness beside it). Exact count, like the publication step.
+      - name: Run the direct-start unfinished-publication witness
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_d03_direct_start_staging 2>&1 | tee /tmp/d03.log
+          grep -E 'test result: ok\. 1 passed; 0 failed' /tmp/d03.log
+
+      # Unit tests inside src/obrain are not included by the integration-test
+      # binaries above, nor by the default-feature unit test job.
+      - name: Run the obrain library unit tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --lib obrain:: 2>&1 | tee /tmp/obrain-lib.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/obrain-lib.log
 
   # ==========================================================================
   # API Tests - Downloads pre-built binary, requires Neo4j and Meilisearch

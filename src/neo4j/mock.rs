@@ -166,6 +166,10 @@ pub struct MockGraphStore {
     /// Names of the reads that must fail (see `log_read`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
+    /// The private provenance of attributed events, by `(session, event)`: written in the
+    /// same critical section as the record (`store_attributed_chat_event`).
+    pub chat_event_provenance:
+        RwLock<HashMap<(Uuid, Uuid), crate::chat::provenance::StoredProvenance>>,
     /// The `shell_moved` flag of each chat session (absent: never written).
     pub session_shell_moved: RwLock<HashMap<Uuid, bool>>,
     /// PlanRun states (Runner)
@@ -467,6 +471,10 @@ pub struct MockGraphStore {
     pub mock_has_context_cards: std::sync::atomic::AtomicBool,
     /// When true, `set_watch_enabled()` returns an error (default: false)
     pub mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_function_upsert: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_call_batch: std::sync::atomic::AtomicBool,
     /// Generic graph served by `get_entity_neighborhood` (seeded by tests).
     pub neighborhood_graph: RwLock<crate::graph::neighborhood::InMemoryGraph>,
     /// Owners and consents of the nodes of `neighborhood_graph` (scoped walk).
@@ -536,6 +544,7 @@ impl MockGraphStore {
             read_log: std::sync::Mutex::new(Vec::new()),
             fail_reads: std::sync::Mutex::new(std::collections::HashSet::new()),
             chat_events: RwLock::new(HashMap::new()),
+            chat_event_provenance: RwLock::new(HashMap::new()),
             session_shell_moved: RwLock::new(HashMap::new()),
             plan_runs: RwLock::new(HashMap::new()),
             frozen_active_plan_runs: std::sync::Mutex::new(None),
@@ -683,6 +692,10 @@ impl MockGraphStore {
             run_reasoning_trees: RwLock::new(HashMap::new()),
             mock_has_context_cards: std::sync::atomic::AtomicBool::new(false),
             mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_function_upsert: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_call_batch: std::sync::atomic::AtomicBool::new(false),
             neighborhood_graph: RwLock::new(Default::default()),
             neighborhood_ownership: RwLock::new(Default::default()),
         }
@@ -6580,7 +6593,12 @@ impl ProjectStore for MockGraphStore {
         {
             anyhow::bail!("list_projects is set to fail (test)");
         }
-        Ok(self.projects.read().await.values().cloned().collect())
+        // Neo4j: `ORDER BY p.name, p.id ASC` — a total order, where the map
+        // order differed on every run.
+        let mut projects: Vec<ProjectNode> = self.projects.read().await.values().cloned().collect();
+        // `Uuid` order is the order of its canonical string (fixed-width lowercase hex).
+        projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(projects)
     }
 
     async fn update_project(
@@ -7686,6 +7704,13 @@ impl CodeStore for MockGraphStore {
     // ========================================================================
 
     async fn upsert_function(&self, func: &FunctionNode) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_function_upsert
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("mock: première écriture de Function interrompue");
+        }
         let id = format!("{}::{}", func.file_path, func.name);
         self.file_symbols
             .write()
@@ -7901,6 +7926,14 @@ impl CodeStore for MockGraphStore {
         calls: &[crate::parser::FunctionCall],
         project_id: Option<Uuid>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if !calls.is_empty()
+            && self
+                .fail_next_call_batch
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("écriture de CALLS interrompue");
+        }
         for call in calls {
             self.create_call_relationship(
                 &call.caller_id,
@@ -10609,6 +10642,10 @@ impl PlanStore for MockGraphStore {
             );
         }
         let cid = constraint.id;
+        // Neo4j: `CREATE CONSTRAINT constraint_id ... REQUIRE c.id IS UNIQUE`.
+        if self.constraints.read().await.contains_key(&cid) {
+            anyhow::bail!("Constraint {cid} already exists (Constraint.id is unique)");
+        }
         self.plan_constraints
             .write()
             .await
@@ -11378,10 +11415,17 @@ impl ReleaseStore for MockGraphStore {
         let pr = self.project_releases.read().await;
         let releases = self.releases.read().await;
         let ids = pr.get(&project_id).cloned().unwrap_or_default();
-        Ok(ids
+        let mut out: Vec<ReleaseNode> = ids
             .iter()
             .filter_map(|id| releases.get(id).cloned())
-            .collect())
+            .collect();
+        // ORDER BY r.created_at DESC, r.id DESC, as Neo4j does.
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(out)
     }
 
     async fn update_release(
@@ -11688,10 +11732,22 @@ impl ReleaseStore for MockGraphStore {
         let pm = self.project_milestones.read().await;
         let milestones = self.milestones.read().await;
         let ids = pm.get(&project_id).cloned().unwrap_or_default();
-        Ok(ids
+        let mut out: Vec<MilestoneNode> = ids
             .iter()
             .filter_map(|id| milestones.get(id).cloned())
-            .collect())
+            .collect();
+        // ORDER BY m.target_date ASC, m.created_at ASC, m.id ASC — target_date compared
+        // as the stored string (`""` when absent, so first), as Neo4j does.
+        let raw = |d: Option<chrono::DateTime<chrono::Utc>>| {
+            d.map(|d| d.to_rfc3339()).unwrap_or_default()
+        };
+        out.sort_by(|a, b| {
+            raw(a.target_date)
+                .cmp(&raw(b.target_date))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     async fn update_milestone(
@@ -12125,11 +12181,11 @@ impl ReleaseStore for MockGraphStore {
         statuses: Option<Vec<String>>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<ReleaseNode>, usize)> {
         let all = self.list_project_releases(project_id).await?;
-        let filtered: Vec<ReleaseNode> = all
+        let mut filtered: Vec<ReleaseNode> = all
             .into_iter()
             .filter(|r| {
                 if let Some(ref sts) = statuses {
@@ -12143,6 +12199,26 @@ impl ReleaseStore for MockGraphStore {
                 }
             })
             .collect();
+        // ORDER BY <field> <dir>, r.id ASC. Date fields compare as their stored strings.
+        let raw = |d: Option<chrono::DateTime<chrono::Utc>>| {
+            d.map(|d| d.to_rfc3339()).unwrap_or_default()
+        };
+        let desc = sort_order != "asc";
+        filtered.sort_by(|a, b| {
+            let primaire = match sort_by {
+                Some("version") => a.version.cmp(&b.version),
+                Some("target_date") => raw(a.target_date).cmp(&raw(b.target_date)),
+                Some("released_at") => raw(a.released_at).cmp(&raw(b.released_at)),
+                Some("title") => a
+                    .title
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.title.as_deref().unwrap_or("")),
+                _ => a.created_at.cmp(&b.created_at),
+            };
+            let primaire = if desc { primaire.reverse() } else { primaire };
+            primaire.then_with(|| a.id.cmp(&b.id))
+        });
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
     }
@@ -12153,11 +12229,11 @@ impl ReleaseStore for MockGraphStore {
         statuses: Option<Vec<String>>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<MilestoneNode>, usize)> {
         let all = self.list_project_milestones(project_id).await?;
-        let filtered: Vec<MilestoneNode> = all
+        let mut filtered: Vec<MilestoneNode> = all
             .into_iter()
             .filter(|m| {
                 if let Some(ref sts) = statuses {
@@ -12171,6 +12247,20 @@ impl ReleaseStore for MockGraphStore {
                 }
             })
             .collect();
+        // ORDER BY <field> <dir>, m.id ASC. The default key is target_date (stored string).
+        let raw = |d: Option<chrono::DateTime<chrono::Utc>>| {
+            d.map(|d| d.to_rfc3339()).unwrap_or_default()
+        };
+        let desc = sort_order != "asc";
+        filtered.sort_by(|a, b| {
+            let primaire = match sort_by {
+                Some("title") => a.title.cmp(&b.title),
+                Some("created_at") => a.created_at.cmp(&b.created_at),
+                _ => raw(a.target_date).cmp(&raw(b.target_date)),
+            };
+            let primaire = if desc { primaire.reverse() } else { primaire };
+            primaire.then_with(|| a.id.cmp(&b.id))
+        });
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
     }
@@ -12180,28 +12270,42 @@ impl ReleaseStore for MockGraphStore {
         search: Option<&str>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<ProjectNode>, usize)> {
         let projects = self.projects.read().await;
-        let filtered: Vec<ProjectNode> = projects
+        // Same as Neo4j's `add_search_filter("p", …)`: a case-insensitive CONTAINS on the
+        // description only (projects have no `title`), and a blank search is no search.
+        let recherche = search
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_lowercase());
+        let mut filtered: Vec<ProjectNode> = projects
             .values()
-            .filter(|p| {
-                if let Some(q) = search {
-                    let q = q.to_lowercase();
-                    p.name.to_lowercase().contains(&q)
-                        || p.slug.to_lowercase().contains(&q)
-                        || p.description
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_lowercase()
-                            .contains(&q)
-                } else {
-                    true
-                }
+            .filter(|p| match &recherche {
+                None => true,
+                Some(q) => p
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(q.as_str())),
             })
             .cloned()
             .collect();
+        // ORDER BY <field> <dir>, p.id ASC. `last_synced` absent sorts last ascending.
+        let desc = sort_order != "asc";
+        filtered.sort_by(|a, b| {
+            let primaire = match sort_by {
+                Some("created_at") => a.created_at.cmp(&b.created_at),
+                Some("last_synced") => match (a.last_synced, b.last_synced) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+                _ => a.name.cmp(&b.name),
+            };
+            let primaire = if desc { primaire.reverse() } else { primaire };
+            primaire.then_with(|| a.id.cmp(&b.id))
+        });
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
     }
@@ -13923,7 +14027,8 @@ impl AnalyticsStore for MockGraphStore {
             task.frustration_score = (task.frustration_score + delta).min(1.0);
             Ok(task.frustration_score)
         } else {
-            anyhow::bail!("Task not found: {}", task_id)
+            // Neo4j's `MATCH (t:Task {id})` finds no row: 0.0, not an error.
+            Ok(0.0)
         }
     }
 
@@ -13933,7 +14038,8 @@ impl AnalyticsStore for MockGraphStore {
             task.frustration_score = (task.frustration_score - delta).max(0.0);
             Ok(task.frustration_score)
         } else {
-            anyhow::bail!("Task not found: {}", task_id)
+            // Neo4j's `MATCH (t:Task {id})` finds no row: 0.0, not an error.
+            Ok(0.0)
         }
     }
 
@@ -13942,7 +14048,8 @@ impl AnalyticsStore for MockGraphStore {
         if let Some(task) = tasks.get(&task_id) {
             Ok(task.frustration_score)
         } else {
-            anyhow::bail!("Task not found: {}", task_id)
+            // Neo4j's `MATCH (t:Task {id})` finds no row: 0.0, not an error.
+            Ok(0.0)
         }
     }
 
@@ -15631,7 +15738,12 @@ impl AnalyticsStore for MockGraphStore {
         class: &str,
     ) -> anyhow::Result<Vec<crate::chat::provider::cognitive::store::ArmStats>> {
         use crate::chat::provider::cognitive::store::RoutingArmStore;
-        self.routing.arms_of_class(class).await
+        let mut arms = self.routing.arms_of_class(class).await?;
+        // Neo4j: `ORDER BY a.provider_id, a.model`.
+        arms.sort_by(|a, b| {
+            (&a.key.provider_id, &a.key.model).cmp(&(&b.key.provider_id, &b.key.model))
+        });
+        Ok(arms)
     }
 
     async fn observe_routing_arm(
@@ -16824,6 +16936,64 @@ impl ChatStore for MockGraphStore {
         Ok(())
     }
 
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        // One critical section for both: the record never exists without its provenance.
+        let mut store = self.chat_events.write().await;
+        let mut provenance = self.chat_event_provenance.write().await;
+        provenance.insert(
+            (session_id, event.record.id),
+            crate::chat::provenance::StoredProvenance {
+                provenance: event.provenance,
+                visible_text: event.visible_text,
+            },
+        );
+        store.entry(session_id).or_default().push(event.record);
+        Ok(())
+    }
+
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{decode_stored_provenance, RawProp};
+        // Proof of the line: the provenance is read only through exactly one stored line
+        // of the pair (same lock order as the write: events, then provenance).
+        let events = self.chat_events.read().await;
+        let lines: Vec<&ChatEventRecord> = events
+            .get(&session_id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.id == event_id)
+            .collect();
+        let line = match lines.as_slice() {
+            [] => return Ok(None),
+            [line] => *line,
+            _ => anyhow::bail!(
+                "{} lines carry the event id {event_id} in session {session_id}: ambiguous, refused",
+                lines.len()
+            ),
+        };
+        let stored = self
+            .chat_event_provenance
+            .read()
+            .await
+            .get(&(session_id, event_id))
+            .cloned();
+        match stored {
+            None => decode_stored_provenance(&line.event_type, RawProp::Absent, RawProp::Absent),
+            Some(p) => decode_stored_provenance(
+                &line.event_type,
+                RawProp::Text(p.provenance.actor.to_string()),
+                RawProp::Text(p.visible_text),
+            ),
+        }
+    }
+
     async fn get_chat_events(
         &self,
         session_id: Uuid,
@@ -16923,7 +17093,13 @@ impl ChatStore for MockGraphStore {
     }
 
     async fn delete_chat_events(&self, session_id: Uuid) -> Result<()> {
-        self.chat_events.write().await.remove(&session_id);
+        // The provenance goes with its lines (same lock order as the write).
+        let mut events = self.chat_events.write().await;
+        events.remove(&session_id);
+        self.chat_event_provenance
+            .write()
+            .await
+            .retain(|(session, _), _| *session != session_id);
         Ok(())
     }
 
@@ -17070,6 +17246,10 @@ impl AuthStore for MockGraphStore {
     async fn upsert_user(&self, user: &UserNode) -> Result<UserNode> {
         use crate::neo4j::models::AuthProvider;
 
+        // As the Neo4j adapter: an OIDC user has no MERGE key without it.
+        if user.auth_provider == AuthProvider::Oidc && user.external_id.is_none() {
+            anyhow::bail!("OIDC user must have external_id");
+        }
         let mut users = self.users.write().await;
 
         // Find existing user based on auth provider strategy
@@ -17179,7 +17359,10 @@ impl AuthStore for MockGraphStore {
     }
 
     async fn list_users(&self) -> Result<Vec<UserNode>> {
-        Ok(self.users.read().await.values().cloned().collect())
+        let mut users: Vec<UserNode> = self.users.read().await.values().cloned().collect();
+        // ORDER BY u.created_at DESC, u.id DESC, as the Cypher.
+        users.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        Ok(users)
     }
 
     // Refresh Tokens
@@ -17244,11 +17427,13 @@ impl AuthStore for MockGraphStore {
                 return Ok(None);
             };
             let was_valid = !token.revoked && token.expires_at > chrono::Utc::now();
+            // The state observed BEFORE the revoke, as the Neo4j statement returns it.
+            let observed = token.clone();
             token.revoked = true;
             if !was_valid {
                 return Ok(None);
             }
-            token.clone()
+            observed
         };
 
         let user = self.users.read().await.get(&consumed.user_id).cloned();
@@ -17312,11 +17497,15 @@ impl AuthStore for MockGraphStore {
         user_id: Uuid,
     ) -> Result<Vec<crate::neo4j::models::McpTokenNode>> {
         let tokens = self.mcp_tokens.read().await;
-        Ok(tokens
+        let mut tokens: Vec<_> = tokens
             .values()
             .filter(|t| t.user_id == user_id)
             .cloned()
-            .collect())
+            .collect();
+        // ORDER BY mt.created_at DESC, as the Cypher (its tie-break on `mt.id`, a
+        // property never written, is undefined: `jti` here, as the obrain adapter).
+        tokens.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.jti.cmp(&a.jti)));
+        Ok(tokens)
     }
 
     async fn purge_mcp_tokens(&self, user_id: Uuid) -> Result<u64> {

@@ -137,7 +137,10 @@ diagrams:
     status: verified
     file: docs/diagrams/po-chat-agent-runtime.mmd
     covers:
-      - "backend:src/chat/{agent_runtime,agent_hooks,cancel_relay,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence}.rs"
+      # Arbitrage (H01, provenance) : provenance.rs decide l'auteur d'une parole directe et
+      # le contrat de la ligne attribuee ; son ecriture se fait dans emit_one du runtime
+      # d'agent, seul bras qui la porte. Il rejoint donc ce dessin, pas po-chat-manager.
+      - "backend:src/chat/{agent_runtime,agent_hooks,cancel_relay,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
       - "backend:src/chat/provider/{transcripts,hooks}.rs"
       - "backend:src/api/team_handlers.rs"
       - "backend:src/chat/activation_registry.rs"
@@ -192,9 +195,10 @@ diagrams:
     status: verified
     file: docs/diagrams/po-chat-transport.mmd
     covers:
-      - "backend:src/api/{ws_chat_handler,refs_ws_tests,keepalive_ws_tests}.rs"
+      - "backend:src/api/{ws_chat_handler,refs_ws_tests,journal_ws_tests,keepalive_ws_tests}.rs"
       - "backend:src/chat/wire_contract.rs"
       - "backend:src/events/transport.rs"
+      - "backend:src/events/chat_transport.rs"
   - name: po-p2p-transport
     owner: theotime
     status: planned
@@ -467,6 +471,25 @@ diagrams:
     covers:
       - "backend:src/fd_guard.rs"
       - "backend:src/api/ws_liveness.rs"
+  - name: po-this-mount
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-this-mount.mmd
+    # Proprietaire unique : le montage This et tout ce qui vit dans son sous-arbre. Ne couvre
+    # volontairement PAS src/api/routes.rs (deja revendique par po-api) : la couture dans
+    # create_router_with_gate est citee dans les SOURCES LUES du diagramme.
+    # Lot T02 1 (#1362) : le descripteur effectif de task et la lecture gardee.
+    # Lot T02 5a (#1392) : la PREMIERE route metier du sous-arbre, route_projet.rs
+    # (`GET /_framework/projects/{project_id}/tasks`, contrat D1), montee par `merge` apres le
+    # build de This. Le glob revendique le repertoire : une ligne par nouveau fichier ferait
+    # courir le plafond d'orphelins apres chaque PR, alors que le sujet est le meme (le montage).
+    # Lot T02 5b : catalogue.rs (projection du descripteur de plan, GET /_framework/catalogue/plan)
+    # et auth_sous_arbre.rs (les deux couches D1, partagees par les deux routes) tombent sous le
+    # meme glob. Le diagramme les documente — et dit qu'aucune de leurs preuves n'est executee.
+    covers:
+      - "backend:src/api/this_mount.rs"
+      - "backend:src/api/this_mount/**"
+      - "backend:src/api/this_task_descripteur.rs"
   - name: po-supervision
     owner: theotime
     status: verified
@@ -498,10 +521,15 @@ diagrams:
     # ce qui porte le pool d'un domaine. Les fichiers de src/neo4j/ restent
     # couverts par leurs entrees existantes ; ces deux-la sont neufs.
     covers:
-      - "backend:src/storage.rs"
+      - "backend:src/storage/**"
       - "backend:src/neo4j/trajectory.rs"
       - "backend:docs/storage/**"
       - "backend:src/neo4j/graph_sampler.rs"
+      - "backend:src/obrain/**"
+      # Les entrees Bolt des tests du migrateur : fabriquees cote adaptateur (frontiere
+      # de stockage, `xtask storage-boundary`), elles n'existent que pour la copie
+      # Neo4j -> obrain que ce diagramme porte. Aucune autre entree ne les revendique.
+      - "backend:src/neo4j/bolt_fixtures.rs"
       # Lecture des entiers non signes (compte, taille, duree) depuis le graphe : un
       # negatif est 0 ou None, jamais un geant. Transverse a tous les lecteurs src/neo4j/.
       - "backend:src/neo4j/unsigned.rs"

@@ -140,6 +140,38 @@ impl FeatureGraphProposal {
     }
 }
 
+/// Is `e` a refusal BY NAME of the storage backend (obrain's [`NonPorte`], anywhere in
+/// its chain)? Such a refusal is permanent for this build — retrying, or counting it
+/// as a per-file error and going on, would only hide it. Always `false` without the
+/// `obrain-backend` feature, so the Neo4j semantics are unchanged.
+///
+/// [`NonPorte`]: crate::obrain::NonPorte
+fn est_un_refus_du_backend(e: &anyhow::Error) -> bool {
+    #[cfg(feature = "obrain-backend")]
+    {
+        e.chain().any(|c| c.is::<crate::obrain::NonPorte>())
+    }
+    #[cfg(not(feature = "obrain-backend"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// The stale cleanup failed. A refusal by name (on obrain: a project that contains a
+/// quarantined path, which blocks the cleanup of the WHOLE project until the base is
+/// repaired) is an ERROR, not a passing warning; anything else stays a warning, as it
+/// always was.
+fn journaliser_echec_du_nettoyage(e: &anyhow::Error) {
+    if est_un_refus_du_backend(e) {
+        tracing::error!(
+            "stale-file cleanup refused by the storage backend, nothing deleted: {e:#}"
+        );
+    } else {
+        tracing::warn!("Failed to clean up stale files: {}", e);
+    }
+}
+
 /// Main orchestrator for coordinating AI agents
 pub struct Orchestrator {
     state: AppState,
@@ -164,6 +196,9 @@ pub struct Orchestrator {
     /// LRU cache for parsed AST results, avoiding re-parsing unchanged files
     /// across consecutive syncs.
     ast_cache: tokio::sync::Mutex<crate::parser::ast_cache::AstCache>,
+    // A file sync and a directory sync can touch the same stored File. Keep
+    // their staging and publication ordered within this orchestrator.
+    code_sync: tokio::sync::Mutex<()>,
     /// The stored form of each project's paths, one graph round trip per
     /// project and TTL (see `file_uid::PathPolicyCache`), invalidated when a
     /// project is updated.
@@ -380,6 +415,7 @@ impl Orchestrator {
             event_emitter: None,
             embedding_provider: embedding_provider.clone(),
             ast_cache: tokio::sync::Mutex::new(crate::parser::ast_cache::AstCache::new()),
+            code_sync: tokio::sync::Mutex::new(()),
             path_policies: crate::neo4j::file_uid::PathPolicyCache::new(),
         })
     }
@@ -483,6 +519,7 @@ impl Orchestrator {
             event_emitter: Some(emitter),
             embedding_provider: embedding_provider.clone(),
             ast_cache: tokio::sync::Mutex::new(crate::parser::ast_cache::AstCache::new()),
+            code_sync: tokio::sync::Mutex::new(()),
             path_policies: crate::neo4j::file_uid::PathPolicyCache::new(),
         })
     }
@@ -588,6 +625,7 @@ impl Orchestrator {
             event_emitter: Some(emitter),
             embedding_provider: embedding_provider.clone(),
             ast_cache: tokio::sync::Mutex::new(crate::parser::ast_cache::AstCache::new()),
+            code_sync: tokio::sync::Mutex::new(()),
             path_policies: crate::neo4j::file_uid::PathPolicyCache::new(),
         })
     }
@@ -1743,6 +1781,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         project_slug: Option<&str>,
         force: bool,
     ) -> Result<SyncResult> {
+        let _sync = self.code_sync.lock().await;
         let project_slug = project_slug.map(|s| s.to_string());
         let mut result = SyncResult::default();
 
@@ -1855,18 +1894,10 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 ..Default::default()
             },
         );
-        match self
-            .store_parsed_files_batch(&parsed_files, project_id, &mut import_ctx)
+        let file_nodes = self
+            .stage_parsed_files_batch(&parsed_files, project_id, &mut import_ctx)
             .await
-        {
-            Ok(stored) => {
-                result.files_synced = stored;
-            }
-            Err(e) => {
-                tracing::error!("Batch store failed: {}", e);
-                result.errors = parse_count;
-            }
-        }
+            .context("synchronisation arrêtée avant l'indexation : écriture du graphe de code")?;
 
         // ── Index in MeiliSearch ───────────────────────────────────
         if let (Some(pid), Some(slug)) = (project_id, project_slug.as_deref()) {
@@ -1880,9 +1911,11 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             );
             for (indexed, parsed) in parsed_files.iter().enumerate() {
                 let doc = CodeParser::to_code_document(parsed, &pid.to_string(), slug);
-                if let Err(e) = self.state.meili.index_code(&doc).await {
-                    tracing::warn!("Failed to index {} in Meilisearch: {}", parsed.path, e);
-                }
+                self.state
+                    .meili
+                    .index_code(&doc)
+                    .await
+                    .with_context(|| format!("indexation du fichier {}", parsed.path))?;
                 // Throttled by the reporter: this is the only place where a
                 // real per-file path is available, so it is what feeds a
                 // client's "current file" display.
@@ -1896,6 +1929,14 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                     Some(parsed.path.as_str()),
                 );
             }
+        }
+
+        if !file_nodes.is_empty() {
+            self.state.neo4j.batch_upsert_files(&file_nodes).await?;
+        }
+        result.files_synced = file_nodes.len();
+        for parsed in &parsed_files {
+            self.spawn_file_embeddings(parsed);
         }
 
         // ── Verify notes (best-effort) ─────────────────────────────
@@ -1960,9 +2001,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to clean up stale files: {}", e);
-                }
+                Err(e) => journaliser_echec_du_nettoyage(&e),
             }
         }
 
@@ -2018,6 +2057,20 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .await
     }
 
+    /// Serialize graph and search deletion with both code ingestion paths.
+    pub(super) async fn delete_indexed_file(&self, path: &str, orphan: bool) -> Result<()> {
+        let _sync = self.code_sync.lock().await;
+        let graph = self.state.neo4j.delete_file(path).await;
+        // Orphan cleanup also attempts the search deletion if the graph fails.
+        if graph.is_err() && !orphan {
+            return graph;
+        }
+        if let Err(error) = self.state.meili.delete_code(path).await {
+            tracing::warn!(%path, %error, "Failed to remove deleted file from the search index");
+        }
+        graph
+    }
+
     /// Sync a single file with force option (skip hash check when force=true)
     pub async fn sync_file_for_project_with_options(
         &self,
@@ -2026,6 +2079,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         project_slug: Option<&str>,
         force: bool,
     ) -> Result<bool> {
+        let _sync = self.code_sync.lock().await;
         let content = tokio::fs::read_to_string(path)
             .await
             .context("Failed to read file")?;
@@ -2065,9 +2119,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             parser.parse_file(norm_path, &content)?
         };
 
-        // Store in Neo4j with project association
-        self.store_parsed_file_for_project(&parsed, project_id)
-            .await?;
+        let file_node = self.stage_parsed_file(&parsed, project_id).await?;
 
         // Index in Meilisearch only if project context is available
         if let (Some(pid), Some(slug)) = (project_id, project_slug) {
@@ -2078,6 +2130,9 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         // Verify notes attached to this file
         self.verify_notes_for_file(&path_str, &parsed, &content)
             .await?;
+
+        self.state.neo4j.upsert_file(&file_node).await?;
+        self.spawn_file_embeddings(&parsed);
 
         // One ingestion event per changed file: a commit-triggered resync or a
         // watcher save is the orchestrator working too, at the finest grain a
@@ -2383,31 +2438,28 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         Ok(())
     }
 
-    /// Store a parsed file in Neo4j with project association
+    #[cfg(test)]
     async fn store_parsed_file_for_project(
         &self,
         parsed: &ParsedFile,
         project_id: Option<Uuid>,
     ) -> Result<()> {
-        self.store_parsed_file_for_project_with_ctx(parsed, project_id, None)
-            .await
+        let file_node = self.stage_parsed_file(parsed, project_id).await?;
+        self.state.neo4j.upsert_file(&file_node).await
     }
 
-    /// Store a parsed file in Neo4j with optional ImportResolutionContext.
-    ///
-    /// When ctx is provided, uses SuffixIndex for O(1) import resolution
-    /// instead of filesystem lookups.
-    async fn store_parsed_file_for_project_with_ctx(
+    /// Keep the File and its project membership available to graph writes.
+    /// An empty hash marks unfinished work, including a forced sync of the
+    /// same content. The caller publishes the real hash after indexing.
+    async fn stage_parsed_file(
         &self,
         parsed: &ParsedFile,
         project_id: Option<Uuid>,
-        mut ctx: Option<&mut crate::resolver::ImportResolutionContext>,
-    ) -> Result<()> {
-        // Store file node (path already normalized in sync_file_for_project)
-        let file_node = FileNode {
+    ) -> Result<FileNode> {
+        let mut file_node = FileNode {
             path: normalize_path(&parsed.path),
             language: parsed.language.clone(),
-            hash: parsed.hash.clone(),
+            hash: String::new(),
             last_parsed: chrono::Utc::now(),
             project_id,
         };
@@ -2465,15 +2517,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         let mut symbol_rels: Vec<(String, String, Option<Uuid>)> = Vec::new();
         for import in &parsed.imports {
             // Resolve imports to file paths (language-aware)
-            let resolved_files = match ctx {
-                Some(ref mut c) => self.resolve_imports_for_language_with_ctx(
-                    import,
-                    &parsed.path,
-                    &parsed.language,
-                    Some(&mut *c),
-                ),
-                None => self.resolve_imports_for_language(import, &parsed.path, &parsed.language),
-            };
+            let resolved_files =
+                self.resolve_imports_for_language(import, &parsed.path, &parsed.language);
             for target_file in &resolved_files {
                 import_rels.push((
                     parsed.path.clone(),
@@ -2499,12 +2544,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .await?;
 
         // Score confidence for each function call before persisting
-        let scored_calls = Self::score_function_calls(
-            &parsed.function_calls,
-            parsed,
-            &import_rels,
-            ctx.as_deref(),
-        );
+        let scored_calls =
+            Self::score_function_calls(&parsed.function_calls, parsed, &import_rels, None);
 
         // Batch create CALLS relationships (scoped to project to prevent cross-project pollution)
         self.state
@@ -2551,27 +2592,29 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 .await?;
         }
 
-        // Embed file and functions (best-effort, non-blocking)
-        if self.embedding_provider.is_some() {
-            let provider = self.embedding_provider.clone().unwrap();
+        file_node.hash.clone_from(&parsed.hash);
+        Ok(file_node)
+    }
+
+    fn spawn_file_embeddings(&self, parsed: &ParsedFile) {
+        if let Some(provider) = self.embedding_provider.clone() {
             let neo4j = self.state.neo4j.clone();
-            let parsed_clone = parsed.clone();
+            let parsed = parsed.clone();
             let file_path = normalize_path(&parsed.path);
             tokio::spawn(async move {
                 if let Err(e) =
-                    Self::embed_parsed_file(&provider, &neo4j, &parsed_clone, &file_path).await
+                    Self::embed_parsed_file(&provider, &neo4j, &parsed, &file_path).await
                 {
                     tracing::warn!(file = %file_path, error = %e, "Failed to embed file (best-effort)");
                 }
             });
         }
-
-        Ok(())
     }
 
-    /// Store multiple parsed files in Neo4j using batch operations.
+    /// Stage multiple parsed files in the graph. Return their File nodes with
+    /// complete hashes for the caller to publish after indexing.
     ///
-    /// Instead of calling `store_parsed_file_for_project_with_ctx` per file
+    /// Instead of calling `stage_parsed_file` per file
     /// (which issues ~10 Neo4j queries each), this method accumulates all
     /// entities across files and issues ~10 batch queries total:
     ///
@@ -2587,25 +2630,25 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     /// 10. batch_create_call_relationships (per-file scoring, batched write)
     ///
     /// This reduces Neo4j round-trips from O(files × 10) to O(10).
-    async fn store_parsed_files_batch(
+    async fn stage_parsed_files_batch(
         &self,
         parsed_files: &[ParsedFile],
         project_id: Option<Uuid>,
         ctx: &mut crate::resolver::ImportResolutionContext,
-    ) -> Result<usize> {
+    ) -> Result<Vec<FileNode>> {
         if parsed_files.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
         let store_start = std::time::Instant::now();
 
         // ── 1. Accumulate file nodes ──────────────────────────────────
-        let file_nodes: Vec<FileNode> = parsed_files
+        let mut file_nodes: Vec<FileNode> = parsed_files
             .iter()
             .map(|p| FileNode {
                 path: normalize_path(&p.path),
                 language: p.language.clone(),
-                hash: p.hash.clone(),
+                hash: String::new(),
                 last_parsed: chrono::Utc::now(),
                 project_id,
             })
@@ -2742,25 +2785,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 .await?;
         }
 
-        // ── 5. Embeddings (best-effort, non-blocking) ─────────────────
-        if self.embedding_provider.is_some() {
-            for parsed in parsed_files {
-                let provider = self.embedding_provider.clone().unwrap();
-                let neo4j = self.state.neo4j.clone();
-                let parsed_clone = parsed.clone();
-                let file_path = normalize_path(&parsed.path);
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        Self::embed_parsed_file(&provider, &neo4j, &parsed_clone, &file_path).await
-                    {
-                        tracing::warn!(
-                            file = %file_path,
-                            error = %e,
-                            "Failed to embed file (best-effort)"
-                        );
-                    }
-                });
-            }
+        for (file_node, parsed) in file_nodes.iter_mut().zip(parsed_files) {
+            file_node.hash.clone_from(&parsed.hash);
         }
 
         let elapsed = store_start.elapsed();
@@ -2774,7 +2800,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             elapsed,
         );
 
-        Ok(parsed_files.len())
+        Ok(file_nodes)
     }
 
     /// Build a summary text for embedding a file.
@@ -4703,10 +4729,13 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     ///
     /// Cleanup order:
     /// 1. Lookup project (get name + slug before deletion)
-    /// 2. MeiliSearch: delete code documents (best-effort)
-    /// 3. Neo4j: archive notes/decisions, cascade delete structural entities
+    /// 2. Graph: archive notes/decisions, cascade delete structural entities
+    /// 3. Search: delete code documents (best-effort), only once the graph
+    ///    deletion SUCCEEDED — a refused or failed deletion leaves the project,
+    ///    and it must keep its code index (the obrain graph refuses the cascade).
     /// 4. Emit CrudEvent with slug in payload
     pub async fn delete_project(&self, id: Uuid) -> Result<()> {
+        let _sync = self.code_sync.lock().await;
         // Lookup project before deleting — we need the name and slug
         let project = self
             .neo4j()
@@ -4714,7 +4743,10 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .await?
             .ok_or_else(|| anyhow::anyhow!("Project {} not found", id))?;
 
-        // MeiliSearch cleanup — best-effort, don't block deletion on failure
+        // Graph cascade delete (archives notes/decisions, deletes everything else)
+        self.neo4j().delete_project(id, &project.name).await?;
+
+        // Search cleanup — best-effort, the project is already gone
         if let Err(e) = self.meili().delete_code_for_project(&project.slug).await {
             tracing::warn!(
                 "Failed to delete MeiliSearch code documents for project '{}': {}",
@@ -4722,9 +4754,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 e
             );
         }
-
-        // Neo4j cascade delete (archives notes/decisions, deletes everything else)
-        self.neo4j().delete_project(id, &project.name).await?;
 
         // Emit event with slug in payload for subscribers (watcher bridge, etc.)
         let mut payload = serde_json::Map::new();
@@ -4738,6 +4767,16 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .with_payload(serde_json::Value::Object(payload)),
         );
         Ok(())
+    }
+
+    /// Remove the graph and search data for code ingestion in one writer scope.
+    pub async fn cleanup_sync_data(&self) -> Result<i64> {
+        let _sync = self.code_sync.lock().await;
+        let deleted = self.neo4j().cleanup_sync_data().await?;
+        if let Err(error) = self.meili().delete_all_code().await {
+            tracing::warn!(%error, "Failed to clean Meilisearch code index");
+        }
+        Ok(deleted)
     }
 
     // --- Plans (link/unlink only — CRUD is in PlanManager) ---
@@ -5959,6 +5998,58 @@ pub struct SyncResult {
 
 #[cfg(test)]
 mod tests {
+
+    /// A stale cleanup refused BY NAME by the backend (obrain: a quarantined path the
+    /// project contains blocks the cleanup of the whole project) is logged as an ERROR;
+    /// any other failure stays the warning it always was.
+    #[cfg(feature = "obrain-backend")]
+    #[test]
+    fn a_cleanup_refused_by_name_is_logged_as_an_error() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let refus = anyhow::Error::new(crate::obrain::NonPorte(
+                "CodeStore::delete_stale_files (quarantaine)",
+            ))
+            .context("un chemin en quarantaine");
+            journaliser_echec_du_nettoyage(&refus);
+            journaliser_echec_du_nettoyage(&anyhow::anyhow!("panne passagère"));
+        });
+        let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let ligne = |motif: &str| {
+            logs.lines()
+                .find(|l| l.contains(motif))
+                .unwrap_or_else(|| panic!("no log line with {motif}: {logs}"))
+                .to_string()
+        };
+        assert!(
+            ligne("delete_stale_files (quarantaine)").contains("ERROR"),
+            "{logs}"
+        );
+        assert!(ligne("panne passagère").contains("WARN"), "{logs}");
+    }
     use super::*;
     use crate::events::{CrudAction, EntityType as EventEntityType, EventBus, HybridEmitter};
     #[allow(unused_imports)]
@@ -9510,6 +9601,141 @@ mod tests {
         assert_eq!(paths.len(), 2, "one node per file: {paths:?}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn unchanged_file_retries_after_its_first_symbol_write_failed() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("reprise.rs");
+        std::fs::write(&file, "pub fn temoin_reprise() {}\n").unwrap();
+        let path = file.to_str().unwrap();
+
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-symboles");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+        graph
+            .fail_next_function_upsert
+            .store(true, Ordering::SeqCst);
+
+        let error = orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("première écriture de Function interrompue"));
+        assert!(graph.functions.read().await.is_empty());
+        assert!(
+            search.code_documents.read().await.is_empty(),
+            "la génération incomplète ne doit pas être publiée dans la recherche"
+        );
+
+        // Diagnostic du rouge actuel, sans imposer de garder le File après le refus.
+        let hash = graph.files.read().await.get(path).map(|f| f.hash.clone());
+        let retried = orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert!(
+            retried,
+            "le fichier inchangé doit être reparsé après la panne du symbole (hash resté : {hash:?})"
+        );
+        let functions = graph.functions.read().await;
+        assert_eq!(functions.len(), 1);
+        assert!(functions.values().any(|f| f.name == "temoin_reprise"));
+        let documents = search.code_documents.read().await;
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].path, path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn directory_retries_without_indexing_after_call_graph_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("app.rs"),
+            "pub fn cible() {}\npub fn appelant() { cible(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("util.rs"), "pub fn autre() {}\n").unwrap();
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-appels");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+        graph
+            .fail_next_call_batch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = orch
+            .sync_directory_for_project(&root, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("écriture de CALLS interrompue"));
+        assert_eq!(graph.functions.read().await.len(), 3);
+        assert!(graph.files.read().await.values().all(|f| f.hash.is_empty()));
+        assert!(search.code_documents.read().await.is_empty());
+
+        let result = orch
+            .sync_directory_for_project(&root, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert_eq!(result.files_synced, 2);
+        assert_eq!(result.files_skipped, 0);
+        assert_eq!(search.code_documents.read().await.len(), 2);
+        assert!(graph
+            .files
+            .read()
+            .await
+            .values()
+            .all(|f| f.hash.len() == 64));
+
+        let result = orch
+            .sync_directory_for_project(&root, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert_eq!(result.files_synced, 0);
+        assert_eq!(result.files_skipped, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_content_forced_sync_can_retry_failed_search_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("recherche.rs");
+        std::fs::write(&file, "pub fn temoin_index() {}\n").unwrap();
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-indexation");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+
+        assert!(orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap());
+        search
+            .fail_next_code_index
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = orch
+            .sync_file_for_project_with_options(&file, Some(project.id), Some(&project.slug), true)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("indexation du code interrompue"));
+        assert!(graph.files.read().await.values().all(|f| f.hash.is_empty()));
+
+        assert!(orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap());
+        assert_eq!(search.code_documents.read().await.len(), 1);
+        assert!(!orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap());
+    }
+
     /// A relative path is anchored on the working directory, then cleaned.
     #[test]
     fn normalize_path_anchors_a_relative_path_on_the_working_directory() {
@@ -10021,10 +10247,10 @@ mod tests {
         ctx.populate_symbols(&parsed_files);
 
         let stored = orch
-            .store_parsed_files_batch(&parsed_files, None, &mut ctx)
+            .stage_parsed_files_batch(&parsed_files, None, &mut ctx)
             .await
             .unwrap();
-        assert_eq!(stored, 2);
+        assert_eq!(stored.len(), 2);
 
         // Both files should exist
         let file_a: Option<FileNode> = mock.get_file("/tmp/batch_a.rs").await.unwrap();
@@ -10054,10 +10280,10 @@ mod tests {
         let mut ctx = crate::resolver::ImportResolutionContext::new(&all_paths);
 
         let stored = orch
-            .store_parsed_files_batch(&[], None, &mut ctx)
+            .stage_parsed_files_batch(&[], None, &mut ctx)
             .await
             .unwrap();
-        assert_eq!(stored, 0);
+        assert!(stored.is_empty());
     }
 
     #[tokio::test]

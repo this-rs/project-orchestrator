@@ -4,9 +4,14 @@ use crate::neo4j::traits::*;
 
 pub(crate) mod agent_execution;
 mod alert;
-mod analytics;
+// `pub(crate)`: the store contract names types of this module by path, and a backend outside
+// `neo4j/` (src/obrain/) has to be able to write those signatures.
+pub(crate) mod analytics;
 pub(crate) mod batch;
 pub mod beliefs;
+// Test-only Bolt inputs for the migrator's tests (adapter side of the storage boundary).
+#[cfg(all(test, feature = "obrain-backend"))]
+pub(crate) mod bolt_fixtures;
 mod chat;
 pub mod client;
 mod code;
@@ -35,12 +40,16 @@ pub mod models;
 mod neighborhood;
 mod note;
 pub mod path_migration;
-mod persona;
+// `pub(crate)`: the store contract names types of this module by path, and a backend outside
+// `neo4j/` (src/obrain/) has to be able to write those signatures.
+pub(crate) mod persona;
 pub mod plan;
 mod plan_run;
 mod profile;
 mod project;
-mod protocol;
+// `pub(crate)`: the store contract names types of this module by path, and a backend outside
+// `neo4j/` (src/obrain/) has to be able to write those signatures.
+pub(crate) mod protocol;
 pub(crate) mod reasoning;
 mod registry;
 mod release;
@@ -69,10 +78,10 @@ pub use document::{Document, DocumentChunk, DocumentChunkHit};
 pub use models::*;
 pub use segment::Neo4jSegmentStore;
 pub use traits::{
-    AnalyticsStore, AuthStore, ChatStore, CodeStore, CommitStore, DecisionStore, FeatureGraphStore,
-    FederationStore, GraphStore, NoteStore, PersonaStore, PlanRunStore, PlanStore, ProjectStore,
-    ProtocolRunStore, ProtocolStore, ReleaseStore, SharingStore, SkillStore, StoreCapabilities,
-    TriggerStore, WorkspaceStore,
+    AnalyticsStore, AuthStore, ChampTri, ChatStore, CodeStore, CommitStore, DecisionStore,
+    FeatureGraphStore, FederationStore, GraphStore, NoteStore, PersonaStore, PlanRunStore,
+    PlanStore, ProjectStore, ProtocolRunStore, ProtocolStore, ReleaseStore, SensTri, SharingStore,
+    SkillStore, StoreCapabilities, TriTaches, TriggerStore, WorkspaceStore,
 };
 
 // The in-memory store. Unit tests get it through `cfg(test)`; the integration

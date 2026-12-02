@@ -26,6 +26,8 @@ pub mod handlers;
 pub mod hook_handlers;
 pub mod ingress_handlers;
 #[cfg(test)]
+mod journal_ws_tests;
+#[cfg(test)]
 mod keepalive_ws_tests;
 #[cfg(test)]
 pub(crate) mod list_routes_tests;
@@ -39,6 +41,8 @@ pub mod persona_handlers;
 pub mod profile_handlers;
 pub mod project_handlers;
 pub mod protocol_handlers;
+#[cfg(test)]
+mod provenance_ingress_tests;
 pub mod provider_handlers;
 pub mod query;
 pub mod quota_handlers;
@@ -55,6 +59,10 @@ pub mod routing_handlers;
 pub mod sharing_handlers;
 pub mod skill_handlers;
 pub mod team_handlers;
+pub mod this_mount;
+/// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
+#[cfg(feature = "this-mount")]
+pub mod this_task_descripteur;
 pub mod trajectory_handlers;
 pub mod trigger_handlers;
 pub mod update_handlers;

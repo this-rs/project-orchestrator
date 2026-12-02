@@ -1382,6 +1382,10 @@ pub async fn send_session_message(
         )));
     }
     let claims = claims.map(|axum::Extension(c)| c);
+    // The author comes from the authenticated claims only (never the body nor the session
+    // owner), and the text is the one typed, BEFORE composition (refs, attachments).
+    let attribution =
+        crate::chat::provenance::TurnAttribution::from_ingress(claims.as_ref(), &body.content);
     let content = crate::refs::compose::compose_user_message(
         &state.orchestrator.neo4j_arc(),
         &body.content,
@@ -1396,7 +1400,7 @@ pub async fn send_session_message(
     super::ws_chat_handler::spawn_entity_extraction(&state, &sid, &body.content);
 
     match chat_manager
-        .route_user_message(&sid, &content, claims.as_ref())
+        .route_user_message_attributed(&sid, &content, claims.as_ref(), attribution)
         .await
     {
         Ok((route, turn_id)) => Ok(Json(
