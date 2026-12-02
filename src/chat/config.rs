@@ -227,7 +227,8 @@ pub struct ChatConfig {
     pub jwt_secret: Option<String>,
     /// Server port for PO_SERVER_URL derivation (always 127.0.0.1:{port}).
     pub server_port: u16,
-    /// Expiration duration for MCP session tokens in seconds (default: 24h = 86400s).
+    /// Expiration duration for MCP session tokens in seconds (default: 4h = 14400s;
+    /// a live session is renewed before that, see `auth::renewal` — #1398).
     pub session_token_expiry_secs: u64,
     /// The third-party MCP tools the operator declares READ-ONLY, by exact name
     /// (`mcp__<server>__<tool>`, no pattern): the only third-party MCP tools a permission
@@ -489,7 +490,7 @@ impl ChatConfig {
                 let secs = std::env::var("CHAT_SESSION_TOKEN_EXPIRY_SECS")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(86400); // 24 hours
+                    .unwrap_or(14400); // 4 hours — renewed before expiry (#1398)
                 if session_token_lifetime_is_worth_a_warning(secs) {
                     tracing::warn!(
                         session_token_expiry_secs = secs,
@@ -828,7 +829,7 @@ mod tests {
             auto_update_app: true,
             jwt_secret: None,
             server_port: 8080,
-            session_token_expiry_secs: 86400,
+            session_token_expiry_secs: 14400,
             read_only_mcp_tools: Vec::new(),
             lasting_rules_dir: None,
             native_turn_timeout_secs: None,

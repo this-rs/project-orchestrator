@@ -7377,6 +7377,40 @@ impl ChatManager {
             ) {
                 Ok((token, jti)) => {
                     crate::auth::agent_tokens::register(&jti, session_id);
+                    // The rendezvous for a long-lived session (#1398, lot 2):
+                    // write the token where the child can re-read it on a 401,
+                    // and keep it fresh with a loop that dies with the session.
+                    // The pieces are unit-tested separately (`auth::token_file`,
+                    // `auth::renewal`, `mcp::http_client`); the wiring here would
+                    // leak files and tasks into the real app dir under `cargo test`,
+                    // so it is off in the test build and runs on the real server.
+                    if !cfg!(test) {
+                        if let Some(sid) = session_id {
+                            let root = crate::auth::token_file::default_root();
+                            match crate::auth::token_file::write(&root, sid, &token) {
+                                Ok(path) => {
+                                    env.insert(
+                                        "PO_TOKEN_FILE".into(),
+                                        path.to_string_lossy().into_owned(),
+                                    );
+                                    crate::auth::renewal::spawn(
+                                        root,
+                                        sid.to_string(),
+                                        jti.clone(),
+                                        claims.clone(),
+                                        binding.clone(),
+                                        secret.clone(),
+                                        self.config.session_token_expiry_secs,
+                                    );
+                                }
+                                Err(e) => tracing::warn!(
+                                    session_id = %sid,
+                                    error = %e,
+                                    "failed to write the session token file — renewal unavailable"
+                                ),
+                            }
+                        }
+                    }
                     env.insert("PO_AUTH_TOKEN".into(), token);
                     tracing::debug!(
                         user = %claims.email,
