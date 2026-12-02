@@ -3203,6 +3203,22 @@ pub(crate) const CHILD_ENV_TOOLING: &[&str] = &[
 /// of variable names (e.g. `GH_TOKEN,AWS_PROFILE`).
 pub(crate) const CHILD_ENV_INHERIT_VAR: &str = "CHAT_CHILD_ENV_INHERIT";
 
+/// The person an `owner` field names, or nothing. THE one predicate for the question « does this
+/// session belong to somebody? »: a blank value is nobody, and so is the anonymous user of a
+/// server without authentication.
+///
+/// Why one place and not a filter per reader. `owner` is an `Option<String>` on the node but an
+/// EMPTY STRING on the wire to the graph (`neo4j::chat` wrote `unwrap_or_default()`), and the
+/// sessions written before the field existed carry it too. Measured 02/12/2026: 1 306 of 3 571
+/// sessions, 706 of them without a `spawned_by` — real conversations of a person — read as owned
+/// by nobody, and each reader decided twice what that meant: the worktree placement refused them
+/// (`chat::place_confirmation::person_in_front`), `answerable_by` opened their permission requests
+/// to every signed-in person. The readers now share this predicate; the graph no longer writes a
+/// blank (see `ChatSessionNode::owner`).
+pub(crate) fn named_person(owner: Option<String>) -> Option<String> {
+    crate::neo4j::models::named_person(owner.as_deref()).map(str::to_string)
+}
+
 /// The person behind these claims, as the owner of what they open (P11b): the `sub` of a
 /// person's session JWT, of their MCP token, or of an agent session token minted for them.
 /// `None` for the server's own service account, the anonymous user (no-auth mode, the
@@ -6817,21 +6833,71 @@ impl ChatManager {
         }
     }
 
+    /// The owner a session being opened belongs to (`ChatSessionNode::owner`, P11b), settled
+    /// before anything is opened.
+    ///
+    /// Three sources, in order of authority, and each one is consulted whenever the one before
+    /// it names nobody — NOT only when there are no claims at all:
+    ///
+    /// 1. the caller's own token ([`Self::session_owner`]);
+    /// 2. the thread this session continues ([`Self::relayed_owner`]: a conversation the router
+    ///    moved, or a thread relayed by hand — AUTO-L and the person's permission answers
+    ///    follow the conversation);
+    /// 3. the session that spawned it ([`Self::spawning_parent_owner`], P18b round 3 fix A: the
+    ///    child of a parent itself reopened without its claims belongs to the parent's person;
+    ///    only the owner is inherited, so the child's MCP access stays as restricted as before,
+    ///    H6).
+    ///
+    /// WHY THE CHAIN IS NOT GUARDED ON `user_claims.is_none()` ANY MORE. Measured 02/12/2026:
+    /// a caller whose token names no person — the server's own account, the anonymous user — is
+    /// `SpawnCaller::Human` (`chat::envelope::identify_caller`), so the session is spawned by
+    /// nothing, and [`Self::session_owner`] answers `None`. The old
+    /// `None if request.user_claims.is_none()` guard then skipped both fallbacks, which were the
+    /// only sources that could have named that session's person. The session was born ownerless,
+    /// `owner` is written at opening only, so it stayed so: `998eeb8f` could never delegate into
+    /// an ephemeral worktree again (403 `execution_place_no_person`), any signed-in person could
+    /// answer its permission requests ([`crate::neo4j::models::ChatSessionNode::answerable_by`]), and its lasting
+    /// rules and Auto list were silently dropped. 1 306 of 3 571 sessions carried no owner on
+    /// that day, 706 of them without a `spawned_by` — real conversations of a person.
+    async fn owner_for_opening(
+        &self,
+        request: &ChatRequest,
+        relay: Option<&super::relay::RelayedFrom>,
+    ) -> Result<Option<String>> {
+        if let Some(owner) = named_person(self.session_owner(request.user_claims.as_ref()).await?) {
+            return Ok(Some(owner));
+        }
+        if let Some(owner) = named_person(self.relayed_owner(relay).await) {
+            return Ok(Some(owner));
+        }
+        Ok(named_person(self.spawning_parent_owner(request).await))
+    }
+
     /// The owner of the session a relayed conversation leaves (`relay.from_session_id`), read
-    /// from its node. `None` without a relay, or when it cannot be read.
+    /// from its node. `None` without a relay, or when that node names nobody.
+    ///
+    /// A read that FAILS is not a node that names nobody: it is logged, and the caller's next
+    /// source is tried. `owner` is written at opening only, so a failure silently taken for
+    /// "no owner" would leave the session ownerless for good — the same reason
+    /// [`Self::session_owner`] refuses rather than degrade for an agent's token.
     async fn relayed_owner(&self, relay: Option<&super::relay::RelayedFrom>) -> Option<String> {
         let from = Uuid::parse_str(&relay?.from_session_id).ok()?;
-        self.graph
-            .get_chat_session(from)
-            .await
-            .ok()
-            .flatten()?
-            .owner
+        match self.graph.get_chat_session(from).await {
+            Ok(node) => node.and_then(|n| named_person(n.owner)),
+            Err(error) => {
+                warn!(
+                    session_id = %from,
+                    %error,
+                    "the session this one relays cannot be read: its owner is not inherited"
+                );
+                None
+            }
+        }
     }
 
     /// The owner of the session `request` names as its parent (`spawned_by.parent_session_id`),
-    /// read from the parent's node. `None` without a parent, or when it cannot be read: the
-    /// child is then left as it always was without claims (P18b round 3, fix A).
+    /// read from the parent's node. `None` without a parent, or when that node names nobody.
+    /// A read that fails is logged, as in [`Self::relayed_owner`].
     async fn spawning_parent_owner(&self, request: &ChatRequest) -> Option<String> {
         let parent = request
             .spawned_by
@@ -6839,12 +6905,101 @@ impl ChatManager {
             .and_then(parse_spawned_by)?
             .parent_session_id?;
         let parent = Uuid::parse_str(&parent).ok()?;
-        self.graph
-            .get_chat_session(parent)
-            .await
-            .ok()
-            .flatten()?
-            .owner
+        match self.graph.get_chat_session(parent).await {
+            Ok(node) => node.and_then(|n| named_person(n.owner)),
+            Err(error) => {
+                warn!(
+                    session_id = %parent,
+                    %error,
+                    "the session that spawns this one cannot be read: its owner is not inherited"
+                );
+                None
+            }
+        }
+    }
+
+    /// A session that belongs to NOBODY and that a PERSON speaks in becomes theirs.
+    ///
+    /// The repair of what `owner_for_opening` can no longer prevent: a session is born ownerless
+    /// whenever its opener's token named no person, and `owner` is never rewritten afterwards.
+    /// 706 such conversations on 02/12/2026 — none of them able to delegate into a worktree ever
+    /// again, and any signed-in person able to answer their permission requests.
+    ///
+    /// An act of a person, never a guess and never a repair made up by the server:
+    ///
+    /// - the caller's own token must be a person's own
+    ///   ([`crate::auth::jwt::Claims::may_keep_lasting_approvals`], the very predicate that lets one confirm
+    ///   « exécute dans X »): an agent's session token, a long-lived MCP token, the server's
+    ///   account, the anonymous user and no claims at all adopt nothing;
+    /// - the session must exist and name nobody;
+    /// - a session that already belongs to someone is left alone: this never takes a session
+    ///   away from its owner, it only fills a hole.
+    ///
+    /// Called when a person resumes a session that is not live (a session that never leaves the
+    /// live table keeps its hole until its next resume). A failed write is logged, never fatal:
+    /// it must not cost the person their message. Returns whether it adopted.
+    pub async fn adopt_ownerless_session(
+        &self,
+        session_id: &str,
+        claims: Option<&crate::auth::jwt::Claims>,
+    ) -> bool {
+        let Some(person) = claims
+            .filter(|c| c.may_keep_lasting_approvals())
+            .map(|c| c.sub.clone())
+        else {
+            return false;
+        };
+        let Ok(uuid) = Uuid::parse_str(session_id) else {
+            return false;
+        };
+        let node = match self.graph.get_chat_session(uuid).await {
+            Ok(Some(node)) => node,
+            // An unknown session: nothing to adopt (a write to a dead id would hide a bug).
+            Ok(None) => return false,
+            Err(error) => {
+                warn!(session_id = %session_id, %error, "cannot read this session: not adopted");
+                return false;
+            }
+        };
+        // A READ-ONLY mirror of a sub-agent another engine runs by itself (`chat::mirror`, P18c)
+        // has no process and takes no message: nobody speaks in it, so nobody adopts it.
+        if node
+            .mirror_of
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+        {
+            return false;
+        }
+        // Somebody's session is never taken away from them: the STORE decides, not a check here.
+        // The read above only says whether there is a session to adopt and whether it is a
+        // mirror; the write itself is conditional (`update_chat_session_owner`), which is what
+        // makes two readers that both saw « nobody » unable to both win.
+        let _ = &node;
+        // Conditional: the store writes only over a session that still names nobody, so two
+        // persons resuming the same conversation at once do not take it from each other — the
+        // loser is told, and its message is delivered to a session it does not own (review of
+        // #1406, 2).
+        match self.graph.update_chat_session_owner(uuid, &person).await {
+            Ok(true) => {
+                tracing::info!(
+                    session_id = %session_id,
+                    owner = %person,
+                    "a session that belonged to nobody now belongs to the person who resumed it"
+                );
+                true
+            }
+            Ok(false) => {
+                tracing::info!(
+                    session_id = %session_id,
+                    "this session already belongs to somebody, or is gone: not adopted"
+                );
+                false
+            }
+            Err(error) => {
+                warn!(session_id = %session_id, %error, "the session could not be adopted");
+                false
+            }
+        }
     }
 
     /// Whether the session `session_id` is recorded and was spawned by nothing (no
@@ -8154,21 +8309,7 @@ impl ChatManager {
         let request = routed.as_ref().unwrap_or(request);
         // Who the session belongs to, settled before anything is opened: a refusal (no owner
         // can be named for a delegated session) leaves nothing behind.
-        let owner = match self.session_owner(request.user_claims.as_ref()).await? {
-            // No claims at all, and a parent named: the child of a parent that was itself
-            // reopened without its owner's claims (the restart recovery keeps none) belongs
-            // to the parent's person, not to nobody (P18b round 3, fix A). Only the owner
-            // is inherited: no claims means no token is minted, so the child's MCP access
-            // stays exactly as restricted as before (H6).
-            // A conversation the router moved (no claims: nobody asked) stays its person's: the
-            // new session belongs to the owner of the one it continues, so their "models Auto
-            // may use" (AUTO-L) and their permission answers follow the conversation.
-            None if request.user_claims.is_none() => match self.relayed_owner(relay).await {
-                Some(owner) => Some(owner),
-                None => self.spawning_parent_owner(request).await,
-            },
-            owner => owner,
-        };
+        let owner = self.owner_for_opening(request, relay).await?;
         // Check max sessions: both engines' live sessions count.
         {
             if self.active_session_count().await >= self.config.max_sessions {
@@ -13847,6 +13988,18 @@ impl ChatManager {
         from: ResumeFrom,
         turn_id: Uuid,
     ) -> Result<()> {
+        // A session that belongs to nobody and that a PERSON speaks in becomes theirs: the only
+        // repair of an `owner` hole (`owner` is written at opening and never rewritten), and an
+        // act of that person, not a guess made by the server
+        // ([`Self::adopt_ownerless_session`]).
+        //
+        // HERE, and not in `resume_session_from`, because this is the one point every route
+        // shares: `route_user_message`, `route_queued_user_message` and the REST/WS message
+        // routes all reach a dormant session here (review of #1406, 3). It runs BEFORE the
+        // resume is validated, so a turn that delegates into a worktree right away already has
+        // its person; a resume that is then refused leaves the session with the person who
+        // asked for it, which is what they asked for.
+        self.adopt_ownerless_session(session_id, user_claims).await;
         let mut opened_on: Option<String> = None;
         let result = self
             .resume_session_on(
@@ -21983,7 +22136,8 @@ mod tests {
 
     /// The configuration of the manager tests: Claude Code on the HISTORICAL engine, which
     /// most of them exercise (the default is the agent engine since M2: `agent_manager`).
-    fn test_config() -> ChatConfig {
+    /// `pub(crate)` so the sibling test modules of this file share it instead of copying it.
+    pub(crate) fn test_config() -> ChatConfig {
         ChatConfig {
             provider_path: crate::chat::config::ProviderPath::Legacy,
             mcp_server_path: PathBuf::from("/usr/bin/mcp_server"),
@@ -43846,5 +44000,423 @@ mod granted_answer_clock_tests {
             matches!(second, Err(PermissionDeliveryError::Failed(_))),
             "the second claimed the request given back (its write fails too): {second:?}"
         );
+    }
+}
+
+/// The owner of a session being opened, and the repair of a session that has none.
+///
+/// Why these tests exist at all: `owner` is written at opening, never rewritten, and it decides
+/// what a conversation can DO — an ownerless session can never delegate into an ephemeral
+/// worktree (`execution_place_no_person`), any signed-in person may answer its permission
+/// requests, and its lasting rules and Auto list are skipped. Measured 02/12/2026: a Claude Code
+/// session (`998eeb8f`) spent a whole turn on a 403 before giving up, and 706 conversations were
+/// in the same state. Both halves are tested here: how an owner is found at opening (the chain),
+/// and how an existing hole is filled (the adoption).
+#[cfg(test)]
+mod owner_not_silent_tests {
+    use super::*;
+    use crate::auth::jwt::{AgentSessionBinding, Claims};
+    use crate::neo4j::mock::MockGraphStore;
+    use std::sync::Arc;
+
+    const SECRET: &str = "test-secret-key-minimum-32-chars!!";
+
+    fn manager() -> (Arc<MockGraphStore>, ChatManager) {
+        let mock = Arc::new(MockGraphStore::new());
+        let graph: Arc<dyn GraphStore> = mock.clone();
+        let state = crate::test_helpers::mock_app_state();
+        let m = ChatManager::new_without_memory(graph, state.meili, tests::test_config());
+        (mock, m)
+    }
+
+    fn human(sub: Uuid) -> Claims {
+        crate::auth::jwt::decode_jwt(
+            &crate::auth::jwt::encode_jwt(sub, "p@ffs.holdings", "P", SECRET, 60).unwrap(),
+            SECRET,
+        )
+        .unwrap()
+    }
+
+    fn agent_token_of(claims: &Claims, session_id: Uuid) -> Claims {
+        let binding = AgentSessionBinding {
+            session_id: session_id.to_string(),
+            ceiling: None,
+            tool_profile: None,
+            third_party: false,
+        };
+        let (token, _) =
+            crate::auth::jwt::generate_session_token(claims, Some(&binding), SECRET, 60).unwrap();
+        crate::auth::jwt::decode_jwt(&token, SECRET).unwrap()
+    }
+
+    fn node(owner: Option<&str>) -> crate::neo4j::models::ChatSessionNode {
+        crate::neo4j::models::ChatSessionNode {
+            owner: owner.map(str::to_string),
+            ..crate::test_helpers::test_chat_session(None)
+        }
+    }
+
+    fn relay_from(from: Uuid) -> super::super::relay::RelayedFrom {
+        super::super::relay::RelayedFrom {
+            relay: super::super::relay::Relay {
+                text: String::new(),
+                included: 0,
+                omitted: 0,
+            },
+            from_session_id: from.to_string(),
+            from_provider: "deepseek".into(),
+            moved_by: super::super::relay::MOVED_BY_AUTO.to_string(),
+            conversation_id: None,
+            segments: None,
+            next_turn: 0,
+        }
+    }
+
+    /// THE measured case. A caller whose token names no person (the server's own account) opens
+    /// a session continuing a person's thread: the old guard skipped the relay source and the
+    /// session was born without an owner. Red before: `None`.
+    #[tokio::test]
+    async fn a_thread_relayed_from_a_persons_session_belongs_to_that_person() {
+        let (mock, m) = manager();
+        let person = Uuid::new_v4();
+        let origin = node(Some(&person.to_string()));
+        mock.create_chat_session(&origin).await.unwrap();
+        let request = ChatRequest {
+            message: "relais du fil".into(),
+            cwd: "/tmp/test".into(),
+            user_claims: Some(Claims::service_account("router")),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.owner_for_opening(&request, Some(&relay_from(origin.id)))
+                .await
+                .unwrap(),
+            Some(person.to_string()),
+            "the thread it continues names its person"
+        );
+    }
+
+    /// The same caller, no relay but a parent: the second fallback, unchanged (P18b fix A).
+    #[tokio::test]
+    async fn a_child_of_a_persons_session_belongs_to_that_person() {
+        let (mock, m) = manager();
+        let person = Uuid::new_v4();
+        let parent = node(Some(&person.to_string()));
+        mock.create_chat_session(&parent).await.unwrap();
+        let request = ChatRequest {
+            message: "hello".into(),
+            cwd: "/tmp/test".into(),
+            user_claims: Some(Claims::service_account("runner")),
+            spawned_by: Some(format!(
+                r#"{{"type":"conversation","parent_session_id":"{}"}}"#,
+                parent.id
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.owner_for_opening(&request, None).await.unwrap(),
+            Some(person.to_string())
+        );
+    }
+
+    /// A relayed thread that names nobody does not stop the chain: the parent is still asked.
+    #[tokio::test]
+    async fn a_source_that_names_nobody_gives_way_to_the_next_one() {
+        let (mock, m) = manager();
+        let person = Uuid::new_v4();
+        let ownerless = node(None);
+        mock.create_chat_session(&ownerless).await.unwrap();
+        let parent = node(Some(&person.to_string()));
+        mock.create_chat_session(&parent).await.unwrap();
+        let request = ChatRequest {
+            message: "hello".into(),
+            cwd: "/tmp/test".into(),
+            user_claims: Some(Claims::service_account("router")),
+            spawned_by: Some(format!(
+                r#"{{"type":"conversation","parent_session_id":"{}"}}"#,
+                parent.id
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.owner_for_opening(&request, Some(&relay_from(ownerless.id)))
+                .await
+                .unwrap(),
+            Some(person.to_string())
+        );
+    }
+
+    /// A blank owner (what the graph used to write for « nobody ») and the anonymous user are not
+    /// inherited: a hole must stay a hole, or the placement guard would take a ghost for a person.
+    #[tokio::test]
+    async fn a_blank_or_anonymous_owner_is_not_a_person() {
+        let (mock, m) = manager();
+        for ghost in ["", "   ", &crate::auth::jwt::ANONYMOUS_USER_ID.to_string()] {
+            let origin = node(Some(ghost));
+            mock.create_chat_session(&origin).await.unwrap();
+            let request = ChatRequest {
+                message: "hello".into(),
+                cwd: "/tmp/test".into(),
+                user_claims: Some(Claims::service_account("runner")),
+                ..Default::default()
+            };
+            assert_eq!(
+                m.owner_for_opening(&request, Some(&relay_from(origin.id)))
+                    .await
+                    .unwrap(),
+                None,
+                "{ghost:?} is not a person"
+            );
+        }
+    }
+
+    /// A person's own token wins over both fallbacks, and is not consulted from a stored node at
+    /// all: the session belongs to whoever opened it.
+    #[tokio::test]
+    async fn the_callers_own_token_comes_first() {
+        let (mock, m) = manager();
+        let opener = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let origin = node(Some(&other.to_string()));
+        mock.create_chat_session(&origin).await.unwrap();
+        let request = ChatRequest {
+            message: "hello".into(),
+            cwd: "/tmp/test".into(),
+            user_claims: Some(human(opener)),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.owner_for_opening(&request, Some(&relay_from(origin.id)))
+                .await
+                .unwrap(),
+            Some(opener.to_string())
+        );
+    }
+
+    /// The repair. A session that names nobody, resumed by a person, becomes theirs.
+    #[tokio::test]
+    async fn a_person_resuming_an_ownerless_session_makes_it_theirs() {
+        let (mock, m) = manager();
+        let person = Uuid::new_v4();
+        let session = node(Some(""));
+        mock.create_chat_session(&session).await.unwrap();
+        assert!(
+            m.adopt_ownerless_session(&session.id.to_string(), Some(&human(person)))
+                .await,
+            "adopted"
+        );
+        let stored = mock.get_chat_session(session.id).await.unwrap().unwrap();
+        assert_eq!(stored.owner.as_deref(), Some(person.to_string().as_str()));
+    }
+
+    /// …and only a person's own token does it. An agent's session token, a long-lived MCP token,
+    /// the server's account, the anonymous user and no claims at all adopt nothing.
+    #[tokio::test]
+    async fn only_a_person_adopts() {
+        let (mock, m) = manager();
+        let session = node(None);
+        mock.create_chat_session(&session).await.unwrap();
+        let person = Uuid::new_v4();
+        let (mcp_token, _) = crate::auth::jwt::encode_mcp_token(
+            person,
+            "p@ffs.holdings",
+            "P",
+            "mcp:read mcp:write",
+            SECRET,
+            60,
+        )
+        .unwrap();
+        let callers = vec![
+            Some(agent_token_of(&human(person), session.id)),
+            Some(crate::auth::jwt::decode_jwt(&mcp_token, SECRET).unwrap()),
+            Some(Claims::service_account("runner")),
+            Some(Claims::anonymous()),
+            None,
+        ];
+        for claims in callers {
+            assert!(
+                !m.adopt_ownerless_session(&session.id.to_string(), claims.as_ref())
+                    .await,
+                "{claims:?} is not a person's own token"
+            );
+        }
+        let stored = mock.get_chat_session(session.id).await.unwrap().unwrap();
+        assert!(named_person(stored.owner).is_none(), "still nobody's");
+    }
+
+    /// A session that belongs to somebody is never taken away from them, and an unknown one is
+    /// not adopted either (a write to a dead id would only hide a bug).
+    #[tokio::test]
+    async fn a_session_that_belongs_to_someone_is_never_re_adopted() {
+        let (mock, m) = manager();
+        let owner = Uuid::new_v4();
+        let session = node(Some(&owner.to_string()));
+        mock.create_chat_session(&session).await.unwrap();
+        let intruder = Uuid::new_v4();
+        assert!(
+            !m.adopt_ownerless_session(&session.id.to_string(), Some(&human(intruder)))
+                .await
+        );
+        let stored = mock.get_chat_session(session.id).await.unwrap().unwrap();
+        assert_eq!(stored.owner.as_deref(), Some(owner.to_string().as_str()));
+        assert!(
+            !m.adopt_ownerless_session(&Uuid::new_v4().to_string(), Some(&human(intruder)))
+                .await
+        );
+    }
+
+    /// Review of #1406 (2): the read-then-write of the adoption is not atomic, so two persons
+    /// resuming the same ownerless conversation both read « nobody ». The write is conditional
+    /// and only one wins; the loser is told, and does not take a session that is no longer its.
+    #[tokio::test]
+    async fn two_persons_resuming_at_once_do_not_take_the_session_from_each_other() {
+        let (mock, m) = manager();
+        let session = node(None);
+        mock.create_chat_session(&session).await.unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let sid = session.id.to_string();
+        assert!(
+            m.adopt_ownerless_session(&sid, Some(&human(first))).await,
+            "the first one wins"
+        );
+        assert!(
+            !m.adopt_ownerless_session(&sid, Some(&human(second))).await,
+            "the second one finds somebody: it does not take it"
+        );
+        let stored = mock.get_chat_session(session.id).await.unwrap().unwrap();
+        assert_eq!(stored.owner.as_deref(), Some(first.to_string().as_str()));
+    }
+
+    /// A READ-ONLY mirror of a sub-agent has no process and takes no message: nobody speaks in
+    /// it, so nobody adopts it (review of #1406, 4: the adoption runs before the resume's own
+    /// refusals).
+    #[tokio::test]
+    async fn a_read_only_mirror_is_never_adopted() {
+        let (mock, m) = manager();
+        let session = crate::neo4j::models::ChatSessionNode {
+            mirror_of: Some(crate::chat::mirror::MIRROR_OF_CLAUDE_CODE.to_string()),
+            ..node(None)
+        };
+        mock.create_chat_session(&session).await.unwrap();
+        assert!(
+            !m.adopt_ownerless_session(&session.id.to_string(), Some(&human(Uuid::new_v4())))
+                .await
+        );
+        let stored = mock.get_chat_session(session.id).await.unwrap().unwrap();
+        assert!(named_person(stored.owner).is_none());
+    }
+
+    /// The STORE-level rule of the same finding: the write itself refuses to overwrite a session
+    /// that already names somebody, so two readers that both saw « nobody » cannot both win.
+    /// The manager's read-then-write would lose that race on its own (the mock keeps the write
+    /// unconditional here, which is exactly what this test refuses).
+    #[tokio::test]
+    async fn a_conditional_write_never_overwrites_somebody() {
+        let (mock, _m) = manager();
+        let owner = Uuid::new_v4();
+        let owned = node(Some(&owner.to_string()));
+        mock.create_chat_session(&owned).await.unwrap();
+        assert!(
+            !mock
+                .update_chat_session_owner(owned.id, &Uuid::new_v4().to_string())
+                .await
+                .unwrap(),
+            "the write refuses: the session belongs to somebody"
+        );
+        let stored = mock.get_chat_session(owned.id).await.unwrap().unwrap();
+        assert_eq!(stored.owner.as_deref(), Some(owner.to_string().as_str()));
+        // Nobody's session: the write wins, and says so.
+        let free = node(None);
+        mock.create_chat_session(&free).await.unwrap();
+        assert!(mock
+            .update_chat_session_owner(free.id, &owner.to_string())
+            .await
+            .unwrap());
+        // An unknown session: no row, so no write (a write to a dead id must not be reported).
+        assert!(!mock
+            .update_chat_session_owner(Uuid::new_v4(), &owner.to_string())
+            .await
+            .unwrap());
+    }
+
+    /// A source that cannot be READ is not a source that names nobody, and it does not sink the
+    /// chain: the failure is logged and the next source is tried. Here every read fails, so the
+    /// chain ends on « nobody » — but it walked all three sources to say so.
+    #[tokio::test]
+    async fn a_read_that_fails_names_nobody_and_does_not_sink_the_chain() {
+        let (mock, m) = manager();
+        let person = Uuid::new_v4();
+        let origin = node(Some(&person.to_string()));
+        mock.create_chat_session(&origin).await.unwrap();
+        let parent = node(Some(&person.to_string()));
+        mock.create_chat_session(&parent).await.unwrap();
+        mock.fail_reads.lock().unwrap().insert("get_chat_session");
+        let request = ChatRequest {
+            message: "hello".into(),
+            cwd: "/tmp/test".into(),
+            user_claims: Some(Claims::service_account("router")),
+            spawned_by: Some(format!(
+                r#"{{"type":"conversation","parent_session_id":"{}"}}"#,
+                parent.id
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.owner_for_opening(&request, Some(&relay_from(origin.id)))
+                .await
+                .unwrap(),
+            None,
+            "an unreadable source names nobody"
+        );
+        // Readable again: the same call finds the person, so the failure changed nothing but a log.
+        mock.fail_reads.lock().unwrap().clear();
+        assert_eq!(
+            m.owner_for_opening(&request, Some(&relay_from(origin.id)))
+                .await
+                .unwrap(),
+            Some(person.to_string())
+        );
+    }
+
+    /// A session id that is not a UUID is not a session: nothing to adopt, and no write.
+    #[tokio::test]
+    async fn an_id_that_is_not_a_session_id_is_not_adopted() {
+        let (_mock, m) = manager();
+        assert!(
+            !m.adopt_ownerless_session("not-a-session-id", Some(&human(Uuid::new_v4())))
+                .await
+        );
+    }
+
+    /// A store that cannot be read is not a session that belongs to nobody: nothing is written.
+    #[tokio::test]
+    async fn an_unreadable_session_is_not_adopted() {
+        let (mock, m) = manager();
+        let session = node(None);
+        mock.create_chat_session(&session).await.unwrap();
+        mock.fail_reads.lock().unwrap().insert("get_chat_session");
+        let person = Uuid::new_v4();
+        assert!(
+            !m.adopt_ownerless_session(&session.id.to_string(), Some(&human(person)))
+                .await
+        );
+        mock.fail_reads.lock().unwrap().clear();
+        let stored = mock.get_chat_session(session.id).await.unwrap().unwrap();
+        assert!(named_person(stored.owner).is_none());
+    }
+
+    /// The predicate itself, at the one place it lives.
+    #[test]
+    fn a_blank_owner_and_the_anonymous_user_are_nobody() {
+        assert_eq!(named_person(Some("abc".into())), Some("abc".to_string()));
+        assert_eq!(named_person(Some(" abc ".into())), Some("abc".to_string()));
+        assert_eq!(named_person(Some(String::new())), None);
+        assert_eq!(named_person(Some("   ".into())), None);
+        assert_eq!(
+            named_person(Some(crate::auth::jwt::ANONYMOUS_USER_ID.to_string())),
+            None
+        );
+        assert_eq!(named_person(None), None);
     }
 }

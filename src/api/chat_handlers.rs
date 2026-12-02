@@ -410,6 +410,9 @@ fn session_node_to_response(s: crate::neo4j::models::ChatSessionNode) -> ChatSes
         execution_place: s.execution_place,
         access: s.access,
         mirror_of: s.mirror_of,
+        // The same predicate the open and the worktree placement use: a blank owner, and the
+        // anonymous user of a server without authentication, are nobody.
+        has_owner: crate::chat::manager::named_person(s.owner).is_some(),
     }
 }
 
@@ -4827,10 +4830,33 @@ mod tests {
         assert!(json["conversation_id"].is_null());
     }
 
+    /// `has_owner` on the wire: the whole point of the field is that an agent (and the cockpit)
+    /// can SEE that a conversation belongs to nobody BEFORE discovering it by a 403 — a session
+    /// in that state can never delegate into an ephemeral worktree, and any signed-in person may
+    /// answer its permission requests. Measured 02/12/2026: 1 306 of 3 571 sessions, 706 of them
+    /// real conversations, and the blank string the graph used to write must count as nobody.
+    #[tokio::test]
+    async fn the_wire_says_whether_a_session_belongs_to_somebody() {
+        for (owner, expected) in [
+            (Some("11111111-1111-1111-1111-111111111111"), true),
+            (Some("   "), false),
+            (Some(""), false),
+            (
+                Some(&crate::auth::jwt::ANONYMOUS_USER_ID.to_string()),
+                false,
+            ),
+            (None, false),
+        ] {
+            let mut node = test_chat_session(None);
+            node.owner = owner.map(str::to_string);
+            let wire = session_node_to_response(node);
+            assert_eq!(wire.has_owner, expected, "{owner:?}");
+        }
+    }
+
     // ====================================================================
     // GET /api/chat/sessions — list includes conversation_id
     // ====================================================================
-
     #[tokio::test]
     async fn test_list_sessions_includes_conversation_id() {
         let mut session = test_chat_session(Some("proj-a"));

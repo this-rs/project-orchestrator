@@ -1831,6 +1831,19 @@ pub struct ChatSession {
     /// sent to it is refused (409 `mirror_read_only`). Omitted for every other session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_of: Option<String>,
+    /// Whether this session belongs to a PERSON (`ChatSessionNode::owner` naming somebody).
+    ///
+    /// On the wire because it decides what the conversation can do, and nothing said so: a
+    /// session that belongs to nobody cannot delegate into an ephemeral worktree at all
+    /// (`execution_place_no_person` — nobody would be there to answer « exécute dans X »), any
+    /// signed-in person may answer its permission requests, and its lasting rules and Auto list
+    /// are skipped. Measured 02/12/2026: an agent spent a whole turn discovering that by 403,
+    /// and 706 such conversations existed.
+    ///
+    /// A boolean, not the person's id: a listing is read by people who are not the owner, and
+    /// which colleague owns which conversation is not the listing's business.
+    #[serde(default)]
+    pub has_owner: bool,
 }
 
 /// What a chat session is doing *right now*, read from the live
@@ -3312,6 +3325,7 @@ mod tests {
     #[test]
     fn test_chat_session_serde_roundtrip() {
         let session = ChatSession {
+            has_owner: false,
             mirror_of: None,
             routing_mode: None,
             routing_pool: None,
@@ -3541,6 +3555,7 @@ mod tests {
     #[test]
     fn test_chat_session_with_workspace_and_add_dirs() {
         let session = ChatSession {
+            has_owner: false,
             mirror_of: None,
             routing_mode: None,
             routing_pool: None,
