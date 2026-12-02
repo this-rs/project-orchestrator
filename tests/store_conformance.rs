@@ -7270,6 +7270,12 @@ conformance_suite!(
         check_vector_project_filter_recall,
         check_datetime_roundtrip_and_arithmetic,
         check_ordering_is_deterministic_across_pages,
+        check_traversal_run_tree,
+        check_external_event_journal,
+        check_external_delivery_claim,
+        check_external_delivery_release,
+        check_external_event_purge,
+        check_concurrent_external_delivery_claim,
     ]
 );
 
