@@ -325,7 +325,9 @@ const VAULT_SCOPE_PREFIX: &str = "session:";
 
 /// Mint the token an agent session presents to read the secrets granted to it.
 ///
-/// The session id is SIGNED into the token, in `scope`. An agent's environment
+/// The session is SIGNED into the token, in `scope`, and the token carries a
+/// `jti` only so it can be revoked: liveness is read from the SESSION
+/// (`agent_tokens::vault_live`), never from the `jti` alone (#1398). An agent's environment
 /// also carries `PO_SESSION_ID`, but that variable is set by us and editable by
 /// the agent — trusting it would let any session claim another's grants. Only
 /// what the signature covers can say which session is asking.
@@ -347,7 +349,12 @@ pub fn generate_vault_token(
         exp: now + expiry_secs as i64,
         token_type: Some(VAULT_TOKEN_TYPE.to_string()),
         scope: Some(format!("{VAULT_SCOPE_PREFIX}{session_id}")),
-        jti: None,
+        // #1398 : a `jti` so the token can be REVOKED. Without one its only
+        // bound was its expiry — a session closed under it kept a working key
+        // to its granted secrets until `exp`, and no lifetime change could
+        // ever be safe. Liveness is per session (`agent_tokens::vault_live`),
+        // so a fresh `jti` on every mint costs the registry nothing.
+        jti: Some(Uuid::new_v4().to_string()),
     };
     encode(
         &Header::default(),
@@ -464,6 +471,34 @@ mod tests {
         .expect("encode should succeed");
         let err = decode_jwt(&token, "").expect_err("an empty secret must not verify");
         assert!(format!("{err:#}").contains(EMPTY_SECRET), "{err:#}");
+    }
+
+    /// #1398 : the vault token carries a `jti` solely so it can be REVOKED —
+    /// without one its only bound was `exp`, and a closed session kept a
+    /// working key to its granted secrets until then.
+    #[test]
+    fn a_vault_token_carries_a_fresh_jti() {
+        let human = Claims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            email: "alice@ffs.holdings".to_string(),
+            name: "Alice".to_string(),
+            iat: 0,
+            exp: 0,
+            token_type: None,
+            scope: None,
+            jti: None,
+        };
+        let a = generate_vault_token(&human, "sess-vault-jti", TEST_SECRET, 60).unwrap();
+        let b = generate_vault_token(&human, "sess-vault-jti", TEST_SECRET, 60).unwrap();
+
+        let ca = decode_jwt(&a, TEST_SECRET).unwrap();
+        let cb = decode_jwt(&b, TEST_SECRET).unwrap();
+        assert!(
+            ca.jti.as_deref().is_some_and(|j| !j.is_empty()),
+            "a vault token without a jti cannot be revoked"
+        );
+        assert_ne!(ca.jti, cb.jti, "each mint gets its own jti");
+        assert_eq!(vault_token_session(&ca), Some("sess-vault-jti"));
     }
 
     #[test]
