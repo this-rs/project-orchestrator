@@ -17,6 +17,50 @@ use axum::{
 /// The only routes a vault token may call.
 pub const VAULT_AGENT_PATH_PREFIX: &str = "/api/vault/agent/";
 
+/// The failure an **expired agent session** must report, or `None` for every
+/// other rejection: a forged signature, a malformed token, a human token past
+/// its `exp`, or an agent token that is simply not expired.
+///
+/// Only the CLASSIFICATION reads the claims: the signature is verified (a
+/// forged token never earns this sentence), only the expiry check is turned
+/// off — the request is refused either way, what changes is the sentence the
+/// caller gets. Nothing here grants access: an `AgentSessionExpired` is a 401
+/// like any other.
+///
+/// Why a code and not just a message: a chat agent has no way to renew its own
+/// token (it is minted at spawn and frozen in its environment, see
+/// `chat::manager`), so the only recovery is a human resuming the session.
+/// Without the distinction, an expired session is indistinguishable from a
+/// broken one and the agent silently loses its memory — notes, decisions and
+/// plans refused while it goes on reasoning (#1398).
+fn expired_agent_session(token: &str, secret: &str) -> Option<AppError> {
+    // The signature IS verified — only the expiry check is switched off, so a
+    // forged token never reaches this sentence. (`insecure_decode` would have
+    // accepted any signature.)
+    let key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()).ok()?;
+    let validation = jsonwebtoken::Validation {
+        validate_exp: false,
+        ..Default::default()
+    };
+    let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
+        .ok()?
+        .claims;
+    if !claims.is_agent_session() {
+        return None;
+    }
+    let now = chrono::Utc::now().timestamp();
+    if claims.exp >= now {
+        // Rejected for another reason — keep the generic answer.
+        return None;
+    }
+    let lifetime_h = ((claims.exp - claims.iat).max(0) as f64 / 3600.0).round() as i64;
+    Some(AppError::AgentSessionExpired(format!(
+        "agent session token expired after {lifetime_h} h: this session can no longer record notes, \
+         decisions or plans, read the vault, or delegate. Resume the session to get a fresh token — \
+         nothing inside the session recovers it."
+    )))
+}
+
 /// Middleware that handles authentication adaptively.
 ///
 /// # Behavior
@@ -53,11 +97,15 @@ pub async fn require_auth(
         .strip_prefix("Bearer ")
         .ok_or_else(|| AppError::Unauthorized("Invalid Authorization header format".to_string()))?;
 
-    // 3. Decode and validate JWT
+    // 3. Decode and validate JWT. One failure is worth spelling out: an agent
+    //    session token past its `exp` (#1398). It has no way to renew itself,
+    //    so it must be told that resuming the session is the way out — the
+    //    generic sentence let it keep writing notes into the void for hours.
     let claims = decode_jwt(token, &auth_config.jwt_secret).map_err(|e| {
         // The jsonwebtoken error says which check failed; keep it server-side.
         tracing::debug!(error = %e, "JWT rejected");
-        AppError::Unauthorized("Invalid or expired token".to_string())
+        expired_agent_session(token, &auth_config.jwt_secret)
+            .unwrap_or_else(|| AppError::Unauthorized("Invalid or expired token".to_string()))
     })?;
 
     // 4. Email allowlist, MCP-token revocation, agent-token liveness,
@@ -867,6 +915,118 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         app.oneshot(req).await.unwrap().status()
+    }
+
+    /// A token that decodes to an agent session past its `exp`, signed with
+    /// `secret` — exactly the shape [`expired_agent_session`] classifies.
+    fn mint_expired_agent_session(secret: &str, lifetime_secs: i64) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let binding = crate::auth::jwt::AgentSessionBinding {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            ceiling: Some("default".to_string()),
+            tool_profile: None,
+            third_party: false,
+        };
+        let claims = Claims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            email: "alice@ffs.holdings".to_string(),
+            name: "Alice".to_string(),
+            iat: now - lifetime_secs - 3600,
+            exp: now - 3600,
+            token_type: Some(crate::auth::jwt::TOKEN_TYPE_AGENT_SESSION.to_string()),
+            scope: Some(crate::auth::jwt::agent_session_scope(&binding)),
+            jti: Some(uuid::Uuid::new_v4().to_string()),
+        };
+        crate::auth::jwt_crypto::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn body_of(app: Router, token: &str) -> (StatusCode, String) {
+        let req = HttpRequest::builder()
+            .uri("/test")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 10_000)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// #1398 : an agent whose session token expired must be told WHY and what
+    /// to do. "Invalid or expired token" was indistinguishable from a broken
+    /// token, so an agent went on reasoning while its memory silently refused
+    /// every write.
+    #[tokio::test]
+    async fn an_expired_agent_session_is_named_and_told_to_resume() {
+        let app = test_app(Some(test_auth_config())).await;
+        let token = mint_expired_agent_session(TEST_SECRET, 86_400);
+        let (status, body) = body_of(app, &token).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON error body");
+        assert_eq!(
+            json["code"],
+            crate::api::handlers::AGENT_SESSION_EXPIRED_CODE,
+            "body: {body}"
+        );
+        assert!(json["error"].as_str().is_some(), "`error` keeps its shape");
+        assert!(body.contains("expired after 24 h"), "body: {body}");
+        assert!(body.contains("Resume the session"), "body: {body}");
+    }
+
+    /// The distinction is drawn on the TOKEN TYPE, not on the expiry alone: a
+    /// person's expired token keeps the generic answer — a UI has a refresh
+    /// path, an agent has none.
+    #[tokio::test]
+    async fn an_expired_human_token_keeps_the_generic_answer() {
+        let app = test_app(Some(test_auth_config())).await;
+        let now = chrono::Utc::now().timestamp();
+        let claims = Claims {
+            sub: uuid::Uuid::new_v4().to_string(),
+            email: "alice@ffs.holdings".to_string(),
+            name: "Alice".to_string(),
+            iat: now - 7200,
+            exp: now - 3600,
+            token_type: None,
+            scope: None,
+            jti: None,
+        };
+        let token = crate::auth::jwt_crypto::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
+        )
+        .unwrap();
+
+        let (status, body) = body_of(app, &token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("Invalid or expired token"), "body: {body}");
+        assert!(
+            !body.contains(crate::api::handlers::AGENT_SESSION_EXPIRED_CODE),
+            "a human token must not be classified as an agent session: {body}"
+        );
+    }
+
+    /// A forged signature never earns the agent-session sentence: the
+    /// classification VERIFIES the signature and only skips the expiry.
+    #[tokio::test]
+    async fn a_forged_expired_agent_token_keeps_the_generic_answer() {
+        let app = test_app(Some(test_auth_config())).await;
+        let token = mint_expired_agent_session("another-secret-key-minimum-32-chars!", 86_400);
+
+        let (status, body) = body_of(app, &token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            !body.contains(crate::api::handlers::AGENT_SESSION_EXPIRED_CODE),
+            "a forged token must not be told anything precise: {body}"
+        );
     }
 
     #[tokio::test]
