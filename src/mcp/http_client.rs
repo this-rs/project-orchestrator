@@ -853,4 +853,43 @@ mod tests {
         assert_eq!(result["session_id"], "patch-session-789");
         assert_eq!(result["auth"], "Bearer jwt-abc");
     }
+
+    /// #1398: an agent reads its TOOL RESULT, not the server's log — so the
+    /// `code` the middleware emits must survive `handle_response`. It forwards
+    /// the error body (truncated at 500 chars), which is exactly how an agent
+    /// whose token expired learns that resuming the session is the way out.
+    #[tokio::test]
+    async fn an_agent_session_expired_body_reaches_the_caller() {
+        let app = Router::new().route(
+            "/notes",
+            get(|| async {
+                (
+                    AxumStatusCode::UNAUTHORIZED,
+                    axum::Json(json!({
+                        "error": "agent session token expired after 24 h: resume the session",
+                        "code": crate::api::handlers::AGENT_SESSION_EXPIRED_CODE,
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{}", addr);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let client = McpHttpClient::new(base_url, Some("expired-token".to_string()));
+        let err = client
+            .get("/notes")
+            .await
+            .expect_err("a 401 must be an error");
+        let text = format!("{err}");
+        assert!(
+            text.contains(crate::api::handlers::AGENT_SESSION_EXPIRED_CODE),
+            "the code must reach the agent's tool result, got: {text}"
+        );
+        assert!(text.contains("401"), "got: {text}");
+    }
 }

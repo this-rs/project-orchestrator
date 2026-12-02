@@ -291,6 +291,17 @@ pub fn person_wait_cap_from_secs(secs: u64, source: &str) -> Duration {
     cap
 }
 
+/// Above this lifetime the configured value is reported once, at boot (#1398):
+/// the agent token is minted at spawn and never renewed, so a longer lifetime
+/// buys a longer session at the price of a longer window in which a stolen
+/// token still works. A week is where an operator should hear about it.
+const LONG_SESSION_TOKEN_SECS: u64 = 7 * 86_400;
+
+/// Whether a configured session-token lifetime deserves the boot warning.
+fn session_token_lifetime_is_worth_a_warning(secs: u64) -> bool {
+    secs > LONG_SESSION_TOKEN_SECS
+}
+
 /// The person wait cap the value of `CHAT_PERSON_WAIT_CAP_SECS` yields: the default when the
 /// variable is unset; a value that is not a whole number of seconds (negative, not a number)
 /// is refused WITH a warning and the default applies, never silently; a value above the
@@ -471,10 +482,21 @@ impl ChatConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8080),
-            session_token_expiry_secs: std::env::var("CHAT_SESSION_TOKEN_EXPIRY_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(86400), // 24 hours
+            session_token_expiry_secs: {
+                let secs = std::env::var("CHAT_SESSION_TOKEN_EXPIRY_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(86400); // 24 hours
+                if session_token_lifetime_is_worth_a_warning(secs) {
+                    tracing::warn!(
+                        session_token_expiry_secs = secs,
+                        "CHAT_SESSION_TOKEN_EXPIRY_SECS buys a longer session by widening the \
+                         window in which a stolen agent token is still accepted, and the token is \
+                         never renewed (issue #1398): prefer renewal over a long lifetime"
+                    );
+                }
+                secs
+            },
             read_only_mcp_tools: Self::parse_read_only_mcp_tools(
                 std::env::var(READ_ONLY_MCP_TOOLS_VAR).ok().as_deref(),
             ),
@@ -658,6 +680,20 @@ pub(crate) fn warn_if_program_is_missing(
 
 #[cfg(test)]
 mod tests {
+    /// #1398 : the only lever an operator has today is the lifetime, and it
+    /// trades session length for the window a stolen token stays usable — say
+    /// so at boot rather than discovering it in an incident.
+    #[test]
+    fn a_session_token_lifetime_above_a_week_is_flagged() {
+        assert!(!super::session_token_lifetime_is_worth_a_warning(86_400));
+        assert!(!super::session_token_lifetime_is_worth_a_warning(
+            7 * 86_400
+        ));
+        assert!(super::session_token_lifetime_is_worth_a_warning(
+            7 * 86_400 + 1
+        ));
+    }
+
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;

@@ -127,6 +127,39 @@ The JWT payload is identical regardless of which provider was used to authentica
 | `iat` | Unix timestamp | Issued at |
 | `exp` | Unix timestamp | Expiration |
 
+### Agent session tokens, and what happens when one expires
+
+A chat session's agent (and, for a third-party CLI, the CLI itself) reaches this
+server with a *third* kind of token, minted for it — never taken from the person:
+
+| Token | Carried as | Lifetime | Revocable? |
+|---|---|---|---|
+| `agent_session` | `PO_AUTH_TOKEN` in the agent's environment | `CHAT_SESSION_TOKEN_EXPIRY_SECS`, default **86400 s (24 h)** | yes — `jti` registered while the session lives, revoked when it closes |
+| vault | `PO_VAULT_TOKEN`, same value | same value | as of today: **no** (`jti: None` — its only bound is the expiry) |
+
+Three properties surprise people, so they are stated here rather than discovered
+in an incident ([#1398](https://github.com/this-rs/project-orchestrator/issues/1398)):
+
+1. **It is minted at spawn and never renewed.** The value is read once at
+   startup, and baked into the token when the agent process starts. Raising
+   `CHAT_SESSION_TOKEN_EXPIRY_SECS` therefore applies at the next
+   start/resume — never to a session already running — and changes nothing for
+   the token already in that process's environment. The environment of a process
+   cannot be rewritten after `exec`.
+2. **Past its lifetime, the session loses every Project Orchestrator call.**
+   Notes, decisions, plans, workspaces, the vault, delegation: all of them answer
+   `401` with `code: "agent_session_expired"` and a sentence saying that resuming
+   the session is the way out. Nothing inside the session recovers it. **Resume
+   or relaunch the session from the UI** — the respawn mints a fresh token.
+3. **Raising the lifetime is a mitigation, not a fix.** It postpones the wall
+   and widens the window in which a stolen token is still accepted. The server
+   logs a warning at boot above 7 days. The durable answer is a shorter lifetime
+   plus renewal, which is what the issue tracks.
+
+The short version for an operator: if an agent suddenly cannot record anything and
+every tool answers 401, check whether the session is older than
+`CHAT_SESSION_TOKEN_EXPIRY_SECS` before looking anywhere else.
+
 ---
 
 ## Configuration

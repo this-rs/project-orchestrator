@@ -8957,6 +8957,13 @@ pub enum AppError {
     /// `tests/fixtures/refs/errors.json`. A variant of its own because every
     /// other error here is `{error}` with no `code`.
     RefsInvalid(Box<crate::refs::wire::RefsErrorBody>),
+    /// An agent session's own token is past its expiry: HTTP 401 with the body
+    /// `{error, code: "agent_session_expired"}`. A variant of its own because
+    /// the recipient can act on it — resume the session — whereas every other
+    /// rejected token means something else entirely (#1398). "Invalid or
+    /// expired token" told an agent nothing, so it went on writing notes into
+    /// the void for hours.
+    AgentSessionExpired(String),
 }
 
 impl From<crate::refs::compose::ComposeError> for AppError {
@@ -8987,6 +8994,11 @@ impl AppError {
 /// Generic message returned to clients for `AppError::Internal`.
 pub(crate) const INTERNAL_ERROR_MESSAGE: &str = "Internal server error";
 
+/// Stable `code` of [`AppError::AgentSessionExpired`]. The agent reads it off
+/// the tool result and can tell the person what to do about it; a client that
+/// does not know the code is unaffected (the body keeps its `error`).
+pub const AGENT_SESSION_EXPIRED_CODE: &str = "agent_session_expired";
+
 /// Generic per-step error reported in multi-step maintenance responses; the
 /// detail (Neo4j / filesystem errors) goes to the server log only.
 pub(crate) const STEP_FAILED_MESSAGE: &str = "step failed (see server logs)";
@@ -9001,6 +9013,17 @@ impl IntoResponse for AppError {
             }
             AppError::RefsInvalid(body) => {
                 return (StatusCode::BAD_REQUEST, Json(*body)).into_response();
+            }
+            AppError::AgentSessionExpired(message) => {
+                // Additive only: `error` keeps its shape, `code` is new.
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": message,
+                        "code": AGENT_SESSION_EXPIRED_CODE,
+                    })),
+                )
+                    .into_response();
             }
             AppError::Internal(e) => {
                 // Never leak internal details (DB errors, paths, queries) to the client.
