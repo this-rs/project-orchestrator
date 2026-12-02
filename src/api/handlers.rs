@@ -1469,6 +1469,100 @@ pub enum DelegateTaskOutcome {
 /// Returns 202 Accepted with the session_id. The agent executes asynchronously.
 /// Track progress via `chat(get_session_tree)` or `chat(get_children)`.
 /// Retrieve results from the AgentExecution node after completion.
+/// Whether a parent session named in a REQUEST BODY may be attached to a delegation.
+///
+/// The child session inherits the owner of the session it names as its parent
+/// (`ChatManager::owner_for_opening`), so a body field would otherwise let any signed-in caller
+/// record their own prompt as a session belonging to SOMEBODY ELSE — whose permission answers
+/// (`ChatSessionNode::answerable_by`), lasting rules, Auto list and worktree confirmations would
+/// then apply to it (review of #1406, finding 1). Accepted: a parent that names nobody, or that
+/// names the caller's own person. An unknown parent has no owner to inherit.
+///
+/// An agent's parent never goes through here: it comes from its signed token.
+pub(crate) fn a_body_named_parent_is_acceptable(
+    caller_sub: Option<&str>,
+    parent: Option<&crate::neo4j::models::ChatSessionNode>,
+) -> bool {
+    parent.is_none_or(|node| {
+        node.named_owner()
+            .is_none_or(|owner| caller_sub == Some(owner))
+    })
+}
+
+#[cfg(test)]
+mod body_named_parent_tests {
+    use super::{a_body_named_parent_is_acceptable, delegation_parent_not_yours};
+
+    /// The refusal itself: a 403, one stable code, and the way out. The arm that raises it in
+    /// the handler is a single call to this, so this is where its wire contract is checked.
+    #[test]
+    fn the_refusal_of_someone_elses_conversation_is_a_403_that_says_why() {
+        match delegation_parent_not_yours() {
+            crate::api::handlers::AppError::Forbidden(message) => {
+                assert!(
+                    message.starts_with("delegation_parent_not_yours"),
+                    "{message}"
+                );
+                assert!(message.contains("another person"), "{message}");
+                assert!(
+                    message.contains("Name a conversation of your own"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a 403, got {other:?}"),
+        }
+    }
+
+    fn node(owner: Option<&str>) -> crate::neo4j::models::ChatSessionNode {
+        crate::neo4j::models::ChatSessionNode {
+            owner: owner.map(str::to_string),
+            ..crate::test_helpers::test_chat_session(None)
+        }
+    }
+
+    /// The blocker of the review of #1406: a body field decides which session a delegation hangs
+    /// from, and the child inherits that session's owner. Another person's session is refused;
+    /// an ownerless one and one's own pass. Red before: everything passed.
+    #[test]
+    fn a_delegation_may_only_hang_from_an_ownerless_or_its_own_conversation() {
+        let mine = "11111111-1111-1111-1111-111111111111";
+        let theirs = node(Some("22222222-2222-2222-2222-222222222222"));
+        assert!(!a_body_named_parent_is_acceptable(
+            Some(mine),
+            Some(&theirs)
+        ));
+        assert!(!a_body_named_parent_is_acceptable(None, Some(&theirs)));
+        // Nobody's, mine, and gone: accepted (nothing is inherited from a session nobody owns).
+        assert!(a_body_named_parent_is_acceptable(
+            Some(mine),
+            Some(&node(None))
+        ));
+        assert!(a_body_named_parent_is_acceptable(
+            Some(mine),
+            Some(&node(Some(mine)))
+        ));
+        assert!(a_body_named_parent_is_acceptable(Some(mine), None));
+        // A blank owner is nobody, not a person to steal from.
+        assert!(a_body_named_parent_is_acceptable(
+            Some(mine),
+            Some(&node(Some("")))
+        ));
+    }
+}
+
+/// The refusal of a delegation attached to another person's conversation.
+///
+/// A stable code, a reason, and the way out — in one place, so the wire contract can be read
+/// without a running server (the handler's own arm is one call to this).
+pub(crate) fn delegation_parent_not_yours() -> AppError {
+    AppError::Forbidden(
+        "delegation_parent_not_yours: the parent session this request names in its body belongs to \
+         another person, and a delegation inherits the owner of the session it is attached to. \
+         Name a conversation of your own, or none."
+            .to_string(),
+    )
+}
+
 pub async fn delegate_task(
     State(state): State<OrchestratorState>,
     claims: Option<axum::Extension<crate::auth::jwt::Claims>>,
@@ -1538,12 +1632,34 @@ pub async fn delegate_task(
     let stated_class = target.task_class.clone();
     target.apply(&mut chat_request);
     // A person may name the parent in the body; an agent's parent is its token's.
+    //
+    // A BODY FIELD IS NOT TRUSTED WITH A SESSION'S OWNERSHIP (review of #1406, finding 1): the
+    // delegation's child session inherits the owner of the session it names as its parent
+    // (`ChatManager::owner_for_opening`), so a body-named parent would let any signed-in caller
+    // record their own prompt as a session belonging to SOMEBODY ELSE — whose permission answers
+    // (`answerable_by`), lasting rules, Auto list and worktree confirmations would then apply to
+    // it. A parent is accepted only when it names nobody, or names the caller's own person; an
+    // agent's parent comes from its signed token and needs no check.
     let parent_session_id = match &parent_envelope {
         Some(env) => Some(env.parent_session_id),
-        None => req
+        None => match req
             .parent_session_id
             .as_deref()
-            .and_then(|s| Uuid::parse_str(s).ok()),
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            Some(named) => {
+                let named_node = graph
+                    .get_chat_session(named)
+                    .await
+                    .map_err(AppError::Internal)?;
+                let caller_sub = claims.as_ref().map(|c| c.0.sub.as_str());
+                if !a_body_named_parent_is_acceptable(caller_sub, named_node.as_ref()) {
+                    return Err(delegation_parent_not_yours());
+                }
+                Some(named)
+            }
+            None => None,
+        },
     };
     let prepared = PreparedDelegation {
         plan_id,

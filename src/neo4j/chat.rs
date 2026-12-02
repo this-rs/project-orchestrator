@@ -233,7 +233,11 @@ impl Neo4jClient {
                     .param("execution_place", session.execution_place.as_str())
                     .param("project_inferred", session.project_inferred)
                     .param("access", session.access.as_str())
-                    .param("owner", session.owner.clone().unwrap_or_default())
+                    // A session that belongs to nobody is written with NO `owner` property, not
+                    // with an empty string: a blank one is what every reader had to defend
+                    // against on its own (`chat::manager::named_person`), and it made a hole
+                    // indistinguishable from a value.
+                    .param("owner", session.owner.clone())
                     .param("file_scope_lifted", session.file_scope_lifted)
                     .param("mirror_of", session.mirror_of.clone().unwrap_or_default()),
             )
@@ -504,6 +508,37 @@ impl Neo4jClient {
             .param("lifted", lifted);
         self.graph.run(q).await?;
         Ok(())
+    }
+
+    /// Records the person a chat session belongs to (P11b, plus the adoption of an ownerless
+    /// session by the person who resumes it: `ChatManager::adopt_ownerless_session`).
+    ///
+    /// Two guards, both from the review of #1406:
+    ///
+    /// - a blank `owner` is refused rather than written: on the read side a blank means NOBODY
+    ///   ([`crate::neo4j::models::named_person`]), so writing one would be a way to take a
+    ///   session away from its person;
+    /// - the write is CONDITIONAL on the session still naming nobody. Two persons resuming the
+    ///   same ownerless conversation both read « nobody », and a blind `SET` would let the second
+    ///   silently take the first one's session — its permission answers, its lasting rules, its
+    ///   worktree placements. `Ok(false)` says the session already belonged to someone (or is
+    ///   gone) and that nothing was written.
+    pub async fn update_chat_session_owner(&self, id: Uuid, owner: &str) -> Result<bool> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(anyhow::anyhow!(
+                "a session's owner is a person: a blank one is refused"
+            ));
+        }
+        let cypher = "MATCH (s:ChatSession {id: $id}) \
+                      WHERE s.owner IS NULL OR trim(s.owner) = '' \
+                      SET s.owner = $owner, s.updated_at = datetime() \
+                      RETURN s.owner AS owner";
+        let q = query(cypher)
+            .param("id", id.to_string())
+            .param("owner", owner.to_string());
+        let mut result = self.graph.execute(q).await?;
+        Ok(result.next().await?.is_some())
     }
 
     /// Update the model field on a chat session node.

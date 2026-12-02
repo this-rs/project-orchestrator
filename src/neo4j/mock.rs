@@ -16233,6 +16233,29 @@ impl ChatStore for MockGraphStore {
         Ok(())
     }
 
+    async fn update_chat_session_owner(&self, id: Uuid, owner: &str) -> Result<bool> {
+        // The real store refuses a blank owner and writes only over a session that names nobody
+        // (review of #1406, 2). The mock does both, or a test would pass on a write production
+        // refuses.
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(anyhow::anyhow!(
+                "a session's owner is a person: a blank one is refused"
+            ));
+        }
+        let mut sessions = self.chat_sessions.write().await;
+        match sessions.get_mut(&id) {
+            Some(session)
+                if crate::neo4j::models::named_person(session.owner.as_deref()).is_none() =>
+            {
+                session.owner = Some(owner.to_string());
+                session.updated_at = Utc::now();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn update_chat_session_model(&self, id: Uuid, model: &str) -> Result<()> {
         let mut sessions = self.chat_sessions.write().await;
         if let Some(session) = sessions.get_mut(&id) {

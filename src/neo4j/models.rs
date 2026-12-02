@@ -379,11 +379,32 @@ pub struct ChatSessionNode {
     pub mirror_of: Option<String>,
 }
 
+/// The person an `owner` field names, or nothing. THE one predicate for « does this session
+/// belong to somebody? »: a blank value is nobody (the graph used to write `owner: ""` for
+/// « nobody », and every node written before the field existed carries nothing), and so is the
+/// anonymous user of a server without authentication.
+///
+/// It lives here, next to the field, so that a reader cannot answer the question its own way.
+/// Measured 02/12/2026: 1 306 of 3 571 sessions read as owned by nobody, and two readers had
+/// already decided it differently — `chat::place_confirmation::person_in_front` refused them a
+/// worktree placement, `answerable_by` opened their permission requests to every signed-in
+/// person. A node that reads as ownerless here reads as ownerless everywhere.
+pub fn named_person(owner: Option<&str>) -> Option<&str> {
+    owner
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && *o != crate::auth::jwt::ANONYMOUS_USER_ID.to_string())
+}
+
 impl ChatSessionNode {
-    /// Whether the person `sub` may answer this session's permission requests: the owner,
-    /// or anyone on a session that has none.
+    /// Whether the person `sub` may answer this session's permission requests: its owner
+    /// ([`named_person`]), or anyone on a session that belongs to nobody.
     pub fn answerable_by(&self, sub: &str) -> bool {
-        self.owner.as_deref().is_none_or(|owner| owner == sub)
+        named_person(self.owner.as_deref()).is_none_or(|owner| owner == sub)
+    }
+
+    /// The person this session belongs to, when its record names one ([`named_person`]).
+    pub fn named_owner(&self) -> Option<&str> {
+        named_person(self.owner.as_deref())
     }
 
     /// The `engine` a node is written with (M2).
