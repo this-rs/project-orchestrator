@@ -3919,6 +3919,51 @@ pub(crate) fn server_secrets_to_hide(present: impl Fn(&str) -> bool) -> Vec<&'st
 /// How long a session must have done nothing before a full table may close it for a new one.
 const RECLAIM_IDLE_GRACE: Duration = Duration::from_secs(120);
 
+/// Publishes the session's token where the agent's process can re-read it, and starts the
+/// loop that keeps it fresh — the rendezvous a long-lived session needs (#1398, lot 2).
+///
+/// Returns the file to hand the child (`PO_TOKEN_FILE`), or `None` when the file cannot be
+/// written: the session then keeps the single token it was given, and says so in the log
+/// instead of failing to open.
+///
+/// Extracted from the spawn path so that it can be TESTED against a temporary root. It used
+/// to live inside `if !cfg!(test)`, which kept it out of the coverage report — 19 lines the
+/// patch gate counted as never covered, and the only untested part of the lot.
+#[allow(clippy::too_many_arguments)]
+fn publish_session_token(
+    root: &std::path::Path,
+    session_id: &str,
+    token: &str,
+    jti: String,
+    claims: &crate::auth::jwt::Claims,
+    binding: Option<crate::auth::jwt::AgentSessionBinding>,
+    secret: &str,
+    expiry_secs: u64,
+) -> Option<std::path::PathBuf> {
+    match crate::auth::token_file::write(root, session_id, token) {
+        Ok(path) => {
+            crate::auth::renewal::spawn(
+                root.to_path_buf(),
+                session_id.to_owned(),
+                jti,
+                claims.clone(),
+                binding,
+                secret.to_owned(),
+                expiry_secs,
+            );
+            Some(path)
+        }
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %error,
+                "failed to write the session token file — renewal unavailable"
+            );
+            None
+        }
+    }
+}
+
 impl ChatManager {
     /// Build the standard enrichment pipeline with optional reasoning engine and trajectory collector.
     ///
@@ -7387,27 +7432,20 @@ impl ChatManager {
                     if !cfg!(test) {
                         if let Some(sid) = session_id {
                             let root = crate::auth::token_file::default_root();
-                            match crate::auth::token_file::write(&root, sid, &token) {
-                                Ok(path) => {
-                                    env.insert(
-                                        "PO_TOKEN_FILE".into(),
-                                        path.to_string_lossy().into_owned(),
-                                    );
-                                    crate::auth::renewal::spawn(
-                                        root,
-                                        sid.to_string(),
-                                        jti.clone(),
-                                        claims.clone(),
-                                        binding.clone(),
-                                        secret.clone(),
-                                        self.config.session_token_expiry_secs,
-                                    );
-                                }
-                                Err(e) => tracing::warn!(
-                                    session_id = %sid,
-                                    error = %e,
-                                    "failed to write the session token file — renewal unavailable"
-                                ),
+                            if let Some(path) = publish_session_token(
+                                &root,
+                                sid,
+                                &token,
+                                jti.clone(),
+                                claims,
+                                binding.clone(),
+                                secret,
+                                self.config.session_token_expiry_secs,
+                            ) {
+                                env.insert(
+                                    "PO_TOKEN_FILE".into(),
+                                    path.to_string_lossy().into_owned(),
+                                );
                             }
                         }
                     }
@@ -44058,6 +44096,52 @@ mod owner_not_silent_tests {
     use std::sync::Arc;
 
     const SECRET: &str = "test-secret-key-minimum-32-chars!!";
+
+    /// Le rendez-vous du jeton (#1398, lot 2) : le fichier que l'enfant relit sur un 401.
+    /// Joué avec une racine TEMPORAIRE — c'est exactement ce qui manquait quand le câblage
+    /// vivait dans un `if !cfg!(test)` : 19 lignes comptées « jamais couvertes » par le gate,
+    /// et la seule partie du lot sans test.
+    #[tokio::test]
+    async fn the_session_token_is_published_where_the_child_can_reread_it() {
+        let root = std::env::temp_dir().join(format!("po-token-{}", Uuid::new_v4()));
+        let claims = Claims::anonymous();
+        let path = publish_session_token(
+            &root,
+            "session-1",
+            "token-value",
+            "jti-1".to_string(),
+            &claims,
+            None,
+            SECRET,
+            3600,
+        )
+        .expect("the token file is written and the renewal loop starts");
+        assert!(path.starts_with(&root), "{}", path.display());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            "token-value"
+        );
+
+        // Une racine impossible à écrire : la session garde son jeton unique, sans paniquer.
+        let blocked = root.join("not-a-directory");
+        std::fs::write(&blocked, b"x").unwrap();
+        assert!(
+            publish_session_token(
+                &blocked,
+                "session-2",
+                "t",
+                "jti-2".to_string(),
+                &claims,
+                None,
+                SECRET,
+                3600,
+            )
+            .is_none(),
+            "a root that cannot be created must not hand a path"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn manager() -> (Arc<MockGraphStore>, ChatManager) {
         let mock = Arc::new(MockGraphStore::new());

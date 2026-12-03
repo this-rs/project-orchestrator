@@ -1004,4 +1004,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Les trois sorties silencieuses de `refresh_token_from_file` : on ne décide jamais de
+    /// rejouer une requête sur du vide. Aucune ne mérite un serveur — et le gate de
+    /// couverture du diff les compte (lot 2 de #1398).
+    #[test]
+    fn a_refresh_from_a_missing_empty_or_unchanged_file_never_retries() {
+        let dir = std::env::temp_dir().join(format!("po-http-refresh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = "http://127.0.0.1:1".to_string();
+
+        // Fichier absent : rien à relire.
+        let missing = dir.join("absent");
+        assert!(!McpHttpClient::new(base.clone(), Some("t".to_string()))
+            .with_token_file(missing)
+            .refresh_token_from_file());
+
+        // Fichier vide (ou blanc) : rien à relire non plus.
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "   \n").unwrap();
+        assert!(!McpHttpClient::new(base.clone(), Some("t".to_string()))
+            .with_token_file(empty)
+            .refresh_token_from_file());
+
+        // Même jeton que celui déjà porté : aucune raison de rejouer la requête.
+        let same = dir.join("same");
+        std::fs::write(&same, "t\n").unwrap();
+        assert!(!McpHttpClient::new(base, Some("t".to_string()))
+            .with_token_file(same)
+            .refresh_token_from_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
