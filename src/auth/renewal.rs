@@ -147,4 +147,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Une seule boucle par session : un second spawn pour le même identifiant rend la main
+    /// sans démarrer de tâche ni réécrire le fichier.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_spawn_for_the_same_session_is_a_no_op() {
+        let root = std::env::temp_dir().join(format!("po-renewal-{}", uuid::Uuid::new_v4()));
+        let sid = "sess-renewal-duplicate";
+        let binding = AgentSessionBinding {
+            session_id: sid.to_string(),
+            ceiling: Some("default".to_string()),
+            tool_profile: None,
+            third_party: false,
+        };
+        let (token0, jti0) = generate_session_token(&human(), Some(&binding), SECRET, 2).unwrap();
+        agent_tokens::register(&jti0, Some(sid));
+        token_file::write(&root, sid, &token0).unwrap();
+
+        spawn(
+            root.clone(),
+            sid.to_string(),
+            jti0.clone(),
+            human(),
+            Some(binding.clone()),
+            SECRET.to_string(),
+            2,
+        );
+        // The guard has already seen this session: the second spawn returns at once.
+        spawn(
+            root.clone(),
+            sid.to_string(),
+            jti0.clone(),
+            human(),
+            Some(binding),
+            SECRET.to_string(),
+            2,
+        );
+
+        tokio::task::yield_now().await;
+        // Nothing renewed before the lifetime: the file still carries the original token.
+        assert_eq!(
+            std::fs::read_to_string(token_file::path_for(&root, sid))
+                .unwrap()
+                .trim(),
+            token0.trim()
+        );
+
+        agent_tokens::revoke_session(sid);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
