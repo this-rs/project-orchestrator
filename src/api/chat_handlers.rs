@@ -1660,6 +1660,7 @@ pub async fn set_session_routing(
                     fallbacks: None,
                     consent_scope: None,
                     candidates: None,
+                    program: None,
                 }))
             }
             None => AppError::Internal(error),
@@ -6439,6 +6440,7 @@ fn switch_error(error: anyhow::Error, session_id: &str) -> AppError {
                     fallbacks: None,
                     consent_scope: None,
                     candidates: None,
+                    program: None,
                 }))
             }
             None => AppError::BadRequest(refusal.to_string()),

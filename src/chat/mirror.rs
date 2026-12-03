@@ -160,6 +160,7 @@ impl MirrorReadOnly {
             fallbacks: None,
             consent_scope: None,
             candidates: None,
+            program: None,
         }
     }
 }

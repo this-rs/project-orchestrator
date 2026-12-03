@@ -59,6 +59,7 @@ pub mod place_confirmation;
 pub(crate) mod post_stream;
 pub(crate) mod post_tool_hook;
 pub mod posture;
+pub mod process_env;
 pub mod prompt;
 pub mod prompt_sections;
 pub mod provider;

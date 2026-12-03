@@ -70,6 +70,7 @@ fn routing_error(e: RoutingError) -> AppError {
         fallbacks: None,
         consent_scope: None,
         candidates: None,
+        program: None,
     }))
 }
 
@@ -207,6 +208,7 @@ fn invalid_delegation_limits(message: String) -> AppError {
         fallbacks: None,
         consent_scope: None,
         candidates: None,
+        program: None,
     }))
 }
 
@@ -314,6 +316,7 @@ fn invalid_deferred_tools(message: String) -> AppError {
         fallbacks: None,
         consent_scope: None,
         candidates: None,
+        program: None,
     }))
 }
 
@@ -419,6 +422,7 @@ fn invalid_auto_models(message: String) -> AppError {
         fallbacks: None,
         consent_scope: None,
         candidates: None,
+        program: None,
     }))
 }
 

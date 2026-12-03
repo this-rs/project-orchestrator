@@ -262,6 +262,7 @@ impl CancelRelayError {
             fallbacks: None,
             consent_scope: None,
             candidates: None,
+            program: None,
         }
     }
 }
