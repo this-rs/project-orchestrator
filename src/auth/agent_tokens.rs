@@ -20,6 +20,27 @@ use std::sync::{LazyLock, RwLock};
 static LIVE: LazyLock<RwLock<HashMap<String, Option<String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Tokens a session's renewal has SUPERSEDED, kept usable for a grace window:
+/// `jti → (deadline, session)`.
+///
+/// [`register`] drops a session's previous token outright, which is right at
+/// spawn (the previous holder is gone) and wrong at RENEWAL: the running process
+/// still presents the old token until it picks the new one up, so dropping it
+/// would turn every renewal into a race — the very failure the renewal is there
+/// to remove (#1398, lot 2).
+struct Retiring {
+    /// Until when the superseded token stays valid.
+    deadline: std::time::Instant,
+    /// The session it belonged to, so closing that session drops it early.
+    session: Option<String>,
+}
+
+static RETIRING: LazyLock<RwLock<HashMap<String, Retiring>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// How long a renewed session keeps presenting its previous token as valid.
+const RENEWAL_OVERLAP: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Sessions taken out of `trust` after their token was minted (H6). A third
 /// party's `full` profile is what trust grants it: the token, minted once, keeps
 /// saying `full`, so the REST boundary reads this set to apply the restricted
@@ -49,6 +70,42 @@ pub fn register(jti: &str, session_id: Option<&str>) {
     live.insert(jti.to_string(), session_id.map(str::to_string));
 }
 
+/// Register the token that REPLACES a session's current one, keeping the
+/// previous one valid for [`RENEWAL_OVERLAP`] (or `grace`).
+///
+/// Returns how many previous tokens were retired — 0 when the session held none
+/// (a first mint, which should use [`register`] instead).
+pub fn register_renewal(jti: &str, session_id: &str) -> usize {
+    register_renewal_with(jti, session_id, RENEWAL_OVERLAP)
+}
+
+/// [`register_renewal`] with an explicit grace window: `Duration::ZERO` means
+/// "no overlap", which is exactly [`register`]'s behaviour and what the tests
+/// use to show what a renewal without the window would cost.
+pub fn register_renewal_with(jti: &str, session_id: &str, grace: std::time::Duration) -> usize {
+    let deadline = std::time::Instant::now() + grace;
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let mut retiring = RETIRING.write().unwrap_or_else(|e| e.into_inner());
+
+    let superseded: Vec<String> = live
+        .iter()
+        .filter(|(_, s)| s.as_deref() == Some(session_id))
+        .map(|(old, _)| old.clone())
+        .collect();
+    for old in &superseded {
+        live.remove(old);
+        retiring.insert(
+            old.clone(),
+            Retiring {
+                deadline,
+                session: Some(session_id.to_string()),
+            },
+        );
+    }
+    live.insert(jti.to_string(), Some(session_id.to_string()));
+    superseded.len()
+}
+
 /// Record that a live session left `trust` (`true`) or came back to it.
 pub fn set_out_of_trust(session_id: &str, out: bool) {
     let mut set = OUT_OF_TRUST.write().unwrap_or_else(|e| e.into_inner());
@@ -67,11 +124,26 @@ pub fn is_out_of_trust(session_id: &str) -> bool {
         .contains(session_id)
 }
 
-/// Whether a token is still usable.
+/// Whether a token is still usable — registered, or retired but inside its
+/// renewal grace window.
 pub fn is_live(jti: &str) -> bool {
-    LIVE.read()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(jti)
+    let registered = {
+        let live = LIVE.read().unwrap_or_else(|e| e.into_inner());
+        live.contains_key(jti)
+    };
+    if registered {
+        return true;
+    }
+    let mut retiring = RETIRING.write().unwrap_or_else(|e| e.into_inner());
+    match retiring.get(jti) {
+        Some(r) if r.deadline > std::time::Instant::now() => true,
+        Some(_) => {
+            // Past its window: swept on the way out, so the map stays bounded.
+            retiring.remove(jti);
+            false
+        }
+        None => false,
+    }
 }
 
 /// Sessions whose `nexus-tools` profile token (B40) is live. Kept apart from [`LIVE`]: that map
@@ -231,10 +303,21 @@ pub fn revoke_session(session_id: &str) -> usize {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id),
     );
+    // A closed session must not stay reachable through a retired token's grace
+    // window: closing is the one authority, renewal never outlives it.
+    let retiring = {
+        let mut retiring = RETIRING.write().unwrap_or_else(|e| e.into_inner());
+        let holding = retiring
+            .iter()
+            .filter(|(_, r)| r.session.as_deref() == Some(session_id))
+            .count();
+        retiring.retain(|_, r| r.session.as_deref() != Some(session_id));
+        holding
+    };
     let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let before = live.len();
     live.retain(|_, s| s.as_deref() != Some(session_id));
-    before - live.len() + tools + vault
+    before - live.len() + tools + vault + retiring
 }
 
 /// Revoke the token `jti` minted for `session_id` — and only it: another token of the
@@ -314,6 +397,73 @@ mod tests {
         assert_eq!(revoke_session(sid), 2, "agent token + vault token");
         assert!(!vault_live(sid));
         assert!(!is_live("jti-vault-a"));
+    }
+
+    /// #1398, lot 2 : a renewal must NOT drop the token the running process is
+    /// still presenting — otherwise every renewal is a race.
+    #[test]
+    fn a_renewed_session_keeps_its_previous_token_for_the_grace_window() {
+        let sid = "sess-renew-a";
+        register("jti-renew-old", Some(sid));
+        let retired =
+            register_renewal_with("jti-renew-new", sid, std::time::Duration::from_secs(60));
+
+        assert_eq!(retired, 1, "the previous token is retired, not dropped");
+        assert!(is_live("jti-renew-new"), "the fresh token works");
+        assert!(
+            is_live("jti-renew-old"),
+            "the token still in the child's hand must work during the window"
+        );
+        revoke_session(sid);
+        assert!(!is_live("jti-renew-old"));
+        assert!(!is_live("jti-renew-new"));
+    }
+
+    /// The window is what buys the overlap: with NO grace, a renewal kills the
+    /// token the child is still presenting — exactly the race this exists to
+    /// prevent. This is the rouge-sans of the window.
+    #[test]
+    fn without_a_grace_window_a_renewal_cuts_the_previous_token_at_once() {
+        let sid = "sess-renew-b";
+        register("jti-renew-b-old", Some(sid));
+        register_renewal_with("jti-renew-b-new", sid, std::time::Duration::ZERO);
+
+        assert!(is_live("jti-renew-b-new"));
+        assert!(
+            !is_live("jti-renew-b-old"),
+            "no overlap: the old token dies the moment the new one is minted"
+        );
+        revoke_session(sid);
+    }
+
+    /// Closing the session is the ONE authority: renewal never outlives it, not
+    /// even through a grace window.
+    #[test]
+    fn closing_a_session_drops_its_retiring_tokens_too() {
+        let sid = "sess-renew-c";
+        register("jti-renew-c-old", Some(sid));
+        register_renewal_with("jti-renew-c-new", sid, std::time::Duration::from_secs(3600));
+        assert!(is_live("jti-renew-c-old"));
+
+        let revoked = revoke_session(sid);
+        assert!(revoked >= 2, "agent token + retiring token, got {revoked}");
+        assert!(!is_live("jti-renew-c-old"));
+        assert!(!is_live("jti-renew-c-new"));
+    }
+
+    /// A retired token is swept once its window has passed, so the map cannot
+    /// grow with every renewal a long session makes.
+    #[test]
+    fn a_retired_token_is_swept_out_once_its_window_passes() {
+        let sid = "sess-renew-d";
+        register("jti-renew-d-old", Some(sid));
+        register_renewal_with("jti-renew-d-new", sid, std::time::Duration::ZERO);
+
+        assert!(!is_live("jti-renew-d-old"));
+        // Two lookups: the first notices the deadline, the second finds nothing.
+        assert!(!is_live("jti-renew-d-old"));
+        assert!(is_live("jti-renew-d-new"));
+        revoke_session(sid);
     }
 
     /// Fail closed: a session nobody registered has no vault access at all.

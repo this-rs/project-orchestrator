@@ -134,7 +134,7 @@ server with a *third* kind of token, minted for it — never taken from the pers
 
 | Token | Carried as | Lifetime | Revocable? |
 |---|---|---|---|
-| `agent_session` | `PO_AUTH_TOKEN` in the agent's environment | `CHAT_SESSION_TOKEN_EXPIRY_SECS`, default **86400 s (24 h)** | yes — `jti` registered while the session lives, revoked when it closes |
+| `agent_session` | `PO_AUTH_TOKEN` in the agent's environment | `CHAT_SESSION_TOKEN_EXPIRY_SECS`, default **14400 s (4 h)**, renewed before expiry | yes — `jti` registered while the session lives, revoked when it closes |
 | vault | `PO_VAULT_TOKEN`, same value | same value | as of today: **no** (`jti: None` — its only bound is the expiry) |
 
 Three properties surprise people, so they are stated here rather than discovered
