@@ -331,6 +331,29 @@ async fn serve_connection(
 /// NOT interpret tools: the engine runs the `McpServer`. The first line sent is
 /// the handshake credential.
 #[cfg(unix)]
+/// What the native channel presents when the token file holds a credential it has not
+/// presented yet: `(the JSON-RPC line, the fresh token)`. `None` when the file is missing,
+/// blank, or still carries what was already presented — a channel never re-presents the
+/// same credential (#1398, lot 3).
+///
+/// Extracted from the relay loop so the decision is TESTED: the loop itself owns stdin and
+/// stdout of the process, which no test can hand it.
+fn renewal_line(path: &std::path::Path, presented: &str) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let fresh = raw.trim();
+    if fresh.is_empty() || fresh == presented {
+        return None;
+    }
+    let line = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": RENEW_METHOD,
+        "params": { "token": fresh },
+    })
+    .to_string();
+    Some((line, fresh.to_string()))
+}
+
 pub async fn relay(endpoint: String, token: String) -> Result<()> {
     let stream = tokio::net::UnixStream::connect(&endpoint)
         .await
@@ -369,22 +392,15 @@ pub async fn relay(endpoint: String, token: String) -> Result<()> {
                 }
                 _ = ticker.tick() => {
                     let Some(path) = token_file.as_deref() else { continue };
-                    let Ok(raw) = std::fs::read_to_string(path) else { continue };
-                    let fresh = raw.trim();
-                    if fresh.is_empty() || fresh == presented {
+                    let Some((line, fresh)) =
+                        renewal_line(std::path::Path::new(path), &presented)
+                    else {
                         continue;
-                    }
-                    let line = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": 0,
-                        "method": RENEW_METHOD,
-                        "params": { "token": fresh },
-                    })
-                    .to_string();
+                    };
                     chan_w.write_all(line.as_bytes()).await?;
                     chan_w.write_all(b"\n").await?;
                     chan_w.flush().await?;
-                    presented = fresh.to_string();
+                    presented = fresh;
                 }
             }
         }
@@ -819,6 +835,64 @@ mod tests {
             n, 0,
             "a revoked capability must close an open connection, got {line:?}"
         );
+    }
+
+    /// #1398, lot 3 : ce que le canal PRÉSENTE quand le fichier de jeton a changé — la
+    /// décision du relais, testée sur un fichier réel. Un fichier absent, vide ou inchangé
+    /// ne présente rien : le canal ne rejoue jamais le même credential.
+    #[test]
+    fn a_renewal_is_presented_only_when_the_token_file_holds_something_new() {
+        let dir = std::env::temp_dir().join(format!("po-channel-renew-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+
+        // Fichier absent : rien à présenter.
+        assert!(renewal_line(&path, "t1").is_none());
+
+        // Fichier blanc : rien non plus.
+        std::fs::write(&path, "  \n").unwrap();
+        assert!(renewal_line(&path, "t1").is_none());
+
+        // Même credential que celui déjà présenté : on ne le rejoue pas.
+        std::fs::write(&path, "t1\n").unwrap();
+        assert!(renewal_line(&path, "t1").is_none());
+
+        // Credential neuf : la ligne porte la méthode de renouvellement et le jeton.
+        std::fs::write(&path, "t2\n").unwrap();
+        let (line, fresh) = renewal_line(&path, "t1").expect("a fresh credential is presented");
+        assert_eq!(fresh, "t2");
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["method"], RENEW_METHOD);
+        assert_eq!(parsed["params"]["token"], "t2");
+        assert_eq!(parsed["id"], 0);
+
+        // Le même jeton une fois présenté ne l'est plus.
+        assert!(renewal_line(&path, &fresh).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un renouvellement sans jeton n'est pas un renouvellement : la demande est ignorée
+    /// plutôt que d'écraser la capacité par du vide.
+    #[test]
+    fn a_renewal_without_a_token_is_ignored() {
+        assert!(
+            renew_request(r#"{"jsonrpc":"2.0","id":1,"method":"auth/renew","params":{}}"#)
+                .is_none()
+        );
+        assert!(
+            renew_request(
+                r#"{"jsonrpc":"2.0","id":1,"method":"auth/renew","params":{"token":"   "}}"#
+            )
+            .is_none(),
+            "a blank token is not a credential"
+        );
+        let (id, token) = renew_request(
+            r#"{"jsonrpc":"2.0","id":7,"method":"auth/renew","params":{"token":" s1-new "}}"#,
+        )
+        .expect("a named token is a renewal");
+        assert_eq!(id, 7);
+        assert_eq!(token, "s1-new", "the token is trimmed");
     }
 
     /// #1398, lot 3 : the native channel has no 401 to answer, so a renewed
