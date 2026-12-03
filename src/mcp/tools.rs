@@ -1241,7 +1241,7 @@ fn skill_tool() -> ToolDefinition {
                     "description": "Operation to perform"
                 },
                 "skill_id": {"type": "string", "description": "Skill UUID (get/update/delete/get_members/add_member/remove_member/activate/export)"},
-                "project_id": {"type": "string", "description": "Project UUID (list/create/import)"},
+                "project_id": {"type": "string", "description": "Project UUID (create/import; list: optional — omit it to list the transverse library, which is visible from every project)"},
                 "name": {"type": "string", "description": "Skill name (create/update)"},
                 "description": {"type": "string", "description": "Skill description (create/update)"},
                 "status": {"type": "string", "description": "Status (update): emerging, active, dormant, archived, imported"},
