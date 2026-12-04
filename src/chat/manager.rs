@@ -32833,7 +32833,13 @@ mod tests {
         assert_eq!(wire["engine"], "agent", "{wire}");
         let degraded: Vec<String> = serde_json::from_value(wire["degraded_features"].clone())
             .unwrap_or_else(|_| panic!("degraded_features missing: {wire}"));
-        for lost in ["hooks", "compaction", "images"] {
+        assert_host_hook_fallback(&wire, &degraded);
+        for lost in [
+            "compaction",
+            "images",
+            "project_orchestrator_tools",
+            "subagents",
+        ] {
             assert!(
                 degraded.iter().any(|d| d == lost),
                 "{lost} must be listed: {degraded:?}"
@@ -32866,6 +32872,23 @@ mod tests {
         serde_json::to_value(&init).unwrap()
     }
 
+    /// B14 exists around this session's turns; it does not add protocol/synchronous hooks.
+    fn assert_host_hook_fallback(wire: &serde_json::Value, degraded: &[String]) {
+        assert_eq!(wire["capabilities"]["hooks"], "none", "{wire}");
+        assert_eq!(
+            degraded
+                .iter()
+                .filter(|d| d.as_str() == "hooks_fallback")
+                .count(),
+            1,
+            "one constructed host fallback must be reported: {degraded:?}"
+        );
+        assert!(
+            !degraded.iter().any(|d| d == "hooks"),
+            "the fallback replaces the blanket hooks absence: {degraded:?}"
+        );
+    }
+
     #[tokio::test]
     async fn the_agent_system_init_lists_what_the_session_capabilities_do_not_cover() {
         // A provider that declares images and a compaction signal: those two are not missing.
@@ -32879,8 +32902,8 @@ mod tests {
         assert_eq!(wire["engine"], "agent", "{wire}");
         let degraded: Vec<String> =
             serde_json::from_value(wire["degraded_features"].clone()).expect("a list");
-        // This provider runs no hooks in its loop: the graph hooks are listed...
-        assert!(degraded.iter().any(|d| d == "hooks"), "{degraded:?}");
+        // The provider runs no hooks in its loop, but the opener constructed B14.
+        assert_host_hook_fallback(&wire, &degraded);
         // ...what the engine ported is not claimed missing...
         let ported = ["enrichment", "message_queue", "auto_continue", "nats"];
         assert!(
@@ -32898,6 +32921,7 @@ mod tests {
         let wire = real_agent_system_init(&manager, &fake).await;
         let degraded: Vec<String> =
             serde_json::from_value(wire["degraded_features"].clone()).unwrap();
+        assert_host_hook_fallback(&wire, &degraded);
         assert!(
             degraded.iter().any(|d| d == "images") && degraded.iter().any(|d| d == "compaction")
         );
