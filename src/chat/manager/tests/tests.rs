@@ -112,7 +112,7 @@ use std::time::Duration;
 
 /// The configuration of the manager tests: Claude Code on the HISTORICAL engine, which
 /// most of them exercise (the default is the agent engine since M2: `agent_manager`).
-fn test_config() -> ChatConfig {
+pub(super) fn test_config() -> ChatConfig {
     ChatConfig {
         provider_path: crate::chat::config::ProviderPath::Legacy,
         mcp_server_path: PathBuf::from("/usr/bin/mcp_server"),
