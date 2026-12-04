@@ -100,3 +100,34 @@ explicit GH_CONFIG_DIR/account/Enterprise routing, Codex/ACP-owned shell context
 shipped binary still need separate implementation/verification. Do not equate an isolated
 HOME's missing login with a missing host login, and do not send an Enterprise credential as a
 generic `GH_TOKEN`. Synthetic helper tests do not attest a real authenticated connection.
+
+## Roots — delivered state (HOST-ROOTS, 04/12/2026)
+
+Fixture 4 of the list above is now exercised. What the code does, and what it does **not**:
+
+| Case | Declared | Effective | Behaviour |
+|---|---|---|---|
+| alias of an existing directory (internal or external) | the alias | the directory it names | kept, handed in its effective spelling, and said in the opening's `notices` |
+| absent / dangling alias / moved target / not a directory | — | none | **explicit** root (a caller's extra directory): the opening is refused by name — HTTP 422 `root_unrepresentable`, not retryable; **workspace-derived** root: left out and said (a member on another machine, measured on the obrain DGX path) |
+| any of the above whose target is a denied place | — | a place no file tool may reach | refused: naming an alias never grants its target (the denial list is judged on the effective path) |
+| session working directory | kept exactly as declared | resolved by the harness before its first tool | not rewritten here — see below |
+
+**Why the working directory is not rewritten at this seam.** Canonicalizing it here was tried on
+2026-12-04 and measured wrong: this module's own neighbours compare a session's `cwd` with a
+project's `root_path` (both declared), so canonicalizing one side made a session lose its own
+project and the graph hooks returned no context
+(`chat::agent_e2e_tests::parity::the_graph_hooks_answer_after_a_tool_and_before_a_compaction`).
+The permission perimeter is unchanged either way: the effective path names the same inode.
+
+Hooks: `crate::chat::envelope::{effective_path, denied_place, RootRejection, resolve_harness_root}`
+and `ChatManager::resolve_add_dirs` (`ResolvedAddDirs`).
+
+Tests (red without / green with replayed): `chat::envelope::tests` 46 (8 of them new: symlinked
+root, external alias, denied alias, absent/dangling, moved target, file), and
+`test_resolve_add_dirs_{explicit, resolves_a_symlinked_project_root, refuses_a_dangling_explicit_root,
+workspace, workspace_not_found, empty}`. Bypassing `resolve_harness_root` turns 10 tests red while
+the 42 pre-existing envelope tests stay green.
+
+Not covered here: whether a real `codex app-server` sandbox then accepts the writes. The Nexus
+side resolves the roots before its first tool (`agent::roots`) and is proven against `fake_codex`
+only; the real-instance attestation belongs to the parity gate.
