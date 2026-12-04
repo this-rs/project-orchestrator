@@ -833,7 +833,10 @@ mod tests {
         declared.vision = Some(true);
         let p = build_native_provider(&declared, None).unwrap();
         let caps = p.capabilities(Some("m"));
-        assert!(caps.images, "the operator's declaration is taken, no probe ran");
+        assert!(
+            caps.images,
+            "the operator's declaration is taken, no probe ran"
+        );
         assert_eq!(
             caps.images_source,
             ImageSupportSource::Configured,
