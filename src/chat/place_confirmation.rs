@@ -26,6 +26,19 @@
 //! Every step is written to the append-only audit (`ExecutionPlaceEvent`) by the handlers.
 //! Requests are idempotent (the same task, owner and repository give back the same pending
 //! placement) and bounded ([`MAX_PENDING_PER_OWNER`], [`MAX_PENDING`], [`PENDING_TTL`]).
+//!
+//! # What a session with no owner means here
+//!
+//! The asker must name a person, and a session whose record names nobody is refused
+//! ([`person_in_front`]) — even when it runs in `bypassPermissions`, because the harness answers
+//! for an owner it can identify and never for one it cannot. That refusal is right; it is not
+//! free. Measured 02/12/2026: 1 306 of 3 571 sessions belonged to nobody, 706 of them without a
+//! `spawned_by` — real conversations, whose `owner` was never written at opening and never written
+//! after it, and one agent spent a whole turn discovering by 403 that its worktree route was
+//! closed for good. Two things are therefore said where the refusal is raised: the way through
+//! (`execution_place: "project"`) and why a conversation would name a person again (the open now
+//! chains its sources, and a person who resumes an ownerless session makes it theirs —
+//! `ChatManager::adopt_ownerless_session`).
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -35,7 +48,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::auth::jwt::{Claims, ANONYMOUS_USER_ID};
+use crate::auth::jwt::Claims;
 use crate::neo4j::models::ChatSessionNode;
 use crate::runner::ephemeral_worktree::PlannedWorktree;
 
@@ -115,23 +128,24 @@ pub fn person_in_front(
                 .is_some_and(|s| !s.trim().is_empty())
             {
                 return Err(PlacementError::NoPersonInFront(
-                    "the asking session was spawned (a delegated task, a sub-agent, a runner or a protocol run): nobody is in front of it to answer",
+                    "the asking session was spawned (a delegated task, a sub-agent, a runner or a \
+                     protocol run): nobody is in front of it to answer. Delegate with \
+                     execution_place \"project\" instead, or run it from a conversation a person is \
+                     in front of.",
                 ));
             }
-            let owner = session
-                .owner
-                .as_deref()
-                .map(str::trim)
-                .filter(|o| !o.is_empty() && *o != ANONYMOUS_USER_ID.to_string());
-            match owner {
+            match super::manager::named_person(session.owner.clone()) {
                 Some(owner) => Ok((
-                    owner.to_string(),
+                    owner,
                     Requester::Session {
                         session_id: session.id,
                     },
                 )),
                 None => Err(PlacementError::NoPersonInFront(
-                    "the asking session belongs to no signed-in person",
+                    "the asking session belongs to no signed-in person, so nobody would answer \
+                     « exécute dans X ». Delegate with execution_place \"project\" instead, or from \
+                     a conversation that belongs to a person (one who resumes an ownerless session \
+                     makes it theirs).",
                 )),
             }
         }
@@ -140,7 +154,9 @@ pub fn person_in_front(
                 Ok((c.sub.clone(), Requester::Person { sub: c.sub.clone() }))
             }
             _ => Err(PlacementError::NoPersonInFront(
-                "the caller is not a person signed in with their own token",
+                "the caller is not a person signed in with their own token, so nobody would answer \
+                 « exécute dans X ». Delegate with execution_place \"project\" instead, or from a \
+                 conversation a person is in front of.",
             )),
         },
     }
@@ -435,7 +451,7 @@ mod tests {
             person_in_front(None, Some(&server_opened)),
             Err(PlacementError::NoPersonInFront(_))
         ));
-        let anonymous = session(Some(&ANONYMOUS_USER_ID.to_string()), None);
+        let anonymous = session(Some(&crate::auth::jwt::ANONYMOUS_USER_ID.to_string()), None);
         assert!(matches!(
             person_in_front(None, Some(&anonymous)),
             Err(PlacementError::NoPersonInFront(_))
@@ -453,6 +469,31 @@ mod tests {
                     Err(PlacementError::NoPersonInFront(_))
                 ),
                 "{claims:?}"
+            );
+        }
+    }
+
+    /// A refusal that does not say where to go is a dead end: measured 02/12/2026, an agent spent
+    /// a whole turn on `execution_place_no_person` and then announced to its person that the PO
+    /// route was blocked, without ever seeing that `execution_place: "project"` was open to it.
+    #[test]
+    fn every_refusal_names_the_way_through() {
+        let spawned = session(Some(SUB), Some(r#"{"type":"delegation"}"#));
+        let ownerless = session(None, None);
+        let cases = [
+            person_in_front(None, Some(&spawned)).unwrap_err(),
+            person_in_front(None, Some(&ownerless)).unwrap_err(),
+            person_in_front(Some(&agent_token(SUB)), None).unwrap_err(),
+        ];
+        for err in cases {
+            let message = err.to_string();
+            assert!(
+                message.starts_with("execution_place_no_person"),
+                "the stable code stays: {message}"
+            );
+            assert!(
+                message.contains("execution_place \"project\""),
+                "the way through is named: {message}"
             );
         }
     }

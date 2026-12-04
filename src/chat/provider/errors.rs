@@ -29,6 +29,13 @@ pub struct OpenFailure {
     /// Provider instance concerned, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+    /// `cli_not_found` only: the program this provider runs, its BASE NAME alone
+    /// (`codex`, `claude`, `opencode`) — never its directory, never its arguments.
+    /// The interface has a sentence of its own for a named program (« codex » n'est pas
+    /// installé sur le serveur…) and falls back to "the provider's command-line tool"
+    /// without it: measured 02/12/2026, a Codex instance named nothing at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     /// Suggested action (for `auth_required`: the login command to run).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
@@ -114,7 +121,8 @@ pub struct AutoVaultLocked {
 }
 
 impl OpenFailure {
-    /// JSON body: `{ "error", "code", "provider_id"?, "action"?, "retryable", "retry_after_ms"? }`.
+    /// JSON body: `{ "error", "code", "provider_id"?, "program"?, "action"?, "retryable",
+    /// "retry_after_ms"? }`.
     pub fn to_json(&self) -> serde_json::Value {
         let mut body = serde_json::Map::new();
         body.insert(
@@ -129,6 +137,12 @@ impl OpenFailure {
             body.insert(
                 "provider_id".to_string(),
                 serde_json::Value::String(provider_id.clone()),
+            );
+        }
+        if let Some(program) = &self.program {
+            body.insert(
+                "program".to_string(),
+                serde_json::Value::String(program.clone()),
             );
         }
         if let Some(action) = &self.action {
@@ -334,7 +348,7 @@ pub fn quota_exhausted_message(resets_at_ms: u64) -> String {
 ///
 /// The program comes from the SDK, sometimes with its arguments; only its base name is kept and
 /// nothing else is echoed (a path or a credential must never reach the browser).
-fn missing_program_message(program: &str) -> &'static str {
+fn missing_program_message(program: &str) -> String {
     match program_base_name(program) {
         // The agent engine (DeepSeek, Codex, ACP, the native harness) runs the chat through
         // `mcp_server`, resolved next to the server binary (MCP_SERVER_PATH, then the sibling,
@@ -343,12 +357,26 @@ fn missing_program_message(program: &str) -> &'static str {
             "The chat engine's `mcp_server` executable is missing: a chat on a provider instance \
              (DeepSeek, Codex, an ACP agent, the native harness) runs through it. It must sit \
              next to the orchestrator binary, be named by MCP_SERVER_PATH, or be on the PATH."
+                .to_string()
         }
         Some("claude") => {
             "The `claude` command-line tool (the built-in Claude Code engine) is not installed \
              on the server, or absent from its PATH."
+                .to_string()
         }
-        _ => "The provider's command-line tool is not installed on the server, or absent from its PATH.",
+        // Any other provider program (`codex`, an ACP agent's command, `opencode`): NAME it,
+        // and say what the person can do. Measured 02/12/2026 on a Codex instance: the generic
+        // sentence named neither the program nor a way out, while the server's own PATH was
+        // launchd's bare `/usr/bin:/bin` and `codex` sat in `/opt/homebrew/bin`.
+        Some(name) => format!(
+            "`{name}` is not installed on the server, or absent from its PATH. Install it, or \
+             give the server's processes a PATH that holds it (Settings → Chat → Process PATH, \
+             or `chat.process_path` in config.yaml)."
+        ),
+        // The SDK named nothing usable: say what is known, without inventing a program.
+        None => "The provider's command-line tool is not installed on the server, or absent from \
+             its PATH."
+            .to_string(),
     }
 }
 
@@ -379,6 +407,7 @@ fn program_base_name(program: &str) -> Option<&str> {
 /// frontend, while the rejected credential is the provider's, not the user's.
 pub fn open_failure(err: &ProviderError, provider_id: Option<&str>) -> OpenFailure {
     let mut action: Option<String> = None;
+    let mut program: Option<String> = None;
     let mut retry_after_ms: Option<u64> = None;
     let mut resets_at_ms: Option<u64> = None;
     let (status, code, message): (u16, &'static str, String) = match err {
@@ -387,11 +416,11 @@ pub fn open_failure(err: &ProviderError, provider_id: Option<&str>) -> OpenFailu
         // 25/11/2026: a cleaned `target/release` left the server running from a deleted binary,
         // and every DeepSeek chat answered "the provider's command-line tool is not installed",
         // which named the provider while the missing file was the engine's own `mcp_server`.
-        ProviderError::CliNotFound { program } => (
-            424,
-            err.kind(),
-            missing_program_message(program).to_string(),
-        ),
+        ProviderError::CliNotFound { program: missing } => {
+            // The BASE NAME only: a path or an argument must never reach the browser.
+            program = program_base_name(missing).map(str::to_owned);
+            (424, err.kind(), missing_program_message(missing))
+        }
         ProviderError::AuthRequired { login_hint } => {
             action = login_hint.clone();
             (
@@ -498,6 +527,7 @@ pub fn open_failure(err: &ProviderError, provider_id: Option<&str>) -> OpenFailu
         code,
         message,
         provider_id: provider_id.map(|id| id.to_string()),
+        program,
         action,
         retryable: err.retryable(),
         retry_after_ms,
@@ -559,6 +589,7 @@ impl SessionLimitReached {
                 self, self.active
             ),
             provider_id: None,
+            program: None,
             action: Some("close_a_session".to_string()),
             retryable: true,
             retry_after_ms: Some(30_000),
@@ -684,6 +715,7 @@ pub fn resolve_failure(err: &ResolveError) -> OpenFailure {
         code: err.code(),
         message,
         provider_id,
+        program: None,
         action: None,
         retryable,
         retry_after_ms: None,
@@ -737,14 +769,34 @@ mod missing_program_tests {
         assert!(!said.contains("dangerously"), "{said}");
     }
 
+    /// Tout autre programme est NOMMÉ (`codex`, `opencode`, l'agent d'une instance ACP) :
+    /// l'écran a une phrase pour le cas nommé (« {program} » n'est pas installé sur le
+    /// serveur…) et retombait sur la générique faute du nom — MESURÉ le 02/12/2026, une
+    /// instance Codex ne nommait rien, alors que le serveur tournait avec le PATH nu de
+    /// launchd et que `codex` était dans `/opt/homebrew/bin`. Ce que la phrase doit continuer
+    /// de ne jamais faire, c'est faire porter au fournisseur la faute d'un fichier du moteur :
+    /// nommer le programme est précisément ce qui l'en empêche.
     #[test]
-    fn an_unknown_program_keeps_the_generic_sentence() {
+    fn every_other_program_is_named_and_told_what_to_do() {
         let said = missing_program_message("opencode --serve");
+        assert!(said.contains("`opencode`"), "{said}");
+        // What the person can do about it, without a path and without the arguments.
+        assert!(said.contains("Process PATH"), "{said}");
+        assert!(!said.contains("--serve"), "{said}");
+        assert!(
+            !said.starts_with("The provider's command-line tool is not installed"),
+            "{said}"
+        );
+    }
+
+    /// Le seul cas qui garde la phrase générique : un SDK qui ne donne aucun nom exploitable.
+    #[test]
+    fn a_program_without_a_name_keeps_the_generic_sentence() {
+        let said = missing_program_message("   ");
         assert!(
             said.starts_with("The provider's command-line tool is not installed"),
             "{said}"
         );
-        assert!(!said.contains("opencode"), "{said}");
     }
 
     #[test]
@@ -858,6 +910,36 @@ mod tests {
         );
         assert!(!failure.retryable);
         assert_eq!(failure.action, None);
+    }
+
+    #[test]
+    fn a_missing_provider_program_is_named_and_the_way_out_is_given() {
+        // MESURÉ le 02/12/2026: a Codex instance answered "the provider's command-line tool
+        // is not installed", naming neither the program nor anything to do about it — the
+        // server's own PATH was launchd's bare one and `codex` sat in `/opt/homebrew/bin`.
+        // The interface already has a sentence that names it, picked on `program`; nothing
+        // filled the field.
+        let failure = assert_mapped(
+            ProviderError::CliNotFound {
+                program: "/opt/homebrew/bin/codex".to_string(),
+            },
+            424,
+            "cli_not_found",
+        );
+        assert_eq!(failure.program.as_deref(), Some("codex"));
+        assert_eq!(failure.to_json()["program"], serde_json::json!("codex"));
+        // The sentence names the program and says what to do about it; the path stays out.
+        assert!(failure.message.contains("`codex`"), "{}", failure.message);
+        assert!(
+            failure.message.contains("Process PATH"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("/opt/homebrew"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]

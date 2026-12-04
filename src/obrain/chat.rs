@@ -1788,6 +1788,46 @@ impl ChatStore for ObrainGraphStore {
         .await
     }
 
+    async fn update_chat_session_owner(&self, id: Uuid, owner: &str) -> Result<bool> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(anyhow!(
+                "a session's owner is a person: a blank one is refused"
+            ));
+        }
+        let proprietaire = owner.to_string();
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let Some(ancienne) = Self::entree_session_de(w, id)? else {
+                    return Ok(false);
+                };
+                // Adoption orpheline, conditionnelle (parité avec le Neo4j SET gardé par
+                // `WHERE s.owner IS NULL OR trim(s.owner) = ''`) : un propriétaire déjà posé
+                // n'est jamais écrasé. On rend `false` quand rien n'a été écrit.
+                if ancienne
+                    .session
+                    .owner
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty())
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                let noeud = ancienne.noeud;
+                w.etape()?;
+                w.poser(noeud, "owner", Value::from(proprietaire.clone()));
+                w.poser(noeud, "updated_at", Value::from(Utc::now().to_rfc3339()));
+                let entree = Self::relire_session(w, &ancienne)?;
+                w.rendre_durable()?;
+                w.index_mut()?.chat.publier_session(entree);
+                Ok(true)
+            },
+        )
+        .await
+    }
+
     async fn update_chat_session_permission_mode(&self, id: Uuid, mode: &str) -> Result<()> {
         let m = mode.to_string();
         self.ecrire(
@@ -4234,6 +4274,59 @@ mod tests {
         assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
         assert_eq!(store.get_segments("conv").await.unwrap(), segments);
         assert_eq!(store.get_boundaries("conv").await.unwrap(), frontieres);
+    }
+
+    /// P11b sur obrain : le propriétaire s'écrit **une seule fois**, sur une session qui
+    /// n'en nomme aucun, et un propriétaire blanc est refusé — c'est une personne, pas une
+    /// chaîne. Même règle que le store Neo4j ; le port de #1411 n'avait pas de test.
+    #[tokio::test]
+    async fn p11b_le_proprietaire_s_ecrit_une_fois_et_jamais_blanc() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = ouvrir(&base);
+        let s = session(Uuid::new_v4());
+        store.create_chat_session(&s).await.unwrap();
+
+        // Une personne reprend une session sans propriétaire : elle devient sienne.
+        assert!(
+            store
+                .update_chat_session_owner(s.id, "alice")
+                .await
+                .unwrap(),
+            "the first person to resume an ownerless session becomes its owner"
+        );
+        assert_eq!(
+            store
+                .get_chat_session(s.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Une seconde ne la lui prend pas en silence.
+        assert!(
+            !store.update_chat_session_owner(s.id, "bob").await.unwrap(),
+            "a session that already names somebody keeps its owner"
+        );
+        assert_eq!(
+            store
+                .get_chat_session(s.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Un propriétaire blanc n'est pas un propriétaire.
+        assert!(
+            store.update_chat_session_owner(s.id, "   ").await.is_err(),
+            "a blank owner is refused, not written"
+        );
     }
 
     /// C5: the `updated_at` a fingerprint write puts on disk is the one served,

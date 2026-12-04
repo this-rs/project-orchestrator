@@ -1117,8 +1117,13 @@ jobs:
     # job that moved to another instance recompiled the whole workspace (Build: 4 min 53 s
     # on an empty commit, 19/10/2026).
     runs-on: ${{ (vars.CI_SELF_HOSTED_LABEL != '' && needs.resolve-runner.outputs.cov == 'true' && github.event_name != 'schedule' && !inputs.fresh && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('{0}-cov', vars.CI_SELF_HOSTED_LABEL) || 'ubuntu-latest' }}
-    # Backstop: a hung test used to keep this job alive for 1-2 hours.
-    timeout-minutes: 50
+    # Backstop: a hung test used to keep this job alive for 1-2 hours. Raised from 50 on
+    # 03/12/2026 because it was killing LEGITIMATE work: `rust-cache` is keyed on Cargo.lock,
+    # so any PR that touches a dependency (a security bump, a git-repo pin) rebuilds all 1007
+    # dependencies under instrumentation on a 2-core runner. Measured that day: warm cache
+    # 20 min 27 s on main, cold build cut at 50 min inside "Collect coverage — unit tests".
+    # 90 still catches a hung test, which is what this guard is for.
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: read

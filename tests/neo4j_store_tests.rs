@@ -1293,6 +1293,59 @@ fn an_event(
     }
 }
 
+/// `update_chat_session_owner`: written once over a session that names nobody, and never over
+/// somebody's — the rule the adoption rests on (`ChatManager::adopt_ownerless_session`), run here
+/// against the REAL store, through the `&dyn GraphStore` delegation layer as every other method.
+///
+/// Review of #1406, 2: two persons resuming the same ownerless conversation both read « nobody ».
+/// The conditional write is what makes only one of them win, so it is checked here, where a
+/// blind `SET` would be invisible to the mock.
+#[tokio::test]
+async fn test_chat_session_owner_is_written_only_over_a_session_that_names_nobody() {
+    let client = store_or_skip!();
+    let store: &dyn GraphStore = &client;
+
+    let session = a_chat_session(None);
+    store.create_chat_session(&session).await.unwrap();
+    let read = store.get_chat_session(session.id).await.unwrap().unwrap();
+    assert!(read.named_owner().is_none(), "created without an owner");
+
+    // Nobody's session: the write wins, and says so.
+    let person = Uuid::new_v4().to_string();
+    assert!(
+        store
+            .update_chat_session_owner(session.id, &person)
+            .await
+            .unwrap(),
+        "a session that names nobody is adopted"
+    );
+    let read = store.get_chat_session(session.id).await.unwrap().unwrap();
+    assert_eq!(read.named_owner(), Some(person.as_str()));
+
+    // Somebody's session: the second write is refused, and the owner is unchanged.
+    let intruder = Uuid::new_v4().to_string();
+    assert!(
+        !store
+            .update_chat_session_owner(session.id, &intruder)
+            .await
+            .unwrap(),
+        "a session that names somebody keeps them"
+    );
+    let read = store.get_chat_session(session.id).await.unwrap().unwrap();
+    assert_eq!(read.named_owner(), Some(person.as_str()));
+
+    // An empty owner is not a person: refused rather than written (a blank reads back as nobody).
+    assert!(store
+        .update_chat_session_owner(session.id, "   ")
+        .await
+        .is_err());
+    // An unknown session: no row, so no write, and no lie about it.
+    assert!(!store
+        .update_chat_session_owner(Uuid::new_v4(), &intruder)
+        .await
+        .unwrap());
+}
+
 #[tokio::test]
 async fn test_chat_session_fields_round_trip_and_unknown_ids_match_nothing() {
     let client = store_or_skip!();

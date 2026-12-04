@@ -698,6 +698,11 @@ mod tests {
         let claims = decode_jwt(&human, SECRET).unwrap();
         let (agent_session, jti) = generate_session_token(&claims, None, SECRET, 3600).unwrap();
         crate::auth::agent_tokens::register(&jti, None);
+        // #1398 : a vault token is only worth anything while its session lives.
+        // These tests carry the tokens a live session would hold, so they
+        // record the sessions as live — as `ChatManager` does at spawn.
+        crate::auth::agent_tokens::register_vault("session-1");
+        crate::auth::agent_tokens::register_vault("session-2");
         Tokens {
             agent_session,
             vault_s1: generate_vault_token(&claims, "session-1", SECRET, 3600).unwrap(),

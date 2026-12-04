@@ -4097,6 +4097,7 @@ impl AgentRuntime {
         }
         handle.closed.cancel();
         crate::auth::agent_tokens::revoke_session(session_id);
+        crate::auth::token_file::remove(&crate::auth::token_file::default_root(), session_id);
         super::provider::nexus_tools::forget_search_origins(session_id);
         sessions.remove(session_id);
         Ok(())

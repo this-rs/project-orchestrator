@@ -5518,8 +5518,16 @@ impl ToolHandler {
 
             // ── P10: Skills (9 tools) ──────────────────────────────────
             "list_skills" => {
-                let project_id = extract_id(args, "project_id")?;
-                let mut query = vec![("project_id".to_string(), project_id)];
+                // `project_id` is OPTIONAL: `GET /api/skills` declares it as
+                // `Option<Uuid>` (`SkillsListQuery`, src/api/skill_handlers.rs) and
+                // documents that omitting it lists the transverse library, visible
+                // from every project. So push the parameter only when the caller
+                // gave it — never a sentinel, never an empty string. A value that
+                // IS given is still validated as a UUID by `extract_id`.
+                let mut query = Vec::new();
+                if args.get("project_id").is_some_and(|v| !v.is_null()) {
+                    query.push(("project_id".to_string(), extract_id(args, "project_id")?));
+                }
                 if let Some(s) = args.get("status").and_then(|v| v.as_str()) {
                     query.push(("status".to_string(), s.to_string()));
                 }
@@ -11724,6 +11732,29 @@ mod tests {
             .unwrap();
         assert_eq!(result["method"], "GET");
         assert_eq!(result["path"], "/api/skills");
+        assert_eq!(
+            result["query"],
+            format!("project_id={}", UUID1),
+            "project_id should be forwarded as query param"
+        );
+    }
+
+    /// Omitting `project_id` lists the transverse library, which the HTTP
+    /// endpoint already supports (`SkillsListQuery.project_id: Option<Uuid>`).
+    /// The MCP arm must therefore not inject a parameter the caller never gave.
+    #[tokio::test]
+    async fn test_http_list_skills_without_project_id() {
+        let (handler, _) = make_http_handler().await;
+        let result = handler
+            .handle("list_skills", Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "GET");
+        assert_eq!(result["path"], "/api/skills");
+        assert_eq!(
+            result["query"], "",
+            "no project_id query param when the caller omits it"
+        );
     }
 
     #[tokio::test]

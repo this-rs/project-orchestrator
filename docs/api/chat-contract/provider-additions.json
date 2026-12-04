@@ -194,6 +194,7 @@
         "error": "string (message court, sans détail interne)",
         "code": "string",
         "provider_id": "string?",
+        "program": "string? (nom de base du programme manquant, cli_not_found seulement)",
         "action": "string?",
         "retryable": "boolean",
         "retry_after_ms": "number?"
