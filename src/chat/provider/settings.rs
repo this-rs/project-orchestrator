@@ -86,6 +86,16 @@ where
     Option::<u64>::deserialize(deserializer).map(Some)
 }
 
+/// `vision` in a patch: absent = left untouched, `null` = cleared (back to
+/// unknown), a boolean = declared. Same tri-state as the declared window: a
+/// declaration made by mistake must be removable without deleting the instance.
+fn deserialize_declared_vision<'de, D>(deserializer: D) -> Result<Option<Option<bool>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<bool>::deserialize(deserializer).map(Some)
+}
+
 /// Where a credential lives. The value is never held here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -187,6 +197,18 @@ pub struct InstanceDraft {
     /// instance and the models it serves. Absent = nothing is declared.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Declared vision of every model the instance serves (`openai_compatible`
+    /// only): `Some(true)` they read images, `Some(false)` none does, `None`
+    /// (absent) claims nothing. A declaration is never a measurement: the
+    /// provenance stays `configured`.
+    #[serde(default)]
+    pub vision: Option<bool>,
+    /// Opt-in to spend ONE one-pixel probe per model to MEASURE vision when the
+    /// catalogue says nothing (`openai_compatible` only). Off by default: the
+    /// operator chooses to spend that request. A probe that decides sets the
+    /// provenance to `probed`, never `configured`.
+    #[serde(default)]
+    pub vision_probe: Option<bool>,
     /// Where the cost comes from.
     #[serde(default)]
     pub cost_source: Option<String>,
@@ -241,6 +263,14 @@ pub struct InstancePatch {
     /// `null` = clear it (back to unknown); a number = declare it.
     #[serde(default, deserialize_with = "deserialize_declared_window")]
     pub context_window: Option<Option<u64>>,
+    /// Declared vision. Absent = leave the stored value untouched; `null` =
+    /// clear it (back to unknown); a boolean = declare it.
+    #[serde(default, deserialize_with = "deserialize_declared_vision")]
+    pub vision: Option<Option<bool>>,
+    /// Opt-in vision probe. Absent = leave the stored value untouched; a boolean
+    /// = set it (a probe then runs only when the catalogue says nothing).
+    #[serde(default)]
+    pub vision_probe: Option<bool>,
     /// Cost source.
     #[serde(default)]
     pub cost_source: Option<String>,
@@ -302,6 +332,14 @@ pub struct InstanceRecord {
     /// compaction.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Declared vision of every model the instance serves; `None` = nothing
+    /// claimed (unknown). A declaration is `configured`, never `probed`.
+    #[serde(default)]
+    pub vision: Option<bool>,
+    /// Opt-in one-pixel vision probe; off by default, and only read when the
+    /// catalogue says nothing (a probe then sets `probed`, never `configured`).
+    #[serde(default)]
+    pub vision_probe: bool,
     /// Cost source.
     pub cost_source: String,
     /// Credential reference.
@@ -1316,6 +1354,11 @@ pub fn record_from_draft(
             "preset: an anthropic instance has no dialect preset (it speaks the Messages API)",
         ));
     }
+    if (draft.vision.is_some() || draft.vision_probe.is_some()) && kind != "openai_compatible" {
+        return Err(invalid(
+            "vision and vision_probe apply to openai_compatible instances only",
+        ));
+    }
     if !remote && draft_has_remote_fields(draft) {
         return Err(invalid(
             "host, ssh_user, ssh_port, host_key, remote_cwd and allow_trust belong to claude_code_remote",
@@ -1440,6 +1483,8 @@ pub fn record_from_draft(
         origin,
         default_model: draft.default_model.clone().filter(|m| !m.trim().is_empty()),
         context_window: draft.context_window,
+        vision: draft.vision,
+        vision_probe: draft.vision_probe.unwrap_or(false),
         cost_source,
         credential_ref,
         host: remote.then(|| draft.host.clone()).flatten(),
@@ -1588,6 +1633,19 @@ pub fn apply_patch(
             validate_context_window(value)?;
         }
         next.context_window = window;
+    }
+    // Vision and the probe are `openai_compatible` quirks (they ride
+    // `EndpointQuirks`); a declaration here is `configured`, never `probed`.
+    if (patch.vision.is_some() || patch.vision_probe.is_some()) && old.kind != "openai_compatible" {
+        return Err(invalid(
+            "vision and vision_probe apply to openai_compatible instances only",
+        ));
+    }
+    if let Some(vision) = patch.vision {
+        next.vision = vision;
+    }
+    if let Some(probe) = patch.vision_probe {
+        next.vision_probe = probe;
     }
     if let Some(cost) = patch.cost_source.as_ref() {
         if !COST_SOURCES.contains(&cost.as_str()) {
@@ -2041,6 +2099,78 @@ mod tests {
         // A declaration the router would refuse is refused here too.
         let too_small = patch(serde_json::json!({"context_window": 10}));
         assert!(apply_patch(&old, &too_small, &policy, &[]).is_err());
+    }
+
+    #[test]
+    fn a_vision_declaration_is_stored_and_the_probe_is_opt_in() {
+        let mut d = draft();
+        d.vision = Some(true);
+        d.vision_probe = Some(true);
+        let r = record_from_draft(&d, &EndpointPolicy::default(), &[]).unwrap();
+        assert_eq!(r.vision, Some(true));
+        assert!(r.vision_probe);
+        // The round-trip through the settings document keeps both.
+        let back: InstanceRecord =
+            serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back.vision, Some(true));
+        assert!(back.vision_probe);
+        // Absent = nothing claimed, probe off: the conservative default, never a
+        // negative verdict.
+        let plain = record_from_draft(&draft(), &EndpointPolicy::default(), &[]).unwrap();
+        assert_eq!(plain.vision, None);
+        assert!(!plain.vision_probe);
+    }
+
+    #[test]
+    fn a_vision_patch_declares_clears_or_leaves() {
+        let policy = EndpointPolicy::default();
+        let old = record_from_draft(&draft(), &policy, &[]).unwrap();
+        let patch =
+            |body: serde_json::Value| -> InstancePatch { serde_json::from_value(body).unwrap() };
+        let declared = apply_patch(
+            &old,
+            &patch(serde_json::json!({"vision": false, "vision_probe": true})),
+            &policy,
+            &[],
+        )
+        .unwrap()
+        .0;
+        assert_eq!(declared.vision, Some(false));
+        assert!(declared.vision_probe);
+        // `null` clears the declaration: a wrong one has to be removable.
+        let cleared = apply_patch(
+            &declared,
+            &patch(serde_json::json!({"vision": null})),
+            &policy,
+            &[],
+        )
+        .unwrap()
+        .0;
+        assert_eq!(cleared.vision, None);
+        // Absent leaves the stored value untouched.
+        let kept = apply_patch(
+            &declared,
+            &patch(serde_json::json!({"label": "DeepSeek"})),
+            &policy,
+            &[],
+        )
+        .unwrap()
+        .0;
+        assert_eq!(kept.vision, Some(false));
+        assert!(kept.vision_probe);
+    }
+
+    #[test]
+    fn vision_controls_are_refused_outside_openai_compatible() {
+        let policy = EndpointPolicy::default();
+        for kind in ["anthropic", "codex", "acp", "claude_code_remote"] {
+            let mut d = draft();
+            d.kind = Some(kind.into());
+            d.preset = None;
+            d.vision = Some(true);
+            let err = record_from_draft(&d, &policy, &[]).unwrap_err();
+            assert!(err.to_string().contains("vision"), "{kind}: {err}");
+        }
     }
 
     #[test]

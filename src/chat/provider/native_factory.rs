@@ -214,11 +214,17 @@ fn native_provider_with(
     } else {
         let mut endpoint = OpenAiEndpointConfig::new(record.id.clone(), record.base_url.clone());
         endpoint.credential = credential;
-        endpoint.quirks = record
+        let mut quirks = record
             .preset
             .as_deref()
             .and_then(EndpointQuirks::preset)
             .unwrap_or_else(EndpointQuirks::generic);
+        // The instance's own vision declaration and probe opt-in, on top of the
+        // preset (which never sets either): a declaration is `configured`, a
+        // probe that decides is `probed`. Same merge as nexus' `effective_quirks`.
+        quirks.vision_probe = quirks.vision_probe || record.vision_probe;
+        quirks.vision = record.vision.or(quirks.vision);
+        endpoint.quirks = quirks;
         endpoint.allow_private_network = false;
         Arc::new(OpenAiEndpoint::new(endpoint, resolver))
     };
@@ -818,6 +824,29 @@ mod tests {
         // And an instance that declares nothing claims nothing.
         let plain = build_native_provider(&record("none", Some("nim")), None).unwrap();
         assert_eq!(plain.capabilities(Some("m")).context_window, None);
+    }
+
+    #[test]
+    fn a_vision_declaration_reaches_capabilities_as_configured_never_probed() {
+        use nexus_claude::agent::ImageSupportSource;
+        let mut declared = record("none", Some("nim"));
+        declared.vision = Some(true);
+        let p = build_native_provider(&declared, None).unwrap();
+        let caps = p.capabilities(Some("m"));
+        assert!(
+            caps.images,
+            "the operator's declaration is taken, no probe ran"
+        );
+        assert_eq!(
+            caps.images_source,
+            ImageSupportSource::Configured,
+            "a declaration is configured, never probed"
+        );
+        // Nothing declared claims nothing: a conservative false, provenance unknown.
+        let plain = build_native_provider(&record("none", Some("nim")), None).unwrap();
+        let caps = plain.capabilities(Some("m"));
+        assert!(!caps.images);
+        assert_eq!(caps.images_source, ImageSupportSource::Unknown);
     }
 
     #[test]

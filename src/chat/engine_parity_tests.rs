@@ -151,8 +151,8 @@ enum Verdict {
     NotMeasured,
     /// The function is declared as a gap in [`EXPECTED`] but the parity scenario was
     /// NOT run on this engine (no transcript-based fake exists yet). Distinct from
-    /// [`Verdict::Gap`] (measured) and [`Verdict::NotMeasured`] (fundamentally impossible
-    /// to exercise). Rendered as `declared (cause, task)` in the matrix.
+    /// [`Verdict::Gap`] (measured) and [`Verdict::NotMeasured`] (not exercised by the
+    /// current scenario/fakes). Rendered as `declared (cause, task)` in the matrix.
     Declared(Cause),
 }
 
@@ -358,18 +358,18 @@ const EXPECTED: &[(Engine, &str, Expect)] = &[
     (Engine::ClaudeCodeAgent, "subagents.background", Expect::NotMeasured { why: "fake_claude rejoue un transcript sans Agent(run_in_background) ; le miroir P18c le mesure séparément" }),
     (Engine::ClaudeCode, "subagents.types", Expect::NotMeasured { why: "la validation des types est propre au natif (ISO2) ; sur Claude Code le CLI gère ses propres types d'agents" }),
     (Engine::ClaudeCodeAgent, "subagents.types", Expect::NotMeasured { why: "la validation des types est propre au natif (ISO2) ; sur Claude Code le CLI gère ses propres types d'agents" }),
-    // ── Codex — known harness gaps (A40 hooks, A12 images, no bg-tasks) ──
-    (Engine::Codex, "hooks.before_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.after_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.before_compaction", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.session_start", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.user_prompt_submit", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.subagent_stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
-    (Engine::Codex, "hooks.notification", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_HOOKS }),
+    // ── Codex — residual hook points, unexercised lifecycle/images, no bg-tasks ──
+    (Engine::Codex, "hooks.before_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_BEFORE_TOOL_LIMIT }),
+    (Engine::Codex, "hooks.after_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_AFTER_TOOL_LIMIT }),
+    (Engine::Codex, "hooks.before_compaction", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_PRECOMPACT_LIMIT }),
+    (Engine::Codex, "hooks.session_start", Expect::NotMeasured { why: HOOK_LIFECYCLE_NOT_MEASURED }),
+    (Engine::Codex, "hooks.user_prompt_submit", Expect::NotMeasured { why: HOOK_LIFECYCLE_NOT_MEASURED }),
+    (Engine::Codex, "hooks.stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_STOP_LIMIT }),
+    (Engine::Codex, "hooks.subagent_stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_SUBAGENT_STOP_LIMIT }),
+    (Engine::Codex, "hooks.notification", Expect::NotMeasured { why: HOOK_LIFECYCLE_NOT_MEASURED }),
     (Engine::Codex, "background_tasks", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_NO_BG }),
     (Engine::Codex, "cancel_task", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: CODEX_NO_BG }),
-    (Engine::Codex, "images", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: "Codex v1 n'accepte pas les blocs image (A12)" }),
+    (Engine::Codex, "images", Expect::NotMeasured { why: CODEX_IMAGES_NOT_MEASURED }),
     (Engine::Codex, "anthropic_messages", Expect::NotMeasured { why: "Codex utilise son propre moteur LLM (API Codex v1), pas l'API Anthropic Messages ; concept sans objet sur ce moteur" }),
     (Engine::Codex, "ask_user_question", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: "requestUserInput est expérimental en v1 ; le backend le synthétise mais ne peut pas l'interroger via Codex" }),
     // ── Codex — not_measured (transcript-based fake_codex needs per-function JSONL) ──
@@ -401,14 +401,14 @@ const EXPECTED: &[(Engine, &str, Expect)] = &[
     (Engine::Codex, "subagents.types", Expect::NotMeasured { why: "collabToolCall (sous-agents Codex) NOT VERIFIED dans la suite nexus ; transcript nécessaire" }),
     (Engine::Codex, "system_init.degraded", Expect::NotMeasured { why: CODEX_TRANSCRIPT }),
     // ── ACP — known harness gaps ─────────────────────────────────────────
-    (Engine::Acp, "hooks.before_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.after_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.before_compaction", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.session_start", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.user_prompt_submit", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.subagent_stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
-    (Engine::Acp, "hooks.notification", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_HOOKS }),
+    (Engine::Acp, "hooks.before_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_BEFORE_TOOL_LIMIT }),
+    (Engine::Acp, "hooks.after_tool", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_AFTER_TOOL_LIMIT }),
+    (Engine::Acp, "hooks.before_compaction", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: ACP_PRECOMPACT_LIMIT }),
+    (Engine::Acp, "hooks.session_start", Expect::NotMeasured { why: HOOK_LIFECYCLE_NOT_MEASURED }),
+    (Engine::Acp, "hooks.user_prompt_submit", Expect::NotMeasured { why: HOOK_LIFECYCLE_NOT_MEASURED }),
+    (Engine::Acp, "hooks.stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_STOP_LIMIT }),
+    (Engine::Acp, "hooks.subagent_stop", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: HOOK_SUBAGENT_STOP_LIMIT }),
+    (Engine::Acp, "hooks.notification", Expect::NotMeasured { why: HOOK_LIFECYCLE_NOT_MEASURED }),
     (Engine::Acp, "nexus_tools", Expect::Gap { cause: Cause::Harness, task: "ISO4", why: "ACP utilise son propre environnement d'outils ; nexus-tools n'est pas joint à une session ACP" }),
     (Engine::Acp, "anthropic_messages", Expect::NotMeasured { why: "ACP utilise son propre moteur LLM (protocole ACP), pas l'API Anthropic Messages ; concept sans objet sur ce moteur" }),
     (Engine::Acp, "ask_user_question", Expect::NotMeasured { why: "le backend synthétise la question via le harnais natif ; non exercé dans le scénario de parité (transcripts ACP non adaptés, ISO4)" }),
@@ -464,9 +464,28 @@ const CLI_PROMPT_CACHE: &str =
                                 de cache : fake_claude rejoue un transcript, la requête au modèle \
                                 n'est pas visible du harnais";
 
-/// Why all Codex hooks are a harness gap (A40).
-const CODEX_HOOKS: &str = "Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; \
-     `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }`";
+/// Residual hook limits, named per point rather than denying every lifecycle hook.
+const HOOK_BEFORE_TOOL_LIMIT: &str =
+    "appel annoncé sans callback de hook pour bloquer ou remplacer l'entrée avant l'outil";
+const HOOK_AFTER_TOOL_LIMIT: &str =
+    "aucun canal d'injection du résultat du hook après l'outil au milieu du tour";
+const CODEX_PRECOMPACT_LIMIT: &str =
+    "compaction annoncée sans canal pour les instructions du hook PreCompact";
+const ACP_PRECOMPACT_LIMIT: &str = "le harnais ACP ne porte pas le hook PreCompact";
+const HOOK_STOP_LIMIT: &str =
+    "le harnais ne porte pas le hook Stop avant la fin du tour, ni son block de continuation";
+const HOOK_SUBAGENT_STOP_LIMIT: &str =
+    "le harnais ne porte pas le hook SubagentStop avant la fin du tour enfant";
+
+/// These callbacks exist in the SDK; this scenario has not observed the graph hooks there.
+const HOOK_LIFECYCLE_NOT_MEASURED: &str =
+    "point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, \
+     pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34)";
+
+/// A missing catalogue is unknown, not a negative model verdict or an image transport test.
+const CODEX_IMAGES_NOT_MEASURED: &str =
+    "transport image porté par le SDK, mais ce mini-scénario n'envoie aucune pièce jointe ; \
+     un catalogue absent laisse images_source=unknown, sans refus du modèle (IMAGES-MESURE)";
 
 /// Why Codex background tasks / cancel_task are a harness gap.
 const CODEX_NO_BG: &str = "`tool_cancel` et `background_tasks` ne sont pas supportés par Codex ; \
@@ -477,11 +496,6 @@ const CODEX_NO_BG: &str = "`tool_cancel` et `background_tasks` ne sont pas suppo
 const CODEX_TRANSCRIPT: &str =
     "fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; \
      cette fonction exige un transcript dédié non encore écrit (ISO4)";
-
-/// Why all ACP hooks are a harness gap.
-const ACP_HOOKS: &str =
-    "L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; \
-     `SessionSpec::hooks` est ignoré";
 
 /// Why an ACP function is not_measured: fake_acp transcript not yet adapted to full scenario.
 const ACP_TRANSCRIPT: &str = "fake_acp (nexus src/bin/fake_acp.rs) rejoue des transcripts JSONL ; \
@@ -798,20 +812,24 @@ fn render(run: &Run<'_>) -> String {
          - **natif** : moteur agent, instance OpenAI-compatible sur `fake_openai`, outils \
          project-orchestrator sur `fake_mcp`, outils de base sur le vrai `nexus-tools` ;\n\
          - **Codex** : harnais Codex — `fake_codex` présent dans `nexus/src/bin/fake_codex.rs`, \
-         replay de transcripts JSONL ; les écarts de capacité (hooks, images…) sont MESURÉS \
-         contre les capacités du provider (contract §5), `provider_switch.relay` par replay, \
-         le reste `not_measured` ;\n\
+         replay de transcripts JSONL ; les refus résiduels sont contrôlés contre le contrat \
+         du provider (§5), sans attester l'exécution des callbacks du graphe. \
+         `provider_switch.relay` est mesuré par replay ; les trois points lifecycle servis \
+         et le transport image restent `not_measured` dans ce scénario ;\n\
          - **opencode** : harnais opencode — `fake_opencode` absent, toutes les fonctions \
          `not_measured` (YARDSTICK, tâche 87eb345e) ;\n\
          - **ACP** : harnais ACP — `fake_acp` présent dans `nexus/src/bin/fake_acp.rs`, \
-         replay de transcripts JSONL ; les écarts de capacité (hooks…) sont MESURÉS contre \
-         les capacités du provider, `provider_switch.relay` par replay, le reste `not_measured`.\n\n\
+         replay de transcripts JSONL ; les refus résiduels sont contrôlés contre le contrat \
+         du provider, sans attester l'exécution des callbacks du graphe. \
+         `provider_switch.relay` est mesuré par replay ; les trois points lifecycle servis \
+         restent `not_measured` dans ce scénario, comme les fonctions non exercées.\n\n\
          `ok` : mesuré et conforme. `gap (cause, tâche)` : mesuré absent, cause `harnais` \
          (le backend ou le harnais nexus ne le fait pas) ou `modèle` (le modèle ne le peut pas), \
          fermé par la tâche PO nommée (plan 5ad54c48 « Parité totale », ou e87abcc2 « Claude Code devient optionnel » pour une tâche M…). `declared (cause, tâche)` : écart déclaré \
          dans EXPECTED mais le scénario n'a PAS tourné sur ce moteur (pas de transcript dédié) ; \
-         distinct de `gap` (mesuré) et de `not_measured` (impossible à exercer). `not_measured` : \
-         les faux binaires ne permettent pas de l'exercer sur ce moteur (raison ci-dessous). Un \
+         distinct de `gap` (mesuré) et de `not_measured` (non exercé dans le scénario actuel). \
+         `not_measured` : les faux binaires ou leurs transcripts actuels ne permettent pas \
+         encore de l'exercer sur ce moteur (raison ci-dessous). Un \
          écart non déclaré, ou un écart déclaré qui disparaît, fait échouer le test.\n\n",
     );
     let labels: Vec<&str> = run.iter().map(|(engine, _)| engine.label()).collect();
@@ -1025,8 +1043,9 @@ fn gate(run: &Run<'_>) {
 // ============================================================================
 
 /// What a `system_init` announces as missing that is NOT a limit of the model:
-/// empty when the announcement is honest. The closed list: `images` when the
-/// model has no vision, and `compaction` when its `context_window` is unknown (the
+/// empty when the announcement is honest. The closed list: `images` when an explicit
+/// model/endpoint source declares no vision (never `unknown` or `adapter`), and
+/// `compaction` when its `context_window` is unknown (the
 /// native harness compacts against the window: `agent_runtime::kind_degraded`).
 ///
 /// `nexus_tools` (a native session whose `nexus-tools` executable is not found,
@@ -1048,6 +1067,12 @@ fn not_model_limits(init: &ChatEvent) -> Vec<String> {
         .as_ref()
         .and_then(|c| c.get("images"))
         .and_then(Value::as_bool);
+    let explicit_image_refusal = capabilities.as_ref().is_some_and(|c| {
+        matches!(
+            c.get("images_source").and_then(Value::as_str),
+            Some("catalog" | "reported" | "configured" | "probed")
+        )
+    });
     let window_unknown = capabilities
         .as_ref()
         .is_some_and(|c| c.get("context_window").is_none_or(Value::is_null));
@@ -1055,7 +1080,7 @@ fn not_model_limits(init: &ChatEvent) -> Vec<String> {
         .clone()
         .unwrap_or_default()
         .into_iter()
-        .filter(|f| !(f == "images" && vision == Some(false)))
+        .filter(|f| !(f == "images" && vision == Some(false) && explicit_image_refusal))
         .filter(|f| !(f == "compaction" && window_unknown))
         .collect()
 }
@@ -5444,14 +5469,12 @@ fn fill_missing_declared(m: &mut Measures, engine: Engine) {
     }
 }
 
-/// The Codex/ACP column of the matrix, MEASURED: every gap `EXPECTED` declares is read
-/// from the provider's capabilities (contract §5) — the machine-readable declaration of
-/// what the harness really supports, frozen on the session at open. A capability that is
-/// absent is confirmed a measured `gap`; one that is present is measured `ok`, which the
-/// audit reads as "the declared gap was fixed" (it turns the matrix red instead of
-/// silently keeping a dead exception). `provider_switch.relay` is the only function
-/// `EXPECTED` leaves `ok` on these engines: it is measured by the mini-run, the caller
-/// sets it after this.
+/// The Codex/ACP column: residual gaps are checked against explicit provider contract
+/// negatives, not inferred from an unknown capability. A positive residual declaration
+/// makes the audit fail (a stale exception), never silently publishes a new green.
+/// Lifecycle callbacks and image transport not exercised by this scenario remain
+/// `NotMeasured`, even when the SDK declares support. Only `provider_switch.relay` is
+/// expected `ok` here: the caller sets it from the actual mini-run's recorded requests.
 fn codex_acp_column(engine: Engine, kind: ProviderKind, caps: &Capabilities) -> Measures {
     let mut m = Measures::default();
     for (function, _) in FUNCTIONS {
@@ -5473,25 +5496,29 @@ fn codex_acp_column(engine: Engine, kind: ProviderKind, caps: &Capabilities) -> 
 /// the provider's capabilities (contract §5). `(ok, seen)`: `ok` when the capability is
 /// present (then the declared gap is fixed), and a `seen` naming the capability field.
 fn harness_gap_measure(kind: ProviderKind, caps: &Capabilities, function: &str) -> (bool, String) {
-    use nexus_claude::agent::HookSupport;
-    match function {
-        // Every knowledge-graph and lifecycle hook travels through `SessionSpec::hooks`;
-        // a provider that does not declare `InProtocol` runs none of them in its loop.
-        "hooks.before_tool"
-        | "hooks.after_tool"
-        | "hooks.before_compaction"
-        | "hooks.session_start"
-        | "hooks.user_prompt_submit"
-        | "hooks.stop"
-        | "hooks.subagent_stop"
-        | "hooks.notification" => (
-            caps.hooks == HookSupport::InProtocol,
+    use nexus_claude::agent::HookPoint;
+    let point = match function {
+        "hooks.before_tool" => Some(HookPoint::BeforeTool),
+        "hooks.after_tool" => Some(HookPoint::AfterTool),
+        "hooks.before_compaction" => Some(HookPoint::BeforeCompaction),
+        "hooks.session_start" => Some(HookPoint::SessionStart),
+        "hooks.user_prompt_submit" => Some(HookPoint::UserPromptSubmit),
+        "hooks.stop" => Some(HookPoint::BeforeStop),
+        "hooks.subagent_stop" => Some(HookPoint::BeforeSubagentStop),
+        "hooks.notification" => Some(HookPoint::Notification),
+        _ => None,
+    };
+    if let Some(point) = point {
+        let supported = caps.serves_hook(point);
+        return (
+            supported,
             format!(
-                "caps.hooks = {:?} (InProtocol = le provider joue SessionSpec::hooks)",
-                caps.hooks
+                "caps.serves_hook({point:?}) = {supported} (hooks = {:?}, hook_points = {:?})",
+                caps.hooks, caps.hook_points
             ),
-        ),
-        "images" => (caps.images, format!("caps.images = {}", caps.images)),
+        );
+    }
+    match function {
         "background_tasks" => (
             caps.background_tasks,
             format!("caps.background_tasks = {}", caps.background_tasks),
@@ -5722,7 +5749,7 @@ async fn run_acp_column() -> Measures {
 }
 
 /// Mini-run that measures `provider_switch.relay` on Codex by opening a native session then
-/// switching to fake_codex, and measures the declared harness gaps (hooks, images,
+/// switching to fake_codex, and checks residual declared harness gaps (hook points,
 /// background_tasks, cancel_task, ask_user_question) against the Codex provider's
 /// capabilities via [`codex_acp_column`].
 async fn run_codex_column() -> Measures {
@@ -5903,9 +5930,9 @@ async fn run_codex_column() -> Measures {
         .iter()
         .any(|e| e["kind"] == "in" && e["params"].to_string().contains("<conversation_relay"));
 
-    // The harness gaps EXPECTED declares on Codex (hooks, images, background_tasks,
-    // cancel_task, ask_user_question) are measured against the provider's capabilities,
-    // not just asserted (ISO4-2).
+    // Residual harness gaps (hook points, background_tasks, cancel_task, ask_user_question)
+    // are checked against the contract. The three served lifecycle points and image
+    // transport remain unmeasured: this mini-run observes only the conversation relay.
     let caps = manager
         .provider_for("parity-codex")
         .await
@@ -6030,7 +6057,9 @@ fn only_a_limit_of_the_model_may_be_announced_missing() {
         mcp_servers: vec![],
         permission_mode: None,
         provider: None,
-        capabilities: Some(json!({"images": vision, "context_window": null})),
+        capabilities: Some(
+            json!({"images": vision, "images_source": "probed", "context_window": null}),
+        ),
         tool_policy: None,
         policy_mode: None,
         engine: Some("agent".into()),
@@ -6039,6 +6068,36 @@ fn only_a_limit_of_the_model_may_be_announced_missing() {
     assert!(not_model_limits(&init(&[], true)).is_empty());
     assert!(not_model_limits(&init(&["images"], false)).is_empty());
     assert_eq!(not_model_limits(&init(&["images"], true)), vec!["images"]);
+    // A conservative gate or an adapter gap must not masquerade as a model refusal.
+    for source in [
+        None,
+        Some("unknown"),
+        Some("adapter"),
+        Some("future_source"),
+    ] {
+        let mut frame = init(&["images"], false);
+        let ChatEvent::SystemInit {
+            capabilities: Some(ref mut caps),
+            ..
+        } = frame
+        else {
+            unreachable!("the fixture is a system_init with capabilities");
+        };
+        let caps = caps.as_object_mut().unwrap();
+        match source {
+            Some(source) => {
+                caps.insert("images_source".into(), json!(source));
+            }
+            None => {
+                caps.remove("images_source");
+            }
+        }
+        assert_eq!(
+            not_model_limits(&frame),
+            vec!["images"],
+            "source={source:?}"
+        );
+    }
     // An unknown window is the model's (or its endpoint's): its compaction is not done.
     assert!(not_model_limits(&init(&["compaction"], true)).is_empty());
     // An installation limit is not a limit of the model: the scenario always has nexus-tools.
@@ -6477,6 +6536,106 @@ fn a_turn_that_never_reached_the_messages_api_is_a_gap() {
 }
 
 // ============================================================================
+// Contract declarations are neither graph-hook nor image-transport attestations
+// ============================================================================
+
+#[test]
+fn codex_acp_lifecycle_declarations_are_not_attested_graph_hooks() {
+    use nexus_claude::agent::{HookPoints, HookSupport};
+    for (engine, kind) in [
+        (Engine::Codex, ProviderKind::Codex),
+        (Engine::Acp, ProviderKind::Acp),
+    ] {
+        let mut caps = Capabilities::none();
+        caps.hooks = HookSupport::None;
+        let mut points = HookPoints::NONE;
+        points.session_start = true;
+        points.user_prompt_submit = true;
+        points.notification = true;
+        caps.hook_points = Some(points);
+        let measured = codex_acp_column(engine, kind, &caps);
+        for function in [
+            "hooks.session_start",
+            "hooks.user_prompt_submit",
+            "hooks.notification",
+        ] {
+            assert_eq!(
+                measured.get(function).unwrap().0,
+                Verdict::NotMeasured,
+                "{engine:?} / {function}"
+            );
+        }
+        for function in [
+            "hooks.before_tool",
+            "hooks.after_tool",
+            "hooks.before_compaction",
+            "hooks.stop",
+            "hooks.subagent_stop",
+        ] {
+            let (verdict, seen) = measured.get(function).unwrap();
+            assert_eq!(
+                verdict,
+                Verdict::Gap(Cause::Harness),
+                "{engine:?} / {function}"
+            );
+            assert!(seen.contains("caps.serves_hook("), "{seen}");
+        }
+        assert_eq!(
+            bilan(&measured).attested,
+            0,
+            "a declaration executes no graph hook"
+        );
+        // Unlike the old global `hooks` check, a newly served stop point invalidates
+        // that exact residual exception, even while the tool loop stays unsupported.
+        points.before_stop = true;
+        caps.hook_points = Some(points);
+        let changed = codex_acp_column(engine, kind, &caps);
+        assert_eq!(
+            changed.get("hooks.subagent_stop").unwrap().0,
+            Verdict::Gap(Cause::Harness),
+            "serving Stop must not silently serve SubagentStop"
+        );
+        let problems = audit(&[(engine, &changed)], &expected);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("hooks.stop: declared gap")
+                    && problem.contains("no longer measured")),
+            "{problems:?}"
+        );
+    }
+}
+
+#[test]
+fn unexercised_codex_images_are_neither_refusals_nor_transport_successes() {
+    use nexus_claude::agent::ImageSupportSource;
+    for (images, source) in [
+        (false, ImageSupportSource::Unknown),
+        (false, ImageSupportSource::Adapter),
+        (false, ImageSupportSource::Catalog),
+        (true, ImageSupportSource::Catalog),
+        (false, ImageSupportSource::Probed),
+    ] {
+        let mut caps = Capabilities::none();
+        caps.images = images;
+        caps.images_source = source;
+        let measured = codex_acp_column(Engine::Codex, ProviderKind::Codex, &caps);
+        let (verdict, why) = measured.get("images").unwrap();
+        assert_eq!(
+            verdict,
+            Verdict::NotMeasured,
+            "images={images}, source={source:?}"
+        );
+        assert!(why.contains("aucune pièce jointe"), "{why}");
+        assert_eq!(
+            bilan(&measured).attested,
+            0,
+            "a catalogue or probe is not this scenario's transport measurement"
+        );
+    }
+}
+
+// ============================================================================
 // The attestation gate: a declared cell is never a green
 // ============================================================================
 
@@ -6497,8 +6656,8 @@ fn a_declared_cell_is_not_a_green() {
     let m = codex_with_one_attested();
     let b = bilan(&m);
     assert_eq!(b.attested, 1, "one function was really measured");
-    assert_eq!(b.declared, 12, "twelve declared gaps (ISO4)");
-    assert_eq!(b.not_measured, 28);
+    assert_eq!(b.declared, 8, "eight residual declared gaps (ISO4)");
+    assert_eq!(b.not_measured, 32);
     assert_eq!(b.missing, 0);
     assert_eq!(
         b.total(),
@@ -6519,17 +6678,17 @@ fn a_declared_cell_is_not_a_green() {
 fn the_gate_fails_when_a_declared_cell_is_published_as_green() {
     let m = codex_with_one_attested();
     let run = [(Engine::Codex, &m)];
-    // What a « everything that is not red » tally would publish: 1 attested + 12 declared.
-    let inflated = vec![("Codex".to_string(), 13usize, FUNCTIONS.len())];
+    // What a « everything that is not red » tally would publish: 1 attested + 8 declared.
+    let inflated = vec![("Codex".to_string(), 9usize, FUNCTIONS.len())];
     let problems = attestation_gate(&inflated, &run);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
-        problems[0].contains("13 verts publiés pour 1 attestés"),
+        problems[0].contains("9 verts publiés pour 1 attestés"),
         "{}",
         problems[0]
     );
     assert!(
-        problems[0].contains("12 cellule(s) déclarée(s)"),
+        problems[0].contains("8 cellule(s) déclarée(s)"),
         "{}",
         problems[0]
     );

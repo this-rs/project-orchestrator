@@ -54,6 +54,7 @@ Project Orchestrator gives your AI agents a shared brain. Instead of each agent 
 - **Auto-Sync** — File watcher keeps the knowledge base updated as you code
 - **Authentication** — Google OAuth2, OIDC, and Password login (JWT required once an `auth` section is configured; with no `auth` section the API is open/anonymous). The settings that apply to every user — which endpoint a chat outside any project may reach, the global provider roles, the model policy — are writable by the account that decides for everyone: `auth.root_email`, matched on the e-mail so an OIDC account can be it (see [Authentication](docs/guides/authentication.md))
 - **Chat WebSocket** — Real-time conversational AI with smart context injection, on the engine you choose: Claude Code by default, or Codex, an ACP agent, or any OpenAI-compatible endpoint you register (cost, routing and consent per project)
+- **Provider Capabilities** — Native vision declarations and explicitly enabled probes retain their provenance; partial lifecycle hooks are distinguished from tool-loop hooks ([provider guide](docs/guides/providers.md#native-vision-a-declaration-is-not-a-measurement)). Probes are off by default.
 - **Event System** — Live CRUD notifications via WebSocket + streaming activation events
 - **NATS Integration** — Inter-process event sync for multi-instance deployments
 - **Skill Federation** — Export, publish, and import neural skills across projects and instances
