@@ -1165,6 +1165,8 @@ pub struct ChatManager {
     pub(crate) native_cache: Arc<RwLock<HashMap<String, NativeCacheEntry>>>,
     /// The concrete native harness behind a cache entry, for capability probes.
     pub(crate) native_probers: Arc<RwLock<NativeProbers>>,
+    #[cfg(test)]
+    preview_effects: preview_read_only_tests::PreviewEffects,
     /// Nexus memory injector for conversation persistence
     pub(crate) context_injector: Option<Arc<ContextInjector>>,
     /// Memory config (for creating ConversationMemoryManagers)
@@ -3994,6 +3996,14 @@ struct ResolvedRouterChoice {
     conversation_routes: bool,
 }
 
+/// A read-only extraction must retain the holes as well as the facts: a provider which is
+/// configured but not built yet cannot be evidence that the whole pool lacks a capability.
+#[derive(Default)]
+pub(crate) struct CachedRoutingPool {
+    facts: Vec<super::provider::cognitive::candidates::ModelFacts>,
+    missing_providers: Vec<String>,
+}
+
 impl ChatManager {
     /// Build the standard enrichment pipeline with optional reasoning engine and trajectory collector.
     ///
@@ -4111,6 +4121,8 @@ impl ChatManager {
             claude_cli: super::cli_version::ClaudeCliProbe::default(),
             native_cache: Arc::new(RwLock::new(HashMap::new())),
             native_probers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            preview_effects: Default::default(),
             context_injector: None,
             memory_config: None,
             event_emitter: None,
@@ -4235,6 +4247,8 @@ impl ChatManager {
             claude_cli: super::cli_version::ClaudeCliProbe::default(),
             native_cache: Arc::new(RwLock::new(HashMap::new())),
             native_probers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            preview_effects: Default::default(),
             context_injector,
             memory_config: Some(memory_config),
             event_emitter: None,
@@ -4643,6 +4657,10 @@ impl ChatManager {
         owner: Option<String>,
         permission_mode: Option<String>,
     ) -> Option<super::types::EffectiveCapabilities> {
+        #[cfg(test)]
+        self.preview_effects
+            .preview_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         use super::types::EffectiveCapabilities;
         let (decider, _) = self.turn_routing.configured()?;
         let choice = self
@@ -4681,9 +4699,10 @@ impl ChatManager {
             .entry(provider_id.clone())
             .or_default()
             .push(model.clone());
-        let facts = self
+        let cached = self
             .routing_pool_read_only(project_slug.as_deref(), Some(&models_of_interest))
             .await;
+        let facts = cached.facts;
         // A relevant pair missing from the read-only pool is a COLD provider: the pool is
         // INCOMPLETE, so "the pool lacks vision" is never a valid verdict (unknown, not "no").
         let incomplete = std::iter::once((provider_id.clone(), model.clone()))
@@ -4700,7 +4719,14 @@ impl ChatManager {
                     .flatten()
                     .map(|e| (e.provider.clone(), e.model.clone())),
             )
-            .any(|(p, m)| !facts.iter().any(|f| f.provider_id == p && f.model == m));
+            .any(|(p, m)| !facts.iter().any(|f| f.provider_id == p && f.model == m))
+            // Full without a conversation pool may reach ANY configured local provider (the
+            // person's Auto list has a fallback to that same pool). Looking only at the named
+            // pairs silently omitted cold providers and turned an incomplete cache into "no".
+            || (choice.routing.mode == super::provider::cognitive::ProviderRoutingMode::Full
+                && !choice.provider_imposed
+                && routing_pool.is_none()
+                && !cached.missing_providers.is_empty());
         // An incomplete cache is UNKNOWN, never a negative: when the current model's provider
         // was not built yet, the preview says `PoolUnbuilt`, not `not_routed`.
         let Some(current) = facts
@@ -4748,10 +4774,7 @@ impl ChatManager {
         // Incomplete pool => a "no vision" verdict is not proven: say `unknown`, keeping the
         // known rejections (quota/context/consent) untouched.
         if incomplete && images.cause == super::types::EffectiveCause::PoolLacksIt {
-            images = super::types::EffectiveCapability::snapshot(
-                false,
-                super::types::EffectiveCause::PoolUnbuilt,
-            );
+            images.cause = super::types::EffectiveCause::PoolUnbuilt;
         }
         Some(EffectiveCapabilities { images })
     }
@@ -17226,6 +17249,7 @@ impl ChatManager {
             };
         self.routing_pool_scoped(project_slug, &scope, false, None)
             .await
+            .facts
     }
 
     /// [`Self::routing_pool_for`] without any probe: what is already known (a report
@@ -17237,6 +17261,7 @@ impl ChatManager {
         use super::provider::cognitive::decider::ProbeScope;
         self.routing_pool_scoped(project_slug, &ProbeScope::None, false, None)
             .await
+            .facts
     }
 
     /// [`Self::routing_pool_known`] strictly READ-ONLY: no provider is built cold, no health is
@@ -17247,7 +17272,7 @@ impl ChatManager {
         &self,
         project_slug: Option<&str>,
         models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+    ) -> CachedRoutingPool {
         use super::provider::cognitive::decider::ProbeScope;
         self.routing_pool_scoped(project_slug, &ProbeScope::None, true, models_of_interest)
             .await
@@ -17259,13 +17284,13 @@ impl ChatManager {
         scope: &super::provider::cognitive::decider::ProbeScope,
         read_only: bool,
         models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+    ) -> CachedRoutingPool {
         use super::provider::{catalog, store};
         let Some(routing) = self.cognitive_routing.as_ref() else {
-            return Vec::new();
+            return CachedRoutingPool::default();
         };
         let Ok(instances) = store::instances(self.graph.as_ref()).await else {
-            return Vec::new();
+            return CachedRoutingPool::default();
         };
         let consents = store::consents_for(self.graph.as_ref(), project_slug)
             .await
@@ -17560,7 +17585,7 @@ impl ChatManager {
         scope: &super::provider::cognitive::decider::ProbeScope,
         read_only: bool,
         models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+    ) -> CachedRoutingPool {
         use super::provider::cognitive::candidates::ModelFacts;
         use super::provider::cognitive::decider::reserve_probes;
         use super::provider::resolver::{self, InstanceCatalog};
@@ -17582,6 +17607,7 @@ impl ChatManager {
                 .map(|i| i.id.clone()),
         );
         let mut providers = Vec::new();
+        let mut missing_providers = Vec::new();
         for id in ids {
             // The legacy engine can only drive Claude Code.
             if !self.engine_is_agent(&id) && id != resolver::CLAUDE_CODE {
@@ -17602,6 +17628,9 @@ impl ChatManager {
                 self.provider_for(&id).await.ok()
             };
             let Some(provider) = provider else {
+                if read_only {
+                    missing_providers.push(id);
+                }
                 continue;
             };
             providers.push((id, provider));
@@ -17722,7 +17751,7 @@ impl ChatManager {
             // the catalogue says has no tools is never probed, an answer (tools,
             // `ModelNoTools`, a refusal of the model) is never sent again, a failure
             // backs off, and an instance never has more than `per_instance` running.
-            if id != resolver::CLAUDE_CODE && healthy.unwrap_or(false) {
+            if !read_only && id != resolver::CLAUDE_CODE && healthy.unwrap_or(false) {
                 let wanted: Vec<String> = default_model
                     .iter()
                     .chain(entries.iter().map(|(m, _)| m))
@@ -17733,6 +17762,10 @@ impl ChatManager {
                     .collect();
                 let concrete = self.native_probers.read().await.get(&id).cloned();
                 if let (false, Some(native)) = (wanted.is_empty(), concrete) {
+                    #[cfg(test)]
+                    self.preview_effects
+                        .reservation_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let reserved = reserve_probes(
                         &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
                         &id,
@@ -17740,6 +17773,10 @@ impl ChatManager {
                         now,
                         &routing.probe_policy,
                     );
+                    #[cfg(test)]
+                    self.preview_effects
+                        .probe_launches
+                        .fetch_add(reserved.len(), std::sync::atomic::Ordering::SeqCst);
                     probes.extend(Self::spawn_probes(routing, &native, &id, reserved));
                 }
             }
@@ -17818,7 +17855,10 @@ impl ChatManager {
         // QUOTA: an account that refuses until a known instant is not unhealthy, it is exhausted, and
         // the filter says so with the instant it is back (a reject reason of its own).
         super::provider::cognitive::candidates::apply_quota(&mut pool, &routing.quota);
-        pool
+        CachedRoutingPool {
+            facts: pool,
+            missing_providers,
+        }
     }
 
     /// Asks the cognitive router about the session being opened. The decision is
@@ -17935,7 +17975,8 @@ impl ChatManager {
         };
         let mut pool = self
             .routing_pool(routing, instances, store_catalog, &scope, false, None)
-            .await;
+            .await
+            .facts;
         // The models ticked in the menu are the only candidates.
         if let Some(ticked) = ticked {
             pool.retain(|facts| {
@@ -18181,6 +18222,10 @@ impl ChatManager {
                 }
             }
         }
+        #[cfg(test)]
+        self.preview_effects
+            .build_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (provider, concrete) = native_factory::build_provider_with_handle(
             &record,
             self.vault.clone(),
@@ -18232,7 +18277,12 @@ impl ChatManager {
     /// live model switch is NOT the same thing as "has tools". `None` when the provider is not
     /// built yet (the caller then says `unknown`, never an invented `false`).
     async fn cached_set_model_live(&self, provider_id: &str, model: &str) -> Option<bool> {
-        use nexus_claude::agent::AgentProvider;
+        if provider_id == super::provider::resolver::CLAUDE_CODE {
+            return self
+                .provider_source
+                .get(provider_id)
+                .map(|provider| provider.capabilities(Some(model)).set_model_live);
+        }
         let record = super::provider::store::instance(self.graph.as_ref(), provider_id)
             .await
             .ok()
@@ -45040,51 +45090,5 @@ mod owner_not_silent_tests {
 }
 
 #[cfg(test)]
-mod preview_read_only_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    /// A configured router with no cognitive routing: the read-only pool is empty, so the current
-    /// model's provider is not cached. The preview must say `PoolUnbuilt` (unknown), never a
-    /// `not_routed`/`no_router` negative from a guessed `false`. If the routing settings are
-    /// unreadable on the empty mock, the preview says nothing (`None`) — either way, never a
-    /// proven "without vision".
-    #[tokio::test]
-    async fn the_preview_without_a_cached_provider_is_unknown_not_a_negative() {
-        let state = crate::test_helpers::mock_app_state();
-        let manager = Arc::new(ChatManager::new_without_memory(
-            state.neo4j,
-            state.meili,
-            Default::default(),
-        ));
-        manager.turn_routing.configure(
-            Arc::new(crate::chat::provider::cognitive::decider::Real::default()),
-            Arc::new(crate::chat::provider::cognitive::wiring::PreviewPool(
-                vec![],
-            )),
-        );
-        let caps = manager
-            .preview_effective_capabilities(
-                None,
-                "deepseek".into(),
-                "flash".into(),
-                false,
-                false,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await;
-        match caps {
-            Some(caps) => {
-                assert_eq!(
-                    caps.images.cause,
-                    crate::chat::types::EffectiveCause::PoolUnbuilt
-                );
-                assert!(!caps.images.value);
-            }
-            None => {}
-        }
-    }
-}
+#[path = "preview_read_only_tests.rs"]
+pub(crate) mod preview_read_only_tests;

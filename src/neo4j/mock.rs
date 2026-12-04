@@ -89,6 +89,10 @@ pub struct MockSynapseMeta {
 pub type SynapseWeld = (Uuid, Uuid, crate::graph::rules::Provenance);
 
 pub struct MockGraphStore {
+    /// Attempt counter for preview-reachable settings/session/events/routing mutations, not
+    /// merely a snapshot comparison (an identical write must also fail the preview's test).
+    #[cfg(test)]
+    pub(crate) preview_write_calls: std::sync::atomic::AtomicUsize,
     // Entity stores
     pub projects: RwLock<HashMap<Uuid, ProjectNode>>,
     pub workspaces: RwLock<HashMap<Uuid, WorkspaceNode>>,
@@ -490,6 +494,8 @@ impl MockGraphStore {
     /// Create a new empty MockGraphStore.
     pub fn new() -> Self {
         Self {
+            #[cfg(test)]
+            preview_write_calls: Default::default(),
             projects: RwLock::new(HashMap::new()),
             workspaces: RwLock::new(HashMap::new()),
             plans: RwLock::new(HashMap::new()),
@@ -15639,6 +15645,9 @@ impl AnalyticsStore for MockGraphStore {
         key: &crate::chat::provider::cognitive::store::ArmKey,
         observation: &crate::chat::provider::cognitive::store::ArmObservation,
     ) -> anyhow::Result<crate::chat::provider::cognitive::store::ArmStats> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         use crate::chat::provider::cognitive::store::RoutingArmStore;
         self.routing.observe(key, observation).await
     }
@@ -15647,6 +15656,9 @@ impl AnalyticsStore for MockGraphStore {
         &self,
         decision: &crate::chat::provider::cognitive::decision::CognitiveDecision,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         use crate::chat::provider::cognitive::store::RoutingArmStore;
         self.routing.put_decision(decision).await
     }
@@ -15672,6 +15684,9 @@ impl AnalyticsStore for MockGraphStore {
         id: Uuid,
         outcome: crate::chat::provider::cognitive::decision::DecisionOutcome,
     ) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         use crate::chat::provider::cognitive::store::RoutingArmStore;
         self.routing.set_outcome(id, outcome).await
     }
@@ -15797,6 +15812,9 @@ impl ChatStore for MockGraphStore {
     // ========================================================================
 
     async fn create_chat_session(&self, session: &ChatSessionNode) -> Result<()> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self
             .fail_session_writes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -16367,6 +16385,9 @@ impl ChatStore for MockGraphStore {
             .cloned())
     }
     async fn put_llm_setting(&self, scope: &str, key: &str, value: &str) -> Result<()> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if scope == "journal"
             && self
                 .fail_journal_writes
@@ -16382,6 +16403,9 @@ impl ChatStore for MockGraphStore {
         Ok(())
     }
     async fn delete_llm_setting(&self, scope: &str, key: &str) -> Result<bool> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.llm_setting_write_gate(key, true).await?;
         Ok(self
             .llm_settings
@@ -16829,6 +16853,9 @@ impl ChatStore for MockGraphStore {
         session_id: Uuid,
         events: Vec<ChatEventRecord>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.preview_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         loop {
             // Created before the check: a release in between still wakes it.
             let released = self.chat_events_released.notified();
