@@ -1788,6 +1788,46 @@ impl ChatStore for ObrainGraphStore {
         .await
     }
 
+    async fn update_chat_session_owner(&self, id: Uuid, owner: &str) -> Result<bool> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(anyhow!(
+                "a session's owner is a person: a blank one is refused"
+            ));
+        }
+        let proprietaire = owner.to_string();
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let Some(ancienne) = Self::entree_session_de(w, id)? else {
+                    return Ok(false);
+                };
+                // Adoption orpheline, conditionnelle (parité avec le Neo4j SET gardé par
+                // `WHERE s.owner IS NULL OR trim(s.owner) = ''`) : un propriétaire déjà posé
+                // n'est jamais écrasé. On rend `false` quand rien n'a été écrit.
+                if ancienne
+                    .session
+                    .owner
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty())
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                let noeud = ancienne.noeud;
+                w.etape()?;
+                w.poser(noeud, "owner", Value::from(proprietaire.clone()));
+                w.poser(noeud, "updated_at", Value::from(Utc::now().to_rfc3339()));
+                let entree = Self::relire_session(w, &ancienne)?;
+                w.rendre_durable()?;
+                w.index_mut()?.chat.publier_session(entree);
+                Ok(true)
+            },
+        )
+        .await
+    }
+
     async fn update_chat_session_permission_mode(&self, id: Uuid, mode: &str) -> Result<()> {
         let m = mode.to_string();
         self.ecrire(
