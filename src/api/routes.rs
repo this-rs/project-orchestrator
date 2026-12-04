@@ -2447,6 +2447,10 @@ fn protected_routes() -> Router<OrchestratorState> {
             get(routing_handlers::get_report),
         )
         .route(
+            "/api/chat/effective-capabilities/preview",
+            post(routing_handlers::preview_effective_capabilities),
+        )
+        .route(
             "/api/projects/{slug}/routing",
             get(routing_handlers::get_project_routing)
                 .put(routing_handlers::put_project_routing)

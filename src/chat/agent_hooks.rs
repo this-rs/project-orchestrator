@@ -1787,7 +1787,10 @@ pub(crate) async fn effective_images(
     (snapshot.is_some() || images.value).then_some(images)
 }
 
-async fn effective_images_bounded(router: &TurnRouter, snapshot: bool) -> EffectiveCapability {
+pub(crate) async fn effective_images_bounded(
+    router: &TurnRouter,
+    snapshot: bool,
+) -> EffectiveCapability {
     if snapshot {
         return EffectiveCapability::snapshot(true, EffectiveCause::ModelHasIt);
     }

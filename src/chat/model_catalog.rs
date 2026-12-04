@@ -731,6 +731,17 @@ impl ModelCatalogCache {
         self.snapshot().await.models
     }
 
+    /// The catalog as cached right now, WITHOUT scheduling any refresh: a read-only read for
+    /// a capability preview, which must never spend a network request or open a connection.
+    /// The result is whatever is cached (at minimum the static fallback, `live: false`).
+    pub async fn cached_snapshot(&self) -> CatalogSnapshot {
+        let state = self.inner.read().await;
+        CatalogSnapshot {
+            models: state.models.clone(),
+            live: state.live,
+        }
+    }
+
     /// Like [`Self::get_models`], and whether the list came from the live
     /// Models API (`live`) or is the static fallback. The cognitive router
     /// reads the windows from here, and names "catalog offline" when not live.

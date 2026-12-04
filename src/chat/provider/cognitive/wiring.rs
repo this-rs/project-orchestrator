@@ -13,6 +13,27 @@ use crate::chat::agent_hooks::PoolSource;
 use crate::chat::manager::ChatManager;
 use crate::runner::routing::{RoutingHandle, RoutingPool};
 
+/// The pool of a read-only capability PREVIEW: facts read by [`ChatManager::routing_pool_read_only`]
+/// (cached providers, cached health, cached Claude Code catalog — never a live build/catalogue/
+/// probe). `effective_images` reads it like the live pool, so the eligibility is exactly the one
+/// the real route applies.
+pub(crate) struct PreviewPool(pub Vec<ModelFacts>);
+
+#[async_trait]
+impl PoolSource for PreviewPool {
+    async fn pool(&self, provider_id: &str) -> Vec<ModelFacts> {
+        self.0
+            .iter()
+            .filter(|f| f.provider_id == provider_id)
+            .cloned()
+            .collect()
+    }
+
+    async fn project_pool(&self, _project_slug: Option<&str>) -> Vec<ModelFacts> {
+        self.0.clone()
+    }
+}
+
 /// The routing pool of a chat manager, held weakly (the manager owns the
 /// per-turn routing that owns this).
 pub(crate) struct ManagerPool(pub Weak<ChatManager>);

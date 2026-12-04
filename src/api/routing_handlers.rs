@@ -629,6 +629,66 @@ fn require_human_reader(state: &OrchestratorState, claims: &Claims) -> Result<()
     }
 }
 
+/// The draft's own routing CHOICE for a read-only capability preview (RFC `ea6c6fac`). Choices
+/// only: the owner and the permission mode come from the authenticated claims, and the facts from
+/// the server's caches. `explicit_model`/`provider_imposed` are the request's own choices, never
+/// deduced from the mode.
+#[derive(Debug, Deserialize)]
+pub struct PreviewEffectiveCapabilitiesRequest {
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub explicit_model: bool,
+    #[serde(default)]
+    pub provider_imposed: bool,
+    #[serde(default)]
+    pub routing_mode: Option<crate::chat::provider::cognitive::ConversationRoutingMode>,
+    #[serde(default)]
+    pub routing_pool: Option<Vec<crate::chat::types::RoutingPoolEntry>>,
+}
+
+/// POST /api/chat/effective-capabilities/preview — what a draft (no session yet) may rely on for
+/// images, given its routing choice. Read-only and reserved to a signed-in user: no provider is
+/// launched, no socket opened, nothing reserved; the real turn revalidates everything. No router
+/// or unreadable settings answer `no_router`, never "without images".
+pub async fn preview_effective_capabilities(
+    State(state): State<OrchestratorState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<PreviewEffectiveCapabilitiesRequest>,
+) -> Result<Json<crate::chat::types::EffectiveCapabilities>, AppError> {
+    require_human_reader(&state, &claims)?;
+    // The preview must never run anonymously: a signed-in human (whose consents apply) is
+    // required. Refuse agent/MCP/off — unlike the log's read guard.
+    if !claims.is_human() {
+        return Err(AppError::Forbidden(
+            "the capability preview requires a signed-in user".to_string(),
+        ));
+    }
+    let manager = chat_manager_of(&state)?;
+    let capabilities = manager
+        .preview_effective_capabilities(
+            body.project_slug,
+            body.provider_id,
+            body.model,
+            body.explicit_model,
+            body.provider_imposed,
+            body.routing_mode,
+            body.routing_pool,
+            Some(claims.sub.clone()),
+            None,
+        )
+        .await
+        .unwrap_or(crate::chat::types::EffectiveCapabilities {
+            images: crate::chat::types::EffectiveCapability::snapshot(
+                false,
+                crate::chat::types::EffectiveCause::NoRouter,
+            ),
+        });
+    Ok(Json(capabilities))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::api::handlers::{OrchestratorState, ServerState};
@@ -1607,5 +1667,50 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{got}");
         let (status, _) = call(&app, req(&root, "PUT", uri, Some(body))).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    // --- IMAGES-PROVENANCE: the capability preview requires a signed-in human (RFC ea6c6fac) ---
+
+    #[tokio::test]
+    async fn the_preview_refuses_a_non_human_token() {
+        let app = app().await;
+        let body = json!({"provider_id": "deepseek", "model": "flash"});
+        // An agent (service account) and a service/MCP token are not human: refused before any
+        // routing. The same guard refuses an anonymous request when auth is disabled.
+        let (status, got) = call(
+            &app,
+            req(
+                &agent_bearer(),
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(body),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_human_preview_without_a_router_answers_no_router() {
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let manager = Arc::new(crate::chat::ChatManager::new_without_memory(
+            graph,
+            crate::test_helpers::mock_app_state().meili,
+            Default::default(),
+        ));
+        let state = state_with(Some(manager), crate::test_helpers::test_auth_config()).await;
+        let app = create_router(state);
+        let body = json!({"provider_id": "deepseek", "model": "flash"});
+        let (status, got) = call(
+            &app,
+            human(
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(body),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["images"]["cause"], "no_router");
     }
 }
