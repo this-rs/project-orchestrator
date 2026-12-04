@@ -312,6 +312,20 @@ pub fn resolve_configured_cli(configured: &str) -> Option<std::path::PathBuf> {
     resolve_cli_in(configured, path_var)
 }
 
+/// Pins an explicitly configured CLI to the given launch PATH, including a bare name.
+/// Unlike the default-CLI search, this never falls back to another program or the SDK cache.
+/// A missing/non-executable name stays missing; callers must preserve that explicit refusal
+/// rather than turn `None` into the default Claude CLI.
+pub(crate) fn absolute_configured_cli_on_path(
+    configured: &str,
+    operator: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let path_var = operator
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    resolve_cli_in(configured, path_var).and_then(|path| std::path::absolute(path).ok())
+}
+
 /// The Claude Code CLI as an ABSOLUTE path on the given operator PATH (the one a provider
 /// child carries), else nexus's own search. The built-in instance resolves it from the LAUNCH
 /// SNAPSHOT's `process_path` — not a fresh global read — at each opening, so `health` versions
@@ -449,6 +463,33 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_explicit_cli_is_pinned_on_the_selected_path_without_default_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(
+            absolute_configured_cli_on_path("claude", Some(path)),
+            Some(cli)
+        );
+        assert_eq!(
+            absolute_configured_cli_on_path("po-toolchain-missing", Some(path)),
+            None,
+            "do not fall back to the available default claude"
+        );
+        let blocked = dir.path().join("po-toolchain-blocked");
+        std::fs::write(&blocked, "not executable").unwrap();
+        std::fs::set_permissions(blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            absolute_configured_cli_on_path("po-toolchain-blocked", Some(path)),
+            None
+        );
+    }
 
     #[test]
     fn a_configured_cli_path_is_present_only_when_the_file_is_there() {

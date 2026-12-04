@@ -25787,6 +25787,158 @@ mod tests {
         crate::chat::process_env::set_operator_path(None);
     }
 
+    /// Execute a REAL fake CLI selected from snapshot A while the live PATH and the
+    /// builtin's initial cache say B at the SAME generation. Health's shell uses only builtins
+    /// with private HOME/XDG; the real fake process additionally starts with an empty env.
+    /// No phase invokes an installed provider CLI or reads a developer account.
+    #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
+    async fn assert_builtin_health_and_open_use_the_snapshot(configured: Option<String>) {
+        use crate::chat::agent_runtime::{BuiltinProviders, ProviderSource};
+        use crate::chat::process_env::LaunchSnapshot;
+        use futures::StreamExt as _;
+        use nexus_claude::agent::{AgentEvent, SessionSpec, StopReason, TurnInput};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestorePath(Option<String>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                crate::chat::process_env::set_operator_path(self.0.take());
+            }
+        }
+        let _restore = RestorePath(crate::chat::process_env::operator_path());
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        let b = dir.path().join("B");
+        let fake = crate::chat::agent_e2e_tests::fake_bin("fake_claude");
+        let fake = std::path::absolute(fake).unwrap();
+        let quote =
+            |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        for (root, version, answer) in [(&a, "9.9.9", "snapshot A"), (&b, "8.8.8", "live B")] {
+            for name in ["home", "xdg-config", "xdg-data", "xdg-cache", "tmp"] {
+                std::fs::create_dir_all(root.join(name)).unwrap();
+            }
+            let transcript = root.join("transcript.jsonl");
+            let lines = [
+                serde_json::json!({"op":"await_stdin", "contains":"\"type\":\"user\"", "timeout_ms":5000}),
+                serde_json::json!({"op":"emit_json", "json":{"type":"system", "subtype":"init", "session_id":"path-fake", "model":"fake", "tools":[], "permissionMode":"default", "apiKeySource":"none"}}),
+                serde_json::json!({"op":"emit_json", "json":{"type":"assistant", "message":{"id":"path-msg", "type":"message", "role":"assistant", "model":"fake", "stop_reason":"end_turn", "content":[{"type":"text", "text":answer}]}}}),
+                serde_json::json!({"op":"emit_json", "json":{"type":"result", "subtype":"success", "duration_ms":1, "duration_api_ms":1, "is_error":false, "num_turns":1, "session_id":"path-fake", "total_cost_usd":0.0, "result":answer}}),
+                serde_json::json!({"op":"wait_eof", "timeout_ms":10000, "optional":true}),
+            ];
+            std::fs::write(
+                &transcript,
+                lines
+                    .iter()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+            let calls = quote(&root.join("calls"));
+            let wrapper = format!(
+                "#!/bin/sh\nHOME={home}; XDG_CONFIG_HOME={xdg_config}; XDG_DATA_HOME={xdg_data}; XDG_CACHE_HOME={xdg_cache}; TMPDIR={tmp}; export HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME TMPDIR\nif [ \"$1\" = --version ]; then printf 'version\\n' >> {calls}; printf '%s\\n' '{version} (Claude Code)'; exit 0; fi\nprintf 'open\\n' >> {calls}\nexec /usr/bin/env -i HOME={} XDG_CONFIG_HOME={} XDG_DATA_HOME={} XDG_CACHE_HOME={} TMPDIR={} PATH=/usr/bin:/bin FAKE_CLAUDE_TRANSCRIPT={} FAKE_CLAUDE_MAX_RUNTIME_MS=10000 {} \"$@\"\n",
+                quote(&root.join("home")), quote(&root.join("xdg-config")), quote(&root.join("xdg-data")), quote(&root.join("xdg-cache")), quote(&root.join("tmp")), quote(&transcript), quote(&fake),
+                home = quote(&root.join("home")), xdg_config = quote(&root.join("xdg-config")), xdg_data = quote(&root.join("xdg-data")), xdg_cache = quote(&root.join("xdg-cache")), tmp = quote(&root.join("tmp")),
+            );
+            let cli = root.join("claude");
+            std::fs::write(&cli, wrapper).unwrap();
+            std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        crate::chat::process_env::set_operator_path(Some(b.display().to_string()));
+        let snapshot = LaunchSnapshot::from_process_path(Some(a.display().to_string()));
+        let current = LaunchSnapshot::capture();
+        assert_eq!(
+            snapshot.generation, current.generation,
+            "same-generation witness"
+        );
+        assert_ne!(snapshot.process_path, current.process_path);
+        let builtin = BuiltinProviders::new(configured);
+        let provider = builtin.get_with("claude-code", &snapshot).expect("builtin");
+        let health = tokio::time::timeout(Duration::from_secs(5), provider.health())
+            .await
+            .expect("bounded fake health");
+        assert_eq!(
+            health.version.as_deref(),
+            Some("9.9.9"),
+            "health must select snapshot A"
+        );
+        let mut spec = SessionSpec::new(dir.path());
+        for (name, value) in [
+            ("PATH", a.clone()),
+            ("HOME", a.join("home")),
+            ("XDG_CONFIG_HOME", a.join("xdg-config")),
+            ("XDG_DATA_HOME", a.join("xdg-data")),
+            ("XDG_CACHE_HOME", a.join("xdg-cache")),
+            ("TMPDIR", a.join("tmp")),
+        ] {
+            spec.env
+                .set
+                .insert(name.to_string(), value.display().to_string());
+        }
+        let session = tokio::time::timeout(Duration::from_secs(10), provider.open(spec))
+            .await
+            .expect("bounded fake open")
+            .expect("fake CLI opens");
+        let mut events = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.send_turn(TurnInput::text("PATH witness")),
+        )
+        .await
+        .expect("bounded fake send")
+        .expect("fake turn accepted");
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut answer = String::new();
+            let mut error = false;
+            while let Some(event) = events.next().await {
+                match event {
+                    AgentEvent::Text { text, .. } => answer.push_str(&text),
+                    AgentEvent::Error { .. } => error = true,
+                    AgentEvent::Done {
+                        stop_reason,
+                        is_error,
+                        ..
+                    } => return (answer, Some(stop_reason), error || is_error),
+                    _ => {}
+                }
+            }
+            (answer, None, error)
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("bounded fake close")
+            .expect("fake closes");
+        let (answer, reason, error) = result.expect("bounded fake result");
+        assert_eq!(answer, "snapshot A", "the actual CLI turn must come from A");
+        assert_eq!(reason, Some(StopReason::Completed));
+        assert!(!error, "Closed/Error is not a successful fake turn");
+        assert!(std::fs::read_to_string(a.join("calls"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "open"));
+        assert!(
+            !std::fs::read_to_string(b.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line == "open"),
+            "live B must never be opened"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builtin_health_and_a_real_fake_open_agree_on_the_same_generation_snapshot() {
+        assert_builtin_health_and_open_use_the_snapshot(None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_configured_bare_cli_uses_the_snapshot_for_health_and_a_real_fake_open() {
+        assert_builtin_health_and_open_use_the_snapshot(Some("claude".into())).await;
+    }
+
     #[test]
     fn a_session_without_per_session_mcp_reports_the_missing_po_tools() {
         let mut caps = nexus_claude::agent::Capabilities::none();

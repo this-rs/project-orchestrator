@@ -4109,9 +4109,13 @@ pub struct BuiltinProviders {
     cli_path: ClaudeCliPath,
     /// The provider built for the path AND operator-PATH generation it was built with: rebuilt
     /// when either changes (the historical engine reads the path at every opening; so does
-    /// this one, M2). The generation is what makes a PATH change re-pin the absolute CLI, so
+    /// this one, M2). The full snapshot also distinguishes explicit same-generation PATHs, so
     /// `health()` and a session agree on the binary (HOST-TOOLCHAIN).
-    claude: std::sync::Mutex<(Option<String>, u64, Arc<dyn AgentProvider>)>,
+    claude: std::sync::Mutex<(
+        Option<String>,
+        crate::chat::process_env::LaunchSnapshot,
+        Arc<dyn AgentProvider>,
+    )>,
 }
 
 impl BuiltinProviders {
@@ -4127,7 +4131,7 @@ impl BuiltinProviders {
         let claude = Self::claude_on(path.clone(), launch.process_path.as_deref());
         Self {
             cli_path,
-            claude: std::sync::Mutex::new((path, launch.generation, claude)),
+            claude: std::sync::Mutex::new((path, launch, claude)),
         }
     }
 
@@ -4138,9 +4142,27 @@ impl BuiltinProviders {
         // unconfigured path is pinned to the CLI the snapshot's operator PATH names (exactly
         // what the session would run), so `health()` versions THAT binary. The environment is
         // never widened — only an absolute path is set.
-        config.cli_path = path
-            .map(std::path::PathBuf::from)
-            .or_else(|| crate::chat::cli_version::absolute_claude_on_path(snapshot_path));
+        config.cli_path = match path {
+            Some(path) => {
+                let explicit = std::path::PathBuf::from(&path);
+                // Explicit paths retain their existing cwd semantics. Only bare names need
+                // PATH resolution here; rebasing a relative path is a separate contract.
+                if path.contains('/') || path.contains(std::path::MAIN_SEPARATOR) {
+                    Some(explicit)
+                } else {
+                    Some(
+                        crate::chat::cli_version::absolute_configured_cli_on_path(
+                            &path,
+                            snapshot_path,
+                        )
+                        // A missing explicit name stays explicit: never switch to the
+                        // default CLI or SDK cache when a different program was selected.
+                        .unwrap_or(explicit),
+                    )
+                }
+            }
+            None => crate::chat::cli_version::absolute_claude_on_path(snapshot_path),
+        };
         Arc::new(ClaudeCodeProvider::new(config))
     }
 }
@@ -4169,12 +4191,13 @@ impl ProviderSource for BuiltinProviders {
             .clone();
         // The generation comes from the SNAPSHOT the opening was built with, not a fresh
         // global read: snapshot A + global B must give A's CLI (review of 6e4c34720).
-        let generation = launch.generation;
         let mut built = self.claude.lock().unwrap_or_else(|e| e.into_inner());
-        if built.0 != path || built.1 != generation {
+        // Explicit snapshots may name a different PATH at the same generation. The full
+        // pair belongs to the key: a generation alone is not the selected launch context.
+        if built.0 != path || built.1 != *launch {
             *built = (
                 path.clone(),
-                generation,
+                launch.clone(),
                 Self::claude_on(path, launch.process_path.as_deref()),
             );
         }
