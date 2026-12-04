@@ -190,9 +190,22 @@ pub(crate) struct Baseline {
 }
 
 impl Fixture {
-    pub(crate) async fn new(
+    pub(crate) async fn new(records: Vec<InstanceRecord>, providers: Vec<CachedProvider>) -> Self {
+        Self::new_with_config(
+            records,
+            providers,
+            super::ChatConfig {
+                provider_path: crate::chat::config::ProviderPath::Agent,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn new_with_config(
         records: Vec<InstanceRecord>,
         mut providers: Vec<CachedProvider>,
+        config: super::ChatConfig,
     ) -> Self {
         // A warm built-in is part of the production provider source. Make it a known negative
         // for ALL catalogued models, so only the fixture's explicitly cold Q can make the pool
@@ -238,10 +251,7 @@ impl Fixture {
             ChatManager::new_without_memory(
                 graph.clone(),
                 crate::test_helpers::mock_app_state().meili,
-                super::ChatConfig {
-                    provider_path: crate::chat::config::ProviderPath::Agent,
-                    ..Default::default()
-                },
+                config,
             )
             .with_provider_source(Arc::new(CachedProviders(providers.clone())))
             .with_cognitive_routing(routing),
@@ -940,4 +950,152 @@ async fn a_read_only_extraction_never_reserves_even_with_a_warm_native_prober_an
     probers.remove("p");
     drop(probers);
     f.assert_read_only(before).await;
+}
+
+#[tokio::test]
+async fn an_untouched_preview_applies_the_servers_auto_default_after_settling_ticks() {
+    for default_model in ["auto", "text"] {
+        for mode in ["primary", "executors_only", "full"] {
+            for stage in ["shadow", "advisory"] {
+                let f = Fixture::new_with_config(
+                    vec![record("p"), record("q")],
+                    vec![
+                        CachedProvider::new(
+                            "p",
+                            ProviderKind::Native,
+                            &[("text", caps(false, true))],
+                        ),
+                        CachedProvider::new(
+                            "q",
+                            ProviderKind::Codex,
+                            &[("text", caps(true, false))],
+                        ),
+                    ],
+                    super::ChatConfig {
+                        provider_path: crate::chat::config::ProviderPath::Agent,
+                        default_model: default_model.into(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                f.graph
+                    .put_llm_setting(
+                        crate::chat::provider::settings::GLOBAL,
+                        "routing",
+                        &serde_json::json!({"mode":mode, "stage":stage}).to_string(),
+                    )
+                    .await
+                    .unwrap();
+                let before = f.baseline().await;
+                assert!(f
+                    .manager
+                    .routing_pool_read_only(None, None)
+                    .await
+                    .missing_providers
+                    .is_empty());
+                // No menu mode, no pin: the current pair is only the resolved default.
+                // [] settles to None BEFORE the server-default helper, just as at opening.
+                for pool in [None, Some(vec![])] {
+                    let got = f
+                        .manager
+                        .preview_effective_capabilities(
+                            None,
+                            "p".into(),
+                            "text".into(),
+                            false,
+                            false,
+                            None,
+                            pool,
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("a configured preview must answer");
+                    let automatic = default_model == "auto";
+                    assert_eq!(
+                        got.images.value, automatic,
+                        "{default_model}/{mode}/{stage}: {got:?}"
+                    );
+                    assert_eq!(
+                        got.images.cause,
+                        if automatic {
+                            EffectiveCause::PoolHasIt
+                        } else {
+                            EffectiveCause::NotRouted
+                        },
+                        "{default_model}/{mode}/{stage}: {got:?}"
+                    );
+                    assert_eq!(
+                        got.images.via,
+                        if automatic {
+                            vec![entry("q", "text")]
+                        } else {
+                            vec![]
+                        },
+                        "{default_model}/{mode}/{stage}: {got:?}"
+                    );
+                }
+                f.assert_read_only(before).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_servers_auto_default_never_overrides_an_explicit_preview_choice() {
+    for stage in ["shadow", "advisory"] {
+        let f = Fixture::new_with_config(
+            vec![record("p"), record("q")],
+            vec![
+                CachedProvider::new("p", ProviderKind::Native, &[("text", caps(false, true))]),
+                CachedProvider::new("q", ProviderKind::Codex, &[("text", caps(true, false))]),
+            ],
+            super::ChatConfig {
+                provider_path: crate::chat::config::ProviderPath::Agent,
+                default_model: "auto".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        f.graph
+            .put_llm_setting(
+                crate::chat::provider::settings::GLOBAL,
+                "routing",
+                &serde_json::json!({"mode":"full", "stage":stage}).to_string(),
+            )
+            .await
+            .unwrap();
+        let before = f.baseline().await;
+        for (explicit_model, provider_imposed, mode, pool) in [
+            (false, false, Some(ConversationRoutingMode::Primary), None),
+            (true, true, None, None),
+            (true, false, None, None),
+            // Settlement itself names BOTH halves and Primary: never standing Auto.
+            (false, false, None, Some(vec![entry("p", "text")])),
+        ] {
+            let got = f
+                .manager
+                .preview_effective_capabilities(
+                    None,
+                    "p".into(),
+                    "text".into(),
+                    explicit_model,
+                    provider_imposed,
+                    mode,
+                    pool,
+                    None,
+                    None,
+                )
+                .await
+                .expect("a configured preview must answer");
+            assert!(!got.images.value, "{stage}: {got:?}");
+            assert_eq!(
+                got.images.cause,
+                EffectiveCause::NotRouted,
+                "{stage}: {got:?}"
+            );
+            assert!(got.images.via.is_empty());
+        }
+        f.assert_read_only(before).await;
+    }
 }

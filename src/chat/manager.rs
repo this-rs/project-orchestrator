@@ -4675,6 +4675,10 @@ impl ChatManager {
         };
         let settled = requested.settled_routing();
         let request = settled.as_ref().unwrap_or(&requested);
+        // Same ordering as a real opening: settled ticks first, then the operator's
+        // standing Auto choice. An untouched draft must not invent an explicit mode.
+        let routed = routed_by_server_default(&self.config.default_model, request);
+        let request = routed.as_ref().unwrap_or(request);
         let provider_id = request.provider.clone().unwrap_or(provider_id);
         let model = request.model.clone().unwrap_or(model);
         let explicit_model = request.model.is_some();
