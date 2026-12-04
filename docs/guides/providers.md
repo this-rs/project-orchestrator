@@ -307,8 +307,8 @@ its cause, `via` and `unavailable_reasons`, including quota, context and consent
 Missing routing facts return `no_router`, not a known image refusal.
 
 These facts are non-reserving and can change: **the real opening/turn revalidates the choice**.
-The draft frontend consumer is delivered separately (frontend PR501, stacked on PR499). Fake
-provider/HTTP tests do not establish a live frontend-to-model image round trip or vision result.
+The draft frontend consumer is delivered separately with the vision settings (frontend PR499).
+Fake provider/HTTP tests do not establish a live frontend-to-model image round trip or vision result.
 
 ### Hooks: local lifecycle points and the tool loop are different
 
