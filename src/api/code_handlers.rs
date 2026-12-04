@@ -2026,6 +2026,35 @@ pub struct CodeHealthQuery {
 }
 
 /// GET /api/code/health
+/// One best-effort section of the code-health report: its value when it can be computed,
+/// `null` when it cannot.
+///
+/// `null` is not `[]`: an empty list would claim "we looked and found none", while `null`
+/// says "not computed". One expensive section used to lose the WHOLE report — a 500 after
+/// 100 s, god functions, orphans, hotspots and knowledge gaps included (#1365).
+async fn health_section<T, F>(
+    label: &'static str,
+    project: uuid::Uuid,
+    work: F,
+) -> serde_json::Value
+where
+    T: serde::Serialize,
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match work.await {
+        Ok(value) => serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+        Err(error) => {
+            tracing::warn!(
+                project = %project,
+                section = label,
+                error = %error,
+                "code health: a section is unavailable, the rest of the report is served"
+            );
+            serde_json::Value::Null
+        }
+    }
+}
+
 pub async fn get_code_health(
     State(state): State<OrchestratorState>,
     Query(params): Query<CodeHealthQuery>,
@@ -2046,11 +2075,15 @@ pub async fn get_code_health(
         .get_code_health_report(project.id, threshold)
         .await?;
 
-    let circular_deps = state
-        .orchestrator
-        .neo4j()
-        .get_circular_dependencies(project.id)
-        .await?;
+    let circular_deps = health_section(
+        "circular_dependencies",
+        project.id,
+        state
+            .orchestrator
+            .neo4j()
+            .get_circular_dependencies(project.id),
+    )
+    .await;
 
     let god_functions_json: Vec<serde_json::Value> = report
         .god_functions
@@ -2211,7 +2244,7 @@ pub async fn get_code_health(
         "orphan_file_count": report.orphan_files.len(),
         "coupling_metrics": coupling_json,
         "circular_dependencies": circular_deps,
-        "circular_dependency_count": circular_deps.len(),
+        "circular_dependency_count": circular_deps.as_array().map(|cycles| cycles.len()),
         "hotspots": hotspots,
         "knowledge_gaps": knowledge_gaps,
         "risk_assessment": risk_assessment,
@@ -7039,6 +7072,26 @@ mod tests {
     // ----------------------------------------------------------------
     // GET /api/code/health
     // ----------------------------------------------------------------
+
+    /// Une section en échec rend `null`, jamais `[]` — et surtout jamais un 500 qui emporte
+    /// tout le rapport (#1365). `null` dit « pas calculé » ; `[]` dirait « aucun cycle ».
+    #[tokio::test]
+    async fn a_section_that_fails_is_null_and_does_not_sink_the_report() {
+        let computed: serde_json::Value = health_section("cycles", uuid::Uuid::nil(), async {
+            Ok::<_, anyhow::Error>(vec![vec!["a.rs".to_string(), "a.rs".to_string()]])
+        })
+        .await;
+        assert_eq!(computed, serde_json::json!([["a.rs", "a.rs"]]));
+
+        let failed: serde_json::Value = health_section("cycles", uuid::Uuid::nil(), async {
+            Err::<Vec<Vec<String>>, _>(anyhow::anyhow!("transaction memory limit reached"))
+        })
+        .await;
+        assert!(
+            failed.is_null(),
+            "a failed section must be null, not an empty list: {failed}"
+        );
+    }
 
     #[tokio::test]
     async fn test_get_code_health_valid_project() {
