@@ -505,7 +505,7 @@ fn image_refusal(error: &ProviderError) -> Option<ChatEvent> {
     match error {
         ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused(
             "unsupported",
-            "Error: The active model does not take images: the message was not sent.".to_string(),
+            "Error: Image input is unavailable through this conversation's agent adapter or model: the message was not sent.".to_string(),
         )),
         ProviderError::InvalidRequest { detail } if is_nexus_image_refusal(detail) => Some(images_refused(
             "invalid",
@@ -604,6 +604,20 @@ pub fn degraded_features(caps: &Capabilities) -> Vec<String> {
         missing.push(PO_TOOLS_FEATURE);
     }
     missing.into_iter().map(str::to_string).collect()
+}
+
+/// Only the opener that actually constructed B14 may announce its fallback (not runners).
+fn session_degraded_features(caps: &Capabilities, extra: Vec<String>) -> Vec<String> {
+    let mut degraded = degraded_features(caps);
+    if extra.iter().any(|feature| feature == "hooks_fallback") {
+        degraded.retain(|feature| feature != "hooks");
+    }
+    for feature in extra {
+        if !degraded.contains(&feature) {
+            degraded.push(feature);
+        }
+    }
+    degraded
 }
 
 /// What a session of `kind` lacks that its capabilities do not say by themselves, as
@@ -3842,12 +3856,7 @@ impl AgentRuntime {
         grants: super::session_grants::SessionGrants,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<Arc<AgentSessionHandle>, E> {
-        let mut degraded = degraded_features(session.capabilities());
-        for feature in extra_degraded {
-            if !degraded.contains(&feature) {
-                degraded.push(feature);
-            }
-        }
+        let degraded = session_degraded_features(session.capabilities(), extra_degraded);
         let (events_tx, _) = broadcast::channel(BROADCAST_BUFFER);
         let handle = Arc::new(AgentSessionHandle {
             session_id: session_id.to_string(),
@@ -10071,5 +10080,39 @@ mod forget_path_tests {
             .expect("the fake provider takes the turn");
         assert!(opened.is_some(), "the turn was sent");
         only_the_out_of_turn_one_is_left(&handle).await;
+    }
+}
+
+#[cfg(test)]
+mod parity_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_constructed_host_fallback_replaces_the_hooks_absence() {
+        let caps = Capabilities::none();
+        let ordinary = session_degraded_features(&caps, Vec::new());
+        assert!(ordinary.iter().any(|feature| feature == "hooks"));
+        assert!(!ordinary.iter().any(|feature| feature == "hooks_fallback"));
+        let fallback = session_degraded_features(
+            &caps,
+            vec!["hooks_fallback".into(), "hooks_fallback".into()],
+        );
+        assert!(!fallback.iter().any(|feature| feature == "hooks"));
+        assert_eq!(
+            fallback
+                .iter()
+                .filter(|feature| *feature == "hooks_fallback")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_adapter_image_refusal_does_not_accuse_the_model() {
+        let event = image_refusal(&ProviderError::unsupported("images")).unwrap();
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("The active model does not take images"));
+        assert!(wire.contains("agent adapter or model"));
+        assert!(wire.contains("images_refused"));
     }
 }

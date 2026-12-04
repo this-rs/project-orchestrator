@@ -1686,6 +1686,8 @@ pub enum EffectiveCause {
     PoolHasIt,
     /// The pool is built and none of its eligible candidates has it.
     PoolLacksIt,
+    /// No candidate is eligible; this does not assert that the models lack vision.
+    PoolUnavailable,
 }
 
 /// One capability of a conversation as the user and the composer may rely on it: the
@@ -1701,6 +1703,9 @@ pub struct EffectiveCapability {
     /// The candidates that have it, when the routing pool was read (who PO can route to).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<RoutingPoolEntry>,
+    /// Stable rejection codes, without credentials or request contents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_reasons: Vec<String>,
 }
 
 impl EffectiveCapability {
@@ -1715,6 +1720,7 @@ impl EffectiveCapability {
                 cause
             },
             via: Vec::new(),
+            unavailable_reasons: Vec::new(),
         }
     }
 }
@@ -4490,6 +4496,27 @@ mod pool_spans_providers_tests {
             changed("m2", None).fingerprint(),
             Some("model_changed:m2:".to_string()),
             "a switch without a reason keeps its plain key"
+        );
+    }
+}
+
+#[cfg(test)]
+mod effective_capability_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_effective_capabilities_read_without_rejection_details() {
+        let old =
+            serde_json::json!({"value":false,"source":"routing_pool","cause":"pool_lacks_it"});
+        let capability: EffectiveCapability = serde_json::from_value(old).unwrap();
+        assert!(capability.unavailable_reasons.is_empty());
+        let mut next = EffectiveCapability::snapshot(false, EffectiveCause::PoolUnavailable);
+        next.unavailable_reasons.push("window_unknown".into());
+        let wire = serde_json::to_value(next).unwrap();
+        assert_eq!(wire["cause"], "pool_unavailable");
+        assert_eq!(
+            wire["unavailable_reasons"],
+            serde_json::json!(["window_unknown"])
         );
     }
 }

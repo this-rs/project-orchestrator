@@ -127,24 +127,22 @@ pub async fn list_models(
     record: &InstanceRecord,
     vault: Option<Arc<VaultService>>,
 ) -> Result<Vec<String>, ProviderError> {
-    // Codex lists its own models through its app-server; the other kinds go through
-    // the native harness (`GET /models`).
-    if record.kind == "codex" {
-        let provider = build_native_provider(record, vault)?;
-        return Ok(provider
-            .catalog()
-            .await?
-            .into_iter()
-            .map(|m| m.id)
-            .collect());
-    }
-    let provider = build_native(record, vault, &[])?;
-    Ok(provider
-        .catalog()
+    Ok(list_model_info(record, vault)
         .await?
         .into_iter()
-        .map(|m| m.id)
+        .map(|model| model.id)
         .collect())
+}
+
+/// The upstream catalogue with its optional metadata intact. Missing facts stay missing.
+pub async fn list_model_info(
+    record: &InstanceRecord,
+    vault: Option<Arc<VaultService>>,
+) -> Result<Vec<nexus_claude::agent::ModelInfo>, ProviderError> {
+    if record.kind == "codex" {
+        return build_native_provider(record, vault)?.catalog().await;
+    }
+    build_native(record, vault, &[])?.catalog().await
 }
 
 /// Capabilities an instance declares without touching the network: its provider

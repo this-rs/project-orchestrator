@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use nexus_claude::agent::{Capabilities, CostBasis, ModelPrice, SandboxLevel};
+use nexus_claude::agent::{Capabilities, CostBasis, ImageSupportSource, ModelPrice, SandboxLevel};
 use serde::{Deserialize, Serialize};
 
 use super::signature::TaskSignature;
@@ -34,6 +34,8 @@ pub struct ModelFacts {
     pub supports_tools: bool,
     /// The model accepts images.
     pub supports_images: bool,
+    /// A negative snapshot is not a model refusal unless its origin says so.
+    pub images_source: ImageSupportSource,
     /// Context window in tokens; `None` when unknown (never assumed).
     pub context_window: Option<u64>,
     /// Why the window is unknown, when its source can say (Claude Code: the live
@@ -82,6 +84,7 @@ impl ModelFacts {
             model: model.into(),
             supports_tools: caps.tools,
             supports_images: caps.images,
+            images_source: caps.images_source,
             context_window: caps.context_window.map(|w| w.value),
             window_unknown: None,
             price,
@@ -156,6 +159,10 @@ pub enum RejectReason {
     },
     /// The input carries images and the model cannot read them.
     NoImages,
+    /// The model's vision is unknown; keep the refusal distinct without allowing the send.
+    ImagesUnknown,
+    /// Our adapter cannot carry images, regardless of the model's own vision.
+    ImageAdapterUnavailable,
     /// A median turn costs more than the marginal budget left.
     OverBudget,
     /// Trust mode on a third party without a sandbox (A35). No longer produced: decision
@@ -178,6 +185,8 @@ impl RejectReason {
             Self::ContextTooSmall { .. } => "context_too_small",
             Self::WindowUnknown { .. } => "window_unknown",
             Self::NoImages => "no_images",
+            Self::ImagesUnknown => "images_unknown",
+            Self::ImageAdapterUnavailable => "image_adapter_unavailable",
             Self::OverBudget => "over_budget",
             Self::TrustWithoutSandbox => "trust_without_sandbox",
         }
@@ -386,7 +395,14 @@ fn check(signature: &TaskSignature, facts: &ModelFacts) -> Option<RejectReason> 
         }
     }
     if signature.needs_images && !facts.supports_images {
-        return Some(RejectReason::NoImages);
+        return Some(match facts.images_source {
+            ImageSupportSource::Catalog
+            | ImageSupportSource::Reported
+            | ImageSupportSource::Configured
+            | ImageSupportSource::Probed => RejectReason::NoImages,
+            ImageSupportSource::Adapter => RejectReason::ImageAdapterUnavailable,
+            _ => RejectReason::ImagesUnknown,
+        });
     }
     let cost = facts.estimated_turn_cost_usd(signature);
     if matches!((signature.budget_remaining_usd, cost), (Some(budget), Some(cost)) if cost > budget)
@@ -500,6 +516,7 @@ mod tests {
             model: "v4".into(),
             supports_tools: true,
             supports_images: true,
+            images_source: nexus_claude::agent::ImageSupportSource::Configured,
             context_window: Some(128_000),
             window_unknown: None,
             price: Some(ModelPrice {
