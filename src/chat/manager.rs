@@ -4004,6 +4004,60 @@ pub(crate) struct CachedRoutingPool {
     missing_providers: Vec<String>,
 }
 
+/// The extra directories a session may be given, after the ROOTS resolution
+/// ([`ChatManager::resolve_add_dirs`], HOST-ROOTS).
+///
+/// `dirs` are EFFECTIVE paths: every harness builds its sandbox description out of them, and a
+/// sandbox that names a symlink ALIAS does not describe the paths its tools write. What was
+/// renamed and what was left out is kept here so the opening can SAY it instead of silently
+/// changing what the caller asked for.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResolvedAddDirs {
+    /// The directories to hand every harness, in their effective spelling.
+    pub dirs: Vec<String>,
+    /// `(declared, effective)` for every alias the person named.
+    pub renamed: Vec<(String, String)>,
+    /// `(declared, reason)` for every directory the workspace offered and could not be kept.
+    pub dropped: Vec<(String, String)>,
+}
+
+impl ResolvedAddDirs {
+    /// What the person is told at the opening: where the session really works, and what is not
+    /// part of it. Empty when nothing changed — a temporary directory under a symlinked `/var`
+    /// is the same directory spelled differently, not news.
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        for (declared, effective) in &self.renamed {
+            notices.push(format!(
+                "this session works in {effective}, where {declared} points: that is the \
+                 directory its file tools can reach"
+            ));
+        }
+        for (declared, reason) in &self.dropped {
+            notices.push(format!(
+                "{declared} is not part of this session: {reason}"
+            ));
+        }
+        notices
+    }
+}
+
+/// The opening's answer with the ROOTS notices FIRST: what the session really works in, and
+/// which directories are not part of it (HOST-ROOTS). The engine's own notices follow, in the
+/// order they were produced.
+fn with_root_notices(
+    mut response: CreateSessionResponse,
+    notices: Vec<String>,
+) -> CreateSessionResponse {
+    if notices.is_empty() {
+        return response;
+    }
+    let mut all = notices;
+    all.append(&mut response.notices);
+    response.notices = all;
+    response
+}
+
 impl ChatManager {
     /// Build the standard enrichment pipeline with optional reasoning engine and trajectory collector.
     ///
@@ -6974,23 +7028,54 @@ impl ChatManager {
     // ClaudeCodeOptions builder
     // ========================================================================
 
-    /// Resolve additional directories for the Claude CLI `--add-dir` flag.
+    /// Resolve additional directories for the Claude CLI `--add-dir` flag (and every harness's
+    /// sandbox: the list is stored on the session and handed to each engine).
     ///
     /// Priority:
     /// 1. Explicit `add_dirs` from the request → use as-is (with tilde expansion)
     /// 2. `workspace_slug` → resolve all project root_paths, exclude cwd to avoid duplicates
     /// 3. Neither → empty vec (no additional dirs)
+    ///
+    /// ROOTS (HOST-ROOTS, audit `401bf564`). Every kept directory is the EFFECTIVE one
+    /// ([`super::envelope::resolve_harness_root`]): a declared path may be an alias — this
+    /// installation's own `backend` is a symlink — and a harness's sandbox that names an alias
+    /// does not describe the paths its tools write. Resolving is faithful (same directory,
+    /// spelled as the filesystem spells it), and the perimeter stays what was declared:
+    ///
+    /// * an EXPLICIT directory that cannot be represented refuses the opening by name — the
+    ///   caller asked for it, so dropping it silently would change what it asked for, and a
+    ///   lexical reading would grant a directory nobody has seen;
+    /// * a directory the workspace DERIVED that cannot be represented is left out and said —
+    ///   a workspace member can legitimately live on another machine (measured on the obrain
+    ///   workspace, whose `obrain-llm-trainer` sits under a DGX `/home`), and that must not
+    ///   make every session of the workspace fail;
+    /// * a directory whose target lies in a denied place is never granted, whichever way it
+    ///   was named (an alias must not smuggle `~/.claude` into a session).
     pub async fn resolve_add_dirs(
         &self,
         cwd: &str,
         add_dirs: Option<&[String]>,
         workspace_slug: Option<&str>,
         _project_slug: Option<&str>,
-    ) -> Vec<String> {
+    ) -> Result<ResolvedAddDirs> {
+        let denied = super::provider::nexus_tools::host_deny_paths(self.config_yaml_path.as_deref());
         // Case 1: explicit add_dirs
         if let Some(dirs) = add_dirs {
             if !dirs.is_empty() {
-                return dirs.iter().map(|d| expand_tilde(d)).collect();
+                let mut resolved = ResolvedAddDirs::default();
+                for declared in dirs {
+                    let expanded = expand_tilde(declared);
+                    let root = super::envelope::resolve_harness_root(&expanded, &denied)
+                        .map_err(anyhow::Error::new)?;
+                    let effective = root.effective.to_string_lossy().into_owned();
+                    if root.declared_is_alias() {
+                        resolved.renamed.push((declared.clone(), effective.clone()));
+                    }
+                    if !resolved.dirs.contains(&effective) {
+                        resolved.dirs.push(effective);
+                    }
+                }
+                return Ok(resolved);
             }
         }
 
@@ -6999,13 +7084,41 @@ impl ChatManager {
             match self.graph.get_workspace_by_slug(ws_slug).await {
                 Ok(Some(ws)) => match self.graph.list_workspace_projects(ws.id).await {
                     Ok(projects) => {
-                        let expanded_cwd = expand_tilde(cwd);
-                        return projects
-                            .into_iter()
-                            // Projects without a codebase contribute no directory.
-                            .filter_map(|p| p.expanded_root_path())
-                            .filter(|path| *path != expanded_cwd)
-                            .collect();
+                        let expanded_cwd = super::envelope::effective_path(cwd)
+                            .unwrap_or_else(|| std::path::PathBuf::from(expand_tilde(cwd)));
+                        let mut resolved = ResolvedAddDirs::default();
+                        for path in projects.into_iter().filter_map(|p| p.expanded_root_path()) {
+                            // Projects without a codebase contribute no directory, and neither
+                            // does the working directory itself (no duplicate `--add-dir`).
+                            if super::envelope::effective_path(&path).as_deref()
+                                == Some(expanded_cwd.as_path())
+                            {
+                                continue;
+                            }
+                            match super::envelope::resolve_harness_root(&path, &denied) {
+                                Ok(root) => {
+                                    let effective = root.effective.to_string_lossy().into_owned();
+                                    if root.declared_is_alias() {
+                                        resolved.renamed.push((path.clone(), effective.clone()));
+                                    }
+                                    if !resolved.dirs.contains(&effective) {
+                                        resolved.dirs.push(effective);
+                                    }
+                                }
+                                Err(rejection) => {
+                                    tracing::warn!(
+                                        workspace = ws_slug,
+                                        declared = %rejection.declared(),
+                                        error = %rejection,
+                                        "an extra directory of the workspace is left out of the session"
+                                    );
+                                    resolved
+                                        .dropped
+                                        .push((rejection.declared().to_string(), rejection.to_string()));
+                                }
+                            }
+                        }
+                        return Ok(resolved);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -7032,7 +7145,7 @@ impl ChatManager {
         }
 
         // Case 3: no add_dirs
-        Vec::new()
+        Ok(ResolvedAddDirs::default())
     }
 
     /// `dirs` clamped to what `parent_session_id` could already see when it was
@@ -8772,7 +8885,10 @@ impl ChatManager {
             };
 
         // Persist session in Neo4j
-        // Resolve add_dirs from explicit request, workspace, or empty
+        // Resolve add_dirs from explicit request, workspace, or empty. HOST-ROOTS: the kept
+        // directories are the EFFECTIVE ones, and an explicit directory that cannot be
+        // represented refuses the opening here — before the session exists and before any
+        // harness reads a root (see `resolve_add_dirs`).
         let resolved_add_dirs = self
             .resolve_add_dirs(
                 &request.cwd,
@@ -8780,7 +8896,10 @@ impl ChatManager {
                 request.workspace_slug.as_deref(),
                 request.project_slug.as_deref(),
             )
-            .await;
+            .await?;
+        // What the resolution changed, said to the person: an alias the session really works
+        // in, a directory the workspace offered and that is not part of this session.
+        let root_notices = resolved_add_dirs.notices();
         // A spawned session's workspace is inherited (`ParentEnvelope::apply`), but
         // `resolve_add_dirs` above re-reads the workspace's CURRENT membership: if a
         // project was added to it after the parent was itself opened, the resolution
@@ -8794,8 +8913,16 @@ impl ChatManager {
             .and_then(|ctx| ctx.parent_session_id)
         {
             Some(parent_id) => {
-                self.clamp_spawned_add_dirs(resolved_add_dirs, &parent_id)
-                    .await
+                // A clamp can only REMOVE directories (the envelope already refused the ones
+                // outside the parent), so what the resolution said about the rest still holds.
+                let dirs = self
+                    .clamp_spawned_add_dirs(resolved_add_dirs.dirs.clone(), &parent_id)
+                    .await;
+                ResolvedAddDirs {
+                    dirs,
+                    renamed: resolved_add_dirs.renamed.clone(),
+                    dropped: resolved_add_dirs.dropped.clone(),
+                }
             }
             None => resolved_add_dirs,
         };
@@ -8840,10 +8967,10 @@ impl ChatManager {
             conversation_id: conversation_id.clone(),
             preview: title_preview.map(|(_, p)| p),
             permission_mode: request.permission_mode.clone(),
-            add_dirs: if resolved_add_dirs.is_empty() {
+            add_dirs: if resolved_add_dirs.dirs.is_empty() {
                 None
             } else {
-                Some(resolved_add_dirs.clone())
+                Some(resolved_add_dirs.dirs.clone())
             },
             spawned_by: request.spawned_by.clone(),
             provider_id: Some(provider_choice.provider_id.clone()),
@@ -8984,7 +9111,7 @@ impl ChatManager {
                     provider_id: &provider_choice.provider_id,
                     model: &model,
                     system_prompt: &system_prompt,
-                    add_dirs: &resolved_add_dirs,
+                    add_dirs: &resolved_add_dirs.dirs,
                     project_slug: project_slug.as_deref(),
                     owner: session_node.owner.as_deref(),
                     relay,
@@ -8992,7 +9119,7 @@ impl ChatManager {
                 })
                 .await?;
             // Its `created` went out from `open_agent_session`, before its first turn.
-            return Ok(opened);
+            return Ok(with_root_notices(opened, root_notices));
         }
 
         // The Claude CLI always switches model live; the opening message was turn 0.
@@ -9069,7 +9196,7 @@ impl ChatManager {
                 None,
                 request.permission_mode.as_deref(),
                 Some(session_hooks),
-                &resolved_add_dirs,
+                &resolved_add_dirs.dirs,
                 request.user_claims.as_ref(),
                 Some(&sid_str),
                 access,
@@ -9495,7 +9622,7 @@ impl ChatManager {
             stream_url: format!("/ws/chat/{}", session_id),
             execution_place: Default::default(),
             access,
-            notices: Vec::new(),
+            notices: root_notices,
         })
     }
 
@@ -18707,6 +18834,16 @@ impl ChatManager {
         };
         // A remote session runs where `remote_cwd` says; the local path of the
         // project (and a local `~`) means nothing on that machine.
+        //
+        // HOST-ROOTS — WHY THE WORKING DIRECTORY IS LEFT AS DECLARED HERE. The harness that
+        // builds a sandbox description out of it resolves it before its first tool (nexus
+        // `agent::roots`, called by the Codex adapter: `thread/start.cwd` and
+        // `turn/start.writableRoots`), and nexus-tools canonicalizes its own scope; the OS
+        // resolves a process's own `cwd`. Rewriting it HERE was tried and MEASURED as wrong
+        // (04/12/2026): this backend compares a session's `cwd` with a project's `root_path`
+        // (both declared, both possibly the same symlinked tempdir), so canonicalizing one
+        // side alone hides the project from its own session — an end-to-end test of the graph
+        // hooks went red. The cwd stays the person's spelling; the perimeter is unchanged.
         let mut spec = SessionSpec::new(match remote_cwd {
             Some(remote) => remote.to_string(),
             None => expand_tilde(cwd),
@@ -18763,6 +18900,11 @@ impl ChatManager {
             );
         }
         if !is_acp && remote_cwd.is_none() {
+            // Already EFFECTIVE at their source (`ChatManager::resolve_add_dirs`, HOST-ROOTS):
+            // the list stored on the session is the one every engine is handed, so opening,
+            // delegation, engine switch and resume all read the same directories. Resolving
+            // again here was tried: it is a second place that can drift, and the harness
+            // resolves what it needs before its first tool anyway (`agent::roots`).
             spec.extra_dirs = add_dirs.iter().map(std::path::PathBuf::from).collect();
         }
         // The native harness has no tool of its own: its files, shell and web are `nexus-tools`,
@@ -26131,12 +26273,93 @@ mod tests {
         let state = mock_app_state();
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
 
-        let dirs = vec!["/path/a".to_string(), "/path/b".to_string()];
+        // HOST-ROOTS: the kept directories are the EFFECTIVE ones. A directory that is not
+        // there is refused by name (an explicit root the caller asked for is never silently
+        // dropped, and never read lexically).
+        let tree = tempfile::tempdir().unwrap();
+        let a = tree.path().join("a");
+        let b = tree.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let dirs = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
         let result = manager
             .resolve_add_dirs("/tmp", Some(&dirs), None, None)
-            .await;
+            .await
+            .expect("both directories exist");
 
-        assert_eq!(result, vec!["/path/a", "/path/b"]);
+        assert_eq!(
+            result.dirs,
+            vec![
+                a.canonicalize().unwrap().to_string_lossy().into_owned(),
+                b.canonicalize().unwrap().to_string_lossy().into_owned()
+            ]
+        );
+        assert!(result.dropped.is_empty());
+
+        let missing = vec!["/definitely/not/there".to_string()];
+        let error = manager
+            .resolve_add_dirs("/tmp", Some(&missing), None, None)
+            .await
+            .expect_err("a directory that is not there cannot be a root");
+        let rejection = error
+            .downcast_ref::<crate::chat::envelope::RootRejection>()
+            .expect("named, not a bare string");
+        assert!(rejection.user_message().contains("/definitely/not/there"));
+    }
+
+    /// THE BACKEND CASE (audit `401bf564`, HOST-ROOTS): the project root this very installation
+    /// registers is a symlink. The session must be handed the real tree — a harness's sandbox
+    /// that names the alias does not describe the paths its tools write — and the person must be
+    /// told which directory that is.
+    #[tokio::test]
+    async fn test_resolve_add_dirs_resolves_a_symlinked_project_root() {
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+        let tree = tempfile::tempdir().unwrap();
+        let real = tree.path().join("real-tree");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = tree.path().join("backend");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let dirs = vec![alias.to_string_lossy().into_owned()];
+        let result = manager
+            .resolve_add_dirs("/tmp", Some(&dirs), None, None)
+            .await
+            .expect("an alias that resolves is kept");
+
+        assert_eq!(
+            result.dirs,
+            vec![real.canonicalize().unwrap().to_string_lossy().into_owned()],
+            "the harness is given the tree the alias names"
+        );
+        assert_eq!(result.renamed.len(), 1, "and the person is told");
+        assert!(result.notices()[0].contains(&result.dirs[0]));
+    }
+
+    /// A DANGLING alias on an explicit root: nothing to represent, and nothing may be granted
+    /// the day the target appears.
+    #[tokio::test]
+    async fn test_resolve_add_dirs_refuses_a_dangling_explicit_root() {
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+        let tree = tempfile::tempdir().unwrap();
+        let dangling = tree.path().join("later");
+        std::os::unix::fs::symlink(tree.path().join("not-yet"), &dangling).unwrap();
+
+        let dirs = vec![dangling.to_string_lossy().into_owned()];
+        let error = manager
+            .resolve_add_dirs("/tmp", Some(&dirs), None, None)
+            .await
+            .expect_err("a dangling alias grants nothing");
+        assert!(
+            error
+                .downcast_ref::<crate::chat::envelope::RootRejection>()
+                .is_some(),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -26144,42 +26367,50 @@ mod tests {
         let state = mock_app_state();
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
 
-        let result = manager.resolve_add_dirs("/tmp", None, None, None).await;
-        assert!(result.is_empty());
+        let result = manager.resolve_add_dirs("/tmp", None, None, None).await.unwrap();
+        assert!(result.dirs.is_empty());
+        assert!(result.notices().is_empty());
     }
 
     #[tokio::test]
     async fn test_resolve_add_dirs_workspace() {
         let state = mock_app_state();
 
-        // Create a workspace and projects
+        // Create a workspace and projects. HOST-ROOTS: a workspace member whose directory is
+        // not on this machine (measured on the obrain workspace) is LEFT OUT and said, never a
+        // silent grant and never an opening failure; the cwd itself is never duplicated.
+        let tree = tempfile::tempdir().unwrap();
+        let dir_a = tree.path().join("proj-a");
+        let dir_b = tree.path().join("proj-b");
+        let dir_cwd = tree.path().join("proj-cwd");
+        for dir in [&dir_a, &dir_b, &dir_cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
         let ws = crate::test_helpers::test_workspace();
         state.neo4j.create_workspace(&ws).await.unwrap();
 
-        let mut p1 = crate::test_helpers::test_project();
-        p1.root_path = "/home/user/proj-a".to_string();
-        state.neo4j.create_project(&p1).await.unwrap();
+        for (path, project) in [
+            (dir_a.as_path(), crate::test_helpers::test_project()),
+            (dir_b.as_path(), crate::test_helpers::test_project()),
+            (dir_cwd.as_path(), crate::test_helpers::test_project()),
+        ] {
+            let mut project = project;
+            project.root_path = path.to_string_lossy().into_owned();
+            state.neo4j.create_project(&project).await.unwrap();
+            state
+                .neo4j
+                .add_project_to_workspace(ws.id, project.id)
+                .await
+                .unwrap();
+        }
+        // A member of another machine: it contributes no directory, and says why.
+        let mut remote = crate::test_helpers::test_project();
+        remote.root_path = "/home/triviere/obrain-llm-trainer".to_string();
+        state.neo4j.create_project(&remote).await.unwrap();
         state
             .neo4j
-            .add_project_to_workspace(ws.id, p1.id)
-            .await
-            .unwrap();
-
-        let mut p2 = crate::test_helpers::test_project();
-        p2.root_path = "/home/user/proj-b".to_string();
-        state.neo4j.create_project(&p2).await.unwrap();
-        state
-            .neo4j
-            .add_project_to_workspace(ws.id, p2.id)
-            .await
-            .unwrap();
-
-        let mut p3 = crate::test_helpers::test_project();
-        p3.root_path = "/home/user/proj-cwd".to_string();
-        state.neo4j.create_project(&p3).await.unwrap();
-        state
-            .neo4j
-            .add_project_to_workspace(ws.id, p3.id)
+            .add_project_to_workspace(ws.id, remote.id)
             .await
             .unwrap();
 
@@ -26187,13 +26418,34 @@ mod tests {
 
         // cwd matches p3, so only p1 and p2 should be returned
         let result = manager
-            .resolve_add_dirs("/home/user/proj-cwd", None, Some(&ws.slug), None)
-            .await;
+            .resolve_add_dirs(
+                &dir_cwd.to_string_lossy(),
+                None,
+                Some(&ws.slug),
+                None,
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(result.len(), 2);
-        assert!(result.contains(&"/home/user/proj-a".to_string()));
-        assert!(result.contains(&"/home/user/proj-b".to_string()));
-        assert!(!result.contains(&"/home/user/proj-cwd".to_string()));
+        assert_eq!(result.dirs.len(), 2);
+        assert!(
+            result
+                .dirs
+                .contains(&dir_a.canonicalize().unwrap().to_string_lossy().into_owned())
+        );
+        assert!(
+            result
+                .dirs
+                .contains(&dir_b.canonicalize().unwrap().to_string_lossy().into_owned())
+        );
+        assert!(
+            !result
+                .dirs
+                .contains(&dir_cwd.canonicalize().unwrap().to_string_lossy().into_owned()),
+            "the working directory is not an extra directory"
+        );
+        assert_eq!(result.dropped.len(), 1, "the member of another machine");
+        assert!(result.notices().iter().any(|n| n.contains("obrain-llm-trainer")));
     }
 
     #[tokio::test]
@@ -26203,8 +26455,9 @@ mod tests {
 
         let result = manager
             .resolve_add_dirs("/tmp", None, Some("nonexistent-ws"), None)
-            .await;
-        assert!(result.is_empty());
+            .await
+            .unwrap();
+        assert!(result.dirs.is_empty());
     }
 
     #[tokio::test]
