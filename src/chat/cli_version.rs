@@ -288,15 +288,42 @@ fn is_local_build(cli_path: &Path) -> bool {
 pub fn claude_cli_present(configured: Option<&str>) -> bool {
     match configured.map(str::trim).filter(|p| !p.is_empty()) {
         Some(path) => resolve_configured_cli(path).is_some(),
-        None => find_claude_cli().is_ok(),
+        // The operator's PATH first: the CLI the server actually RUNS is the one a
+        // provider child searches, not the bare `PATH` a service manager handed the
+        // server. MESURÉ le 04/12/2026: a `claude` under the operator's `~/.local/bin`
+        // was invisible here while a session would have run it. When it is not there,
+        // nexus's own search still answers (an SDK-downloaded CLI lives in a cache, not
+        // on a PATH), so a working built-in is never reported missing.
+        None => {
+            let on_operator = crate::chat::process_env::operator_path()
+                .and_then(|path| resolve_cli_in("claude", Some(path.into())));
+            on_operator.is_some() || find_claude_cli().is_ok()
+        }
     }
 }
 
 /// The file a configured CLI path names, as a spawn would find it: a value with a path
-/// separator is that file; a bare name (`claude`) is looked up in the server's PATH, the
-/// way `Command::new` does (review of #722, finding 2).
+/// separator is that file; a bare name (`claude`) is looked up in the operator's PATH — the
+/// one a provider child carries — then the server's own (review of #722, finding 2).
 pub fn resolve_configured_cli(configured: &str) -> Option<std::path::PathBuf> {
-    resolve_cli_in(configured, std::env::var_os("PATH"))
+    let path_var = crate::chat::process_env::operator_path()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    resolve_cli_in(configured, path_var)
+}
+
+/// The Claude Code CLI as an ABSOLUTE path on the given operator PATH (the one a provider
+/// child carries), else nexus's own search. The built-in instance resolves it from the LAUNCH
+/// SNAPSHOT's `process_path` — not a fresh global read — at each opening, so `health` versions
+/// the SAME binary a session would run (HOST-TOOLCHAIN, review of 6e4c34720). Never widens the
+/// environment: only a path.
+pub(crate) fn absolute_claude_on_path(operator: Option<&str>) -> Option<std::path::PathBuf> {
+    let path_var = operator
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    resolve_cli_in("claude", path_var)
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
+        .or_else(|| find_claude_cli().ok())
 }
 
 fn resolve_cli_in(

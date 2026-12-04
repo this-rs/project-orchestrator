@@ -974,12 +974,26 @@ pub(crate) type NativeProbers =
 
 /// A built provider and the stored record it was built from.
 // (record, the deferred tools the provider was built with — CTX2, a changed list
-// rebuilds it —, the provider)
+// rebuilds it —, the launch snapshot its PATH came from — HOST-TOOLCHAIN, a changed
+// operator PATH rebuilds it —, the provider)
 pub(crate) type NativeCacheEntry = (
     super::provider::settings::InstanceRecord,
     Arc<Vec<String>>,
+    crate::chat::process_env::LaunchSnapshot,
     Arc<dyn nexus_claude::agent::AgentProvider>,
 );
+
+/// Test-only seam (HOST-TOOLCHAIN): when armed in the manager's `publication_gate`, `provider_for_snapshot`
+/// suspends AFTER building a provider and BEFORE publishing it, so a test can change the
+/// operator PATH in between and prove a suspended build from the old PATH publishes nothing
+/// (a controlled barrier, not a deterministic-ordering stand-in). Never compiled outside tests.
+#[cfg(test)]
+pub(crate) struct PublicationGate {
+    /// Notified once the build has finished and the publisher is about to wait.
+    pub built: tokio::sync::Notify,
+    /// Awaited by the publisher before it publishes; the test notifies it to release.
+    pub go: tokio::sync::Notify,
+}
 
 /// Appended to the system prompt of a session on another machine: the model must
 /// not promise tools it was not given.
@@ -1167,6 +1181,11 @@ pub struct ChatManager {
     pub(crate) native_probers: Arc<RwLock<NativeProbers>>,
     #[cfg(test)]
     preview_effects: preview_read_only_tests::PreviewEffects,
+    /// Test-only: a controlled barrier that suspends `provider_for_snapshot` between building
+    /// and publishing, so a test can change the PATH in between (HOST-TOOLCHAIN). Per-manager,
+    /// so it can never affect another test's manager. Compiled out of production.
+    #[cfg(test)]
+    pub(crate) publication_gate: std::sync::Mutex<Option<Arc<PublicationGate>>>,
     /// Nexus memory injector for conversation persistence
     pub(crate) context_injector: Option<Arc<ContextInjector>>,
     /// Memory config (for creating ConversationMemoryManagers)
@@ -4123,6 +4142,8 @@ impl ChatManager {
             native_probers: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             preview_effects: Default::default(),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
             context_injector: None,
             memory_config: None,
             event_emitter: None,
@@ -4249,6 +4270,8 @@ impl ChatManager {
             native_probers: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
             preview_effects: Default::default(),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
             context_injector,
             memory_config: Some(memory_config),
             event_emitter: None,
@@ -5414,6 +5437,12 @@ impl ChatManager {
         // and read there, so a probe and a session cannot disagree.
         super::process_env::set_operator_path(path.clone());
         self.env_config.write().await.process_path = path;
+        // A probe cached under the OLD PATH is not the CLI this PATH names (HOST-TOOLCHAIN):
+        // forget it so the next question looks at the machine again, without waiting out
+        // the TTL. Cached providers need no clearing here — `provider_for` reuses one only
+        // for the PATH value it was built with, so a stale in-flight build can never be
+        // accepted as the entry of the new PATH.
+        self.claude_cli.forget();
     }
 
     /// Update the explicit Claude CLI binary path.
@@ -17629,6 +17658,10 @@ impl ChatManager {
                 .filter(|i| !resolver::is_remote_instance(&i.id))
                 .map(|i| i.id.clone()),
         );
+        // ONE launch boundary for the whole pool build (HOST-TOOLCHAIN): live
+        // providers and cached preview facts refer to the SAME PATH and generation.
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let health_generation = launch.generation;
         let mut providers = Vec::new();
         let mut missing_providers = Vec::new();
         for id in ids {
@@ -17640,7 +17673,7 @@ impl ChatManager {
             // deferred tools) or the built-in Claude Code — never build one cold.
             let provider = if read_only {
                 if id == resolver::CLAUDE_CODE {
-                    self.provider_source.get(&id)
+                    self.provider_source.get_with(&id, &launch)
                 } else {
                     let Some(record) = instances.iter().find(|i| i.id == id) else {
                         continue;
@@ -17648,7 +17681,7 @@ impl ChatManager {
                     self.cached_provider(record).await
                 }
             } else {
-                self.provider_for(&id).await.ok()
+                self.provider_for_snapshot(&id, &launch).await.ok()
             };
             let Some(provider) = provider else {
                 if read_only {
@@ -17675,7 +17708,7 @@ impl ChatManager {
                 .collect();
             let unknown: Vec<_> = providers
                 .iter()
-                .filter(|(id, _)| routing.health.get(id, Instant::now()).is_none())
+                .filter(|(id, _)| routing.health.get(id, health_generation, Instant::now()).is_none())
                 .map(|(id, provider)| {
                     let cache = !(vault_locked && vault_keyed.contains(id.as_str()));
                     async move {
@@ -17684,7 +17717,7 @@ impl ChatManager {
                             .status
                             != nexus_claude::agent::HealthStatus::Unavailable;
                         if cache {
-                            routing.health.put(id, ok, Instant::now());
+                            routing.health.put(id, health_generation, ok, Instant::now());
                         }
                         (id.clone(), ok)
                     }
@@ -17697,7 +17730,7 @@ impl ChatManager {
         };
         let healthy_of = |id: &str| match measured.get(id) {
             Some(ok) => *ok,
-            None => routing.health.get(id, Instant::now()).unwrap_or(false),
+            None => routing.health.get(id, health_generation, Instant::now()).unwrap_or(false),
         };
         let mut catalogs: HashMap<String, Vec<nexus_claude::agent::ModelInfo>> = if read_only {
             HashMap::new()
@@ -18215,6 +18248,22 @@ impl ChatManager {
         (provider_id == super::provider::resolver::CLAUDE_CODE).then_some(CLAUDE_CODE_FLOOR_WINDOW)
     }
 
+    /// Whether a freshly built provider may be published (cache, prober, router fact). It may,
+    /// unless it was built under an OLDER launch than the one in force now AND for a DIFFERENT
+    /// PATH: a late `A` (older generation, other path) never replaces the current `B`. A build
+    /// whose PATH is the current one is always safe to publish (a same-value rewrite or an
+    /// equal generation is the same reading).
+    ///
+    /// Pure so the ABA sequence is proven without threads: cache `A0`, `B1` in flight, the
+    /// setting back to `A` (`A2`) — `B1` must be rejected even though no cache hit advanced
+    /// any watermark, because the decision is against the launch in force NOW.
+    fn publish_decision(
+        built: &crate::chat::process_env::LaunchSnapshot,
+        current: &crate::chat::process_env::LaunchSnapshot,
+    ) -> bool {
+        built.same_path(current) || built.generation >= current.generation
+    }
+
     /// The provider instance, built-in or stored. A stored instance becomes a
     /// native harness over its OpenAI-compatible endpoint; the result is kept
     /// until the stored record changes.
@@ -18222,8 +18271,27 @@ impl ChatManager {
         &self,
         provider_id: &str,
     ) -> Result<Arc<dyn nexus_claude::agent::AgentProvider>> {
+        // A boundary of its own (a probe, a catalog, a health check): capture the pair once.
+        self.provider_for_snapshot(
+            provider_id,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+        .await
+    }
+
+    /// [`Self::provider_for`] built from an explicit [`LaunchSnapshot`], so an OPENING can
+    /// use ONE reading for the provider it builds AND the session spec it opens (the PATH
+    /// written into `spec.env`), instead of reading the operator PATH twice — the defect of
+    /// 04/12/2026, where the preflight saw A and the open saw B.
+    ///
+    /// [`LaunchSnapshot`]: crate::chat::process_env::LaunchSnapshot
+    pub(crate) async fn provider_for_snapshot(
+        &self,
+        provider_id: &str,
+        snapshot: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Result<Arc<dyn nexus_claude::agent::AgentProvider>> {
         use super::provider::{native_factory, resolver, store};
-        if let Some(provider) = self.provider_source.get(provider_id) {
+        if let Some(provider) = self.provider_source.get_with(provider_id, snapshot) {
             return Ok(provider);
         }
         let record = store::instance(self.graph.as_ref(), provider_id)
@@ -18239,8 +18307,16 @@ impl ChatManager {
         let deferred = self.deferred_tools();
         {
             let cache = self.native_cache.read().await;
-            if let Some((cached, cached_deferred, provider)) = cache.get(provider_id) {
-                if *cached == record && **cached_deferred == *deferred {
+            if let Some((cached, cached_deferred, cached_snapshot, provider)) =
+                cache.get(provider_id)
+            {
+                // Reuse on the PATH value, not the generation: the same PATH describes the
+                // same launch even if it was written twice, and a DIFFERENT one never
+                // reuses the provider built under the old one.
+                if *cached == record
+                    && **cached_deferred == *deferred
+                    && snapshot.same_path(cached_snapshot)
+                {
                     return Ok(Arc::clone(provider));
                 }
             }
@@ -18249,33 +18325,70 @@ impl ChatManager {
         self.preview_effects
             .build_attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (provider, concrete) = native_factory::build_provider_with_handle(
+        let (provider, concrete) = native_factory::build_provider_with_handle_in(
             &record,
             self.vault.clone(),
             self.native_transcripts.as_deref(),
             &self.acp,
             &self.codex,
             &deferred,
+            snapshot,
         )
         .map_err(anyhow::Error::new)?;
+        // A controlled barrier (tests only) between building and publishing, so a test can
+        // change the operator PATH while this build is suspended and prove it publishes
+        // nothing. Per-manager, compiled out of production.
+        //
+        // The `MutexGuard` is cloned into a plain local FIRST (its own `let`): in edition 2021
+        // an `if let` scrutinee temporary lives until the end of the arm, so writing
+        // `if let Some(gate) = self.publication_gate.lock()…clone()` would hold the std guard
+        // across the `.await` below and make the whole future non-`Send` (providers are spawned).
+        #[cfg(test)]
+        let publication_gate = self
+            .publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = publication_gate {
+            gate.built.notify_one();
+            gate.go.notified().await;
+        }
+        // Publish the cache entry, the prober and the router fact TOGETHER, under ONE decision
+        // and in ONE multi-thread critical section. The two async locks (cache, then probers —
+        // the only order used anywhere) are taken FIRST; then `with_launch_snapshot` holds the
+        // PATH READ guard across the comparison AND the three writes, with no `.await` inside
+        // (the guard is a std RwLock read guard and must not cross an await). A concurrent
+        // `set_operator_path` on another thread therefore cannot change the PATH between
+        // reading the launch in force and publishing — "no await between the writes" alone is
+        // not a critical section (review of fc017e37f). The decision is against the launch in
+        // force NOW, not the cached entry's generation: cache A0, a B1 build in flight, the
+        // setting back to A (A2) — an A0 hit advances no watermark, so comparing to the ENTRY
+        // would let the older B1 overwrite the current A (ABA).
         {
+            let mut cache = self.native_cache.write().await;
             let mut probers = self.native_probers.write().await;
-            match concrete {
-                Some(native) => probers.insert(provider_id.to_string(), native),
-                None => probers.remove(provider_id),
-            };
+            crate::chat::process_env::with_launch_snapshot(|current| {
+                if !Self::publish_decision(snapshot, current) {
+                    return;
+                }
+                cache.insert(
+                    provider_id.to_string(),
+                    (record, deferred, snapshot.clone(), Arc::clone(&provider)),
+                );
+                match concrete {
+                    Some(native) => probers.insert(provider_id.to_string(), native),
+                    None => probers.remove(provider_id),
+                };
+                // A rebuilt provider knows no probe: neither does the router.
+                if let Some(routing) = &self.cognitive_routing {
+                    super::provider::cognitive::decider::forget_instance(
+                        &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
+                        provider_id,
+                    );
+                }
+            });
         }
-        // A rebuilt provider knows no probe: neither does the router.
-        if let Some(routing) = &self.cognitive_routing {
-            super::provider::cognitive::decider::forget_instance(
-                &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
-                provider_id,
-            );
-        }
-        self.native_cache.write().await.insert(
-            provider_id.to_string(),
-            (record, deferred, Arc::clone(&provider)),
-        );
         Ok(provider)
     }
 
@@ -18631,6 +18744,29 @@ impl ChatManager {
         i: AgentSpecInput<'_>,
         access: super::provider::policy::SessionAccess,
     ) -> Result<nexus_claude::agent::SessionSpec> {
+        // A boundary of its own (a test, a recovery caller with no opening context): capture
+        // the launch pair fresh. An OPENING/RESUME passes its captured snapshot to
+        // [`Self::build_agent_spec_with_launch`] instead, so the provider, the spec env, the
+        // nexus-tools MCP env and the `gh` helper are ONE reading (HOST-TOOLCHAIN).
+        self.build_agent_spec_with_launch(
+            i,
+            access,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+        .await
+    }
+
+    /// [`Self::build_agent_spec_with_access`] from an explicit launch snapshot: EVERY PATH a
+    /// session derives — the spec env, the nexus-tools MCP env and the `gh` helper built by
+    /// `nt::attach` — comes from the SAME snapshot, never a second read of the live setting.
+    /// A post-construction rewrite of `spec.env` alone is not enough: `attach` has already
+    /// copied the path into `MCP.env` and chosen its helper (review of 288d90033).
+    pub(crate) async fn build_agent_spec_with_launch(
+        &self,
+        i: AgentSpecInput<'_>,
+        access: super::provider::policy::SessionAccess,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Result<nexus_claude::agent::SessionSpec> {
         let AgentSpecInput {
             cwd,
             model,
@@ -18816,7 +18952,10 @@ impl ChatManager {
                             deny_paths: nt::host_deny_paths(self.config_yaml_path.as_deref()),
                             // The native shell's git/gh mirror the host's credentials (decision 2238b1e4).
                             host_home: self.host_home.clone(),
-                            process_path: self.env_config.read().await.process_path.clone(),
+                            // The launch snapshot, not the live setting: the MCP env and the
+                            // `gh` helper `attach` derives are the SAME PATH the provider and
+                            // the spec got (HOST-TOOLCHAIN).
+                            process_path: launch.process_path.clone(),
                         },
                         &nt::GraphConsents(self.graph.clone()),
                         self.vault.as_deref(),
@@ -18926,9 +19065,10 @@ impl ChatManager {
         // (`/usr/bin:/bin:/usr/sbin:/sbin`) when the server runs as a service: `cargo`, `npm`...
         // were not found (ISO5, measured on session 36d623c8). The secrets below stay
         // Claude Code's.
-        // The operator's PATH applies to every local harness, not only native/Claude.
+        // The operator's PATH applies to every local harness, not only native/Claude. It comes
+        // from the launch snapshot, never a second read of the live setting.
         if remote_cwd.is_none() {
-            if let Some(path) = self.env_config.read().await.process_path.clone() {
+            if let Some(path) = launch.process_path.clone() {
                 spec.env.set.insert("PATH".to_string(), path);
             }
         }
@@ -19153,7 +19293,11 @@ impl ChatManager {
             provider_id,
             Self::provider_is_explicit(request),
         )?;
-        let provider = self.provider_for(provider_id).await?;
+        // ONE launch boundary for the whole opening (HOST-TOOLCHAIN): the provider is built,
+        // and the session spec's PATH set, from the SAME snapshot, so the preflight that
+        // vetted the provider and the process the session starts cannot see two PATHs.
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let provider = self.provider_for_snapshot(provider_id, &launch).await?;
         let remote_cwd = self.remote_cwd_of(provider_id).await?;
         let per_session_mcp = Self::carries_per_session_mcp(provider.as_ref(), model, None);
         let sid = session_id.to_string();
@@ -19218,7 +19362,7 @@ impl ChatManager {
             .await;
         cleanup.registered(router);
         let mut spec = self
-            .build_agent_spec_with_access(
+            .build_agent_spec_with_launch(
                 AgentSpecInput {
                     file_scope_lifted: request.file_scope_lifted,
                     cwd: &request.cwd,
@@ -19245,6 +19389,9 @@ impl ChatManager {
                     }),
                 },
                 access,
+                // The SAME snapshot the provider was built from: spec env, MCP env and the
+                // `gh` helper all read THIS, never the live setting.
+                &launch,
             )
             .await?;
         // ISO2: sub-agent type tool restrictions — the child cannot use tools
@@ -20091,7 +20238,10 @@ impl ChatManager {
             .provider_id
             .clone()
             .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_string());
-        let provider = self.provider_for(&provider_id).await?;
+        // ONE launch boundary for the resume too (HOST-TOOLCHAIN): the provider and the spec
+        // (env, MCP env, gh helper) come from the SAME snapshot, never a second read.
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let provider = self.provider_for_snapshot(&provider_id, &launch).await?;
         let remote_cwd = self.remote_cwd_of(&provider_id).await?;
         let per_session_mcp = Self::carries_per_session_mcp(
             provider.as_ref(),
@@ -20196,7 +20346,7 @@ impl ChatManager {
             );
         }
         let spec = self
-            .build_agent_spec_with_access(
+            .build_agent_spec_with_launch(
                 AgentSpecInput {
                     file_scope_lifted: node.file_scope_lifted,
                     cwd: &node.cwd,
@@ -20215,6 +20365,7 @@ impl ChatManager {
                     hooks: Some(Self::resume_agent_hook_scope(node)),
                 },
                 access,
+                &launch,
             )
             .await?;
         cleanup.minted(&spec, self.config.jwt_secret.as_deref());
@@ -22531,6 +22682,308 @@ mod unstarted_turn_tests {
 mod tests {
     use super::*;
 
+    /// ABA (HOST-TOOLCHAIN): cache A0, a B1 build in flight, the setting back to A (A2). A hit
+    /// on A0 advances no watermark, so the decision is made against the launch in force NOW —
+    /// the older B1 (other path, older generation) is rejected, while the current A or a
+    /// same-path B is accepted. The cache entry, the prober and the router fact are published
+    /// together under this ONE decision (a single `if may_publish` block), so this verdict
+    /// governs all three publications.
+    #[test]
+    fn a_late_build_from_an_older_path_never_replaces_the_current_launch() {
+        use crate::chat::process_env::LaunchSnapshot;
+        let a0 = LaunchSnapshot {
+            process_path: Some("/A:/bin".into()),
+            generation: 0,
+        };
+        let b1 = LaunchSnapshot {
+            process_path: Some("/B:/bin".into()),
+            generation: 1,
+        };
+        let a2 = LaunchSnapshot {
+            process_path: Some("/A:/bin".into()),
+            generation: 2,
+        };
+        // B1 was built under the OLD PATH B; the launch in force now is A (A2): rejected.
+        assert!(!ChatManager::publish_decision(&b1, &a2));
+        // The A build, or any same-PATH build, is publishable.
+        assert!(ChatManager::publish_decision(&a0, &a2));
+        assert!(ChatManager::publish_decision(&a2, &a2));
+        // A genuinely current B (same path as the build) publishes.
+        let b_now = LaunchSnapshot {
+            process_path: Some("/B:/bin".into()),
+            generation: 1,
+        };
+        assert!(ChatManager::publish_decision(&b1, &b_now));
+    }
+
+    /// The REAL cache + prober witness of the same rule (HOST-TOOLCHAIN): build and publish a
+    /// provider under the launch in force B, then a LATE build under an OLDER generation A that
+    /// is not the launch in force — it must not replace the cached provider nor its prober. A
+    /// fresh capture under B reuses the SAME `Arc` (cache) and the SAME prober (native_probers).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_late_build_under_an_older_generation_never_replaces_the_current_provider() {
+        use crate::chat::process_env::LaunchSnapshot;
+        use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+        use crate::neo4j::GraphStore;
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (state, graph, _search) = crate::test_helpers::mock_app_state_with_stores();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+        // A native instance (builds offline, no process; its prober is a real one).
+        let rec = InstanceRecord {
+            id: "aba".into(),
+            kind: "openai_compatible".into(),
+            preset: Some("llama_server".into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            origin: "http://127.0.0.1:9".into(),
+            default_model: Some("m".into()),
+            credential_ref: "none".into(),
+            ..Default::default()
+        };
+        let body = serde_json::to_string(&rec).unwrap();
+        graph
+            .put_llm_setting(GLOBAL, &format!("{INSTANCE_PREFIX}aba"), &body)
+            .await
+            .unwrap();
+        // The launch in force is B: build and publish it (cache + prober).
+        crate::chat::process_env::set_operator_path(Some("/B:/bin".into()));
+        let snap_b = LaunchSnapshot::capture();
+        let b = manager.provider_for_snapshot("aba", &snap_b).await.unwrap();
+        let prober_b = manager.native_probers.read().await.get("aba").cloned();
+        // A LATE build under an OLDER generation (A), which is not the launch in force (B).
+        let snap_a = LaunchSnapshot {
+            process_path: Some("/A:/bin".into()),
+            generation: snap_b.generation.saturating_sub(1),
+        };
+        let _late_a = manager.provider_for_snapshot("aba", &snap_a).await.unwrap();
+        // The cache and the prober still hold B: a fresh capture under B reuses the SAME Arcs.
+        let b2 = manager
+            .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+            .await
+            .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&b, &b2),
+            "the late A replaced the cached B provider"
+        );
+        match (
+            &prober_b,
+            &manager.native_probers.read().await.get("aba").cloned(),
+        ) {
+            (Some(x), Some(y)) => assert!(
+                std::sync::Arc::ptr_eq(x, y),
+                "the late A replaced B's prober"
+            ),
+            _ => panic!("a native provider must have published a prober"),
+        }
+        crate::chat::process_env::set_operator_path(None);
+    }
+
+    /// A CONTROLLED barrier (HOST-TOOLCHAIN): cache A0; a B build is SUSPENDED between building
+    /// and publishing; the PATH then goes back to A (A2); the B build is RELEASED. It must
+    /// publish nothing — the launch in force at publish time is A, not B. Because the decision
+    /// and the three writes happen under the PATH read guard (held until the writes finish), a
+    /// setter on another thread cannot slip between them; here the suspension itself changes the
+    /// PATH before release. The cache and the prober are then still A's (same `Arc`).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_build_suspended_before_publication_publishes_nothing_after_the_path_returns() {
+        use crate::chat::process_env::LaunchSnapshot;
+        use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+        use crate::neo4j::GraphStore;
+        use std::sync::Arc;
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (state, graph, _search) = crate::test_helpers::mock_app_state_with_stores();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+        let rec = InstanceRecord {
+            id: "aba".into(),
+            kind: "openai_compatible".into(),
+            preset: Some("llama_server".into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            origin: "http://127.0.0.1:9".into(),
+            default_model: Some("m".into()),
+            credential_ref: "none".into(),
+            ..Default::default()
+        };
+        let body = serde_json::to_string(&rec).unwrap();
+        graph
+            .put_llm_setting(GLOBAL, &format!("{INSTANCE_PREFIX}aba"), &body)
+            .await
+            .unwrap();
+        // 1) PATH A: build and publish A (cache A0, prober A). Gate disarmed.
+        crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+        let snap_a = LaunchSnapshot::capture();
+        let a = manager.provider_for_snapshot("aba", &snap_a).await.unwrap();
+        let prober_a = manager.native_probers.read().await.get("aba").cloned();
+        // 2) PATH B: arm the barrier and START a build under B; it suspends after building.
+        crate::chat::process_env::set_operator_path(Some("/B:/bin".into()));
+        let snap_b = LaunchSnapshot::capture();
+        let gate = Arc::new(PublicationGate {
+            built: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+        });
+        *manager
+            .publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        let mut build =
+            Box::pin(async { manager.provider_for_snapshot("aba", &snap_b).await.unwrap() });
+        // Drive the B build until it suspends at the gate (or fail if it finished without it).
+        tokio::select! {
+            _ = gate.built.notified() => {}
+            _ = &mut build => panic!("the B build published without suspending at the gate"),
+        }
+        // B is suspended BEFORE publication. PATH goes back to A (A2).
+        crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+        // A REAL hit on A2 WHILE B is suspended: the cache still answers A, no watermark move.
+        let hit = manager
+            .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+            .await
+            .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &hit),
+            "the A2 hit must return the cached A"
+        );
+        // Release B: it must publish nothing.
+        gate.go.notify_one();
+        let _late_b = build.await;
+        *manager
+            .publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        // After release a fresh capture still returns A: neither cache nor prober was replaced.
+        let a2 = manager
+            .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+            .await
+            .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &a2),
+            "the suspended B build replaced the cached A"
+        );
+        match (
+            &prober_a,
+            &manager.native_probers.read().await.get("aba").cloned(),
+        ) {
+            (Some(x), Some(y)) => assert!(
+                std::sync::Arc::ptr_eq(x, y),
+                "the suspended B build replaced A's prober"
+            ),
+            _ => panic!("a native provider must have published a prober"),
+        }
+        crate::chat::process_env::set_operator_path(None);
+    }
+
+    /// A decider that never routes: the router-fact test only touches `probed`, never `decide`.
+    struct NeverRoutes;
+    #[async_trait::async_trait]
+    impl crate::chat::provider::cognitive::decision::Decider for NeverRoutes {
+        async fn decide(
+            &self,
+            _request: &crate::chat::provider::cognitive::decision::DecideRequest,
+        ) -> anyhow::Result<crate::chat::provider::cognitive::decision::CognitiveDecision> {
+            anyhow::bail!("the router-fact test never routes")
+        }
+    }
+
+    /// The THIRD publication (the router fact) moves with the SAME decision as the cache and the
+    /// prober, and is not forgotten on a rejected build (HOST-TOOLCHAIN). A real publish forgets
+    /// the instance from `routing.probed`; a build rejected after the PATH returned leaves the
+    /// fact untouched. The `cognitive_routing` case earlier tests could not cover.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_real_publish_forgets_the_router_fact_and_a_rejected_build_keeps_it() {
+        use crate::chat::process_env::LaunchSnapshot;
+        use crate::chat::provider::cognitive::decider::{CognitiveRouting, ProbeLog, ProbeMark};
+        use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+        use crate::neo4j::GraphStore;
+        use std::sync::Arc;
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (state, graph, _search) = crate::test_helpers::mock_app_state_with_stores();
+        // A cognitive router around a decider that never routes: only `probed` is exercised.
+        let routing = CognitiveRouting::with_decider(Arc::new(NeverRoutes));
+        let probed = Arc::clone(&routing.probed);
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+            .with_cognitive_routing(routing);
+        let rec = InstanceRecord {
+            id: "aba".into(),
+            kind: "openai_compatible".into(),
+            preset: Some("llama_server".into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            origin: "http://127.0.0.1:9".into(),
+            default_model: Some("m".into()),
+            credential_ref: "none".into(),
+            ..Default::default()
+        };
+        graph
+            .put_llm_setting(
+                GLOBAL,
+                &format!("{INSTANCE_PREFIX}aba"),
+                &serde_json::to_string(&rec).unwrap(),
+            )
+            .await
+            .unwrap();
+        let fact = || ("aba".to_string(), "m".to_string());
+        let has_fact = |probed: &Arc<std::sync::Mutex<ProbeLog>>| {
+            probed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&fact())
+        };
+        // 1) A REAL publish forgets the router fact (the 3rd publication fires with cache+prober).
+        crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+        probed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fact(), ProbeMark::Concluded);
+        let _a = manager
+            .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+            .await
+            .unwrap();
+        assert!(
+            !has_fact(&probed),
+            "a real publish must forget the router fact"
+        );
+        // 2) A REJECTED build leaves it: seed, suspend B, PATH back to A, release -> rejected.
+        probed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fact(), ProbeMark::Concluded);
+        crate::chat::process_env::set_operator_path(Some("/B:/bin".into()));
+        let snap_b = LaunchSnapshot::capture();
+        let gate = Arc::new(PublicationGate {
+            built: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+        });
+        *manager
+            .publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        let mut build =
+            Box::pin(async { manager.provider_for_snapshot("aba", &snap_b).await.unwrap() });
+        tokio::select! {
+            _ = gate.built.notified() => {}
+            _ = &mut build => panic!("the B build published without suspending at the gate"),
+        }
+        crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+        gate.go.notify_one();
+        let _late_b = build.await;
+        *manager
+            .publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(
+            has_fact(&probed),
+            "a rejected build must NOT forget the router fact"
+        );
+        crate::chat::process_env::set_operator_path(None);
+    }
+
     /// RM-4 — une session finie par un chat relie ses commits à sa tâche.
     ///
     /// C'est le chaînon qui manquait : `TaskEnricher` existait et n'était branché que sur
@@ -24320,7 +24773,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn native_on_hands_the_signed_session_token_over_the_channel() {
+        // Mutates the process-wide operator PATH: serialise with every other mutator.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = mock_app_state();
         let mut config = test_config();
         config.jwt_secret = Some("native-on-secret".to_string());
@@ -24816,7 +25274,12 @@ mod tests {
     /// An agent that takes no MCP server per session (OpenClaw's ACP bridge) is not
     /// given the PO server, and the host reports what the session lacks.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_provider_without_per_session_mcp_gets_no_po_server_and_it_is_reported() {
+        // Mutates the process-wide operator PATH: serialise with every other mutator.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use nexus_claude::agent::ProviderKind;
         let state = mock_app_state();
         let mut config = test_config();
@@ -25161,6 +25624,169 @@ mod tests {
             .unwrap();
         assert!(!spec.mcp_servers.contains_key("nexus"));
     }
+
+    /// HOST-TOOLCHAIN: `build_agent_spec_with_launch` reads the PATH from its SNAPSHOT, not the
+    /// live operator setting — the live setting says B, the opening's snapshot says A, the spec
+    /// carries A. The same snapshot feeds the nexus-tools MCP env and the `gh` helper, so a
+    /// post-construction rewrite of `spec.env` alone would not have fixed them (the defect the
+    /// review of 288d90033 found).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_builder_takes_its_path_from_the_snapshot_not_the_live_setting() {
+        use crate::chat::provider::policy::SessionAccess;
+        use nexus_claude::agent::ProviderKind;
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+        // The live setting says B; the opening snapshot says A.
+        crate::chat::process_env::set_operator_path(Some("/live-B:/bin".into()));
+        let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
+            "/snap-A:/bin".into(),
+        ));
+        let spec = manager
+            .build_agent_spec_with_launch(
+                AgentSpecInput {
+                    file_scope_lifted: false,
+                    cwd: "/tmp",
+                    model: "m",
+                    system_prompt: "p",
+                    permission_mode: None,
+                    add_dirs: &[],
+                    user_claims: None,
+                    session_id: "toolchain-spec",
+                    third_party: true,
+                    max_tokens: None,
+                    max_cost_usd: None,
+                    kind: ProviderKind::Native,
+                    remote_cwd: None,
+                    per_session_mcp: true,
+                    hooks: None,
+                },
+                SessionAccess::Normal,
+                &snapshot,
+            )
+            .await
+            .expect("a spec");
+        assert_eq!(
+            spec.env.set.get("PATH").map(String::as_str),
+            Some("/snap-A:/bin"),
+            "the spec PATH comes from the snapshot, never the live B"
+        );
+        crate::chat::process_env::set_operator_path(None);
+    }
+
+    /// The nexus-tools MCP server's env PATH comes from the SAME snapshot as the spec env: a
+    /// `config` (live) PATH of B with a snapshot A gives the attached `nexus` server A too. A
+    /// post-construction rewrite of `spec.env` alone would have left the MCP env at B (the
+    /// original defect), so this asserts the DERIVED env, not just `spec.env`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_nexus_mcp_env_path_comes_from_the_snapshot_too() {
+        use crate::chat::provider::policy::SessionAccess;
+        use nexus_claude::agent::{McpServerSpec, ProviderKind};
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let graph = std::sync::Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let state = mock_app_state_with_graph(graph);
+        let mut config = test_config();
+        config.jwt_secret = Some("test-secret-key-minimum-32-chars!!".into());
+        let (_bin, program) = fake_nexus_tools();
+        config.nexus_tools_path = Some(program);
+        let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
+        // The live setting says B; the opening snapshot says A.
+        crate::chat::process_env::set_operator_path(Some("/live-B:/bin".into()));
+        let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
+            "/snap-A:/bin".into(),
+        ));
+        let claims = crate::auth::jwt::Claims::service_account("toolchain-mcp");
+        let spec = manager
+            .build_agent_spec_with_launch(
+                AgentSpecInput {
+                    file_scope_lifted: false,
+                    cwd: "/work/app",
+                    model: "m",
+                    system_prompt: "p",
+                    permission_mode: None,
+                    add_dirs: &[],
+                    user_claims: Some(&claims),
+                    session_id: "toolchain-mcp",
+                    third_party: true,
+                    max_tokens: None,
+                    max_cost_usd: None,
+                    kind: ProviderKind::Native,
+                    remote_cwd: None,
+                    per_session_mcp: true,
+                    hooks: Some(AgentHookScope {
+                        project_slug: Some("proj".into()),
+                        task_id: None,
+                        runner: false,
+                    }),
+                },
+                SessionAccess::Normal,
+                &snapshot,
+            )
+            .await
+            .expect("a spec");
+        assert_eq!(
+            spec.env.set.get("PATH").map(String::as_str),
+            Some("/snap-A:/bin"),
+            "spec env PATH"
+        );
+        let Some(McpServerSpec::Stdio { env, .. }) = spec.mcp_servers.get("nexus") else {
+            panic!("the nexus tools server must be attached");
+        };
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/snap-A:/bin"),
+            "the nexus MCP env PATH must come from the snapshot, not the live B"
+        );
+        crate::chat::process_env::set_operator_path(None);
+    }
+
+    /// The BUILT-IN Claude provider resolves its CLI from the LAUNCH SNAPSHOT, not the live
+    /// operator PATH: a `config` (live) PATH of B with a snapshot A makes `health()` version A
+    /// (9.9.9), not B (1.0.0). Harmless shell helpers; no network, no account.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_builtin_claude_resolves_its_cli_from_the_launch_snapshot() {
+        use crate::chat::agent_runtime::{BuiltinProviders, ProviderSource};
+        use crate::chat::process_env::LaunchSnapshot;
+        use nexus_claude::agent::AgentProvider as _;
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a_cli = a.path().join("claude");
+        let b_cli = b.path().join("claude");
+        std::fs::write(&a_cli, b"#!/bin/sh\necho '9.9.9 (Claude Code)'\n").unwrap();
+        std::fs::write(&b_cli, b"#!/bin/sh\necho '1.0.0 (Claude Code)'\n").unwrap();
+        for p in [&a_cli, &b_cli] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The LIVE operator PATH says B; the opening snapshot says A.
+        crate::chat::process_env::set_operator_path(Some(b.path().to_string_lossy().into_owned()));
+        let snapshot =
+            LaunchSnapshot::from_process_path(Some(a.path().to_string_lossy().into_owned()));
+        let builtin = BuiltinProviders::new(None);
+        let provider = builtin
+            .get_with("claude-code", &snapshot)
+            .expect("a builtin provider");
+        let health = provider.health().await;
+        assert_eq!(
+            health.version.as_deref(),
+            Some("9.9.9"),
+            "the builtin must version A (9.9.9), not the live B (1.0.0)"
+        );
+        crate::chat::process_env::set_operator_path(None);
+    }
+
     #[test]
     fn a_session_without_per_session_mcp_reports_the_missing_po_tools() {
         let mut caps = nexus_claude::agent::Capabilities::none();
@@ -38602,7 +39228,12 @@ mod tests {
     // ================================================================
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_runtime_env_config_update_methods() {
+        // Mutates the process-wide operator PATH: serialise with every other mutator.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = mock_app_state();
         let config = test_config();
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
@@ -38644,7 +39275,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_runtime_env_config_affects_build_options() {
+        // Mutates the process-wide operator PATH: serialise with every other mutator.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = mock_app_state();
         let config = test_config();
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);

@@ -789,6 +789,18 @@ pub trait ProviderSource: Send + Sync {
     /// The instance, when it exists.
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>>;
 
+    /// The instance for a session opened under `launch` (HOST-TOOLCHAIN): a source that
+    /// resolves a CLI from the PATH reads THAT snapshot, not a fresh global one. The default
+    /// delegates to [`Self::get`], so a fake/double is unaffected.
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
+        let _ = launch;
+        self.get(provider_id)
+    }
+
     /// The lifecycle hooks (`UserPromptSubmit`, `Stop`, `SubagentStop`, `Notification`,
     /// `SessionStart`) the HISTORICAL Claude Code engine serves, as the engine hands them to
     /// `agent_hooks::serve_lifecycle`. The agent engine gets its hooks through the provider's
@@ -4095,9 +4107,11 @@ pub type ClaudeCliPath = Arc<std::sync::RwLock<Option<String>>>;
 /// configured with NOW. The nexus registry replaces this.
 pub struct BuiltinProviders {
     cli_path: ClaudeCliPath,
-    /// The provider built for the path it was built with: rebuilt when the path changes
-    /// (the historical engine reads the path at every opening; so does this one, M2).
-    claude: std::sync::Mutex<(Option<String>, Arc<dyn AgentProvider>)>,
+    /// The provider built for the path AND operator-PATH generation it was built with: rebuilt
+    /// when either changes (the historical engine reads the path at every opening; so does
+    /// this one, M2). The generation is what makes a PATH change re-pin the absolute CLI, so
+    /// `health()` and a session agree on the binary (HOST-TOOLCHAIN).
+    claude: std::sync::Mutex<(Option<String>, u64, Arc<dyn AgentProvider>)>,
 }
 
 impl BuiltinProviders {
@@ -4109,23 +4123,42 @@ impl BuiltinProviders {
     /// The built-in instances, on the path `cli_path` holds at each opening.
     pub fn following(cli_path: ClaudeCliPath) -> Self {
         let path = cli_path.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let claude = Self::claude_on(path.clone());
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let claude = Self::claude_on(path.clone(), launch.process_path.as_deref());
         Self {
             cli_path,
-            claude: std::sync::Mutex::new((path, claude)),
+            claude: std::sync::Mutex::new((path, launch.generation, claude)),
         }
     }
 
-    fn claude_on(path: Option<String>) -> Arc<dyn AgentProvider> {
+    fn claude_on(path: Option<String>, snapshot_path: Option<&str>) -> Arc<dyn AgentProvider> {
         use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
         let mut config = ClaudeCodeConfig::default();
-        config.cli_path = path.map(std::path::PathBuf::from);
+        // Absolute resolution from the LAUNCH SNAPSHOT, not a fresh global read: an
+        // unconfigured path is pinned to the CLI the snapshot's operator PATH names (exactly
+        // what the session would run), so `health()` versions THAT binary. The environment is
+        // never widened — only an absolute path is set.
+        config.cli_path = path
+            .map(std::path::PathBuf::from)
+            .or_else(|| crate::chat::cli_version::absolute_claude_on_path(snapshot_path));
         Arc::new(ClaudeCodeProvider::new(config))
     }
 }
 
 impl ProviderSource for BuiltinProviders {
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>> {
+        // No snapshot of its own (a listing, a legacy caller): take one boundary.
+        self.get_with(
+            provider_id,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+    }
+
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
         if provider_id != super::provider::resolver::CLAUDE_CODE {
             return None;
         }
@@ -4134,11 +4167,18 @@ impl ProviderSource for BuiltinProviders {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // The generation comes from the SNAPSHOT the opening was built with, not a fresh
+        // global read: snapshot A + global B must give A's CLI (review of 6e4c34720).
+        let generation = launch.generation;
         let mut built = self.claude.lock().unwrap_or_else(|e| e.into_inner());
-        if built.0 != path {
-            *built = (path.clone(), Self::claude_on(path));
+        if built.0 != path || built.1 != generation {
+            *built = (
+                path.clone(),
+                generation,
+                Self::claude_on(path, launch.process_path.as_deref()),
+            );
         }
-        Some(Arc::clone(&built.1))
+        Some(Arc::clone(&built.2))
     }
 }
 
