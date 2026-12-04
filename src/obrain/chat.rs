@@ -4276,6 +4276,59 @@ mod tests {
         assert_eq!(store.get_boundaries("conv").await.unwrap(), frontieres);
     }
 
+    /// P11b sur obrain : le propriétaire s'écrit **une seule fois**, sur une session qui
+    /// n'en nomme aucun, et un propriétaire blanc est refusé — c'est une personne, pas une
+    /// chaîne. Même règle que le store Neo4j ; le port de #1411 n'avait pas de test.
+    #[tokio::test]
+    async fn p11b_le_proprietaire_s_ecrit_une_fois_et_jamais_blanc() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = ouvrir(&base);
+        let s = session(Uuid::new_v4());
+        store.create_chat_session(&s).await.unwrap();
+
+        // Une personne reprend une session sans propriétaire : elle devient sienne.
+        assert!(
+            store
+                .update_chat_session_owner(s.id, "alice")
+                .await
+                .unwrap(),
+            "the first person to resume an ownerless session becomes its owner"
+        );
+        assert_eq!(
+            store
+                .get_chat_session(s.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Une seconde ne la lui prend pas en silence.
+        assert!(
+            !store.update_chat_session_owner(s.id, "bob").await.unwrap(),
+            "a session that already names somebody keeps its owner"
+        );
+        assert_eq!(
+            store
+                .get_chat_session(s.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Un propriétaire blanc n'est pas un propriétaire.
+        assert!(
+            store.update_chat_session_owner(s.id, "   ").await.is_err(),
+            "a blank owner is refused, not written"
+        );
+    }
+
     /// C5: the `updated_at` a fingerprint write puts on disk is the one served,
     /// before and after a restart.
     #[tokio::test]
