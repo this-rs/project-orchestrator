@@ -18501,6 +18501,18 @@ impl ChatManager {
                             "search engine left out of the session"
                         );
                     }
+                    // Keep the typed host-auth causes with the launch, not merely in a log line.
+                    // The extension contains codes only: no helper output, path or credential.
+                    if !attachment.host_auth_diagnostics.is_empty() {
+                        spec.extensions.insert(
+                            "host_context_diagnostics".into(),
+                            serde_json::json!(attachment
+                                .host_auth_diagnostics
+                                .iter()
+                                .map(|cause| cause.code())
+                                .collect::<Vec<_>>()),
+                        );
+                    }
                     // A directory of the scope that is not on this machine: left out, so that a
                     // stale workspace member cannot kill the session, and said here because the
                     // engine would report nothing but its own death.

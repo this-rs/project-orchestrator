@@ -1325,6 +1325,8 @@ pub struct Attachment {
     pub tools: Vec<String>,
     /// Engines left out, and why (no key granted, vault locked, origin not consented).
     pub skipped_engines: Vec<(String, ToolAccessError)>,
+    /// Host credential context unavailable for this launch, with a value-free typed cause.
+    pub host_auth_diagnostics: Vec<HostAuthError>,
     /// The server was launched `--unscoped`: its roots are not enforced (the deny list is).
     pub unscoped: bool,
     /// The temporary directory of this session's `nexus-tools` (`TMPDIR`, [`session_temp_dir`]):
@@ -1392,86 +1394,106 @@ pub fn session_temp_dir(session_id: &str) -> Option<PathBuf> {
     std::fs::canonicalize(dir).ok()
 }
 
+/// A bounded host-authentication failure: never carries a path, helper output or credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAuthError {
+    #[error("host gh executable was not found")]
+    GhNotFound,
+    #[error("host gh login is unavailable")]
+    GhLoginUnavailable,
+    #[error("host gh helper could not start")]
+    GhLaunchFailed,
+    #[error("host gh helper timed out")]
+    GhTimeout,
+    #[error("host gh helper returned invalid credential data")]
+    GhInvalidOutput,
+    #[error("host gh helper returned no credential")]
+    GhEmptyToken,
+}
+
+impl HostAuthError {
+    /// Stable diagnostic code; no command output or configuration value is exposed.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::GhNotFound => "host_gh_not_found",
+            Self::GhLoginUnavailable => "host_gh_login_unavailable",
+            Self::GhLaunchFailed => "host_gh_launch_failed",
+            Self::GhTimeout => "host_gh_timeout",
+            Self::GhInvalidOutput => "host_gh_invalid_output",
+            Self::GhEmptyToken => "host_gh_empty_token",
+        }
+    }
+}
+
 /// The token of the host's `gh` login, read once per attach so a native session's `git`/`gh`
 /// authenticate exactly like the host does (decision 2238b1e4). `HOME=<home> gh auth token` is the
 /// only pointer that works on macOS: the token lives in the Keychain, resolved through the real
 /// home, so `GH_CONFIG_DIR` alone answers 401. The child gets a clean environment (a stray
 /// `GH_TOKEN`/`GH_CONFIG_DIR` of the server must not decide how the host's login is read).
 ///
-/// Best-effort: failure leaves the session without `GH_TOKEN` and emits a stable diagnostic
-/// code, never the command output or credential. Discovery uses the operator's PATH and SDK
+/// Best-effort: failure leaves the session without `GH_TOKEN` with a typed diagnostic
+/// cause, never the command output or credential. Discovery uses the operator's PATH and SDK
 /// standard directories rather than only the service's bare PATH.
-async fn host_gh_token(home: &Path, configured_path: Option<&str>) -> Option<String> {
+async fn host_gh_token(
+    home: &Path,
+    configured_path: Option<&str>,
+) -> Result<String, HostAuthError> {
     let path = configured_path
         .map(std::ffi::OsString::from)
         .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
-    // Use the same discovery as the SDK, but never execute a relative helper from the project.
-    let program = nexus_claude::transport::spawn::search_dirs(&path)
+    let program = find_host_gh(nexus_claude::transport::spawn::search_dirs(&path))?;
+    host_gh_token_from_program(&program, home, &path, std::time::Duration::from_secs(5)).await
+}
+
+fn find_host_gh(directories: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, HostAuthError> {
+    // Never execute a relative helper from the project. Tests supply only fixture directories.
+    directories
         .into_iter()
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(if cfg!(windows) { "gh.exe" } else { "gh" }))
-        .find(|candidate| super::native_factory::runnable_nexus_tools(candidate).is_some());
-    let Some(program) = program else {
-        tracing::warn!(
-            code = "host_gh_not_found",
-            "host gh authentication unavailable: executable not found"
-        );
-        return None;
-    };
+        .find_map(|candidate| super::native_factory::runnable_nexus_tools(&candidate))
+        .ok_or(HostAuthError::GhNotFound)
+}
+
+async fn host_gh_token_from_program(
+    program: &Path,
+    home: &Path,
+    path: &std::ffi::OsStr,
+    timeout: std::time::Duration,
+) -> Result<String, HostAuthError> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(["auth", "token"])
         .env_clear()
-        .env(
-            "PATH",
-            nexus_claude::transport::spawn::augmented_path(&path),
-        )
+        .env("PATH", nexus_claude::transport::spawn::augmented_path(path))
         .env("HOME", home)
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output =
-        match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
-            Ok(Ok(output)) if output.status.success() => output,
-            Ok(Ok(_)) => {
-                tracing::warn!(
-                    code = "host_gh_login_unavailable",
-                    "host gh login unavailable"
-                );
-                return None;
-            }
-            Ok(Err(_)) => {
-                tracing::warn!(
-                    code = "host_gh_launch_failed",
-                    "host gh helper could not start"
-                );
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(code = "host_gh_timeout", "host gh helper timed out");
-                return None;
-            }
-        };
-    let token = match String::from_utf8(output.stdout) {
-        Ok(token) => token.trim().to_owned(),
-        Err(_) => {
-            tracing::warn!(
-                code = "host_gh_invalid_output",
-                "host gh helper returned invalid credential data"
-            );
-            return None;
-        }
+    let output = match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        Ok(Ok(_)) => return Err(HostAuthError::GhLoginUnavailable),
+        Ok(Err(_)) => return Err(HostAuthError::GhLaunchFailed),
+        Err(_) => return Err(HostAuthError::GhTimeout),
     };
+    let token = String::from_utf8(output.stdout).map_err(|_| HostAuthError::GhInvalidOutput)?;
+    let token = token.trim();
     if token.is_empty() {
-        tracing::warn!(
-            code = "host_gh_empty_token",
-            "host gh login returned no credential"
-        );
-        return None;
+        return Err(HostAuthError::GhEmptyToken);
     }
-    Some(token)
+    // A login helper returns one opaque token, not a document or several lines. Reject
+    // controls/NUL before they can break a later process launch or become header data.
+    if token.len() > 64 * 1024
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return Err(HostAuthError::GhInvalidOutput);
+    }
+    Ok(token.to_owned())
 }
 
 /// Whether a session's file scope is lifted (`nexus-tools --unscoped`): its policy is in trust
@@ -1842,8 +1864,15 @@ pub async fn attach(
                 gitconfig.display().to_string(),
             );
         }
-        if let Some(token) = host_gh_token(home, config.process_path.as_deref()).await {
-            env.insert("NEXUS_TOOLS_GH_TOKEN".to_owned(), token);
+        match host_gh_token(home, config.process_path.as_deref()).await {
+            Ok(token) => {
+                env.insert("NEXUS_TOOLS_GH_TOKEN".to_owned(), token);
+            }
+            Err(cause) => {
+                tracing::warn!(session_id = input.session_id, code = cause.code(), reason = %cause,
+                    "host credential context unavailable for this session");
+                attachment.host_auth_diagnostics.push(cause);
+            }
         }
     }
     attachment.servers.insert(
@@ -2088,11 +2117,71 @@ mod tests {
         let gh = dir.path().join("gh");
         executable_script(&gh, "#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] || exit 7\n[ -z \"${GH_TOKEN+x}\" ] || exit 8\nprintf '%s' test-only-host-login\n");
         let value = host_gh_token(dir.path(), dir.path().to_str()).await;
-        assert!(value.as_deref() == Some("test-only-host-login"));
+        assert_eq!(value.as_deref(), Ok("test-only-host-login"));
         executable_script(&gh, "#!/bin/sh\nexit 1\n");
-        assert!(host_gh_token(dir.path(), dir.path().to_str())
-            .await
-            .is_none());
+        assert_eq!(
+            host_gh_token(dir.path(), dir.path().to_str()).await,
+            Err(HostAuthError::GhLoginUnavailable)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_gh_failures_are_typed_and_never_replay_helper_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("gh");
+        assert_eq!(
+            find_host_gh([dir.path().to_path_buf()]),
+            Err(HostAuthError::GhNotFound)
+        );
+        assert_eq!(
+            find_host_gh([PathBuf::from("relative-project-bin")]),
+            Err(HostAuthError::GhNotFound)
+        );
+        let invoke = |timeout| {
+            host_gh_token_from_program(
+                &program,
+                dir.path(),
+                std::ffi::OsStr::new("/usr/bin:/bin"),
+                timeout,
+            )
+        };
+        assert_eq!(
+            invoke(std::time::Duration::from_secs(5)).await,
+            Err(HostAuthError::GhLaunchFailed)
+        );
+        for (script, expected) in [
+            (
+                "#!/bin/sh\nprintf fixture-private-canary >&2\nexit 1\n",
+                HostAuthError::GhLoginUnavailable,
+            ),
+            (
+                "#!/bin/sh\nprintf '\\377'\n",
+                HostAuthError::GhInvalidOutput,
+            ),
+            (
+                "#!/bin/sh\nprintf 'fixture-first\\nfixture-second'\n",
+                HostAuthError::GhInvalidOutput,
+            ),
+            ("#!/bin/sh\nprintf '  \\n'\n", HostAuthError::GhEmptyToken),
+            ("#!/bin/sh\nexec /bin/sleep 5\n", HostAuthError::GhTimeout),
+        ] {
+            executable_script(&program, script);
+            let timeout = if expected == HostAuthError::GhTimeout {
+                std::time::Duration::from_millis(100)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+            let error = invoke(timeout).await.expect_err("fixture failure");
+            assert_eq!(error, expected);
+            let diagnostic = format!(
+                "{} {error:?} {error} {}",
+                error.code(),
+                serde_json::to_string(&error).unwrap()
+            );
+            assert!(!diagnostic.contains("fixture-private-canary"));
+            assert!(!diagnostic.contains(dir.path().to_str().unwrap()));
+        }
     }
 
     #[tokio::test]
@@ -2124,6 +2213,9 @@ mod tests {
         );
         // No `gh` login under this home, so no token — and never an empty variable.
         assert!(!env.contains_key("NEXUS_TOOLS_GH_TOKEN"));
+        #[cfg(unix)]
+        assert_eq!(a.host_auth_diagnostics, [HostAuthError::GhLoginUnavailable]);
+        crate::auth::agent_tokens::revoke_session("git-home");
     }
 
     /// A workspace member can live on ANOTHER machine: its `root_path` is a path of that machine
