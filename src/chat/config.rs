@@ -209,7 +209,10 @@ pub struct ChatConfig {
     pub auto_continue: bool,
     /// Retry configuration for transient API errors (5xx)
     pub retry: RetryConfig,
-    /// PATH to inject into the Claude Code subprocess. When Some, overrides the inherited PATH.
+    /// The PATH every provider process is given: the Claude Code CLI, the native harness,
+    /// `codex`, an ACP agent. When `Some` it replaces the inherited one — a server started
+    /// by launchd otherwise hands its children the bare `/usr/bin:/bin:/usr/sbin:/sbin`,
+    /// where a Homebrew `codex` does not exist (MESURÉ le 02/12/2026).
     /// Colon-separated on Unix (e.g. "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin").
     pub process_path: Option<String>,
     /// Absolute path to the Claude CLI binary. When Some, skips find_claude_cli() lookup.
@@ -224,7 +227,8 @@ pub struct ChatConfig {
     pub jwt_secret: Option<String>,
     /// Server port for PO_SERVER_URL derivation (always 127.0.0.1:{port}).
     pub server_port: u16,
-    /// Expiration duration for MCP session tokens in seconds (default: 24h = 86400s).
+    /// Expiration duration for MCP session tokens in seconds (default: 4h = 14400s;
+    /// a live session is renewed before that, see `auth::renewal` — #1398).
     pub session_token_expiry_secs: u64,
     /// The third-party MCP tools the operator declares READ-ONLY, by exact name
     /// (`mcp__<server>__<tool>`, no pattern): the only third-party MCP tools a permission
@@ -289,6 +293,17 @@ pub fn person_wait_cap_from_secs(secs: u64, source: &str) -> Duration {
         return MAX_PERSON_WAIT_CAP;
     }
     cap
+}
+
+/// Above this lifetime the configured value is reported once, at boot (#1398):
+/// the agent token is minted at spawn and never renewed, so a longer lifetime
+/// buys a longer session at the price of a longer window in which a stolen
+/// token still works. A week is where an operator should hear about it.
+const LONG_SESSION_TOKEN_SECS: u64 = 7 * 86_400;
+
+/// Whether a configured session-token lifetime deserves the boot warning.
+fn session_token_lifetime_is_worth_a_warning(secs: u64) -> bool {
+    secs > LONG_SESSION_TOKEN_SECS
 }
 
 /// The person wait cap the value of `CHAT_PERSON_WAIT_CAP_SECS` yields: the default when the
@@ -471,10 +486,21 @@ impl ChatConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8080),
-            session_token_expiry_secs: std::env::var("CHAT_SESSION_TOKEN_EXPIRY_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(86400), // 24 hours
+            session_token_expiry_secs: {
+                let secs = std::env::var("CHAT_SESSION_TOKEN_EXPIRY_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(14400); // 4 hours — renewed before expiry (#1398)
+                if session_token_lifetime_is_worth_a_warning(secs) {
+                    tracing::warn!(
+                        session_token_expiry_secs = secs,
+                        "CHAT_SESSION_TOKEN_EXPIRY_SECS buys a longer session by widening the \
+                         window in which a stolen agent token is still accepted, and the token is \
+                         never renewed (issue #1398): prefer renewal over a long lifetime"
+                    );
+                }
+                secs
+            },
             read_only_mcp_tools: Self::parse_read_only_mcp_tools(
                 std::env::var(READ_ONLY_MCP_TOOLS_VAR).ok().as_deref(),
             ),
@@ -658,6 +684,20 @@ pub(crate) fn warn_if_program_is_missing(
 
 #[cfg(test)]
 mod tests {
+    /// #1398 : the only lever an operator has today is the lifetime, and it
+    /// trades session length for the window a stolen token stays usable — say
+    /// so at boot rather than discovering it in an incident.
+    #[test]
+    fn a_session_token_lifetime_above_a_week_is_flagged() {
+        assert!(!super::session_token_lifetime_is_worth_a_warning(86_400));
+        assert!(!super::session_token_lifetime_is_worth_a_warning(
+            7 * 86_400
+        ));
+        assert!(super::session_token_lifetime_is_worth_a_warning(
+            7 * 86_400 + 1
+        ));
+    }
+
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
@@ -789,7 +829,7 @@ mod tests {
             auto_update_app: true,
             jwt_secret: None,
             server_port: 8080,
-            session_token_expiry_secs: 86400,
+            session_token_expiry_secs: 14400,
             read_only_mcp_tools: Vec::new(),
             lasting_rules_dir: None,
             native_turn_timeout_secs: None,

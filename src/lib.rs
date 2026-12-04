@@ -2637,6 +2637,10 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         if let Some(ref path) = config.chat_process_path {
             chat_config.process_path = Some(path.clone());
         }
+        // Recorded for the provider factories, which start `codex` or an ACP agent without
+        // any manager at hand (`chat::process_env`). Whatever built the value (environment,
+        // then YAML), the processes get that PATH and not launchd's bare one.
+        chat::process_env::set_operator_path(chat_config.process_path.clone());
         if let Some(ref cli) = config.chat_claude_cli_path {
             chat_config.claude_cli_path = Some(cli.clone());
         }

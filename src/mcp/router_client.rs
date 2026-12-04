@@ -22,7 +22,10 @@ use tower::ServiceExt;
 pub struct RouterClient {
     router: axum::Router,
     /// Raw session JWT (`PO_AUTH_TOKEN`), injected as `Authorization: Bearer`.
-    auth_token: Option<String>,
+    /// SHARED so a renewal can replace it on a live connection (#1398, lot 3):
+    /// rebuilding the MCP server to change one string would lose the protocol's
+    /// initialisation state.
+    auth_token: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// Session id (`PO_SESSION_ID`), injected as `X-Session-Id`.
     session_id: Option<String>,
     /// Vault token (`PO_VAULT_TOKEN`), used only by [`ToolTransport::vault_call`].
@@ -48,11 +51,17 @@ impl RouterClient {
         };
         Self {
             router,
-            auth_token,
+            auth_token: std::sync::Arc::new(std::sync::RwLock::new(auth_token)),
             session_id: None,
             vault_token: None,
             tool_profile,
         }
+    }
+
+    /// A handle on the session token, so a live connection can REPLACE it
+    /// without being rebuilt (#1398, lot 3).
+    pub fn token_handle(&self) -> std::sync::Arc<std::sync::RwLock<Option<String>>> {
+        std::sync::Arc::clone(&self.auth_token)
     }
 
     /// Inject the session's tool profile explicitly (the per-session gate).
@@ -85,6 +94,12 @@ impl RouterClient {
             .method(method.clone())
             .uri(path);
 
+        // The session token is behind a lock: take a copy before borrowing.
+        let owned_token = self
+            .auth_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let token: Option<&str> = if vault {
             Some(self.vault_token.as_deref().ok_or_else(|| {
                 anyhow!(
@@ -93,7 +108,7 @@ impl RouterClient {
                 )
             })?)
         } else {
-            self.auth_token.as_deref()
+            owned_token.as_deref()
         };
         if let Some(t) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));

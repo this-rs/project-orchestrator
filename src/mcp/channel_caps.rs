@@ -156,6 +156,10 @@ impl ChannelAuthority {
         // Vault only for a profile that holds the `vault` tool, minted by the engine for
         // this session from the claims it just verified (never taken from the peer).
         let vault = if profile.allows_tool("vault") {
+            // Liveness is per session, so recording it on every message keeps
+            // the registry at one entry: the token is re-minted per message
+            // (#1398, and the native channel is what makes renewal cheap).
+            agent_tokens::register_vault(&binding.session_id);
             generate_vault_token(&claims, &binding.session_id, secret, self.vault_ttl_secs).ok()
         } else {
             None
@@ -304,6 +308,35 @@ mod tests {
             .unwrap();
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
+    }
+
+    /// #1398 : the native channel mints a vault token on EVERY message. Liveness
+    /// being keyed by session, the registry must not grow with the number of
+    /// messages — this is what makes the `jti` per message affordable.
+    #[test]
+    fn a_vault_mint_per_message_does_not_grow_the_registry() {
+        let authority = on();
+        let token = session_token("caps-vault-bound", Some("full"), SECRET);
+        let before = agent_tokens::vault_live_count();
+
+        for _ in 0..1000 {
+            let caps = authority.authenticate(&token).expect("a live session");
+            assert!(
+                caps.vault_token.is_some(),
+                "a full profile holds the vault tool"
+            );
+        }
+
+        let after = agent_tokens::vault_live_count();
+        // The family is keyed by SESSION, so 1000 mints cannot cost 1000
+        // entries. The bound is asserted with a wide margin on purpose: other
+        // tests run in parallel and register their own sessions, so the exact
+        // number is not ours to pin — "not one per message" is.
+        assert!(
+            after.saturating_sub(before) < 100,
+            "1000 mints must not add one entry each, got {before} -> {after}"
+        );
+        agent_tokens::revoke_session("caps-vault-bound");
     }
 
     #[test]

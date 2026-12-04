@@ -1,6 +1,6 @@
 %% name: po-spawn-envelope
-%% covers: backend:src/chat/{envelope,delegation_limits,subagents,mirror,session_pool,cancelled_parents}.rs backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile}.rs
-%% verified: 9e701d31
+%% covers: backend:src/chat/{envelope,delegation_limits,subagents,mirror,session_pool,cancelled_parents}.rs backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile,token_file,renewal}.rs
+%% verified: e50c638e2
 %% ---
 %% PROUVE : ce qu'une session ouverte PAR UN AGENT a le droit d'être (décisions A17, A25, A34),
 %%   tel que le code le fait sur la branche integration/harness-multi-provider (base 84804df0,
@@ -12,7 +12,10 @@
 %%                              Claims::is_agent_session, Claims::is_human
 %%   src/auth/jwt_crypto.rs   — HmacOnly (signer_factory, verifier_factory), install, encode, decode :
 %%                              le seul fournisseur JWT du binaire, HS256/384/512 ; RS/ES/EdDSA refusés
-%%   src/auth/agent_tokens.rs — register, is_live, revoke_session, register_tools, tools_live (jeton de profil nexus-tools, B40 : révoqué avec la session)
+%%   src/auth/agent_tokens.rs — register, is_live, revoke_session, register_tools, tools_live (jeton de profil nexus-tools, B40 : révoqué avec la session),
+%%                              register_renewal / register_renewal_with + RETIRING : un jeton renouvelé met l'ancien en retraite pour une fenêtre, au lieu de le couper (revue de #1398)
+%%   src/auth/token_file.rs   — default_root, path_for, write (0600), remove : le rendez-vous disque du renouvellement (#1398)
+%%   src/auth/renewal.rs      — spawn : boucle par session qui re-frappe à durée/2, réécrit le fichier et s'arrête quand la session ferme (#1398)
 %%   src/auth/tool_profile.rs — ToolProfile (from_name, from_unverified_token, filter_tools,
 %%                              allows_action, route_forbidden) ; src/mcp/server.rs — profile_refusal
 %%   src/auth/middleware.rs   — require_auth, enforce_token_policy, is_human_only_mutation (po-api)
@@ -80,6 +83,10 @@ flowchart TD
         MINT["✅ build_options → generate_session_token<br/>scope signé : session:&lt;id&gt; ceiling:&lt;mode&gt; tools:&lt;profil&gt;<br/>jti unique<br/>test : session_token_is_bound_to_its_session_and_carries_a_jti"]
         REG["✅ agent_tokens::register(jti, session)<br/>liste d'AUTORISATION en mémoire ;<br/>un nouveau jeton remplace ceux de la session<br/>test : a_new_token_for_a_session_supersedes_the_previous_one"]
         REVOKE["✅ close_session → agent_tokens::revoke_session<br/>test : agent_token_of_a_closed_session_is_refused"]
+        RENEW["✅ renouvellement (#1398) : renewal::spawn re-frappe à durée/2 → agent_tokens::register_renewal (l'ancien reste valide une fenêtre) → token_file::write (0600)<br/>le client relit PO_TOKEN_FILE sur un 401 et rejoue UNE fois ; la boucle s'arrête et supprime le fichier quand la session ferme<br/>tests : register_renewal_with (fenêtre, dont grace=ZERO), a_live_session_is_renewed_and_its_file_rewritten, a_401_is_retried_once_with_the_renewed_token_from_the_file"]
+        MINT -.durée/2.-> RENEW
+        RENEW -.nouveau jti.-> REG
+        RENEW -.clôture.-> REVOKE
         LIFT["✅ levée du périmètre de fichiers (décision fce98b8a) : Claims::may_lift_file_scope = une PERSONNE (jamais agent_session, jeton MCP, compte du serveur, anonyme) ;<br/>agent_tokens::set_launched_unscoped / set_scope_lift_live / must_confine_unscoped / is_scope_lifted : un nexus-tools lancé --unscoped dont la session a quitté le trust est borné par ses hooks ; revoke_session efface<br/>test : only_a_person_opening_a_session_in_trust_lifts_its_file_scope, leaving_trust_ends_a_persons_lift_of_the_file_scope"]
         REVOKE -.-> LIFT
         MINT --> REG

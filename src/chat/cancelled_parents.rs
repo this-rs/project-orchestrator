@@ -81,6 +81,7 @@ impl ParentCancelled {
             code: PARENT_CANCELLED,
             message: self.to_string(),
             provider_id: None,
+            program: None,
             action: None,
             retryable: false,
             retry_after_ms: None,

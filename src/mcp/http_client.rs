@@ -11,6 +11,8 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use tracing::{debug, warn};
 
 /// HTTP client that proxies MCP tool calls to the REST API.
@@ -21,7 +23,12 @@ use tracing::{debug, warn};
 pub struct McpHttpClient {
     client: Client,
     base_url: String,
-    auth_token: Option<String>,
+    /// Shared so a clone sees a renewal the other performed (one lock, one
+    /// token): a 401 re-reads the file and updates every clone at once.
+    auth_token: Arc<RwLock<Option<String>>>,
+    /// `PO_TOKEN_FILE`, the file the server rewrites when it renews the token;
+    /// re-read on a 401 and retried once (#1398, lot 2).
+    token_file: Option<PathBuf>,
     /// Session ID injected by ChatManager via `PO_SESSION_ID` env var.
     /// Sent as `X-Session-Id` header on all requests to enable server-side
     /// auto-linking of chat sessions to tasks/plans.
@@ -42,12 +49,26 @@ impl McpHttpClient {
         // Strip trailing slash for consistent URL joining
         let base_url = base_url.trim_end_matches('/').to_string();
 
+        let token_file = std::env::var("PO_TOKEN_FILE")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+
         Self {
             client,
             base_url,
-            auth_token,
+            auth_token: Arc::new(RwLock::new(auth_token)),
+            token_file,
             session_id: None,
         }
+    }
+
+    /// Test-only: point the client at a token file, as the server does via
+    /// `PO_TOKEN_FILE`.
+    #[cfg(test)]
+    fn with_token_file(mut self, path: std::path::PathBuf) -> Self {
+        self.token_file = Some(path);
+        self
     }
 
     /// MCP tool profile of the session this client authenticates as, read from
@@ -61,7 +82,8 @@ impl McpHttpClient {
         if std::env::var(TOOL_PROFILE_ENV).is_ok_and(|v| v == READ_ONLY) {
             return ToolProfile::ReadOnly;
         }
-        match self.auth_token.as_deref() {
+        let guard = self.auth_token.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
             Some(token) => ToolProfile::from_unverified_token(token),
             None => ToolProfile::Full,
         }
@@ -143,11 +165,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("GET {}", url);
 
-        let mut req = self.client.get(&url);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP GET failed")?;
-        self.handle_response(resp, "GET", &url).await
+        let req = self.client.get(&url);
+        self.execute(req, "GET", &url).await
     }
 
     /// GET request with query parameters.
@@ -155,11 +174,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("GET {} ?{:?}", url, query);
 
-        let mut req = self.client.get(&url).query(query);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP GET failed")?;
-        self.handle_response(resp, "GET", &url).await
+        let req = self.client.get(&url).query(query);
+        self.execute(req, "GET", &url).await
     }
 
     /// POST request with JSON body.
@@ -167,11 +183,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("POST {}", url);
 
-        let mut req = self.client.post(&url).json(body);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP POST failed")?;
-        self.handle_response(resp, "POST", &url).await
+        let req = self.client.post(&url).json(body);
+        self.execute(req, "POST", &url).await
     }
 
     /// PUT request with JSON body.
@@ -179,11 +192,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("PUT {}", url);
 
-        let mut req = self.client.put(&url).json(body);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP PUT failed")?;
-        self.handle_response(resp, "PUT", &url).await
+        let req = self.client.put(&url).json(body);
+        self.execute(req, "PUT", &url).await
     }
 
     /// PATCH request with JSON body.
@@ -191,11 +201,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("PATCH {}", url);
 
-        let mut req = self.client.patch(&url).json(body);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP PATCH failed")?;
-        self.handle_response(resp, "PATCH", &url).await
+        let req = self.client.patch(&url).json(body);
+        self.execute(req, "PATCH", &url).await
     }
 
     /// DELETE request.
@@ -203,11 +210,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("DELETE {}", url);
 
-        let mut req = self.client.delete(&url);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP DELETE failed")?;
-        self.handle_response(resp, "DELETE", &url).await
+        let req = self.client.delete(&url);
+        self.execute(req, "DELETE", &url).await
     }
 
     /// DELETE request with JSON body.
@@ -215,11 +219,8 @@ impl McpHttpClient {
         let url = format!("{}{}", self.base_url, path);
         debug!("DELETE {} (with body)", url);
 
-        let mut req = self.client.delete(&url).json(body);
-        req = self.inject_auth(req);
-
-        let resp = req.send().await.context("HTTP DELETE failed")?;
-        self.handle_response(resp, "DELETE", &url).await
+        let req = self.client.delete(&url).json(body);
+        self.execute(req, "DELETE", &url).await
     }
 
     /// A request with an optional JSON body and an optional `If-Match` header
@@ -242,24 +243,73 @@ impl McpHttpClient {
         if let Some(v) = if_match {
             req = req.header(reqwest::header::IF_MATCH, format!("\"{v}\""));
         }
-        req = self.inject_auth(req);
 
-        let resp = req.send().await.context("HTTP request failed")?;
-        self.handle_response(resp, method.as_str(), &url).await
+        self.execute(req, method.as_str(), &url).await
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
     /// Inject Authorization: Bearer header and X-Session-Id header if available.
     fn inject_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let req = match &self.auth_token {
-            Some(token) => req.bearer_auth(token),
-            None => req,
+        let req = {
+            let guard = self.auth_token.read().unwrap_or_else(|e| e.into_inner());
+            match guard.as_deref() {
+                Some(token) => req.bearer_auth(token.to_string()),
+                None => req,
+            }
         };
         match &self.session_id {
             Some(sid) => req.header("X-Session-Id", sid),
             None => req,
         }
+    }
+
+    /// Re-read the session token from `PO_TOKEN_FILE` and adopt it if it
+    /// changed. Returns whether it changed (so the caller retries the 401 once).
+    fn refresh_token_from_file(&self) -> bool {
+        let Some(path) = self.token_file.as_deref() else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let fresh = raw.trim().to_string();
+        if fresh.is_empty() {
+            return false;
+        }
+        let mut guard = self.auth_token.write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_deref() == Some(fresh.as_str()) {
+            return false;
+        }
+        *guard = Some(fresh);
+        true
+    }
+
+    /// Send, and on a 401 re-read the token file once (the server may have
+    /// renewed it) and retry exactly once. The child cannot renew by itself: a
+    /// dead token is only ever rescued by the server's rewrite (#1398, lot 2).
+    async fn execute(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        url: &str,
+    ) -> Result<Value> {
+        let retry_template = req.try_clone();
+        let resp = self
+            .inject_auth(req)
+            .send()
+            .await
+            .context("HTTP request failed")?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            if let Some(template) = retry_template {
+                if self.refresh_token_from_file() {
+                    let retry = self.inject_auth(template);
+                    let resp = retry.send().await.context("HTTP retry failed")?;
+                    return self.handle_response(resp, method, url).await;
+                }
+            }
+        }
+        self.handle_response(resp, method, url).await
     }
 
     /// Call a vault agent route. These accept only the session's vault token
@@ -852,5 +902,138 @@ mod tests {
         let result = client.patch("/session-check", &json!({})).await.unwrap();
         assert_eq!(result["session_id"], "patch-session-789");
         assert_eq!(result["auth"], "Bearer jwt-abc");
+    }
+
+    /// #1398: an agent reads its TOOL RESULT, not the server's log — so the
+    /// `code` the middleware emits must survive `handle_response`. It forwards
+    /// the error body (truncated at 500 chars), which is exactly how an agent
+    /// whose token expired learns that resuming the session is the way out.
+    #[tokio::test]
+    async fn an_agent_session_expired_body_reaches_the_caller() {
+        let app = Router::new().route(
+            "/notes",
+            get(|| async {
+                (
+                    AxumStatusCode::UNAUTHORIZED,
+                    axum::Json(json!({
+                        "error": "agent session token expired after 24 h: resume the session",
+                        "code": crate::api::handlers::AGENT_SESSION_EXPIRED_CODE,
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{}", addr);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let client = McpHttpClient::new(base_url, Some("expired-token".to_string()));
+        let err = client
+            .get("/notes")
+            .await
+            .expect_err("a 401 must be an error");
+        let text = format!("{err}");
+        assert!(
+            text.contains(crate::api::handlers::AGENT_SESSION_EXPIRED_CODE),
+            "the code must reach the agent's tool result, got: {text}"
+        );
+        assert!(text.contains("401"), "got: {text}");
+    }
+
+    /// #1398, lot 2 : a 401 with a renewed token already on disk is retried
+    /// once, with the NEW token — the child cannot renew by itself, the file is
+    /// the channel the server uses to hand it over.
+    #[tokio::test]
+    async fn a_401_is_retried_once_with_the_renewed_token_from_the_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("po-token-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sess.token");
+        std::fs::write(&file, "old-token\n").unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let app = Router::new().route(
+            "/notes",
+            get(move |req: Request<Body>| async move {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if auth == "Bearer renewed-token" {
+                    (AxumStatusCode::OK, axum::Json(json!({ "ok": true })))
+                } else {
+                    (
+                        AxumStatusCode::UNAUTHORIZED,
+                        axum::Json(json!({
+                            "error": "agent session token expired",
+                            "code": "agent_session_expired",
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{}", addr);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // The client still holds the old token; the server has already renewed
+        // it on disk.
+        std::fs::write(&file, "renewed-token\n").unwrap();
+        let client = McpHttpClient::new(base_url, Some("old-token".to_string()))
+            .with_token_file(file.clone());
+
+        let result = client
+            .get("/notes")
+            .await
+            .expect("retried with the new token");
+        assert_eq!(result["ok"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "one 401, then one retry");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Les trois sorties silencieuses de `refresh_token_from_file` : on ne décide jamais de
+    /// rejouer une requête sur du vide. Aucune ne mérite un serveur — et le gate de
+    /// couverture du diff les compte (lot 2 de #1398).
+    #[test]
+    fn a_refresh_from_a_missing_empty_or_unchanged_file_never_retries() {
+        let dir = std::env::temp_dir().join(format!("po-http-refresh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = "http://127.0.0.1:1".to_string();
+
+        // Fichier absent : rien à relire.
+        let missing = dir.join("absent");
+        assert!(!McpHttpClient::new(base.clone(), Some("t".to_string()))
+            .with_token_file(missing)
+            .refresh_token_from_file());
+
+        // Fichier vide (ou blanc) : rien à relire non plus.
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "   \n").unwrap();
+        assert!(!McpHttpClient::new(base.clone(), Some("t".to_string()))
+            .with_token_file(empty)
+            .refresh_token_from_file());
+
+        // Même jeton que celui déjà porté : aucune raison de rejouer la requête.
+        let same = dir.join("same");
+        std::fs::write(&same, "t\n").unwrap();
+        assert!(!McpHttpClient::new(base, Some("t".to_string()))
+            .with_token_file(same)
+            .refresh_token_from_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

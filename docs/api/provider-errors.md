@@ -9,7 +9,7 @@ an identifier or a secret.
 
 | Status | `code` | Meaning / what to do |
 |---|---|---|
-| 424 | `cli_not_found` | The provider's program is not installed. Install it. |
+| 424 | `cli_not_found` | The provider's program is not installed, or not on its PATH — `program` names it (`codex`, `claude`, `opencode`; never a path). Install it, or give the server's processes a PATH that holds it (`chat.process_path`, the "Process PATH" setting). |
 | 424 | `auth_required` | Log in (`action` is the command) or grant the key to the instance. |
 | 423 | `credentials_locked` | The vault is locked. Unlock it; nothing falls back to another provider. |
 | 502 | `unauthorized` | The endpoint refused the key (never a 401: that is the user's session). |

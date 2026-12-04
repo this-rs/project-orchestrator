@@ -19,4 +19,6 @@ pub mod native_login;
 pub mod oauth_server;
 pub mod oidc;
 pub mod refresh;
+pub mod renewal;
+pub mod token_file;
 pub mod tool_profile;

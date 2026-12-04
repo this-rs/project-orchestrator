@@ -85,6 +85,7 @@ fn refused(status: StatusCode, code: &'static str, message: impl Into<String>) -
         fallbacks: None,
         consent_scope: None,
         candidates: None,
+        program: None,
     }))
 }
 

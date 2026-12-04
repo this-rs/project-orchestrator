@@ -1,6 +1,6 @@
 %% name: po-desktop-native-transport
 %% covers: backend:desktop/src-tauri/src/{ipc,ws_bridge,oidc_return,document_download}.rs backend:src/{inprocess,inprocess_ws,listener}.rs backend:src/auth/native_login.rs backend:src/mcp/{channel,channel_caps,router_client,transport}.rs
-%% verified: e809d9333
+%% verified: 1e53c24c5
 %% ---
 %% PROUVE : comment la fenetre du bureau atteint le moteur SANS socket, et comment
 %%   l'ecoute HTTP devient une ressource qu'on allume et qu'on eteint. Et comment la
@@ -64,11 +64,14 @@ flowchart TD
     channel["src/mcp/channel.rs — canal IPC prive<br/>autorisation et revocation par session"]
     authority["src/mcp/channel_caps.rs — profil effectif<br/>et identite canonique du moteur"]
     client["RouterClient + ToolTransport<br/>distribution au routeur en memoire"]
+    renew["renouvellement (#1398) : ligne `auth/renew` sur la connexion OUVERTE<br/>meme session et meme profil exiges — une creance remplace, elle ne donne rien<br/>le jeton du RouterClient est remplace en place (le reconstruire perdrait l'init MCP)<br/>tests : a_renewal_replaces_the_credential_of_an_open_connection, a_renewal_naming_another_session_is_refused, a_renewal_that_widens_the_profile_is_refused"]
   end
 
   sidecar --> channel
   channel --> authority
   authority --> client
+  sidecar -.PO_TOKEN_FILE.-> renew
+  renew -.remplace le jeton.-> client
   client --> router
   marker --> page
   page -->|invoke| origin

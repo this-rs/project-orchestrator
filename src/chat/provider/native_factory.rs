@@ -401,7 +401,28 @@ fn cost_basis_of(record: &InstanceRecord) -> CostBasis {
     }
 }
 
-/// Codex: the program is `codex` found on the server's PATH (never a path from an
+/// The variable a provider child searches its programs with.
+const PATH_VAR: &str = "PATH";
+
+/// Adds the operator's PATH to the variables set on a provider's processes.
+///
+/// MESURÉ le 02/12/2026: the running server's own `PATH` was launchd's bare
+/// `/usr/bin:/bin:/usr/sbin:/sbin` while `codex` sat in `/opt/homebrew/bin`, so a Codex
+/// instance answered `cli_not_found` ("the tool is not installed") although the person had
+/// installed it. The instance's explicit variables are the ONE place `codex` reads for
+/// `--version`, its login probe, `model/list` and the session itself: fixing it here fixes
+/// all of them, so a probe that works cannot lie about a session that does not (nor the
+/// reverse). An instance that names its own PATH keeps it.
+fn with_operator_path(env: &mut std::collections::BTreeMap<String, String>) {
+    if env.contains_key(PATH_VAR) {
+        return;
+    }
+    if let Some(path) = crate::chat::process_env::operator_path() {
+        env.insert(PATH_VAR.to_string(), path);
+    }
+}
+
+/// Codex: the program is `codex` found on the operator's PATH (never a path from an
 /// API body), with its own persistent home per instance.
 /// Tests may override `program` (to `fake_codex`) and `home` via [`CodexSetup`].
 fn build_codex(
@@ -409,7 +430,22 @@ fn build_codex(
     vault: Option<Arc<VaultService>>,
     setup: &CodexSetup,
 ) -> Result<Arc<dyn AgentProvider>, ProviderError> {
-    use nexus_claude::providers::codex::{CodexConfig, CodexProvider};
+    use nexus_claude::providers::codex::CodexProvider;
+    let config = codex_config(record, setup)?;
+    let resolver: Arc<dyn CredentialResolver> = match vault {
+        Some(vault) => Arc::new(VaultCredentialResolver::new(vault)),
+        None => Arc::new(EnvCredentialResolver),
+    };
+    Ok(Arc::new(CodexProvider::with_resolver(config, resolver)))
+}
+
+/// The configuration of a Codex instance, without a process: what [`build_codex`] hands
+/// to the provider, and what its test reads instead of a private field.
+fn codex_config(
+    record: &InstanceRecord,
+    setup: &CodexSetup,
+) -> Result<nexus_claude::providers::codex::CodexConfig, ProviderError> {
+    use nexus_claude::providers::codex::CodexConfig;
     super::settings::parse_credential_ref(
         &record.credential_ref,
         &super::settings::env_credential_allowlist(),
@@ -425,11 +461,8 @@ fn build_codex(
     if let Some(home_root) = &setup.home {
         config.codex_home = home_root.join(&record.id);
     }
-    let resolver: Arc<dyn CredentialResolver> = match vault {
-        Some(vault) => Arc::new(VaultCredentialResolver::new(vault)),
-        None => Arc::new(EnvCredentialResolver),
-    };
-    Ok(Arc::new(CodexProvider::with_resolver(config, resolver)))
+    with_operator_path(&mut config.env_set);
+    Ok(config)
 }
 
 /// ACP: the command is the one DECLARED on the server under the instance's
@@ -438,7 +471,17 @@ fn build_acp(
     record: &InstanceRecord,
     acp: &AcpSetup,
 ) -> Result<Arc<dyn AgentProvider>, ProviderError> {
-    use nexus_claude::providers::acp::{AcpConfig, AcpProvider};
+    use nexus_claude::providers::acp::AcpProvider;
+    let config = acp_config(record, acp)?;
+    Ok(Arc::new(AcpProvider::new(config)))
+}
+
+/// The configuration of an ACP instance, without a process (see [`codex_config`]).
+fn acp_config(
+    record: &InstanceRecord,
+    acp: &AcpSetup,
+) -> Result<nexus_claude::providers::acp::AcpConfig, ProviderError> {
+    use nexus_claude::providers::acp::AcpConfig;
     let name = record
         .preset
         .as_deref()
@@ -459,8 +502,9 @@ fn build_acp(
     }
     config.default_model = record.default_model.clone();
     config.cost_basis = cost_basis_of(record);
+    with_operator_path(&mut config.env);
     config.validate()?;
-    Ok(Arc::new(AcpProvider::new(config)))
+    Ok(config)
 }
 
 /// Claude Code on another machine over SSH (nexus `ClaudeCodeConfig::remote`).
@@ -825,6 +869,59 @@ mod tests {
         acp.kind = "acp".into();
         let err = build_native_provider(&acp, None).err().expect("refused");
         assert_eq!(err.kind(), "invalid_request");
+    }
+
+    // ── the operator's PATH (MESURÉ le 02/12/2026) ────────────────────────
+
+    /// A local provider process is started with the operator's PATH, not the bare one a
+    /// service manager handed the server: `codex` lives in `/opt/homebrew/bin`, and the
+    /// instance answered "the tool is not installed" although it was installed.
+    #[test]
+    fn a_codex_instance_is_started_with_the_operators_path() {
+        let previous = crate::chat::process_env::operator_path();
+        crate::chat::process_env::set_operator_path(Some("/opt/homebrew/bin:/usr/bin".into()));
+        let mut codex = record("none", None);
+        codex.kind = "codex".into();
+        codex.base_url = String::new();
+        codex.origin = "process:codex".into();
+        let config = codex_config(&codex, &CodexSetup::default()).expect("a codex config");
+        assert_eq!(
+            config.env_set.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        // Red without the change: nothing named PATH, so the child kept the inherited one.
+        crate::chat::process_env::set_operator_path(None);
+        let bare = codex_config(&codex, &CodexSetup::default()).expect("a codex config");
+        assert_eq!(bare.env_set.get("PATH"), None);
+        crate::chat::process_env::set_operator_path(previous);
+    }
+
+    /// The same for a declared ACP agent (`opencode` is an npm-global program too).
+    #[test]
+    fn an_acp_instance_is_started_with_the_operators_path() {
+        let previous = crate::chat::process_env::operator_path();
+        crate::chat::process_env::set_operator_path(Some("/opt/homebrew/bin:/usr/bin".into()));
+        let mut acp = record("none", Some("opencode"));
+        acp.kind = "acp".into();
+        let setup = AcpSetup {
+            homes: None,
+            commands: Some(std::collections::BTreeMap::from([(
+                "opencode".to_string(),
+                crate::chat::provider::settings::AcpCommand {
+                    argv: vec!["opencode".into(), "acp".into()],
+                    per_session_mcp: None,
+                },
+            )])),
+        };
+        let config = acp_config(&acp, &setup).expect("an acp config");
+        assert_eq!(
+            config.env.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        crate::chat::process_env::set_operator_path(None);
+        let bare = acp_config(&acp, &setup).expect("an acp config");
+        assert_eq!(bare.env.get("PATH"), None);
+        crate::chat::process_env::set_operator_path(previous);
     }
 
     // ── list_models ───────────────────────────────────────────────────────

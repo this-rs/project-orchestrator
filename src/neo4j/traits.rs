@@ -3501,6 +3501,15 @@ pub trait ChatStore: Send + Sync {
     /// [`ChatSessionNode::file_scope_lifted`].
     async fn update_chat_session_file_scope_lifted(&self, id: Uuid, lifted: bool) -> Result<()>;
 
+    /// Record the person a session belongs to ([`ChatSessionNode::owner`], P11b).
+    ///
+    /// Written at opening, and once more ONLY for a session that names nobody
+    /// ([`crate::neo4j::models::named_person`]): a person who resumes an ownerless conversation
+    /// makes it theirs (`ChatManager::adopt_ownerless_session`). The rule lives there; this only
+    /// writes — and it is CONDITIONAL, so two persons resuming the same ownerless session do not
+    /// silently take it from each other. Answers `true` when the session existed and named nobody.
+    async fn update_chat_session_owner(&self, id: Uuid, owner: &str) -> Result<bool>;
+
     /// Update the model field on a chat session node (so a mid-session model switch
     /// survives idle-cleanup and is honored on resume/respawn)
     async fn update_chat_session_model(&self, id: Uuid, model: &str) -> Result<()>;
