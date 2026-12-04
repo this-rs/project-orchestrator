@@ -19158,3 +19158,44 @@ async fn agent_path_a_provider_that_cannot_tell_is_not_harvested() {
     );
     manager.close_session(&sid).await.ok();
 }
+
+/// Un constat périmé ne ferme RIEN : c'est le cœur de #1364. Le cas est atteint ici
+/// directement — par la boucle extraite — parce que le provoquer par le collecteur
+/// demanderait qu'une reprise tombe à l'instant exact.
+#[tokio::test]
+async fn a_stale_death_proof_closes_nothing() {
+    let (manager, _graph, _fake) = agent_manager();
+    // A pid no process carries, for a session that does not carry it either.
+    let closed = manager
+        .close_these_dead_sessions(vec![(
+            "une-session-disparue".to_string(),
+            DeadProof::Child(Some(4_194_304)),
+        )])
+        .await;
+    assert!(
+        closed.is_empty(),
+        "a stale proof must close nothing, got {closed:?}"
+    );
+}
+
+/// La preuve de mort est RE-VÉRIFIÉE juste avant la fermeture (#1364). Sans cela, le
+/// watchdog fermait ce qui portait l'identifiant au moment d'agir : une reprise — la
+/// façon ordinaire de ramener une session — avait remis un processus vivant dessous, et
+/// le chien de garde le tuait.
+#[test]
+fn a_revived_session_is_not_the_dead_child_that_was_observed() {
+    // A pid that no process carries.
+    let gone = Some(4_194_304);
+    assert!(
+        the_same_dead_child(gone, gone),
+        "the very process that was observed gone is still the one there"
+    );
+    assert!(
+        !the_same_dead_child(gone, Some(std::process::id())),
+        "another process now carries the session: the observation is stale, leave it alone"
+    );
+    assert!(
+        !the_same_dead_child(Some(std::process::id()), Some(std::process::id())),
+        "an alive pid is not a dead one"
+    );
+}
