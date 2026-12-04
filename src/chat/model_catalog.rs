@@ -1742,6 +1742,8 @@ mod tests {
             base_url,
             default_model: None,
             context_window: None,
+            vision: None,
+            vision_probe: false,
             cost_source: "unknown".into(),
             credential_ref: "vault:anthropic-key".into(),
             host: None,

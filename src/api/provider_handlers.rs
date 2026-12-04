@@ -239,6 +239,12 @@ fn instance_view(i: &InstanceRecord) -> Value {
     view["rate_limit"] = serde_json::to_value(&i.rate_limit).unwrap_or_else(|_| json!([]));
     // B30: auto_consent bypasses per-project consent for trusted local instances.
     view["auto_consent"] = json!(i.auto_consent);
+    // Additive (IMAGES-PROVENANCE): the vision declaration (`null` when nothing is
+    // declared, else the bool) and the probe opt-in (`false`/`true`) travel with the
+    // instance, so the settings are not write-only. A declaration is `configured`,
+    // never a measurement.
+    view["vision"] = json!(i.vision);
+    view["vision_probe"] = json!(i.vision_probe);
     // Additive: only a remote instance carries the machine fields. The pinned key
     // is public; its fingerprint is what a human compares. The SSH private key is
     // only ever referenced (`credential_ref`), never present.
@@ -2377,6 +2383,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(instance_view(&plain)["rate_limit"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_instance_view_exposes_the_vision_declaration_and_probe() {
+        let mut draft = st::InstanceDraft {
+            id: Some("nim".into()),
+            kind: Some("openai_compatible".into()),
+            base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            credential_ref: Some("vault:nvidia-nim".into()),
+            ..Default::default()
+        };
+        draft.vision = Some(true);
+        draft.vision_probe = Some(true);
+        let record = st::record_from_draft(&draft, &EndpointPolicy::default(), &[]).unwrap();
+        let view = instance_view(&record);
+        // The settings round-trip: a declaration and a probe opt-in come back, so
+        // they are not write-only.
+        assert_eq!(view["vision"], serde_json::json!(true));
+        assert_eq!(view["vision_probe"], serde_json::json!(true));
+        // Nothing declared claims nothing: `null`, probe off.
+        let plain = InstanceRecord {
+            id: "plain".into(),
+            ..Default::default()
+        };
+        let view = instance_view(&plain);
+        assert!(view["vision"].is_null());
+        assert_eq!(view["vision_probe"], serde_json::json!(false));
     }
 
     #[test]

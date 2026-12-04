@@ -1509,12 +1509,16 @@ fn same_model(a: &str, b: &str) -> bool {
     base(a).eq_ignore_ascii_case(base(b))
 }
 
-/// The turn about to start carries an image and the pool KNOWS the pair in force cannot read
-/// it. Staying is then no option: the anti-flapping rules (no two provider moves in a row, no
-/// move on an exploration draw) give way to the hard constraint. A pair the pool does not list (an
-/// alias, a catalogue that does not name it, a pool not built) is NOT blind: nothing says it
-/// cannot read the image, so nothing overrides the guards — the provider refuses honestly if
-/// it really cannot.
+/// The turn about to start carries an image and the model in force is OPERATIONALLY unable to
+/// admit it: `images: false`, whatever the provenance — a known negative, or an unmeasured model
+/// the harness will refuse before `before_turn` can change it (`NativeSession::send_turn`). Staying
+/// is then no option: the anti-flapping rules (no two provider moves in a row, no move on an
+/// exploration draw) give way to the hard constraint, and a proven, eligible vision candidate is
+/// routed to. `unknown` is never turned into a model verdict here — the diagnostic reads
+/// `images_source` separately ([`effective_images`], [`candidates::check`]) so an unmeasured model
+/// is said "not measured", never "without vision". A pair the pool does not list (an alias, a
+/// catalogue that does not name it, a pool not built) is NOT blind: nothing says it cannot read the
+/// image, so nothing overrides the guards — the provider refuses honestly if it really cannot.
 fn cannot_read_turn(router: &TurnRouter, pool: &[ModelFacts], provider: &str, model: &str) -> bool {
     router.turn_has_images()
         && pool
@@ -3945,6 +3949,31 @@ mod image_routing_tests {
             assert_eq!(images.cause, EffectiveCause::PoolUnavailable);
             assert!(images.unavailable_reasons.iter().any(|code| code == reason));
         }
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_model_is_still_routed_to_a_proven_vision_candidate() {
+        let decider = Arc::new(Real::default());
+        // The model in force claims nothing about images (unknown, the conservative
+        // `images: false`): the harness will refuse the image before `before_turn` can change
+        // it, so an image turn is still routed to the PROVEN, eligible vision candidate — while
+        // the diagnostic never claims the unmeasured model is "without vision".
+        let mut unknown_flash = facts("deepseek", "flash", false);
+        unknown_flash.images_source = nexus_claude::agent::ImageSupportSource::Unknown;
+        let router = self::router(
+            decider.clone(),
+            vec![unknown_flash, facts("deepseek", "vision", true)],
+            ProviderRoutingMode::Full,
+            None,
+        );
+        router.set_turn_input(&with_picture("what is on this screenshot?"));
+        assert_eq!(model_for_images(&router).await.as_deref(), Some("vision"));
+        let decision = decider.decisions.lock().unwrap().last().cloned().unwrap();
+        assert!(decision.signature.needs_images);
+        // The diagnostic says the pool HAS a vision model, never that it lacks one.
+        let images = effective_images(&router, Some(false)).await.unwrap();
+        assert!(images.value);
+        assert_eq!(images.cause, EffectiveCause::PoolHasIt);
     }
 
     #[tokio::test]
