@@ -101,33 +101,45 @@ shipped binary still need separate implementation/verification. Do not equate an
 HOME's missing login with a missing host login, and do not send an Enterprise credential as a
 generic `GH_TOKEN`. Synthetic helper tests do not attest a real authenticated connection.
 
-## Roots — delivered state (HOST-ROOTS, 04/12/2026)
+## Roots — extra directories at opening only (HOST-ROOTS, 04/12/2026)
 
-Fixture 4 of the list above is now exercised. What the code does, and what it does **not**:
+This slice resolves local `extra_dirs` when a session opens. It does **not** close the whole
+roots contract or attest a shipped binary. It imports the opening-only change `c3a4b476` and
+its historical documentation `54046f68`; no neutral-root, restart, resume or cascade work is
+included. PO task `e6f6637c-699d-4068-ac58-7c9ff9a1f4f9`, slice decision
+`ca725887-4cca-426c-92aa-7051056e08cb`.
 
-| Case | Declared | Effective | Behaviour |
-|---|---|---|---|
-| alias of an existing directory (internal or external) | the alias | the directory it names | kept, handed in its effective spelling, and said in the opening's `notices` |
-| absent / dangling alias / moved target / not a directory | — | none | **explicit** root (a caller's extra directory): the opening is refused by name — HTTP 422 `root_unrepresentable`, not retryable; **workspace-derived** root: left out and said (a member on another machine, measured on the obrain DGX path) |
-| any of the above whose target is a denied place | — | a place no file tool may reach | refused: naming an alias never grants its target (the denial list is judged on the effective path) |
-| session working directory | kept exactly as declared | resolved by the harness before its first tool | not rewritten here — see below |
+| Opening case | Result |
+|---|---|
+| existing extra directory, including an internal/external alias | validate the effective target against the host deny list and hand the effective spelling to the harness |
+| absent / dangling alias / moved target / not a directory | explicit extra directory: refuse opening with HTTP 422 `root_unrepresentable`, not retryable; workspace-derived directory: omit it and give a notice |
+| effective target is a denied place | refuse an explicit directory, or omit a workspace-derived directory; the user-facing reason repeats only the declared spelling, not a hidden denied target |
+| child inherits a workspace | apply the existing parent clamp before producing notices; an alias removed from the final grant is not announced as reachable |
+| session working directory | backend `cwd` stays declared for project lookup and graph hooks; this change does not add a backend effective-cwd proof |
 
-**Why the working directory is not rewritten at this seam.** Canonicalizing it here was tried on
-2026-12-04 and measured wrong: this module's own neighbours compare a session's `cwd` with a
-project's `root_path` (both declared), so canonicalizing one side made a session lose its own
-project and the graph hooks returned no context
+Canonicalizing backend `cwd` at this seam previously hid a session's project from its graph
+hooks, whose lookup compares declared `cwd` and project `root_path`
 (`chat::agent_e2e_tests::parity::the_graph_hooks_answer_after_a_tool_and_before_a_compaction`).
-The permission perimeter is unchanged either way: the effective path names the same inode.
+The SDK's separate Codex roots seam is present in public Nexus `96e93e7e`; its synthetic
+`fake_codex` evidence is not evidence that a real Codex sandbox accepts these writes.
 
-Hooks: `crate::chat::envelope::{effective_path, denied_place, RootRejection, resolve_harness_root}`
-and `ChatManager::resolve_add_dirs` (`ResolvedAddDirs`).
+Hooks: `crate::chat::envelope::{effective_path, denied_place, RootRejection,
+resolve_harness_root}`, `ChatManager::resolve_add_dirs` and `ResolvedAddDirs`. Both opening
+paths keep their own engine notices after the root notices. ACP's lack of extra-directory
+support and remote engines' path semantics are unchanged, not solved by this slice.
 
-Tests (red without / green with replayed): `chat::envelope::tests` 46 (8 of them new: symlinked
-root, external alias, denied alias, absent/dangling, moved target, file), and
-`test_resolve_add_dirs_{explicit, resolves_a_symlinked_project_root, refuses_a_dangling_explicit_root,
-workspace, workspace_not_found, empty}`. Bypassing `resolve_harness_root` turns 10 tests red while
-the 42 pre-existing envelope tests stay green.
+**Evidence boundary.** The original author reported 368 green tests for the original
+opening lot and a resolver-bypass counterexample with 10 red tests. Those are historical
+results for the original source, **not** validation of this integration on public PR1416.
+The integration adds guards for Unix-only symlink fixtures and two real manager-opening
+fixtures: a denied workspace alias does not disclose its target, and a child's final grant,
+provider spec and notices agree after the existing parent clamp. Their compilation, execution
+and discriminating mutations must be checked on the new integration revision before claiming
+success; source review or formatting alone is not test execution.
 
-Not covered here: whether a real `codex app-server` sandbox then accepts the writes. The Nexus
-side resolves the roots before its first tool (`agent::roots`) and is proven against `fake_codex`
-only; the real-instance attestation belongs to the parity gate.
+**Remaining limits.** No proof is added for old stored roots, resume/provider switch,
+neutral-root lifecycle, restart ownership, deletion/cascade, distant/SSH roots or real Codex
+Seatbelt writes. The existing parent clamp still fails closed if a parent's stored spelling
+can no longer establish that a resolved directory is within its roots; this slice does not
+repair or broaden that boundary. Canonicalization at opening is not a durable identity or a
+TOCTOU guarantee against later filesystem replacement. These limits remain separate work.

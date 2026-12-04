@@ -1917,6 +1917,7 @@ mod tests {
     /// The backend case: the project root is a symlink. The harness must be given the real
     /// tree — a sandbox that names the alias describes no path a tool ever touches — and the
     /// person is told what their alias granted.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_root_resolves_to_the_tree_it_names() {
         let (tree, real) = root_tree();
@@ -1950,6 +1951,7 @@ mod tests {
 
     /// An alias whose target lies OUTSIDE the directory that holds it is resolved the same
     /// way: it names its target, so the effective path is what the sandbox gets.
+    #[cfg(unix)]
     #[test]
     fn an_external_alias_is_resolved_the_same_way() {
         let (tree, real) = root_tree();
@@ -1964,6 +1966,7 @@ mod tests {
 
     /// A DENIED place: naming an alias must never grant its target. The refusal names the path
     /// the caller wrote, not where it leads.
+    #[cfg(unix)]
     #[test]
     fn an_alias_into_a_denied_place_is_refused() {
         let (tree, real) = root_tree();
@@ -1985,6 +1988,7 @@ mod tests {
     }
 
     /// Absent and dangling: nothing to represent, and nothing read lexically.
+    #[cfg(unix)]
     #[test]
     fn an_absent_or_dangling_root_is_named() {
         let (tree, real) = root_tree();
@@ -2002,6 +2006,7 @@ mod tests {
 
     /// A target that MOVED: the alias resolves while the target is there, and stops resolving
     /// after it moved — it never keeps the old grant under the old name.
+    #[cfg(unix)]
     #[test]
     fn a_moved_target_stops_resolving() {
         let (tree, real) = root_tree();

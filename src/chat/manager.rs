@@ -4022,6 +4022,15 @@ pub struct ResolvedAddDirs {
 }
 
 impl ResolvedAddDirs {
+    /// Keep only the final grant after the parent's clamp. An alias removed from that grant
+    /// must not survive as a notice saying the session's file tools can reach its target.
+    fn with_final_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.renamed
+            .retain(|(_, effective)| dirs.contains(effective));
+        self.dirs = dirs;
+        self
+    }
+
     /// What the person is told at the opening: where the session really works, and what is not
     /// part of it. Empty when nothing changed — a temporary directory under a symlinked `/var`
     /// is the same directory spelled differently, not news.
@@ -4034,9 +4043,7 @@ impl ResolvedAddDirs {
             ));
         }
         for (declared, reason) in &self.dropped {
-            notices.push(format!(
-                "{declared} is not part of this session: {reason}"
-            ));
+            notices.push(format!("{declared} is not part of this session: {reason}"));
         }
         notices
     }
@@ -7058,7 +7065,8 @@ impl ChatManager {
         workspace_slug: Option<&str>,
         _project_slug: Option<&str>,
     ) -> Result<ResolvedAddDirs> {
-        let denied = super::provider::nexus_tools::host_deny_paths(self.config_yaml_path.as_deref());
+        let denied =
+            super::provider::nexus_tools::host_deny_paths(self.config_yaml_path.as_deref());
         // Case 1: explicit add_dirs
         if let Some(dirs) = add_dirs {
             if !dirs.is_empty() {
@@ -7112,9 +7120,10 @@ impl ChatManager {
                                         error = %rejection,
                                         "an extra directory of the workspace is left out of the session"
                                     );
-                                    resolved
-                                        .dropped
-                                        .push((rejection.declared().to_string(), rejection.to_string()));
+                                    resolved.dropped.push((
+                                        rejection.declared().to_string(),
+                                        rejection.user_message(),
+                                    ));
                                 }
                             }
                         }
@@ -8897,9 +8906,6 @@ impl ChatManager {
                 request.project_slug.as_deref(),
             )
             .await?;
-        // What the resolution changed, said to the person: an alias the session really works
-        // in, a directory the workspace offered and that is not part of this session.
-        let root_notices = resolved_add_dirs.notices();
         // A spawned session's workspace is inherited (`ParentEnvelope::apply`), but
         // `resolve_add_dirs` above re-reads the workspace's CURRENT membership: if a
         // project was added to it after the parent was itself opened, the resolution
@@ -8913,19 +8919,16 @@ impl ChatManager {
             .and_then(|ctx| ctx.parent_session_id)
         {
             Some(parent_id) => {
-                // A clamp can only REMOVE directories (the envelope already refused the ones
-                // outside the parent), so what the resolution said about the rest still holds.
                 let dirs = self
                     .clamp_spawned_add_dirs(resolved_add_dirs.dirs.clone(), &parent_id)
                     .await;
-                ResolvedAddDirs {
-                    dirs,
-                    renamed: resolved_add_dirs.renamed.clone(),
-                    dropped: resolved_add_dirs.dropped.clone(),
-                }
+                resolved_add_dirs.with_final_dirs(dirs)
             }
             None => resolved_add_dirs,
         };
+        // Report only the final grant: a root removed by the parent's clamp must not be
+        // announced as a directory the child can reach.
+        let root_notices = resolved_add_dirs.notices();
 
         // What the session may do: fixed here, persisted on the node, kept by every resume.
         // Read-only by default only for one that belongs to NOTHING — no project, no
@@ -18900,11 +18903,10 @@ impl ChatManager {
             );
         }
         if !is_acp && remote_cwd.is_none() {
-            // Already EFFECTIVE at their source (`ChatManager::resolve_add_dirs`, HOST-ROOTS):
-            // the list stored on the session is the one every engine is handed, so opening,
-            // delegation, engine switch and resume all read the same directories. Resolving
-            // again here was tried: it is a second place that can drift, and the harness
-            // resolves what it needs before its first tool anyway (`agent::roots`).
+            // Newly opened sessions store EFFECTIVE extra directories from
+            // `ChatManager::resolve_add_dirs` (HOST-ROOTS). This shared builder also reads
+            // older stored lists; passing them through is not a fresh validation or proof
+            // for resume or engine switch. Those boundaries remain a separate slice.
             spec.extra_dirs = add_dirs.iter().map(std::path::PathBuf::from).collect();
         }
         // The native harness has no tool of its own: its files, shell and web are `nexus-tools`,
@@ -26314,6 +26316,7 @@ mod tests {
     /// registers is a symlink. The session must be handed the real tree — a harness's sandbox
     /// that names the alias does not describe the paths its tools write — and the person must be
     /// told which directory that is.
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_resolve_add_dirs_resolves_a_symlinked_project_root() {
         let state = mock_app_state();
@@ -26341,6 +26344,7 @@ mod tests {
 
     /// A DANGLING alias on an explicit root: nothing to represent, and nothing may be granted
     /// the day the target appears.
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_resolve_add_dirs_refuses_a_dangling_explicit_root() {
         let state = mock_app_state();
@@ -26367,7 +26371,10 @@ mod tests {
         let state = mock_app_state();
         let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
 
-        let result = manager.resolve_add_dirs("/tmp", None, None, None).await.unwrap();
+        let result = manager
+            .resolve_add_dirs("/tmp", None, None, None)
+            .await
+            .unwrap();
         assert!(result.dirs.is_empty());
         assert!(result.notices().is_empty());
     }
@@ -26418,34 +26425,213 @@ mod tests {
 
         // cwd matches p3, so only p1 and p2 should be returned
         let result = manager
-            .resolve_add_dirs(
-                &dir_cwd.to_string_lossy(),
-                None,
-                Some(&ws.slug),
-                None,
-            )
+            .resolve_add_dirs(&dir_cwd.to_string_lossy(), None, Some(&ws.slug), None)
             .await
             .unwrap();
 
         assert_eq!(result.dirs.len(), 2);
+        assert!(result
+            .dirs
+            .contains(&dir_a.canonicalize().unwrap().to_string_lossy().into_owned()));
+        assert!(result
+            .dirs
+            .contains(&dir_b.canonicalize().unwrap().to_string_lossy().into_owned()));
         assert!(
-            result
-                .dirs
-                .contains(&dir_a.canonicalize().unwrap().to_string_lossy().into_owned())
-        );
-        assert!(
-            result
-                .dirs
-                .contains(&dir_b.canonicalize().unwrap().to_string_lossy().into_owned())
-        );
-        assert!(
-            !result
-                .dirs
-                .contains(&dir_cwd.canonicalize().unwrap().to_string_lossy().into_owned()),
+            !result.dirs.contains(
+                &dir_cwd
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ),
             "the working directory is not an extra directory"
         );
         assert_eq!(result.dropped.len(), 1, "the member of another machine");
-        assert!(result.notices().iter().any(|n| n.contains("obrain-llm-trainer")));
+        assert!(result
+            .notices()
+            .iter()
+            .any(|n| n.contains("obrain-llm-trainer")));
+    }
+
+    /// The actual opening response must use the value-free rejection, not Display's
+    /// diagnostic (which contains the denied effective target). No host secret is read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_denied_root_notice_does_not_disclose_its_target() {
+        let (manager, graph, fake) = agent_manager();
+        let tree = tempfile::tempdir().unwrap();
+        let cwd = tree.path().join("work");
+        let denied = tree.path().join(".env");
+        let alias = tree.path().join("workspace-member");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&denied).unwrap();
+        std::os::unix::fs::symlink(&denied, &alias).unwrap();
+        // The configured file's neighbouring .env is denied by the existing host policy.
+        let config = tree.path().join("config.yaml");
+        std::fs::write(&config, "# synthetic config marker\n").unwrap();
+        let manager = manager.with_config_yaml_path(config);
+        let workspace = crate::test_helpers::test_workspace();
+        graph.create_workspace(&workspace).await.unwrap();
+        let mut project = test_project();
+        project.root_path = alias.to_string_lossy().into_owned();
+        graph.create_project(&project).await.unwrap();
+        graph
+            .add_project_to_workspace(workspace.id, project.id)
+            .await
+            .unwrap();
+
+        let mut request = agent_request("open the workspace");
+        request.cwd = cwd.to_string_lossy().into_owned();
+        request.workspace_slug = Some(workspace.slug);
+        let response = manager
+            .create_session(&request)
+            .await
+            .expect("a derived denial does not refuse the opening");
+        let declared = alias.to_string_lossy().into_owned();
+        let effective = denied
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            response
+                .notices
+                .iter()
+                .any(|notice| notice.contains(&declared)),
+            "the omitted member is named"
+        );
+        assert!(
+            response
+                .notices
+                .iter()
+                .all(|notice| !notice.contains(&effective)),
+            "the denied target stays out of the opening response: {:?}",
+            response.notices
+        );
+        let node = graph
+            .get_chat_session(Uuid::parse_str(&response.session_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(node.add_dirs.unwrap_or_default().is_empty());
+        assert!(fake
+            .state
+            .opened_specs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .extra_dirs
+            .is_empty());
+        manager.close_session(&response.session_id).await.unwrap();
+    }
+
+    /// Read the real opening's notices, stored grant and provider spec. A project that joined
+    /// the parent's workspace later cannot survive the clamp merely as a claimed grant.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spawned_opening_announces_only_aliases_kept_after_the_parent_clamp() {
+        let (manager, graph, fake) = agent_manager();
+        let tree = tempfile::tempdir().unwrap();
+        let parent_root = tree.path().join("parent");
+        let kept = parent_root.join("kept-tree");
+        let removed = tree.path().join("outside-tree");
+        let kept_alias = tree.path().join("kept-alias");
+        let removed_alias = tree.path().join("removed-alias");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&removed).unwrap();
+        std::os::unix::fs::symlink(&kept, &kept_alias).unwrap();
+        std::os::unix::fs::symlink(&removed, &removed_alias).unwrap();
+        let workspace = crate::test_helpers::test_workspace();
+        graph.create_workspace(&workspace).await.unwrap();
+        let mut parent = test_chat_session(None);
+        parent.cwd = parent_root
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        parent.workspace_slug = Some(workspace.slug.clone());
+        parent.permission_mode = Some("acceptEdits".into());
+        parent.owner = Some("roots-fixture-person".into());
+        graph.create_chat_session(&parent).await.unwrap();
+        // Both members are offered after the parent's empty extra-directory grant was frozen.
+        for (name, alias) in [("kept", &kept_alias), ("removed", &removed_alias)] {
+            let mut project = crate::test_helpers::test_project_named(name);
+            project.root_path = alias.to_string_lossy().into_owned();
+            graph.create_project(&project).await.unwrap();
+            graph
+                .add_project_to_workspace(workspace.id, project.id)
+                .await
+                .unwrap();
+        }
+        let offered = manager
+            .resolve_add_dirs(&parent.cwd, None, Some(&workspace.slug), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            offered.renamed.len(),
+            2,
+            "both aliases reach resolution before the clamp"
+        );
+
+        let mut request = agent_request("open a child");
+        request.cwd = parent.cwd.clone();
+        request.spawned_by = Some(crate::chat::envelope::conversation_spawned_by(parent.id));
+        // The MCP/Agent callers apply this envelope before the common manager opening.
+        crate::chat::envelope::resolve_envelope(
+            graph.as_ref(),
+            &manager,
+            &parent.id.to_string(),
+            None,
+            manager.max_live_children(),
+        )
+        .await
+        .unwrap()
+        .apply(&mut request, "default")
+        .unwrap();
+        let response = manager.create_session(&request).await.unwrap();
+        let effective = kept.canonicalize().unwrap();
+        let root_notices: Vec<_> = response
+            .notices
+            .iter()
+            .filter(|notice| notice.contains("directory its file tools can reach"))
+            .collect();
+        assert_eq!(
+            root_notices.len(),
+            1,
+            "only the final grant may be announced: {:?}",
+            response.notices
+        );
+        assert!(root_notices[0].contains(kept_alias.to_string_lossy().as_ref()));
+        assert!(response
+            .notices
+            .iter()
+            .all(|notice| !notice.contains(removed_alias.to_string_lossy().as_ref())));
+        let node = graph
+            .get_chat_session(Uuid::parse_str(&response.session_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            node.workspace_slug.as_deref(),
+            Some(workspace.slug.as_str()),
+            "the workspace branch is really inherited"
+        );
+        assert_eq!(
+            node.add_dirs.unwrap_or_default(),
+            vec![effective.to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            fake.state
+                .opened_specs
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .extra_dirs,
+            vec![effective]
+        );
+        manager.close_session(&response.session_id).await.unwrap();
     }
 
     #[tokio::test]
