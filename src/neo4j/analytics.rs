@@ -708,10 +708,15 @@ impl Neo4jClient {
 
     /// Detect circular dependencies between files (import cycles).
     pub async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>> {
+        // The start node is BOUND to the project before the variable-length expansion. It
+        // used to be a bare `(f:File)` with the project filter as an `EXISTS` predicate, so
+        // Neo4j enumerated `(f)-[:IMPORTS*2..5]->(f)` over every File in the database before
+        // filtering — the cost is Θ(V·Δ⁴) and Δ is the largest out-degree (#1365). The
+        // anchor is the idiom the rest of this file already uses (`get_project_import_edges`).
         let q = query(
             r#"
-            MATCH path = (f:File)-[:IMPORTS*2..5]->(f)
-            WHERE EXISTS { MATCH (p:Project {id: $pid})-[:CONTAINS]->(f) }
+            MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
+            MATCH path = (f)-[:IMPORTS*2..5]->(f)
             WITH nodes(path) AS cycle_nodes
             WITH [n IN cycle_nodes | n.path] AS cycle
             WITH cycle, cycle[0] AS canonical
