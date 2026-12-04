@@ -1426,11 +1426,11 @@ impl HostAuthError {
     }
 }
 
-/// The token of the host's `gh` login, read once per attach so a native session's `git`/`gh`
-/// authenticate exactly like the host does (decision 2238b1e4). `HOME=<home> gh auth token` is the
-/// only pointer that works on macOS: the token lives in the Keychain, resolved through the real
-/// home, so `GH_CONFIG_DIR` alone answers 401. The child gets a clean environment (a stray
-/// `GH_TOKEN`/`GH_CONFIG_DIR` of the server must not decide how the host's login is read).
+/// The default host `gh` login, read once per native attach (decision 2238b1e4). The helper
+/// receives the host HOME; the shell does not. This preserves the existing default-host mirror,
+/// not all host authentication contexts: explicit XDG/GH_CONFIG_DIR, Enterprise host selection
+/// and account choice need a separately authorized routing seam. The child gets a clean
+/// environment (a stray `GH_TOKEN`/`GH_CONFIG_DIR` of the server must not choose its login).
 ///
 /// Best-effort: failure leaves the session without `GH_TOKEN` with a typed diagnostic
 /// cause, never the command output or credential. Discovery uses the operator's PATH and SDK

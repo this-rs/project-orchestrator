@@ -70,3 +70,33 @@ smoke test is separate, non-destructive and requires the appropriate approval. E
 result records harness/provider/model/version and configuration. Unknown cells are not
 conformant cells. The final gate also verifies the backend pin and distributed binary;
 a source-only correction does not establish parity in the user's installation.
+
+## Native gh mirror diagnostics (wave 2)
+
+The native attachment keeps the existing explicit default-host mirror. The helper is selected
+from absolute operator/SDK search directories and runs with a clean environment, the host HOME,
+non-interactive stdin and a five-second timeout. The final shell retains its private HOME. No
+new environment grant, host, account or remote SSH forwarding is introduced by this change.
+
+Failures are value-free `HostAuthError` variants, retained on `Attachment` and as stable codes
+in `SessionSpec.extensions["host_context_diagnostics"]`:
+
+| Code | Meaning |
+|---|---|
+| `host_gh_not_found` | No runnable helper in the searched absolute directories |
+| `host_gh_launch_failed` | The selected helper could not start |
+| `host_gh_login_unavailable` | The helper exited unsuccessfully; this is not proof of logout |
+| `host_gh_timeout` | The helper did not finish in time |
+| `host_gh_invalid_output` | Output is not a single usable credential |
+| `host_gh_empty_token` | Successful helper returned no credential |
+
+Only codes are retained with the launch; helper output and internal paths never enter the
+errors. These launch extensions are **not yet a user-visible UI diagnostic**. Failed mirroring
+does not fail the whole session, and no empty credential is injected. Explicit credentials in
+`nexus-tools` environment policies are also omitted from `Debug`; names remain available.
+
+This does **not** close HOST-AUTH: XDG Git configuration precedence, `~` in included Git configs,
+explicit GH_CONFIG_DIR/account/Enterprise routing, Codex/ACP-owned shell context and the actual
+shipped binary still need separate implementation/verification. Do not equate an isolated
+HOME's missing login with a missing host login, and do not send an Enterprise credential as a
+generic `GH_TOKEN`. Synthetic helper tests do not attest a real authenticated connection.
