@@ -1027,12 +1027,31 @@ pub async fn send_journal(
 
 /// The stored default stays first and is kept even when the endpoint does not
 /// list it (some gateways answer with a partial list); duplicates collapse.
+#[cfg(test)]
 fn merge_listed_models(mut listed: Vec<String>, default: Option<&str>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     listed.retain(|m| seen.insert(m.clone()));
     if let Some(d) = default {
         listed.retain(|m| m != d);
         listed.insert(0, d.to_string());
+    }
+    listed
+}
+
+/// Reorder without rebuilding entries: rebuilding from ids loses modalities and provenance.
+fn merge_model_catalog(
+    mut listed: Vec<nexus_claude::agent::ModelInfo>,
+    default: Option<&str>,
+) -> Vec<nexus_claude::agent::ModelInfo> {
+    let mut seen = std::collections::HashSet::new();
+    listed.retain(|model| seen.insert(model.id.clone()));
+    if let Some(default) = default {
+        let model = listed
+            .iter()
+            .position(|model| model.id == default)
+            .map(|index| listed.remove(index))
+            .unwrap_or_else(|| nexus_claude::agent::ModelInfo::new(default));
+        listed.insert(0, model);
     }
     listed
 }
@@ -1078,7 +1097,7 @@ async fn instance_models(state: &OrchestratorState, id: &str) -> Result<Value, A
     // default with an empty picker, so no session could ever name a model.
     // A refusal or an unreachable endpoint falls back to the stored default; the
     // chat shows its own state card for the failure when a session is opened.
-    let listed = match crate::chat::provider::native_factory::list_models(
+    let listed = match crate::chat::provider::native_factory::list_model_info(
         &record,
         Some(state.vault.clone()),
     )
@@ -1093,11 +1112,11 @@ async fn instance_models(state: &OrchestratorState, id: &str) -> Result<Value, A
     if listed.is_empty() {
         return Ok(json!(stored));
     }
-    let ids = merge_listed_models(listed, record.default_model.as_deref());
-    Ok(json!(ids
-        .iter()
-        .map(|m| json!({ "id": m }))
-        .collect::<Vec<_>>()))
+    // A real Codex catalogue may have deliberately removed an unsupported configured default.
+    let default = record.default_model.as_deref().filter(|default| {
+        record.kind != "codex" || listed.iter().any(|model| model.id == *default)
+    });
+    Ok(json!(merge_model_catalog(listed, default)))
 }
 
 // ============================================================================
@@ -2388,5 +2407,34 @@ mod tests {
         assert_eq!(report["limits"][3]["credential"], "vault:nvidia-nim");
         assert!(report["limits"][0]["used"].is_null());
         assert!(!report.to_string().contains("sk-"));
+    }
+}
+
+#[cfg(test)]
+mod parity_model_catalog_tests {
+    use super::merge_model_catalog;
+    use nexus_claude::agent::{ContextWindow, ContextWindowSource, ModelInfo};
+
+    #[test]
+    fn catalog_reordering_preserves_optional_model_facts() {
+        let mut model = ModelInfo::new("vision");
+        model.supports_images = Some(true);
+        model.input_modalities = Some(vec!["text".into(), "image".into()]);
+        model.context_window = Some(ContextWindow {
+            value: 128_000,
+            source: ContextWindowSource::Catalog,
+        });
+        let original = model.clone();
+        let models = merge_model_catalog(vec![ModelInfo::new("text"), model], Some("vision"));
+        assert_eq!(models[0], original);
+        assert_eq!(models[1].id, "text");
+    }
+
+    #[test]
+    fn an_unlisted_configured_default_does_not_invent_vision_or_context() {
+        let models = merge_model_catalog(vec![ModelInfo::new("listed")], Some("configured"));
+        assert_eq!(models[0].id, "configured");
+        assert_eq!(models[0].supports_images, None);
+        assert_eq!(models[0].context_window, None);
     }
 }

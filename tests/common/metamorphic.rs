@@ -195,6 +195,7 @@ fn facts(provider: &str, model: &str) -> ModelFacts {
         // `candidates::apply` would make every context say `no_candidate` and
         // the whole measurement would be vacuously green.
         supports_images: true,
+        images_source: nexus_claude::agent::ImageSupportSource::Configured,
         context_window: Some(128_000),
         window_unknown: None,
         price: Some(ModelPrice {

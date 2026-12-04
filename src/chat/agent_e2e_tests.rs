@@ -3081,6 +3081,7 @@ mod turn_routing {
                     model: (*m).to_owned(),
                     supports_tools: true,
                     supports_images: true,
+                    images_source: nexus_claude::agent::ImageSupportSource::Configured,
                     context_window: Some(200_000),
                     window_unknown: None,
                     price: None,
@@ -5145,6 +5146,7 @@ mod provider_switch {
                     .into(),
                     supports_tools: true,
                     supports_images: false,
+                    images_source: nexus_claude::agent::ImageSupportSource::Configured,
                     context_window: Some(32_000),
                     window_unknown: None,
                     price: None,
@@ -16683,6 +16685,7 @@ mod file_scope_lift {
             embedded_obscura: false,
             deny_paths: vec![ssh.clone()],
             host_home: None,
+            process_path: None,
         };
         let consents = nt::GraphConsents(Arc::new(crate::neo4j::mock::MockGraphStore::new()));
         let policy =

@@ -102,10 +102,19 @@ pub fn builtin_obscura_engine() -> SearchProviderRecord {
 /// `"obscura": true`. A build without the feature, an older one without the flag, one that fails or does not
 /// answer in 5 s, or one that prints something else: no. The answer is kept per path and file
 /// modification time, so a replaced executable is asked again.
-pub async fn embeds_obscura(program: &Path) -> bool {
+#[derive(Clone, Copy, Default, Deserialize)]
+struct ToolBinaryCapabilities {
+    #[serde(default)]
+    obscura: bool,
+    #[serde(default)]
+    shell_env_inherit: bool,
+}
+
+async fn tool_binary_capabilities(program: &Path) -> ToolBinaryCapabilities {
     use std::sync::Mutex;
     use std::time::SystemTime;
-    static SEEN: Mutex<BTreeMap<PathBuf, (Option<SystemTime>, bool)>> = Mutex::new(BTreeMap::new());
+    type Cached = (Option<SystemTime>, ToolBinaryCapabilities);
+    static SEEN: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
     let modified = std::fs::metadata(program).and_then(|m| m.modified()).ok();
     if let Some((at, answer)) = SEEN
         .lock()
@@ -127,17 +136,43 @@ pub async fn embeds_obscura(program: &Path) -> bool {
     let answer =
         match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
             Ok(Ok(output)) if output.status.success() => {
-                serde_json::from_slice::<Value>(&output.stdout)
-                    .ok()
-                    .and_then(|caps| caps.get("obscura").and_then(Value::as_bool))
-                    .unwrap_or(false)
+                serde_json::from_slice(&output.stdout).unwrap_or_default()
             }
-            _ => false,
+            _ => ToolBinaryCapabilities::default(),
         };
     SEEN.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(program.to_path_buf(), (modified, answer));
     answer
+}
+
+pub async fn embeds_obscura(program: &Path) -> bool {
+    tool_binary_capabilities(program).await.obscura
+}
+
+/// The second shell filter is independently enforced, including for configured older binaries.
+pub async fn supports_shell_env_inherit(program: &Path) -> bool {
+    tool_binary_capabilities(program).await.shell_env_inherit
+}
+
+/// Only names authorized at BOTH boundaries can reach the final shell. No values are read here.
+#[cfg(unix)]
+fn inherited_shell_tooling_names() -> Vec<&'static str> {
+    let mut names: Vec<_> = crate::chat::manager::CHILD_ENV_TOOLING
+        .iter()
+        .chain(nexus_claude::transport::spawn::BASE_ENV_ALLOWLIST.iter())
+        .copied()
+        .filter(|name| nexus_tools::shell::INHERITABLE_TOOLING_ENV.contains(name))
+        .filter(|name| !crate::chat::manager::SERVER_ONLY_SECRETS.contains(name))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+#[cfg(not(unix))]
+fn inherited_shell_tooling_names() -> Vec<&'static str> {
+    Vec::new()
 }
 
 /// Why a tool call or a launch is refused. `code` is stable; no message carries a URL beyond its
@@ -1220,6 +1255,8 @@ pub struct NexusToolsConfig {
     /// for the commit identity and the `gh auth git-credential` helper, `GH_TOKEN` for the
     /// token — while the shell keeps its own HOME. `None`: no mirroring (tests, unknown home).
     pub host_home: Option<PathBuf>,
+    /// Operator-configured executable context, shared by tools and the host login helper.
+    pub process_path: Option<String>,
 }
 
 /// The `nexus-tools` tools a session's policy gives it (the profile signed into its token).
@@ -1355,30 +1392,80 @@ pub fn session_temp_dir(session_id: &str) -> Option<PathBuf> {
 /// home, so `GH_CONFIG_DIR` alone answers 401. The child gets a clean environment (a stray
 /// `GH_TOKEN`/`GH_CONFIG_DIR` of the server must not decide how the host's login is read).
 ///
-/// Best-effort: no `gh` on the PATH, not logged in, a timeout of 5 s, or an empty answer → `None`,
-/// and the session simply has no `GH_TOKEN`. The value is never logged.
-async fn host_gh_token(home: &Path) -> Option<String> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut command = tokio::process::Command::new("gh");
+/// Best-effort: failure leaves the session without `GH_TOKEN` and emits a stable diagnostic
+/// code, never the command output or credential. Discovery uses the operator's PATH and SDK
+/// standard directories rather than only the service's bare PATH.
+async fn host_gh_token(home: &Path, configured_path: Option<&str>) -> Option<String> {
+    let path = configured_path
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+    // Use the same discovery as the SDK, but never execute a relative helper from the project.
+    let program = nexus_claude::transport::spawn::search_dirs(&path)
+        .into_iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(if cfg!(windows) { "gh.exe" } else { "gh" }))
+        .find(|candidate| super::native_factory::runnable_nexus_tools(candidate).is_some());
+    let Some(program) = program else {
+        tracing::warn!(
+            code = "host_gh_not_found",
+            "host gh authentication unavailable: executable not found"
+        );
+        return None;
+    };
+    let mut command = tokio::process::Command::new(program);
     command
         .args(["auth", "token"])
         .env_clear()
-        .env("PATH", path)
+        .env(
+            "PATH",
+            nexus_claude::transport::spawn::augmented_path(&path),
+        )
         .env("HOME", home)
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    let output =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
+            Ok(Ok(output)) if output.status.success() => output,
+            Ok(Ok(_)) => {
+                tracing::warn!(
+                    code = "host_gh_login_unavailable",
+                    "host gh login unavailable"
+                );
+                return None;
+            }
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    code = "host_gh_launch_failed",
+                    "host gh helper could not start"
+                );
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(code = "host_gh_timeout", "host gh helper timed out");
+                return None;
+            }
+        };
+    let token = match String::from_utf8(output.stdout) {
+        Ok(token) => token.trim().to_owned(),
+        Err(_) => {
+            tracing::warn!(
+                code = "host_gh_invalid_output",
+                "host gh helper returned invalid credential data"
+            );
+            return None;
+        }
+    };
+    if token.is_empty() {
+        tracing::warn!(
+            code = "host_gh_empty_token",
+            "host gh login returned no credential"
+        );
         return None;
     }
-    let token = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (!token.is_empty()).then_some(token)
+    Some(token)
 }
 
 /// Whether a session's file scope is lifted (`nexus-tools --unscoped`): its policy is in trust
@@ -1722,6 +1809,19 @@ pub async fn attach(
         attachment.temp_dir = Some(tmp);
     }
     env.extend(secrets);
+    // A name grant does not transport values; the MCP launcher still enforces its own policy.
+    let shell_names = inherited_shell_tooling_names();
+    if !shell_names.is_empty() {
+        if supports_shell_env_inherit(&config.program).await {
+            env.insert("NEXUS_TOOLS_ENV_INHERIT".to_owned(), shell_names.join(","));
+        } else {
+            tracing::warn!(session_id = input.session_id, code = "host_shell_context_not_supported",
+                "installed nexus-tools cannot forward authorized shell context; update the tools binary");
+        }
+    }
+    if let Some(path) = &config.process_path {
+        env.insert("PATH".to_owned(), path.clone());
+    }
     // The host's git/gh credential context (decision 2238b1e4): the sandboxed `git`/`gh` of a
     // native session then authenticate exactly like the host does, while the shell keeps its own
     // HOME. `GIT_CONFIG_GLOBAL` gives the commit identity and the `gh auth git-credential` helper;
@@ -1736,7 +1836,7 @@ pub async fn attach(
                 gitconfig.display().to_string(),
             );
         }
-        if let Some(token) = host_gh_token(home).await {
+        if let Some(token) = host_gh_token(home, config.process_path.as_deref()).await {
             env.insert("NEXUS_TOOLS_GH_TOKEN".to_owned(), token);
         }
     }
@@ -1870,6 +1970,7 @@ mod tests {
             embedded_obscura: false,
             deny_paths: vec![PathBuf::from("/home/me/.ssh")],
             host_home: None,
+            process_path: None,
         }
     }
 
@@ -1910,6 +2011,84 @@ mod tests {
 
     /// A known host home makes the session's `git` read the host's config (decision 2238b1e4):
     /// identity and the `gh auth git-credential` helper, without moving the shell into the home.
+    #[cfg(unix)]
+    #[test]
+    fn final_shell_names_are_the_intersection_of_existing_host_permissions() {
+        let names = inherited_shell_tooling_names();
+        assert!(names.contains(&"SSH_AUTH_SOCK"));
+        assert!(names.contains(&"HTTPS_PROXY"));
+        assert!(names.contains(&"SSL_CERT_FILE"));
+        for forbidden in [
+            "HOME",
+            "GH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "PO_VAULT_TOKEN",
+            "BASH_ENV",
+        ] {
+            assert!(!names.contains(&forbidden));
+        }
+        assert_eq!(
+            names.len(),
+            names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        );
+    }
+
+    #[cfg(unix)]
+    fn executable_script(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_tools_binary_that_advertises_the_second_filter_receives_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = ToolPolicy::default();
+        let consents = GraphConsents(Arc::new(MockGraphStore::new()));
+        for (index, advertised) in [false, true].into_iter().enumerate() {
+            let program = dir.path().join(format!("tools-{index}"));
+            executable_script(
+                &program,
+                &format!("#!/bin/sh\nprintf '%s\\n' '{{\"shell_env_inherit\":{advertised}}}'\n"),
+            );
+            let cfg = NexusToolsConfig {
+                program,
+                process_path: Some("/operator/bin:/usr/bin".into()),
+                ..config()
+            };
+            let a = attach(&cfg, &consents, None, input("shell-grant", &policy, None)).await;
+            let env = stdio(&a, NEXUS_TOOLS_SERVER).2;
+            assert_eq!(env.contains_key("NEXUS_TOOLS_ENV_INHERIT"), advertised);
+            assert_eq!(
+                env.get("PATH").map(String::as_str),
+                Some("/operator/bin:/usr/bin")
+            );
+            if advertised {
+                let names: Vec<_> = env["NEXUS_TOOLS_ENV_INHERIT"].split(',').collect();
+                assert!(names.contains(&"SSH_AUTH_SOCK"));
+                assert!(!names.contains(&"GH_TOKEN"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_gh_uses_the_operator_path_without_printing_or_inheriting_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        executable_script(&gh, "#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] || exit 7\n[ -z \"${GH_TOKEN+x}\" ] || exit 8\nprintf '%s' test-only-host-login\n");
+        let value = host_gh_token(dir.path(), dir.path().to_str()).await;
+        assert!(value.as_deref() == Some("test-only-host-login"));
+        executable_script(&gh, "#!/bin/sh\nexit 1\n");
+        assert!(host_gh_token(dir.path(), dir.path().to_str())
+            .await
+            .is_none());
+    }
+
     #[tokio::test]
     async fn a_known_host_home_points_the_session_git_at_the_host_config() {
         let home = tempfile::tempdir().unwrap();
@@ -1918,8 +2097,17 @@ mod tests {
         let graph = Arc::new(MockGraphStore::new());
         let consents = GraphConsents(graph.clone());
         let policy = ask();
+        #[cfg(unix)]
+        let process_path = {
+            // Never consult the machine's real login helper in this configuration test.
+            executable_script(&home.path().join("gh"), "#!/bin/sh\nexit 1\n");
+            Some(home.path().display().to_string())
+        };
+        #[cfg(not(unix))]
+        let process_path = None;
         let cfg = NexusToolsConfig {
             host_home: Some(home.path().to_path_buf()),
+            process_path,
             ..config()
         };
         let a = attach(&cfg, &consents, None, input("git-home", &policy, None)).await;
@@ -3786,6 +3974,7 @@ mod tests {
             embedded_obscura: false,
             deny_paths: Vec::new(),
             host_home: None,
+            process_path: None,
         };
         // Detected, not authorised.
         let a = attach(

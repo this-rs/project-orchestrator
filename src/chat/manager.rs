@@ -18471,6 +18471,7 @@ impl ChatManager {
                             deny_paths: nt::host_deny_paths(self.config_yaml_path.as_deref()),
                             // The native shell's git/gh mirror the host's credentials (decision 2238b1e4).
                             host_home: self.host_home.clone(),
+                            process_path: self.env_config.read().await.process_path.clone(),
                         },
                         &nt::GraphConsents(self.graph.clone()),
                         self.vault.as_deref(),
@@ -18568,15 +18569,13 @@ impl ChatManager {
         // (`/usr/bin:/bin:/usr/sbin:/sbin`) when the server runs as a service: `cargo`, `npm`...
         // were not found (ISO5, measured on session 36d623c8). The secrets below stay
         // Claude Code's.
-        if kind == nexus_claude::agent::ProviderKind::Native && remote_cwd.is_none() {
+        // The operator's PATH applies to every local harness, not only native/Claude.
+        if remote_cwd.is_none() {
             if let Some(path) = self.env_config.read().await.process_path.clone() {
                 spec.env.set.insert("PATH".to_string(), path);
             }
         }
         if kind == nexus_claude::agent::ProviderKind::ClaudeCode && remote_cwd.is_none() {
-            if let Some(path) = self.env_config.read().await.process_path.clone() {
-                spec.env.set.insert("PATH".to_string(), path);
-            }
             if let Some(token) = vault_token {
                 spec.env.set.insert("PO_VAULT_TOKEN".to_string(), token);
                 // No loopback URL in native desktop mode: there is no listener to reach.
@@ -19319,6 +19318,9 @@ impl ChatManager {
         let hook_fallback = self
             .hook_fallback_for(session_id, provider_id, kind, session.capabilities())
             .await;
+        if hook_fallback.is_some() {
+            host_missing.push("hooks_fallback".to_string());
+        }
         let handle = self
             .agent_runtime
             .adopt_admitting(
@@ -24110,9 +24112,8 @@ mod tests {
         assert!(claude.extension("native").is_none(), "{claude:?}");
     }
 
-    /// M2: a local Claude Code on the agent engine gets in its own environment what the
-    /// historical engine gives its CLI (`build_options`): the operator's PATH, and what
-    /// `orchestrator secret get` needs in its shell. Not a remote one, not another provider.
+    /// M2 / HOST-TOOLCHAIN: every local harness gets the operator's PATH; only local
+    /// Claude Code receives its vault helper context. A remote machine gets neither.
     #[tokio::test]
     async fn a_local_claude_code_on_the_agent_engine_gets_the_shell_environment_of_the_historical_engine(
     ) {
@@ -24173,18 +24174,22 @@ mod tests {
         assert!(env_of(ProviderKind::ClaudeCode, Some("~/w"))
             .await
             .is_empty());
-        // A local native session gets the PATH (its shell, nexus-tools, inherits it: under
-        // launchd the server's own is /usr/bin:/bin:/usr/sbin:/sbin, ISO5), and nothing else.
-        let native = env_of(ProviderKind::Native, None).await;
-        assert_eq!(
-            native.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["PATH"],
-            "{native:?}"
-        );
-        assert_eq!(
-            native.get("PATH").map(String::as_str),
-            Some("/opt/tools/bin:/usr/bin:/bin")
-        );
+        // The same configured PATH reaches every other local harness, without the
+        // Claude-only credential context. This was previously missing for Codex and ACP.
+        for kind in [ProviderKind::Native, ProviderKind::Codex, ProviderKind::Acp] {
+            let env = env_of(kind, None).await;
+            assert_eq!(
+                env.keys().map(String::as_str).collect::<Vec<_>>(),
+                vec!["PATH"],
+                "{kind:?}: {:?}",
+                env.keys()
+            );
+            assert_eq!(
+                env.get("PATH").map(String::as_str),
+                Some("/opt/tools/bin:/usr/bin:/bin"),
+                "{kind:?}"
+            );
+        }
         assert!(env_of(ProviderKind::Native, Some("~/w")).await.is_empty());
     }
 
@@ -43380,6 +43385,7 @@ mod image_turn_services_tests {
                     model: model.into(),
                     supports_tools: true,
                     supports_images: model == "vision",
+                    images_source: nexus_claude::agent::ImageSupportSource::Configured,
                     context_window: Some(1_000_000),
                     window_unknown: None,
                     price: None,

@@ -1221,6 +1221,7 @@ mod tests {
             model: model.into(),
             supports_tools: true,
             supports_images: false,
+            images_source: nexus_claude::agent::ImageSupportSource::Configured,
             context_window: Some(100_000),
             window_unknown: None,
             price,
