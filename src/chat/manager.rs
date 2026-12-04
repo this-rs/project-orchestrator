@@ -469,6 +469,16 @@ pub(crate) struct SessionNotActive(pub String);
 /// An active chat session with a live Claude CLI subprocess
 /// What proved a session dead, kept so the proof can be re-checked just before acting:
 /// the child process's pid, or the very agent handle that was observed dead.
+/// Whether the child that was observed dead is still the one carrying the session: the SAME
+/// pid, and still gone.
+///
+/// `observed` is the pid captured at observation time; `current` is what the session carries
+/// now (a resume replaces it). Separated from the store so the rule is tested without building
+/// an `ActiveSession` (#1364).
+fn the_same_dead_child(observed: Option<u32>, current: Option<u32>) -> bool {
+    observed == current && process_alive(observed) == Some(false)
+}
+
 enum DeadProof {
     Child(Option<u32>),
     Handle(std::sync::Arc<crate::chat::agent_runtime::AgentSessionHandle>),
@@ -20342,8 +20352,7 @@ impl ChatManager {
         match proof {
             DeadProof::Child(pid) => {
                 let sessions = self.active_sessions.read().await;
-                sessions.get(id).map(|s| s.child_pid) == Some(*pid)
-                    && process_alive(*pid) == Some(false)
+                the_same_dead_child(*pid, sessions.get(id).and_then(|s| s.child_pid))
             }
             DeadProof::Handle(observed) => {
                 let current = self
@@ -32422,44 +32431,22 @@ mod tests {
     /// watchdog fermait ce qui portait l'identifiant au moment d'agir : une reprise — la
     /// façon ordinaire de ramener une session — avait remis un processus vivant dessous, et
     /// le chien de garde le tuait.
-    #[tokio::test]
-    async fn the_watchdog_leaves_a_session_revived_under_its_own_id_alone() {
-        let (manager, _graph, _fake) = agent_manager();
-        let sid = manager
-            .create_session(&agent_request("go"))
-            .await
-            .unwrap()
-            .session_id;
-
-        // Le constat : cette session porte un processus qui n'existe plus.
-        let dead_pid = Some(4_194_304);
-        {
-            let mut sessions = manager.active_sessions.write().await;
-            sessions
-                .get_mut(&sid)
-                .expect("the session is live")
-                .child_pid = dead_pid;
-        }
-        let proof = DeadProof::Child(dead_pid);
+    #[test]
+    fn a_revived_session_is_not_the_dead_child_that_was_observed() {
+        // A pid that no process carries.
+        let gone = Some(4_194_304);
         assert!(
-            manager.still_the_dead_one(&sid, &proof).await,
-            "the very process that was observed dead is still the one there"
+            the_same_dead_child(gone, gone),
+            "the very process that was observed gone is still the one there"
         );
-
-        // Entre le constat et l'acte, une reprise a donné à la session un AUTRE processus.
-        {
-            let mut sessions = manager.active_sessions.write().await;
-            sessions
-                .get_mut(&sid)
-                .expect("the session is live")
-                .child_pid = Some(std::process::id());
-        }
         assert!(
-            !manager.still_the_dead_one(&sid, &proof).await,
-            "the session now carries another process: the observation is stale, leave it alone"
+            !the_same_dead_child(gone, Some(std::process::id())),
+            "another process now carries the session: the observation is stale, leave it alone"
         );
-
-        manager.close_session(&sid).await.unwrap();
+        assert!(
+            !the_same_dead_child(Some(std::process::id()), Some(std::process::id())),
+            "an alive pid is not a dead one"
+        );
     }
 
     /// ZOMBIE-CLI-suite: after the provider of a parent's CHILD session dies, the same
