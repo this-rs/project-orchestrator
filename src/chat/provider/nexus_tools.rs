@@ -100,8 +100,8 @@ pub fn builtin_obscura_engine() -> SearchProviderRecord {
 
 /// Whether the `nexus-tools` at `program` embeds Obscura: its `--capabilities` line says
 /// `"obscura": true`. A build without the feature, an older one without the flag, one that fails or does not
-/// answer in 5 s, or one that prints something else: no. The answer is kept per path and file
-/// modification time, so a replaced executable is asked again.
+/// answer in 5 s, or one that prints something else: not confirmed. Only valid JSON responses
+/// are kept per path and file modification time; failed probes are retried on the next call.
 #[derive(Clone, Copy, Default, Deserialize)]
 struct ToolBinaryCapabilities {
     #[serde(default)]
@@ -136,14 +136,20 @@ async fn tool_binary_capabilities(program: &Path) -> ToolBinaryCapabilities {
     let answer =
         match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
             Ok(Ok(output)) if output.status.success() => {
-                serde_json::from_slice(&output.stdout).unwrap_or_default()
+                serde_json::from_slice::<ToolBinaryCapabilities>(&output.stdout).ok()
             }
-            _ => ToolBinaryCapabilities::default(),
+            _ => None,
         };
-    SEEN.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(program.to_path_buf(), (modified, answer));
-    answer
+    // A transient launch/timeout/protocol failure is not a lasting negative capability.
+    // Valid old responses with missing fields still default to false and remain cached.
+    if let Some(answer) = answer {
+        SEEN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(program.to_path_buf(), (modified, answer));
+        answer
+    } else {
+        ToolBinaryCapabilities::default()
+    }
 }
 
 pub async fn embeds_obscura(program: &Path) -> bool {
@@ -1815,8 +1821,8 @@ pub async fn attach(
         if supports_shell_env_inherit(&config.program).await {
             env.insert("NEXUS_TOOLS_ENV_INHERIT".to_owned(), shell_names.join(","));
         } else {
-            tracing::warn!(session_id = input.session_id, code = "host_shell_context_not_supported",
-                "installed nexus-tools cannot forward authorized shell context; update the tools binary");
+            tracing::warn!(session_id = input.session_id, code = "host_shell_context_unconfirmed",
+                "nexus-tools did not confirm authorized shell context forwarding; check binary compatibility and probe health");
         }
     }
     if let Some(path) = &config.process_path {
@@ -3950,6 +3956,37 @@ mod tests {
         assert!(!embeds_obscura(&without).await);
         assert!(!embeds_obscura(&older).await);
         assert!(!embeds_obscura(&dir.path().join("missing")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_capability_failures_are_retried_without_replacing_the_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, failure) in [
+            ("exit", "exit 2"),
+            ("json", "printf 'invalid json'; exit 0"),
+        ] {
+            let program = dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\nprintf x >> \"$0.calls\"\nif [ ! -f \"$0.failed\" ]; then\n  : > \"$0.failed\"\n  {failure}\nfi\nprintf '%s\\n' '{{\"obscura\":true,\"shell_env_inherit\":true}}'\n"
+            );
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let modified = std::fs::metadata(&program).unwrap().modified().unwrap();
+            assert!(!supports_shell_env_inherit(&program).await, "{name}");
+            assert!(supports_shell_env_inherit(&program).await, "{name}");
+            assert!(embeds_obscura(&program).await, "{name}");
+            assert_eq!(
+                std::fs::metadata(&program).unwrap().modified().unwrap(),
+                modified
+            );
+            // Valid facts are still cached; only the failed probe is retried.
+            assert_eq!(
+                std::fs::read(program.with_extension("calls")).unwrap(),
+                b"xx"
+            );
+        }
     }
 
     // ---- (5) the browser -----------------------------------------------------------------
