@@ -1990,4 +1990,120 @@ mod tests {
         assert_eq!(fixture.preview_call_count(), 0);
         fixture.assert_read_only(before).await;
     }
+
+    #[tokio::test]
+    async fn a_human_http_preview_settles_ticks_and_uses_the_warm_auto_image_fallback() {
+        use crate::chat::manager::preview_read_only_tests::{
+            caps, entry, record, CachedProvider, Fixture,
+        };
+        use nexus_claude::agent::ProviderKind;
+        let fixture = Fixture::new(
+            vec![record("p"), record("q")],
+            vec![
+                CachedProvider::new(
+                    "p",
+                    ProviderKind::Native,
+                    &[("text", caps(false, true)), ("vision", caps(true, false))],
+                ),
+                CachedProvider::new("q", ProviderKind::Codex, &[("text", caps(true, false))]),
+            ],
+        )
+        .await;
+        let person = Uuid::new_v4();
+        crate::chat::provider::cognitive::auto_models::store(
+            fixture.graph.as_ref(),
+            &person.to_string(),
+            &[entry("p", "text")],
+        )
+        .await
+        .unwrap();
+        let before = fixture.baseline().await;
+        let app = create_router(
+            state_with(
+                Some(fixture.manager.clone()),
+                crate::test_helpers::test_auth_config(),
+            )
+            .await,
+        );
+        let bearer = person_bearer(person);
+        let (status, unbounded) = call(
+            &app,
+            req(
+                &bearer,
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({
+                    "provider_id":"p", "model":"text", "routing_mode":"full"
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{unbounded}");
+        assert_eq!(
+            unbounded["images"]["value"], true,
+            "the listed blind P must fall back to warm Q"
+        );
+        assert_eq!(unbounded["images"]["cause"], "pool_has_it");
+        assert_eq!(
+            unbounded["images"]["via"],
+            json!([{"provider":"q", "model":"text"}])
+        );
+        let (status, empty) = call(
+            &app,
+            req(
+                &bearer,
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({
+                    "provider_id":"p", "model":"text", "routing_mode":"full", "routing_pool":[]
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty, unbounded, "[] settles to no conversation pool");
+        for (provider, model, pool, cause, value) in [
+            (
+                "p",
+                "text",
+                vec![entry("p", "vision")],
+                "model_has_it",
+                true,
+            ),
+            ("q", "text", vec![entry("p", "text")], "not_routed", false),
+            (
+                "q",
+                "text",
+                vec![entry(" p ", " text "), entry("p", "text")],
+                "not_routed",
+                false,
+            ),
+            (
+                "p",
+                "text",
+                vec![entry("q", "text"), entry(" q ", " text ")],
+                "model_has_it",
+                true,
+            ),
+        ] {
+            let (status, got) = call(
+                &app,
+                req(
+                    &bearer,
+                    "POST",
+                    "/api/chat/effective-capabilities/preview",
+                    Some(json!({
+                        "provider_id":provider, "model":model, "routing_mode":"full",
+                        "routing_pool":pool
+                    })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            assert_eq!(got["images"]["cause"], cause, "{got}");
+            assert_eq!(got["images"]["value"], value, "{got}");
+        }
+        assert_eq!(fixture.preview_call_count(), 6);
+        fixture.assert_read_only(before).await;
+    }
 }

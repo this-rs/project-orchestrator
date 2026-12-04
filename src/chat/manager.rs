@@ -4662,6 +4662,25 @@ impl ChatManager {
             .preview_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         use super::types::EffectiveCapabilities;
+        // Read the draft's ticks exactly as an opening does (create_session_relayed_at):
+        // empty is no pool, one settled pair names BOTH provider and model and is strict.
+        // The resolved pilot is not necessarily imposed; only the request's explicit flags
+        // seed those fields, until settled_routing itself supplies a singleton's pair.
+        let requested = ChatRequest {
+            provider: provider_imposed.then_some(provider_id.clone()),
+            model: explicit_model.then_some(model.clone()),
+            routing_mode,
+            routing_pool,
+            ..Default::default()
+        };
+        let settled = requested.settled_routing();
+        let request = settled.as_ref().unwrap_or(&requested);
+        let provider_id = request.provider.clone().unwrap_or(provider_id);
+        let model = request.model.clone().unwrap_or(model);
+        let explicit_model = request.model.is_some();
+        let provider_imposed = request.provider.is_some();
+        let routing_mode = request.routing_mode;
+        let routing_pool = request.routing_pool.clone();
         let (decider, _) = self.turn_routing.configured()?;
         let choice = self
             .resolve_router_choice(

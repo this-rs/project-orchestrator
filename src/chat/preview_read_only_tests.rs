@@ -708,3 +708,236 @@ async fn an_explicit_closed_pool_does_not_inherit_unrelated_cold_provider_holes(
     assert_eq!(got.images.unavailable_reasons, vec!["no_images"]);
     f.assert_read_only(before).await;
 }
+
+#[tokio::test]
+async fn a_warm_image_alternative_is_reached_when_the_persons_list_cannot_read_images() {
+    let f = Fixture::new(
+        vec![record("p"), record("q")],
+        vec![
+            CachedProvider::new("p", ProviderKind::Native, &[("text", caps(false, true))]),
+            CachedProvider::new("q", ProviderKind::Codex, &[("text", caps(true, false))]),
+        ],
+    )
+    .await;
+    auto_models::store(f.graph.as_ref(), "person-preview", &[entry("p", "text")])
+        .await
+        .unwrap();
+    let before = f.baseline().await;
+    let cached = f.manager.routing_pool_read_only(None, None).await;
+    assert!(
+        cached.missing_providers.is_empty(),
+        "a cold hole must not mask fallback"
+    );
+    let got = f
+        .manager
+        .preview_effective_capabilities(
+            None,
+            "p".into(),
+            "text".into(),
+            false,
+            false,
+            Some(ConversationRoutingMode::Full),
+            None,
+            Some("person-preview".into()),
+            None,
+        )
+        .await
+        .expect("a configured preview must answer");
+    assert!(got.images.value, "{got:?}");
+    assert_eq!(got.images.cause, EffectiveCause::PoolHasIt);
+    assert_eq!(got.images.via, vec![entry("q", "text")]);
+    f.assert_read_only(before).await;
+}
+
+#[tokio::test]
+async fn preview_settles_empty_singleton_and_duplicate_ticks_like_an_opening() {
+    let f = Fixture::new(
+        vec![record("p"), record("q")],
+        vec![
+            CachedProvider::new(
+                "p",
+                ProviderKind::Native,
+                &[("text", caps(false, true)), ("vision", caps(true, false))],
+            ),
+            CachedProvider::new("q", ProviderKind::Codex, &[("text", caps(true, false))]),
+        ],
+    )
+    .await;
+    let before = f.baseline().await;
+    let unbounded = f
+        .preview("p", "text", ConversationRoutingMode::Full, None)
+        .await;
+    assert_eq!(unbounded.images.cause, EffectiveCause::PoolHasIt);
+    assert_eq!(unbounded.images.via, vec![entry("q", "text")]);
+    let empty = f
+        .preview("p", "text", ConversationRoutingMode::Full, Some(vec![]))
+        .await;
+    assert_eq!(
+        empty.images, unbounded.images,
+        "[] is the same opening choice as None"
+    );
+    for (provider, model, pool, expected, value) in [
+        // A singleton replaces the pilot pair, not just its allowed-model list. The request
+        // named BOTH halves after settlement (manager opening flags derive from is_some).
+        (
+            "p",
+            "text",
+            vec![entry("p", "vision")],
+            EffectiveCause::ModelHasIt,
+            true,
+        ),
+        (
+            "q",
+            "text",
+            vec![entry("p", "text")],
+            EffectiveCause::NotRouted,
+            false,
+        ),
+        // Deduplication/trim can itself produce the strict singleton.
+        (
+            "q",
+            "text",
+            vec![entry(" p ", " text "), entry("p", "text")],
+            EffectiveCause::NotRouted,
+            false,
+        ),
+        (
+            "p",
+            "text",
+            vec![entry("q", "text"), entry(" q ", " text ")],
+            EffectiveCause::ModelHasIt,
+            true,
+        ),
+    ] {
+        let got = f
+            .preview(provider, model, ConversationRoutingMode::Full, Some(pool))
+            .await;
+        assert_eq!(got.images.cause, expected, "{got:?}");
+        assert_eq!(got.images.value, value, "{got:?}");
+        assert!(
+            got.images.via.is_empty(),
+            "a settled singleton is a snapshot, not a route"
+        );
+    }
+    let unique = f
+        .preview(
+            "p",
+            "text",
+            ConversationRoutingMode::Mixed,
+            Some(vec![entry("p", "text"), entry("q", "text")]),
+        )
+        .await;
+    let duplicated = f
+        .preview(
+            "p",
+            "text",
+            ConversationRoutingMode::Mixed,
+            Some(vec![
+                entry("p", "text"),
+                entry(" q ", " text "),
+                entry("q", "text"),
+            ]),
+        )
+        .await;
+    assert_eq!(unique.images.cause, EffectiveCause::PoolHasIt);
+    assert_eq!(duplicated.images, unique.images);
+    f.assert_read_only(before).await;
+}
+
+/// No socket, credential resolver or CLI exists behind this concrete native prober.
+/// If a regression reaches it, every attempted endpoint operation is counted and refused.
+#[derive(Default)]
+struct ForbiddenProbeEndpoint {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl nexus_claude::model::ModelEndpoint for ForbiddenProbeEndpoint {
+    fn id(&self) -> &str {
+        "p"
+    }
+    async fn health(&self) -> ProviderHealth {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        ProviderHealth::ok(None)
+    }
+    async fn models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::unsupported("preview_must_not_list_models"))
+    }
+    async fn complete(
+        &self,
+        _: nexus_claude::model::CompletionRequest,
+    ) -> Result<nexus_claude::model::CompletionStream, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::unsupported("preview_must_not_complete"))
+    }
+    async fn probe(&self, _: &str) -> Result<nexus_claude::model::EndpointProbe, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ProviderError::unsupported("preview_must_not_probe"))
+    }
+    async fn probe_images(&self, _: &str) -> Option<(bool, ImageSupportSource)> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_extraction_never_reserves_even_with_a_warm_native_prober_and_all_scope() {
+    use crate::chat::provider::cognitive::decider::ProbeScope;
+    use nexus_claude::providers::native::{NativeConfig, NativeProvider};
+    let mut unprobed = caps(false, true);
+    unprobed.tools = false;
+    let f = Fixture::new(
+        vec![record("p")],
+        vec![CachedProvider::new(
+            "p",
+            ProviderKind::Native,
+            &[("text", unprobed)],
+        )],
+    )
+    .await;
+    let endpoint = Arc::new(ForbiddenProbeEndpoint::default());
+    let native = Arc::new(NativeProvider::new(
+        NativeConfig::new("p"),
+        endpoint.clone(),
+    ));
+    f.manager
+        .native_probers
+        .write()
+        .await
+        .insert("p".into(), native.clone());
+    f.manager
+        .cognitive_routing()
+        .unwrap()
+        .health
+        .put("p", true, Instant::now());
+    let before = f.baseline().await;
+    // Public preview also uses ProbeScope::None. Exercise the SAME extractor with All
+    // to prove its read_only guard independently: deleting !read_only must reserve/probe.
+    let cached = f
+        .manager
+        .routing_pool_scoped(None, &ProbeScope::All, true, None)
+        .await;
+    assert!(cached.facts.iter().any(|facts| facts.provider_id == "p"
+        && facts.healthy == Some(true)
+        && !facts.supports_tools));
+    let got = f
+        .preview("p", "text", ConversationRoutingMode::Full, None)
+        .await;
+    assert_eq!(got.images.cause, EffectiveCause::PoolUnavailable);
+    assert!(got
+        .images
+        .unavailable_reasons
+        .iter()
+        .any(|reason| reason == "no_tools"));
+    assert_eq!(endpoint.calls.load(Ordering::SeqCst), 0);
+    f.assert_no_calls();
+    // The usual fixture expects no prober. Check identity/cardinality before removing
+    // only this test's setup, so a preview insertion/replacement cannot be hidden.
+    let mut probers = f.manager.native_probers.write().await;
+    assert_eq!(probers.len(), 1);
+    assert!(Arc::ptr_eq(probers.get("p").unwrap(), &native));
+    probers.remove("p");
+    drop(probers);
+    f.assert_read_only(before).await;
+}
