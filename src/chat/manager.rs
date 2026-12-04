@@ -20313,6 +20313,14 @@ impl ChatManager {
                 dead.push((handle.session_id.clone(), DeadProof::Handle(handle)));
             }
         }
+        self.close_these_dead_sessions(dead).await
+    }
+
+    /// Closes the sessions whose death proof still holds at the moment of acting, and only
+    /// those. Separated from the collection above so the "stale proof" branch is TESTED —
+    /// it is the whole point of #1364, and reaching it through the collector would need a
+    /// resume to happen at exactly the right instant.
+    async fn close_these_dead_sessions(&self, dead: Vec<(String, DeadProof)>) -> Vec<String> {
         let mut closed = Vec::new();
         for (id, proof) in dead {
             if !self.still_the_dead_one(&id, &proof).await {
@@ -32425,6 +32433,25 @@ mod tests {
             "the session keeps its slot"
         );
         manager.close_session(&sid).await.ok();
+    }
+
+    /// Un constat périmé ne ferme RIEN : c'est le cœur de #1364. Le cas est atteint ici
+    /// directement — par la boucle extraite — parce que le provoquer par le collecteur
+    /// demanderait qu'une reprise tombe à l'instant exact.
+    #[tokio::test]
+    async fn a_stale_death_proof_closes_nothing() {
+        let (manager, _graph, _fake) = agent_manager();
+        // A pid no process carries, for a session that does not carry it either.
+        let closed = manager
+            .close_these_dead_sessions(vec![(
+                "une-session-disparue".to_string(),
+                DeadProof::Child(Some(4_194_304)),
+            )])
+            .await;
+        assert!(
+            closed.is_empty(),
+            "a stale proof must close nothing, got {closed:?}"
+        );
     }
 
     /// La preuve de mort est RE-VÉRIFIÉE juste avant la fermeture (#1364). Sans cela, le
