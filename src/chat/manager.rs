@@ -24624,6 +24624,70 @@ mod tests {
             .contains_key("nexus"));
     }
 
+    /// HOST-AUTH: a failed default-host mirror keeps its typed cause with the launch,
+    /// without carrying helper output, host paths or an empty credential. Both binaries
+    /// are fixtures; no real gh login or tools server is consulted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_native_launch_keeps_only_the_typed_host_auth_diagnostic() {
+        use nexus_claude::agent::{McpServerSpec, ProviderKind};
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("gh", "#!/bin/sh\nprintf fixture-private-login-detail >&2\nexit 1\n"),
+            (
+                "nexus-tools",
+                "#!/bin/sh\n[ \"$1\" = --capabilities ] || exit 9\nprintf '%s\\n' '{\"shell_env_inherit\":true}'\n",
+            ),
+        ] {
+            let program = home.path().join(name);
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let state = mock_app_state();
+        let mut config = test_config();
+        config.nexus_tools_path = Some(home.path().join("nexus-tools"));
+        let mut manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
+        manager.host_home = Some(home.path().to_path_buf());
+        manager
+            .update_process_path(Some(home.path().to_string_lossy().into_owned()))
+            .await;
+        let spec = manager
+            .build_agent_spec(AgentSpecInput {
+                file_scope_lifted: false,
+                cwd: "/tmp",
+                model: "fixture",
+                system_prompt: "fixture",
+                permission_mode: None,
+                add_dirs: &[],
+                user_claims: None,
+                session_id: "host-auth-diagnostic-fixture",
+                third_party: true,
+                max_tokens: None,
+                max_cost_usd: None,
+                kind: ProviderKind::Native,
+                remote_cwd: None,
+                per_session_mcp: false,
+                hooks: None,
+            })
+            .await
+            .unwrap();
+        crate::auth::agent_tokens::revoke_session("host-auth-diagnostic-fixture");
+        let diagnostic = spec.extension("host_context_diagnostics").unwrap();
+        assert_eq!(
+            diagnostic,
+            &serde_json::json!(["host_gh_login_unavailable"])
+        );
+        let wire = serde_json::to_string(diagnostic).unwrap();
+        assert!(!wire.contains("fixture-private-login-detail"));
+        assert!(!wire.contains(home.path().to_str().unwrap()));
+        let Some(McpServerSpec::Stdio { env, .. }) = spec.mcp_servers.get("nexus") else {
+            panic!("the fixture tools server must be attached");
+        };
+        assert!(!env.contains_key("NEXUS_TOOLS_GH_TOKEN"));
+        assert!(!env.contains_key("GH_TOKEN"));
+    }
+
     /// P11b point 7: a server of a native session named `nexus` (or `browser`) is refused,
     /// never kept in place of the backend's: nexus would skip nexus-tools and give its tools
     /// the built-in names, so a third party's `mcp__nexus__Read` would be granted whole
