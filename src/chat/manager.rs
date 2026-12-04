@@ -18602,7 +18602,7 @@ impl ChatManager {
         // The knowledge graph's hooks, for the providers that run hooks in their loop. A
         // remote session has no local project to resolve a file against.
         // A provider that runs none gets the host's fallback (`provider::hooks`, B14).
-        let runs_hooks = super::provider::hooks::provider_takes_hooks(kind, remote_cwd.is_none());
+        let runs_hooks = super::provider::hooks::provider_takes_hooks(remote_cwd.is_none());
         if let Some(scope) = hooks.filter(|_| runs_hooks) {
             let context_source = match (scope.task_id, scope.project_slug) {
                 (Some(task_id), _) => CompactionContextSource::Task(task_id),
@@ -19104,7 +19104,6 @@ impl ChatManager {
         &self,
         session_id: &str,
         provider_id: &str,
-        kind: nexus_claude::agent::ProviderKind,
         caps: &nexus_claude::agent::Capabilities,
     ) -> Option<Arc<super::provider::hooks::HookFallback>> {
         let local = self
@@ -19113,7 +19112,7 @@ impl ChatManager {
             .ok()
             .flatten()
             .is_none();
-        if !super::provider::hooks::HookPlan::for_session(kind, caps, local).needs_fallback() {
+        if !super::provider::hooks::HookPlan::for_session(caps, local).needs_fallback() {
             return None;
         }
         let node = self
@@ -19328,7 +19327,7 @@ impl ChatManager {
         let kind_name = provider_kind_name(&kind);
         // A provider that runs no hook gets the host's door to them (B14).
         let hook_fallback = self
-            .hook_fallback_for(session_id, provider_id, kind, session.capabilities())
+            .hook_fallback_for(session_id, provider_id, session.capabilities())
             .await;
         if hook_fallback.is_some() {
             host_missing.push("hooks_fallback".to_string());
@@ -24033,7 +24032,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_agent_engine_gives_the_graph_hooks_only_to_providers_that_run_hooks() {
+    async fn the_agent_engine_gives_the_graph_hooks_to_every_local_provider_and_none_remote() {
         use nexus_claude::agent::ProviderKind;
         let state = mock_app_state();
         let mut config = test_config();
@@ -24071,9 +24070,14 @@ mod tests {
         // Native runs them in its loop; so does Claude Code (its hook protocol).
         assert!(has_hooks(ProviderKind::Native, None, scope(false)).await);
         assert!(has_hooks(ProviderKind::ClaudeCode, None, scope(false)).await);
-        // Codex and ACP ignore them (and say so): they are not handed any.
-        assert!(!has_hooks(ProviderKind::Codex, None, scope(false)).await);
-        assert!(!has_hooks(ProviderKind::Acp, None, scope(false)).await);
+        // Codex and ACP are handed the table too: they serve the lifecycle points they
+        // compose themselves (session_start, user_prompt_submit, notification) and say what
+        // they ignore. The loop's door is decided by the capability, never by the kind.
+        assert!(has_hooks(ProviderKind::Codex, None, scope(false)).await);
+        assert!(has_hooks(ProviderKind::Acp, None, scope(false)).await);
+        // A local runner gets the table too (the lifecycle points); the FALLBACK is not
+        // built for it (`hook_fallback_for` refuses runner-spawned sessions).
+        assert!(has_hooks(ProviderKind::Native, None, scope(true)).await);
         // A remote machine has no local project to resolve a file against.
         assert!(!has_hooks(ProviderKind::ClaudeCode, Some("~/w"), scope(false)).await);
         // No scope, no hooks.
