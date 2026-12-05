@@ -66,11 +66,11 @@ relative resolution and env-shebang instance health failed at their causal asser
 completed fake turn; the missing configured-name witness passed. This is a measured counterproof,
 not a claim that the correction is green. The four tests are unchanged in the positive candidate.
 
-**This source-only integration is incomplete and uncompiled:** it uses the SDK9d `health_context`
-API while the backend manifest and lock intentionally still pin96e. The parent must update the SDK
-pin and lock together after source review, then bind new fakes/source hashes and measure the four
-cases green plus preview/snapshot regressions before treating the candidate as buildable or shipped.
-No test, Clippy, CI, binary distribution or total parity is attested by this source preparation.
+All four Nexus dependency entries and `Cargo.lock` now pin the same public SDK revision
+`9d49723a37fa3526d15b16b0cbdfd4862475c903`, which provides `health_context`. The lock changes only
+the two Nexus source URLs; existing package versions, checksums and dependency edges are retained.
+The four isolated cases and preview/snapshot regressions must still pass with same-revision fakes.
+This source pin alone does not attest compilation, Clippy, CI, binary distribution or total parity.
 
 The configure→clear-to-None→open→health→switch/resume cycle, external host-PATH changes and actual
 remote/authenticated tooling remain separate proof obligations. Health/session synthetic helpers
