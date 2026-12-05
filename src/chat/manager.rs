@@ -8196,6 +8196,7 @@ impl ChatManager {
                             // The historical engine does everything: nothing is missing.
                             engine: Some("legacy".to_string()),
                             degraded_features: Some(Vec::new()),
+                            host_context_diagnostics: Vec::new(),
                         }]
                     }
                     "compact_boundary" => {
@@ -19293,6 +19294,11 @@ impl ChatManager {
         // The project's files are on this machine unless the instance is remote.
         let project_dir =
             (!super::provider::resolver::is_remote_instance(provider_id)).then(|| spec.cwd.clone());
+        // Capture ONLY our value-free launch causes before the provider receives
+        // ownership of the spec; no provider event or extension is trusted later.
+        let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
+            spec.extension("host_context_diagnostics"),
+        );
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         // Bounded below the HTTP request timeout: a provider that does not open in
         // time is a typed `timeout` the person can read, not a bare 408.
@@ -19351,6 +19357,7 @@ impl ChatManager {
             1,
             tool_policy,
             host_missing,
+            host_context_diagnostics,
             !per_session_mcp || without_mcp,
             project_dir,
             lasting,
@@ -19606,6 +19613,7 @@ impl ChatManager {
         first_seq: i64,
         tool_policy: serde_json::Value,
         mut host_missing: Vec<String>,
+        host_context_diagnostics: Vec<super::types::HostContextDiagnostic>,
         without_mcp: bool,
         project_dir: Option<std::path::PathBuf>,
         lasting: Option<super::lasting_rules::LastingScope>,
@@ -19698,6 +19706,7 @@ impl ChatManager {
                     ),
                 ),
                 host_missing,
+                host_context_diagnostics,
                 self.session_grants_for(
                     session_id,
                     project_dir.as_deref(),
@@ -20335,6 +20344,11 @@ impl ChatManager {
         {
             host_missing.push(super::agent_runtime::PO_TOOLS_FEATURE.to_string());
         }
+        // Capture ONLY our value-free launch causes before the provider receives
+        // ownership of the spec; no provider event or extension is trusted later.
+        let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
+            spec.extension("host_context_diagnostics"),
+        );
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         let opened = open_dropping_refused_mcp(provider.kind(), spec, |spec| {
             let provider = Arc::clone(&provider);
@@ -20393,6 +20407,7 @@ impl ChatManager {
             latest + 1,
             tool_policy,
             host_missing,
+            host_context_diagnostics,
             !per_session_mcp || without_mcp,
             project_dir,
             lasting,

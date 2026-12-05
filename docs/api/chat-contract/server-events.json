@@ -1240,6 +1240,9 @@
             "subagents"
           ],
           "engine": "agent",
+          "host_context_diagnostics": [
+            "host_gh_login_unavailable"
+          ],
           "mcp_servers": [
             {
               "name": "project-orchestrator",
@@ -1287,6 +1290,10 @@
         "engine": {
           "required": false,
           "type": "string"
+        },
+        "host_context_diagnostics": {
+          "required": false,
+          "type": "array"
         },
         "mcp_servers": {
           "required": false,
