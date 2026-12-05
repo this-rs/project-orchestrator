@@ -7981,9 +7981,14 @@ impl ChatManager {
         // Inject custom PATH and CLI path from runtime-mutable env config
         {
             let env = self.env_config.read().await;
-            if let Some(ref path) = env.process_path {
-                builder = builder.env("PATH", path);
-                tracing::debug!("Injecting custom PATH into Claude subprocess");
+            // Keep this manager's setting authoritative, including a direct constructor
+            // config that was never published globally. Clearing it restores the same
+            // boot fallback as the agent snapshots, not another manager's recorded PATH.
+            if let Some(path) =
+                super::process_env::path_with_boot_fallback(env.process_path.clone())
+            {
+                builder = builder.env("PATH", &path);
+                tracing::debug!("Injecting configured or boot PATH into Claude subprocess");
             }
             if let Some(ref cli) = env.claude_cli_path {
                 builder = builder.cli_path(cli);

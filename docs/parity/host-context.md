@@ -72,6 +72,25 @@ the two Nexus source URLs; existing package versions, checksums and dependency e
 The four isolated cases and preview/snapshot regressions must still pass with same-revision fakes.
 This source pin alone does not attest compilation, Clippy, CI, binary distribution or total parity.
 
+### Clearing a configured PATH does not erase the boot alternative
+
+The shared selection rule is a nonblank configured value, then a nonblank
+`CHAT_PROCESS_PATH`, then `None` (inherit the service PATH). Blank means absent; winning
+bytes are not trimmed, split or resolved. Legacy options start from that manager's own
+runtime setting, not another manager's global snapshot. Explicit snapshots made with
+`from_process_path(None)` remain `None`; generation and cache publication are unchanged.
+
+The isolated `1432ea4e9` baseline actually reproduced the clear-only discrepancy: both
+builders selected configured B before clearing; afterwards legacy selected service S
+while the agent selected boot C. The service-only control passed. These helpers were
+only located, never executed, and no provider/account/SSH connection was opened.
+The candidate now shares the selector across legacy and agent capture, but its positive
+execution and regressions are not yet attested by this source change.
+
+This does not make `update_process_path` cancellation-safe or make runtime settings and
+YAML a transaction. Those double-publication/persistence questions are tracked separately;
+no lock order, remote launch, CLI spelling or cwd policy is changed here.
+
 The configure→clear-to-None→open→health→switch/resume cycle, external host-PATH changes and actual
 remote/authenticated tooling remain separate proof obligations. Health/session synthetic helpers
 do not attest a real gh/SSH account, remote transport or the installed application's executable.

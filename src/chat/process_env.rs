@@ -24,6 +24,26 @@ use std::sync::RwLock;
 /// the chat configuration applies: the configured value wins).
 pub const OPERATOR_PATH_ENV: &str = "CHAT_PROCESS_PATH";
 
+/// Selects an explicit nonblank setting, then a nonblank boot-time alternative.
+/// The winning bytes are preserved: relative entries and empty PATH components
+/// keep their meaning. The fallback is not read when the explicit setting wins.
+fn select_path(
+    configured: Option<String>,
+    boot_path: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| boot_path().filter(|value| !value.trim().is_empty()))
+}
+
+/// The effective PATH of a local setting: configured, then the boot environment,
+/// then `None` (inherit the service PATH). This never reads the global setting.
+/// A legacy manager keeps its own explicit configuration authoritative; snapshot
+/// callers supply the recorded value they already read with its generation.
+pub(crate) fn path_with_boot_fallback(configured: Option<String>) -> Option<String> {
+    select_path(configured, || std::env::var(OPERATOR_PATH_ENV).ok())
+}
+
 static OPERATOR_PATH: RwLock<Option<String>> = RwLock::new(None);
 
 /// Bumped once per ACTUAL change of [`OPERATOR_PATH`]. It tells a construction that
@@ -97,9 +117,7 @@ impl LaunchSnapshot {
         };
         // The env fallback is applied after the guard: it is static for the life of the
         // process (a boot-time alternative to the stored value), so it cannot split the pair.
-        let process_path = stored
-            .or_else(|| std::env::var(OPERATOR_PATH_ENV).ok())
-            .filter(|value| !value.trim().is_empty());
+        let process_path = path_with_boot_fallback(stored);
         Self {
             process_path,
             generation,
@@ -136,10 +154,7 @@ pub(crate) fn with_launch_snapshot<R>(f: impl FnOnce(&LaunchSnapshot) -> R) -> R
     // The generation is read under the same guard the writer bumps it under, so the pair is
     // one reading.
     let generation = operator_path_generation();
-    let process_path = (*guard)
-        .clone()
-        .or_else(|| std::env::var(OPERATOR_PATH_ENV).ok())
-        .filter(|value| !value.trim().is_empty());
+    let process_path = path_with_boot_fallback((*guard).clone());
     let snapshot = LaunchSnapshot {
         process_path,
         generation,
@@ -153,12 +168,12 @@ pub(crate) fn with_launch_snapshot<R>(f: impl FnOnce(&LaunchSnapshot) -> R) -> R
 ///
 /// `None` means "the server's own", whatever it inherited: nothing is invented.
 pub fn operator_path() -> Option<String> {
-    OPERATOR_PATH
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| std::env::var(OPERATOR_PATH_ENV).ok())
-        .filter(|value| !value.trim().is_empty())
+    path_with_boot_fallback(
+        OPERATOR_PATH
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    )
 }
 
 /// Serialises every test that MUTATES the process-wide recorded PATH, across modules: a
@@ -170,6 +185,45 @@ pub(crate) static OPERATOR_PATH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pure priority table: no environment or process-wide setting is mutated.
+    #[test]
+    fn configured_path_then_boot_fallback_preserves_nonblank_bytes() {
+        let cases = [
+            (Some("/configured"), Some("/boot"), Some("/configured")),
+            (Some("/configured"), None, Some("/configured")),
+            (Some("/configured"), Some("  "), Some("/configured")),
+            (None, Some("/boot"), Some("/boot")),
+            (Some(""), Some("/boot"), Some("/boot")),
+            (Some(" \t\n"), Some("/boot"), Some("/boot")),
+            (None, None, None),
+            (Some(""), None, None),
+            (Some("  "), None, None),
+            (None, Some(""), None),
+            (None, Some(" \t"), None),
+            (Some(""), Some(" \t"), None),
+            (
+                Some(" relative::/bin "),
+                Some("/boot"),
+                Some(" relative::/bin "),
+            ),
+            (None, Some(" boot::/bin "), Some(" boot::/bin ")),
+        ];
+        for (configured, boot, expected) in cases {
+            assert_eq!(
+                select_path(configured.map(str::to_owned), || boot.map(str::to_owned)).as_deref(),
+                expected,
+                "configured={configured:?}, boot={boot:?}"
+            );
+        }
+        assert_eq!(
+            select_path(Some("/configured".into()), || {
+                panic!("a winning configured PATH must not read the boot fallback")
+            })
+            .as_deref(),
+            Some("/configured")
+        );
+    }
 
     /// One test for the whole static: it is process-wide, so two tests writing it could
     /// not run in parallel without racing each other.
