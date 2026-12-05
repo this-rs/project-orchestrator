@@ -2188,6 +2188,7 @@ mod tests {
             policy_mode,
             engine,
             degraded_features,
+            host_context_diagnostics,
         }] = init.as_slice()
         else {
             panic!("SessionStarted maps to one system_init: {init:?}");
@@ -2204,6 +2205,7 @@ mod tests {
         assert!(policy_mode.is_none());
         assert!(engine.is_none());
         assert!(degraded_features.is_none());
+        assert!(host_context_diagnostics.is_empty());
 
         let changed = AgentEvent::ModelChanged {
             model: "example-model-large".into(),

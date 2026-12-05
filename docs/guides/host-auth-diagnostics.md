@@ -64,6 +64,11 @@ on470 had five causal missing-wire assertions and three green controls. Positive
 acceptance requires all eight green on the exact candidate, not transfer of that
 historical result. New tests exercise the six-code allowlist, legacy serialization,
 unknown wire rejection and overriding a forged incoming code with backend facts.
+The mapper regression explicitly binds the diagnostic list in its exhaustive
+SystemInit pattern and expects it empty: the provider mapper does not originate
+backend host-auth facts. This test-only adaptation does not change the 339-line
+causal baseline, the runtime or its expectations. Source review is not a Rust
+compilation, a strict-Clippy result or positive execution evidence.
 Use the isolated parent-owned runner, closed HOME/XDG and SDK96e fake bundle;
 never start a second Rust slot or run an operator helper for this check.
 
