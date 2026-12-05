@@ -312,34 +312,6 @@ pub fn resolve_configured_cli(configured: &str) -> Option<std::path::PathBuf> {
     resolve_cli_in(configured, path_var)
 }
 
-/// Pins an explicitly configured CLI to the given launch PATH, including a bare name.
-/// Unlike the default-CLI search, this never falls back to another program or the SDK cache.
-/// A missing/non-executable name stays missing; callers must preserve that explicit refusal
-/// rather than turn `None` into the default Claude CLI.
-pub(crate) fn absolute_configured_cli_on_path(
-    configured: &str,
-    operator: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    let path_var = operator
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    resolve_cli_in(configured, path_var).and_then(|path| std::path::absolute(path).ok())
-}
-
-/// The Claude Code CLI as an ABSOLUTE path on the given operator PATH (the one a provider
-/// child carries), else nexus's own search. The built-in instance resolves it from the LAUNCH
-/// SNAPSHOT's `process_path` — not a fresh global read — at each opening, so `health` versions
-/// the SAME binary a session would run (HOST-TOOLCHAIN, review of 6e4c34720). Never widens the
-/// environment: only a path.
-pub(crate) fn absolute_claude_on_path(operator: Option<&str>) -> Option<std::path::PathBuf> {
-    let path_var = operator
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    resolve_cli_in("claude", path_var)
-        .map(|p| std::path::absolute(&p).unwrap_or(p))
-        .or_else(|| find_claude_cli().ok())
-}
-
 fn resolve_cli_in(
     configured: &str,
     path_var: Option<std::ffi::OsString>,
@@ -466,19 +438,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_explicit_cli_is_pinned_on_the_selected_path_without_default_fallback() {
+    fn an_explicit_lookup_never_falls_back_to_another_name() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("claude");
         std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = dir.path().to_str().unwrap();
+        assert_eq!(resolve_cli_in("claude", Some(path.into())), Some(cli));
         assert_eq!(
-            absolute_configured_cli_on_path("claude", Some(path)),
-            Some(cli)
-        );
-        assert_eq!(
-            absolute_configured_cli_on_path("po-toolchain-missing", Some(path)),
+            resolve_cli_in("po-toolchain-missing", Some(path.into())),
             None,
             "do not fall back to the available default claude"
         );
@@ -486,7 +455,7 @@ mod tests {
         std::fs::write(&blocked, "not executable").unwrap();
         std::fs::set_permissions(blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            absolute_configured_cli_on_path("po-toolchain-blocked", Some(path)),
+            resolve_cli_in("po-toolchain-blocked", Some(path.into())),
             None
         );
     }

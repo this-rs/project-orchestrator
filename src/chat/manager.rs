@@ -18546,7 +18546,7 @@ impl ChatManager {
     }
 
     /// The `PolicyMode` a session of `node`'s permission mode and access would open with
-    /// (the same derivation [`Self::build_agent_spec_with_access`] uses for `spec.policy.mode`),
+    /// (the same derivation [`Self::build_agent_spec_with_launch`] uses for `spec.policy.mode`),
     /// `None` when the mode cannot be parsed.
     async fn policy_mode_for(
         &self,
@@ -18769,15 +18769,17 @@ impl ChatManager {
             .await
     }
 
-    /// [`Self::build_agent_spec`] for a session of the given access: the read-only deny list
+    /// Test convenience wrapper for a session of the given access: the read-only deny list
     /// is part of the neutral policy, so it wins over every mode, `trust` included.
+    /// Production openings and resumes pass their explicit launch snapshot instead.
+    #[cfg(test)]
     pub(crate) async fn build_agent_spec_with_access(
         &self,
         i: AgentSpecInput<'_>,
         access: super::provider::policy::SessionAccess,
     ) -> Result<nexus_claude::agent::SessionSpec> {
-        // A boundary of its own (a test, a recovery caller with no opening context): capture
-        // the launch pair fresh. An OPENING/RESUME passes its captured snapshot to
+        // A test-only boundary with no opening context: capture the launch pair fresh.
+        // A production OPENING/RESUME passes its captured snapshot to
         // [`Self::build_agent_spec_with_launch`] instead, so the provider, the spec env, the
         // nexus-tools MCP env and the `gh` helper are ONE reading (HOST-TOOLCHAIN).
         self.build_agent_spec_with_launch(
@@ -18788,8 +18790,8 @@ impl ChatManager {
         .await
     }
 
-    /// [`Self::build_agent_spec_with_access`] from an explicit launch snapshot: EVERY PATH a
-    /// session derives — the spec env, the nexus-tools MCP env and the `gh` helper built by
+    /// The neutral `SessionSpec` from an explicit launch snapshot: EVERY PATH a session
+    /// derives — the spec env, the nexus-tools MCP env and the `gh` helper built by
     /// `nt::attach` — comes from the SAME snapshot, never a second read of the live setting.
     /// A post-construction rewrite of `spec.env` alone is not enough: `attach` has already
     /// copied the path into `MCP.env` and chosen its helper (review of 288d90033).
@@ -22757,7 +22759,6 @@ mod tests {
     async fn a_late_build_under_an_older_generation_never_replaces_the_current_provider() {
         use crate::chat::process_env::LaunchSnapshot;
         use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
-        use crate::neo4j::GraphStore;
         let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -22824,7 +22825,6 @@ mod tests {
     async fn a_build_suspended_before_publication_publishes_nothing_after_the_path_returns() {
         use crate::chat::process_env::LaunchSnapshot;
         use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
-        use crate::neo4j::GraphStore;
         use std::sync::Arc;
         let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
             .lock()
@@ -22931,7 +22931,6 @@ mod tests {
         use crate::chat::process_env::LaunchSnapshot;
         use crate::chat::provider::cognitive::decider::{CognitiveRouting, ProbeLog, ProbeMark};
         use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
-        use crate::neo4j::GraphStore;
         use std::sync::Arc;
         let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
             .lock()
@@ -25788,7 +25787,6 @@ mod tests {
     async fn the_builtin_claude_resolves_its_cli_from_the_launch_snapshot() {
         use crate::chat::agent_runtime::{BuiltinProviders, ProviderSource};
         use crate::chat::process_env::LaunchSnapshot;
-        use nexus_claude::agent::AgentProvider as _;
         use std::os::unix::fs::PermissionsExt;
         let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
             .lock()

@@ -4111,10 +4111,13 @@ mod toolchain_health_tests;
 /// configured with NOW. The nexus registry replaces this.
 pub struct BuiltinProviders {
     cli_path: ClaudeCliPath,
+    /// The service cwd captured once for INSTANCE health, never a future session cwd.
+    /// If capture failed, the explicit SDK health context remains incomplete and is refused.
+    health_cwd: Option<std::path::PathBuf>,
     /// The provider built for the path AND operator-PATH generation it was built with: rebuilt
     /// when either changes (the historical engine reads the path at every opening; so does
     /// this one, M2). The full snapshot also distinguishes explicit same-generation PATHs, so
-    /// `health()` and a session agree on the binary (HOST-TOOLCHAIN).
+    /// the provider carries one PATH policy; the health cwd can differ from a session cwd.
     claude: std::sync::Mutex<(
         Option<String>,
         crate::chat::process_env::LaunchSnapshot,
@@ -4132,41 +4135,37 @@ impl BuiltinProviders {
     pub fn following(cli_path: ClaudeCliPath) -> Self {
         let path = cli_path.read().unwrap_or_else(|e| e.into_inner()).clone();
         let launch = crate::chat::process_env::LaunchSnapshot::capture();
-        let claude = Self::claude_on(path.clone(), launch.process_path.as_deref());
+        let health_cwd = std::env::current_dir().ok();
+        let claude = Self::claude_on(
+            path.clone(),
+            launch.process_path.as_deref(),
+            health_cwd.as_deref(),
+        );
         Self {
             cli_path,
+            health_cwd,
             claude: std::sync::Mutex::new((path, launch, claude)),
         }
     }
 
-    fn claude_on(path: Option<String>, snapshot_path: Option<&str>) -> Arc<dyn AgentProvider> {
+    fn claude_on(
+        path: Option<String>,
+        snapshot_path: Option<&str>,
+        health_cwd: Option<&std::path::Path>,
+    ) -> Arc<dyn AgentProvider> {
         use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
+        use nexus_claude::transport::spawn::LaunchContext;
         let mut config = ClaudeCodeConfig::default();
-        // Absolute resolution from the LAUNCH SNAPSHOT, not a fresh global read: an
-        // unconfigured path is pinned to the CLI the snapshot's operator PATH names (exactly
-        // what the session would run), so `health()` versions THAT binary. The environment is
-        // never widened — only an absolute path is set.
-        config.cli_path = match path {
-            Some(path) => {
-                let explicit = std::path::PathBuf::from(&path);
-                // Explicit paths retain their existing cwd semantics. Only bare names need
-                // PATH resolution here; rebasing a relative path is a separate contract.
-                if path.contains('/') || path.contains(std::path::MAIN_SEPARATOR) {
-                    Some(explicit)
-                } else {
-                    Some(
-                        crate::chat::cli_version::absolute_configured_cli_on_path(
-                            &path,
-                            snapshot_path,
-                        )
-                        // A missing explicit name stays explicit: never switch to the
-                        // default CLI or SDK cache when a different program was selected.
-                        .unwrap_or(explicit),
-                    )
-                }
-            }
-            None => crate::chat::cli_version::absolute_claude_on_path(snapshot_path),
-        };
+        // Preserve the configured spelling. A bare/relative CLI is resolved by
+        // the SDK only after the actual SessionSpec cwd and PATH are known.
+        config.cli_path = path.map(std::path::PathBuf::from);
+        let context = LaunchContext::from_path(snapshot_path.map(Into::into));
+        config.health_context = Some(match health_cwd {
+            Some(cwd) => context.with_cwd(cwd),
+            // Fail closed at health(), without guessing another cwd or switching
+            // back to a host-PATH probe. Opening still has its own SessionSpec.
+            None => context,
+        });
         Arc::new(ClaudeCodeProvider::new(config))
     }
 }
@@ -4202,7 +4201,11 @@ impl ProviderSource for BuiltinProviders {
             *built = (
                 path.clone(),
                 launch.clone(),
-                Self::claude_on(path, launch.process_path.as_deref()),
+                Self::claude_on(
+                    path,
+                    launch.process_path.as_deref(),
+                    self.health_cwd.as_deref(),
+                ),
             );
         }
         Some(Arc::clone(&built.2))

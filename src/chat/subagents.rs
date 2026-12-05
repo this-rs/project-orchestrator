@@ -47,7 +47,7 @@
 //! owns the parent's slot, so a panic gives it back only after the detached close.
 //!
 //! Depth is held three times: the backend gives [`SubagentHooks`] only to a native session
-//! whose record has no `spawned_by` (`ChatManager::build_agent_spec_with_access`); a spawned
+//! whose record has no `spawned_by` (`ChatManager::build_agent_spec_with_launch`); a spawned
 //! native session is opened with `SessionSpec::lineage` at depth 1, so the harness itself
 //! refuses it the tool; and the envelope refuses a parent that has a parent. A child keeps its
 //! `spawned_by` when it moves to another provider (relay).

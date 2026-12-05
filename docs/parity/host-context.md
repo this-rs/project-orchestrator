@@ -38,6 +38,44 @@ with permission to disclose contents.
 Nexus executable discovery landed in `665528cb` (#166). Consume that revision rather than
 copying the old uncommitted PATH patch from a different checkout.
 
+## Claude Code instance health is not a future session launch (HOST-TOOLCHAIN)
+
+The built-in provider keeps `cli_path` exactly as configured: absent, bare, relative or absolute.
+It does not turn a relative executable into a service-cwd absolute path in the registry. The SDK
+resolves each opening against that session's actual `SessionSpec.cwd` and final PATH, including
+relative PATH entries. An explicitly missing configured name must not fall back to the default CLI.
+
+Instance health has no future `SessionSpec`. `BuiltinProviders` captures its service cwd once and
+passes an explicit SDK `health_context: LaunchContext` with only the instance PATH/cwd coordinate.
+The SDK's existing local resolver/preflight owns the probe; the backend adds no duplicate resolver,
+process-wide `set_current_dir`/environment mutation, session environment or MCP credentials. A
+failed cwd capture leaves an incomplete explicit context and health refuses it instead of guessing
+another coordinate or silently probing the host context. The health cwd is immutable for the life
+of that built-in source; making it configurable would require updating its cache identity.
+
+`LaunchSnapshot.process_path = None` remains the **policy** “use the server's own PATH”, not an empty
+PATH and not a byte-exact host PATH snapshot. `LaunchContext::from_path(None)` captures that host
+PATH at provider construction. An explicit PATH stays explicit. The existing full snapshot cache
+key, generation-bounded health cache and synchronous ABA publication guard remain in force.
+A healthy instance does not prove that every future session cwd resolves the same executable.
+
+### Integration status and remaining proof
+
+The frozen baseline `aa24499` actually ran the four isolated synthetic cases: configured/default
+relative resolution and env-shebang instance health failed at their causal assertions after a
+completed fake turn; the missing configured-name witness passed. This is a measured counterproof,
+not a claim that the correction is green. The four tests are unchanged in the positive candidate.
+
+**This source-only integration is incomplete and uncompiled:** it uses the SDK9d `health_context`
+API while the backend manifest and lock intentionally still pin96e. The parent must update the SDK
+pin and lock together after source review, then bind new fakes/source hashes and measure the four
+cases green plus preview/snapshot regressions before treating the candidate as buildable or shipped.
+No test, Clippy, CI, binary distribution or total parity is attested by this source preparation.
+
+The configure→clear-to-None→open→health→switch/resume cycle, external host-PATH changes and actual
+remote/authenticated tooling remain separate proof obligations. Health/session synthetic helpers
+do not attest a real gh/SSH account, remote transport or the installed application's executable.
+
 ## Initial harness matrix (before the remaining HOST tasks)
 
 | Harness | HOME | Final shell filter | Network / roots | SSH transport |
