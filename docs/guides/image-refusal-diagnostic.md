@@ -1,6 +1,6 @@
 # Image refusal diagnostic (G1 / IMAGES57ff)
 
-**Source candidate, not runtime-validated yet.** RFC `8ff94015-2195-47d8-9a5c-c2ad34bca6cd`, decision `4d89b1d1-025f-4c38-af32-138225b2aef2`, task `6fa2b683-6542-40e6-adf7-3b7213473be9`.
+**Scope: source contract.** Validation status comes from test/CI/PR evidence linked to the exact commit, not from this description. RFC `8ff94015-2195-47d8-9a5c-c2ad34bca6cd`, decision `4d89b1d1-025f-4c38-af32-138225b2aef2`, task `6fa2b683-6542-40e6-adf7-3b7213473be9`.
 
 ## Additive wire contract
 
@@ -38,11 +38,12 @@ and never authorizes an attachment or broadens a permission.
 The field defaults to `None` when old events are read and is absent when `None`
 is written. The same enriched event follows the existing live/persist/replay
 path. The full contract sample includes the object; the minimal sample remains
-byte-compatible. The source projection in `docs/api/chat-contract` must still
-be checked by the real Rust contract generator before publication; no generator
-or test has been executed for this candidate yet.
+byte-compatible. The source projection in `docs/api/chat-contract` must be
+checked by the real Rust contract generator before publication. Record that
+verdict against the exact tested commit in its validation evidence/CI/PR;
+the projection and its checksum alone are not runtime certification.
 
-## Required validation (not executed here)
+## Validation selections and evidence scope
 
 Use the isolated parent-owned backend runner, SDK96e fakes and the unchanged
 Cargo.lock. Do not run these commands against an operator account or start a
@@ -57,8 +58,9 @@ cargo test --locked --offline --lib chat::wire_contract:: -- --test-threads=1
 ```
 
 The manager's **unchanged** 11-test fixture previously produced seven causal
-missing-evidence assertions and four green controls on dd591. On this candidate
-all eleven are expected green, not yet measured. New unit tests check legacy
+missing-evidence assertions and four green controls on dd591. Positive acceptance
+requires all eleven green on the exact candidate commit, with its own validation
+proof; the historical baseline is not a transferred result. New unit tests check legacy
 round trips, all six origins (including positive evidence), capture-by-value,
 and refusal-cause scoping. Tests overlap in purpose; do not sum overlapping
 selections as unique provider capability measurements. Neither fake conformance
