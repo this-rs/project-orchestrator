@@ -4021,6 +4021,9 @@ struct ResolvedRouterChoice {
 pub(crate) struct CachedRoutingPool {
     facts: Vec<super::provider::cognitive::candidates::ModelFacts>,
     missing_providers: Vec<String>,
+    /// The one launch reading behind these facts, also used for model-switch metadata.
+    /// No reading exists for an early empty extraction (no router/store).
+    launch: Option<crate::chat::process_env::LaunchSnapshot>,
 }
 
 impl ChatManager {
@@ -4749,6 +4752,7 @@ impl ChatManager {
             .routing_pool_read_only(project_slug.as_deref(), Some(&models_of_interest))
             .await;
         let facts = cached.facts;
+        let launch = cached.launch;
         // A relevant pair missing from the read-only pool is a COLD provider: the pool is
         // INCOMPLETE, so "the pool lacks vision" is never a valid verdict (unknown, not "no").
         let incomplete = std::iter::once((provider_id.clone(), model.clone()))
@@ -4790,7 +4794,7 @@ impl ChatManager {
         // provider; the snapshot is the model's cached image fact.
         let snapshot = current.supports_images;
         let set_model_live = self
-            .cached_set_model_live(&provider_id, &model)
+            .cached_set_model_live_with_launch(&provider_id, &model, launch.as_ref()?)
             .await
             .unwrap_or(false);
         let pool: Arc<dyn super::agent_hooks::PoolSource> =
@@ -17678,7 +17682,7 @@ impl ChatManager {
                     let Some(record) = instances.iter().find(|i| i.id == id) else {
                         continue;
                     };
-                    self.cached_provider(record).await
+                    self.cached_provider(record, &launch).await
                 }
             } else {
                 self.provider_for_snapshot(&id, &launch).await.ok()
@@ -17708,7 +17712,12 @@ impl ChatManager {
                 .collect();
             let unknown: Vec<_> = providers
                 .iter()
-                .filter(|(id, _)| routing.health.get(id, health_generation, Instant::now()).is_none())
+                .filter(|(id, _)| {
+                    routing
+                        .health
+                        .get(id, health_generation, Instant::now())
+                        .is_none()
+                })
                 .map(|(id, provider)| {
                     let cache = !(vault_locked && vault_keyed.contains(id.as_str()));
                     async move {
@@ -17717,7 +17726,9 @@ impl ChatManager {
                             .status
                             != nexus_claude::agent::HealthStatus::Unavailable;
                         if cache {
-                            routing.health.put(id, health_generation, ok, Instant::now());
+                            routing
+                                .health
+                                .put(id, health_generation, ok, Instant::now());
                         }
                         (id.clone(), ok)
                     }
@@ -17730,7 +17741,10 @@ impl ChatManager {
         };
         let healthy_of = |id: &str| match measured.get(id) {
             Some(ok) => *ok,
-            None => routing.health.get(id, health_generation, Instant::now()).unwrap_or(false),
+            None => routing
+                .health
+                .get(id, health_generation, Instant::now())
+                .unwrap_or(false),
         };
         let mut catalogs: HashMap<String, Vec<nexus_claude::agent::ModelInfo>> = if read_only {
             HashMap::new()
@@ -17757,7 +17771,7 @@ impl ChatManager {
             // Read-only: an absent health is UNKNOWN (`None`), never an invented "unhealthy"
             // (`Some(false)`); the live route keeps probing.
             let healthy: Option<bool> = if read_only {
-                routing.health.get(&id, now)
+                routing.health.get(&id, health_generation, now)
             } else {
                 Some(healthy_of(&id))
             };
@@ -17914,6 +17928,7 @@ impl ChatManager {
         CachedRoutingPool {
             facts: pool,
             missing_providers,
+            launch: Some(launch),
         }
     }
 
@@ -18392,38 +18407,55 @@ impl ChatManager {
         Ok(provider)
     }
 
-    /// The provider already built and still valid against its record and the deferred tools,
-    /// WITHOUT building anything: a read-only cache lookup (`provider_for`'s read half). A
-    /// record not yet built, or whose record/deferred changed, is `None` (the read-only pool
+    /// The provider already built and still valid against its record, deferred tools and
+    /// launch PATH, WITHOUT building anything: a read-only cache lookup (`provider_for`'s read
+    /// half). A record not yet built, or whose record/deferred changed, is `None` (the read-only pool
     /// then declares nothing for it — an honest `Unknown`, never a cold build).
     async fn cached_provider(
         &self,
         record: &super::provider::settings::InstanceRecord,
+        launch: &crate::chat::process_env::LaunchSnapshot,
     ) -> Option<Arc<dyn nexus_claude::agent::AgentProvider>> {
-        if let Some(provider) = self.provider_source.get(&record.id) {
+        if let Some(provider) = self.provider_source.get_with(&record.id, launch) {
             return Some(provider);
         }
         let deferred = self.deferred_tools();
         let cache = self.native_cache.read().await;
-        let (cached, cached_deferred, provider) = cache.get(&record.id)?;
-        (*cached == *record && **cached_deferred == *deferred).then(|| Arc::clone(provider))
+        let (cached, cached_deferred, cached_launch, provider) = cache.get(&record.id)?;
+        (*cached == *record && **cached_deferred == *deferred && launch.same_path(cached_launch))
+            .then(|| Arc::clone(provider))
     }
 
     /// The real `set_model_live` of a model, read from the cached provider's capabilities — a
     /// live model switch is NOT the same thing as "has tools". `None` when the provider is not
     /// built yet (the caller then says `unknown`, never an invented `false`).
+    #[cfg(test)]
     async fn cached_set_model_live(&self, provider_id: &str, model: &str) -> Option<bool> {
+        self.cached_set_model_live_with_launch(
+            provider_id,
+            model,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+        .await
+    }
+
+    async fn cached_set_model_live_with_launch(
+        &self,
+        provider_id: &str,
+        model: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<bool> {
         if provider_id == super::provider::resolver::CLAUDE_CODE {
             return self
                 .provider_source
-                .get(provider_id)
+                .get_with(provider_id, launch)
                 .map(|provider| provider.capabilities(Some(model)).set_model_live);
         }
         let record = super::provider::store::instance(self.graph.as_ref(), provider_id)
             .await
             .ok()
             .flatten()?;
-        let provider = self.cached_provider(&record).await?;
+        let provider = self.cached_provider(&record, launch).await?;
         Some(provider.capabilities(Some(model)).set_model_live)
     }
 
