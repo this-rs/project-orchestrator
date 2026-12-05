@@ -1165,6 +1165,8 @@ pub struct ChatManager {
     pub(crate) native_cache: Arc<RwLock<HashMap<String, NativeCacheEntry>>>,
     /// The concrete native harness behind a cache entry, for capability probes.
     pub(crate) native_probers: Arc<RwLock<NativeProbers>>,
+    #[cfg(test)]
+    preview_effects: preview_read_only_tests::PreviewEffects,
     /// Nexus memory injector for conversation persistence
     pub(crate) context_injector: Option<Arc<ContextInjector>>,
     /// Memory config (for creating ConversationMemoryManagers)
@@ -3981,6 +3983,27 @@ fn publish_session_token(
     }
 }
 
+/// The routing choice of one opening, resolved the SAME way for a session being opened
+/// ([`ChatManager::register_turn_router`]) and for a read-only preview of a draft (RFC
+/// `ea6c6fac`): the mode/stage, the pin/pool narrowing, the person's Auto list and the
+/// imposed-provider derivation. Read-only and side-effect free.
+struct ResolvedRouterChoice {
+    routing: super::provider::cognitive::RoutingSettings,
+    allowed_models: Option<Vec<String>>,
+    auto_models: Option<Vec<super::types::RoutingPoolEntry>>,
+    trust: bool,
+    provider_imposed: bool,
+    conversation_routes: bool,
+}
+
+/// A read-only extraction must retain the holes as well as the facts: a provider which is
+/// configured but not built yet cannot be evidence that the whole pool lacks a capability.
+#[derive(Default)]
+pub(crate) struct CachedRoutingPool {
+    facts: Vec<super::provider::cognitive::candidates::ModelFacts>,
+    missing_providers: Vec<String>,
+}
+
 impl ChatManager {
     /// Build the standard enrichment pipeline with optional reasoning engine and trajectory collector.
     ///
@@ -4098,6 +4121,8 @@ impl ChatManager {
             claude_cli: super::cli_version::ClaudeCliProbe::default(),
             native_cache: Arc::new(RwLock::new(HashMap::new())),
             native_probers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            preview_effects: Default::default(),
             context_injector: None,
             memory_config: None,
             event_emitter: None,
@@ -4222,6 +4247,8 @@ impl ChatManager {
             claude_cli: super::cli_version::ClaudeCliProbe::default(),
             native_cache: Arc::new(RwLock::new(HashMap::new())),
             native_probers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            preview_effects: Default::default(),
             context_injector,
             memory_config: Some(memory_config),
             event_emitter: None,
@@ -4410,6 +4437,73 @@ impl ChatManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_router_choice(
+        &self,
+        provider_id: &str,
+        project_slug: Option<&str>,
+        moved_in: bool,
+        provider_imposed: bool,
+        routing_mode: Option<super::provider::cognitive::ConversationRoutingMode>,
+        routing_pool: Option<&[super::types::RoutingPoolEntry]>,
+        owner: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> Option<ResolvedRouterChoice> {
+        let routing =
+            match super::provider::cognitive::load_routing(self.graph.as_ref(), project_slug).await
+            {
+                Ok((mut settings, _)) => {
+                    if let Some(mode) = routing_mode {
+                        settings.mode = mode.pilot_mode();
+                    }
+                    settings
+                }
+                Err(error) => {
+                    warn!(provider_id, error = %error, "routing settings unreadable: no routing");
+                    return None;
+                }
+            };
+        // AUTO-L: the person's list, read once here; the router applies it only while the
+        // conversation is Auto without a pool of its own. Unreadable = every model, never a
+        // refused turn.
+        let auto_models = match owner {
+            Some(person) => {
+                super::provider::cognitive::auto_models::load(self.graph.as_ref(), person)
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(owner = person, error = %error, "auto_models unreadable: every model applies");
+                        None
+                    })
+            }
+            _ => None,
+        };
+        let trust = permission_mode.is_some_and(|mode| {
+            super::provider::policy::parse_mode(mode)
+                .is_some_and(|pair| pair.neutral == nexus_claude::agent::PolicyMode::Trust)
+        });
+        Some(ResolvedRouterChoice {
+            routing,
+            allowed_models: Self::allowed_models_of(routing_pool, provider_id),
+            // R-S2: a pool ticked across two providers or more (the menu's `mixed`) makes the
+            // provider it names its PILOT, not an imposed provider: PO may move the conversation
+            // to the other provider, like `full` restricted to the pool. A `full` conversation
+            // keeps its named provider explicit (decision R-S4, `routes_among_pool`).
+            provider_imposed: provider_imposed
+                && !moved_in
+                && !(routing_mode
+                    != Some(super::provider::cognitive::ConversationRoutingMode::Full)
+                    && super::types::pool_spans_providers(routing_pool)),
+            // Auto, or two models ticked or more: the user's choice for THIS conversation,
+            // decided at the `auto` stage (decision R-S1).
+            conversation_routes: super::provider::cognitive::conversation_routes(
+                routing_mode,
+                routing_pool.map_or(0, |p| p.len()),
+            ),
+            auto_models,
+            trust,
+        })
+    }
+
     /// Builds and registers the per-turn router of a session being opened, `None` without
     /// a decider. The routing mode and stage are read ONCE here for the session's project.
     pub(crate) async fn register_turn_router(
@@ -4453,70 +4547,33 @@ impl ChatManager {
         if named {
             self.pin_session_model(session_id).await;
         }
-        let routing = match super::provider::cognitive::load_routing(
-            self.graph.as_ref(),
-            project_slug,
-        )
-        .await
-        {
-            Ok((mut settings, _)) => {
-                if let Some(mode) = turn.routing_mode {
-                    settings.mode = mode.pilot_mode();
-                }
-                settings
-            }
-            Err(error) => {
-                warn!(session_id, error = %error, "routing settings unreadable: no per-turn routing");
-                return None;
-            }
-        };
-        // AUTO-L: the person's list, read once here (a change applies from the next opening or
-        // resume); the router applies it only while the conversation is Auto without a pool of
-        // its own. Unreadable = every model, never a refused turn.
-        let auto_models = match turn.owner {
-            Some(person) => {
-                super::provider::cognitive::auto_models::load(self.graph.as_ref(), person)
-                    .await
-                    .unwrap_or_else(|error| {
-                        warn!(session_id, %error, "auto_models unreadable: every model applies");
-                        None
-                    })
-            }
-            _ => None,
-        };
-        let trust = turn.permission_mode.is_some_and(|mode| {
-            super::provider::policy::parse_mode(mode)
-                .is_some_and(|pair| pair.neutral == nexus_claude::agent::PolicyMode::Trust)
-        });
+        let choice = self
+            .resolve_router_choice(
+                provider_id,
+                project_slug,
+                turn.moved_in,
+                turn.provider_imposed,
+                turn.routing_mode,
+                turn.routing_pool.as_deref(),
+                turn.owner,
+                turn.permission_mode,
+            )
+            .await?;
         let router = Arc::new(super::agent_hooks::TurnRouter::new(
             super::agent_hooks::TurnRouterSpec {
                 decider,
                 pool,
-                routing,
+                routing: choice.routing,
                 provider_id: provider_id.to_owned(),
                 session_id: Uuid::parse_str(session_id).ok(),
                 project_slug: project_slug.map(str::to_owned),
-                trust,
+                trust: choice.trust,
                 explicit_model: pinned,
-                // R-S2: a pool ticked across two providers or more (the menu's `mixed`)
-                // makes the provider it names its PILOT, not an imposed provider: PO may
-                // move the conversation to the other provider, like `full` restricted to
-                // the pool. A `full` conversation keeps its named provider explicit
-                // (decision R-S4, `routes_among_pool`).
-                provider_imposed: turn.provider_imposed
-                    && !turn.moved_in
-                    && !(turn.routing_mode
-                        != Some(super::provider::cognitive::ConversationRoutingMode::Full)
-                        && super::types::pool_spans_providers(turn.routing_pool.as_deref())),
-                allowed_models,
+                provider_imposed: choice.provider_imposed,
+                allowed_models: choice.allowed_models,
                 routing_pool: turn.routing_pool.clone(),
-                auto_models,
-                // Auto, or two models ticked or more: the user's choice for THIS
-                // conversation, decided at the `auto` stage (decision R-S1).
-                conversation_routes: super::provider::cognitive::conversation_routes(
-                    turn.routing_mode,
-                    turn.routing_pool.as_ref().map_or(0, Vec::len),
-                ),
+                auto_models: choice.auto_models,
+                conversation_routes: choice.conversation_routes,
                 current_model: model.to_owned(),
                 next_turn: turn.next_turn,
                 moved_in: turn.moved_in,
@@ -4577,6 +4634,171 @@ impl ChatManager {
             Some(router) => super::agent_hooks::effective_images(&router, snapshot_images).await?,
             None => EffectiveCapability::snapshot(snapshot_images?, EffectiveCause::NoRouter),
         };
+        Some(EffectiveCapabilities { images })
+    }
+
+    /// The image capability a DRAFT (no session yet) may rely on, given its routing choice (RFC
+    /// `ea6c6fac`): a read-only, prospective `effective_images` over the SAME extraction as a real
+    /// route, but over caches only ([`Self::routing_pool_read_only`] — no build/catalogue/health/
+    /// probe). The routing choice is resolved by the SAME factory as an opening
+    /// (`resolve_router_choice`); nothing is reserved, written or registered. The owner and the
+    /// permission mode come from the authenticated claims; `explicit_model`/`provider_imposed` are
+    /// the request's own choices, never deduced from the mode. An incomplete cache stays `unknown`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn preview_effective_capabilities(
+        &self,
+        project_slug: Option<String>,
+        provider_id: String,
+        model: String,
+        explicit_model: bool,
+        provider_imposed: bool,
+        routing_mode: Option<super::provider::cognitive::ConversationRoutingMode>,
+        routing_pool: Option<Vec<super::types::RoutingPoolEntry>>,
+        owner: Option<String>,
+        permission_mode: Option<String>,
+    ) -> Option<super::types::EffectiveCapabilities> {
+        #[cfg(test)]
+        self.preview_effects
+            .preview_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use super::types::EffectiveCapabilities;
+        // Read the draft's ticks exactly as an opening does (create_session_relayed_at):
+        // empty is no pool, one settled pair names BOTH provider and model and is strict.
+        // The resolved pilot is not necessarily imposed; only the request's explicit flags
+        // seed those fields, until settled_routing itself supplies a singleton's pair.
+        let requested = ChatRequest {
+            provider: provider_imposed.then_some(provider_id.clone()),
+            model: explicit_model.then_some(model.clone()),
+            routing_mode,
+            routing_pool,
+            ..Default::default()
+        };
+        let settled = requested.settled_routing();
+        let request = settled.as_ref().unwrap_or(&requested);
+        // Same ordering as a real opening: settled ticks first, then the operator's
+        // standing Auto choice. An untouched draft must not invent an explicit mode.
+        let routed = routed_by_server_default(&self.config.default_model, request);
+        let request = routed.as_ref().unwrap_or(request);
+        let provider_id = request.provider.clone().unwrap_or(provider_id);
+        let model = request.model.clone().unwrap_or(model);
+        let explicit_model = request.model.is_some();
+        let provider_imposed = request.provider.is_some();
+        let routing_mode = request.routing_mode;
+        let routing_pool = request.routing_pool.clone();
+        let (decider, _) = self.turn_routing.configured()?;
+        let choice = self
+            .resolve_router_choice(
+                provider_id.as_str(),
+                project_slug.as_deref(),
+                false,
+                provider_imposed,
+                routing_mode,
+                routing_pool.as_deref(),
+                owner.as_deref(),
+                permission_mode.as_deref(),
+            )
+            .await?;
+        // The draft's pool and the owner's Auto list name the models the preview may speak about
+        // beyond each provider's default, read from the CACHED providers (no live catalogue): a
+        // vision model named in the pool must not disappear because its catalogue was not fetched.
+        let mut models_of_interest: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for entry in routing_pool.iter().flatten() {
+            models_of_interest
+                .entry(entry.provider.clone())
+                .or_default()
+                .push(entry.model.clone());
+        }
+        for entry in choice.auto_models.iter().flatten() {
+            models_of_interest
+                .entry(entry.provider.clone())
+                .or_default()
+                .push(entry.model.clone());
+        }
+        // The current pair is always of interest, even when it is neither the default nor in the
+        // pool/Auto: a non-default model whose provider is built and whose capability is cached
+        // must answer, never a false `PoolUnbuilt`.
+        models_of_interest
+            .entry(provider_id.clone())
+            .or_default()
+            .push(model.clone());
+        let cached = self
+            .routing_pool_read_only(project_slug.as_deref(), Some(&models_of_interest))
+            .await;
+        let facts = cached.facts;
+        // A relevant pair missing from the read-only pool is a COLD provider: the pool is
+        // INCOMPLETE, so "the pool lacks vision" is never a valid verdict (unknown, not "no").
+        let incomplete = std::iter::once((provider_id.clone(), model.clone()))
+            .chain(
+                routing_pool
+                    .iter()
+                    .flatten()
+                    .map(|e| (e.provider.clone(), e.model.clone())),
+            )
+            .chain(
+                choice
+                    .auto_models
+                    .iter()
+                    .flatten()
+                    .map(|e| (e.provider.clone(), e.model.clone())),
+            )
+            .any(|(p, m)| !facts.iter().any(|f| f.provider_id == p && f.model == m))
+            // Full without a conversation pool may reach ANY configured local provider (the
+            // person's Auto list has a fallback to that same pool). Looking only at the named
+            // pairs silently omitted cold providers and turned an incomplete cache into "no".
+            || (choice.routing.mode == super::provider::cognitive::ProviderRoutingMode::Full
+                && !choice.provider_imposed
+                && routing_pool.is_none()
+                && !cached.missing_providers.is_empty());
+        // An incomplete cache is UNKNOWN, never a negative: when the current model's provider
+        // was not built yet, the preview says `PoolUnbuilt`, not `not_routed`.
+        let Some(current) = facts
+            .iter()
+            .find(|f| f.provider_id == provider_id && f.model == model)
+        else {
+            return Some(EffectiveCapabilities {
+                images: super::types::EffectiveCapability::snapshot(
+                    false,
+                    super::types::EffectiveCause::PoolUnbuilt,
+                ),
+            });
+        };
+        // `set_model_live` is a real capability (not `supports_tools`): read it from the cached
+        // provider; the snapshot is the model's cached image fact.
+        let snapshot = current.supports_images;
+        let set_model_live = self
+            .cached_set_model_live(&provider_id, &model)
+            .await
+            .unwrap_or(false);
+        let pool: Arc<dyn super::agent_hooks::PoolSource> =
+            Arc::new(super::provider::cognitive::wiring::PreviewPool(facts));
+        let router = super::agent_hooks::TurnRouter::new(super::agent_hooks::TurnRouterSpec {
+            decider,
+            pool,
+            routing: choice.routing,
+            provider_id,
+            session_id: None,
+            project_slug,
+            trust: choice.trust,
+            explicit_model: explicit_model && choice.allowed_models.is_none(),
+            provider_imposed: choice.provider_imposed,
+            allowed_models: choice.allowed_models,
+            routing_pool,
+            auto_models: choice.auto_models,
+            conversation_routes: choice.conversation_routes,
+            current_model: model,
+            next_turn: 0,
+            moved_in: false,
+            segment_store: None,
+            segments: None,
+        });
+        router.set_model_live(set_model_live);
+        let mut images = super::agent_hooks::effective_images_bounded(&router, snapshot).await;
+        // Incomplete pool => a "no vision" verdict is not proven: say `unknown`, keeping the
+        // known rejections (quota/context/consent) untouched.
+        if incomplete && images.cause == super::types::EffectiveCause::PoolLacksIt {
+            images.cause = super::types::EffectiveCause::PoolUnbuilt;
+        }
         Some(EffectiveCapabilities { images })
     }
 
@@ -17048,7 +17270,9 @@ impl ChatManager {
                 Ok((settings, _)) => ProbeScope::for_settings(settings.mode, settings.stage),
                 Err(_) => ProbeScope::None,
             };
-        self.routing_pool_scoped(project_slug, &scope).await
+        self.routing_pool_scoped(project_slug, &scope, false, None)
+            .await
+            .facts
     }
 
     /// [`Self::routing_pool_for`] without any probe: what is already known (a report
@@ -17058,7 +17282,22 @@ impl ChatManager {
         project_slug: Option<&str>,
     ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
         use super::provider::cognitive::decider::ProbeScope;
-        self.routing_pool_scoped(project_slug, &ProbeScope::None)
+        self.routing_pool_scoped(project_slug, &ProbeScope::None, false, None)
+            .await
+            .facts
+    }
+
+    /// [`Self::routing_pool_known`] strictly READ-ONLY: no provider is built cold, no health is
+    /// probed, no live catalogue is fetched and no probe is reserved — a capability preview must
+    /// spend zero requests and open zero connections. What the caches do not know stays unknown,
+    /// never a guessed "without vision".
+    pub(crate) async fn routing_pool_read_only(
+        &self,
+        project_slug: Option<&str>,
+        models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> CachedRoutingPool {
+        use super::provider::cognitive::decider::ProbeScope;
+        self.routing_pool_scoped(project_slug, &ProbeScope::None, true, models_of_interest)
             .await
     }
 
@@ -17066,20 +17305,29 @@ impl ChatManager {
         &self,
         project_slug: Option<&str>,
         scope: &super::provider::cognitive::decider::ProbeScope,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+        read_only: bool,
+        models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> CachedRoutingPool {
         use super::provider::{catalog, store};
         let Some(routing) = self.cognitive_routing.as_ref() else {
-            return Vec::new();
+            return CachedRoutingPool::default();
         };
         let Ok(instances) = store::instances(self.graph.as_ref()).await else {
-            return Vec::new();
+            return CachedRoutingPool::default();
         };
         let consents = store::consents_for(self.graph.as_ref(), project_slug)
             .await
             .unwrap_or_default();
         let store_catalog = catalog::StoreCatalog::new(instances.clone(), &consents);
-        self.routing_pool(routing, &instances, &store_catalog, scope)
-            .await
+        self.routing_pool(
+            routing,
+            &instances,
+            &store_catalog,
+            scope,
+            read_only,
+            models_of_interest,
+        )
+        .await
     }
 
     /// Links the cognitive decision taken for a session to that session, then keeps
@@ -17358,7 +17606,9 @@ impl ChatManager {
         instances: &[super::provider::settings::InstanceRecord],
         store_catalog: &super::provider::catalog::StoreCatalog,
         scope: &super::provider::cognitive::decider::ProbeScope,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+        read_only: bool,
+        models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> CachedRoutingPool {
         use super::provider::cognitive::candidates::ModelFacts;
         use super::provider::cognitive::decider::reserve_probes;
         use super::provider::resolver::{self, InstanceCatalog};
@@ -17367,7 +17617,7 @@ impl ChatManager {
         struct Gathered {
             id: String,
             provider: Arc<dyn nexus_claude::agent::AgentProvider>,
-            healthy: bool,
+            healthy: Option<bool>,
             allowed: bool,
             entries: Vec<(String, Option<nexus_claude::agent::ModelPrice>)>,
         }
@@ -17380,59 +17630,79 @@ impl ChatManager {
                 .map(|i| i.id.clone()),
         );
         let mut providers = Vec::new();
+        let mut missing_providers = Vec::new();
         for id in ids {
             // The legacy engine can only drive Claude Code.
             if !self.engine_is_agent(&id) && id != resolver::CLAUDE_CODE {
                 continue;
             }
-            let Ok(provider) = self.provider_for(&id).await else {
+            // Read-only: reuse a provider already built (validated against its record and the
+            // deferred tools) or the built-in Claude Code — never build one cold.
+            let provider = if read_only {
+                if id == resolver::CLAUDE_CODE {
+                    self.provider_source.get(&id)
+                } else {
+                    let Some(record) = instances.iter().find(|i| i.id == id) else {
+                        continue;
+                    };
+                    self.cached_provider(record).await
+                }
+            } else {
+                self.provider_for(&id).await.ok()
+            };
+            let Some(provider) = provider else {
+                if read_only {
+                    missing_providers.push(id);
+                }
                 continue;
             };
             providers.push((id, provider));
         }
-        // Health of every instance the cache does not know, all at once and each
-        // bounded: one slow endpoint or agent process must not hold the opening
-        // of the conversation (an unbounded, sequential check here returned HTTP
-        // 408 on an Auto opening). Stored with the time it ENDED, so a slow
-        // answer is not already stale when cached. Never stored for an instance
-        // keyed in the vault while the vault is locked: that "unavailable" ends
-        // with the unlock, and a cached one would route around the vault for a
-        // minute after it (review of #689, finding 1).
-        let vault_locked = self.vault_locked();
-        let vault_keyed: std::collections::HashSet<&str> = instances
-            .iter()
-            .filter(|i| keyed_in_vault(i))
-            .map(|i| i.id.as_str())
-            .collect();
-        let unknown: Vec<_> = providers
-            .iter()
-            .filter(|(id, _)| routing.health.get(id, Instant::now()).is_none())
-            .map(|(id, provider)| {
-                let cache = !(vault_locked && vault_keyed.contains(id.as_str()));
-                async move {
-                    let ok = bounded_health(provider.as_ref(), ROUTING_HEALTH_TIMEOUT)
-                        .await
-                        .status
-                        != nexus_claude::agent::HealthStatus::Unavailable;
-                    if cache {
-                        routing.health.put(id, ok, Instant::now());
+        // Read-only: health and catalogues come from the caches only — no probe, no live
+        // `catalog()`. What is not cached stays unknown (`false`), never a cold build.
+        let measured: HashMap<String, bool> = if read_only {
+            HashMap::new()
+        } else {
+            // Health of every instance the cache does not know, all at once and each bounded:
+            // one slow endpoint or agent process must not hold the opening of the conversation.
+            // Stored with the time it ENDED. Never stored for a vault-keyed instance while the
+            // vault is locked (review of #689, finding 1).
+            let vault_locked = self.vault_locked();
+            let vault_keyed: std::collections::HashSet<&str> = instances
+                .iter()
+                .filter(|i| keyed_in_vault(i))
+                .map(|i| i.id.as_str())
+                .collect();
+            let unknown: Vec<_> = providers
+                .iter()
+                .filter(|(id, _)| routing.health.get(id, Instant::now()).is_none())
+                .map(|(id, provider)| {
+                    let cache = !(vault_locked && vault_keyed.contains(id.as_str()));
+                    async move {
+                        let ok = bounded_health(provider.as_ref(), ROUTING_HEALTH_TIMEOUT)
+                            .await
+                            .status
+                            != nexus_claude::agent::HealthStatus::Unavailable;
+                        if cache {
+                            routing.health.put(id, ok, Instant::now());
+                        }
+                        (id.clone(), ok)
                     }
-                    (id.clone(), ok)
-                }
-            })
-            .collect();
-        let measured: HashMap<String, bool> = futures::future::join_all(unknown)
-            .await
-            .into_iter()
-            .collect();
+                })
+                .collect();
+            futures::future::join_all(unknown)
+                .await
+                .into_iter()
+                .collect()
+        };
         let healthy_of = |id: &str| match measured.get(id) {
             Some(ok) => *ok,
             None => routing.health.get(id, Instant::now()).unwrap_or(false),
         };
-        // The catalogs of the healthy instances, all at once and each bounded: a
-        // sequential wait here added `ROUTING_CATALOG_TIMEOUT` per instance (review
-        // of #689, finding 4).
-        let mut catalogs: HashMap<String, Vec<nexus_claude::agent::ModelInfo>> =
+        let mut catalogs: HashMap<String, Vec<nexus_claude::agent::ModelInfo>> = if read_only {
+            HashMap::new()
+        } else {
+            // The catalogs of the healthy instances, all at once and each bounded (review #689).
             futures::future::join_all(providers.iter().filter(|(id, _)| healthy_of(id)).map(
                 |(id, provider)| async move {
                     let models = tokio::time::timeout(ROUTING_CATALOG_TIMEOUT, provider.catalog())
@@ -17445,12 +17715,19 @@ impl ChatManager {
             ))
             .await
             .into_iter()
-            .collect();
+            .collect()
+        };
         let mut gathered = Vec::new();
         let mut probes = Vec::new();
         for (id, provider) in providers {
             let now = Instant::now();
-            let healthy = healthy_of(&id);
+            // Read-only: an absent health is UNKNOWN (`None`), never an invented "unhealthy"
+            // (`Some(false)`); the live route keeps probing.
+            let healthy: Option<bool> = if read_only {
+                routing.health.get(&id, now)
+            } else {
+                Some(healthy_of(&id))
+            };
             let default_model = instances
                 .iter()
                 .find(|i| i.id == id)
@@ -17479,13 +17756,25 @@ impl ChatManager {
                     entries.push((model.clone(), None));
                 }
             }
+            // Read-only: the draft's pool/Auto names are the only other models we may speak
+            // about, read from the CACHED provider (no live catalogue). A vision model named in
+            // the pool must not disappear just because its catalogue was not fetched.
+            if read_only {
+                if let Some(extra) = models_of_interest.and_then(|m| m.get(&id)) {
+                    for model in extra {
+                        if !entries.iter().any(|(m, _)| m == model) {
+                            entries.push((model.clone(), None));
+                        }
+                    }
+                }
+            }
             // A native model nobody probed reports no tools and no window, so the hard
             // constraints would drop it for good: probe the instance's models the scope
             // covers, the default first, then the catalogue's order. Bounded: a model
             // the catalogue says has no tools is never probed, an answer (tools,
             // `ModelNoTools`, a refusal of the model) is never sent again, a failure
             // backs off, and an instance never has more than `per_instance` running.
-            if id != resolver::CLAUDE_CODE && healthy {
+            if !read_only && id != resolver::CLAUDE_CODE && healthy.unwrap_or(false) {
                 let wanted: Vec<String> = default_model
                     .iter()
                     .chain(entries.iter().map(|(m, _)| m))
@@ -17496,6 +17785,10 @@ impl ChatManager {
                     .collect();
                 let concrete = self.native_probers.read().await.get(&id).cloned();
                 if let (false, Some(native)) = (wanted.is_empty(), concrete) {
+                    #[cfg(test)]
+                    self.preview_effects
+                        .reservation_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let reserved = reserve_probes(
                         &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
                         &id,
@@ -17503,6 +17796,10 @@ impl ChatManager {
                         now,
                         &routing.probe_policy,
                     );
+                    #[cfg(test)]
+                    self.preview_effects
+                        .probe_launches
+                        .fetch_add(reserved.len(), std::sync::atomic::Ordering::SeqCst);
                     probes.extend(Self::spawn_probes(routing, &native, &id, reserved));
                 }
             }
@@ -17537,7 +17834,12 @@ impl ChatManager {
             // be chosen ("window unknown: catalog offline"), never a guessed window.
             if id == resolver::CLAUDE_CODE {
                 if let Some(catalog) = routing.claude_code_catalog.as_ref() {
-                    let snapshot = catalog.snapshot().await;
+                    // Read-only: the cached catalog, never a refresh (a preview spends nothing).
+                    let snapshot = if read_only {
+                        catalog.cached_snapshot().await
+                    } else {
+                        catalog.snapshot().await
+                    };
                     let prices: std::collections::HashMap<_, _> = entries.iter().cloned().collect();
                     for facts in super::provider::cognitive::candidates::claude_code_facts(
                         &id,
@@ -17550,7 +17852,7 @@ impl ChatManager {
                                 super::provider::cognitive::candidates::with_anthropic_cache_prices,
                             )
                         },
-                        Some(healthy),
+                        healthy,
                         allowed,
                     ) {
                         seen.insert(facts.model.clone());
@@ -17568,7 +17870,7 @@ impl ChatManager {
                     model,
                     &caps,
                     price,
-                    Some(healthy),
+                    healthy,
                     allowed,
                 ));
             }
@@ -17576,7 +17878,10 @@ impl ChatManager {
         // QUOTA: an account that refuses until a known instant is not unhealthy, it is exhausted, and
         // the filter says so with the instant it is back (a reject reason of its own).
         super::provider::cognitive::candidates::apply_quota(&mut pool, &routing.quota);
-        pool
+        CachedRoutingPool {
+            facts: pool,
+            missing_providers,
+        }
     }
 
     /// Asks the cognitive router about the session being opened. The decision is
@@ -17692,8 +17997,9 @@ impl ChatManager {
             None => ProbeScope::for_settings(settings.mode, settings.stage),
         };
         let mut pool = self
-            .routing_pool(routing, instances, store_catalog, &scope)
-            .await;
+            .routing_pool(routing, instances, store_catalog, &scope, false, None)
+            .await
+            .facts;
         // The models ticked in the menu are the only candidates.
         if let Some(ticked) = ticked {
             pool.retain(|facts| {
@@ -17939,6 +18245,10 @@ impl ChatManager {
                 }
             }
         }
+        #[cfg(test)]
+        self.preview_effects
+            .build_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (provider, concrete) = native_factory::build_provider_with_handle(
             &record,
             self.vault.clone(),
@@ -17967,6 +18277,41 @@ impl ChatManager {
             (record, deferred, Arc::clone(&provider)),
         );
         Ok(provider)
+    }
+
+    /// The provider already built and still valid against its record and the deferred tools,
+    /// WITHOUT building anything: a read-only cache lookup (`provider_for`'s read half). A
+    /// record not yet built, or whose record/deferred changed, is `None` (the read-only pool
+    /// then declares nothing for it — an honest `Unknown`, never a cold build).
+    async fn cached_provider(
+        &self,
+        record: &super::provider::settings::InstanceRecord,
+    ) -> Option<Arc<dyn nexus_claude::agent::AgentProvider>> {
+        if let Some(provider) = self.provider_source.get(&record.id) {
+            return Some(provider);
+        }
+        let deferred = self.deferred_tools();
+        let cache = self.native_cache.read().await;
+        let (cached, cached_deferred, provider) = cache.get(&record.id)?;
+        (*cached == *record && **cached_deferred == *deferred).then(|| Arc::clone(provider))
+    }
+
+    /// The real `set_model_live` of a model, read from the cached provider's capabilities — a
+    /// live model switch is NOT the same thing as "has tools". `None` when the provider is not
+    /// built yet (the caller then says `unknown`, never an invented `false`).
+    async fn cached_set_model_live(&self, provider_id: &str, model: &str) -> Option<bool> {
+        if provider_id == super::provider::resolver::CLAUDE_CODE {
+            return self
+                .provider_source
+                .get(provider_id)
+                .map(|provider| provider.capabilities(Some(model)).set_model_live);
+        }
+        let record = super::provider::store::instance(self.graph.as_ref(), provider_id)
+            .await
+            .ok()
+            .flatten()?;
+        let provider = self.cached_provider(&record).await?;
+        Some(provider.capabilities(Some(model)).set_model_live)
     }
 
     /// The working directory on the machine of a `claude_code_remote` instance;
@@ -44766,3 +45111,7 @@ mod owner_not_silent_tests {
         assert_eq!(named_person(None), None);
     }
 }
+
+#[cfg(test)]
+#[path = "preview_read_only_tests.rs"]
+pub(crate) mod preview_read_only_tests;

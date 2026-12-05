@@ -289,6 +289,27 @@ The settings form is delivered separately (frontend PR499). Updating the server 
 SDK sources alone does not deploy that form or the matching `nexus-tools` binary. No live vision
 result is established by the fake-server tests.
 
+### Draft image availability: cached preview, not a reservation
+
+`POST /api/chat/effective-capabilities/preview` reads prospective image availability before a
+session exists. Authentication must be enabled and the caller must be a signed-in **human**;
+agent/MCP tokens and auth-off callers are refused. The request names `provider_id` and `model`,
+optionally `project_slug`, `routing_mode`, `routing_pool`, `explicit_model` and `provider_imposed`.
+Send only choices actually made for the opening: an inherited mode is not an explicit choice.
+The server shares routing-choice resolution with the real opening, settles the pool the same
+way, and applies its standing `default_model: auto` after those explicit choices.
+
+The preview uses **cached facts only**: no provider/session/socket is opened, no model catalogue
+or live health is queried, no model request or probe is sent, and no quota/admission is reserved
+or graph state written. An unbuilt or incomplete pool remains unknown (`pool_unbuilt`), never
+proof that the models lack images. The response is `EffectiveCapabilities { images }`; retain
+its cause, `via` and `unavailable_reasons`, including quota, context and consent rejections.
+Missing routing facts return `no_router`, not a known image refusal.
+
+These facts are non-reserving and can change: **the real opening/turn revalidates the choice**.
+The draft frontend consumer is delivered separately with the vision settings (frontend PR499).
+Fake provider/HTTP tests do not establish a live frontend-to-model image round trip or vision result.
+
 ### Hooks: local lifecycle points and the tool loop are different
 
 With SDK contract v12, `hook_points` contains five **lifecycle** booleans. When absent, the old

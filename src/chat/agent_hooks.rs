@@ -1787,7 +1787,10 @@ pub(crate) async fn effective_images(
     (snapshot.is_some() || images.value).then_some(images)
 }
 
-async fn effective_images_bounded(router: &TurnRouter, snapshot: bool) -> EffectiveCapability {
+pub(crate) async fn effective_images_bounded(
+    router: &TurnRouter,
+    snapshot: bool,
+) -> EffectiveCapability {
     if snapshot {
         return EffectiveCapability::snapshot(true, EffectiveCause::ModelHasIt);
     }
@@ -1828,19 +1831,21 @@ async fn effective_images_bounded(router: &TurnRouter, snapshot: bool) -> Effect
             }
         })
         .collect();
-    // AUTO-L: the person's list bounds what Auto may reach (with the same fallback).
-    if let Some(list) = person_list(&choice) {
-        auto_models::restrict(&mut pool, list, &router.signature());
-    }
-    if pool.is_empty() {
-        return EffectiveCapability::snapshot(false, EffectiveCause::PoolUnbuilt);
-    }
+    // Prospective image capability: even a draft with no turn input must apply the
+    // person's fallback to IMAGE-eligible models, not to an unrelated text signature.
     let signature = TaskSignature::from_chat_request(
         "",
         true,
         router.project_slug.as_deref(),
         ContextHints::default(),
     );
+    // AUTO-L: the person's list bounds what Auto may reach (with the same fallback).
+    if let Some(list) = person_list(&choice) {
+        auto_models::restrict(&mut pool, list, &signature);
+    }
+    if pool.is_empty() {
+        return EffectiveCapability::snapshot(false, EffectiveCause::PoolUnbuilt);
+    }
     let filtered = candidates::apply(Slot::Automatic, &signature, &pool).unwrap_or_default();
     let mut unavailable_reasons: Vec<String> = filtered
         .rejected
