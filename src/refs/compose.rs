@@ -62,6 +62,7 @@ impl ComposeError {
                     .and_then(|v| v.as_str().map(str::to_string)),
                 index: body.index,
                 request_id: None,
+                image_diagnostic: None,
             },
             ComposeError::Attachments(e) => ChatEvent::Error {
                 message: format!("Failed to attach documents: {e}"),
@@ -70,6 +71,7 @@ impl ComposeError {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
         }
     }

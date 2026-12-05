@@ -3076,6 +3076,7 @@ pub(crate) async fn run_step<F: std::future::Future>(
             reason: Some(step.to_string()),
             index: None,
             request_id: None,
+            image_diagnostic: None,
         });
     }
     out
@@ -8153,6 +8154,7 @@ impl ChatManager {
                         reason: None,
                         index: None,
                         request_id: None,
+                        image_diagnostic: None,
                     }],
                     "init" => {
                         // Extract session metadata from init system message
@@ -8510,6 +8512,7 @@ impl ChatManager {
                             reason: None,
                             index: None,
                             request_id: None,
+                            image_diagnostic: None,
                         },
                     )
                     .await;
@@ -10720,6 +10723,7 @@ impl ChatManager {
                                     reason: None,
                                     index: None,
                                     request_id: None,
+                                    image_diagnostic: None,
                                 },
                                 &events_tx,
                                 &nats,
@@ -11541,6 +11545,7 @@ impl ChatManager {
                                             reason: None,
                                             index: None,
                                             request_id: None,
+                                            image_diagnostic: None,
                                         },
                                         &events_tx,
                                         &nats,
@@ -15819,6 +15824,7 @@ impl ChatManager {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::StreamingStatus {
                 is_streaming: false,
@@ -20869,6 +20875,7 @@ impl ChatManager {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 },
             )
             .await;
@@ -27892,6 +27899,7 @@ mod tests {
             reason: None,
             index: None,
             request_id: None,
+            image_diagnostic: None,
         }
     }
 
@@ -35439,6 +35447,7 @@ mod tests {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::Result {
                 session_id: "cli-123".into(),
@@ -45115,3 +45124,7 @@ mod owner_not_silent_tests {
 #[cfg(test)]
 #[path = "preview_read_only_tests.rs"]
 pub(crate) mod preview_read_only_tests;
+
+#[cfg(test)]
+#[path = "image_diagnostic_tests.rs"]
+mod image_diagnostic_tests;

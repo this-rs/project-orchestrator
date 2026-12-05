@@ -167,6 +167,7 @@ pub(crate) async fn await_write(
                 reason: Some(step.to_string()),
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             })
         }
     }
@@ -229,6 +230,7 @@ impl StepBudget {
             reason: Some(step.to_string()),
             index: None,
             request_id: None,
+            image_diagnostic: None,
         };
         let _ = self.events_tx.send(event.clone());
         if let Some(ref nats) = self.nats {
