@@ -1975,8 +1975,9 @@ mod tests {
         let innocent = real.join("innocent");
         std::os::unix::fs::symlink(&claude, &innocent).unwrap();
 
-        let rejection = resolve_harness_root(&innocent.to_string_lossy(), &[claude.clone()])
-            .expect_err("an alias must not smuggle a denied place in");
+        let rejection =
+            resolve_harness_root(&innocent.to_string_lossy(), std::slice::from_ref(&claude))
+                .expect_err("an alias must not smuggle a denied place in");
         assert!(matches!(rejection, RootRejection::Denied { .. }));
         assert!(rejection.user_message().contains("innocent"));
         assert!(
