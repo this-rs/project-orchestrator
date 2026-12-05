@@ -294,3 +294,7 @@ flowchart TD
     OPTIONS -.-> K1
     HOOKS -.-> K5
     CONFIG -.-> K5
+
+    %% HOST-AUTH source contract: validation status belongs to exact commit-linked test/CI/PR evidence.
+    HOST_AUTH_LAUNCH["HOST-AUTH — copy only six typed host_context_diagnostics codes from backend-built spec before provider open/resume; pass through finish_agent_open into handle. No extensions/details/credentials forwarded as diagnostics; no helper/environment/permissions change. Bootstrap without SystemInit and session-node readback remain outside this slice."]
+    AGENT -.-> HOST_AUTH_LAUNCH

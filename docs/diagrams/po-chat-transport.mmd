@@ -93,3 +93,6 @@ flowchart TD
     SETTINGS --> MANAGER
     USERMSG -.->|"Remote"| NATS
     PERMRESP -.->|"Remote"| NATS
+
+    %% HOST-AUTH source contract: the real wire generator must check the exact commit.
+    HOST_AUTH_CONTRACT["HOST-AUTH — SystemInit.host_context_diagnostics optional array of six closed typed codes; full sample includes a cause and minimal omits it. Legacy payloads still parse. No new frame, helper call or frontend-render claim."]

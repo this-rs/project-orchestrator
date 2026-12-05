@@ -631,6 +631,9 @@ fn server_examples() -> Vec<ServerExample> {
                 policy_mode: Some(s("ask")),
                 engine: Some(s("agent")),
                 degraded_features: Some(vec![s("hooks"), s("subagents")]),
+                host_context_diagnostics: vec![
+                    crate::chat::types::HostContextDiagnostic::HostGhLoginUnavailable,
+                ],
             },
             ChatEvent::SystemInit {
                 cli_session_id: s("cli-session-0001"),
@@ -644,6 +647,7 @@ fn server_examples() -> Vec<ServerExample> {
                 policy_mode: None,
                 engine: None,
                 degraded_features: None,
+                host_context_diagnostics: Vec::new(),
             },
         ),
         ServerExample::new(
@@ -1419,6 +1423,17 @@ fn derived_fields_mark_optional_and_nullable() {
     // Empty `Vec` skipped → not required.
     let init = &doc["events"]["system_init"]["fields"];
     assert_eq!(init["tools"], json!({ "type": "array", "required": false }));
+    assert_eq!(
+        init["host_context_diagnostics"],
+        json!({"type":"array", "required":false})
+    );
+    assert_eq!(
+        doc["events"]["system_init"]["examples"]["full"]["host_context_diagnostics"],
+        json!(["host_gh_login_unavailable"])
+    );
+    assert!(doc["events"]["system_init"]["examples"]["minimal"]
+        .get("host_context_diagnostics")
+        .is_none());
 }
 
 #[test]
