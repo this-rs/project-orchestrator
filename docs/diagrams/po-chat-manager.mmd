@@ -294,3 +294,7 @@ flowchart TD
     OPTIONS -.-> K1
     HOOKS -.-> K5
     CONFIG -.-> K5
+
+    %% G1 source addition: reviewed source only; contract/runtime validation pending.
+    IMG_ERROR_WIRE["SOURCE G1 — ChatEvent::Error optionally carries typed image_diagnostic.evidence (bool + SDK six-origin enum). default/skip None preserve old events and other errors; live/persistence/replay use the same event. No capability/permission change; candidate not executed."]
+    AGENT -.-> IMG_ERROR_WIRE

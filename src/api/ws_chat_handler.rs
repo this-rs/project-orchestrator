@@ -1086,6 +1086,7 @@ pub(crate) fn scope_unsupported_frame(
         reason: Some(scope.as_str().to_string()),
         index: None,
         request_id: Some(request_id.to_string()),
+        image_diagnostic: None,
     })
     .unwrap_or_default()
 }
@@ -1202,6 +1203,7 @@ pub(crate) fn mirror_read_only_frame() -> serde_json::Value {
         reason: None,
         index: None,
         request_id: None,
+        image_diagnostic: None,
     })
     .unwrap_or_default()
 }
@@ -1299,6 +1301,7 @@ pub(crate) fn permission_forbidden_frame(
         reason: Some(why.reason().to_string()),
         index: None,
         request_id: Some(request_id.to_string()),
+        image_diagnostic: None,
     })
     .unwrap_or_default()
 }
