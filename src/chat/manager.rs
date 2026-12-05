@@ -22721,6 +22721,10 @@ mod unstarted_turn_tests {
 #[path = "toolchain_clear_cycle_tests.rs"]
 mod toolchain_clear_cycle_tests;
 
+#[cfg(all(test, unix))]
+#[path = "toolchain_path_cancel_tests.rs"]
+mod toolchain_path_cancel_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
