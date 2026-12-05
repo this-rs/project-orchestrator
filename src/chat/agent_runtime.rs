@@ -4103,6 +4103,10 @@ impl Drop for PendingGrant<'_> {
 /// [`BuiltinProviders`] (which reads it at every opening).
 pub type ClaudeCliPath = Arc<std::sync::RwLock<Option<String>>>;
 
+#[cfg(all(test, unix))]
+#[path = "toolchain_health_tests.rs"]
+mod toolchain_health_tests;
+
 /// The built-in provider instances: Claude Code, on the CLI path the server is
 /// configured with NOW. The nexus registry replaces this.
 pub struct BuiltinProviders {
