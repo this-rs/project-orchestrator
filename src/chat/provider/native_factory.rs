@@ -383,9 +383,34 @@ pub fn build_provider_with_handle(
     codex: &CodexSetup,
     deferred_tools: &[String],
 ) -> Result<BuiltProvider, ProviderError> {
+    build_provider_with_handle_in(
+        record,
+        vault,
+        transcripts,
+        acp,
+        codex,
+        deferred_tools,
+        &crate::chat::process_env::LaunchSnapshot::capture(),
+    )
+}
+
+/// [`build_provider_with_handle`] built from an explicit [`LaunchSnapshot`](crate::chat::process_env::LaunchSnapshot):
+/// the operator's PATH the caller already captured, so the provider and the cache entry
+/// that stores it are two views of ONE reading rather than two independent ones. A caller
+/// without a snapshot (a probe, a listing) uses the wrapper, which captures a fresh one.
+#[allow(clippy::too_many_arguments)]
+pub fn build_provider_with_handle_in(
+    record: &InstanceRecord,
+    vault: Option<Arc<VaultService>>,
+    transcripts: Option<&std::path::Path>,
+    acp: &AcpSetup,
+    codex: &CodexSetup,
+    deferred_tools: &[String],
+    snapshot: &crate::chat::process_env::LaunchSnapshot,
+) -> Result<BuiltProvider, ProviderError> {
     match record.kind.as_str() {
-        "codex" => build_codex(record, vault, codex).map(|p| (p, None)),
-        "acp" => build_acp(record, acp).map(|p| (p, None)),
+        "codex" => build_codex(record, vault, codex, snapshot).map(|p| (p, None)),
+        "acp" => build_acp(record, acp, snapshot).map(|p| (p, None)),
         super::settings::KIND_CLAUDE_CODE_REMOTE => {
             build_remote_claude(record, vault).map(|p| (p, None))
         }
@@ -417,12 +442,19 @@ const PATH_VAR: &str = "PATH";
 /// `--version`, its login probe, `model/list` and the session itself: fixing it here fixes
 /// all of them, so a probe that works cannot lie about a session that does not (nor the
 /// reverse). An instance that names its own PATH keeps it.
-fn with_operator_path(env: &mut std::collections::BTreeMap<String, String>) {
+///
+/// The value comes from `snapshot`, captured once at the boundary that called the factory:
+/// the entry's cache key and the provider it builds are then two views of ONE reading, so
+/// a PATH changed mid-construction cannot yield a provider that disagrees with its key.
+fn with_operator_path(
+    env: &mut std::collections::BTreeMap<String, String>,
+    snapshot: &crate::chat::process_env::LaunchSnapshot,
+) {
     if env.contains_key(PATH_VAR) {
         return;
     }
-    if let Some(path) = crate::chat::process_env::operator_path() {
-        env.insert(PATH_VAR.to_string(), path);
+    if let Some(path) = &snapshot.process_path {
+        env.insert(PATH_VAR.to_string(), path.clone());
     }
 }
 
@@ -433,9 +465,10 @@ fn build_codex(
     record: &InstanceRecord,
     vault: Option<Arc<VaultService>>,
     setup: &CodexSetup,
+    snapshot: &crate::chat::process_env::LaunchSnapshot,
 ) -> Result<Arc<dyn AgentProvider>, ProviderError> {
     use nexus_claude::providers::codex::CodexProvider;
-    let config = codex_config(record, setup)?;
+    let config = codex_config_in(record, setup, snapshot)?;
     let resolver: Arc<dyn CredentialResolver> = match vault {
         Some(vault) => Arc::new(VaultCredentialResolver::new(vault)),
         None => Arc::new(EnvCredentialResolver),
@@ -444,10 +477,26 @@ fn build_codex(
 }
 
 /// The configuration of a Codex instance, without a process: what [`build_codex`] hands
-/// to the provider, and what its test reads instead of a private field.
+/// to the provider, and what its test reads instead of a private field. Captures a fresh
+/// snapshot; a caller that already holds one uses [`codex_config_in`].
+#[cfg(test)]
 fn codex_config(
     record: &InstanceRecord,
     setup: &CodexSetup,
+) -> Result<nexus_claude::providers::codex::CodexConfig, ProviderError> {
+    codex_config_in(
+        record,
+        setup,
+        &crate::chat::process_env::LaunchSnapshot::capture(),
+    )
+}
+
+/// [`codex_config`] built from an explicit snapshot: the operator's PATH comes from it,
+/// never from a second reading of the global.
+fn codex_config_in(
+    record: &InstanceRecord,
+    setup: &CodexSetup,
+    snapshot: &crate::chat::process_env::LaunchSnapshot,
 ) -> Result<nexus_claude::providers::codex::CodexConfig, ProviderError> {
     use nexus_claude::providers::codex::CodexConfig;
     super::settings::parse_credential_ref(
@@ -465,7 +514,7 @@ fn codex_config(
     if let Some(home_root) = &setup.home {
         config.codex_home = home_root.join(&record.id);
     }
-    with_operator_path(&mut config.env_set);
+    with_operator_path(&mut config.env_set, snapshot);
     Ok(config)
 }
 
@@ -474,16 +523,32 @@ fn codex_config(
 fn build_acp(
     record: &InstanceRecord,
     acp: &AcpSetup,
+    snapshot: &crate::chat::process_env::LaunchSnapshot,
 ) -> Result<Arc<dyn AgentProvider>, ProviderError> {
     use nexus_claude::providers::acp::AcpProvider;
-    let config = acp_config(record, acp)?;
+    let config = acp_config_in(record, acp, snapshot)?;
     Ok(Arc::new(AcpProvider::new(config)))
 }
 
 /// The configuration of an ACP instance, without a process (see [`codex_config`]).
+/// Captures a fresh snapshot; a caller that already holds one uses [`acp_config_in`].
+#[cfg(test)]
 fn acp_config(
     record: &InstanceRecord,
     acp: &AcpSetup,
+) -> Result<nexus_claude::providers::acp::AcpConfig, ProviderError> {
+    acp_config_in(
+        record,
+        acp,
+        &crate::chat::process_env::LaunchSnapshot::capture(),
+    )
+}
+
+/// [`acp_config`] built from an explicit snapshot (see [`codex_config_in`]).
+fn acp_config_in(
+    record: &InstanceRecord,
+    acp: &AcpSetup,
+    snapshot: &crate::chat::process_env::LaunchSnapshot,
 ) -> Result<nexus_claude::providers::acp::AcpConfig, ProviderError> {
     use nexus_claude::providers::acp::AcpConfig;
     let name = record
@@ -506,7 +571,7 @@ fn acp_config(
     }
     config.default_model = record.default_model.clone();
     config.cost_basis = cost_basis_of(record);
-    with_operator_path(&mut config.env);
+    with_operator_path(&mut config.env, snapshot);
     config.validate()?;
     Ok(config)
 }
@@ -905,6 +970,10 @@ mod tests {
     /// instance answered "the tool is not installed" although it was installed.
     #[test]
     fn a_codex_instance_is_started_with_the_operators_path() {
+        // Mutates the process-wide PATH: serialise with every other mutator.
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let previous = crate::chat::process_env::operator_path();
         crate::chat::process_env::set_operator_path(Some("/opt/homebrew/bin:/usr/bin".into()));
         let mut codex = record("none", None);
@@ -926,6 +995,9 @@ mod tests {
     /// The same for a declared ACP agent (`opencode` is an npm-global program too).
     #[test]
     fn an_acp_instance_is_started_with_the_operators_path() {
+        let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let previous = crate::chat::process_env::operator_path();
         crate::chat::process_env::set_operator_path(Some("/opt/homebrew/bin:/usr/bin".into()));
         let mut acp = record("none", Some("opencode"));
@@ -949,6 +1021,40 @@ mod tests {
         let bare = acp_config(&acp, &setup).expect("an acp config");
         assert_eq!(bare.env.get("PATH"), None);
         crate::chat::process_env::set_operator_path(previous);
+    }
+
+    /// The factory builds from the snapshot it is HANDED, not from a second reading of the
+    /// global (HOST-TOOLCHAIN): the cache key, the provider and its launch are then one
+    /// reading of the PATH, so a change mid-construction cannot leave them disagreeing.
+    ///
+    /// Race-free: it pins the PATH in the snapshot and never mutates the process-wide value.
+    #[test]
+    fn a_codex_config_takes_its_path_from_the_snapshot_it_is_given() {
+        let mut codex = record("none", None);
+        codex.kind = "codex".into();
+        codex.base_url = String::new();
+        codex.origin = "process:codex".into();
+        let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
+            "/snapshot-only-do-not-read:/bin".into(),
+        ));
+        let config =
+            codex_config_in(&codex, &CodexSetup::default(), &snapshot).expect("a codex config");
+        assert_eq!(
+            config.env_set.get("PATH").map(String::as_str),
+            Some("/snapshot-only-do-not-read:/bin"),
+            "the snapshot's PATH must reach the config, not a fresh global read"
+        );
+        // An instance that already names its own PATH keeps it (the snapshot never overrides
+        // an explicit choice).
+        let mut named = std::collections::BTreeMap::from([(
+            "PATH".to_string(),
+            "/explicit-choice:/bin".to_string(),
+        )]);
+        with_operator_path(&mut named, &snapshot);
+        assert_eq!(
+            named.get("PATH").map(String::as_str),
+            Some("/explicit-choice:/bin")
+        );
     }
 
     // ── list_models ───────────────────────────────────────────────────────
