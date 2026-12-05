@@ -296,11 +296,9 @@ async fn health_env_shebang_uses_the_instance_snapshot_not_the_host() {
         assert_eq!(Path::new(r[1]), program);
     }
     assert_eq!(Path::new(records[0][2]), root.join("service"));
-    assert!(
-        records[1..]
-            .iter()
-            .all(|r| Path::new(r[2]) == root.join("session"))
-    );
+    assert!(records[1..]
+        .iter()
+        .all(|r| Path::new(r[2]) == root.join("session")));
 }
 
 #[tokio::test]
