@@ -467,6 +467,23 @@ pub(crate) fn tracks_own_objectives(has_spawner: bool) -> bool {
 pub(crate) struct SessionNotActive(pub String);
 
 /// An active chat session with a live Claude CLI subprocess
+/// What proved a session dead, kept so the proof can be re-checked just before acting:
+/// the child process's pid, or the very agent handle that was observed dead.
+/// Whether the child that was observed dead is still the one carrying the session: the SAME
+/// pid, and still gone.
+///
+/// `observed` is the pid captured at observation time; `current` is what the session carries
+/// now (a resume replaces it). Separated from the store so the rule is tested without building
+/// an `ActiveSession` (#1364).
+fn the_same_dead_child(observed: Option<u32>, current: Option<u32>) -> bool {
+    observed == current && process_alive(observed) == Some(false)
+}
+
+enum DeadProof {
+    Child(Option<u32>),
+    Handle(std::sync::Arc<crate::chat::agent_runtime::AgentSessionHandle>),
+}
+
 pub struct ActiveSession {
     /// The model's context window (tokens) the session was opened with, `None` when
     /// unknown: sizes the global cap of each turn's enrichment
@@ -20317,12 +20334,16 @@ impl ChatManager {
     /// runs `disconnect()`, whose `child.wait()` reaps the zombie, and removes the session
     /// from the live table, which frees the parent's slot and purges its background tasks.
     pub(crate) async fn close_sessions_of_dead_clis(&self) -> Vec<String> {
-        let dead: Vec<String> = {
+        // What was judged dead is kept WITH its identity (a pid, or the handle itself), so
+        // that it can be re-checked just before closing: a resume between the observation and
+        // the close gives the session a NEW process, and closing then would kill a session
+        // that is alive (measured review of #1364).
+        let mut dead: Vec<(String, DeadProof)> = {
             let sessions = self.active_sessions.read().await;
             sessions
                 .iter()
                 .filter(|(_, s)| process_alive(s.child_pid) == Some(false))
-                .map(|(id, _)| id.clone())
+                .map(|(id, s)| (id.clone(), DeadProof::Child(s.child_pid)))
                 .collect()
         };
         // The agent engine (the default): the provider's PROCESS is gone — observed by
@@ -20331,26 +20352,78 @@ impl ChatManager {
         // never did, and held its child slot. The constat matters as much as the
         // announcement: a session whose stream is mute announces nothing at all, which is how
         // the session measured on 10/11 (`cadfa92b`) held a dead handle for 8 hours.
-        let mut dead = dead;
         for handle in self.agent_runtime.handles().await {
-            if handle.provider_is_dead().await && !dead.contains(&handle.session_id) {
-                dead.push(handle.session_id.clone());
+            if handle.provider_is_dead().await
+                && !dead.iter().any(|(id, _)| id == &handle.session_id)
+            {
+                dead.push((handle.session_id.clone(), DeadProof::Handle(handle)));
             }
         }
-        for id in &dead {
+        self.close_these_dead_sessions(dead).await
+    }
+
+    /// Closes the sessions whose death proof still holds at the moment of acting, and only
+    /// those. Separated from the collection above so the "stale proof" branch is TESTED —
+    /// it is the whole point of #1364, and reaching it through the collector would need a
+    /// resume to happen at exactly the right instant.
+    async fn close_these_dead_sessions(&self, dead: Vec<(String, DeadProof)>) -> Vec<String> {
+        let mut closed = Vec::new();
+        for (id, proof) in dead {
+            if !self.still_the_dead_one(&id, &proof).await {
+                // The observation is stale: the session was revived by a resume between the
+                // look and the act. Leaving it alone is the whole point of the re-check.
+                tracing::info!(
+                    session_id = %id,
+                    "the session was revived before the watchdog closed it — left alone"
+                );
+                continue;
+            }
             warn!(session_id = %id, "CLI process is gone: closing its session (process_died)");
-            if let Err(e) = self
+            match self
                 .close_session_inner_with(
-                    id,
+                    &id,
                     true,
                     crate::episodes::models::close_reason::PROCESS_DIED,
                 )
                 .await
             {
-                warn!(session_id = %id, error = %e, "closing a session of a dead CLI failed");
+                Ok(()) => closed.push(id),
+                Err(e) => {
+                    warn!(session_id = %id, error = %e, "closing a session of a dead CLI failed")
+                }
             }
         }
-        dead
+        closed
+    }
+
+    /// Whether the session is STILL the dead one that was observed — same child pid, or the
+    /// very same agent handle — and still dead.
+    ///
+    /// Without this, the watchdog closed whatever carried the session id at close time: a
+    /// resume in between (the ordinary way a person brings a session back) put a live process
+    /// there, and the watchdog killed it (#1364).
+    async fn still_the_dead_one(&self, id: &str, proof: &DeadProof) -> bool {
+        match proof {
+            DeadProof::Child(pid) => {
+                let sessions = self.active_sessions.read().await;
+                the_same_dead_child(*pid, sessions.get(id).and_then(|s| s.child_pid))
+            }
+            DeadProof::Handle(observed) => {
+                let current = self
+                    .agent_runtime
+                    .handles()
+                    .await
+                    .into_iter()
+                    .find(|h| h.session_id == observed.session_id);
+                match current {
+                    Some(current) if std::sync::Arc::ptr_eq(&current, observed) => {
+                        current.provider_is_dead().await
+                    }
+                    // Another handle now carries this session id: it was revived.
+                    _ => false,
+                }
+            }
+        }
     }
 
     /// Runs [`Self::close_sessions_of_dead_clis`] every few seconds, so a dead CLI frees its
