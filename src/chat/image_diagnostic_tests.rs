@@ -370,8 +370,8 @@ async fn refused_evidence(images: bool, source: ImageSupportSource) {
         .map(|e| serde_json::from_str(&e.data).unwrap())
         .collect();
     assert_eq!(
-        persisted_errors,
-        [error.clone()],
+        persisted_errors.as_slice(),
+        std::slice::from_ref(&error),
         "the live error is the exact persisted/replay event"
     );
     rig.finish().await;

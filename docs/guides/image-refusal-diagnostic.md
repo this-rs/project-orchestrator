@@ -57,10 +57,19 @@ cargo test --locked --offline --lib chat::types::tests::image_diagnostic_round_t
 cargo test --locked --offline --lib chat::wire_contract:: -- --test-threads=1
 ```
 
-The manager's **unchanged** 11-test fixture previously produced seven causal
-missing-evidence assertions and four green controls on dd591. Positive acceptance
-requires all eleven green on the exact candidate commit, with its own validation
-proof; the historical baseline is not a transferred result. New unit tests check legacy
+The manager's 11-test fixture on frozen dd591 produced seven causal
+missing-evidence assertions and four green controls. Its strict-Clippy maintenance
+form compares `persisted_errors.as_slice()` with `std::slice::from_ref(&error)`
+instead of constructing `[error.clone()]`. It borrows the same single expected
+JSON value: count, order, equality and diagnostic assertions are unchanged.
+The maintenance descendant is therefore **not byte-exact** to the frozen baseline;
+this is a borrowing-only test adaptation, not a runtime or diagnostic change.
+
+Every result, including a historical green run, belongs to its exact tested
+commit, not to a descendant. Strict formatting and Clippy must pass before the
+candidate's new positive fixture/regression run. Positive acceptance requires
+all eleven green on that exact commit with its own validation proof; no earlier
+test or hook verdict is transferred. New unit tests check legacy
 round trips, all six origins (including positive evidence), capture-by-value,
 and refusal-cause scoping. Tests overlap in purpose; do not sum overlapping
 selections as unique provider capability measurements. Neither fake conformance
