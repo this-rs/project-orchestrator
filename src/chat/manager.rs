@@ -5436,11 +5436,17 @@ impl ChatManager {
 
     /// Update the process PATH used by Claude CLI subprocesses.
     pub async fn update_process_path(&self, path: Option<String>) {
+        // Acquire the async lock BEFORE publishing: cancelling a future waiting for it
+        // must not change the global PATH/generation without its runtime setting.
+        let mut env = self.env_config.write().await;
         // The factories that start `codex` / an ACP agent have no manager at hand, and
         // they read the operator's PATH from `chat::process_env`: one value, written here
         // and read there, so a probe and a session cannot disagree.
+        // No await separates publication and assignment. Release the env lock before
+        // taking any cache/prober lock; PATH read guards never await an env lock.
         super::process_env::set_operator_path(path.clone());
-        self.env_config.write().await.process_path = path;
+        env.process_path = path;
+        drop(env);
         // A probe cached under the OLD PATH is not the CLI this PATH names (HOST-TOOLCHAIN):
         // forget it so the next question looks at the machine again, without waiting out
         // the TTL. Cached providers need no clearing here — `provider_for` reuses one only

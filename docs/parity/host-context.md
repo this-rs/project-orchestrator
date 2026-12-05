@@ -84,12 +84,40 @@ The isolated `1432ea4e9` baseline actually reproduced the clear-only discrepancy
 builders selected configured B before clearing; afterwards legacy selected service S
 while the agent selected boot C. The service-only control passed. These helpers were
 only located, never executed, and no provider/account/SSH connection was opened.
-The candidate now shares the selector across legacy and agent capture, but its positive
-execution and regressions are not yet attested by this source change.
+The later frozen `6a3ba1b22` passed these two clear witnesses and its 480 named synthetic
+regressions. Those earlier results attest that earlier source, not a later cancellation fix.
 
-This does not make `update_process_path` cancellation-safe or make runtime settings and
-YAML a transaction. Those double-publication/persistence questions are tracked separately;
-no lock order, remote launch, CLI spelling or cwd policy is changed here.
+### Cancelling a PATH update while its runtime lock is held
+
+The frozen tests-only `1fc8de069` actually reproduced a separate cancellation defect:
+with runtime A locked, polling an owned update-to-B future once returned Pending; dropping
+that owner still left the global snapshot at B/generation 2 while runtime and the real GET
+handler retained A (before generation 1). The same pending future, when allowed to finish
+after unlock, correctly produced B/B/generation 2. Exactly one outer witness failed at the
+causal assertion and the control passed; the failed child is not an extra test. No provider,
+helper, authenticated connection or HTTP listener was opened.
+
+The candidate now acquires the async runtime write lock before publishing the global PATH.
+Once acquired, publication and runtime assignment are synchronous with no intervening await;
+the runtime guard is explicitly dropped before CLI-cache invalidation. Cancelling while
+waiting for that lock therefore has no publication side effect. The global normalization,
+generation rule, snapshot/cache identities and ABA publication decision are unchanged.
+The two causal/control tests are byte-exact to `1fc8de069`; a positive execution of this new
+source and its named regressions is still required, not inferred from the source order.
+
+Source lock-order review found no global PATH read guard awaiting the runtime lock: ordinary
+snapshot capture releases its guard before async work; the provider publication closure takes
+async cache/prober locks first, then holds only the synchronous PATH read guard. Legacy
+options take the runtime read lock but use the shared fallback selector, not the global lock.
+The setter now takes runtime then global, releases both, and only then invalidates the probe.
+This is a cancellation boundary correction, not an atomic transaction for all independent
+readers or proof of the whole concurrent matrix. Config constructors keep their own authority;
+remote launch, raw CLI spelling, cwd and clear-to-None policy do not change.
+
+YAML persistence is still a separate operation which may fail or be cancelled; runtime/YAML
+transactionality, the separate CLI-path setter, real HTTP timeout/disconnect behavior and
+multi-manager semantics are not repaired or attested by these witnesses. There is no blind
+Drop rollback and no claimed inversion of Tokio's lock queue.
 
 The configure→clear-to-None→open→health→switch/resume cycle, external host-PATH changes and actual
 remote/authenticated tooling remain separate proof obligations. Health/session synthetic helpers
