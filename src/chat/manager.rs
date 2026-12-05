@@ -45115,3 +45115,7 @@ mod owner_not_silent_tests {
 #[cfg(test)]
 #[path = "preview_read_only_tests.rs"]
 pub(crate) mod preview_read_only_tests;
+
+#[cfg(test)]
+#[path = "image_diagnostic_tests.rs"]
+mod image_diagnostic_tests;
