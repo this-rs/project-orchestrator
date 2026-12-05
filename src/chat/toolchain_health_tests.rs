@@ -117,6 +117,9 @@ async fn isolate(name: &str, case: &str) {
         .env(FAKE, fake_binary())
         .env(CANARY, "synthetic-host-value-never-printed")
         .kill_on_drop(true);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     let out = tokio::time::timeout(Duration::from_secs(45), command.output())
         .await
         .expect("isolated test deadline")
