@@ -437,9 +437,18 @@ pub fn apply(slot: Slot, signature: &TaskSignature, pool: &[ModelFacts]) -> Opti
 
 /// Health of an instance, remembered for a short while so a decision never
 /// probes N instances. One probe per instance per window.
+///
+/// Keyed by `(instance, the operator PATH generation it was measured under)`: a PATH change
+/// bumps the generation, so a health measured under the OLD PATH is never read under the new
+/// one. A slow probe of `A` stores under `A`'s generation and cannot shadow `B` (HOST-TOOLCHAIN,
+/// review of 288d90033).
 pub struct HealthCache {
     ttl: Duration,
-    entries: Mutex<HashMap<String, (Instant, bool)>>,
+    entries: Mutex<HashMap<(String, u64), (Instant, bool)>>,
+    /// The newest generation ever written. A write under an OLDER generation (a slow probe that
+    /// started before a PATH change) is dropped, not stored, so the map never grows past the
+    /// entries of one generation (true bound, review of 6e4c34720).
+    high: std::sync::atomic::AtomicU64,
 }
 
 impl HealthCache {
@@ -448,6 +457,7 @@ impl HealthCache {
         Self {
             ttl,
             entries: Mutex::new(HashMap::new()),
+            high: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -456,21 +466,32 @@ impl HealthCache {
         Self::new(Duration::from_secs(60))
     }
 
-    /// The remembered health of `provider_id`, `None` when absent or expired.
-    pub fn get(&self, provider_id: &str, now: Instant) -> Option<bool> {
+    /// The remembered health of `provider_id` under `generation`, `None` when absent or
+    /// expired — including when it was measured under another PATH generation.
+    pub fn get(&self, provider_id: &str, generation: u64, now: Instant) -> Option<bool> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries
-            .get(provider_id)
+            .get(&(provider_id.to_owned(), generation))
             .filter(|(at, _)| now.saturating_duration_since(*at) < self.ttl)
             .map(|(_, healthy)| *healthy)
     }
 
-    /// Remembers a measure.
-    pub fn put(&self, provider_id: &str, healthy: bool, now: Instant) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(provider_id.to_owned(), (now, healthy));
+    /// Remembers a measure under `generation`, and BOUNDS growth: a write under a generation
+    /// OLDER than the newest one seen (a slow probe that started before a PATH change) is
+    /// dropped — storing it would re-add an unreachable entry and let a straggler grow the map.
+    /// A newer generation drops the entries of the older one.
+    pub fn put(&self, provider_id: &str, generation: u64, healthy: bool, now: Instant) {
+        use std::sync::atomic::Ordering;
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let high = self.high.load(Ordering::SeqCst);
+        if generation < high {
+            return; // a straggler from an older generation: never stored
+        }
+        if generation > high {
+            self.high.store(generation, Ordering::SeqCst);
+            entries.retain(|(_, g), _| *g >= generation);
+        }
+        entries.insert((provider_id.to_owned(), generation), (now, healthy));
     }
 
     /// Forgets every measure: the next pool build checks again. Called when the vault
@@ -482,19 +503,20 @@ impl HealthCache {
             .clear();
     }
 
-    /// The remembered health, else `probe()`'s answer, remembered. `probe` runs
-    /// at most once per instance per window.
+    /// The remembered health under `generation`, else `probe()`'s answer, remembered.
+    /// `probe` runs at most once per instance per generation per window.
     pub fn get_or_probe(
         &self,
         provider_id: &str,
+        generation: u64,
         now: Instant,
         probe: impl FnOnce() -> bool,
     ) -> bool {
-        if let Some(healthy) = self.get(provider_id, now) {
+        if let Some(healthy) = self.get(provider_id, generation, now) {
             return healthy;
         }
         let healthy = probe();
-        self.put(provider_id, healthy, now);
+        self.put(provider_id, generation, healthy, now);
         healthy
     }
 }
@@ -672,33 +694,83 @@ mod tests {
     }
 
     #[test]
-    fn health_is_probed_once_per_instance_per_window() {
+    fn health_is_probed_once_per_instance_per_generation_per_window() {
         let cache = HealthCache::new(Duration::from_secs(60));
         let t0 = Instant::now();
+        let gen = 0u64;
         let mut probes = 0;
         for _ in 0..5 {
-            assert!(cache.get_or_probe("a", t0, || {
+            assert!(cache.get_or_probe("a", gen, t0, || {
                 probes += 1;
                 true
             }));
         }
         assert_eq!(probes, 1);
         // Another instance is its own entry; an expired entry is probed again.
-        assert!(!cache.get_or_probe("b", t0, || false));
+        assert!(!cache.get_or_probe("b", gen, t0, || false));
         let later = t0 + Duration::from_secs(61);
-        assert_eq!(cache.get("a", later), None);
-        assert!(!cache.get_or_probe("a", later, || false));
+        assert_eq!(cache.get("a", gen, later), None);
+        assert!(!cache.get_or_probe("a", gen, later, || false));
+        // A PATH change (generation) is a MISS: a health measured under the old PATH is not
+        // read under the new one, so a stale `A` cannot shadow `B` (HOST-TOOLCHAIN).
+        assert_eq!(cache.get("a", gen + 1, t0), None);
+        assert!(cache.get_or_probe("a", gen + 1, t0, || true));
     }
 
     #[test]
     fn clearing_forgets_every_measure_within_the_window() {
         let cache = HealthCache::new(Duration::from_secs(60));
         let t0 = Instant::now();
-        cache.put("vault-keyed", false, t0);
-        cache.put("other", true, t0);
+        let gen = 0u64;
+        cache.put("vault-keyed", gen, false, t0);
+        cache.put("other", gen, true, t0);
         cache.clear();
-        assert_eq!(cache.get("vault-keyed", t0), None);
-        assert_eq!(cache.get("other", t0), None);
+        assert_eq!(cache.get("vault-keyed", gen, t0), None);
+        assert_eq!(cache.get("other", gen, t0), None);
+    }
+
+    /// A slow probe of the SAME instance (finished after the PATH changed to `B`) stores under
+    /// `A`'s OLD generation — with the SAME provider id, so an id-only cache would have let the
+    /// late write overwrite B. The generation key + high-watermark drop it: B stays, the old
+    /// write is never stored (HOST-TOOLCHAIN, review of 6e4c34720).
+    #[test]
+    fn a_slow_a_measured_after_b_does_not_shadow_b_for_the_same_instance() {
+        let cache = HealthCache::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let (gen_a, gen_b) = (0u64, 1u64);
+        // The instance measured healthy under the current generation B.
+        cache.put("p", gen_b, true, t0);
+        // A slow probe of the SAME instance completes later, under the OLD generation A.
+        cache.put("p", gen_a, false, t0);
+        assert_eq!(cache.get("p", gen_b, t0), Some(true), "B intact");
+        assert_eq!(
+            cache.get("p", gen_a, t0),
+            None,
+            "the old write was not stored"
+        );
+    }
+
+    /// Growth is truly bounded: a newer generation drops the older entries, and a straggler
+    /// write under an older generation is dropped rather than re-added — 100 late generations
+    /// do not grow the map.
+    #[test]
+    fn the_health_cache_is_bounded_across_generations() {
+        let cache = HealthCache::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        // A newer generation drops the older one.
+        cache.put("a", 0, true, t0);
+        cache.put("a", 1, false, t0);
+        assert_eq!(cache.get("a", 0, t0), None, "the old generation was pruned");
+        assert_eq!(cache.get("a", 1, t0), Some(false));
+        // 100 LATE writes under older generations are dropped, not stored.
+        cache.put("p", 1000, true, t0);
+        for g in 0..100u64 {
+            cache.put("late", g, false, t0);
+        }
+        for g in 0..100u64 {
+            assert_eq!(cache.get("late", g, t0), None, "a straggler was stored");
+        }
+        assert_eq!(cache.get("p", 1000, t0), Some(true));
     }
 
     #[test]

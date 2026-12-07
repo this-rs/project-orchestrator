@@ -2944,9 +2944,10 @@ mod auto_on_a_locked_vault {
         let s = setup(Given::default()).await;
         unlock(&s).await;
         let routing = s.manager.cognitive_routing().unwrap();
+        let generation = crate::chat::process_env::LaunchSnapshot::capture().generation;
         routing
             .health
-            .put("local", false, std::time::Instant::now());
+            .put("local", generation, false, std::time::Instant::now());
         s.manager.vault_unlocked().await;
         resolve(&s)
             .await
