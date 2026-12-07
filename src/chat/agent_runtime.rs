@@ -41,7 +41,8 @@ use super::provider::event_map::{
 use super::provider::outage::{HoldPolicy, OutageNotice, OutagePolicy, TurnHold};
 use super::spill::SpillConfig;
 use super::types::{
-    BackgroundTaskInfo, ChatEvent, PendingMessage, PendingMessageKind, PermissionAnswerScope,
+    BackgroundTaskInfo, ChatEvent, ImageDiagnostic, ImageEvidence, PendingMessage,
+    PendingMessageKind, PermissionAnswerScope,
 };
 use crate::neo4j::models::ChatEventRecord;
 #[allow(unused_imports)]
@@ -467,9 +468,18 @@ impl CliInput {
 }
 
 /// The error a turn whose images were refused shows: `code: images_refused`, the
-/// `reason` (`unsupported`: the model has no vision; `invalid`: a picture the
-/// provider will not take; `unreadable`: the backend could not read it).
+/// `reason` (`unsupported`: this operation was refused by the adapter or model;
+/// `invalid`: a picture the provider will not take; `unreadable`: the backend
+/// could not read it). A refusal alone does not measure the model's vision.
 pub(crate) fn images_refused(reason: &str, message: String) -> ChatEvent {
+    images_refused_with_diagnostic(reason, message, None)
+}
+
+fn images_refused_with_diagnostic(
+    reason: &str,
+    message: String,
+    image_diagnostic: Option<ImageDiagnostic>,
+) -> ChatEvent {
     ChatEvent::Error {
         message,
         parent_tool_use_id: None,
@@ -477,6 +487,7 @@ pub(crate) fn images_refused(reason: &str, message: String) -> ChatEvent {
         reason: Some(reason.to_string()),
         index: None,
         request_id: None,
+        image_diagnostic,
     }
 }
 
@@ -502,10 +513,20 @@ fn is_nexus_image_refusal(detail: &str) -> bool {
 /// `InvalidRequest` included, is not about the images (`None`): it goes the way
 /// of every failed turn.
 fn image_refusal(error: &ProviderError) -> Option<ChatEvent> {
+    image_refusal_with_evidence(error, None)
+}
+
+/// The same legacy refusal, enriched only by facts captured for this send.
+/// Invalid image contents and unrelated errors never borrow those facts.
+fn image_refusal_with_evidence(
+    error: &ProviderError,
+    evidence: Option<ImageEvidence>,
+) -> Option<ChatEvent> {
     match error {
-        ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused(
+        ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused_with_diagnostic(
             "unsupported",
             "Error: Image input is unavailable through this conversation's agent adapter or model: the message was not sent.".to_string(),
+            evidence.map(|evidence| ImageDiagnostic { evidence }),
         )),
         ProviderError::InvalidRequest { detail } if is_nexus_image_refusal(detail) => Some(images_refused(
             "invalid",
@@ -2130,20 +2151,28 @@ impl AgentSessionHandle {
         if let Some(turns) = &self.admission {
             turns.admit(self.graph.as_ref(), &self.provider_id).await?;
         }
+        // Capture the attempted SESSION, not the opening handle's snapshot or a
+        // routing candidate. Routing/set_model/admission have already finished;
+        // no await or extra routing/catalogue/health read intervenes before send.
+        // Keep this value even if the operation refuses an advertised positive.
+        let image_evidence =
+            (!images.is_empty()).then(|| ImageEvidence::from(self.session.capabilities()));
         let sent_turn = self.session.send_turn(input.clone()).await;
         if sent_turn.is_err() {
             self.settle_admission(super::turn_admission::Ending::NeverSent);
         }
         let stream = match sent_turn {
             Ok(stream) => stream,
-            Err(error) if !images.is_empty() => match image_refusal(&error) {
-                Some(event) => {
-                    tracing::info!(session_id = %self.session_id, %error, "the provider refused the attached images");
-                    self.emit(event).await;
-                    return Ok(None);
+            Err(error) if !images.is_empty() => {
+                match image_refusal_with_evidence(&error, image_evidence) {
+                    Some(event) => {
+                        tracing::info!(session_id = %self.session_id, %error, "the provider refused the attached images");
+                        self.emit(event).await;
+                        return Ok(None);
+                    }
+                    None => return Err(error),
                 }
-                None => return Err(error),
-            },
+            }
             Err(error) => return Err(error),
         };
         // A user's message the provider accepted is the answer to the question left open, if
@@ -3660,6 +3689,7 @@ pub(crate) fn cancel_refused_event(capability: &str) -> ChatEvent {
         reason: Some(capability.to_string()),
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 
@@ -6015,6 +6045,55 @@ mod adopt_tests {
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[test]
+    fn attempted_image_evidence_is_copied_not_reconstructed_after_the_refusal() {
+        use nexus_claude::agent::ImageSupportSource;
+        let mut caps = Capabilities::none();
+        caps.images = true;
+        caps.images_source = ImageSupportSource::Reported;
+        let evidence = ImageEvidence::from(&caps);
+        // A later observation cannot change the facts of this attempted send.
+        caps.images = false;
+        caps.images_source = ImageSupportSource::Adapter;
+        let refusal = ProviderError::unsupported("images");
+        let legacy = serde_json::to_value(image_refusal(&refusal).unwrap()).unwrap();
+        let mut enriched =
+            serde_json::to_value(image_refusal_with_evidence(&refusal, Some(evidence)).unwrap())
+                .unwrap();
+        assert_eq!(
+            enriched.as_object_mut().unwrap().remove("image_diagnostic"),
+            Some(serde_json::json!({"evidence": {"images": true, "images_source": "reported"}}))
+        );
+        assert_eq!(
+            enriched, legacy,
+            "message/code/reason and all legacy fields are unchanged"
+        );
+        assert!(!caps.images);
+        assert_eq!(caps.images_source, ImageSupportSource::Adapter);
+    }
+
+    #[test]
+    fn only_unsupported_images_borrows_the_attempted_image_evidence() {
+        let evidence = ImageEvidence::from(&Capabilities::none());
+        let invalid = ProviderError::invalid("image media type `image/bmp` is not one of ...");
+        let invalid_event =
+            serde_json::to_value(image_refusal_with_evidence(&invalid, Some(evidence)).unwrap())
+                .unwrap();
+        assert_eq!(invalid_event["reason"], "invalid");
+        assert!(invalid_event.get("image_diagnostic").is_none());
+        for error in [
+            ProviderError::unsupported("hooks"),
+            ProviderError::Overloaded,
+            ProviderError::invalid("context length exceeded: 140000 tokens, 128000 allowed"),
+        ] {
+            assert!(image_refusal_with_evidence(&error, Some(evidence)).is_none());
+        }
+        let unreadable =
+            serde_json::to_value(images_refused("unreadable", "unchanged".into())).unwrap();
+        assert!(unreadable.get("image_diagnostic").is_none());
+    }
+
     #[test]
     fn the_turn_input_is_the_text_then_the_images_in_order() {
         let images = [
