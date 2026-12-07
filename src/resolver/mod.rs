@@ -10,6 +10,7 @@ use crate::neo4j::traits::*;
 
 pub mod resolve_cache;
 pub mod suffix_index;
+pub mod sveltekit;
 pub mod symbol_table;
 
 pub use resolve_cache::ResolveCache;
@@ -38,6 +39,9 @@ pub struct ImportResolutionContext {
     pub c_include_paths: Vec<String>,
     /// Whether CMake include paths have been loaded (distinguishes empty result from not-yet-loaded)
     pub cmake_loaded: bool,
+    /// SvelteKit apps of the project and their import aliases (`$lib`, `kit.alias`),
+    /// found among the synced paths (their `svelte.config.*`)
+    pub sveltekit: sveltekit::SvelteKitApps,
 }
 
 impl ImportResolutionContext {
@@ -55,6 +59,7 @@ impl ImportResolutionContext {
             psr4_loaded: false,
             c_include_paths: Vec::new(),
             cmake_loaded: false,
+            sveltekit: sveltekit::SvelteKitApps::from_paths(file_paths),
         }
     }
 
