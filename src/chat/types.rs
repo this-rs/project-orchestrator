@@ -706,6 +706,31 @@ impl BackgroundTool {
     }
 }
 
+/// The image facts of the session actually attempted, captured immediately before
+/// its send. The source keeps the SDK's six origins; an unknown fact is not a
+/// negative assertion about the model or permission to send another image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageEvidence {
+    pub images: bool,
+    pub images_source: nexus_claude::agent::ImageSupportSource,
+}
+
+impl From<&nexus_claude::agent::Capabilities> for ImageEvidence {
+    fn from(capabilities: &nexus_claude::agent::Capabilities) -> Self {
+        Self {
+            images: capabilities.images,
+            images_source: capabilities.images_source,
+        }
+    }
+}
+
+/// Diagnostic of ONE rejected image operation, not a capability change or gate.
+/// No routing-pool projection is invented when this attempt has no such fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageDiagnostic {
+    pub evidence: ImageEvidence,
+}
+
 /// Events emitted by the chat system (sent via WebSocket / broadcast)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -964,6 +989,10 @@ pub enum ChatEvent {
         /// several requests waiting puts the refusal on the right one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The pre-send facts of this attempted session, only for Unsupported(images).
+        /// Absent on legacy events and on other refusal causes; never changes the gate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_diagnostic: Option<ImageDiagnostic>,
     },
     /// User's decision on a permission request (allow or deny).
     /// Persisted alongside the original PermissionRequest so the decision
@@ -2551,6 +2580,59 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn legacy_errors_omit_image_diagnostic_and_still_round_trip() {
+        let legacy = serde_json::json!({
+            "type": "error", "message": "unchanged", "code": "images_refused",
+            "reason": "unsupported", "request_id": "request-1"
+        });
+        let event: ChatEvent = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            &event,
+            ChatEvent::Error {
+                image_diagnostic: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+    }
+
+    #[test]
+    fn image_diagnostic_round_trips_all_six_origins_without_rewriting_positive_evidence() {
+        use nexus_claude::agent::ImageSupportSource;
+        for (images, source, spelling) in [
+            (false, ImageSupportSource::Unknown, "unknown"),
+            (false, ImageSupportSource::Adapter, "adapter"),
+            (false, ImageSupportSource::Catalog, "catalog"),
+            (true, ImageSupportSource::Reported, "reported"),
+            (false, ImageSupportSource::Configured, "configured"),
+            (false, ImageSupportSource::Probed, "probed"),
+        ] {
+            let wire = serde_json::json!({
+                "type": "error", "message": "unchanged", "code": "images_refused",
+                "reason": "unsupported", "image_diagnostic": {
+                    "evidence": { "images": images, "images_source": spelling }
+                }
+            });
+            let event: ChatEvent = serde_json::from_value(wire.clone()).unwrap();
+            let ChatEvent::Error {
+                image_diagnostic: Some(diagnostic),
+                ..
+            } = &event
+            else {
+                panic!("the typed diagnostic was lost");
+            };
+            assert_eq!(
+                diagnostic.evidence,
+                ImageEvidence {
+                    images,
+                    images_source: source
+                }
+            );
+            assert_eq!(serde_json::to_value(event).unwrap(), wire);
+        }
+    }
+
+    #[test]
     fn test_chat_request_deserialize() {
         let json = r#"{
             "message": "Hello",
@@ -2825,6 +2907,7 @@ mod tests {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::PermissionDecision {
                 id: "pr_1".into(),
@@ -3241,6 +3324,7 @@ mod tests {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::PermissionRequest {
                 id: "pr1".into(),

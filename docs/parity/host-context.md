@@ -38,6 +38,91 @@ with permission to disclose contents.
 Nexus executable discovery landed in `665528cb` (#166). Consume that revision rather than
 copying the old uncommitted PATH patch from a different checkout.
 
+## Claude Code instance health is not a future session launch (HOST-TOOLCHAIN)
+
+The built-in provider keeps `cli_path` exactly as configured: absent, bare, relative or absolute.
+It does not turn a relative executable into a service-cwd absolute path in the registry. The SDK
+resolves each opening against that session's actual `SessionSpec.cwd` and final PATH, including
+relative PATH entries. An explicitly missing configured name must not fall back to the default CLI.
+
+Instance health has no future `SessionSpec`. `BuiltinProviders` captures its service cwd once and
+passes an explicit SDK `health_context: LaunchContext` with only the instance PATH/cwd coordinate.
+The SDK's existing local resolver/preflight owns the probe; the backend adds no duplicate resolver,
+process-wide `set_current_dir`/environment mutation, session environment or MCP credentials. A
+failed cwd capture leaves an incomplete explicit context and health refuses it instead of guessing
+another coordinate or silently probing the host context. The health cwd is immutable for the life
+of that built-in source; making it configurable would require updating its cache identity.
+
+`LaunchSnapshot.process_path = None` remains the **policy** “use the server's own PATH”, not an empty
+PATH and not a byte-exact host PATH snapshot. `LaunchContext::from_path(None)` captures that host
+PATH at provider construction. An explicit PATH stays explicit. The existing full snapshot cache
+key, generation-bounded health cache and synchronous ABA publication guard remain in force.
+A healthy instance does not prove that every future session cwd resolves the same executable.
+
+### Integration status and remaining proof
+
+The frozen baseline `aa24499` actually ran the four isolated synthetic cases: configured/default
+relative resolution and env-shebang instance health failed at their causal assertions after a
+completed fake turn; the missing configured-name witness passed. This is a measured counterproof,
+not a claim that the correction is green. The four tests are unchanged in the positive candidate.
+
+All four Nexus dependency entries and `Cargo.lock` now pin the same public SDK revision
+`9d49723a37fa3526d15b16b0cbdfd4862475c903`, which provides `health_context`. The lock changes only
+the two Nexus source URLs; existing package versions, checksums and dependency edges are retained.
+The four isolated cases and preview/snapshot regressions must still pass with same-revision fakes.
+This source pin alone does not attest compilation, Clippy, CI, binary distribution or total parity.
+
+### Clearing a configured PATH does not erase the boot alternative
+
+The shared selection rule is a nonblank configured value, then a nonblank
+`CHAT_PROCESS_PATH`, then `None` (inherit the service PATH). Blank means absent; winning
+bytes are not trimmed, split or resolved. Legacy options start from that manager's own
+runtime setting, not another manager's global snapshot. Explicit snapshots made with
+`from_process_path(None)` remain `None`; generation and cache publication are unchanged.
+
+The isolated `1432ea4e9` baseline actually reproduced the clear-only discrepancy: both
+builders selected configured B before clearing; afterwards legacy selected service S
+while the agent selected boot C. The service-only control passed. These helpers were
+only located, never executed, and no provider/account/SSH connection was opened.
+The later frozen `6a3ba1b22` passed these two clear witnesses and its 480 named synthetic
+regressions. Those earlier results attest that earlier source, not a later cancellation fix.
+
+### Cancelling a PATH update while its runtime lock is held
+
+The frozen tests-only `1fc8de069` actually reproduced a separate cancellation defect:
+with runtime A locked, polling an owned update-to-B future once returned Pending; dropping
+that owner still left the global snapshot at B/generation 2 while runtime and the real GET
+handler retained A (before generation 1). The same pending future, when allowed to finish
+after unlock, correctly produced B/B/generation 2. Exactly one outer witness failed at the
+causal assertion and the control passed; the failed child is not an extra test. No provider,
+helper, authenticated connection or HTTP listener was opened.
+
+The candidate now acquires the async runtime write lock before publishing the global PATH.
+Once acquired, publication and runtime assignment are synchronous with no intervening await;
+the runtime guard is explicitly dropped before CLI-cache invalidation. Cancelling while
+waiting for that lock therefore has no publication side effect. The global normalization,
+generation rule, snapshot/cache identities and ABA publication decision are unchanged.
+The two causal/control tests are byte-exact to `1fc8de069`; a positive execution of this new
+source and its named regressions is still required, not inferred from the source order.
+
+Source lock-order review found no global PATH read guard awaiting the runtime lock: ordinary
+snapshot capture releases its guard before async work; the provider publication closure takes
+async cache/prober locks first, then holds only the synchronous PATH read guard. Legacy
+options take the runtime read lock but use the shared fallback selector, not the global lock.
+The setter now takes runtime then global, releases both, and only then invalidates the probe.
+This is a cancellation boundary correction, not an atomic transaction for all independent
+readers or proof of the whole concurrent matrix. Config constructors keep their own authority;
+remote launch, raw CLI spelling, cwd and clear-to-None policy do not change.
+
+YAML persistence is still a separate operation which may fail or be cancelled; runtime/YAML
+transactionality, the separate CLI-path setter, real HTTP timeout/disconnect behavior and
+multi-manager semantics are not repaired or attested by these witnesses. There is no blind
+Drop rollback and no claimed inversion of Tokio's lock queue.
+
+The configure→clear-to-None→open→health→switch/resume cycle, external host-PATH changes and actual
+remote/authenticated tooling remain separate proof obligations. Health/session synthetic helpers
+do not attest a real gh/SSH account, remote transport or the installed application's executable.
+
 ## Initial harness matrix (before the remaining HOST tasks)
 
 | Harness | HOME | Final shell filter | Network / roots | SSH transport |
@@ -100,3 +185,46 @@ explicit GH_CONFIG_DIR/account/Enterprise routing, Codex/ACP-owned shell context
 shipped binary still need separate implementation/verification. Do not equate an isolated
 HOME's missing login with a missing host login, and do not send an Enterprise credential as a
 generic `GH_TOKEN`. Synthetic helper tests do not attest a real authenticated connection.
+
+## Roots — extra directories at opening only (HOST-ROOTS, 04/12/2026)
+
+This slice resolves local `extra_dirs` when a session opens. It does **not** close the whole
+roots contract or attest a shipped binary. It imports the opening-only change `c3a4b476` and
+its historical documentation `54046f68`; no neutral-root, restart, resume or cascade work is
+included. PO task `e6f6637c-699d-4068-ac58-7c9ff9a1f4f9`, slice decision
+`ca725887-4cca-426c-92aa-7051056e08cb`.
+
+| Opening case | Result |
+|---|---|
+| existing extra directory, including an internal/external alias | validate the effective target against the host deny list and hand the effective spelling to the harness |
+| absent / dangling alias / moved target / not a directory | explicit extra directory: refuse opening with HTTP 422 `root_unrepresentable`, not retryable; workspace-derived directory: omit it and give a notice |
+| effective target is a denied place | refuse an explicit directory, or omit a workspace-derived directory; the user-facing reason repeats only the declared spelling, not a hidden denied target |
+| child inherits a workspace | apply the existing parent clamp before producing notices; an alias removed from the final grant is not announced as reachable |
+| session working directory | backend `cwd` stays declared for project lookup and graph hooks; this change does not add a backend effective-cwd proof |
+
+Canonicalizing backend `cwd` at this seam previously hid a session's project from its graph
+hooks, whose lookup compares declared `cwd` and project `root_path`
+(`chat::agent_e2e_tests::parity::the_graph_hooks_answer_after_a_tool_and_before_a_compaction`).
+The SDK's separate Codex roots seam is present in public Nexus `96e93e7e`; its synthetic
+`fake_codex` evidence is not evidence that a real Codex sandbox accepts these writes.
+
+Hooks: `crate::chat::envelope::{effective_path, denied_place, RootRejection,
+resolve_harness_root}`, `ChatManager::resolve_add_dirs` and `ResolvedAddDirs`. Both opening
+paths keep their own engine notices after the root notices. ACP's lack of extra-directory
+support and remote engines' path semantics are unchanged, not solved by this slice.
+
+**Evidence boundary.** The original author reported 368 green tests for the original
+opening lot and a resolver-bypass counterexample with 10 red tests. Those are historical
+results for the original source, **not** validation of this integration on public PR1416.
+The integration adds guards for Unix-only symlink fixtures and two real manager-opening
+fixtures: a denied workspace alias does not disclose its target, and a child's final grant,
+provider spec and notices agree after the existing parent clamp. Their compilation, execution
+and discriminating mutations must be checked on the new integration revision before claiming
+success; source review or formatting alone is not test execution.
+
+**Remaining limits.** No proof is added for old stored roots, resume/provider switch,
+neutral-root lifecycle, restart ownership, deletion/cascade, distant/SSH roots or real Codex
+Seatbelt writes. The existing parent clamp still fails closed if a parent's stored spelling
+can no longer establish that a resolved directory is within its roots; this slice does not
+repair or broaden that boundary. Canonicalization at opening is not a durable identity or a
+TOCTOU guarantee against later filesystem replacement. These limits remain separate work.

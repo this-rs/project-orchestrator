@@ -389,6 +389,7 @@ pub fn ws_error_event(error: &anyhow::Error) -> Option<crate::chat::types::ChatE
         reason: Some(code),
         index: None,
         request_id: None,
+        image_diagnostic: None,
     })
 }
 

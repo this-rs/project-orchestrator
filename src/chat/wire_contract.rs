@@ -487,6 +487,13 @@ fn server_examples() -> Vec<ServerExample> {
                 index: Some(2),
                 // Only a refused permission scope carries it (`permission_scope_unsupported`).
                 request_id: Some(s("pr_1")),
+                // The full sample is a union of optional fields, not one causal operation.
+                image_diagnostic: Some(crate::chat::types::ImageDiagnostic {
+                    evidence: crate::chat::types::ImageEvidence {
+                        images: false,
+                        images_source: nexus_claude::agent::ImageSupportSource::Unknown,
+                    },
+                }),
             },
             ChatEvent::Error {
                 message: s("Tool execution failed: permission denied"),
@@ -495,6 +502,7 @@ fn server_examples() -> Vec<ServerExample> {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
         ),
         ServerExample::new(
@@ -1415,6 +1423,23 @@ fn derived_fields_mark_optional_and_nullable() {
         result["error_message"],
         json!({ "type": "string", "required": false })
     );
+
+    // IMAGES57ff: keep the optional diagnostic in the full sample, never the
+    // legacy minimal sample. The nested six-origin evidence is typed by Error.
+    let error = &doc["events"]["error"];
+    assert_eq!(
+        error["fields"]["image_diagnostic"],
+        json!({"type": "object", "required": false})
+    );
+    assert_eq!(
+        error["examples"]["full"]["image_diagnostic"],
+        json!({
+            "evidence": {"images": false, "images_source": "unknown"}
+        })
+    );
+    assert!(error["examples"]["minimal"]
+        .get("image_diagnostic")
+        .is_none());
 
     // Empty `Vec` skipped → not required.
     let init = &doc["events"]["system_init"]["fields"];
