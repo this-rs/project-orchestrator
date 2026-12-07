@@ -455,6 +455,12 @@
       "examples": {
         "full": {
           "code": "refs_invalid",
+          "image_diagnostic": {
+            "evidence": {
+              "images": false,
+              "images_source": "unknown"
+            }
+          },
           "index": 2,
           "message": "Tool execution failed: permission denied",
           "parent_tool_use_id": "toolu_01ParentTask0000000000",
@@ -471,6 +477,10 @@
         "code": {
           "required": false,
           "type": "string"
+        },
+        "image_diagnostic": {
+          "required": false,
+          "type": "object"
         },
         "index": {
           "required": false,

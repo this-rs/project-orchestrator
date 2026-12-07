@@ -41,8 +41,8 @@ use super::provider::event_map::{
 use super::provider::outage::{HoldPolicy, OutageNotice, OutagePolicy, TurnHold};
 use super::spill::SpillConfig;
 use super::types::{
-    BackgroundTaskInfo, ChatEvent, HostContextDiagnostic, PendingMessage, PendingMessageKind,
-    PermissionAnswerScope,
+    BackgroundTaskInfo, ChatEvent, HostContextDiagnostic, ImageDiagnostic, ImageEvidence,
+    PendingMessage, PendingMessageKind, PermissionAnswerScope,
 };
 use crate::neo4j::models::ChatEventRecord;
 #[allow(unused_imports)]
@@ -468,9 +468,18 @@ impl CliInput {
 }
 
 /// The error a turn whose images were refused shows: `code: images_refused`, the
-/// `reason` (`unsupported`: the model has no vision; `invalid`: a picture the
-/// provider will not take; `unreadable`: the backend could not read it).
+/// `reason` (`unsupported`: this operation was refused by the adapter or model;
+/// `invalid`: a picture the provider will not take; `unreadable`: the backend
+/// could not read it). A refusal alone does not measure the model's vision.
 pub(crate) fn images_refused(reason: &str, message: String) -> ChatEvent {
+    images_refused_with_diagnostic(reason, message, None)
+}
+
+fn images_refused_with_diagnostic(
+    reason: &str,
+    message: String,
+    image_diagnostic: Option<ImageDiagnostic>,
+) -> ChatEvent {
     ChatEvent::Error {
         message,
         parent_tool_use_id: None,
@@ -478,6 +487,7 @@ pub(crate) fn images_refused(reason: &str, message: String) -> ChatEvent {
         reason: Some(reason.to_string()),
         index: None,
         request_id: None,
+        image_diagnostic,
     }
 }
 
@@ -503,10 +513,20 @@ fn is_nexus_image_refusal(detail: &str) -> bool {
 /// `InvalidRequest` included, is not about the images (`None`): it goes the way
 /// of every failed turn.
 fn image_refusal(error: &ProviderError) -> Option<ChatEvent> {
+    image_refusal_with_evidence(error, None)
+}
+
+/// The same legacy refusal, enriched only by facts captured for this send.
+/// Invalid image contents and unrelated errors never borrow those facts.
+fn image_refusal_with_evidence(
+    error: &ProviderError,
+    evidence: Option<ImageEvidence>,
+) -> Option<ChatEvent> {
     match error {
-        ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused(
+        ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused_with_diagnostic(
             "unsupported",
             "Error: Image input is unavailable through this conversation's agent adapter or model: the message was not sent.".to_string(),
+            evidence.map(|evidence| ImageDiagnostic { evidence }),
         )),
         ProviderError::InvalidRequest { detail } if is_nexus_image_refusal(detail) => Some(images_refused(
             "invalid",
@@ -789,6 +809,18 @@ pub trait TurnServices: Send + Sync {
 pub trait ProviderSource: Send + Sync {
     /// The instance, when it exists.
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>>;
+
+    /// The instance for a session opened under `launch` (HOST-TOOLCHAIN): a source that
+    /// resolves a CLI from the PATH reads THAT snapshot, not a fresh global one. The default
+    /// delegates to [`Self::get`], so a fake/double is unaffected.
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
+        let _ = launch;
+        self.get(provider_id)
+    }
 
     /// The lifecycle hooks (`UserPromptSubmit`, `Stop`, `SubagentStop`, `Notification`,
     /// `SessionStart`) the HISTORICAL Claude Code engine serves, as the engine hands them to
@@ -2125,20 +2157,28 @@ impl AgentSessionHandle {
         if let Some(turns) = &self.admission {
             turns.admit(self.graph.as_ref(), &self.provider_id).await?;
         }
+        // Capture the attempted SESSION, not the opening handle's snapshot or a
+        // routing candidate. Routing/set_model/admission have already finished;
+        // no await or extra routing/catalogue/health read intervenes before send.
+        // Keep this value even if the operation refuses an advertised positive.
+        let image_evidence =
+            (!images.is_empty()).then(|| ImageEvidence::from(self.session.capabilities()));
         let sent_turn = self.session.send_turn(input.clone()).await;
         if sent_turn.is_err() {
             self.settle_admission(super::turn_admission::Ending::NeverSent);
         }
         let stream = match sent_turn {
             Ok(stream) => stream,
-            Err(error) if !images.is_empty() => match image_refusal(&error) {
-                Some(event) => {
-                    tracing::info!(session_id = %self.session_id, %error, "the provider refused the attached images");
-                    self.emit(event).await;
-                    return Ok(None);
+            Err(error) if !images.is_empty() => {
+                match image_refusal_with_evidence(&error, image_evidence) {
+                    Some(event) => {
+                        tracing::info!(session_id = %self.session_id, %error, "the provider refused the attached images");
+                        self.emit(event).await;
+                        return Ok(None);
+                    }
+                    None => return Err(error),
                 }
-                None => return Err(error),
-            },
+            }
             Err(error) => return Err(error),
         };
         // A user's message the provider accepted is the answer to the question left open, if
@@ -3655,6 +3695,7 @@ pub(crate) fn cancel_refused_event(capability: &str) -> ChatEvent {
         reason: Some(capability.to_string()),
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 
@@ -4101,13 +4142,26 @@ impl Drop for PendingGrant<'_> {
 /// [`BuiltinProviders`] (which reads it at every opening).
 pub type ClaudeCliPath = Arc<std::sync::RwLock<Option<String>>>;
 
+#[cfg(all(test, unix))]
+#[path = "toolchain_health_tests.rs"]
+mod toolchain_health_tests;
+
 /// The built-in provider instances: Claude Code, on the CLI path the server is
 /// configured with NOW. The nexus registry replaces this.
 pub struct BuiltinProviders {
     cli_path: ClaudeCliPath,
-    /// The provider built for the path it was built with: rebuilt when the path changes
-    /// (the historical engine reads the path at every opening; so does this one, M2).
-    claude: std::sync::Mutex<(Option<String>, Arc<dyn AgentProvider>)>,
+    /// The service cwd captured once for INSTANCE health, never a future session cwd.
+    /// If capture failed, the explicit SDK health context remains incomplete and is refused.
+    health_cwd: Option<std::path::PathBuf>,
+    /// The provider built for the path AND operator-PATH generation it was built with: rebuilt
+    /// when either changes (the historical engine reads the path at every opening; so does
+    /// this one, M2). The full snapshot also distinguishes explicit same-generation PATHs, so
+    /// the provider carries one PATH policy; the health cwd can differ from a session cwd.
+    claude: std::sync::Mutex<(
+        Option<String>,
+        crate::chat::process_env::LaunchSnapshot,
+        Arc<dyn AgentProvider>,
+    )>,
 }
 
 impl BuiltinProviders {
@@ -4119,23 +4173,56 @@ impl BuiltinProviders {
     /// The built-in instances, on the path `cli_path` holds at each opening.
     pub fn following(cli_path: ClaudeCliPath) -> Self {
         let path = cli_path.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let claude = Self::claude_on(path.clone());
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let health_cwd = std::env::current_dir().ok();
+        let claude = Self::claude_on(
+            path.clone(),
+            launch.process_path.as_deref(),
+            health_cwd.as_deref(),
+        );
         Self {
             cli_path,
-            claude: std::sync::Mutex::new((path, claude)),
+            health_cwd,
+            claude: std::sync::Mutex::new((path, launch, claude)),
         }
     }
 
-    fn claude_on(path: Option<String>) -> Arc<dyn AgentProvider> {
+    fn claude_on(
+        path: Option<String>,
+        snapshot_path: Option<&str>,
+        health_cwd: Option<&std::path::Path>,
+    ) -> Arc<dyn AgentProvider> {
         use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
+        use nexus_claude::transport::spawn::LaunchContext;
         let mut config = ClaudeCodeConfig::default();
+        // Preserve the configured spelling. A bare/relative CLI is resolved by
+        // the SDK only after the actual SessionSpec cwd and PATH are known.
         config.cli_path = path.map(std::path::PathBuf::from);
+        let context = LaunchContext::from_path(snapshot_path.map(Into::into));
+        config.health_context = Some(match health_cwd {
+            Some(cwd) => context.with_cwd(cwd),
+            // Fail closed at health(), without guessing another cwd or switching
+            // back to a host-PATH probe. Opening still has its own SessionSpec.
+            None => context,
+        });
         Arc::new(ClaudeCodeProvider::new(config))
     }
 }
 
 impl ProviderSource for BuiltinProviders {
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>> {
+        // No snapshot of its own (a listing, a legacy caller): take one boundary.
+        self.get_with(
+            provider_id,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+    }
+
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
         if provider_id != super::provider::resolver::CLAUDE_CODE {
             return None;
         }
@@ -4144,11 +4231,23 @@ impl ProviderSource for BuiltinProviders {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // The generation comes from the SNAPSHOT the opening was built with, not a fresh
+        // global read: snapshot A + global B must give A's CLI (review of 6e4c34720).
         let mut built = self.claude.lock().unwrap_or_else(|e| e.into_inner());
-        if built.0 != path {
-            *built = (path.clone(), Self::claude_on(path));
+        // Explicit snapshots may name a different PATH at the same generation. The full
+        // pair belongs to the key: a generation alone is not the selected launch context.
+        if built.0 != path || built.1 != *launch {
+            *built = (
+                path.clone(),
+                launch.clone(),
+                Self::claude_on(
+                    path,
+                    launch.process_path.as_deref(),
+                    self.health_cwd.as_deref(),
+                ),
+            );
         }
-        Some(Arc::clone(&built.1))
+        Some(Arc::clone(&built.2))
     }
 }
 
@@ -6015,6 +6114,55 @@ mod adopt_tests {
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[test]
+    fn attempted_image_evidence_is_copied_not_reconstructed_after_the_refusal() {
+        use nexus_claude::agent::ImageSupportSource;
+        let mut caps = Capabilities::none();
+        caps.images = true;
+        caps.images_source = ImageSupportSource::Reported;
+        let evidence = ImageEvidence::from(&caps);
+        // A later observation cannot change the facts of this attempted send.
+        caps.images = false;
+        caps.images_source = ImageSupportSource::Adapter;
+        let refusal = ProviderError::unsupported("images");
+        let legacy = serde_json::to_value(image_refusal(&refusal).unwrap()).unwrap();
+        let mut enriched =
+            serde_json::to_value(image_refusal_with_evidence(&refusal, Some(evidence)).unwrap())
+                .unwrap();
+        assert_eq!(
+            enriched.as_object_mut().unwrap().remove("image_diagnostic"),
+            Some(serde_json::json!({"evidence": {"images": true, "images_source": "reported"}}))
+        );
+        assert_eq!(
+            enriched, legacy,
+            "message/code/reason and all legacy fields are unchanged"
+        );
+        assert!(!caps.images);
+        assert_eq!(caps.images_source, ImageSupportSource::Adapter);
+    }
+
+    #[test]
+    fn only_unsupported_images_borrows_the_attempted_image_evidence() {
+        let evidence = ImageEvidence::from(&Capabilities::none());
+        let invalid = ProviderError::invalid("image media type `image/bmp` is not one of ...");
+        let invalid_event =
+            serde_json::to_value(image_refusal_with_evidence(&invalid, Some(evidence)).unwrap())
+                .unwrap();
+        assert_eq!(invalid_event["reason"], "invalid");
+        assert!(invalid_event.get("image_diagnostic").is_none());
+        for error in [
+            ProviderError::unsupported("hooks"),
+            ProviderError::Overloaded,
+            ProviderError::invalid("context length exceeded: 140000 tokens, 128000 allowed"),
+        ] {
+            assert!(image_refusal_with_evidence(&error, Some(evidence)).is_none());
+        }
+        let unreadable =
+            serde_json::to_value(images_refused("unreadable", "unchanged".into())).unwrap();
+        assert!(unreadable.get("image_diagnostic").is_none());
+    }
+
     #[test]
     fn the_turn_input_is_the_text_then_the_images_in_order() {
         let images = [

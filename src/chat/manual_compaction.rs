@@ -104,6 +104,7 @@ pub(crate) fn refusal_event(error: &ProviderError) -> ChatEvent {
         reason: Some(reason),
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 

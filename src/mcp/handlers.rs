@@ -403,6 +403,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("task", "build_prompt", "build_task_prompt"),
     ("task", "enrich", "enrich_task"),
     ("task", "get_sessions", "get_task_sessions"),
+    ("task", "list_execution_places", "list_task_execution_places"),
     // Day plan
     ("day_plan", "read", "read_day_plan"),
     ("day_plan", "add", "add_to_day_plan"),
@@ -1977,6 +1978,19 @@ impl ToolHandler {
                 let task_id = extract_id(args, "task_id")?;
                 let result = http
                     .get(&format!("/api/tasks/{}/sessions", task_id))
+                    .await?;
+                Ok(Some(result))
+            }
+
+            "list_task_execution_places" => {
+                // READ-ONLY (T5): the append-only audit of a task's execution places, oldest
+                // first. Every event carries its `kind`, the exact resolved `path` and — for a
+                // `confirmed` event — the `actor` and the `detail` that says whether a PERSON
+                // answered or the harness auto-confirmed (`auto:bypassPermissions`). Same read
+                // scope as the REST route it proxies; it mutates nothing.
+                let task_id = extract_id(args, "task_id")?;
+                let result = http
+                    .get(&format!("/api/tasks/{}/execution-places", task_id))
                     .await?;
                 Ok(Some(result))
             }
@@ -7167,6 +7181,7 @@ mod tests {
             ("get_blockers", "get_task_blockers"),
             ("get_context", "get_task_context"),
             ("get_sessions", "get_task_sessions"),
+            ("list_execution_places", "list_task_execution_places"),
         ] {
             let args = json!({"action": action});
             let (name, _) = handler.resolve_mega_tool("task", &args).unwrap();
@@ -11413,6 +11428,36 @@ mod tests {
         assert_eq!(result["method"], "GET");
         assert!(result["path"].as_str().unwrap().contains("/tasks/"));
         assert!(result["path"].as_str().unwrap().ends_with("/sessions"));
+    }
+
+    #[tokio::test]
+    async fn test_http_list_task_execution_places_proxies_the_read_only_audit() {
+        // T5 reader: the MCP action proxies GET /api/tasks/{id}/execution-places, a pure
+        // READ. It must never hit /confirm or /reject — those stay person-only REST.
+        let (handler, _) = make_http_handler().await;
+        // Called through the mega-tool (`task` + `action`), exactly as an MCP client does:
+        // this fails if either the resolution or the dispatch arm is missing.
+        let result = handler
+            .handle(
+                "task",
+                Some(json!({"action": "list_execution_places", "task_id": UUID1})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "GET");
+        let path = result["path"].as_str().unwrap();
+        assert!(
+            path.contains("/tasks/"),
+            "path should be task-scoped: {path}"
+        );
+        assert!(
+            path.ends_with("/execution-places"),
+            "path should hit the audit reader: {path}"
+        );
+        assert!(
+            !path.contains("/confirm") && !path.contains("/reject"),
+            "the reader must never reach a mutation route: {path}"
+        );
     }
 
     #[tokio::test]

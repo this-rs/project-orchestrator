@@ -744,6 +744,7 @@ Manage tasks.
 | build_prompt | `plan_id` (req), `task_id` (req), `custom_sections` (array of strings) | Build implementation prompt with custom sections appended |
 | enrich | `task_id` (req), `plan_id` (optional: the task's plan by default; another plan is refused with `plan_mismatch`) | Enrich task with auto-generated context (affected files, code references) |
 | get_sessions | `task_id` (req) | Sessions linked to this task |
+| list_execution_places | `task_id` (req) | READ-ONLY audit of a task's execution places (T5), oldest first: each event carries its `kind` (requested/confirmed/rejected/launched/launch_failed/removed/kept), the exact resolved `path`, and, for a `confirmed`, the `actor` and `detail` (whether a person answered or the harness auto-confirmed `auto:bypassPermissions`). Proxies GET /api/tasks/{id}/execution-places; mutates nothing |
 
 ## day_plan
 Manage the user's day plan.

@@ -108,3 +108,8 @@ flowchart TD
     %% HOST-AUTH source contract: code transport is not real gh/SSH or UI proof.
     HOST_AUTH_INIT["HOST-AUTH — handle stamps its captured backend launch codes on SystemInit, overriding incoming event codes, then uses the existing broadcast/persist/replay path. Empty omitted/default empty; no helper/probe for display, no capability change. See exact commit-linked validation evidence."]
     EMIT -.-> HOST_AUTH_INIT
+
+    %% G1 source contract: validation status belongs to exact commit-linked test/CI/PR evidence.
+    IMG_DIAGNOSTIC["SOURCE G1 — open_turn: after routing/set_model/admission, copy images + images_source from the attempted AgentSession immediately before send_turn; only Unsupported(images) gets Error.image_diagnostic.evidence. No reread/probe/second router, no caps rewrite; effective omitted. See exact commit-linked validation evidence."]
+    IMG -.-> IMG_DIAGNOSTIC
+    IMG_DIAGNOSTIC -.-> EMIT

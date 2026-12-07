@@ -408,6 +408,7 @@ impl EventMapper {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 }]
             }
             // A turn its time limit or a session budget stopped: said as such, with the
@@ -422,6 +423,7 @@ impl EventMapper {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 }]
             }
             // A compaction that failed (nexus native harness, #105) no longer ends the turn:
@@ -436,6 +438,7 @@ impl EventMapper {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 }]
             }
             // An advisory the person may have to act on (`credentials_locked` and
@@ -738,6 +741,7 @@ fn error_event(error: &ProviderError) -> ChatEvent {
         reason: None,
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 

@@ -69,7 +69,22 @@ struct Observed {
     fixture_path: String,
 }
 /// Close before intentionally red assertions. Timeout execs sleep: no untracked shell child.
+#[allow(clippy::await_holding_lock)]
 async fn observe(helper: Helper, host_home: bool, tools_support: bool) -> Observed {
+    // The `gh` helper is found on the LAUNCH snapshot of the operator PATH (HOST-TOOLCHAIN:
+    // the MCP env, the helper and the provider see the same PATH), which is process-wide.
+    // Publish the fixture's PATH there, serialised with every other reader/mutator, and put
+    // the previous value back on drop (even on panic): nothing leaks into other tests.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct RestorePath(Option<String>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            crate::chat::process_env::set_operator_path(self.0.take());
+        }
+    }
+    let _restore = RestorePath(crate::chat::process_env::operator_path());
     let fixture = tempfile::tempdir().unwrap();
     let bin = fixture.path().join("bin");
     let home = fixture.path().join("home");
@@ -126,8 +141,10 @@ async fn observe(helper: Helper, host_home: bool, tools_support: bool) -> Observ
     let mut config = super::tests::test_config();
     config.provider_path = crate::chat::config::ProviderPath::Agent;
     config.nexus_tools_path = Some(tools);
-    // Constructor-local PATH: no setter, global publication, or process environment mutation.
+    // The fixture PATH, both as the manager's setting and as the published operator PATH the
+    // launch snapshot reads (see the guard above). The process environment is not mutated.
     config.process_path = Some(bin.to_string_lossy().into_owned());
+    crate::chat::process_env::set_operator_path(config.process_path.clone());
     let fake = FakeProvider::new();
     *fake.kind.lock().unwrap() = ProviderKind::Native;
     let mut manager = ChatManager::new_without_memory(dyn_graph, state.meili, config)
