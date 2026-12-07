@@ -293,6 +293,7 @@ impl Fixture {
 
     async fn state(&self) -> Baseline {
         let routing = self.manager.cognitive_routing().unwrap();
+        let generation = crate::chat::process_env::LaunchSnapshot::capture().generation;
         Baseline {
             settings: self.graph.llm_settings.read().await.clone(),
             probes: routing.probed.lock().unwrap().clone(),
@@ -300,7 +301,12 @@ impl Fixture {
             health: self
                 .ids
                 .iter()
-                .map(|id| (id.clone(), routing.health.get(id, Instant::now())))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        routing.health.get(id, generation, Instant::now()),
+                    )
+                })
                 .collect(),
         }
     }
@@ -916,11 +922,12 @@ async fn a_read_only_extraction_never_reserves_even_with_a_warm_native_prober_an
         .write()
         .await
         .insert("p".into(), native.clone());
+    let generation = crate::chat::process_env::LaunchSnapshot::capture().generation;
     f.manager
         .cognitive_routing()
         .unwrap()
         .health
-        .put("p", true, Instant::now());
+        .put("p", generation, true, Instant::now());
     let before = f.baseline().await;
     // Public preview also uses ProbeScope::None. Exercise the SAME extractor with All
     // to prove its read_only guard independently: deleting !read_only must reserve/probe.

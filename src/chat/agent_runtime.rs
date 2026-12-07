@@ -810,6 +810,18 @@ pub trait ProviderSource: Send + Sync {
     /// The instance, when it exists.
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>>;
 
+    /// The instance for a session opened under `launch` (HOST-TOOLCHAIN): a source that
+    /// resolves a CLI from the PATH reads THAT snapshot, not a fresh global one. The default
+    /// delegates to [`Self::get`], so a fake/double is unaffected.
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
+        let _ = launch;
+        self.get(provider_id)
+    }
+
     /// The lifecycle hooks (`UserPromptSubmit`, `Stop`, `SubagentStop`, `Notification`,
     /// `SessionStart`) the HISTORICAL Claude Code engine serves, as the engine hands them to
     /// `agent_hooks::serve_lifecycle`. The agent engine gets its hooks through the provider's
@@ -4121,13 +4133,26 @@ impl Drop for PendingGrant<'_> {
 /// [`BuiltinProviders`] (which reads it at every opening).
 pub type ClaudeCliPath = Arc<std::sync::RwLock<Option<String>>>;
 
+#[cfg(all(test, unix))]
+#[path = "toolchain_health_tests.rs"]
+mod toolchain_health_tests;
+
 /// The built-in provider instances: Claude Code, on the CLI path the server is
 /// configured with NOW. The nexus registry replaces this.
 pub struct BuiltinProviders {
     cli_path: ClaudeCliPath,
-    /// The provider built for the path it was built with: rebuilt when the path changes
-    /// (the historical engine reads the path at every opening; so does this one, M2).
-    claude: std::sync::Mutex<(Option<String>, Arc<dyn AgentProvider>)>,
+    /// The service cwd captured once for INSTANCE health, never a future session cwd.
+    /// If capture failed, the explicit SDK health context remains incomplete and is refused.
+    health_cwd: Option<std::path::PathBuf>,
+    /// The provider built for the path AND operator-PATH generation it was built with: rebuilt
+    /// when either changes (the historical engine reads the path at every opening; so does
+    /// this one, M2). The full snapshot also distinguishes explicit same-generation PATHs, so
+    /// the provider carries one PATH policy; the health cwd can differ from a session cwd.
+    claude: std::sync::Mutex<(
+        Option<String>,
+        crate::chat::process_env::LaunchSnapshot,
+        Arc<dyn AgentProvider>,
+    )>,
 }
 
 impl BuiltinProviders {
@@ -4139,23 +4164,56 @@ impl BuiltinProviders {
     /// The built-in instances, on the path `cli_path` holds at each opening.
     pub fn following(cli_path: ClaudeCliPath) -> Self {
         let path = cli_path.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let claude = Self::claude_on(path.clone());
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let health_cwd = std::env::current_dir().ok();
+        let claude = Self::claude_on(
+            path.clone(),
+            launch.process_path.as_deref(),
+            health_cwd.as_deref(),
+        );
         Self {
             cli_path,
-            claude: std::sync::Mutex::new((path, claude)),
+            health_cwd,
+            claude: std::sync::Mutex::new((path, launch, claude)),
         }
     }
 
-    fn claude_on(path: Option<String>) -> Arc<dyn AgentProvider> {
+    fn claude_on(
+        path: Option<String>,
+        snapshot_path: Option<&str>,
+        health_cwd: Option<&std::path::Path>,
+    ) -> Arc<dyn AgentProvider> {
         use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
+        use nexus_claude::transport::spawn::LaunchContext;
         let mut config = ClaudeCodeConfig::default();
+        // Preserve the configured spelling. A bare/relative CLI is resolved by
+        // the SDK only after the actual SessionSpec cwd and PATH are known.
         config.cli_path = path.map(std::path::PathBuf::from);
+        let context = LaunchContext::from_path(snapshot_path.map(Into::into));
+        config.health_context = Some(match health_cwd {
+            Some(cwd) => context.with_cwd(cwd),
+            // Fail closed at health(), without guessing another cwd or switching
+            // back to a host-PATH probe. Opening still has its own SessionSpec.
+            None => context,
+        });
         Arc::new(ClaudeCodeProvider::new(config))
     }
 }
 
 impl ProviderSource for BuiltinProviders {
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>> {
+        // No snapshot of its own (a listing, a legacy caller): take one boundary.
+        self.get_with(
+            provider_id,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+    }
+
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
         if provider_id != super::provider::resolver::CLAUDE_CODE {
             return None;
         }
@@ -4164,11 +4222,23 @@ impl ProviderSource for BuiltinProviders {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // The generation comes from the SNAPSHOT the opening was built with, not a fresh
+        // global read: snapshot A + global B must give A's CLI (review of 6e4c34720).
         let mut built = self.claude.lock().unwrap_or_else(|e| e.into_inner());
-        if built.0 != path {
-            *built = (path.clone(), Self::claude_on(path));
+        // Explicit snapshots may name a different PATH at the same generation. The full
+        // pair belongs to the key: a generation alone is not the selected launch context.
+        if built.0 != path || built.1 != *launch {
+            *built = (
+                path.clone(),
+                launch.clone(),
+                Self::claude_on(
+                    path,
+                    launch.process_path.as_deref(),
+                    self.health_cwd.as_deref(),
+                ),
+            );
         }
-        Some(Arc::clone(&built.1))
+        Some(Arc::clone(&built.2))
     }
 }
 
