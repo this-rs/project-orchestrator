@@ -532,7 +532,7 @@ event: error             → {"message": "..."}
 2. **Error handling**: Use `anyhow::Result` and `AppError` for HTTP errors
 3. **State**: `ServerState` contains `orchestrator`, `watcher`, and `chat_manager`
 4. **Tests**: All API tests require the server running on port 8080
-5. **File extensions**: Parser supports 16 languages:
+5. **File extensions**: Parser supports 18 languages (the list is `SupportedLanguage::from_extension`, src/parser/mod.rs):
    - Rust: `.rs`
    - TypeScript/JavaScript: `.ts`, `.tsx`, `.js`, `.jsx`
    - Python: `.py`
@@ -549,6 +549,8 @@ event: error             → {"message": "..."}
    - Scala: `.scala`
    - Zig: `.zig`
    - HCL/Terraform: `.tf`, `.tfvars`
+   - Dart: `.dart`
+   - Svelte: `.svelte` — Svelte grammar + TypeScript injection, see docs/diagrams/po-svelte-indexing.mmd
 
 ## Testing
 
