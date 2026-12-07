@@ -25135,9 +25135,22 @@ mod tests {
     /// M2 / HOST-TOOLCHAIN: every local harness gets the operator's PATH; only local
     /// Claude Code receives its vault helper context. A remote machine gets neither.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_local_claude_code_on_the_agent_engine_gets_the_shell_environment_of_the_historical_engine(
     ) {
         use nexus_claude::agent::ProviderKind;
+        // Mutates the process-wide operator PATH: serialise with every reader and mutator,
+        // and put it back (even on panic) so it does not leak into the rest of the process.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestorePath(Option<String>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                crate::chat::process_env::set_operator_path(self.0.take());
+            }
+        }
+        let _restore = RestorePath(crate::chat::process_env::operator_path());
         let state = mock_app_state();
         let mut config = test_config();
         config.jwt_secret = Some("test-secret-key-minimum-32-chars!!".into());
@@ -25530,7 +25543,15 @@ mod tests {
     /// bounded by its policy: a denied tool and the web tools (no project, so no
     /// network consent) are not in its `--tools`. Claude Code has its own tools: no `nexus`.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_native_session_gets_the_nexus_tools_server_bounded_by_its_policy() {
+        // Reads the process-wide operator PATH (it adds `PATH` to the server's env when set),
+        // and compares that env EXACTLY: serialise with every test that mutates it. Without the
+        // lock, a shared-process run (`cargo test`, as in Code Coverage) sees another test's
+        // PATH; nextest's one process per test hid it.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use nexus_claude::agent::{McpServerSpec, ProviderKind};
         let state = mock_app_state();
         let mut config = test_config();
@@ -25642,9 +25663,22 @@ mod tests {
     /// are fixtures; no real gh login or tools server is consulted.
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_native_launch_keeps_only_the_typed_host_auth_diagnostic() {
         use nexus_claude::agent::{McpServerSpec, ProviderKind};
         use std::os::unix::fs::PermissionsExt;
+        // Mutates the process-wide operator PATH: serialise with every reader and mutator,
+        // and put it back (even on panic) so it does not leak into the rest of the process.
+        let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestorePath(Option<String>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                crate::chat::process_env::set_operator_path(self.0.take());
+            }
+        }
+        let _restore = RestorePath(crate::chat::process_env::operator_path());
         let home = tempfile::tempdir().unwrap();
         for (name, script) in [
             ("gh", "#!/bin/sh\nprintf fixture-private-login-detail >&2\nexit 1\n"),
