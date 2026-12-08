@@ -297,7 +297,14 @@ impl DockerManager {
         let docker = self.docker().await?;
 
         // Check if image exists locally
-        if docker.inspect_image(image).await.is_ok() {
+        if docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .is_ok()
+        {
             tracing::info!("Image {} already present", image);
             return Ok(());
         }
