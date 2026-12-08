@@ -6064,6 +6064,7 @@ fn only_a_limit_of_the_model_may_be_announced_missing() {
         policy_mode: None,
         engine: Some("agent".into()),
         degraded_features: Some(degraded.iter().map(|s| s.to_string()).collect()),
+        host_context_diagnostics: Vec::new(),
     };
     assert!(not_model_limits(&init(&[], true)).is_empty());
     assert!(not_model_limits(&init(&["images"], false)).is_empty());

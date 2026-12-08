@@ -94,5 +94,8 @@ flowchart TD
     USERMSG -.->|"Remote"| NATS
     PERMRESP -.->|"Remote"| NATS
 
+    %% HOST-AUTH source contract: the real wire generator must check the exact commit.
+    HOST_AUTH_CONTRACT["HOST-AUTH — SystemInit.host_context_diagnostics optional array of six closed typed codes; full sample includes a cause and minimal omits it. Legacy payloads still parse. No new frame, helper call or frontend-render claim."]
+
     %% G1 source contract: validate the generated wire fixture against the exact commit; see test/CI/PR evidence.
     IMG_ERROR_CONTRACT["SOURCE G1 — Error.image_diagnostic is an optional object. Full wire-contract sample includes unknown evidence; minimal sample omits it. Existing WS refusal constructors use None. No new frame or gate; See exact commit-linked validation evidence."]

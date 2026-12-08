@@ -41,8 +41,8 @@ use super::provider::event_map::{
 use super::provider::outage::{HoldPolicy, OutageNotice, OutagePolicy, TurnHold};
 use super::spill::SpillConfig;
 use super::types::{
-    BackgroundTaskInfo, ChatEvent, ImageDiagnostic, ImageEvidence, PendingMessage,
-    PendingMessageKind, PermissionAnswerScope,
+    BackgroundTaskInfo, ChatEvent, HostContextDiagnostic, ImageDiagnostic, ImageEvidence,
+    PendingMessage, PendingMessageKind, PermissionAnswerScope,
 };
 use crate::neo4j::models::ChatEventRecord;
 #[allow(unused_imports)]
@@ -913,6 +913,8 @@ pub struct AgentSessionHandle {
     tool_policy: serde_json::Value,
     /// What this session does not do (see [`degraded_features`]).
     degraded: Vec<String>,
+    /// Value-free facts captured from the backend spec BEFORE provider open/resume.
+    host_context_diagnostics: Vec<HostContextDiagnostic>,
     next_seq: AtomicI64,
     mapper: Mutex<EventMapper>,
     graph: Arc<dyn GraphStore>,
@@ -1205,6 +1207,7 @@ impl AgentSessionHandle {
             tool_policy,
             engine,
             degraded_features,
+            host_context_diagnostics,
             ..
         } = &mut event
         {
@@ -1212,6 +1215,9 @@ impl AgentSessionHandle {
             // and, when Claude Code was forced here, what it no longer does.
             engine.get_or_insert_with(|| "agent".to_string());
             degraded_features.get_or_insert_with(|| self.degraded.clone());
+            // A provider cannot originate host-auth diagnoses, even a known code.
+            // Only the backend's pre-open launch facts are authoritative here.
+            *host_context_diagnostics = self.host_context_diagnostics.clone();
             provider.get_or_insert_with(|| self.provider.clone());
             capabilities.get_or_insert_with(|| {
                 serde_json::to_value(self.offered_capabilities()).unwrap_or_default()
@@ -3869,6 +3875,7 @@ impl AgentRuntime {
                 tool_policy,
                 services,
                 extra_degraded,
+                Vec::new(),
                 grants,
                 || Ok::<(), std::convert::Infallible>(()),
             )
@@ -3895,6 +3902,7 @@ impl AgentRuntime {
         tool_policy: serde_json::Value,
         services: Option<Arc<dyn TurnServices>>,
         extra_degraded: Vec<String>,
+        host_context_diagnostics: Vec<HostContextDiagnostic>,
         grants: super::session_grants::SessionGrants,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<Arc<AgentSessionHandle>, E> {
@@ -3913,6 +3921,7 @@ impl AgentRuntime {
             provider: serde_json::json!({ "id": provider_id, "kind": provider_kind }),
             tool_policy,
             degraded,
+            host_context_diagnostics,
             next_seq: AtomicI64::new(first_seq),
             mapper: Mutex::new(EventMapper::new()),
             graph: Arc::clone(&self.graph),
@@ -5143,6 +5152,66 @@ mod turn_race_tests {
 mod adopt_tests {
     use super::fake::FakeProvider;
     use super::*;
+
+    #[tokio::test]
+    async fn only_backend_launch_causes_can_appear_on_system_init() {
+        for trusted in [
+            Vec::new(),
+            vec![HostContextDiagnostic::HostGhLoginUnavailable],
+        ] {
+            let graph: Arc<dyn GraphStore> = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+            let runtime = AgentRuntime::new(graph);
+            let provider = FakeProvider::new();
+            let handle = runtime
+                .adopt_admitting(
+                    "host-context-fixture",
+                    "claude-code",
+                    provider.session(),
+                    1,
+                    "native",
+                    serde_json::json!({}),
+                    None,
+                    Vec::new(),
+                    trusted.clone(),
+                    super::super::session_grants::SessionGrants::declaring(Vec::new()),
+                    || Ok::<(), std::convert::Infallible>(()),
+                )
+                .await
+                .unwrap();
+            let mut rx = handle.events_tx.subscribe();
+            // Even a valid CLOSED code on an incoming event is not a host fact.
+            let incoming: ChatEvent = serde_json::from_value(serde_json::json!({
+                "type":"system_init", "cli_session_id":"fake-provider-session",
+                "host_context_diagnostics":["host_gh_timeout"]
+            }))
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), handle.emit(incoming))
+                .await
+                .unwrap();
+            let actual = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let wire = serde_json::to_value(actual).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                runtime.close("host-context-fixture"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(provider.state.closed.load(Ordering::SeqCst));
+            if trusted.is_empty() {
+                assert!(wire.get("host_context_diagnostics").is_none());
+            } else {
+                assert_eq!(
+                    wire["host_context_diagnostics"],
+                    serde_json::to_value(trusted).unwrap()
+                );
+            }
+        }
+    }
+
     /// The handle replaced is ended: its listeners (NATS) stop, its provider
     /// session is closed. Otherwise both handles answer the same NATS subjects and
     /// a message from another instance is played twice.
