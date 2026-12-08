@@ -1597,7 +1597,6 @@ mod tests {
         );
     }
 
-    /// A store in memory, standing for the graph across a restart.
     #[test]
     fn a_402_holds_its_model_and_the_instance_keeps_serving_its_siblings() {
         let (_clock, reg) = registry();
@@ -1614,6 +1613,7 @@ mod tests {
         );
     }
 
+    /// A store in memory, standing for the graph across a restart.
     #[derive(Default)]
     struct MemStore(Mutex<HashMap<String, QuotaEntry>>);
 

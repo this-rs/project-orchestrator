@@ -222,11 +222,6 @@ pub(crate) const MAX_LOCKED_VAULT_FALLBACKS: usize = 3;
 /// catalog, and an unbounded list in a log line is noise (review nit).
 const MAX_LOGGED_POOL: usize = 8;
 
-/// The models Auto could still open on without the vault, best first: its own
-/// pick, then the eligible alternatives by score. None of them depends on the
-/// vault (those came back unhealthy or offline, but the filter says it
-/// outright). Empty when every usable model needs the vault: unlocking is then
-/// the only way.
 /// The fallback order of a pool, pure so it can be tested without the graph: the candidates still
 /// eligible, and never the refused pair itself. The same provider's OTHER models come first (a
 /// refusal holds one model, not its provider), then the other providers; each group keeps the
@@ -254,6 +249,11 @@ pub(crate) fn order_fallbacks<'a>(
         .map(|&(provider, model)| (provider.to_string(), model.to_string()))
 }
 
+/// The models Auto could still open on without the vault, best first: its own
+/// pick, then the eligible alternatives by score. None of them depends on the
+/// vault (those came back unhealthy or offline, but the filter says it
+/// outright). Empty when every usable model needs the vault: unlocking is then
+/// the only way.
 pub(crate) fn locked_vault_fallbacks(
     decision: &super::provider::cognitive::decision::CognitiveDecision,
     vault_backed: &[String],
@@ -5062,12 +5062,12 @@ impl ChatManager {
                 .filter(|model| !model.is_empty()),
             Err(_) => None,
         };
-        if out_of_credit {
-            if let Some(routing) = self.cognitive_routing.as_ref() {
-                match failed_model.as_deref() {
-                    Some(model) => routing.mark_model_out_of_credit(failed_provider, model),
-                    None => routing.mark_out_of_credit(failed_provider),
-                }
+        // A 402 with a readable model holds that model only. Any other terminal failure (or a 402
+        // whose model cannot be read) holds the whole instance, exactly as before this change.
+        if let Some(routing) = self.cognitive_routing.as_ref() {
+            match failed_model.as_deref().filter(|_| out_of_credit) {
+                Some(model) => routing.mark_model_out_of_credit(failed_provider, model),
+                None => routing.mark_out_of_credit(failed_provider),
             }
         }
         // Only a 402 scopes the exclusion to the refused model; any other failure leaves the
@@ -35195,6 +35195,32 @@ mod tests {
         assert!(
             Arc::ptr_eq(manager.provider_limits(), &injected),
             "the gate every session reads is the injected one, not a copy"
+        );
+    }
+
+    /// Any terminal failure other than a 402 holds the WHOLE provider, as before the
+    /// per-model change: later decisions do not pick the failed provider again.
+    #[tokio::test]
+    async fn a_non_402_terminal_failure_still_holds_the_whole_provider() {
+        use crate::chat::provider::cognitive::decider::CognitiveRouting;
+        use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+            .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+        let mut session = test_chat_session(None);
+        session.provider_id = Some("a".into());
+        graph.create_chat_session(&session).await.unwrap();
+
+        let moved = manager
+            .fallback_provider_after_failure(&session.id.to_string(), "a", false, "go")
+            .await;
+        assert!(!moved, "no other provider to fall back to");
+        let routing = manager.cognitive_routing.as_ref().unwrap();
+        assert!(
+            routing.out_of_credit("a"),
+            "a non-402 failure keeps holding the whole provider"
         );
     }
 

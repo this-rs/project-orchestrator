@@ -8272,6 +8272,32 @@ mod answered_tests {
         (provider, handle, host)
     }
 
+    /// A 402 whose session model cannot be read (no session node) holds the WHOLE instance:
+    /// the safe fallback, so the refused model is never picked again.
+    #[tokio::test]
+    async fn a_402_without_a_readable_model_holds_the_instance() {
+        use crate::chat::provider::limits::ManualClock;
+        let clock = Arc::new(ManualClock::at("2026-10-21T10:00:00Z"));
+        let registry =
+            Arc::new(crate::chat::provider::quota::QuotaRegistry::new().with_clock(clock));
+        let (provider, handle, _host) = session_with_quota(registry.clone(), 0).await;
+        play_events(
+            &provider,
+            &handle,
+            vec![vec![done(
+                true,
+                Some(ProviderError::InvalidRequest {
+                    detail: "HTTP 402 Payment Required".into(),
+                }),
+            )]],
+        )
+        .await;
+        assert!(
+            registry.exhausted("local").is_some(),
+            "no readable model: the instance takes the hold"
+        );
+    }
+
     /// A 402 that arrives IN THE STREAM names the session's model: that model is held, and the
     /// instance is not (its other models keep serving). The previous code held the whole instance.
     #[tokio::test]
