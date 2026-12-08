@@ -105,6 +105,10 @@ flowchart TD
     ADM["✅ turn_admission.rs (RL5) — le tour réserve à la porte AVANT send_turn (open_turn) et règle APRÈS play (drive) : un refus est l'erreur typée que le provider aurait rendue (RateLimited avec sa fin, Overloaded) et suit le chemin d'un envoi en échec ; l'enregistrement d'instance illisible = échoue OUVERT ; la porte LIT le QuotaRegistry, elle ne l'écrit pas<br/>test : a_turn_on_an_exhausted_instance_is_refused_at_the_gate_and_never_sent, an_overloaded_turn_pauses_the_instance_and_the_next_turn_is_refused<br/>un tour interrompu (Stop, tâche avortée, envoi raté) ne vaut NI succès NI surcharge et rend la sonde (garde Drop) ; un refus du COMPTE (429, 402) n'ouvre jamais le disjoncteur (c'est le QuotaRegistry)<br/>🟠 les relances DANS play (send_turn direct) ne repassent pas par la porte : seul l'état final du tour la règle ; pas de repli de candidats à cette couture : un refus de porte (retentable) n'enclenche pas le repli du pool"]
     SEND -.-> ADM
 
+    %% HOST-AUTH source contract: code transport is not real gh/SSH or UI proof.
+    HOST_AUTH_INIT["HOST-AUTH — handle stamps its captured backend launch codes on SystemInit, overriding incoming event codes, then uses the existing broadcast/persist/replay path. Empty omitted/default empty; no helper/probe for display, no capability change. See exact commit-linked validation evidence."]
+    EMIT -.-> HOST_AUTH_INIT
+
     %% G1 source contract: validation status belongs to exact commit-linked test/CI/PR evidence.
     IMG_DIAGNOSTIC["SOURCE G1 — open_turn: after routing/set_model/admission, copy images + images_source from the attempted AgentSession immediately before send_turn; only Unsupported(images) gets Error.image_diagnostic.evidence. No reread/probe/second router, no caps rewrite; effective omitted. See exact commit-linked validation evidence."]
     IMG -.-> IMG_DIAGNOSTIC

@@ -295,6 +295,10 @@ flowchart TD
     HOOKS -.-> K5
     CONFIG -.-> K5
 
+    %% HOST-AUTH source contract: validation status belongs to exact commit-linked test/CI/PR evidence.
+    HOST_AUTH_LAUNCH["HOST-AUTH — copy only six typed host_context_diagnostics codes from backend-built spec before provider open/resume; pass through finish_agent_open into handle. No extensions/details/credentials forwarded as diagnostics; no helper/environment/permissions change. Bootstrap without SystemInit and session-node readback remain outside this slice."]
+    AGENT -.-> HOST_AUTH_LAUNCH
+
     %% G1 source contract: validation status belongs to exact commit-linked test/CI/PR evidence.
     IMG_ERROR_WIRE["SOURCE G1 — ChatEvent::Error optionally carries typed image_diagnostic.evidence (bool + SDK six-origin enum). default/skip None preserve old events and other errors; live/persistence/replay use the same event. No capability/permission change; See exact commit-linked validation evidence."]
     AGENT -.-> IMG_ERROR_WIRE
