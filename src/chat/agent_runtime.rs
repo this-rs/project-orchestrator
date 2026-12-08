@@ -1564,9 +1564,10 @@ impl AgentSessionHandle {
                 // (the model in force); the handle does not otherwise track it.
                 quota.mark_model_rate_limited(&self.provider_id, model, *resets_at_ms, None);
             }
-            error if super::provider::cognitive::decider::is_out_of_credit(error) => {
-                quota.mark_out_of_credit(&self.provider_id);
-            }
+            // A 402 names the request's MODEL, not the account: holding the whole instance here
+            // would take its other models out too. The model is marked where it is known: the
+            // manager's fallback after failure (`fallback_provider_after_failure`).
+            error if super::provider::cognitive::decider::is_out_of_credit(error) => {}
             _ => {}
         }
     }

@@ -1002,6 +1002,18 @@ impl CognitiveRouting {
         self.quota.exhausted(instance).is_some()
     }
 
+    /// Whether ONE model of `instance` is held out NOW (a refusal of that model, a 402 included).
+    /// The other models of the instance are not affected.
+    pub fn model_held(&self, instance: &str, model: &str) -> bool {
+        self.quota.model_exhausted(instance, model).is_some()
+    }
+
+    /// Holds ONE model of `instance` after a 402 that named it
+    /// (see `QuotaRegistry::mark_model_out_of_credit`).
+    pub fn mark_model_out_of_credit(&self, instance: &str, model: &str) {
+        self.quota.mark_model_out_of_credit(instance, model);
+    }
+
     /// Replaces the alias hints.
     pub fn set_hints(&self, hints: PriorHints) {
         *self.hints.write().unwrap_or_else(|e| e.into_inner()) = hints;

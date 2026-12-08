@@ -227,6 +227,33 @@ const MAX_LOGGED_POOL: usize = 8;
 /// vault (those came back unhealthy or offline, but the filter says it
 /// outright). Empty when every usable model needs the vault: unlocking is then
 /// the only way.
+/// The fallback order of a pool, pure so it can be tested without the graph: the candidates still
+/// eligible, and never the refused pair itself. The same provider's OTHER models come first (a
+/// refusal holds one model, not its provider), then the other providers; each group keeps the
+/// order the decision gave.
+pub(crate) fn order_fallbacks<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
+    failed_provider: &str,
+    failed_model: Option<&str>,
+    eligible: impl Fn(&str, &str) -> bool,
+) -> Option<(String, String)> {
+    // A refused MODEL (a 402) excludes that pair only; any other terminal failure is read as
+    // the provider's (no model named), so the whole provider is left out, as before.
+    let refused = |provider: &str, model: &str| match failed_model {
+        Some(failed) => provider == failed_provider && model == failed,
+        None => provider == failed_provider,
+    };
+    let mut ordered: Vec<(&str, &str)> = candidates
+        .into_iter()
+        .filter(|&(provider, model)| !refused(provider, model) && eligible(provider, model))
+        .collect();
+    // Stable: the decision's order survives inside each group.
+    ordered.sort_by_key(|&(provider, _)| provider != failed_provider);
+    ordered
+        .first()
+        .map(|&(provider, model)| (provider.to_string(), model.to_string()))
+}
+
 pub(crate) fn locked_vault_fallbacks(
     decision: &super::provider::cognitive::decision::CognitiveDecision,
     vault_backed: &[String],
@@ -5019,12 +5046,41 @@ impl ChatManager {
         &self,
         session_id: &str,
         failed_provider: &str,
+        out_of_credit: bool,
         message: &str,
     ) -> bool {
-        if let Some(routing) = self.cognitive_routing.as_ref() {
-            routing.mark_out_of_credit(failed_provider);
+        // The model that was refused is the session's model in force. A 402 holds THAT model
+        // (its provider's other models stay eligible); any other terminal failure holds nothing.
+        let failed_model = match Uuid::parse_str(session_id) {
+            Ok(uuid) => self
+                .graph
+                .get_chat_session(uuid)
+                .await
+                .ok()
+                .flatten()
+                .map(|node| node.model)
+                .filter(|model| !model.is_empty()),
+            Err(_) => None,
+        };
+        if out_of_credit {
+            if let Some(routing) = self.cognitive_routing.as_ref() {
+                match failed_model.as_deref() {
+                    Some(model) => routing.mark_model_out_of_credit(failed_provider, model),
+                    None => routing.mark_out_of_credit(failed_provider),
+                }
+            }
         }
-        let Some(pick) = self.next_fallback_pick(session_id, failed_provider).await else {
+        // Only a 402 scopes the exclusion to the refused model; any other failure leaves the
+        // provider out.
+        let scope = if out_of_credit {
+            failed_model.as_deref()
+        } else {
+            None
+        };
+        let Some(pick) = self
+            .next_fallback_pick(session_id, failed_provider, scope)
+            .await
+        else {
             return false;
         };
         match self
@@ -5071,14 +5127,17 @@ impl ChatManager {
         &self,
         session_id: &str,
         failed_provider: &str,
+        failed_model: Option<&str>,
     ) -> Option<super::provider::cognitive::decision::Pick> {
         use super::provider::cognitive::decision::Pick;
         let uuid = Uuid::parse_str(session_id).ok()?;
         let node = self.graph.get_chat_session(uuid).await.ok().flatten()?;
-        let out_of_credit = |provider: &str| {
-            self.cognitive_routing
-                .as_ref()
-                .is_some_and(|routing| routing.out_of_credit(provider))
+        // Eligible = the account is not held, and neither is THIS model. A model held
+        // elsewhere (a sibling of the failed one) is still a candidate.
+        let eligible = |provider: &str, model: &str| {
+            self.cognitive_routing.as_ref().is_none_or(|routing| {
+                !routing.out_of_credit(provider) && !routing.model_held(provider, model)
+            })
         };
         // An explicit routing pool: fall back within it only, in the user's order. A
         // pool of one (a pin) offers nothing, and it never falls through to the
@@ -5088,10 +5147,14 @@ impl ChatManager {
             .as_deref()
             .and_then(|json| serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok())
         {
-            return pool
-                .into_iter()
-                .find(|entry| entry.provider != failed_provider && !out_of_credit(&entry.provider))
-                .map(|entry| Pick::new(entry.provider, entry.model));
+            return order_fallbacks(
+                pool.iter()
+                    .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
+                failed_provider,
+                failed_model,
+                eligible,
+            )
+            .map(|(provider, model)| Pick::new(provider, model));
         }
         // A `primary` conversation ("never substituted"), a provider the request
         // imposed (`routed_by: request`), or a model pinned by hand: never moved.
@@ -5102,10 +5165,14 @@ impl ChatManager {
             return None;
         }
         let pool = self.routing_pool_known(node.project_slug.as_deref()).await;
-        let next = pool.into_iter().find(|facts| {
-            facts.provider_id != failed_provider && !out_of_credit(&facts.provider_id)
-        })?;
-        Some(Pick::new(next.provider_id, next.model))
+        order_fallbacks(
+            pool.iter()
+                .map(|facts| (facts.provider_id.as_str(), facts.model.as_str())),
+            failed_provider,
+            failed_model,
+            eligible,
+        )
+        .map(|(provider, model)| Pick::new(provider, model))
     }
 
     /// The decision of a model change that could not be sent says so: not applied, and why.
@@ -12153,8 +12220,19 @@ impl ChatManager {
                                 || !err.retryable()
                         }) =>
                 {
+                    let out_of_credit = error
+                        .chain()
+                        .find_map(|cause| {
+                            cause.downcast_ref::<nexus_claude::agent::ProviderError>()
+                        })
+                        .is_some_and(super::provider::cognitive::decider::is_out_of_credit);
                     if self
-                        .fallback_provider_after_failure(session_id, &provider_id, message)
+                        .fallback_provider_after_failure(
+                            session_id,
+                            &provider_id,
+                            out_of_credit,
+                            message,
+                        )
                         .await
                     {
                         return Ok(());
@@ -34926,7 +35004,7 @@ mod tests {
         session.routing_pool = Some(serde_json::to_string(&pool).unwrap());
         graph.create_chat_session(&session).await.unwrap();
         let pick = manager
-            .next_fallback_pick(&session.id.to_string(), "a")
+            .next_fallback_pick(&session.id.to_string(), "a", None)
             .await
             .expect("a fallback among the pool");
         assert_eq!(pick.provider_id, "b");
@@ -34944,7 +35022,7 @@ mod tests {
         );
         graph.create_chat_session(&alone).await.unwrap();
         assert!(manager
-            .next_fallback_pick(&alone.id.to_string(), "a")
+            .next_fallback_pick(&alone.id.to_string(), "a", None)
             .await
             .is_none());
     }
@@ -35085,11 +35163,17 @@ mod tests {
         let sid = session.id.to_string();
 
         quota.mark_rate_limited("b", Some(quota.now_ms() + 3_600_000), None);
-        let pick = manager.next_fallback_pick(&sid, "a").await.expect("c");
+        let pick = manager
+            .next_fallback_pick(&sid, "a", None)
+            .await
+            .expect("c");
         assert_eq!(pick.provider_id, "c", "b refuses for an hour");
 
         clock.advance(std::time::Duration::from_secs(3_601));
-        let pick = manager.next_fallback_pick(&sid, "a").await.expect("b");
+        let pick = manager
+            .next_fallback_pick(&sid, "a", None)
+            .await
+            .expect("b");
         assert_eq!(
             pick.provider_id, "b",
             "back at its reset, nobody did anything"
@@ -35114,10 +35198,10 @@ mod tests {
         );
     }
 
-    /// The failed provider is abandoned (marked out of credit) even when the pool
-    /// holds no other provider: the fallback then returns `false`, never loops.
+    /// A 402 holds the REFUSED MODEL of the failed provider, not the provider: its siblings stay
+    /// eligible. With no other target the fallback returns `false` and never loops.
     #[tokio::test]
-    async fn a_failed_provider_is_abandoned_even_when_no_fallback_is_eligible() {
+    async fn a_402_holds_the_refused_model_and_never_the_whole_provider() {
         use crate::chat::provider::cognitive::decider::CognitiveRouting;
         use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
         let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
@@ -35131,13 +35215,17 @@ mod tests {
         graph.create_chat_session(&session).await.unwrap();
 
         let moved = manager
-            .fallback_provider_after_failure(&session.id.to_string(), "a", "go")
+            .fallback_provider_after_failure(&session.id.to_string(), "a", true, "go")
             .await;
         assert!(!moved, "no other provider to fall back to");
         let routing = manager.cognitive_routing.as_ref().unwrap();
         assert!(
-            routing.out_of_credit("a"),
-            "the failed provider is abandoned (out of credit)"
+            routing.model_held("a", &session.model),
+            "the refused model is held out of credit"
+        );
+        assert!(
+            !routing.out_of_credit("a"),
+            "the provider as a whole keeps serving its other models"
         );
         assert_eq!(
             graph.chat_sessions.read().await.len(),
@@ -44100,6 +44188,59 @@ mod auto_open_bounds_tests {
         f.iter()
             .map(|f| (f.provider_id.clone(), f.model.clone()))
             .collect()
+    }
+
+    #[test]
+    fn a_402_tries_the_same_providers_other_models_before_another_provider() {
+        let pool = [
+            ("claude-code", "claude-fable-5-1"),
+            ("codex", "gpt-6.1-sol"),
+            ("claude-code", "claude-opus-5-5"),
+            ("deepseek", "deepseek-v4-pro"),
+        ];
+        let picked = order_fallbacks(pool, "claude-code", Some("claude-fable-5-1"), |_, _| true);
+        assert_eq!(
+            picked,
+            Some(("claude-code".into(), "claude-opus-5-5".into())),
+            "a sibling model of the refused one comes before any other provider"
+        );
+    }
+
+    #[test]
+    fn a_fallback_skips_held_models_and_never_returns_the_refused_pair() {
+        let pool = [
+            ("claude-code", "claude-fable-5-1"),
+            ("claude-code", "claude-opus-5-5"),
+            ("codex", "gpt-6.1-sol"),
+        ];
+        let eligible = |provider: &str, model: &str| {
+            !(provider == "claude-code" && model == "claude-opus-5-5")
+        };
+        assert_eq!(
+            order_fallbacks(pool, "claude-code", Some("claude-fable-5-1"), eligible),
+            Some(("codex".into(), "gpt-6.1-sol".into())),
+            "a held sibling is skipped, the next provider takes over"
+        );
+        assert_eq!(
+            order_fallbacks(
+                [("claude-code", "claude-fable-5-1")],
+                "claude-code",
+                Some("claude-fable-5-1"),
+                |_, _| true
+            ),
+            None,
+            "the refused pair alone offers nothing"
+        );
+    }
+
+    #[test]
+    fn a_non_402_failure_leaves_the_whole_provider_out_as_before() {
+        let pool = [("claude-code", "claude-opus-5-5"), ("codex", "gpt-6.1-sol")];
+        assert_eq!(
+            order_fallbacks(pool, "claude-code", None, |_, _| true),
+            Some(("codex".into(), "gpt-6.1-sol".into())),
+            "no model named: the provider is the unit of the failure"
+        );
     }
 
     #[test]
