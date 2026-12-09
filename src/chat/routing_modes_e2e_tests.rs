@@ -1608,3 +1608,91 @@ async fn a_pool_spanning_two_providers_moves_only_once() {
     );
     assert_eq!(node(&w, &p).await.provider_id.as_deref(), Some("worker"));
 }
+
+/// Waits until `fake` has seen a turn whose text is `text`.
+async fn until_seen(fake: &FakeOpenAi, text: &str) {
+    for _ in 0..400 {
+        if !model_of_turn(fake, text, &[]).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no turn with {text:?} reached the fake");
+}
+
+/// OUTAGE: a session whose provider is known DOWN does not send the next message there. The
+/// settings say `primary`, so the router never moves this conversation on its own: reaching the
+/// worker can only be the outage switch. The message is answered once, by the worker only, and
+/// the primary is not recorded as an exhausted account.
+#[tokio::test]
+async fn a_message_to_a_provider_that_is_down_moves_to_another_provider() {
+    let w = world("primary", "shadow").await;
+    let p = open(&w, &pilot()).await;
+    assert_eq!(node(&w, &p).await.provider_id.as_deref(), Some("primary"));
+    w.manager
+        .agent_runtime
+        .get(&p)
+        .await
+        .expect("a live session")
+        .force_down_for_tests();
+
+    w.manager.send_message(&p, SIMPLE).await.unwrap();
+    until_seen(&w.worker, SIMPLE).await;
+    assert_eq!(
+        model_of_turn(&w.worker, SIMPLE, &[]).len(),
+        1,
+        "the message reached the worker exactly once"
+    );
+    assert!(
+        model_of_turn(&w.primary, SIMPLE, &[]).is_empty(),
+        "the provider that is down never got the message"
+    );
+    let routing = w.manager.cognitive_routing().unwrap();
+    assert!(
+        !routing.out_of_credit("primary"),
+        "an outage is not an exhausted account"
+    );
+}
+
+/// A terminal failure with a target: the conversation is relayed to the other provider, and a
+/// non-402 failure still holds the whole failed provider.
+#[tokio::test]
+async fn a_terminal_failure_with_a_target_relays_the_conversation() {
+    let w = world("primary", "shadow").await;
+    let p = open(&w, &pilot()).await;
+    assert!(
+        w.manager
+            .fallback_provider_after_failure(&p, "primary", false, SIMPLE)
+            .await,
+        "the conversation moved"
+    );
+    until_seen(&w.worker, SIMPLE).await;
+    assert!(model_of_turn(&w.primary, SIMPLE, &[]).is_empty());
+    assert!(w
+        .manager
+        .cognitive_routing()
+        .unwrap()
+        .out_of_credit("primary"));
+}
+
+/// A 402 with a target: the refused model alone is held, the provider is not, and the
+/// conversation is relayed.
+#[tokio::test]
+async fn a_402_with_a_target_holds_the_model_and_relays_the_conversation() {
+    let w = world("primary", "shadow").await;
+    let p = open(&w, &pilot()).await;
+    let model = node(&w, &p).await.model;
+    assert!(
+        w.manager
+            .fallback_provider_after_failure(&p, "primary", true, SIMPLE)
+            .await,
+        "the conversation moved"
+    );
+    until_seen(&w.worker, SIMPLE).await;
+    let routing = w.manager.cognitive_routing().unwrap();
+    assert!(
+        routing.model_held("primary", &model),
+        "the refused model is held"
+    );
+    assert!(!routing.out_of_credit("primary"), "the provider is not");
+}
