@@ -2087,8 +2087,6 @@ pub(crate) async fn enrichment_for_turn(
 /// ([`super::agent_runtime::TurnServices`]), with the same functions as the
 /// Claude Code engine.
 pub(crate) struct ManagerTurnServices {
-    /// The manager itself, to move a conversation whose turn was lost to an outage.
-    manager: Option<std::sync::Weak<ChatManager>>,
     graph: Arc<dyn GraphStore>,
     enrichment_pipeline: Arc<super::enrichment::EnrichmentPipeline>,
     turn_routing: Arc<super::agent_hooks::TurnRouting>,
@@ -2596,19 +2594,6 @@ impl ManagerTurnServices {
 
 #[async_trait::async_trait]
 impl super::agent_runtime::TurnServices for ManagerTurnServices {
-    async fn relay_lost_turn(&self, session_id: &str, provider_id: &str, message: &str) {
-        let Some(manager) = self.manager.as_ref().and_then(std::sync::Weak::upgrade) else {
-            return;
-        };
-        // In a task of its own: the relay closes and reopens the very session whose run
-        // is calling this.
-        tokio::spawn(manager.relay_after_lost_turn(
-            session_id.to_string(),
-            provider_id.to_string(),
-            message.to_string(),
-        ));
-    }
-
     async fn prepare(
         &self,
         session_id: &str,
@@ -5127,7 +5112,7 @@ impl ChatManager {
             .await
     }
 
-    /// `message` is the thread's last user message and nothing answered it.
+    /// Whether `message` is the thread's last user message and nothing answered it since.
     async fn stored_unanswered(&self, session_id: &str, message: &str) -> bool {
         let Ok(uuid) = Uuid::parse_str(session_id) else {
             return false;
@@ -5155,7 +5140,6 @@ impl ChatManager {
         session_id: &str,
         failed_provider: &str,
         message: &str,
-        already_shown: bool,
     ) -> bool {
         let Some(pick) = self
             .next_fallback_pick(session_id, failed_provider, None)
@@ -5163,33 +5147,8 @@ impl ChatManager {
         else {
             return false;
         };
-        self.relay_fallback(
-            session_id,
-            failed_provider,
-            pick,
-            message,
-            "outage",
-            already_shown,
-        )
-        .await
-    }
-
-    /// Moves a conversation whose turn the downed `provider_id` never answered, unless a new
-    /// turn started meanwhile. Boxed: the relay opens a session whose turn services call
-    /// back here.
-    fn relay_after_lost_turn(
-        self: Arc<Self>,
-        session_id: String,
-        provider_id: String,
-        message: String,
-    ) -> futures::future::BoxFuture<'static, ()> {
-        Box::pin(async move {
-            if self.is_session_streaming(&session_id).await {
-                return;
-            }
-            self.switch_away_from_outage(&session_id, &provider_id, &message, true)
-                .await;
-        })
+        self.relay_fallback(session_id, failed_provider, pick, message, "outage", false)
+            .await
     }
 
     /// Moves the conversation to `pick` (the next provider after a failure) and relays the message
@@ -12339,7 +12298,7 @@ impl ChatManager {
             // A provider known DOWN does not get the new message: the conversation moves on.
             if handle.provider_is_down()
                 && self
-                    .switch_away_from_outage(session_id, &provider_id, message, false)
+                    .switch_away_from_outage(session_id, &provider_id, message)
                     .await
             {
                 return Ok(());
@@ -13859,8 +13818,8 @@ impl ChatManager {
         .await
     }
 
-    /// [`Self::relay_conversation`]; `already_shown`: `message` is in the thread already
-    /// (the turn that carried it failed), so it is sent without being recorded again.
+    /// [`Self::relay_conversation`]; `already_shown`: `message` is in the thread already (the
+    /// send that carried it failed), so it is relayed without being recorded again.
     #[allow(clippy::too_many_arguments)]
     async fn relay_conversation_shown(
         &self,
@@ -13927,7 +13886,8 @@ impl ChatManager {
             .iter()
             .filter_map(|record| serde_json::from_str(&record.data).ok())
             .collect();
-        // The failed turn's own message goes out after the relay: not twice.
+        // The message the failed send had stored is left out of the relayed history: the
+        // model reads it once, after the relay.
         if already_shown {
             if let Some(at) = events.iter().rposition(
                 |event| matches!(event, ChatEvent::UserMessage { content } if content == message),
@@ -20022,7 +19982,6 @@ impl ChatManager {
         hook_fallback: Option<Arc<super::provider::hooks::HookFallback>>,
     ) -> Arc<dyn super::agent_runtime::TurnServices> {
         Arc::new(ManagerTurnServices {
-            manager: self.weak_self(),
             graph: self.graph.clone(),
             enrichment_pipeline: self.enrichment_pipeline.clone(),
             turn_routing: Arc::clone(&self.turn_routing),
@@ -35415,9 +35374,7 @@ mod tests {
             Some(("b".to_string(), "m2".to_string())),
             "the outage falls back to the other provider"
         );
-        let _ = manager
-            .switch_away_from_outage(&sid, "a", "go", false)
-            .await;
+        let _ = manager.switch_away_from_outage(&sid, "a", "go").await;
         let routing = manager.cognitive_routing.as_ref().unwrap();
         assert!(
             !routing.out_of_credit("a"),
@@ -44275,7 +44232,6 @@ mod refs_turn_services_tests {
         let mut pipeline = EnrichmentPipeline::new(EnrichmentConfig::default());
         pipeline.add_parallel_stage(Box::new(stage));
         let services = ManagerTurnServices {
-            manager: None,
             graph: graph.clone(),
             enrichment_pipeline: Arc::new(pipeline),
             turn_routing: Arc::default(),
@@ -44801,7 +44757,6 @@ mod held_context_tests {
 
     fn services(manager: &ChatManager, state: AgentTurnState) -> ManagerTurnServices {
         ManagerTurnServices {
-            manager: None,
             graph: manager.graph.clone(),
             enrichment_pipeline: manager.enrichment_pipeline.clone(),
             turn_routing: Arc::default(),
@@ -45713,7 +45668,6 @@ mod image_turn_services_tests {
         let routing = Arc::new(TurnRouting::default());
         routing.insert(&sid, Arc::clone(&router));
         let services = ManagerTurnServices {
-            manager: None,
             graph: graph.clone(),
             enrichment_pipeline: manager.enrichment_pipeline.clone(),
             turn_routing: routing,
@@ -45863,7 +45817,6 @@ mod turn_reward_play_tests {
         store.put_decision(&decision).await.unwrap();
         let arm = decision.served_arm().unwrap();
         let services = ManagerTurnServices {
-            manager: None,
             graph: graph.clone(),
             enrichment_pipeline: manager.enrichment_pipeline.clone(),
             turn_routing: Arc::default(),

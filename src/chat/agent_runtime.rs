@@ -676,8 +676,6 @@ pub struct TurnOutcome {
     pub compacted: bool,
     /// The turn was stopped (a Stop, or a message sent now).
     pub interrupted: bool,
-    /// The turn showed the user something (text, thinking, a tool, a question).
-    pub showed_content: bool,
     /// The turn stopped on its turn limit.
     pub hit_turn_limit: bool,
     /// Auto-continue was allowed after it (a continuation is on its way).
@@ -804,10 +802,6 @@ pub trait TurnServices: Send + Sync {
     async fn after_turn(&self, _session_id: &str, _outcome: &TurnOutcome) -> AfterTurn {
         AfterTurn::default()
     }
-    /// The provider of the session is down and the user's `message` got nothing from it
-    /// (no text, no tool). Called once the session is idle, so the host may move the
-    /// conversation elsewhere and send the message again. Default: nothing.
-    async fn relay_lost_turn(&self, _session_id: &str, _provider_id: &str, _message: &str) {}
 }
 
 /// Where the runtime finds a provider instance by identifier. The nexus
@@ -908,10 +902,8 @@ pub struct AgentSessionHandle {
     /// Which turn the session is on, moved as a turn starts: a watchdog armed for
     /// the previous turn (a Stop asked of it, or its tail) stands down instead of
     /// ending the new one.
-    /// Set for one turn: its message is already in the thread (a relayed retry).
+    /// Set for one turn: its message is already in the thread (a relayed retry of a failed send).
     shown_already: AtomicBool,
-    /// The user's message of the running turn, while it may still be relayed elsewhere.
-    relayable: std::sync::Mutex<Option<String>>,
     turn_generation: AtomicU64,
     /// The task running this session's turns (`drive`), so a turn that honours
     /// neither its provider nor its own event loop can be ended from outside —
@@ -1784,9 +1776,8 @@ impl AgentSessionHandle {
         self.send_relayed(shown, sent, false).await
     }
 
-    /// [`Self::send_message_relayed`] for a message the thread already shows (the turn
-    /// that carried it failed): it reaches the model without being stored or shown again,
-    /// and is not relayed a second time if it fails again.
+    /// [`Self::send_message_relayed`] for a message the thread already shows (the send that
+    /// carried it failed): it reaches the model without being stored or shown again.
     pub async fn send_message_again(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
         self.send_relayed(shown, sent, true).await
     }
@@ -2156,13 +2147,6 @@ impl AgentSessionHandle {
         }
         let from_user = kind == PendingMessageKind::User;
         let again = from_user && self.shown_already.swap(false, Ordering::SeqCst);
-        // A message already relayed once is not relayed again: two providers both down
-        // must not hand it to each other for ever.
-        *self
-            .relayable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (from_user && !again).then(|| shown.to_string());
         match kind {
             PendingMessageKind::SystemHint => {
                 self.emit(ChatEvent::SystemHint {
@@ -2293,11 +2277,8 @@ impl AgentSessionHandle {
     /// `None`: the first turn could not be opened, only the queue is played.
     async fn drive(self: Arc<Self>, first: Option<(nexus_claude::agent::EventStream, TurnInput)>) {
         let mut turn = first;
-        // The user's message a downed provider left unanswered, if the run ends on it.
-        let mut lost: Option<String> = None;
         loop {
             if let Some((stream, input)) = turn.take() {
-                lost = None;
                 // If this task is aborted mid-turn the guard settles the admission as
                 // interrupted when dropped: the half-open probe is never left out.
                 let guard = self
@@ -2322,28 +2303,9 @@ impl AgentSessionHandle {
                     .await;
                 outcome.auto_continue_allowed =
                     self.auto_continue_after(outcome.hit_turn_limit).await;
-                let relayable = self
-                    .relayable
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if !outcome.answered
-                    && !outcome.interrupted
-                    && !outcome.showed_content
-                    && outcome.tools.is_empty()
-                    && self.provider_is_down()
-                {
-                    lost = relayable;
-                }
                 self.after_turn(&outcome).await;
             }
             let Some(next) = self.next_queued().await else {
-                // Idle now: the host may move the conversation and send it again.
-                if let (Some(message), Some(services)) = (lost, &self.services) {
-                    services
-                        .relay_lost_turn(&self.session_id, &self.provider_id, &message)
-                        .await;
-                }
                 return;
             };
             // A `/compact` held until the turn ended runs now, between two turns.
@@ -2851,7 +2813,6 @@ impl AgentSessionHandle {
                     break;
                 }
                 shown |= shows_content(&event);
-                outcome.showed_content |= shows_content(&event);
                 outcome.hit_turn_limit |= matches!(
                     event,
                     AgentEvent::Done {
@@ -4078,7 +4039,6 @@ impl AgentRuntime {
             provider_dead: AtomicBool::new(false),
             stop_grace_ms: AtomicU64::new(INTERRUPT_GRACE_DEFAULT.as_millis() as u64),
             shown_already: AtomicBool::new(false),
-            relayable: Default::default(),
             turn_generation: AtomicU64::new(0),
             turn_task: std::sync::Mutex::new(None),
         });
@@ -7164,102 +7124,6 @@ mod outage_hold_tests {
         }
         assert_eq!(seen, 2, "the refused probe was retried, not dropped");
         assert_eq!(transitions(&mut rx), ["down", "up"]);
-    }
-
-    /// Records what the host is asked to move after an outage.
-    #[derive(Default)]
-    struct LostTurns(std::sync::Mutex<Vec<(String, String)>>);
-
-    #[async_trait::async_trait]
-    impl TurnServices for LostTurns {
-        async fn prepare(
-            &self,
-            _session_id: &str,
-            _shown: &str,
-            sent: &str,
-            _turn: &crate::refs::turn::TurnExpansion,
-        ) -> String {
-            sent.to_string()
-        }
-        async fn continuation(&self, _session_id: &str) -> String {
-            String::new()
-        }
-        async fn relay_lost_turn(&self, _session_id: &str, provider_id: &str, message: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((provider_id.to_string(), message.to_string()));
-        }
-    }
-
-    /// Plays one turn on a provider that fails every call until the hold gives up, after
-    /// showing `before` (if any); returns what the host was asked to move.
-    async fn lost_turns_of_a_dead_provider(before: Option<AgentEvent>) -> Vec<(String, String)> {
-        let graph: Arc<dyn GraphStore> = Arc::new(crate::neo4j::mock::MockGraphStore::new());
-        let runtime = AgentRuntime::new(graph);
-        let provider = FakeProvider::new();
-        let lost = Arc::new(LostTurns::default());
-        let handle = runtime
-            .adopt(
-                "not-a-uuid",
-                "local",
-                provider.session(),
-                1,
-                "native",
-                serde_json::json!({}),
-                Some(lost.clone()),
-            )
-            .await;
-        handle.configure_retry(RetryConfig {
-            max_attempts: 0,
-            initial_delay_ms: 1,
-            backoff_multiplier: 1.0,
-        });
-        handle.configure_outage(
-            OutagePolicy::new(1, Duration::from_secs(30)),
-            HoldPolicy::new(Duration::from_millis(20), Duration::from_millis(5)),
-        );
-        handle.send_message("hello").await.unwrap();
-        let mut before = before;
-        let mut seen = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let turns = provider.state.turns_started.lock().unwrap().len();
-            if turns > seen {
-                seen = turns;
-                if let Some(event) = before.take() {
-                    provider.state.push(event);
-                }
-                provider.state.push(outage_event());
-                provider.state.push(done(Some(unreachable())));
-            }
-            if !handle.is_streaming.load(Ordering::SeqCst) && seen > 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the turn never ended");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let calls = lost.0.lock().unwrap().clone();
-        calls
-    }
-
-    /// The hold gives up on a turn that showed nothing: the host is asked, once, to move
-    /// the user's message.
-    #[tokio::test]
-    async fn a_turn_lost_to_an_outage_is_handed_to_the_host() {
-        assert_eq!(
-            lost_turns_of_a_dead_provider(None).await,
-            [("local".to_string(), "hello".to_string())]
-        );
-    }
-
-    /// A turn that already ran a tool is never sent again: the tool may have had an effect.
-    #[tokio::test]
-    async fn a_lost_turn_that_ran_a_tool_stays_where_it_was() {
-        assert!(lost_turns_of_a_dead_provider(Some(tool_call()))
-            .await
-            .is_empty());
     }
 
     /// A turn that already called a tool is closed by its failure like any other: the
