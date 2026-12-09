@@ -1675,6 +1675,48 @@ async fn a_terminal_failure_with_a_target_relays_the_conversation() {
         .out_of_credit("primary"));
 }
 
+/// A 402 whose only target is another model of the SAME provider: the conversation moves to
+/// that sibling, in place, and the refused model alone is held.
+#[tokio::test]
+async fn a_402_relays_to_a_sibling_model_of_the_same_provider() {
+    let w = world_with("primary", "shadow", &["pm", "pm2"]).await;
+    let p = open(&w, &pilot()).await;
+    assert_eq!(node(&w, &p).await.model, "pm");
+    let pool = json!([
+        {"provider": "primary", "model": "pm"},
+        {"provider": "primary", "model": "pm2"},
+    ])
+    .to_string();
+    w.graph
+        .update_chat_session_routing(
+            Uuid::parse_str(&p).unwrap(),
+            Some("mixed"),
+            Some(&pool),
+            Some("auto"),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        w.manager
+            .fallback_provider_after_failure(&p, "primary", true, SIMPLE)
+            .await,
+        "the conversation moved to the sibling"
+    );
+    until_seen(&w.primary, SIMPLE).await;
+
+    assert_eq!(model_of_turn(&w.primary, SIMPLE, &[]), ["pm2"]);
+    let moved = node(&w, &p).await;
+    assert_eq!(moved.provider_id.as_deref(), Some("primary"));
+    assert_eq!(moved.model, "pm2");
+    let routing = w.manager.cognitive_routing().unwrap();
+    assert!(
+        routing.model_held("primary", "pm"),
+        "the refused model is held"
+    );
+    assert!(!routing.out_of_credit("primary"), "the provider is not");
+}
+
 /// A 402 with a target: the refused model alone is held, the provider is not, and the
 /// conversation is relayed.
 #[tokio::test]

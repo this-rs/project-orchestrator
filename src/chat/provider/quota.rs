@@ -430,9 +430,11 @@ fn hold_in_force(entry: &QuotaEntry, now: u64) -> Option<Exhaustion> {
 /// the map must too, or a fresh hold can hide behind a stale one.
 fn family_key<'a>(holds: &'a HashMap<String, Exhaustion>, family: &'a str) -> &'a str {
     holds
-        .keys()
-        .find(|held| same_family(held, family))
-        .map_or(family, String::as_str)
+        .iter()
+        .find(|(held, hold)| {
+            hold.cause != ExhaustionCause::OutOfCredit && same_family(held, family)
+        })
+        .map_or(family, |(held, _)| held.as_str())
 }
 
 impl QuotaRegistry {
@@ -815,7 +817,12 @@ impl QuotaRegistry {
                     model_holds: HashMap::new(),
                 });
             use std::collections::hash_map::Entry;
-            let key = family_key(&entry.model_holds, model).to_owned();
+            // No credit is refused for the id that was asked, never for its look-alikes.
+            let key = if cause == ExhaustionCause::OutOfCredit {
+                model.to_owned()
+            } else {
+                family_key(&entry.model_holds, model).to_owned()
+            };
             match entry.model_holds.entry(key) {
                 Entry::Occupied(mut slot) => {
                     // A reset already known and still ahead is never shortened by a refusal — but a
@@ -934,17 +941,24 @@ impl QuotaRegistry {
         // Code says "You've reached your Fable limit" and windows that quota as
         // `seven_day_opus`, while the model in force is `claude-fable-5-1`. Holding the
         // family the provider named must therefore take that family's models out.
+        // Each candidate hold is judged on its own: an exact hold that has expired (a 402's
+        // few minutes) must not hide a family hold that still stands.
+        let in_force = |hold: &Exhaustion| family_hold_in_force(hold, entry, now);
         entry
             .model_holds
             .get(model)
+            .filter(|hold| in_force(hold))
             .or_else(|| {
                 entry
                     .model_holds
                     .iter()
-                    .find(|(held, _)| same_family(held, model))
-                    .map(|(_, held)| held)
+                    .find(|(held, hold)| {
+                        hold.cause != ExhaustionCause::OutOfCredit
+                            && same_family(held, model)
+                            && in_force(hold)
+                    })
+                    .map(|(_, hold)| hold)
             })
-            .filter(|e| family_hold_in_force(e, entry, now))
             .cloned()
     }
 
@@ -1595,6 +1609,39 @@ mod tests {
                 .is_some(),
             "the model the provider refused stays held"
         );
+    }
+
+    #[test]
+    fn an_expired_402_never_hides_a_family_limit_still_in_force() {
+        let id = "claude-fable-5-1";
+        for family_first in [true, false] {
+            let clock = Arc::new(ManualClock::at(T0));
+            let registry = QuotaRegistry::new().with_clock(clock.clone());
+            let in_three_days = registry.now_ms() + 3 * 24 * 3_600_000;
+            if family_first {
+                registry.mark_model_rate_limited("a", "Fable", Some(in_three_days), None);
+                registry.mark_model_out_of_credit("a", id);
+            } else {
+                registry.mark_model_out_of_credit("a", id);
+                registry.mark_model_rate_limited("a", "Fable", Some(in_three_days), None);
+            }
+            clock.advance(FALLBACK_COOLDOWN + std::time::Duration::from_secs(1));
+            assert!(
+                registry.model_exhausted("a", id).is_some(),
+                "family_first={family_first}: Fable is held for three more days"
+            );
+        }
+    }
+
+    #[test]
+    fn a_402_holds_the_exact_model_not_its_look_alikes() {
+        let registry = QuotaRegistry::new();
+        registry.mark_model_out_of_credit("a", "gpt-5");
+        assert!(registry.model_exhausted("a", "gpt-5").is_some());
+        assert!(registry.model_exhausted("a", "gpt-5-mini").is_none());
+        // A limit the provider names by family still covers the family.
+        registry.mark_model_rate_limited("a", "Fable", None, None);
+        assert!(registry.model_exhausted("a", "claude-fable-5-1").is_some());
     }
 
     #[test]
