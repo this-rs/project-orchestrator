@@ -1675,6 +1675,49 @@ async fn a_terminal_failure_with_a_target_relays_the_conversation() {
         .out_of_credit("primary"));
 }
 
+/// The failed send had stored the message: after the fallback the thread shows it once,
+/// and the target model still receives it.
+#[tokio::test]
+async fn a_relayed_message_already_in_the_thread_is_not_recorded_twice() {
+    let w = world("primary", "shadow").await;
+    let p = open(&w, &pilot()).await;
+    let uuid = Uuid::parse_str(&p).unwrap();
+    let message = ChatEvent::UserMessage {
+        content: SIMPLE.to_string(),
+    };
+    w.graph
+        .store_chat_events(
+            uuid,
+            vec![crate::neo4j::models::ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id: uuid,
+                seq: 10_000,
+                event_type: "user_message".into(),
+                data: serde_json::to_string(&message).unwrap(),
+                created_at: chrono::Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        w.manager
+            .fallback_provider_after_failure(&p, "primary", false, SIMPLE)
+            .await,
+        "the conversation moved"
+    );
+    until_seen(&w.worker, SIMPLE).await;
+    idle(&w, &p).await;
+
+    let stored = w.graph.get_chat_events(uuid, 0, 5_000).await.unwrap();
+    let copies = stored
+        .iter()
+        .filter_map(|r| serde_json::from_str::<ChatEvent>(&r.data).ok())
+        .filter(|e| matches!(e, ChatEvent::UserMessage { content } if content == SIMPLE))
+        .count();
+    assert_eq!(copies, 1, "the thread shows the message once");
+}
+
 /// A 402 whose only target is another model of the SAME provider: the conversation moves to
 /// that sibling, in place, and the refused model alone is held.
 #[tokio::test]

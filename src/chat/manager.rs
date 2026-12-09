@@ -2087,6 +2087,8 @@ pub(crate) async fn enrichment_for_turn(
 /// ([`super::agent_runtime::TurnServices`]), with the same functions as the
 /// Claude Code engine.
 pub(crate) struct ManagerTurnServices {
+    /// The manager itself, to move a conversation whose turn was lost to an outage.
+    manager: Option<std::sync::Weak<ChatManager>>,
     graph: Arc<dyn GraphStore>,
     enrichment_pipeline: Arc<super::enrichment::EnrichmentPipeline>,
     turn_routing: Arc<super::agent_hooks::TurnRouting>,
@@ -2594,6 +2596,19 @@ impl ManagerTurnServices {
 
 #[async_trait::async_trait]
 impl super::agent_runtime::TurnServices for ManagerTurnServices {
+    async fn relay_lost_turn(&self, session_id: &str, provider_id: &str, message: &str) {
+        let Some(manager) = self.manager.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        // In a task of its own: the relay closes and reopens the very session whose run
+        // is calling this.
+        tokio::spawn(manager.relay_after_lost_turn(
+            session_id.to_string(),
+            provider_id.to_string(),
+            message.to_string(),
+        ));
+    }
+
     async fn prepare(
         &self,
         session_id: &str,
@@ -5106,8 +5121,28 @@ impl ChatManager {
         } else {
             "terminal_failure"
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, cause)
+        // A send that failed had usually stored the message already.
+        let shown = self.stored_unanswered(session_id, message).await;
+        self.relay_fallback(session_id, failed_provider, pick, message, cause, shown)
             .await
+    }
+
+    /// `message` is the thread's last user message and nothing answered it.
+    async fn stored_unanswered(&self, session_id: &str, message: &str) -> bool {
+        let Ok(uuid) = Uuid::parse_str(session_id) else {
+            return false;
+        };
+        let Ok(records) = self.graph.get_chat_events(uuid, 0, 5_000).await else {
+            return false;
+        };
+        for record in records.iter().rev() {
+            match serde_json::from_str::<ChatEvent>(&record.data) {
+                Ok(ChatEvent::UserMessage { content }) => return content == message,
+                Ok(ChatEvent::AssistantText { .. } | ChatEvent::ToolUse { .. }) => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The session's provider is DOWN (its turn was held and the probes still fail): the message
@@ -5120,6 +5155,7 @@ impl ChatManager {
         session_id: &str,
         failed_provider: &str,
         message: &str,
+        already_shown: bool,
     ) -> bool {
         let Some(pick) = self
             .next_fallback_pick(session_id, failed_provider, None)
@@ -5127,8 +5163,33 @@ impl ChatManager {
         else {
             return false;
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, "outage")
-            .await
+        self.relay_fallback(
+            session_id,
+            failed_provider,
+            pick,
+            message,
+            "outage",
+            already_shown,
+        )
+        .await
+    }
+
+    /// Moves a conversation whose turn the downed `provider_id` never answered, unless a new
+    /// turn started meanwhile. Boxed: the relay opens a session whose turn services call
+    /// back here.
+    fn relay_after_lost_turn(
+        self: Arc<Self>,
+        session_id: String,
+        provider_id: String,
+        message: String,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            if self.is_session_streaming(&session_id).await {
+                return;
+            }
+            self.switch_away_from_outage(&session_id, &provider_id, &message, true)
+                .await;
+        })
     }
 
     /// Moves the conversation to `pick` (the next provider after a failure) and relays the message
@@ -5141,6 +5202,7 @@ impl ChatManager {
         pick: super::provider::cognitive::decision::Pick,
         message: &str,
         cause: &'static str,
+        already_shown: bool,
     ) -> bool {
         info!(
             session_id,
@@ -5151,13 +5213,14 @@ impl ChatManager {
             "falling back to another provider"
         );
         match self
-            .relay_conversation(
+            .relay_conversation_shown(
                 session_id,
                 &pick.provider_id,
                 Some(&pick.model),
                 message,
                 None,
                 super::relay::MOVED_BY_AUTO,
+                already_shown,
             )
             .await
         {
@@ -12276,7 +12339,7 @@ impl ChatManager {
             // A provider known DOWN does not get the new message: the conversation moves on.
             if handle.provider_is_down()
                 && self
-                    .switch_away_from_outage(session_id, &provider_id, message)
+                    .switch_away_from_outage(session_id, &provider_id, message, false)
                     .await
             {
                 return Ok(());
@@ -13790,6 +13853,25 @@ impl ChatManager {
         claims: Option<crate::auth::jwt::Claims>,
         moved_by: &str,
     ) -> Result<super::types::SwitchProviderResponse> {
+        self.relay_conversation_shown(
+            session_id, provider, model, message, claims, moved_by, false,
+        )
+        .await
+    }
+
+    /// [`Self::relay_conversation`]; `already_shown`: `message` is in the thread already
+    /// (the turn that carried it failed), so it is sent without being recorded again.
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_conversation_shown(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        message: &str,
+        claims: Option<crate::auth::jwt::Claims>,
+        moved_by: &str,
+        already_shown: bool,
+    ) -> Result<super::types::SwitchProviderResponse> {
         use super::relay;
         use super::types::SwitchProviderError;
 
@@ -13841,10 +13923,18 @@ impl ChatManager {
 
         // The conversation so far, from what was stored.
         let records = self.graph.get_chat_events(previous, 0, 5_000).await?;
-        let events: Vec<ChatEvent> = records
+        let mut events: Vec<ChatEvent> = records
             .iter()
             .filter_map(|record| serde_json::from_str(&record.data).ok())
             .collect();
+        // The failed turn's own message goes out after the relay: not twice.
+        if already_shown {
+            if let Some(at) = events.iter().rposition(
+                |event| matches!(event, ChatEvent::UserMessage { content } if content == message),
+            ) {
+                events.truncate(at);
+            }
+        }
         // A relay may use 40 % of the target's window when it is known.
         let window = match self.provider_for(provider).await {
             Ok(target) => target
@@ -13867,6 +13957,7 @@ impl ChatManager {
             conversation_id: node.conversation_id.clone(),
             segments: None,
             next_turn: 0,
+            message_already_shown: already_shown,
         };
         // Carry the live router's segmenter state (segments + boundaries) and its segmenter
         // turn counter, BEFORE teardown destroys the live router: the reopened router resumes
@@ -15292,32 +15383,36 @@ impl ChatManager {
             },
         );
 
-        // The inbound event: a person's message, or a peer's (typed, with its sender).
-        let (inbound, inbound_type) = inbound_event(message, team);
-        let user_event = ChatEventRecord {
-            id: turn_id,
-            session_id: uuid,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: inbound_type.to_string(),
-            data: serde_json::to_string(&inbound).unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
-        if team.is_none() {
-            // The message that resumes the session is a user message: it counts
-            // (`session_record`), as on the agent engine.
-            if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
-                warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+        // A relayed retry of a message the thread already shows is neither stored nor
+        // shown again.
+        if !relay.is_some_and(|r| r.message_already_shown) {
+            // The inbound event: a person's message, or a peer's (typed, with its sender).
+            let (inbound, inbound_type) = inbound_event(message, team);
+            let user_event = ChatEventRecord {
+                id: turn_id,
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: inbound_type.to_string(),
+                data: serde_json::to_string(&inbound).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
+            if team.is_none() {
+                // The message that resumes the session is a user message: it counts
+                // (`session_record`), as on the agent engine.
+                if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
+                    warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+                }
             }
-        }
 
-        // Emit the inbound event on local broadcast + NATS
-        let _ = events_tx.send(inbound.clone());
-        if let Some(ref nats) = self.nats {
-            nats.publish_chat_event(session_id, inbound);
-        }
-        if team.is_none() {
-            self.notify_attention(session_id, AttentionReason::UserMessage);
+            // Emit the inbound event on local broadcast + NATS
+            let _ = events_tx.send(inbound.clone());
+            if let Some(ref nats) = self.nats {
+                nats.publish_chat_event(session_id, inbound);
+            }
+            if team.is_none() {
+                self.notify_attention(session_id, AttentionReason::UserMessage);
+            }
         }
 
         // Stream in background
@@ -19927,6 +20022,7 @@ impl ChatManager {
         hook_fallback: Option<Arc<super::provider::hooks::HookFallback>>,
     ) -> Arc<dyn super::agent_runtime::TurnServices> {
         Arc::new(ManagerTurnServices {
+            manager: self.weak_self(),
             graph: self.graph.clone(),
             enrichment_pipeline: self.enrichment_pipeline.clone(),
             turn_routing: Arc::clone(&self.turn_routing),
@@ -20812,6 +20908,7 @@ impl ChatManager {
                 conversation_id: node.conversation_id.clone(),
                 segments: None,
                 next_turn: 0,
+                message_already_shown: false,
             })
         } else {
             None
@@ -20943,9 +21040,12 @@ impl ChatManager {
         if let Some(relay) = relay {
             // The stored thread keeps showing `message` alone; the model sees the relay in
             // front of it (never stored).
-            handle
-                .send_message_relayed(message, &super::relay::prefixed(relay.text(), message))
-                .await
+            let sent = super::relay::prefixed(relay.text(), message);
+            if relay.message_already_shown {
+                handle.send_message_again(message, &sent).await
+            } else {
+                handle.send_message_relayed(message, &sent).await
+            }
         } else if let Some(lost) = fallback_relay.as_ref() {
             // The lost-transcript repair: the same as a switch — the thread shows `message`
             // alone, the model reads the rebuilt history in front of it (never stored).
@@ -32050,6 +32150,7 @@ mod tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         };
         let mut req = agent_request("hello");
         req.cwd = "/Users/someone/work/proj".into();
@@ -35314,7 +35415,9 @@ mod tests {
             Some(("b".to_string(), "m2".to_string())),
             "the outage falls back to the other provider"
         );
-        let _ = manager.switch_away_from_outage(&sid, "a", "go").await;
+        let _ = manager
+            .switch_away_from_outage(&sid, "a", "go", false)
+            .await;
         let routing = manager.cognitive_routing.as_ref().unwrap();
         assert!(
             !routing.out_of_credit("a"),
@@ -44172,6 +44275,7 @@ mod refs_turn_services_tests {
         let mut pipeline = EnrichmentPipeline::new(EnrichmentConfig::default());
         pipeline.add_parallel_stage(Box::new(stage));
         let services = ManagerTurnServices {
+            manager: None,
             graph: graph.clone(),
             enrichment_pipeline: Arc::new(pipeline),
             turn_routing: Arc::default(),
@@ -44697,6 +44801,7 @@ mod held_context_tests {
 
     fn services(manager: &ChatManager, state: AgentTurnState) -> ManagerTurnServices {
         ManagerTurnServices {
+            manager: None,
             graph: manager.graph.clone(),
             enrichment_pipeline: manager.enrichment_pipeline.clone(),
             turn_routing: Arc::default(),
@@ -45608,6 +45713,7 @@ mod image_turn_services_tests {
         let routing = Arc::new(TurnRouting::default());
         routing.insert(&sid, Arc::clone(&router));
         let services = ManagerTurnServices {
+            manager: None,
             graph: graph.clone(),
             enrichment_pipeline: manager.enrichment_pipeline.clone(),
             turn_routing: routing,
@@ -45757,6 +45863,7 @@ mod turn_reward_play_tests {
         store.put_decision(&decision).await.unwrap();
         let arm = decision.served_arm().unwrap();
         let services = ManagerTurnServices {
+            manager: None,
             graph: graph.clone(),
             enrichment_pipeline: manager.enrichment_pipeline.clone(),
             turn_routing: Arc::default(),
@@ -46472,6 +46579,7 @@ mod owner_not_silent_tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         }
     }
 
