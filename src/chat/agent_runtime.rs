@@ -1530,6 +1530,38 @@ impl AgentSessionHandle {
     /// What the provider says about the limits of its account, and the refusals that date them
     /// (QUOTA), go to the registry as they arrive: the router excludes the instance until its
     /// reset, and the send path says so. Never an effect on the turn itself.
+    /// A 402 (no credit) names the request's MODEL. Holds THAT model, read from the session; the
+    /// whole instance takes the hold only when the session's model cannot be read (the previous,
+    /// safe behaviour: the refused model is then never picked again). Async: it reads the graph.
+    async fn observe_refused_model(&self, event: &AgentEvent) {
+        let Some(quota) = &self.quota else { return };
+        let refusal = match event {
+            AgentEvent::Done {
+                error: Some(error), ..
+            }
+            | AgentEvent::Error { error } => error,
+            _ => return,
+        };
+        if !super::provider::cognitive::decider::is_out_of_credit(refusal) {
+            return;
+        }
+        let model = match uuid::Uuid::parse_str(&self.session_id) {
+            Ok(uuid) => self
+                .graph
+                .get_chat_session(uuid)
+                .await
+                .ok()
+                .flatten()
+                .map(|node| node.model)
+                .filter(|model| !model.is_empty()),
+            Err(_) => None,
+        };
+        match model {
+            Some(model) => quota.mark_model_out_of_credit(&self.provider_id, &model),
+            None => quota.mark_out_of_credit(&self.provider_id),
+        }
+    }
+
     fn observe_quota(&self, event: &AgentEvent) {
         let Some(quota) = &self.quota else { return };
         let refusal = match event {
@@ -1564,9 +1596,11 @@ impl AgentSessionHandle {
                 // (the model in force); the handle does not otherwise track it.
                 quota.mark_model_rate_limited(&self.provider_id, model, *resets_at_ms, None);
             }
-            error if super::provider::cognitive::decider::is_out_of_credit(error) => {
-                quota.mark_out_of_credit(&self.provider_id);
-            }
+            // A 402 names the request's MODEL, not the account: holding the whole instance here
+            // would take its other models out too. The model is marked where it is known: the
+            // manager's fallback after failure (`fallback_provider_after_failure`).
+            // A 402 is held by `observe_refused_model` (it reads the refused model).
+            error if super::provider::cognitive::decider::is_out_of_credit(error) => {}
             _ => {}
         }
     }
@@ -2689,6 +2723,7 @@ impl AgentSessionHandle {
                 // still ends the turn.
                 let terminal = event.is_terminal();
                 self.observe_quota(&event);
+                self.observe_refused_model(&event).await;
                 // A quota refusal is only counted when the turn ENDS on it: a 429
                 // retried then followed by a real error is not a refusal of the account.
                 if terminal {
@@ -4075,6 +4110,7 @@ pub(crate) async fn emit_out_of_band(handle: &Arc<AgentSessionHandle>, events: V
     }
     for event in &events {
         handle.observe_quota(event);
+        handle.observe_refused_model(event).await;
     }
     if events.iter().any(process_exited) {
         handle.provider_dead.store(true, Ordering::SeqCst);
@@ -8234,6 +8270,83 @@ mod answered_tests {
             backoff_multiplier: 1.0,
         });
         (provider, handle, host)
+    }
+
+    /// A 402 whose session model cannot be read (no session node) holds the WHOLE instance:
+    /// the safe fallback, so the refused model is never picked again.
+    #[tokio::test]
+    async fn a_402_without_a_readable_model_holds_the_instance() {
+        use crate::chat::provider::limits::ManualClock;
+        let clock = Arc::new(ManualClock::at("2026-10-21T10:00:00Z"));
+        let registry =
+            Arc::new(crate::chat::provider::quota::QuotaRegistry::new().with_clock(clock));
+        let (provider, handle, _host) = session_with_quota(registry.clone(), 0).await;
+        play_events(
+            &provider,
+            &handle,
+            vec![vec![done(
+                true,
+                Some(ProviderError::InvalidRequest {
+                    detail: "HTTP 402 Payment Required".into(),
+                }),
+            )]],
+        )
+        .await;
+        assert!(
+            registry.exhausted("local").is_some(),
+            "no readable model: the instance takes the hold"
+        );
+    }
+
+    /// A 402 that arrives IN THE STREAM names the session's model: that model is held, and the
+    /// instance is not (its other models keep serving). The previous code held the whole instance.
+    #[tokio::test]
+    async fn a_402_in_the_stream_holds_the_refused_model_not_the_instance() {
+        use crate::chat::provider::limits::ManualClock;
+        let clock = Arc::new(ManualClock::at("2026-10-21T10:00:00Z"));
+        let registry =
+            Arc::new(crate::chat::provider::quota::QuotaRegistry::new().with_clock(clock));
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let mut node = crate::test_helpers::test_chat_session(None);
+        node.model = "claude-fable-5-1".into();
+        graph.create_chat_session(&node).await.unwrap();
+        let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+        let runtime = AgentRuntime::new(dyn_graph);
+        runtime.set_quota(registry.clone());
+        let provider = FakeProvider::new();
+        let host = Arc::new(Host::default());
+        let handle = runtime
+            .adopt(
+                &node.id.to_string(),
+                "local",
+                provider.session(),
+                1,
+                "claude_code",
+                serde_json::json!({}),
+                Some(host.clone() as Arc<dyn TurnServices>),
+            )
+            .await;
+        play_events(
+            &provider,
+            &handle,
+            vec![vec![done(
+                true,
+                Some(ProviderError::InvalidRequest {
+                    detail: "HTTP 402 Payment Required".into(),
+                }),
+            )]],
+        )
+        .await;
+        assert!(
+            registry
+                .model_exhausted("local", "claude-fable-5-1")
+                .is_some(),
+            "the refused model is held"
+        );
+        assert!(
+            registry.exhausted("local").is_none(),
+            "the instance keeps serving its other models"
+        );
     }
 
     /// QUOTA: what the provider says about the limits of its account (Claude Code's

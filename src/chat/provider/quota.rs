@@ -669,6 +669,14 @@ impl QuotaRegistry {
         self.mark(instance, None, ExhaustionCause::OutOfCredit);
     }
 
+    /// ONE model of `instance` refused for lack of credit (a 402 names the request, not the
+    /// account). The hold is scoped to that model: the instance's other models stay eligible,
+    /// so an exhausted model never takes its siblings (or the other models of its provider) out.
+    /// No date exists for a top-up: the fallback cooldown holds it, as for the account.
+    pub fn mark_model_out_of_credit(&self, instance: &str, model: &str) {
+        self.mark_model(instance, model, None, ExhaustionCause::OutOfCredit);
+    }
+
     /// A turn of `instance` SUCCEEDED: the account answered, so an exhaustion we only GUESSED is
     /// over. Only a fallback one is lifted — one whose provider named no date
     /// (`reset_known == false`, the [`FALLBACK_COOLDOWN`] that a 402 or an undated 429 sets).
@@ -1586,6 +1594,22 @@ mod tests {
                 .model_exhausted("claude-code", "claude-fable-5-1")
                 .is_some(),
             "the model the provider refused stays held"
+        );
+    }
+
+    #[test]
+    fn a_402_holds_its_model_and_the_instance_keeps_serving_its_siblings() {
+        let (_clock, reg) = registry();
+        reg.mark_model_out_of_credit("deepseek", "deepseek-v4-pro");
+        assert!(
+            reg.exhausted("deepseek").is_none(),
+            "a refused model never takes the whole instance out"
+        );
+        assert!(reg.model_exhausted("deepseek", "deepseek-v4-pro").is_some());
+        assert!(
+            reg.model_exhausted("deepseek", "deepseek-v4-flash")
+                .is_none(),
+            "a sibling model of the same provider stays eligible"
         );
     }
 
