@@ -941,19 +941,24 @@ impl QuotaRegistry {
         // Code says "You've reached your Fable limit" and windows that quota as
         // `seven_day_opus`, while the model in force is `claude-fable-5-1`. Holding the
         // family the provider named must therefore take that family's models out.
+        // Each candidate hold is judged on its own: an exact hold that has expired (a 402's
+        // few minutes) must not hide a family hold that still stands.
+        let in_force = |hold: &Exhaustion| family_hold_in_force(hold, entry, now);
         entry
             .model_holds
             .get(model)
+            .filter(|hold| in_force(hold))
             .or_else(|| {
                 entry
                     .model_holds
                     .iter()
                     .find(|(held, hold)| {
-                        hold.cause != ExhaustionCause::OutOfCredit && same_family(held, model)
+                        hold.cause != ExhaustionCause::OutOfCredit
+                            && same_family(held, model)
+                            && in_force(hold)
                     })
-                    .map(|(_, held)| held)
+                    .map(|(_, hold)| hold)
             })
-            .filter(|e| family_hold_in_force(e, entry, now))
             .cloned()
     }
 
@@ -1604,6 +1609,28 @@ mod tests {
                 .is_some(),
             "the model the provider refused stays held"
         );
+    }
+
+    #[test]
+    fn an_expired_402_never_hides_a_family_limit_still_in_force() {
+        let id = "claude-fable-5-1";
+        for family_first in [true, false] {
+            let clock = Arc::new(ManualClock::at(T0));
+            let registry = QuotaRegistry::new().with_clock(clock.clone());
+            let in_three_days = registry.now_ms() + 3 * 24 * 3_600_000;
+            if family_first {
+                registry.mark_model_rate_limited("a", "Fable", Some(in_three_days), None);
+                registry.mark_model_out_of_credit("a", id);
+            } else {
+                registry.mark_model_out_of_credit("a", id);
+                registry.mark_model_rate_limited("a", "Fable", Some(in_three_days), None);
+            }
+            clock.advance(FALLBACK_COOLDOWN + std::time::Duration::from_secs(1));
+            assert!(
+                registry.model_exhausted("a", id).is_some(),
+                "family_first={family_first}: Fable is held for three more days"
+            );
+        }
     }
 
     #[test]
