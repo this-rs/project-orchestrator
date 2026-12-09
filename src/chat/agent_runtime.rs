@@ -899,6 +899,8 @@ pub struct AgentSessionHandle {
     pub streaming_text: Mutex<String>,
     /// Structured events of the turn in progress (mid-stream joins).
     pub streaming_events: Mutex<Vec<ChatEvent>>,
+    /// Set for one turn: its message is already in the thread (a relayed retry of a failed send).
+    shown_already: AtomicBool,
     /// Which turn the session is on, moved as a turn starts: a watchdog armed for
     /// the previous turn (a Stop asked of it, or its tail) stands down instead of
     /// ending the new one.
@@ -1771,6 +1773,16 @@ impl AgentSessionHandle {
     /// relayed history (B-SW) goes in front of the user's message without becoming
     /// part of it.
     pub async fn send_message_relayed(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
+        self.send_relayed(shown, sent, false).await
+    }
+
+    /// [`Self::send_message_relayed`] for a message the thread already shows (the send that
+    /// carried it failed): it reaches the model without being stored or shown again.
+    pub async fn send_message_again(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
+        self.send_relayed(shown, sent, true).await
+    }
+
+    async fn send_relayed(self: &Arc<Self>, shown: &str, sent: &str, again: bool) -> Result<()> {
         // `/compact` the host runs itself (ISO3). Not behind a relayed history: the relay
         // must reach the model, so that message stays a turn.
         let compaction = if shown == sent {
@@ -1805,6 +1817,7 @@ impl AgentSessionHandle {
                 return Ok(());
             }
             self.is_streaming.store(true, Ordering::SeqCst);
+            self.shown_already.store(again, Ordering::SeqCst);
         }
         self.start(PendingMessageKind::User, shown, sent).await
     }
@@ -2133,6 +2146,7 @@ impl AgentSessionHandle {
             crate::chat::residence::global().begin_turn(uuid);
         }
         let from_user = kind == PendingMessageKind::User;
+        let again = from_user && self.shown_already.swap(false, Ordering::SeqCst);
         match kind {
             PendingMessageKind::SystemHint => {
                 self.emit(ChatEvent::SystemHint {
@@ -2143,11 +2157,13 @@ impl AgentSessionHandle {
             // A background output was already shown when it arrived.
             PendingMessageKind::BackgroundOutput => {}
             PendingMessageKind::User => {
-                self.emit(ChatEvent::UserMessage {
-                    content: shown.to_string(),
-                })
-                .await;
-                self.count_user_message().await;
+                if !again {
+                    self.emit(ChatEvent::UserMessage {
+                        content: shown.to_string(),
+                    })
+                    .await;
+                    self.count_user_message().await;
+                }
             }
             // TeamMessage: already persisted and broadcast by drain before
             // this method is called; no re-emit needed here. Does not count
@@ -4022,6 +4038,7 @@ impl AgentRuntime {
             registry: Arc::downgrade(&self.sessions),
             provider_dead: AtomicBool::new(false),
             stop_grace_ms: AtomicU64::new(INTERRUPT_GRACE_DEFAULT.as_millis() as u64),
+            shown_already: AtomicBool::new(false),
             turn_generation: AtomicU64::new(0),
             turn_task: std::sync::Mutex::new(None),
         });

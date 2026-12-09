@@ -5106,8 +5106,41 @@ impl ChatManager {
         } else {
             "terminal_failure"
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, cause)
+        // A send that failed had usually stored the message already.
+        let shown = self.stored_unanswered(session_id, message).await;
+        self.relay_fallback(session_id, failed_provider, pick, message, cause, shown)
             .await
+    }
+
+    /// The last stored events of a session (at most 5 000), oldest first. A long session's
+    /// recent turns are at its END: reading from the start would miss them.
+    async fn recent_chat_events(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<crate::neo4j::models::ChatEventRecord>> {
+        const PAGE: i64 = 5_000;
+        let count = self.graph.count_chat_events(session_id).await?;
+        self.graph
+            .get_chat_events_paginated(session_id, (count - PAGE).max(0), PAGE)
+            .await
+    }
+
+    /// Whether `message` is the thread's last user message and nothing answered it since.
+    async fn stored_unanswered(&self, session_id: &str, message: &str) -> bool {
+        let Ok(uuid) = Uuid::parse_str(session_id) else {
+            return false;
+        };
+        let Ok(records) = self.recent_chat_events(uuid).await else {
+            return false;
+        };
+        for record in records.iter().rev() {
+            match serde_json::from_str::<ChatEvent>(&record.data) {
+                Ok(ChatEvent::UserMessage { content }) => return content == message,
+                Ok(ChatEvent::AssistantText { .. } | ChatEvent::ToolUse { .. }) => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The session's provider is DOWN (its turn was held and the probes still fail): the message
@@ -5127,7 +5160,7 @@ impl ChatManager {
         else {
             return false;
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, "outage")
+        self.relay_fallback(session_id, failed_provider, pick, message, "outage", false)
             .await
     }
 
@@ -5141,6 +5174,7 @@ impl ChatManager {
         pick: super::provider::cognitive::decision::Pick,
         message: &str,
         cause: &'static str,
+        already_shown: bool,
     ) -> bool {
         info!(
             session_id,
@@ -5151,13 +5185,14 @@ impl ChatManager {
             "falling back to another provider"
         );
         match self
-            .relay_conversation(
+            .relay_conversation_shown(
                 session_id,
                 &pick.provider_id,
                 Some(&pick.model),
                 message,
                 None,
                 super::relay::MOVED_BY_AUTO,
+                already_shown,
             )
             .await
         {
@@ -13790,6 +13825,25 @@ impl ChatManager {
         claims: Option<crate::auth::jwt::Claims>,
         moved_by: &str,
     ) -> Result<super::types::SwitchProviderResponse> {
+        self.relay_conversation_shown(
+            session_id, provider, model, message, claims, moved_by, false,
+        )
+        .await
+    }
+
+    /// [`Self::relay_conversation`]; `already_shown`: `message` is in the thread already (the
+    /// send that carried it failed), so it is relayed without being recorded again.
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_conversation_shown(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        message: &str,
+        claims: Option<crate::auth::jwt::Claims>,
+        moved_by: &str,
+        already_shown: bool,
+    ) -> Result<super::types::SwitchProviderResponse> {
         use super::relay;
         use super::types::SwitchProviderError;
 
@@ -13840,11 +13894,20 @@ impl ChatManager {
         self.settle_cut_turn(session_id).await;
 
         // The conversation so far, from what was stored.
-        let records = self.graph.get_chat_events(previous, 0, 5_000).await?;
-        let events: Vec<ChatEvent> = records
+        let records = self.recent_chat_events(previous).await?;
+        let mut events: Vec<ChatEvent> = records
             .iter()
             .filter_map(|record| serde_json::from_str(&record.data).ok())
             .collect();
+        // The message the failed send had stored is left out of the relayed history: the
+        // model reads it once, after the relay.
+        if already_shown {
+            if let Some(at) = events.iter().rposition(
+                |event| matches!(event, ChatEvent::UserMessage { content } if content == message),
+            ) {
+                events.truncate(at);
+            }
+        }
         // A relay may use 40 % of the target's window when it is known.
         let window = match self.provider_for(provider).await {
             Ok(target) => target
@@ -13867,6 +13930,7 @@ impl ChatManager {
             conversation_id: node.conversation_id.clone(),
             segments: None,
             next_turn: 0,
+            message_already_shown: already_shown,
         };
         // Carry the live router's segmenter state (segments + boundaries) and its segmenter
         // turn counter, BEFORE teardown destroys the live router: the reopened router resumes
@@ -15292,32 +15356,36 @@ impl ChatManager {
             },
         );
 
-        // The inbound event: a person's message, or a peer's (typed, with its sender).
-        let (inbound, inbound_type) = inbound_event(message, team);
-        let user_event = ChatEventRecord {
-            id: turn_id,
-            session_id: uuid,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: inbound_type.to_string(),
-            data: serde_json::to_string(&inbound).unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
-        if team.is_none() {
-            // The message that resumes the session is a user message: it counts
-            // (`session_record`), as on the agent engine.
-            if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
-                warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+        // A relayed retry of a message the thread already shows is neither stored nor
+        // shown again.
+        if !relay.is_some_and(|r| r.message_already_shown) {
+            // The inbound event: a person's message, or a peer's (typed, with its sender).
+            let (inbound, inbound_type) = inbound_event(message, team);
+            let user_event = ChatEventRecord {
+                id: turn_id,
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: inbound_type.to_string(),
+                data: serde_json::to_string(&inbound).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
+            if team.is_none() {
+                // The message that resumes the session is a user message: it counts
+                // (`session_record`), as on the agent engine.
+                if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
+                    warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+                }
             }
-        }
 
-        // Emit the inbound event on local broadcast + NATS
-        let _ = events_tx.send(inbound.clone());
-        if let Some(ref nats) = self.nats {
-            nats.publish_chat_event(session_id, inbound);
-        }
-        if team.is_none() {
-            self.notify_attention(session_id, AttentionReason::UserMessage);
+            // Emit the inbound event on local broadcast + NATS
+            let _ = events_tx.send(inbound.clone());
+            if let Some(ref nats) = self.nats {
+                nats.publish_chat_event(session_id, inbound);
+            }
+            if team.is_none() {
+                self.notify_attention(session_id, AttentionReason::UserMessage);
+            }
         }
 
         // Stream in background
@@ -20812,6 +20880,7 @@ impl ChatManager {
                 conversation_id: node.conversation_id.clone(),
                 segments: None,
                 next_turn: 0,
+                message_already_shown: false,
             })
         } else {
             None
@@ -20943,9 +21012,12 @@ impl ChatManager {
         if let Some(relay) = relay {
             // The stored thread keeps showing `message` alone; the model sees the relay in
             // front of it (never stored).
-            handle
-                .send_message_relayed(message, &super::relay::prefixed(relay.text(), message))
-                .await
+            let sent = super::relay::prefixed(relay.text(), message);
+            if relay.message_already_shown {
+                handle.send_message_again(message, &sent).await
+            } else {
+                handle.send_message_relayed(message, &sent).await
+            }
         } else if let Some(lost) = fallback_relay.as_ref() {
             // The lost-transcript repair: the same as a switch — the thread shows `message`
             // alone, the model reads the rebuilt history in front of it (never stored).
@@ -32050,6 +32122,7 @@ mod tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         };
         let mut req = agent_request("hello");
         req.cwd = "/Users/someone/work/proj".into();
@@ -46472,6 +46545,7 @@ mod owner_not_silent_tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         }
     }
 
