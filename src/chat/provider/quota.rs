@@ -430,9 +430,11 @@ fn hold_in_force(entry: &QuotaEntry, now: u64) -> Option<Exhaustion> {
 /// the map must too, or a fresh hold can hide behind a stale one.
 fn family_key<'a>(holds: &'a HashMap<String, Exhaustion>, family: &'a str) -> &'a str {
     holds
-        .keys()
-        .find(|held| same_family(held, family))
-        .map_or(family, String::as_str)
+        .iter()
+        .find(|(held, hold)| {
+            hold.cause != ExhaustionCause::OutOfCredit && same_family(held, family)
+        })
+        .map_or(family, |(held, _)| held.as_str())
 }
 
 impl QuotaRegistry {
@@ -815,7 +817,12 @@ impl QuotaRegistry {
                     model_holds: HashMap::new(),
                 });
             use std::collections::hash_map::Entry;
-            let key = family_key(&entry.model_holds, model).to_owned();
+            // No credit is refused for the id that was asked, never for its look-alikes.
+            let key = if cause == ExhaustionCause::OutOfCredit {
+                model.to_owned()
+            } else {
+                family_key(&entry.model_holds, model).to_owned()
+            };
             match entry.model_holds.entry(key) {
                 Entry::Occupied(mut slot) => {
                     // A reset already known and still ahead is never shortened by a refusal — but a
@@ -941,7 +948,9 @@ impl QuotaRegistry {
                 entry
                     .model_holds
                     .iter()
-                    .find(|(held, _)| same_family(held, model))
+                    .find(|(held, hold)| {
+                        hold.cause != ExhaustionCause::OutOfCredit && same_family(held, model)
+                    })
                     .map(|(_, held)| held)
             })
             .filter(|e| family_hold_in_force(e, entry, now))
@@ -1595,6 +1604,17 @@ mod tests {
                 .is_some(),
             "the model the provider refused stays held"
         );
+    }
+
+    #[test]
+    fn a_402_holds_the_exact_model_not_its_look_alikes() {
+        let registry = QuotaRegistry::new();
+        registry.mark_model_out_of_credit("a", "gpt-5");
+        assert!(registry.model_exhausted("a", "gpt-5").is_some());
+        assert!(registry.model_exhausted("a", "gpt-5-mini").is_none());
+        // A limit the provider names by family still covers the family.
+        registry.mark_model_rate_limited("a", "Fable", None, None);
+        assert!(registry.model_exhausted("a", "claude-fable-5-1").is_some());
     }
 
     #[test]

@@ -222,6 +222,13 @@ pub(crate) const MAX_LOCKED_VAULT_FALLBACKS: usize = 3;
 /// catalog, and an unbounded list in a log line is noise (review nit).
 const MAX_LOGGED_POOL: usize = 8;
 
+/// Whether a candidate of the project pool may serve as a fallback: not measured unhealthy
+/// (the outage it may be in is what sent us here) and consented for the project. Tool support is
+/// not asked here: a model not probed yet reads "no tools", which is not a measurement.
+fn fallback_worthy(facts: &super::provider::cognitive::candidates::ModelFacts) -> bool {
+    facts.healthy != Some(false) && facts.allowed_for_project
+}
+
 /// The fallback order of a pool, pure so it can be tested without the graph: the candidates still
 /// eligible, and never the refused pair itself. The same provider's OTHER models come first (a
 /// refusal holds one model, not its provider), then the other providers; each group keeps the
@@ -238,12 +245,22 @@ pub(crate) fn order_fallbacks<'a>(
         Some(failed) => provider == failed_provider && model == failed,
         None => provider == failed_provider,
     };
+    let mut sibling_held = false;
     let mut ordered: Vec<(&str, &str)> = candidates
         .into_iter()
-        .filter(|&(provider, model)| !refused(provider, model) && eligible(provider, model))
+        .filter(|&(provider, model)| {
+            if refused(provider, model) {
+                return false;
+            }
+            let free = eligible(provider, model);
+            sibling_held |= !free && provider == failed_provider;
+            free
+        })
         .collect();
+    // A sibling already held says the refusal is probably the account's, not one model's: the
+    // other providers come first then, or two siblings would hand the turn to each other.
     // Stable: the decision's order survives inside each group.
-    ordered.sort_by_key(|&(provider, _)| provider != failed_provider);
+    ordered.sort_by_key(|&(provider, _)| (provider == failed_provider) == sibling_held);
     ordered
         .first()
         .map(|&(provider, model)| (provider.to_string(), model.to_string()))
@@ -5189,11 +5206,14 @@ impl ChatManager {
                 !routing.out_of_credit(provider) && !routing.model_held(provider, model)
             })
         };
-        // A `primary` conversation ("never substituted"), a provider the request
-        // imposed (`routed_by: request`), or a model pinned by hand: never moved, whatever
-        // pool it carries. This guard comes first so no pool can bypass it.
+        let own_pool = node.routing_pool.as_deref().and_then(|json| {
+            serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok()
+        });
+        // A `primary` conversation ("never substituted") or a model pinned by hand: never
+        // moved, whatever pool it carries. A provider named by the request is imposed only
+        // without a pool (as on resume): with one, it is the pool's pilot.
         if node.routing_mode.as_deref() == Some("primary")
-            || node.routed_by.as_deref() == Some("request")
+            || (node.routed_by.as_deref() == Some("request") && own_pool.is_none())
             || self.model_is_pinned(session_id).await
         {
             return None;
@@ -5201,11 +5221,7 @@ impl ChatManager {
         // An explicit routing pool: fall back within it only, in the user's order. A
         // pool of one (a pin) offers nothing, and it never falls through to the
         // project pool.
-        if let Some(pool) = node
-            .routing_pool
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok())
-        {
+        if let Some(pool) = own_pool {
             return order_fallbacks(
                 pool.iter()
                     .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
@@ -5215,12 +5231,11 @@ impl ChatManager {
             )
             .map(|(provider, model)| Pick::new(provider, model));
         }
-        // The project pool carries live facts: a candidate measured unhealthy is not a
-        // fallback (the outage it may be in is what sent us here). Unmeasured stays in.
+        // The project pool carries live facts: see `fallback_worthy`.
         let pool = self.routing_pool_known(node.project_slug.as_deref()).await;
         order_fallbacks(
             pool.iter()
-                .filter(|facts| facts.healthy != Some(false))
+                .filter(|facts| fallback_worthy(facts))
                 .map(|facts| (facts.provider_id.as_str(), facts.model.as_str())),
             failed_provider,
             failed_model,
@@ -35343,8 +35358,11 @@ mod tests {
             "a strict conversation is never substituted, whatever pool it carries"
         );
 
+        // A pooled conversation stored `routed_by: request` named its pilot, not an
+        // imposed provider: it still falls back.
         let mut mixed = test_chat_session(None);
         mixed.provider_id = Some("a".into());
+        mixed.routed_by = Some("request".into());
         mixed.routing_mode = Some("mixed".into());
         mixed.routing_pool = Some(pool);
         graph.create_chat_session(&mixed).await.unwrap();
@@ -44417,6 +44435,39 @@ mod auto_open_bounds_tests {
             None,
             "the refused pair alone offers nothing"
         );
+    }
+
+    #[test]
+    fn a_held_sibling_sends_the_fallback_to_another_provider_first() {
+        let pool = [("a", "m1"), ("a", "m2"), ("a", "m3"), ("b", "n")];
+        let held = |provider: &str, model: &str| !(provider == "a" && model == "m1");
+        assert_eq!(
+            order_fallbacks(pool, "a", Some("m2"), held),
+            Some(("b".into(), "n".into())),
+            "m1 is already held: m3 comes after the other provider"
+        );
+        assert_eq!(
+            order_fallbacks([("a", "m1"), ("a", "m3")], "a", Some("m2"), held),
+            Some(("a".into(), "m3".into())),
+            "with nobody else, the free sibling still serves"
+        );
+    }
+
+    #[test]
+    fn the_project_pool_only_offers_usable_candidates() {
+        use crate::chat::provider::cognitive::candidates::ModelFacts;
+        let mut caps = nexus_claude::agent::Capabilities::default();
+        caps.tools = true;
+        let facts = |healthy, allowed| {
+            ModelFacts::from_capabilities("a", "m", &caps, None, healthy, allowed)
+        };
+        assert!(fallback_worthy(&facts(Some(true), true)));
+        assert!(fallback_worthy(&facts(None, true)), "not measured stays in");
+        assert!(!fallback_worthy(&facts(Some(false), true)), "unhealthy");
+        assert!(!fallback_worthy(&facts(Some(true), false)), "not consented");
+        let mut unprobed = facts(Some(true), true);
+        unprobed.supports_tools = false;
+        assert!(fallback_worthy(&unprobed), "not probed yet stays in");
     }
 
     #[test]
