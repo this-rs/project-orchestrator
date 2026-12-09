@@ -1631,6 +1631,15 @@ impl AgentSessionHandle {
         }
     }
 
+    /// The provider serving this session is known DOWN: its turn was held and the probes still
+    /// fail (`TurnHold`). A new message then moves on instead of waiting for it.
+    pub(crate) fn provider_is_down(&self) -> bool {
+        self.outage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_down()
+    }
+
     /// Whether a turn whose retry budget is spent may go on: `Some(wait)` while the
     /// instance is down and the hold budget allows, `None` when the failure stands.
     fn hold_a_failed_turn(&self) -> Option<Duration> {

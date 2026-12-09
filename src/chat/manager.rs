@@ -5083,6 +5083,49 @@ impl ChatManager {
         else {
             return false;
         };
+        // The cause is named in the trace: a 402 holds a model, anything else holds the provider.
+        let cause = if out_of_credit {
+            "out_of_credit"
+        } else {
+            "terminal_failure"
+        };
+        self.relay_fallback(session_id, failed_provider, pick, message, cause)
+            .await
+    }
+
+    /// The session's provider is DOWN (its turn was held and the probes still fail): the message
+    /// moves to the next eligible provider or model, as after a terminal failure. Nothing is held
+    /// out of credit: an outage is not an exhausted account, and the health probes say when the
+    /// provider is back. `false` (the message is sent where it was) when no other provider is
+    /// eligible, or the conversation is pinned.
+    async fn switch_away_from_outage(
+        &self,
+        session_id: &str,
+        failed_provider: &str,
+        message: &str,
+    ) -> bool {
+        let Some(pick) = self
+            .next_fallback_pick(session_id, failed_provider, None)
+            .await
+        else {
+            return false;
+        };
+        self.relay_fallback(session_id, failed_provider, pick, message, "outage")
+            .await
+    }
+
+    /// Moves the conversation to `pick` (the next provider after a failure) and relays the message
+    /// there. `cause` says why the failed provider is left (`out_of_credit`, `outage`,
+    /// `terminal_failure`) and is named in the trace. `true` when the conversation moved.
+    async fn relay_fallback(
+        &self,
+        session_id: &str,
+        failed_provider: &str,
+        pick: super::provider::cognitive::decision::Pick,
+        message: &str,
+        cause: &'static str,
+    ) -> bool {
+        tracing::debug!(session_id, failed = %failed_provider, cause, "falling back to another provider");
         match self
             .relay_conversation(
                 session_id,
@@ -12204,6 +12247,14 @@ impl ChatManager {
             // The turn router learns the text when the turn is prepared
             // (`ManagerTurnServices::prepare`): a queued message must not overwrite it.
             let provider_id = handle.provider_id.clone();
+            // A provider known DOWN does not get the new message: the conversation moves on.
+            if handle.provider_is_down()
+                && self
+                    .switch_away_from_outage(session_id, &provider_id, message)
+                    .await
+            {
+                return Ok(());
+            }
             match handle.send_message(message).await {
                 Ok(()) => return Ok(()),
                 // A terminal provider failure (out of credit, a non-retryable send
@@ -35200,6 +35251,43 @@ mod tests {
 
     /// Any terminal failure other than a 402 holds the WHOLE provider, as before the
     /// per-model change: later decisions do not pick the failed provider again.
+    /// An outage is never recorded as an exhausted account: whether or not the switch found a
+    /// target, the provider is not held out of credit.
+    #[tokio::test]
+    async fn an_outage_switch_never_holds_the_provider_out_of_credit() {
+        use crate::chat::provider::cognitive::decider::CognitiveRouting;
+        use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+            .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+        let mut session = test_chat_session(None);
+        session.provider_id = Some("a".into());
+        session.routing_pool = Some(
+            serde_json::to_string(&vec![
+                crate::chat::types::RoutingPoolEntry {
+                    provider: "a".into(),
+                    model: "m1".into(),
+                },
+                crate::chat::types::RoutingPoolEntry {
+                    provider: "b".into(),
+                    model: "m2".into(),
+                },
+            ])
+            .unwrap(),
+        );
+        graph.create_chat_session(&session).await.unwrap();
+        let _ = manager
+            .switch_away_from_outage(&session.id.to_string(), "a", "go")
+            .await;
+        let routing = manager.cognitive_routing.as_ref().unwrap();
+        assert!(
+            !routing.out_of_credit("a"),
+            "an outage is not an exhausted account"
+        );
+    }
+
     #[tokio::test]
     async fn a_non_402_terminal_failure_still_holds_the_whole_provider() {
         use crate::chat::provider::cognitive::decider::CognitiveRouting;
