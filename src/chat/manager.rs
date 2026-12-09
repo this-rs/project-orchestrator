@@ -35249,8 +35249,6 @@ mod tests {
         );
     }
 
-    /// Any terminal failure other than a 402 holds the WHOLE provider, as before the
-    /// per-model change: later decisions do not pick the failed provider again.
     /// An outage is never recorded as an exhausted account: whether or not the switch found a
     /// target, the provider is not held out of credit.
     #[tokio::test]
@@ -35278,9 +35276,15 @@ mod tests {
             .unwrap(),
         );
         graph.create_chat_session(&session).await.unwrap();
-        let _ = manager
-            .switch_away_from_outage(&session.id.to_string(), "a", "go")
-            .await;
+        let sid = session.id.to_string();
+        // The target exists, so the switch has somewhere to go (the assertion below must not be vacuous).
+        let target = manager.next_fallback_pick(&sid, "a", None).await;
+        assert_eq!(
+            target.map(|pick| (pick.provider_id, pick.model)),
+            Some(("b".to_string(), "m2".to_string())),
+            "the outage falls back to the other provider"
+        );
+        let _ = manager.switch_away_from_outage(&sid, "a", "go").await;
         let routing = manager.cognitive_routing.as_ref().unwrap();
         assert!(
             !routing.out_of_credit("a"),
@@ -35288,6 +35292,8 @@ mod tests {
         );
     }
 
+    /// Any terminal failure other than a 402 holds the WHOLE provider, as before the
+    /// per-model change: later decisions do not pick the failed provider again.
     #[tokio::test]
     async fn a_non_402_terminal_failure_still_holds_the_whole_provider() {
         use crate::chat::provider::cognitive::decider::CognitiveRouting;
