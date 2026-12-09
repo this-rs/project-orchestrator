@@ -5125,7 +5125,14 @@ impl ChatManager {
         message: &str,
         cause: &'static str,
     ) -> bool {
-        tracing::debug!(session_id, failed = %failed_provider, cause, "falling back to another provider");
+        info!(
+            session_id,
+            failed = %failed_provider,
+            to_provider = %pick.provider_id,
+            model = %pick.model,
+            cause,
+            "falling back to another provider"
+        );
         match self
             .relay_conversation(
                 session_id,
@@ -5182,6 +5189,15 @@ impl ChatManager {
                 !routing.out_of_credit(provider) && !routing.model_held(provider, model)
             })
         };
+        // A `primary` conversation ("never substituted"), a provider the request
+        // imposed (`routed_by: request`), or a model pinned by hand: never moved, whatever
+        // pool it carries. This guard comes first so no pool can bypass it.
+        if node.routing_mode.as_deref() == Some("primary")
+            || node.routed_by.as_deref() == Some("request")
+            || self.model_is_pinned(session_id).await
+        {
+            return None;
+        }
         // An explicit routing pool: fall back within it only, in the user's order. A
         // pool of one (a pin) offers nothing, and it never falls through to the
         // project pool.
@@ -5199,17 +5215,12 @@ impl ChatManager {
             )
             .map(|(provider, model)| Pick::new(provider, model));
         }
-        // A `primary` conversation ("never substituted"), a provider the request
-        // imposed (`routed_by: request`), or a model pinned by hand: never moved.
-        if node.routing_mode.as_deref() == Some("primary")
-            || node.routed_by.as_deref() == Some("request")
-            || self.model_is_pinned(session_id).await
-        {
-            return None;
-        }
+        // The project pool carries live facts: a candidate measured unhealthy is not a
+        // fallback (the outage it may be in is what sent us here). Unmeasured stays in.
         let pool = self.routing_pool_known(node.project_slug.as_deref()).await;
         order_fallbacks(
             pool.iter()
+                .filter(|facts| facts.healthy != Some(false))
                 .map(|facts| (facts.provider_id.as_str(), facts.model.as_str())),
             failed_provider,
             failed_model,
@@ -13784,7 +13795,11 @@ impl ChatManager {
             .provider_id
             .clone()
             .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_string());
-        if current == provider {
+        // Asked by a person, a move to the provider already in use is refused. The router
+        // may move to a SIBLING model of it: a 402 holds one model, not its provider.
+        let to_sibling =
+            moved_by == relay::MOVED_BY_AUTO && model.is_some_and(|target| target != node.model);
+        if current == provider && !to_sibling {
             return Err(anyhow::Error::new(SwitchProviderError::SameProvider(
                 current,
             )));
@@ -35289,6 +35304,57 @@ mod tests {
         assert!(
             !routing.out_of_credit("a"),
             "an outage is not an exhausted account"
+        );
+    }
+
+    /// A `primary` conversation is never substituted, even when a pool is stored on it: the
+    /// guard comes before the pool, so no pool moves a strict conversation. The same pool on a
+    /// mixed conversation does offer a fallback (the control).
+    #[tokio::test]
+    async fn a_primary_conversation_is_never_moved_even_with_a_pool() {
+        use crate::chat::provider::cognitive::decider::CognitiveRouting;
+        use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+            .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+        let pool = serde_json::to_string(&vec![
+            crate::chat::types::RoutingPoolEntry {
+                provider: "a".into(),
+                model: "m1".into(),
+            },
+            crate::chat::types::RoutingPoolEntry {
+                provider: "b".into(),
+                model: "m2".into(),
+            },
+        ])
+        .unwrap();
+        let mut strict = test_chat_session(None);
+        strict.provider_id = Some("a".into());
+        strict.routing_mode = Some("primary".into());
+        strict.routing_pool = Some(pool.clone());
+        graph.create_chat_session(&strict).await.unwrap();
+        assert!(
+            manager
+                .next_fallback_pick(&strict.id.to_string(), "a", None)
+                .await
+                .is_none(),
+            "a strict conversation is never substituted, whatever pool it carries"
+        );
+
+        let mut mixed = test_chat_session(None);
+        mixed.provider_id = Some("a".into());
+        mixed.routing_mode = Some("mixed".into());
+        mixed.routing_pool = Some(pool);
+        graph.create_chat_session(&mixed).await.unwrap();
+        assert_eq!(
+            manager
+                .next_fallback_pick(&mixed.id.to_string(), "a", None)
+                .await
+                .map(|pick| pick.provider_id),
+            Some("b".to_string()),
+            "the control: a mixed conversation with the same pool does fall back"
         );
     }
 
