@@ -899,11 +899,11 @@ pub struct AgentSessionHandle {
     pub streaming_text: Mutex<String>,
     /// Structured events of the turn in progress (mid-stream joins).
     pub streaming_events: Mutex<Vec<ChatEvent>>,
+    /// Set for one turn: its message is already in the thread (a relayed retry of a failed send).
+    shown_already: AtomicBool,
     /// Which turn the session is on, moved as a turn starts: a watchdog armed for
     /// the previous turn (a Stop asked of it, or its tail) stands down instead of
     /// ending the new one.
-    /// Set for one turn: its message is already in the thread (a relayed retry of a failed send).
-    shown_already: AtomicBool,
     turn_generation: AtomicU64,
     /// The task running this session's turns (`drive`), so a turn that honours
     /// neither its provider nor its own event loop can be ended from outside —

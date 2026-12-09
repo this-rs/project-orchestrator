@@ -5112,12 +5112,25 @@ impl ChatManager {
             .await
     }
 
+    /// The last stored events of a session (at most 5 000), oldest first. A long session's
+    /// recent turns are at its END: reading from the start would miss them.
+    async fn recent_chat_events(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<crate::neo4j::models::ChatEventRecord>> {
+        const PAGE: i64 = 5_000;
+        let count = self.graph.count_chat_events(session_id).await?;
+        self.graph
+            .get_chat_events_paginated(session_id, (count - PAGE).max(0), PAGE)
+            .await
+    }
+
     /// Whether `message` is the thread's last user message and nothing answered it since.
     async fn stored_unanswered(&self, session_id: &str, message: &str) -> bool {
         let Ok(uuid) = Uuid::parse_str(session_id) else {
             return false;
         };
-        let Ok(records) = self.graph.get_chat_events(uuid, 0, 5_000).await else {
+        let Ok(records) = self.recent_chat_events(uuid).await else {
             return false;
         };
         for record in records.iter().rev() {
@@ -13881,7 +13894,7 @@ impl ChatManager {
         self.settle_cut_turn(session_id).await;
 
         // The conversation so far, from what was stored.
-        let records = self.graph.get_chat_events(previous, 0, 5_000).await?;
+        let records = self.recent_chat_events(previous).await?;
         let mut events: Vec<ChatEvent> = records
             .iter()
             .filter_map(|record| serde_json::from_str(&record.data).ok())

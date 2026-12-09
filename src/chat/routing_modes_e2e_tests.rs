@@ -1716,6 +1716,61 @@ async fn a_relayed_message_already_in_the_thread_is_not_recorded_twice() {
         .filter(|e| matches!(e, ChatEvent::UserMessage { content } if content == SIMPLE))
         .count();
     assert_eq!(copies, 1, "the thread shows the message once");
+    let sent: Vec<String> = turns(&w.worker)
+        .into_iter()
+        .map(|(_, body)| body)
+        .filter(|body| body.contains(SIMPLE) && !body.contains(SUMMARY_PROMPT))
+        .collect();
+    assert_eq!(
+        sent[0].matches(SIMPLE).count(),
+        1,
+        "the model reads it once: after the relay, not inside it"
+    );
+}
+
+/// Past one page of stored events the failed message is at the END: it is still found, and
+/// not recorded twice.
+#[tokio::test]
+async fn a_long_session_does_not_record_the_relayed_message_twice() {
+    let w = world("primary", "shadow").await;
+    let p = open(&w, &pilot()).await;
+    let uuid = Uuid::parse_str(&p).unwrap();
+    let record = |seq: i64, event: &ChatEvent| crate::neo4j::models::ChatEventRecord {
+        id: Uuid::new_v4(),
+        session_id: uuid,
+        seq,
+        event_type: "event".into(),
+        data: serde_json::to_string(event).unwrap(),
+        created_at: chrono::Utc::now(),
+    };
+    let filler = ChatEvent::SystemHint {
+        content: "filler".into(),
+    };
+    let mut events: Vec<_> = (0..5_100).map(|i| record(1_000 + i, &filler)).collect();
+    events.push(record(
+        10_000,
+        &ChatEvent::UserMessage {
+            content: SIMPLE.to_string(),
+        },
+    ));
+    w.graph.store_chat_events(uuid, events).await.unwrap();
+
+    assert!(
+        w.manager
+            .fallback_provider_after_failure(&p, "primary", false, SIMPLE)
+            .await,
+        "the conversation moved"
+    );
+    until_seen(&w.worker, SIMPLE).await;
+    idle(&w, &p).await;
+
+    let stored = w.graph.get_chat_events(uuid, 0, 100_000).await.unwrap();
+    let copies = stored
+        .iter()
+        .filter_map(|r| serde_json::from_str::<ChatEvent>(&r.data).ok())
+        .filter(|e| matches!(e, ChatEvent::UserMessage { content } if content == SIMPLE))
+        .count();
+    assert_eq!(copies, 1);
 }
 
 /// A 402 whose only target is another model of the SAME provider: the conversation moves to
