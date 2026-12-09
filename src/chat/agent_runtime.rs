@@ -1631,6 +1631,28 @@ impl AgentSessionHandle {
         }
     }
 
+    /// The provider serving this session is known DOWN: its turn was held and the probes still
+    /// fail (`TurnHold`). A new message then moves on instead of waiting for it.
+    pub(crate) fn provider_is_down(&self) -> bool {
+        self.outage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_down()
+    }
+
+    /// Tests: the provider is known DOWN, as after failed probes.
+    #[cfg(test)]
+    pub(crate) fn force_down_for_tests(&self) {
+        let mut hold = self.outage.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..64 {
+            if hold.is_down() {
+                return;
+            }
+            let _ = hold.record(Outcome::Failure, Instant::now(), None);
+        }
+        assert!(hold.is_down(), "the outage detector never went down");
+    }
+
     /// Whether a turn whose retry budget is spent may go on: `Some(wait)` while the
     /// instance is down and the hold budget allows, `None` when the failure stands.
     fn hold_a_failed_turn(&self) -> Option<Duration> {
