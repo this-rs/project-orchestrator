@@ -86,7 +86,8 @@ fn extract_inner(
             component
                 .generics
                 .extend(split_top_level(&generics).into_iter().map(|g| {
-                    g.split(|c: char| c.is_whitespace() || c == '=')
+                    // `T extends (a: A) => B` → `T`
+                    g.split(|c: char| c.is_whitespace() || c == '=' || c == ':')
                         .next()
                         .unwrap_or_default()
                         .to_string()
@@ -116,12 +117,39 @@ fn extract_inner(
         complexity: 1,
         snippets: Vec::new(),
         calls: Vec::new(),
+        handlers: Vec::new(),
     };
     markup.walk(root, &component_id)?;
     component.complexity = markup.complexity;
     let Markup {
-        snippets, calls, ..
+        snippets,
+        mut calls,
+        handlers,
+        ..
     } = markup;
+
+    // A value handed to an attribute that is not certainly an event handler
+    // (`onpick={choose}` on a component) is a call only when it names a
+    // function: one of the component's, a snippet, or an import. `online={x}`
+    // or `once={flag}` hand a plain value over.
+    let functions: std::collections::HashSet<&str> = parsed
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(snippets.iter().map(|f| f.name.as_str()))
+        .chain(
+            parsed
+                .imports
+                .iter()
+                .flat_map(|i| i.items.iter().map(String::as_str).chain(i.alias.as_deref())),
+        )
+        .collect();
+    calls.extend(
+        handlers
+            .into_iter()
+            .filter(|h| h.certain || functions.contains(h.call.callee_name.as_str()))
+            .map(|h| h.call),
+    );
 
     parsed.symbols.push(name);
     parsed.functions.push(component);
@@ -444,6 +472,147 @@ struct Markup<'s, 'p> {
     complexity: u32,
     snippets: Vec<FunctionNode>,
     calls: Vec<FunctionCall>,
+    /// Names handed to `on…` attributes, `{@attach}` and `this`, decided once
+    /// the component's own functions are known (see `extract_inner`).
+    handlers: Vec<Handler>,
+}
+
+struct Handler {
+    call: FunctionCall,
+    /// The attribute can only hold a function: a DOM event (`onclick`), a
+    /// legacy `on:` directive, `{@attach}`, `<svelte:component this>`.
+    certain: bool,
+}
+
+/// DOM / window / document events, as `on<event>` attributes. An `on…`
+/// attribute outside this list is a component prop that may hold anything.
+const DOM_EVENTS: &[&str] = &[
+    "abort",
+    "animationcancel",
+    "animationend",
+    "animationiteration",
+    "animationstart",
+    "auxclick",
+    "beforeinput",
+    "beforetoggle",
+    "beforeunload",
+    "blur",
+    "cancel",
+    "canplay",
+    "canplaythrough",
+    "change",
+    "click",
+    "close",
+    "compositionend",
+    "compositionstart",
+    "compositionupdate",
+    "contextmenu",
+    "copy",
+    "cuechange",
+    "cut",
+    "dblclick",
+    "drag",
+    "dragend",
+    "dragenter",
+    "dragleave",
+    "dragover",
+    "dragstart",
+    "drop",
+    "durationchange",
+    "emptied",
+    "ended",
+    "error",
+    "focus",
+    "focusin",
+    "focusout",
+    "formdata",
+    "fullscreenchange",
+    "gotpointercapture",
+    "hashchange",
+    "input",
+    "invalid",
+    "keydown",
+    "keypress",
+    "keyup",
+    "languagechange",
+    "load",
+    "loadeddata",
+    "loadedmetadata",
+    "loadstart",
+    "lostpointercapture",
+    "message",
+    "messageerror",
+    "mousedown",
+    "mouseenter",
+    "mouseleave",
+    "mousemove",
+    "mouseout",
+    "mouseover",
+    "mouseup",
+    "offline",
+    "online",
+    "pagehide",
+    "pageshow",
+    "paste",
+    "pause",
+    "play",
+    "playing",
+    "pointercancel",
+    "pointerdown",
+    "pointerenter",
+    "pointerleave",
+    "pointermove",
+    "pointerout",
+    "pointerover",
+    "pointerup",
+    "popstate",
+    "progress",
+    "ratechange",
+    "reset",
+    "resize",
+    "scroll",
+    "scrollend",
+    "securitypolicyviolation",
+    "seeked",
+    "seeking",
+    "select",
+    "selectionchange",
+    "selectstart",
+    "slotchange",
+    "stalled",
+    "storage",
+    "submit",
+    "suspend",
+    "timeupdate",
+    "toggle",
+    "touchcancel",
+    "touchend",
+    "touchmove",
+    "touchstart",
+    "transitioncancel",
+    "transitionend",
+    "transitionrun",
+    "transitionstart",
+    "unhandledrejection",
+    "unload",
+    "visibilitychange",
+    "volumechange",
+    "waiting",
+    "wheel",
+    // Svelte's own transition events
+    "introstart",
+    "introend",
+    "outrostart",
+    "outroend",
+];
+
+/// `onclick` (DOM event, case-insensitive like the DOM) or `on:click` (legacy directive).
+fn is_event_attribute(name: &str) -> bool {
+    if name.starts_with("on:") {
+        return true;
+    }
+    name.strip_prefix("on")
+        .is_some_and(|event| DOM_EVENTS.contains(&event.to_ascii_lowercase().as_str()))
 }
 
 impl Markup<'_, '_> {
@@ -471,15 +640,19 @@ impl Markup<'_, '_> {
                 return Ok(());
             }
             "await_start" => {
-                // `{#await load(a) then v}`: the promise ends at `then`/`catch`.
+                // `{#await load(a) then v}`: the promise ends at a top-level
+                // `then` / `catch` keyword (not one inside a string or call).
                 for text in children_of_kind(node, "svelte_raw_text") {
                     let raw = get_text(&text, self.source).unwrap_or_default();
-                    let end = [" then", " catch", "\nthen", "\ncatch"]
-                        .iter()
-                        .filter_map(|kw| raw.find(kw))
-                        .min()
-                        .unwrap_or(raw.len());
-                    self.expression_bytes(text.start_byte(), text.start_byte() + end, caller)?;
+                    let end = await_promise_end(raw);
+                    let end_point = advance(text.start_position(), &raw[..end]);
+                    self.expression_bytes(
+                        text.start_byte(),
+                        text.start_byte() + end,
+                        text.start_position(),
+                        end_point,
+                        caller,
+                    )?;
                 }
                 return Ok(());
             }
@@ -586,11 +759,11 @@ impl Markup<'_, '_> {
             }
         }
 
-        let is_handler = attach
-            || name.starts_with("on:")
-            || (name.len() > 2
-                && name.starts_with("on")
-                && name[2..].starts_with(|c: char| c.is_ascii_lowercase()));
+        let is_event = is_event_attribute(name);
+        // `onpick={choose}` on a component: a callback prop, decided later.
+        let maybe_handler = name.len() > 2
+            && name.starts_with("on")
+            && name[2..].starts_with(|c: char| c.is_ascii_lowercase());
         let is_component_target = name == "this"
             && node
                 .parent()
@@ -598,14 +771,18 @@ impl Markup<'_, '_> {
                 .and_then(|t| get_text(&t, self.source))
                 == Some("svelte:component");
 
+        let certain = attach || is_event || is_component_target;
         for value in values {
             let tree = self.expression(&value, caller)?;
-            if is_handler || is_component_target {
+            if certain || maybe_handler {
                 // `onclick={save}` / `{@attach tip}` hand a function over: the
                 // component calls it.
                 if let Some(tree) = tree {
                     if let Some(name) = sole_reference(&tree.root_node(), self.source) {
-                        self.calls.push(call(caller, name, &value));
+                        self.handlers.push(Handler {
+                            call: call(caller, name, &value),
+                            certain,
+                        });
                     }
                 }
             }
@@ -614,11 +791,24 @@ impl Markup<'_, '_> {
     }
 
     fn expression(&mut self, node: &Node, caller: &str) -> Result<Option<Tree>> {
-        self.expression_bytes(node.start_byte(), node.end_byte(), caller)
+        self.expression_bytes(
+            node.start_byte(),
+            node.end_byte(),
+            node.start_position(),
+            node.end_position(),
+            caller,
+        )
     }
 
     /// Parse `source[start..end]` as TypeScript, in place, and record its calls.
-    fn expression_bytes(&mut self, start: usize, end: usize, caller: &str) -> Result<Option<Tree>> {
+    fn expression_bytes(
+        &mut self,
+        start: usize,
+        end: usize,
+        start_point: Point,
+        end_point: Point,
+        caller: &str,
+    ) -> Result<Option<Tree>> {
         let text = &self.source[start..end];
         if text.trim().is_empty() {
             return Ok(None);
@@ -626,8 +816,8 @@ impl Markup<'_, '_> {
         let range = Range {
             start_byte: start,
             end_byte: end,
-            start_point: point_at(self.source, start),
-            end_point: point_at(self.source, end),
+            start_point,
+            end_point,
         };
         let tree = parse_ranges(self.ts, self.source, &[range])?;
         collect_all_calls(&tree.root_node(), self.source, caller, &mut self.calls);
@@ -650,22 +840,50 @@ fn snippet_params(raw: &str) -> Vec<Parameter> {
     split_top_level(raw)
         .into_iter()
         .filter_map(|p| {
-            let (name, ty) = match p.split_once(':') {
-                Some((n, t)) => (n, Some(t.split('=').next().unwrap_or(t).trim().to_string())),
-                None => (p.as_str(), None),
+            // A default value starts at the first top-level `=` that is an
+            // assignment, not part of `=>`, `==`, `<=`, `>=` or `!=`.
+            let p = match find_top_level(&p, |i, b| b[i] == b'=' && is_assignment(b, i)) {
+                Some(eq) => &p[..eq],
+                None => p.as_str(),
             };
-            let name = name
-                .split('=')
-                .next()
-                .unwrap_or(name)
-                .trim()
-                .trim_end_matches('?');
+            let (name, ty) = match find_top_level(p, |i, b| b[i] == b':') {
+                Some(colon) => (&p[..colon], Some(p[colon + 1..].trim().to_string())),
+                None => (p, None),
+            };
+            let name = name.trim().trim_end_matches('?').trim();
             (!name.is_empty()).then(|| Parameter {
                 name: name.to_string(),
                 type_name: ty.filter(|t| !t.is_empty()),
             })
         })
         .collect()
+}
+
+/// `=` at `i` is an assignment, not one character of `=>`, `==`, `===`,
+/// `<=`, `>=` or `!=`.
+fn is_assignment(b: &[u8], i: usize) -> bool {
+    let next = b.get(i + 1).copied();
+    let prev = i.checked_sub(1).map(|p| b[p]);
+    !matches!(next, Some(b'>' | b'=')) && !matches!(prev, Some(b'=' | b'<' | b'>' | b'!'))
+}
+
+/// Where the promise of `{#await promise then value}` ends: before the first
+/// top-level `then` or `catch` keyword (any whitespace before it), or the
+/// whole text. The whitespace before the keyword is not part of it.
+fn await_promise_end(raw: &str) -> usize {
+    let end = find_top_level(raw, |i, b| {
+        let after_space = i > 0 && b[i - 1].is_ascii_whitespace();
+        let keyword = ["then", "catch"]
+            .iter()
+            .find(|kw| b[i..].starts_with(kw.as_bytes()));
+        let bounded = keyword.is_some_and(|kw| {
+            b.get(i + kw.len())
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$'))
+        });
+        after_space && bounded
+    })
+    .unwrap_or(raw.len());
+    raw[..end].trim_end().len()
 }
 
 // ============================================================================
@@ -720,51 +938,66 @@ fn start_tag_attribute(script: &Node, source: &str, name: &str) -> Option<String
     None
 }
 
-/// Split on commas that are not nested in brackets, braces, parentheses,
-/// angle brackets or strings.
+/// The first byte index `i` of `raw`, outside strings and brackets, for which
+/// `pred(i, bytes)` holds. Brackets are `()[]{}<>`; the `>` of an arrow `=>` is
+/// not one, and the depth never goes below zero, so a stray closer cannot hide
+/// the rest of the text.
+fn find_top_level(raw: &str, mut pred: impl FnMut(usize, &[u8]) -> bool) -> Option<usize> {
+    let b = raw.as_bytes();
+    let mut depth = 0u32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' | b'`' => quote = Some(c),
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'=' => {} // arrow `=>`
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && pred(i, b) => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split on commas that are not nested in brackets or strings.
 fn split_top_level(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut current = String::new();
-    for c in raw.chars() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '\'' | '"' | '`' => quote = Some(c),
-                '(' | '[' | '{' | '<' => depth += 1,
-                ')' | ']' | '}' | '>' => depth -= 1,
-                ',' if depth == 0 => {
-                    parts.push(std::mem::take(&mut current).trim().to_string());
-                    continue;
-                }
-                _ => {}
-            },
-        }
-        current.push(c);
+    let mut rest = raw;
+    while let Some(comma) = find_top_level(rest, |i, b| b[i] == b',') {
+        parts.push(rest[..comma].trim().to_string());
+        rest = &rest[comma + 1..];
     }
-    let last = current.trim();
-    if !last.is_empty() {
-        parts.push(last.to_string());
-    }
+    parts.push(rest.trim().to_string());
     parts.retain(|p| !p.is_empty());
     parts
 }
 
-/// Row/column (in bytes) of `byte` in `source`.
-fn point_at(source: &str, byte: usize) -> Point {
-    let before = &source.as_bytes()[..byte];
-    let row = before.iter().filter(|&&b| b == b'\n').count();
-    let column = before
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map(|nl| byte - nl - 1)
-        .unwrap_or(byte);
-    Point { row, column }
+/// The position reached from `start` after `text`.
+fn advance(start: Point, text: &str) -> Point {
+    match text.rfind('\n') {
+        Some(nl) => Point {
+            row: start.row + text.bytes().filter(|&c| c == b'\n').count(),
+            column: text.len() - nl - 1,
+        },
+        None => Point {
+            row: start.row,
+            column: start.column + text.len(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -790,11 +1023,83 @@ mod tests {
     }
 
     #[test]
-    fn point_at_counts_bytes_after_the_last_newline() {
-        let s = "ab\né\nxy";
-        assert_eq!(point_at(s, 0), Point { row: 0, column: 0 });
-        assert_eq!(point_at(s, 3), Point { row: 1, column: 0 });
-        assert_eq!(point_at(s, 6), Point { row: 2, column: 0 });
-        assert_eq!(point_at(s, 7), Point { row: 2, column: 1 });
+    fn advance_counts_bytes_after_the_last_newline() {
+        let start = Point { row: 4, column: 7 };
+        assert_eq!(advance(start, "ab"), Point { row: 4, column: 9 });
+        assert_eq!(advance(start, "ab\né"), Point { row: 5, column: 2 });
+        assert_eq!(advance(start, "a\n\nxy"), Point { row: 6, column: 2 });
+    }
+
+    #[test]
+    fn arrow_types_do_not_swallow_the_next_parameters() {
+        // Review #1435: `>` of `=>` was counted as a closing bracket, and the
+        // type was cut at its first `=`.
+        let p = snippet_params("cb: (x: Item) => void, i: number");
+        let got: Vec<(&str, Option<&str>)> = p
+            .iter()
+            .map(|p| (p.name.as_str(), p.type_name.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [("cb", Some("(x: Item) => void")), ("i", Some("number"))]
+        );
+
+        let p = snippet_params("fn: (a: A) => B = noop, n = 1, ok = a >= b");
+        let got: Vec<(&str, Option<&str>)> = p
+            .iter()
+            .map(|p| (p.name.as_str(), p.type_name.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [("fn", Some("(a: A) => B")), ("n", None), ("ok", None)]
+        );
+
+        assert_eq!(
+            split_top_level("T extends (a: A) => B, U"),
+            ["T extends (a: A) => B", "U"]
+        );
+        // An arrow inside angle brackets must not close them.
+        assert_eq!(
+            split_top_level("cb: Fn<(x: A) => B, C>, n"),
+            ["cb: Fn<(x: A) => B, C>", "n"]
+        );
+        assert_eq!(
+            split_top_level("a > b, c"),
+            ["a > b", "c"],
+            "a stray closer stays at depth 0"
+        );
+    }
+
+    #[test]
+    fn the_await_promise_ends_at_a_top_level_keyword() {
+        assert_eq!(
+            &"load(a) then v"[..await_promise_end("load(a) then v")],
+            "load(a)"
+        );
+        assert_eq!(
+            &"load(a)\tthen v"[..await_promise_end("load(a)\tthen v")],
+            "load(a)"
+        );
+        assert_eq!(&"p catch e"[..await_promise_end("p catch e")], "p");
+        let raw = r#"fetchAll(" then ") then v"#;
+        assert_eq!(&raw[..await_promise_end(raw)], r#"fetchAll(" then ")"#);
+        assert_eq!(await_promise_end("thenable"), "thenable".len());
+        assert_eq!(await_promise_end("p.thenable"), "p.thenable".len());
+    }
+
+    #[test]
+    fn only_dom_events_are_certain_handlers() {
+        for name in [
+            "onclick",
+            "onmouseenter",
+            "onKeyDown",
+            "on:click",
+            "ononline",
+        ] {
+            assert!(is_event_attribute(name), "{name}");
+        }
+        for name in ["online", "once", "onboarding", "onpick", "open", "options"] {
+            assert!(!is_event_attribute(name), "{name}");
+        }
     }
 }

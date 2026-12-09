@@ -38,21 +38,32 @@ pub struct SvelteKitApps {
 impl SvelteKitApps {
     /// Find the apps among `file_paths` (the synced files of a project, which
     /// include the `.js`/`.ts` config files) and read their aliases from disk.
+    ///
+    /// One app per directory: when a directory holds several config files, the
+    /// one SvelteKit itself would load wins (the order of [`CONFIG_FILES`]),
+    /// whatever the order of `file_paths`.
     pub fn from_paths(file_paths: &[String]) -> Self {
-        let mut apps: Vec<KitApp> = file_paths
-            .iter()
-            .filter_map(|p| {
-                let p = p.replace('\\', "/");
-                let (dir, file) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
-                CONFIG_FILES.contains(&file).then(|| {
-                    let config = std::fs::read_to_string(&p).unwrap_or_default();
-                    KitApp::new(dir, &config)
+        let mut chosen: std::collections::BTreeMap<String, (usize, String)> =
+            std::collections::BTreeMap::new();
+        for p in file_paths {
+            let p = p.replace('\\', "/");
+            let (dir, file) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
+            let Some(rank) = CONFIG_FILES.iter().position(|c| *c == file) else {
+                continue;
+            };
+            let better = chosen.get(dir).is_none_or(|(r, _)| rank < *r);
+            if better {
+                chosen.insert(dir.to_string(), (rank, p.clone()));
+            }
+        }
+        Self::from_apps(
+            chosen
+                .into_iter()
+                .map(|(dir, (_, config))| {
+                    KitApp::new(&dir, &std::fs::read_to_string(&config).unwrap_or_default())
                 })
-            })
-            .collect();
-        apps.sort_by(|a, b| b.root.len().cmp(&a.root.len()));
-        apps.dedup_by(|a, b| a.root == b.root);
-        Self { apps }
+                .collect(),
+        )
     }
 
     /// Find the app enclosing `source_file` by walking up the filesystem.
@@ -101,12 +112,13 @@ impl KitApp {
         }
         aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         Self {
-            root: root.trim_end_matches('/').to_string(),
+            root: root.replace('\\', "/").trim_end_matches('/').to_string(),
             aliases,
         }
     }
 
-    /// `$lib/api` → `<root>/src/lib/api`; `None` when no alias matches.
+    /// `$lib/api` → `<root>/src/lib/api`; `None` when no alias matches. An
+    /// alias to an absolute path (`'/opt/shared'`) is not prefixed by the root.
     pub fn expand(&self, import_path: &str) -> Option<String> {
         self.aliases.iter().find_map(|(alias, target)| {
             let rest = if import_path == alias {
@@ -117,7 +129,7 @@ impl KitApp {
                     .strip_prefix('/')?
             };
             let mut path = String::new();
-            if !self.root.is_empty() {
+            if !self.root.is_empty() && !is_absolute(target) {
                 path.push_str(&self.root);
                 path.push('/');
             }
@@ -131,6 +143,12 @@ impl KitApp {
             Some(path)
         })
     }
+}
+
+/// `/opt/x` or `C:/x`.
+fn is_absolute(path: &str) -> bool {
+    path.starts_with('/')
+        || (path.len() > 2 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'/')
 }
 
 /// A module SvelteKit or Vite provides at build time, with no file behind it:
@@ -314,6 +332,47 @@ export default config;
             "an alias only matches a whole segment"
         );
         assert_eq!(app.expand("./x"), None);
+    }
+
+    #[test]
+    fn an_alias_to_an_absolute_path_keeps_it() {
+        let app = KitApp::new(
+            "/repo/frontend",
+            "export default { kit: { alias: { $shared: '/opt/shared' } } };",
+        );
+        assert_eq!(
+            app.expand("$shared/x").as_deref(),
+            Some("/opt/shared/x"),
+            "the app root must not be prefixed to an absolute target"
+        );
+    }
+
+    #[test]
+    fn two_configs_in_one_directory_resolve_to_the_one_sveltekit_loads() {
+        let dir = std::env::temp_dir().join(format!("po-kit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let js = dir.join("svelte.config.js");
+        let ts = dir.join("svelte.config.ts");
+        std::fs::write(&js, "export default { kit: { alias: { $from_js: 'a' } } };").unwrap();
+        std::fs::write(&ts, "export default { kit: { alias: { $from_ts: 'b' } } };").unwrap();
+        let (js, ts) = (
+            js.to_string_lossy().into_owned(),
+            ts.to_string_lossy().into_owned(),
+        );
+        for order in [vec![js.clone(), ts.clone()], vec![ts.clone(), js.clone()]] {
+            let apps = SvelteKitApps::from_paths(&order);
+            assert_eq!(apps.apps.len(), 1, "one app per directory");
+            let aliases: Vec<&str> = apps.apps[0]
+                .aliases
+                .iter()
+                .map(|(a, _)| a.as_str())
+                .collect();
+            assert!(
+                aliases.contains(&"$from_js"),
+                "svelte.config.js comes first: {aliases:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

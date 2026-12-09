@@ -2380,6 +2380,7 @@ Lists events and lets the user pick one.
   {/each}
 </ul>
 <button onclick={save} onmouseenter={handlers.hover}>{label(count)}</button>
+<Picker onpick={save} online={count} once={flag} />
 {#await load(title) then data}{data}{/await}
 "#;
 
@@ -2490,6 +2491,7 @@ fn test_svelte_markup_uses_become_calls_of_the_component() {
         svelte_calls_of(&parsed, "EventList"),
         [
             "Empty",   // <Empty />
+            "Picker",  // <Picker … />
             "hover",   // onmouseenter={handlers.hover}
             "label",   // {label(count)}
             "load",    // {#await load(title) then data}
@@ -2497,10 +2499,12 @@ fn test_svelte_markup_uses_become_calls_of_the_component() {
             "refresh", // $effect(() => refresh(…)) in the script body
             "row",     // {@render row(item, 0)}
             "save",    // onclick={save}
+            "save",    // onpick={save}: a callback prop naming a function of the component
             "tooltip", // use:tooltip
             "visible", // {#each visible(items) as item}
         ],
-        "runes ($props, $state, $derived.by, $effect) must never appear"
+        "runes ($props, $state, $derived.by, $effect) must never appear; \
+         `online={{count}}` and `once={{flag}}` hand values, not functions"
     );
     // Calls inside functions belong to those functions, not to the component.
     assert_eq!(svelte_calls_of(&parsed, "save"), ["persist"]);

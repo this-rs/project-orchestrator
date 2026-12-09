@@ -231,7 +231,7 @@ src/
 ├── parser/
 │   ├── mod.rs           # CodeParser, SupportedLanguage, dispatch
 │   ├── helpers.rs       # Shared utility functions
-│   └── languages/       # Per-language extractors (16 languages)
+│   └── languages/       # Per-language extractors (18 languages, one module each)
 ├── plan/
 │   ├── manager.rs       # Plan/Task CRUD operations
 │   └── models.rs        # Plan/Task/Decision types
