@@ -27,3 +27,19 @@ Tous ses processus ont été terminés. Aucun vrai jeton ni provider externe uti
 
 Cette observation n'établit pas l'impossibilité générale de retirer ces outils :
 elle réfute ces deux flags comme preuve suffisante sur le binaire testé.
+
+## Exécution native contrôlée
+
+Une seconde sonde, `native_spawn.json`, injecte un seul appel `spawn_agent`, puis
+interroge réellement `list_agents`. Dans les trois cas (témoin, flags désactivés,
+flags désactivés avec `agents.max_depth=0` fourni), l'accusé de lancement réussit
+et le registre contient `/root/offline_child` en cours d'exécution. Le MCP réussit
+également. Les leviers testés n'ont donc pas neutralisé l'exécution native.
+
+Cette preuve repose sur le registre natif, pas sur un décompte exploratoire des
+requêtes d'enfant : les requêtes incrémentales ne permettent pas ce classement.
+Quatre requêtes au faux endpoint local par cas, zéro appel payant, processus clos.
+Sonde : `/private/tmp/codex-auto-sub-offline/native_spawn_capture.py`, SHA-256
+`6dda278ce0f257410b32b0986d7394a131d1bae7f07c7b5c127b29dd9122fa21`.
+Synthèse originale : SHA-256
+`0a8147e687387c20bd4a40a4cc748857e687f2a06249a0f96faf2f4b1bc3ac7c`.
