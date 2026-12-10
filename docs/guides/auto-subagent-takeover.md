@@ -120,11 +120,14 @@ régies par leur propre politique, sans bascule globale en PlanOnly.
 - SDK local : **55/55** `codex_conformance`, format et clippy workspace verts.
 - Vrais CLI offline : spawn V1/V2 bloqué au dispatch, MCP et reprise seedée
   conservés. Fixtures reproductibles dans Nexus. V3 non exécuté.
-- Backend local (10/12/2026) : **3534 tests chat passent, 0 échec, 6 ignorés**.
+- Backend local (10/12/2026) : **3538 tests chat passent, 0 échec, 6 ignorés**.
   Les six exclusions comprennent le live payant et cinq exclusions préexistantes ;
   elles ne comptent pas comme preuves. Quatre tests exacts de fenêtre Codex passent
   aussi (dont trois hors filtre chat). Tests de câblage, readonly, plafond signé,
   pool, fermeture/reprise, admission busy et persistance de la revue inclus.
+  Quatre régressions supplémentaires (sept cas) couvrent les refus/erreurs du
+  reviewer, une sélection invalide ou expirée et le plafond global de tokens :
+  primaire intact, aucun retry/repli, réservations libérées, coûts comptés une fois.
   Qualification par faux providers/serveurs locaux, pas par modèles payants.
   Format et clippy workspace/all-targets/all-features (-D warnings, desktop exclu)
   passent, ainsi que l'index de diagrammes backend. La CI reste à qualifier avant

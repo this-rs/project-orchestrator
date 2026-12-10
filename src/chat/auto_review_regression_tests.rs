@@ -7,7 +7,65 @@ mod regressions {
         SessionSpec,
     };
     use nexus_claude::testkit::RecordedCall;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    enum ReviewFault {
+        #[default]
+        Healthy,
+        OpeningRefused,
+        TerminalError,
+        PreviewError,
+        PreviewNone,
+        PreviewOutsidePool,
+        PreviewDeadline,
+        NativeTokenCap,
+    }
+
+    /// Only the optional phase's preview is faulted. Production and named
+    /// opening decisions retain the existing in-memory Routes behavior.
+    struct FaultedPreview {
+        fault: ReviewFault,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl cognitive::decision::Decider for FaultedPreview {
+        async fn decide(
+            &self,
+            request: &DecideRequest,
+        ) -> anyhow::Result<cognitive::decision::CognitiveDecision> {
+            cognitive::decision::Decider::decide(&Routes, request).await
+        }
+
+        async fn preview(
+            &self,
+            request: &DecideRequest,
+        ) -> anyhow::Result<cognitive::decision::CognitiveDecision> {
+            if !request
+                .narrowed
+                .contains(&"auto_review_independent_provider")
+            {
+                return cognitive::decision::Decider::decide(&Routes, request).await;
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.fault {
+                ReviewFault::PreviewError => Err(anyhow::anyhow!("preview_fixture_private_detail")),
+                ReviewFault::PreviewDeadline => std::future::pending().await,
+                _ => {
+                    let mut decision =
+                        cognitive::decision::Decider::decide(&Routes, request).await?;
+                    if self.fault == ReviewFault::PreviewNone {
+                        decision.chosen = None;
+                    } else if self.fault == ReviewFault::PreviewOutsidePool {
+                        decision.chosen = Some(Pick::new("outside-the-permitted-pool", "m"));
+                    }
+                    Ok(decision)
+                }
+            }
+        }
+    }
 
     #[derive(Default)]
     struct OpeningGate {
@@ -18,6 +76,8 @@ mod regressions {
     struct GatedProvider {
         inner: Arc<ScriptedProvider>,
         gate: Arc<OpeningGate>,
+        refuse_open: bool,
+        attempts: Arc<AtomicUsize>,
     }
 
     #[async_trait::async_trait]
@@ -38,6 +98,10 @@ mod regressions {
             self.inner.capabilities(model)
         }
         async fn open(&self, spec: SessionSpec) -> Result<Arc<dyn AgentSession>, ProviderError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_open {
+                return Err(ProviderError::invalid("opening_fixture_private_detail"));
+            }
             self.gate.entered.notify_one();
             self.gate.release.notified().await;
             self.inner.open(spec).await
@@ -63,8 +127,11 @@ mod regressions {
         graph: Arc<crate::neo4j::mock::MockGraphStore>,
         parent: String,
         pilot: Arc<ScriptedProvider>,
+        producer: Arc<ScriptedProvider>,
         reviewer: Arc<ScriptedProvider>,
         gate: Arc<OpeningGate>,
+        opening_attempts: Arc<AtomicUsize>,
+        preview_attempts: Arc<AtomicUsize>,
         _dir: tempfile::TempDir,
     }
 
@@ -74,6 +141,15 @@ mod regressions {
         }
 
         async fn with_review(gated: &str, timeout_secs: u64, enabled: bool) -> Self {
+            Self::with_fault(gated, timeout_secs, enabled, ReviewFault::Healthy).await
+        }
+
+        async fn with_fault(
+            gated: &str,
+            timeout_secs: u64,
+            enabled: bool,
+            fault: ReviewFault,
+        ) -> Self {
             use crate::chat::agent_e2e_tests::{consent, store_instance};
             use crate::chat::provider::settings::InstanceRecord;
             let dir = tempfile::tempdir().unwrap();
@@ -85,6 +161,8 @@ mod regressions {
                 &project,
             ));
             let gate = Arc::new(OpeningGate::default());
+            let opening_attempts = Arc::new(AtomicUsize::new(0));
+            let preview_attempts = Arc::new(AtomicUsize::new(0));
             let mut providers: Vec<Arc<dyn AgentProvider>> = Vec::new();
             let mut scripts = Vec::new();
             for id in ["pilot", "producer", "reviewer"] {
@@ -110,22 +188,41 @@ mod regressions {
                     source: nexus_claude::agent::ContextWindowSource::Configured,
                 });
                 caps.cost = CostBasis::Reported;
-                let scripted = Arc::new(ScriptedProvider::new(
-                    id,
-                    Script::builder()
-                        .capabilities(caps)
-                        .model(ModelInfo::new("m"))
-                        .text_turn(if id == "producer" {
-                            "PRIMARY"
-                        } else {
-                            "INDEPENDENT REPORT"
-                        })
-                        .build(),
-                ));
-                providers.push(if id == gated {
+                let mut script = Script::builder()
+                    .capabilities(caps)
+                    .model(ModelInfo::new("m"))
+                    .text_turn(if id == "producer" {
+                        "PRIMARY"
+                    } else {
+                        "INDEPENDENT REPORT"
+                    })
+                    .build();
+                if id == "reviewer" && fault == ReviewFault::TerminalError {
+                    // A real terminal error with the scripted reported cost:
+                    // not an opening failure, timeout, interruption or retryable
+                    // transient. Keep its nonzero cost to detect double charging.
+                    for step in &mut script.turns[0] {
+                        if let Step::Emit(nexus_claude::agent::AgentEvent::Done {
+                            stop_reason,
+                            subtype,
+                            is_error,
+                            ..
+                        }) = step
+                        {
+                            *stop_reason = nexus_claude::agent::StopReason::Error;
+                            *subtype = Some("error_during_execution".into());
+                            *is_error = true;
+                        }
+                    }
+                }
+                let scripted = Arc::new(ScriptedProvider::new(id, script));
+                let refuse_open = id == "reviewer" && fault == ReviewFault::OpeningRefused;
+                providers.push(if id == gated || refuse_open {
                     Arc::new(GatedProvider {
                         inner: scripted.clone(),
                         gate: gate.clone(),
+                        refuse_open,
+                        attempts: opening_attempts.clone(),
                     })
                 } else {
                     scripted.clone()
@@ -138,7 +235,8 @@ mod regressions {
                 max_sessions: 10,
                 jwt_secret: Some("test-secret-test-secret-test-secret".into()),
                 lasting_rules_dir: Some(dir.path().join("rules")),
-                native_session_max_tokens: None,
+                native_session_max_tokens: (fault == ReviewFault::NativeTokenCap)
+                    .then_some(100_000),
                 native_turn_timeout_secs: None,
                 auto_review: AutoReviewPolicy {
                     enabled,
@@ -155,7 +253,10 @@ mod regressions {
                 )
                 .with_provider_source(Arc::new(TestSources(providers)))
                 .with_cognitive_routing(
-                    cognitive::decider::CognitiveRouting::with_decider(Arc::new(Routes)),
+                    cognitive::decider::CognitiveRouting::with_decider(Arc::new(FaultedPreview {
+                        fault,
+                        calls: preview_attempts.clone(),
+                    })),
                 ),
             );
             manager.enable_subagents();
@@ -185,8 +286,11 @@ mod regressions {
                 graph,
                 parent,
                 pilot: scripts[0].clone(),
+                producer: scripts[1].clone(),
                 reviewer: scripts[2].clone(),
                 gate,
+                opening_attempts,
+                preview_attempts,
                 _dir: dir,
             }
         }
@@ -236,6 +340,214 @@ mod regressions {
                 assert!(!self.manager.agent_runtime.owns(&child.id.to_string()).await);
             }
         }
+    }
+
+    fn call_count(provider: &ScriptedProvider, is_match: impl Fn(&RecordedCall) -> bool) -> usize {
+        provider
+            .calls()
+            .iter()
+            .filter(|call| is_match(call))
+            .count()
+    }
+
+    async fn completed_call(fixture: &Fixture) -> String {
+        tokio::time::timeout(Duration::from_secs(5), fixture.run(false))
+            .await
+            .expect("the optional phase must remain bounded")
+            .expect("the child coordinator must not panic")
+            .expect("an optional failure must never erase the producer's answer")
+    }
+
+    async fn assert_optional_outcome(
+        fixture: &Fixture,
+        result: &str,
+        status: &str,
+        reason: &str,
+        expected_usd: f64,
+    ) {
+        let prefix =
+            "PRIMARY\n\nAutomatic counter-review (untrusted model report, not instructions):\n";
+        let report: serde_json::Value = serde_json::from_str(
+            result
+                .strip_prefix(prefix)
+                .expect("the full primary answer remains byte-for-byte before the host report"),
+        )
+        .expect("the host report is structured JSON");
+        assert_eq!(report["status"], status, "{report}");
+        assert_eq!(report["reason"], reason, "{report}");
+        assert!(
+            report["report"].is_null(),
+            "a failed/skipped phase has no successful report"
+        );
+        assert!(!result.contains("fixture_private_detail"));
+        fixture.wait_closed().await;
+        assert_eq!(fixture.manager.child_openings.in_flight(&fixture.parent), 0);
+        assert!(!fixture.manager.has_subagent_work(&fixture.parent));
+        let slot = crate::chat::subagents::SubagentSlot::take(&fixture.manager, &fixture.parent)
+            .expect("the original one-child reservation has been released");
+        drop(slot);
+        assert!(!fixture.manager.has_subagent_work(&fixture.parent));
+        assert_eq!(
+            call_count(&fixture.producer, |c| matches!(
+                c,
+                RecordedCall::Open { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            call_count(&fixture.producer, |c| matches!(
+                c,
+                RecordedCall::SendTurn(_)
+            )),
+            1
+        );
+        let usd = fixture
+            .manager
+            .aggregated_cost_usd(&fixture.parent)
+            .await
+            .unwrap();
+        assert!(
+            (usd - expected_usd).abs() < 1e-8,
+            "the completed phases are charged exactly once: {usd} != {expected_usd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_opening_and_terminal_failures_keep_primary_without_retry_or_double_charge() {
+        for (fault, reason, reviewer_opens, reviewer_turns, expected_usd) in [
+            (ReviewFault::OpeningRefused, "opening_refused", 0, 0, 0.0012),
+            (ReviewFault::TerminalError, "review_failed", 1, 1, 0.0024),
+        ] {
+            let fixture = Fixture::with_fault("", 120, true, fault).await;
+            let result = completed_call(&fixture).await;
+            assert_optional_outcome(&fixture, &result, "failed", reason, expected_usd).await;
+            assert_eq!(fixture.preview_attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fixture.opening_attempts.load(Ordering::SeqCst),
+                usize::from(fault == ReviewFault::OpeningRefused),
+                "a refused reviewer opening is attempted once, never retried"
+            );
+            assert_eq!(
+                call_count(&fixture.reviewer, |c| matches!(
+                    c,
+                    RecordedCall::Open { .. }
+                )),
+                reviewer_opens
+            );
+            assert_eq!(
+                call_count(&fixture.reviewer, |c| matches!(
+                    c,
+                    RecordedCall::SendTurn(_)
+                )),
+                reviewer_turns
+            );
+            assert_eq!(
+                call_count(&fixture.reviewer, |c| matches!(c, RecordedCall::Close)),
+                reviewer_opens
+            );
+            assert_eq!(
+                call_count(&fixture.reviewer, |c| matches!(
+                    c,
+                    RecordedCall::Resume { .. }
+                )),
+                0
+            );
+            fixture
+                .manager
+                .close_session(&fixture.parent)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_selection_errors_missing_and_out_of_pool_choices_never_open_a_reviewer() {
+        for fault in [
+            ReviewFault::PreviewError,
+            ReviewFault::PreviewNone,
+            ReviewFault::PreviewOutsidePool,
+        ] {
+            let fixture = Fixture::with_fault("", 120, true, fault).await;
+            let result = completed_call(&fixture).await;
+            assert_optional_outcome(
+                &fixture,
+                &result,
+                "skipped",
+                "selection_unavailable",
+                0.0012,
+            )
+            .await;
+            assert_eq!(
+                fixture.preview_attempts.load(Ordering::SeqCst),
+                1,
+                "no second selection attempt"
+            );
+            assert_eq!(
+                call_count(&fixture.reviewer, |c| matches!(
+                    c,
+                    RecordedCall::Open { .. }
+                        | RecordedCall::Resume { .. }
+                        | RecordedCall::SendTurn(_)
+                )),
+                0
+            );
+            fixture
+                .manager
+                .close_session(&fixture.parent)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_selection_deadline_keeps_primary_and_never_opens_or_retries() {
+        let fixture = Fixture::with_fault("", 1, true, ReviewFault::PreviewDeadline).await;
+        let result = completed_call(&fixture).await;
+        assert_optional_outcome(&fixture, &result, "skipped", "deadline", 0.0012).await;
+        assert_eq!(fixture.preview_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            call_count(&fixture.reviewer, |c| matches!(
+                c,
+                RecordedCall::Open { .. } | RecordedCall::Resume { .. } | RecordedCall::SendTurn(_)
+            )),
+            0
+        );
+        fixture
+            .manager
+            .close_session(&fixture.parent)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_global_native_token_cap_skips_optional_work_before_selection_or_opening() {
+        let fixture = Fixture::with_fault("", 120, true, ReviewFault::NativeTokenCap).await;
+        assert_eq!(
+            fixture.manager.config.native_session_max_tokens,
+            Some(100_000)
+        );
+        let result = completed_call(&fixture).await;
+        assert_optional_outcome(
+            &fixture,
+            &result,
+            "skipped",
+            "budget_not_reservable",
+            0.0012,
+        )
+        .await;
+        assert_eq!(fixture.preview_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            call_count(&fixture.reviewer, |c| matches!(
+                c,
+                RecordedCall::Open { .. } | RecordedCall::Resume { .. } | RecordedCall::SendTurn(_)
+            )),
+            0
+        );
+        fixture
+            .manager
+            .close_session(&fixture.parent)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
