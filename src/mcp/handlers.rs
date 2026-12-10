@@ -578,6 +578,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("chat", "list_messages", "list_chat_messages"),
     ("chat", "usage", "chat_usage"),
     ("chat", "interrupt", "chat_interrupt"),
+    ("chat", "run_subagent", "chat_run_subagent"),
     ("chat", "add_discussed", "add_discussed"),
     ("chat", "get_session_entities", "get_session_entities"),
     ("chat", "get_session_tree", "get_session_tree"),
@@ -4698,6 +4699,22 @@ impl ToolHandler {
                 Ok(Some(result))
             }
 
+            // AUTO-SUB: the parent is the session this MCP server serves (its token, or
+            // `X-Session-Id` without auth): no `session_id` is sent, so none can be forged.
+            "chat_run_subagent" => {
+                let mut body = serde_json::Map::new();
+                body.insert("prompt".to_string(), json!(extract_string(args, "prompt")?));
+                for key in ["description", "subagent_type"] {
+                    if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+                        body.insert(key.to_string(), json!(v));
+                    }
+                }
+                let result = http
+                    .post("/api/chat/subagents", &Value::Object(body))
+                    .await?;
+                Ok(Some(result))
+            }
+
             "add_discussed" => {
                 let id = extract_id(args, "session_id")?;
                 let entities = args.get("entities").cloned().unwrap_or_else(|| json!([]));
@@ -7430,6 +7447,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn chat_run_subagent_posts_the_task_and_never_a_parent_id() {
+        let (handler, _) = make_http_handler().await;
+        let result = handler
+            .handle(
+                "chat",
+                Some(json!({
+                    "action": "run_subagent",
+                    "prompt": "audit the parser",
+                    "description": "audit parser",
+                    "subagent_type": "Explore",
+                    // Ignored: the parent is the session this MCP server serves.
+                    "session_id": UUID1,
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "POST");
+        assert_eq!(result["path"], "/api/chat/subagents");
+        assert_eq!(
+            result["body"],
+            json!({
+                "prompt": "audit the parser",
+                "description": "audit parser",
+                "subagent_type": "Explore",
+            })
+        );
+        // No prompt, no call.
+        assert!(handler
+            .handle("chat", Some(json!({"action": "run_subagent"})))
+            .await
+            .is_err());
+    }
+
     // -- Provider: the agent door of the `provider` mega-tool (B-M1) -------
 
     #[tokio::test]
@@ -7517,6 +7568,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["path"], "/api/agent/providers");
+    }
+
+    #[tokio::test]
+    async fn a_provider_window_patch_forwards_number_null_and_absence_without_inventing_fields() {
+        let (handler, _) = make_http_handler().await;
+        for expected in [
+            json!({"context_window": 272_000}),
+            json!({"context_window": null}),
+            json!({}),
+        ] {
+            let mut args = expected.clone();
+            args["action"] = json!("update");
+            args["id"] = json!("codex");
+            let result = handler.handle("provider", Some(args)).await.unwrap();
+            assert_eq!(result["method"], "PATCH");
+            assert_eq!(result["path"], "/api/agent/providers/codex");
+            assert_eq!(
+                result["body"], expected,
+                "the DTO sees exactly the published patch"
+            );
+        }
     }
 
     #[tokio::test]
@@ -12447,6 +12519,7 @@ mod tests {
             ("list_anchored_sessions", "list_anchored_sessions"),
             ("usage", "chat_usage"),
             ("interrupt", "chat_interrupt"),
+            ("run_subagent", "chat_run_subagent"),
         ] {
             let args = json!({"action": action});
             let (name, _) = handler.resolve_mega_tool("chat", &args).unwrap();

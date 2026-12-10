@@ -95,6 +95,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use nexus_claude::agent::{
     CompactionInfo, HookVerdict, SessionHooks, SubagentRequest, ToolCallInfo, ToolResultInfo,
     TurnContext, TurnDirective,
@@ -110,46 +111,60 @@ use super::types::{ChatEvent, ChatRequest, SpawnedBy};
 // ── Sub-agent type registry (ISO2) ──────────────────────────────────────────
 
 /// A known agent type: class for cognitive routing, tool restrictions for the child's
-/// session policy.  CC types carry no host-imposed restriction; PO types do.
+/// session policy. Read-only built-ins and PO review/research types carry
+/// persistent read-only access without changing the permission mode: plan mode
+/// would also refuse the MCP reads a native reviewer needs. Adapters whose own
+/// tools can run without approval must enforce this access in their sandbox too.
 pub(crate) struct SubagentTypeDef {
     /// The [`TaskClass`] the type implies for cognitive routing.
     #[allow(dead_code)]
     pub class: TaskClass,
+    /// Persistent access ceiling of this type. Read-only built-ins, reviewers and
+    /// researchers keep it on every opening and resume, not just three edit names.
+    pub access: SessionAccess,
     /// Tool names the child is denied (applied as `spec.policy.deny`).  Empty = no restriction.
     pub denied_tools: &'static [&'static str],
 }
 
 /// Resolves a `subagent_type` name to its definition, or `None` for unknown types.
 ///
-/// CC types (explore, general-purpose, plan, claude-code-guide, fork, web-fetch) carry no
-/// tool restriction from the host.  PO types (research, code-reviewer) deny write tools.
+/// Explore, Plan and claude-code-guide keep a conservative read-only ceiling,
+/// as do PO research/review types. Other known types keep the parent's access.
+/// Agent type Plan is not the parent's plan permission mode: no plan-file write
+/// exception is granted here. Native Bash may be offered, but never widens this ceiling.
 /// An unknown type gets `None` and the caller rejects the call.
 pub(crate) fn resolve_subagent_type(name: &str) -> Option<SubagentTypeDef> {
     Some(match name.trim().to_lowercase().as_str() {
-        // ── CC types — no tool restriction from the host ─────────
+        // ── Known CC types; read-only semantics survive takeover ──
         "explore" | "claude-code-guide" => SubagentTypeDef {
             class: TaskClass::Simple,
-            denied_tools: &[],
+            access: SessionAccess::ReadOnly,
+            denied_tools: &["Edit", "Write", "NotebookEdit"],
         },
         "general-purpose" | "claude" => SubagentTypeDef {
             class: TaskClass::Complex,
+            access: SessionAccess::Normal,
             denied_tools: &[],
         },
         "plan" => SubagentTypeDef {
             class: TaskClass::Creative,
-            denied_tools: &[],
+            access: SessionAccess::ReadOnly,
+            denied_tools: &["Edit", "Write", "NotebookEdit"],
         },
         "fork" | "web-fetch" => SubagentTypeDef {
             class: TaskClass::Complex,
+            access: SessionAccess::Normal,
             denied_tools: &[],
         },
         // ── PO types — each with explicit tool restrictions ──────
         "research" => SubagentTypeDef {
             class: TaskClass::Simple,
+            access: SessionAccess::ReadOnly,
             denied_tools: &["Edit", "Write", "NotebookEdit"],
         },
         "code-reviewer" => SubagentTypeDef {
             class: TaskClass::Complex,
+            access: SessionAccess::ReadOnly,
             denied_tools: &["Edit", "Write", "NotebookEdit"],
         },
         _ => return None,
@@ -303,14 +318,46 @@ impl SessionHooks for SubagentHooks {
     }
 }
 
+/// What [`ChatManager::launch_subagent`] answers: the child is live, and where it runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaunchedSubagent {
+    /// The child session.
+    pub child_session_id: String,
+    /// The provider instance it was opened on (`claude-code` for Claude Code).
+    pub provider: String,
+    /// The model it runs.
+    pub model: String,
+    /// The call id the child's `spawned_by` and its `<task-notification>` carry.
+    pub tool_use_id: String,
+}
+
+/// How a launch learns that its child opened ([`ChatManager::launch_subagent`]).
+pub(super) struct LaunchSignal {
+    pub(super) tx: tokio::sync::oneshot::Sender<Result<String, String>>,
+    pub(super) opened: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// [`LaunchSignal`] as [`ChatManager::open_wait_close`] holds it: where to say the child's
+/// id (or why it could not open), and the flag the background task reads.
+type LaunchReport = (
+    tokio::sync::oneshot::Sender<Result<String, String>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
 /// One running sub-agent of a parent (module documentation): taken before the envelope
 /// counts the parent's live children, given back when the sub-agent ends or its call is dropped.
 pub(crate) struct SubagentSlot {
-    manager: Weak<ChatManager>,
-    parent: String,
+    lease: Arc<SlotLease>,
     /// The opening of the child in flight (`envelope::ChildOpenings`, P18-suite point 6):
     /// counted by the envelope of the parent's other openings until the child is live.
     opening: Option<super::envelope::OpeningTicket>,
+}
+
+/// One physical reservation, shared by child execution and background delivery.
+/// Cloning its lease neither reserves another child nor carries an opening ticket.
+struct SlotLease {
+    manager: Weak<ChatManager>,
+    parent: String,
 }
 
 impl SubagentSlot {
@@ -330,8 +377,10 @@ impl SubagentSlot {
         *taken += 1;
         drop(slots);
         Some(Self {
-            manager: Arc::downgrade(manager),
-            parent: parent.to_string(),
+            lease: Arc::new(SlotLease {
+                manager: Arc::downgrade(manager),
+                parent: parent.to_string(),
+            }),
             opening: Some(manager.child_openings.reserve(parent)),
         })
     }
@@ -346,9 +395,22 @@ impl SubagentSlot {
     fn opened(&mut self) {
         self.opening = None;
     }
+
+    /// The producer is closed; the same composition slot now opens its reviewer.
+    pub(super) fn reserve_next_opening(&mut self) {
+        if let Some(manager) = self.lease.manager.upgrade() {
+            self.opening = Some(manager.child_openings.reserve(&self.lease.parent));
+        }
+    }
+
+    /// Keep the SAME reservation through background report admission. The
+    /// opening ticket remains owned exclusively by the child phase above.
+    fn retain_delivery(&self) -> Arc<SlotLease> {
+        Arc::clone(&self.lease)
+    }
 }
 
-impl Drop for SubagentSlot {
+impl Drop for SlotLease {
     fn drop(&mut self) {
         let Some(manager) = self.manager.upgrade() else {
             return;
@@ -579,8 +641,88 @@ impl ChatManager {
         user_claims: Option<crate::auth::jwt::Claims>,
         request: &SubagentRequest,
     ) -> Result<String, String> {
+        self.start_subagent(parent_session_id, user_claims, request, None, None, None)
+            .await
+    }
+
+    /// AUTO-SUB — the substitute of a Claude Code parent's sub-agent tool (`chat(run_subagent)`,
+    /// [`super::subagent_takeover`]): opens the sub-agent IN THE BACKGROUND exactly as
+    /// [`Self::run_subagent`] opens a native parent's `run_in_background` call — same envelope,
+    /// same Auto routing, same `spawned_by` — and answers once the child is LIVE, with where it
+    /// runs. Its report reaches the parent later as a `<task-notification>`
+    /// ([`Self::wake_with_notification`]), not as a new human message.
+    ///
+    /// It never waits for the child's answer: the MCP call that asks for it goes through an
+    /// HTTP route bounded by the server's timeout, and a foreground child is cancelled when
+    /// its call is dropped. A child that could not open answers `Err` here and is NOT also
+    /// notified (the caller already read the failure).
+    pub(crate) async fn launch_subagent(
+        self: Arc<Self>,
+        parent_session_id: &str,
+        user_claims: Option<crate::auth::jwt::Claims>,
+        request: &SubagentRequest,
+        token_ceiling: Option<&str>,
+    ) -> Result<LaunchedSubagent, String> {
+        let mut request = request.clone();
+        request.run_in_background = true;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let signal = LaunchSignal {
+            tx,
+            opened: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        Arc::clone(&self)
+            .start_subagent(
+                parent_session_id,
+                user_claims,
+                &request,
+                Some(signal),
+                token_ceiling,
+                None,
+            )
+            .await?;
+        let child_session_id = match rx.await {
+            Ok(Ok(id)) => id,
+            Ok(Err(why)) => return Err(why),
+            Err(_) => return Err("the sub-agent's opening ended before the child was live".into()),
+        };
+        let node = match Uuid::parse_str(&child_session_id) {
+            Ok(uuid) => self.graph.get_chat_session(uuid).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let (provider, model) = match node {
+            Some(node) => (
+                node.provider_id
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_owned()),
+                node.model,
+            ),
+            None => (String::new(), String::new()),
+        };
+        Ok(LaunchedSubagent {
+            child_session_id,
+            provider,
+            model,
+            tool_use_id: request.tool_call_id,
+        })
+    }
+
+    /// [`Self::run_subagent`]; `launch` (only from [`Self::launch_subagent`], always in the
+    /// background) is told the child's id as soon as it is live, or why it could not open.
+    pub(super) async fn start_subagent(
+        self: Arc<Self>,
+        parent_session_id: &str,
+        user_claims: Option<crate::auth::jwt::Claims>,
+        request: &SubagentRequest,
+        launch: Option<LaunchSignal>,
+        token_ceiling: Option<&str>,
+        review: Option<super::auto_review::ReviewLaunch>,
+    ) -> Result<String, String> {
         use super::envelope;
         let refused = |why: String| format!("the sub-agent could not start: {why}");
+        // Every completion belongs to this execution, independently of the
+        // optional review policy. Capture it before graph/envelope awaits so
+        // close+resume cannot admit an old report into the replacement's life.
+        let notification_lifetime = self.subagent_parent_lifetime(parent_session_id).await;
         let parent_uuid = Uuid::parse_str(parent_session_id).map_err(|e| refused(e.to_string()))?;
         let parent = self
             .graph
@@ -598,7 +740,11 @@ impl ChatManager {
                 known_subagent_type_list(),
             )));
         }
-        let denied_tools: Vec<String> = type_def.flatten().map_or_else(Vec::new, |td| {
+        let type_def = type_def.flatten();
+        let type_access = type_def
+            .as_ref()
+            .map_or(SessionAccess::Normal, |td| td.access);
+        let denied_tools: Vec<String> = type_def.map_or_else(Vec::new, |td| {
             td.denied_tools.iter().map(|s| (*s).to_owned()).collect()
         });
         // Taken before the envelope counts the parent's children (A17); moved into
@@ -607,7 +753,20 @@ impl ChatManager {
         // interrupted) must not free the slot before the spawned task has actually
         // closed the child (P18b round 2, fix 2).
         let max = self.max_live_children();
-        let slot = SubagentSlot::take(&self, parent_session_id).ok_or_else(|| {
+        let (slot, review_pair, review_lifetime) = match review {
+            Some(review) => {
+                if review.lifetime.is_cancelled() {
+                    return Err(refused("auto_review_parent_closed".into()));
+                }
+                (
+                    Some(review.slot),
+                    Some(review.pick),
+                    Some((review.lifetime, review.deadline)),
+                )
+            }
+            None => (SubagentSlot::take(&self, parent_session_id), None, None),
+        };
+        let slot = slot.ok_or_else(|| {
             refused(format!(
                 "envelope_too_many_children ({max} sub-agents of one session are already running; \
                  raise it in Settings or with PUT /api/chat/delegation-limits)"
@@ -617,7 +776,7 @@ impl ChatManager {
             self.graph.as_ref(),
             self.as_ref(),
             parent_session_id,
-            None,
+            token_ceiling,
             max,
             slot.opening(),
         )
@@ -654,6 +813,34 @@ impl ChatManager {
             pinned,
             self.cognitive_routing.is_some(),
         );
+        let auto_review = match review_pair.as_ref() {
+            None => {
+                self.prepare_auto_review(
+                    &parent,
+                    request,
+                    user_claims.clone(),
+                    route_child,
+                    token_ceiling,
+                    notification_lifetime.clone(),
+                )
+                .await
+            }
+            Some(pair) => {
+                // The phase is host-owned, never inferred from the model's prompt.
+                // Revalidate the live parent's choice; no fallback to another pair.
+                let allowed = self
+                    .review_pool(&parent, parent_session_id)
+                    .await
+                    .map_err(|why| refused(format!("auto_review_{why:?}")))?;
+                if !allowed
+                    .iter()
+                    .any(|f| f.provider_id == pair.provider_id && f.model == pair.model)
+                {
+                    return Err(refused("auto_review_pool_changed".into()));
+                }
+                None
+            }
+        };
         tracing::debug!(
             route_child = route_child,
             parent_routes = parent_routes,
@@ -679,12 +866,24 @@ impl ChatManager {
             task_context: request.description.clone(),
             subagent_type: request.subagent_type.clone(),
             route_auto: route_child,
-            // Never wider than the parent (a read-only parent has no `Agent`; defence in depth).
-            access: Some(parent.access),
+            // Routing a child is not permission to leave the person's selected pool.
+            routing_pool: if route_child { routing_pool } else { None },
+            // Both the parent's ceiling and the type's ceiling hold. Unlike a few
+            // denied names, read-only access also closes shell, spawn and MCP writes
+            // and is persisted for a legacy child and every later resume.
+            access: Some(parent.access.narrowest(type_access)),
             // ISO2: tool restrictions from the agent type.
             denied_tools,
             ..Default::default()
         };
+        if let Some(pair) = review_pair {
+            // Freeze the preview's eligible independent pair. Named spawned
+            // sessions cannot silently reroute or fall back to the producer.
+            child.provider = Some(pair.provider_id);
+            child.model = Some(pair.model);
+            child.route_auto = false;
+            child.routing_pool = None;
+        }
         // PYSR-3b: the child of a parent that runs under a delay and a budget (a delegation,
         // or a sub-agent of one) runs under what is left of them — the same constants
         // (`DelegationLimits`), never a second set. A parent with none (a person's chat)
@@ -716,15 +915,43 @@ impl ChatManager {
         // CACHE-POOL: the warm session this delegation may RESUME instead of opening a new
         // child, and the facts it must match to be allowed to (session_pool). Claimed here,
         // before the task is spawned, so a delegation that never runs does not hold it.
-        let reuse = self.reuse_for(&child, parent.owner.as_deref(), parent_session_id);
+        // A reviewer opens without a first message so the parent's execution
+        // lifetime/deadline can veto that message AFTER provider.open completes.
+        // Empty-message warm resume has no qualified contract here: do not reuse.
+        let reuse = if review_lifetime.is_some() {
+            None
+        } else {
+            self.reuse_for(&child, parent.owner.as_deref(), parent_session_id)
+        };
         let (alive, cancelled) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        // A launch is told whether the child opened; its failure to open is the launch's
+        // answer, not a notification on top of it.
+        let (launch_tx, opened_flag) = match launch {
+            Some(LaunchSignal { tx, opened }) => (Some((tx, Arc::clone(&opened))), Some(opened)),
+            None => (None, None),
+        };
+        // The last child may close before the background report is admitted.
+        // Keep one physical reservation across that final gap too. A reviewer
+        // has a LaunchSignal but is foreground: launch.is_some() is NOT this test.
+        let delivery = request.run_in_background.then(|| slot.retain_delivery());
         let opening = {
             let manager = Arc::clone(&self);
             let parent = parent_session_id.to_string();
             let tool_use_id = request.tool_call_id.clone();
             tokio::spawn(async move {
                 manager
-                    .open_wait_close(child, cancelled, &parent, &tool_use_id, slot, reuse, delay)
+                    .open_wait_close(
+                        child,
+                        cancelled,
+                        &parent,
+                        &tool_use_id,
+                        slot,
+                        reuse,
+                        delay,
+                        launch_tx,
+                        auto_review,
+                        review_lifetime,
+                    )
                     .await
             })
         };
@@ -736,21 +963,50 @@ impl ChatManager {
             let tool_call_id = request.tool_call_id.clone();
             let mgr = Arc::clone(&self);
             tokio::spawn(async move {
+                // Until wake admission (including its async lookup/queue),
+                // auto-release must still see this background composition.
+                let _delivery = delivery;
                 // Hold the sender so `cancelled` never fires: the child runs
                 // to completion, not bounded by the parent's turn.
                 let _keep = alive;
                 let result = opening
                     .await
                     .unwrap_or_else(|e| Err(format!("the sub-agent ended: {e}")));
+                if opened_flag
+                    .as_ref()
+                    .is_some_and(|opened| !opened.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    // A launch whose child never opened: its caller already read why.
+                    return;
+                }
                 let (status, summary) = match &result {
-                    Ok(answer) => ("completed", bounded(answer.clone())),
+                    // The primary was already bounded by wait_for_answer;
+                    // an optional bounded review must not be clipped off.
+                    Ok(answer) => ("completed", answer.clone()),
                     Err(err) => ("failed", err.clone()),
                 };
+                if notification_lifetime
+                    .as_ref()
+                    .is_some_and(|life| life.is_cancelled())
+                {
+                    // Closing/resuming the same id must not deliver the old
+                    // execution's synthesis into its replacement execution.
+                    return;
+                }
                 let notification = format!(
                     "<task-notification tool_use_id=\"{tool_call_id}\" \
                      status=\"{status}\">\n{summary}\n</task-notification>",
                 );
-                if let Err(e) = mgr.inject_hint(&parent_id, &notification).await {
+                let Some(lifetime) = notification_lifetime.as_ref() else {
+                    // No original execution was live at admission. Its child's
+                    // record remains readable, but no later execution owns this
+                    // report and an id-only lookup must never wake one.
+                    return;
+                };
+                let delivered = mgr
+                    .wake_with_notification_in_lifetime(&parent_id, &notification, lifetime)
+                    .await;
+                if let Err(e) = delivered {
                     tracing::warn!(
                         parent = %parent_id,
                         tool_use_id = %tool_call_id,
@@ -805,6 +1061,10 @@ impl ChatManager {
         };
         let mut declared = self.config.read_only_mcp_tools.clone();
         declared.sort();
+        declared.dedup();
+        let mut denied = child.denied_tools.clone();
+        denied.sort();
+        denied.dedup();
         let facts = WarmFacts {
             cwd: child.cwd.clone(),
             access: child.access.unwrap_or_default(),
@@ -821,7 +1081,10 @@ impl ChatManager {
                     child.permission_mode.as_deref(),
                 ]
                 .into_iter()
-                .chain(declared.iter().map(|tool| Some(tool.as_str()))),
+                .chain([Some("read-only-mcp-tools")])
+                .chain(declared.iter().map(|tool| Some(tool.as_str())))
+                .chain([Some("subagent-denied-tools")])
+                .chain(denied.iter().map(|tool| Some(tool.as_str()))),
             ),
         };
         let claim = self
@@ -869,25 +1132,51 @@ impl ChatManager {
     #[allow(clippy::too_many_arguments)]
     async fn open_wait_close(
         self: Arc<Self>,
-        child: ChatRequest,
-        cancelled: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+        mut child: ChatRequest,
+        mut cancelled: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
         parent_session_id: &str,
         tool_use_id: &str,
         mut slot: SubagentSlot,
         reuse: Option<Reuse>,
         delay: Option<Duration>,
+        launch: Option<LaunchReport>,
+        auto_review: Option<Result<super::auto_review::ReviewSeed, super::auto_review::ReviewSkip>>,
+        review_lifetime: Option<(tokio_util::sync::CancellationToken, tokio::time::Instant)>,
     ) -> Result<String, String> {
+        if review_lifetime.as_ref().is_some_and(|(life, deadline)| {
+            life.is_cancelled() || tokio::time::Instant::now() >= *deadline
+        }) {
+            return Err("auto_review_cancelled_before_opening".into());
+        }
         // A resumed warm session already carries the cost of its earlier turns: only what it
         // spends from here on is this call's (PYSR-3).
         let baseline = match reuse.as_ref().and_then(|reuse| reuse.warm.as_ref()) {
             Some(warm) => self.own_cost_usd(&warm.session_id).await,
             None => 0.0,
         };
+        // Opening itself must finish, even if its parent closes meanwhile.
+        // A REVIEW alone withholds its first task until the id/close guard are
+        // known. Ordinary production keeps its existing opening message.
+        let review_prompt = review_lifetime
+            .as_ref()
+            .map(|_| std::mem::take(&mut child.message));
         let opened = self
             .open_child(&child, reuse.as_ref(), parent_session_id, tool_use_id)
             .await;
         // Live (or failed): the parent's other openings now count the child itself.
         slot.opened();
+        if let Some((tx, flag)) = launch {
+            if opened.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            // Nobody listening any more (the launch's call was dropped) changes nothing.
+            let _ = tx.send(
+                opened
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .map_err(Clone::clone),
+            );
+        }
         let (child_id, resumed_from) = opened?;
         tracing::info!(parent = %parent_session_id, child = %child_id, tool_use_id = %tool_use_id, resumed = resumed_from.is_some(), "sub-agent started");
         // The child exists from here: whatever ends this task, it is closed first (it stays
@@ -899,7 +1188,13 @@ impl ChatManager {
         // slot: a panic gives it back only after the detached close, never before.
         let manager = Arc::clone(&self);
         let backstop_id = child_id.clone();
+        let held_slot = Arc::new(std::sync::Mutex::new(Some(slot)));
+        let guard_slot = Arc::clone(&held_slot);
         let mut guard = ClosePanicGuard::new(move || {
+            let slot = guard_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             tokio::spawn(async move {
                 if let Err(e) = manager.close_session(&backstop_id).await {
                     tracing::debug!(child = %backstop_id, error = %e, "sub-agent close");
@@ -913,17 +1208,63 @@ impl ChatManager {
                 None => std::future::pending::<()>().await,
             }
         };
+        // The helper may start a legacy stream in its own task. Cancel this
+        // child token as soon as the deadline (or any other exit) wins, so its
+        // deferred preparation cannot send the first task afterwards. Parent
+        // closure propagates to it without waiting for this select to be polled.
+        let review_delivery = review_lifetime.as_ref().map(|(life, _)| life.child_token());
+        let _cancel_delivery = review_delivery
+            .as_ref()
+            .map(|life| life.clone().drop_guard());
+        let completion = async {
+            if let Some(prompt) = &review_prompt {
+                let life = review_delivery.as_ref().expect("review delivery lifetime");
+                // No send_message lookup/reopen fallback: the bound helper
+                // retains the exact child handle/client selected at admission.
+                self.wake_with_notification_in_lifetime(&child_id, prompt, life)
+                    .await
+                    .map_err(|_| "auto_review_first_turn_refused".to_owned())?;
+            }
+            if review_prompt.is_some() {
+                // A live Result is not yet a durable proof: the legacy stream
+                // still owns its unflushed event batch at that point. All
+                // reviewers are fresh (warm reuse is disabled for this phase).
+                self.wait_for_review_answer_after(&child_id, 0).await
+            } else {
+                // Production keeps its existing live/bounded answer contract.
+                self.wait_for_answer_after(&child_id, resumed_from.unwrap_or(0))
+                    .await
+            }
+        };
         let answer = tokio::select! {
             biased;
-            _ = cancelled => Err("the sub-agent's call was cancelled".to_owned()),
+            _ = &mut cancelled => Err("the sub-agent's call was cancelled".to_owned()),
+            _ = async {
+                match &review_lifetime {
+                    Some((life, _)) => life.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err("auto_review_parent_closed".into()),
+            _ = async {
+                match &review_lifetime {
+                    Some((_, deadline)) => tokio::time::sleep_until(*deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err("auto_review_deadline".into()),
             _ = past_delay => Err(format!(
                 "the sub-agent went past its delay ({}s) and was stopped",
                 delay.map_or(0, |d| d.as_secs())
             )),
-            // A resumed session's thread already holds the answer of the turn it ran
-            // before: only what came after `resumed_from` can be this call's answer.
-            answer = self.wait_for_answer_after(&child_id, resumed_from.unwrap_or(0)) => answer,
+            answer = completion => answer,
         };
+        // A deadline must stop a detached legacy preparation BEFORE cleanup
+        // awaits permissions/close; Drop is only the panic/cancellation backstop.
+        if let Some(delivery) = &review_delivery {
+            delivery.cancel();
+        }
+        if let Some(life) = &review_delivery {
+            life.cancel();
+        }
         #[cfg(test)]
         panic_injection::panic_if_injected(parent_session_id);
         self.deny_waiting_permissions(&child_id).await;
@@ -949,10 +1290,35 @@ impl ChatManager {
                 std::time::Instant::now(),
             );
         }
-        // Dropping the guard gives the slot back — after the close, as on every other path.
+        // Recover the original physical slot only after close+charge completed.
+        // A panic before this point still releases it after detached cleanup.
+        let slot = held_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         guard.disarm();
         drop(guard);
-        answer
+        match (answer, auto_review, slot) {
+            (Ok(primary), Some(prepared), Some(slot)) => {
+                // Optional cognition may fail, never erase production already
+                // closed and charged. Its owned opening/close tasks keep their
+                // cleanup guards if this future unwinds or is dropped.
+                let review = std::panic::AssertUnwindSafe(Arc::clone(&self).finish_auto_review(
+                    parent_session_id.to_owned(),
+                    child_id,
+                    primary.clone(),
+                    prepared,
+                    slot,
+                ))
+                .catch_unwind();
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Ok(primary),
+                    completed = review => Ok(completed.unwrap_or(primary)),
+                }
+            }
+            (answer, _, _) => answer,
+        }
     }
 
     /// Opens the child a delegation runs in: the warm session `reuse` offers, RESUMED, or a
@@ -1252,6 +1618,21 @@ impl ChatManager {
             .await
     }
 
+    /// An optional review is completed only when its terminal answer is stored.
+    /// The caller's existing lifetime/deadline select bounds this wait. A phase
+    /// cancelled before its proof lands remains best-effort, never `completed`.
+    async fn wait_for_review_answer_after(&self, sid: &str, floor: i64) -> Result<String, String> {
+        self.wait_for_answer_after(sid, floor).await?;
+        loop {
+            let persisted = self.persisted_events_after(sid, floor).await;
+            if let Some(answer) = answer_of(&persisted) {
+                // Return the stored answer, not the previously observed live text.
+                return answer;
+            }
+            tokio::time::sleep(READ_BACK_EVERY).await;
+        }
+    }
+
     /// [`Self::wait_for_answer_after`] on a subscription already taken — the seam the tests
     /// of a lagged subscription and of a permission request drive. `answers_itself` says
     /// whether the backend answers a request of the child itself (a grant or a lasting rule
@@ -1388,6 +1769,10 @@ impl ChatManager {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "subagent_type_policy_tests.rs"]
+mod subagent_type_policy_tests;
 
 /// The spend of a session as the API shows it (PYSR-3b): its own (`total_cost_usd`), what its
 /// sub-agents spent (`children_cost_usd`, kept apart so its routing decision is not charged
@@ -1602,6 +1987,92 @@ mod tests {
             Default::default(),
         ));
         (graph, manager)
+    }
+
+    #[tokio::test]
+    async fn a_slot_without_delivery_releases_its_physical_count_once() {
+        let (_, manager) = bare_manager();
+        manager
+            .live_children_cap
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let slot = SubagentSlot::take(&manager, "parent").unwrap();
+        assert!(manager.has_subagent_work("parent"));
+        assert!(SubagentSlot::take(&manager, "parent").is_none());
+        drop(slot);
+        assert!(!manager.has_subagent_work("parent"));
+        assert_eq!(manager.child_openings.in_flight("parent"), 0);
+        assert!(SubagentSlot::take(&manager, "parent").is_some());
+    }
+
+    #[tokio::test]
+    async fn delivery_clones_keep_one_slot_but_no_opening_after_child_close() {
+        let (_, manager) = bare_manager();
+        manager
+            .live_children_cap
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut slot = SubagentSlot::take(&manager, "parent").unwrap();
+        let delivery = slot.retain_delivery();
+        let second_delivery = Arc::clone(&delivery);
+        slot.opened();
+        drop(slot);
+        assert_eq!(
+            manager
+                .subagent_slots
+                .lock()
+                .unwrap()
+                .get("parent")
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(manager.child_openings.in_flight("parent"), 0);
+        assert!(SubagentSlot::take(&manager, "parent").is_none());
+        drop(delivery);
+        assert!(manager.has_subagent_work("parent"));
+        drop(second_delivery);
+        assert!(!manager.has_subagent_work("parent"));
+        assert!(SubagentSlot::take(&manager, "parent").is_some());
+    }
+
+    #[tokio::test]
+    async fn dropping_delivery_first_never_releases_the_running_child() {
+        let (_, manager) = bare_manager();
+        let slot = SubagentSlot::take(&manager, "parent").unwrap();
+        let delivery = slot.retain_delivery();
+        drop(delivery);
+        assert!(manager.has_subagent_work("parent"));
+        assert_eq!(manager.child_openings.in_flight("parent"), 1);
+        drop(slot);
+        assert!(!manager.has_subagent_work("parent"));
+        assert_eq!(manager.child_openings.in_flight("parent"), 0);
+    }
+
+    #[tokio::test]
+    async fn review_transfer_rearms_one_ticket_without_duplicating_delivery_reservation() {
+        let (_, manager) = bare_manager();
+        manager
+            .live_children_cap
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut slot = SubagentSlot::take(&manager, "parent").unwrap();
+        let delivery = slot.retain_delivery();
+        slot.opened();
+        assert_eq!(manager.child_openings.in_flight("parent"), 0);
+        slot.reserve_next_opening();
+        assert_eq!(manager.child_openings.in_flight("parent"), 1);
+        assert_eq!(
+            manager
+                .subagent_slots
+                .lock()
+                .unwrap()
+                .get("parent")
+                .copied(),
+            Some(1)
+        );
+        slot.opened();
+        drop(slot);
+        assert_eq!(manager.child_openings.in_flight("parent"), 0);
+        assert!(SubagentSlot::take(&manager, "parent").is_none());
+        drop(delivery);
+        assert!(!manager.has_subagent_work("parent"));
     }
 
     /// PYSR-3 — what a sub-agent spent shows in its parent's AGGREGATE (own + children), and
@@ -2546,12 +3017,17 @@ mod tests {
         let reviewer = resolve_subagent_type("code-reviewer").unwrap();
         assert!(!reviewer.denied_tools.is_empty());
 
-        // CC types carry no denied_tools.
-        let explore = resolve_subagent_type("explore").unwrap();
-        assert!(
-            explore.denied_tools.is_empty(),
-            "CC types carry no host-imposed restrictions"
-        );
+        // The three read-only built-ins cannot gain edit tools through takeover.
+        for name in ["explore", "plan", "claude-code-guide"] {
+            let builtin = resolve_subagent_type(name).unwrap();
+            for tool in ["Edit", "Write", "NotebookEdit"] {
+                assert!(builtin.denied_tools.contains(&tool), "{name}/{tool}");
+            }
+        }
+        assert!(resolve_subagent_type("general-purpose")
+            .unwrap()
+            .denied_tools
+            .is_empty());
     }
 
     /// ISO2: the denied_tools from a PO type flow into the ChatRequest.
@@ -2562,9 +3038,19 @@ mod tests {
         assert!(denied.contains(&"Edit".to_owned()));
         assert!(denied.contains(&"Write".to_owned()));
 
-        // A CC type produces an empty vec.
-        let td = resolve_subagent_type("explore").unwrap();
-        let denied: Vec<String> = td.denied_tools.iter().map(|s| (*s).to_owned()).collect();
-        assert!(denied.is_empty());
+        // Read-only built-ins keep the same explicit edit denials.
+        for name in ["explore", "plan", "claude-code-guide"] {
+            let td = resolve_subagent_type(name).unwrap();
+            let denied: Vec<String> = td.denied_tools.iter().map(|s| (*s).to_owned()).collect();
+            assert!(denied.contains(&"Edit".to_owned()), "{name}");
+            assert!(denied.contains(&"Write".to_owned()), "{name}");
+            assert!(denied.contains(&"NotebookEdit".to_owned()), "{name}");
+        }
+        let td = resolve_subagent_type("general-purpose").unwrap();
+        assert!(td.denied_tools.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "subagent_review_durability_tests.rs"]
+mod subagent_review_durability_tests;

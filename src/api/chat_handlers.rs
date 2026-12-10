@@ -1047,6 +1047,110 @@ pub async fn interrupt_session(
 }
 
 // ============================================================================
+// Sub-agent of the caller (AUTO-SUB: the substitute of a Claude Code parent's `Task`)
+// ============================================================================
+
+/// Body of `POST /api/chat/subagents`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSubagentBody {
+    /// The task, in full: the sub-agent's first message (it sees nothing else).
+    pub prompt: String,
+    /// A short description (3-5 words).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The kind of agent asked for (`.claude/agents`, the registry): passed through.
+    #[serde(default)]
+    pub subagent_type: Option<String>,
+    /// The caller's OWN session, when it says it: any other id is refused. The parent is
+    /// never read from the body — it is the session the caller's token is bound to.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// The parent of a `run_subagent` call: the caller's own session, never another. A person
+/// (no session behind the call) has no sub-agent to run, and a session that names another
+/// one is refused.
+fn subagent_parent(
+    caller: &crate::chat::envelope::SpawnCaller,
+    named: Option<&str>,
+) -> Result<String, AppError> {
+    use crate::chat::envelope::SpawnCaller;
+    let SpawnCaller::Agent { session_id, .. } = caller else {
+        return Err(AppError::Forbidden(
+            "run_subagent is a chat session's sub-agent tool: only a session's own MCP server \
+             may call it"
+                .into(),
+        ));
+    };
+    match named.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(named) if named != session_id => Err(AppError::Forbidden(format!(
+            "a session runs its own sub-agents only: this call comes from session {session_id}, \
+             not {named}"
+        ))),
+        _ => Ok(session_id.clone()),
+    }
+}
+
+/// POST /api/chat/subagents — Launch a sub-agent of the CALLER's session, in the background,
+/// routed by the conversation's Auto routing like a native parent's `Agent` call
+/// ([`crate::chat::subagent_takeover`]). Answers as soon as the child is live:
+/// `{child_session_id, provider, model, tool_use_id, status: "launched"}`. The child's report
+/// reaches the parent later as a `<task-notification>`.
+///
+/// **403** — a person (no session token), or a session naming another session.
+/// **400** — empty prompt. **409** — the sub-agent could not start (envelope, cap of live
+/// children, no candidate…), with the reason.
+pub async fn run_subagent(
+    State(state): State<OrchestratorState>,
+    claims: Option<axum::Extension<crate::auth::jwt::Claims>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<RunSubagentBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    use crate::chat::envelope;
+    let caller = envelope::identify_caller(
+        claims.as_ref().map(|c| &c.0),
+        envelope::session_header(&headers),
+        state.auth_config.is_some(),
+    )?;
+    let parent = subagent_parent(&caller, body.session_id.as_deref())?;
+    // Keep the permission ceiling signed when this MCP token was issued. The live
+    // parent's mode may have been raised since then; that cannot raise this token.
+    let token_ceiling = match &caller {
+        envelope::SpawnCaller::Agent { token_ceiling, .. } => token_ceiling.as_deref(),
+        envelope::SpawnCaller::Human => None, // subagent_parent already refuses this.
+    };
+    if body.prompt.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "prompt is required: everything the sub-agent needs".into(),
+        ));
+    }
+    let chat_manager = state.chat_manager.as_ref().ok_or_else(|| {
+        AppError::NotFound("chat_manager not configured on this server".to_string())
+    })?;
+    // A REST call has no tool_use_id of the model's: one is minted, and lands in the child's
+    // `spawned_by.tool_use_id` and in the `<task-notification>` that reports it.
+    let mut request = nexus_claude::agent::SubagentRequest::new(
+        format!("po_sub_{}", Uuid::new_v4().simple()),
+        body.prompt,
+    );
+    request.description = body.description.filter(|d| !d.trim().is_empty());
+    request.subagent_type = body.subagent_type.filter(|t| !t.trim().is_empty());
+    let launched = std::sync::Arc::clone(chat_manager)
+        .launch_subagent(&parent, claims.map(|c| c.0), &request, token_ceiling)
+        .await
+        .map_err(AppError::Conflict)?;
+    Ok(Json(serde_json::json!({
+        "child_session_id": launched.child_session_id,
+        "provider": launched.provider,
+        "model": launched.model,
+        "tool_use_id": launched.tool_use_id,
+        "status": "launched",
+        "report": "arrives later in this conversation as a <task-notification> message",
+    })))
+}
+
+// ============================================================================
 // Action routes: answer a permission, send a message (REST twins of the WS frames)
 // ============================================================================
 
@@ -4975,6 +5079,67 @@ mod tests {
     }
 
     /// Build an OrchestratorState with a ChatManager (using mock backends)
+    /// Through the handler: a person's token, and a session token naming another session,
+    /// are refused before anything is opened (this state has no chat manager at all: a
+    /// refusal that came from it would be a 404).
+    #[tokio::test]
+    async fn the_handler_refuses_a_person_and_a_foreign_session() {
+        let state = mock_server_state_with(None).await;
+        let secret = crate::test_helpers::test_auth_config().jwt_secret;
+        let body = |session_id: Option<&str>| {
+            Json(super::RunSubagentBody {
+                prompt: "audit".into(),
+                description: None,
+                subagent_type: None,
+                session_id: session_id.map(str::to_owned),
+            })
+        };
+        let person = crate::auth::jwt::Claims {
+            token_type: None,
+            ..crate::auth::jwt::Claims::service_account("person")
+        };
+        let err = super::run_subagent(
+            State(state.clone()),
+            Some(axum::Extension(person.clone())),
+            axum::http::HeaderMap::new(),
+            body(None),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+
+        let binding = crate::auth::jwt::AgentSessionBinding {
+            session_id: "11111111-1111-4111-8111-111111111111".into(),
+            ceiling: None,
+            tool_profile: None,
+            third_party: false,
+        };
+        let (token, _) =
+            crate::auth::jwt::generate_session_token(&person, Some(&binding), &secret, 600)
+                .unwrap();
+        let claims = crate::auth::jwt::decode_jwt(&token, &secret).unwrap();
+        assert!(claims.is_agent_session());
+        let err = super::run_subagent(
+            State(state.clone()),
+            Some(axum::Extension(claims.clone())),
+            axum::http::HeaderMap::new(),
+            body(Some("22222222-2222-4222-8222-222222222222")),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        // Its own session gets past the identity checks (and stops at the missing manager).
+        let err = super::run_subagent(
+            State(state),
+            Some(axum::Extension(claims)),
+            axum::http::HeaderMap::new(),
+            body(Some("11111111-1111-4111-8111-111111111111")),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    }
+
     async fn mock_server_state_with_chat() -> OrchestratorState {
         let app_state = mock_app_state();
         let chat_config = crate::chat::config::ChatConfig::default();
@@ -6446,6 +6611,43 @@ fn switch_error(error: anyhow::Error, session_id: &str) -> AppError {
             None => AppError::BadRequest(refusal.to_string()),
         },
         None => AppError::from_open_error(error, None),
+    }
+}
+
+#[cfg(test)]
+mod run_subagent_tests {
+    use super::*;
+    use crate::chat::envelope::SpawnCaller;
+
+    const OWN: &str = "11111111-1111-4111-8111-111111111111";
+    const FOREIGN: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn agent(session: &str) -> SpawnCaller {
+        SpawnCaller::Agent {
+            session_id: session.into(),
+            token_ceiling: None,
+        }
+    }
+
+    #[test]
+    fn a_person_has_no_sub_agent_to_run() {
+        let err = subagent_parent(&SpawnCaller::Human, None).unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        // Naming a session does not make a person one.
+        let err = subagent_parent(&SpawnCaller::Human, Some(OWN)).unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_session_runs_its_own_sub_agents_only() {
+        assert_eq!(subagent_parent(&agent(OWN), None).unwrap(), OWN);
+        assert_eq!(subagent_parent(&agent(OWN), Some(OWN)).unwrap(), OWN);
+        assert_eq!(subagent_parent(&agent(OWN), Some("  ")).unwrap(), OWN);
+        let err = subagent_parent(&agent(OWN), Some(FOREIGN)).unwrap_err();
+        assert!(
+            matches!(&err, AppError::Forbidden(why) if why.contains(FOREIGN)),
+            "{err:?}"
+        );
     }
 }
 

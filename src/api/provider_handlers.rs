@@ -230,6 +230,7 @@ fn instance_view(i: &InstanceRecord) -> Value {
     let mut view = json!({
         "id": i.id, "kind": i.kind, "preset": i.preset, "label": i.label,
         "base_url": i.base_url, "origin": i.origin, "default_model": i.default_model,
+        "context_window": i.context_window,
         "cost_source": i.cost_source, "credential_ref": i.credential_ref, "builtin": false,
     });
     // RL1: additive — the limits travel with the instance they belong to, so the
@@ -2161,6 +2162,111 @@ mod agent_surface_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_codex_window_roundtrips_through_agent_update_store_get_and_list() {
+        let (app, graph) = app().await;
+        let token = session("codex-window-roundtrip", Some("default"));
+        let id = "codex-window-roundtrip";
+        let route = format!("/api/agent/providers/{id}");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/agent/providers",
+            Some(json!({
+                "id": id, "kind": "codex", "label": "Codex window fixture",
+                "credential_ref": "none", "cost_source": "subscription",
+            })),
+            &token,
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created.get("context_window"), Some(&Value::Null));
+        let (status, body) = call(
+            &app,
+            "PATCH",
+            &route,
+            Some(json!({"context_window": 272_000})),
+            &token,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let updated: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated["context_window"], json!(272_000));
+        assert_eq!(updated["consents_invalidated"], json!(false));
+        assert_eq!(updated["auto_consent"], json!(false));
+        let key = format!("{INSTANCE_PREFIX}{id}");
+        let stored: InstanceRecord =
+            serde_json::from_str(&graph.get_llm_setting(GLOBAL, &key).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(stored.context_window, Some(272_000));
+        assert!(!stored.auto_consent);
+        let caps = crate::chat::provider::native_factory::declared_capabilities(&stored);
+        let window = caps
+            .context_window
+            .expect("stored declaration reaches actual SDK caps without opening a process");
+        assert_eq!(window.value, 272_000);
+        assert_eq!(
+            window.source,
+            nexus_claude::agent::ContextWindowSource::Configured
+        );
+        for (route, auth) in [
+            (route.clone(), token.clone()),
+            (format!("/api/chat/providers/{id}"), person()),
+        ] {
+            let (status, body) = call(&app, "GET", &route, None, &auth).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["context_window"],
+                json!(272_000)
+            );
+        }
+        let (status, body) = call(&app, "GET", "/api/agent/providers", None, &token).await;
+        assert_eq!(status, 200, "{body}");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let listed = list["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        assert_eq!(listed["context_window"], json!(272_000));
+        // Absent preserves the floor, null clears it; neither grants consent.
+        for patch in [
+            json!({"label": "label only"}),
+            json!({"context_window": null}),
+        ] {
+            let expected = if patch.get("context_window").is_some() {
+                Value::Null
+            } else {
+                json!(272_000)
+            };
+            let (status, body) = call(&app, "PATCH", &route, Some(patch), &token).await;
+            assert_eq!(status, 200, "{body}");
+            let view: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(view.get("context_window"), Some(&expected));
+            assert_eq!(view["consents_invalidated"], json!(false));
+            assert_eq!(view["auto_consent"], json!(false));
+        }
+        let cleared: InstanceRecord =
+            serde_json::from_str(&graph.get_llm_setting(GLOBAL, &key).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(cleared.context_window, None);
+        assert!(
+            crate::chat::provider::native_factory::declared_capabilities(&cleared)
+                .context_window
+                .is_none()
+        );
+        assert!(
+            graph
+                .list_llm_settings("journal", "provider:")
+                .await
+                .unwrap()
+                .is_empty(),
+            "metadata is not a permission grant"
+        );
+    }
+
     /// Reading what the settings page reads, with a session token: the tool has
     /// to be usable, and it never hands back a secret.
     #[tokio::test]
@@ -2383,6 +2489,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(instance_view(&plain)["rate_limit"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_instance_view_exposes_the_declared_window_and_explicit_unknown() {
+        let mut record = InstanceRecord {
+            id: "codex-window".into(),
+            kind: "codex".into(),
+            context_window: Some(272_000),
+            ..Default::default()
+        };
+        let view = instance_view(&record);
+        assert_eq!(view.get("context_window"), Some(&json!(272_000)));
+        assert!(crate::mcp::formatter::json_to_compact(&view).contains("context_window: 272000"));
+        record.context_window = None;
+        let unknown = instance_view(&record);
+        assert_eq!(
+            unknown.get("context_window"),
+            Some(&Value::Null),
+            "unknown is explicit in the API, not an omitted field"
+        );
     }
 
     #[test]
