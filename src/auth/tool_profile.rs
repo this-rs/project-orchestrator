@@ -359,6 +359,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "close_session",
             "send_message",
             "interrupt",
+            "run_subagent",
             "add_discussed",
             "associate_with",
             "team_message",

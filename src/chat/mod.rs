@@ -80,6 +80,7 @@ pub mod session_record;
 pub(crate) mod skill_hook;
 pub(crate) mod spill;
 pub mod stages;
+pub mod subagent_takeover;
 pub(crate) mod subagents;
 pub(crate) mod team;
 pub(crate) mod tool_clock;

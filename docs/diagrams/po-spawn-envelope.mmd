@@ -1,5 +1,5 @@
 %% name: po-spawn-envelope
-%% covers: backend:src/chat/{envelope,delegation_limits,subagents,mirror,session_pool,cancelled_parents}.rs backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile,token_file,renewal}.rs
+%% covers: backend:src/chat/{envelope,delegation_limits,subagents,subagent_takeover,mirror,session_pool,cancelled_parents}.rs backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile,token_file,renewal}.rs
 %% verified: e50c638e2
 %% ---
 %% PROUVE : ce qu'une session ouverte PAR UN AGENT a le droit d'être (décisions A17, A25, A34),
@@ -21,6 +21,10 @@
 %%   src/auth/middleware.rs   — require_auth, enforce_token_policy, is_human_only_mutation (po-api)
 %%   src/chat/subagents.rs    — SubagentHooks (outil Agent du harnais natif, P18), ChatManager::run_subagent,
 %%                              reuse_for, open_child, open_wait_close, answer_from_floor
+%%                              launch_subagent / start_subagent (AUTO-SUB : lancement en arrière-plan, répond quand l'enfant est vivant)
+%%   src/chat/subagent_takeover.rs — TakeoverFacts (of_node), eligible_engines, takes_over, apply, ChatManager::claude_code_takes_over,
+%%                              po_mcp_reachable (AUTO-SUB, décision 0e5a2dbf) ; src/chat/prompt_sections.rs — subagent_takeover_section ;
+%%                              src/api/chat_handlers.rs — run_subagent (POST /api/chat/subagents), subagent_parent
 %%   src/chat/session_pool.rs — SessionPool (claim, release, abandon), WarmKey, WarmFacts,
 %%                              WarmSession::eligibility, Refusal, fingerprint (CACHE-POOL)
 %%   src/chat/mirror.rs       — MirrorTap (spawn follows_out_of_turn, observe, turn_ended), MirrorRegistry (claim, bind, closed,
@@ -204,3 +208,16 @@ flowchart TD
         MNODE --> MBG
     end
     MNODE -.pas d'enveloppe : aucun processus.-> LATER
+
+    subgraph takeover["Prise en main de l'outil de sous-agent de Claude Code (AUTO-SUB, subagent_takeover.rs, décision 0e5a2dbf)"]
+        TKDEC["✅ ChatManager::claude_code_takes_over, UNE fois par construction d'une session du moteur historique :<br/>création (create_session_resolved, branche Claude Code, hors runner), reprise et relais vers Claude Code (reopen_legacy_session_for, TakeoverFacts::of_node + model_is_pinned) ;<br/>oui SEULEMENT si la conversation route (Auto / ≥ 2 cochés), n'est pas épinglée (request, un coché, à la main), routage cognitif actif (take_over_subagent_tool),<br/>accès Normal, MCP de PO joignable (po_mcp_reachable) ET ≥ 2 providers DISTINCTS éligibles (eligible_engines : routing_pool_known, cochés seuls, liste Auto de la personne, candidates::apply)<br/>mono-provider / mono-harness, primary, épinglée : RIEN ne change, le miroir observe<br/>tests : two_eligible_engines_in_auto_take_the_tool_over, one_engine_with_many_models_is_mono_and_keeps_the_native_tool, ticked_models_are_the_only_candidates_counted,<br/>a_pinned_conversation_never_loses_its_tool, primary_mode_cognitive_off_or_no_po_wiring_keep_the_native_tool, the_facts_of_a_stored_conversation_are_read_like_run_subagent_reads_its_parent"]
+        TKOPT["✅ subagent_takeover::apply sur les options construites : Task + Agent AJOUTÉS à disallowed_tools, tout ce qui était refusé GARDÉ (WebFetch : mesuré CLI 2.1.337) ;<br/>sans serveur project-orchestrator dans les options : rien retiré (jamais l'outil natif sans substitut)<br/>tests : takeover_adds_task_and_agent_and_keeps_what_was_already_refused, no_substitute_wired_no_takeover"]
+        TKPROMPT["✅ PromptAudience::with_subagent_takeover → section « Sub-agents in this conversation » (subagent_takeover_section) : nomme mcp__project-orchestrator__chat, action run_subagent,<br/>ToolSearch select: si différé ; absente sinon (prompt identique octet pour octet)<br/>test : the_takeover_section_is_there_only_when_the_tool_was_taken_over"]
+        TKREST["✅ chat(run_subagent) → POST /api/chat/subagents (écriture, ACTION_CLASSES) : parent = la session DU JETON (identify_caller) ; personne → 403, autre session nommée → 403 ;<br/>launch_subagent = run_subagent en arrière-plan (même enveloppe, même routage Auto route_child, spawned_by Conversation{parent, po_sub_&lt;uuid&gt;}) :<br/>répond dès que l'enfant est VIVANT {child_session_id, provider, model, tool_use_id, status: launched} ; jamais d'attente du compte rendu (TimeoutLayer 60 s)<br/>tests : a_person_has_no_sub_agent_to_run, a_session_runs_its_own_sub_agents_only, the_handler_refuses_a_person_and_a_foreign_session, test_chat_run_subagent_route_is_mounted, chat_run_subagent_posts_the_task_and_never_a_parent_id"]
+        TKNOTE["🟠 compte rendu : &lt;task-notification&gt; par ChatManager::inject_hint — parent Claude Code VIVANT : en file (pending_messages, system_hint) derrière un tour en cours, drainé en tour suivant ; inactif-vivant : send_message (nouveau tour) ;<br/>parent FERMÉ (nettoyage d'inactivité, fermeture) : notification perdue, l'enfant reste lisible ; pas de supervision « le modèle n'appelle pas le substitut → retour à Task » (décision 384b9919, à faire)"]
+        TKDEC --> TKOPT
+        TKDEC --> TKPROMPT
+        TKPROMPT --> TKREST --> TKNOTE
+    end
+    TKREST --> SUBRUN
+    TKDEC -.non : outil natif.-> MTAP

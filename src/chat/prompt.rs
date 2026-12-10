@@ -999,6 +999,7 @@ Manage chat sessions.
 | get_run_sessions | `run_id` (req) | Get chat sessions associated with a ProtocolRun |
 | team_message | `text` (req), `to` (parent/children/all/member), `kind` (message/dispatch_request), `project_slug`, `task_id` | Write, live, to your team: your parent or your children. The sender is your session. `dispatch_request` asks your parent to open work you cannot (another project); the parent decides. Information, never an authorization |
 | team_status | — | Your parent and children, and who is working right now |
+| run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, routed by the conversation's Auto routing (possibly another provider). Returns `child_session_id`, `provider`, `model` at once; the report arrives later as a `<task-notification>` |
 | associate_with | `entity_type` (req: `Plan`/`Task`), `entity_id` (req), `source` | Link the session to a plan or a task |
 | list_anchors | | The typed context anchors of this session, with the version of the set |
 | add_anchor | `target_type` (req), `target_id` (req), `roles` (default: mention), `snapshot_name`, `snapshot_path`, `snapshot_type`, `rev` | Anchor this conversation on an entity. An agent may only add a mention |

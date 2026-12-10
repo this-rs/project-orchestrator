@@ -8727,7 +8727,10 @@ impl ChatManager {
         // A delegation (an agent caller, a spawned session) follows the settings' stage: it
         // cannot hand its own routing to PO (decision R-S1). Its Auto or pool is dropped, not
         // refused: the delegation still opens, routed as a session that asked nothing.
+        // `route_auto` is the server-only Agent path (serde-skipped), not a child's menu:
+        // its pool was inherited from the parent by PO and must stay a routing boundary.
         let delegated = (request.spawned_by.is_some()
+            && !request.route_auto
             && (request.routing_mode.is_some() || request.routing_pool.is_some()))
         .then(|| {
             warn!("a delegated session cannot choose its routing: routing_mode and routing_pool dropped");
@@ -9067,6 +9070,43 @@ impl ChatManager {
             .session_context_window(&provider_choice.provider_id, &model, None)
             .await;
 
+        // What the session may do: fixed here, persisted on the node, kept by every resume.
+        // Read-only by default only for one that belongs to NOTHING — no project, no
+        // workspace — AND runs in the neutral directory. Each half alone would be wrong: a
+        // `work` project (no source tree, so a neutral cwd) and a workspace that holds no
+        // project yet belong to something the person chose and must be able to write, while
+        // a session given a real directory keeps the access it always had.
+        let unanchored = super::neutral_place::is_neutral_path(&request.cwd)
+            && project_slug.as_deref().is_none_or(str::is_empty)
+            && request.workspace_slug.as_deref().is_none_or(str::is_empty);
+        let access = super::provider::policy::SessionAccess::for_open(request.access, unanchored);
+        // AUTO-SUB: a conversation on the historical Claude Code engine has its sub-agent tool
+        // taken over when there is something to route (`subagent_takeover`): decided once
+        // here, before the prompt (which names the substitute) and the CLI options (which
+        // refuse `Task`/`Agent`). A runner session has a prompt of its own: never.
+        let takeover = request.runner_context.is_none()
+            && !self.engine_is_agent(&provider_choice.provider_id)
+            && self
+                .claude_code_takes_over(
+                    &super::subagent_takeover::TakeoverFacts {
+                        routing_mode: request.routing_mode,
+                        routing_pool: Self::routing_pool_of(request).map(<[_]>::to_vec),
+                        routed_by: Some(if super::relay::moved_by_auto(relay) {
+                            super::provider::resolver::RoutedBy::Auto
+                                .as_str()
+                                .to_string()
+                        } else {
+                            provider_choice.routed_by.as_str().to_string()
+                        }),
+                        // A new conversation has no pin by hand yet.
+                        hand_pinned: false,
+                        project_slug: project_slug.clone(),
+                        owner: owner.clone(),
+                    },
+                    access,
+                )
+                .await;
+
         // Build system prompt — runner-spawned agents get a dedicated autonomous
         // execution prompt; conversational sessions get the generic PO prompt.
         let (system_prompt, _included_note_ids) =
@@ -9093,7 +9133,8 @@ impl ChatManager {
                 let audience = super::composer::PromptAudience::of(
                     request.spawned_by.as_deref(),
                     &provider_choice.provider_id,
-                );
+                )
+                .with_subagent_takeover(takeover);
                 self.build_system_prompt_anchored_for(
                     &audience,
                     if super::neutral_place::is_neutral_path(&request.cwd) {
@@ -9149,16 +9190,6 @@ impl ChatManager {
         // announced as a directory the child can reach.
         let root_notices = resolved_add_dirs.notices();
 
-        // What the session may do: fixed here, persisted on the node, kept by every resume.
-        // Read-only by default only for one that belongs to NOTHING — no project, no
-        // workspace — AND runs in the neutral directory. Each half alone would be wrong: a
-        // `work` project (no source tree, so a neutral cwd) and a workspace that holds no
-        // project yet belong to something the person chose and must be able to write, while
-        // a session given a real directory keeps the access it always had.
-        let unanchored = super::neutral_place::is_neutral_path(&request.cwd)
-            && project_slug.as_deref().is_none_or(str::is_empty)
-            && request.workspace_slug.as_deref().is_none_or(str::is_empty);
-        let access = super::provider::policy::SessionAccess::for_open(request.access, unanchored);
         // The record both engines keep (`session_record`): the title and preview come
         // from the opening message as typed, and the memory conversation is named
         // here (a relayed session keeps the one it continues).
@@ -9410,7 +9441,7 @@ impl ChatManager {
 
         // Build options and create InteractiveClient
         let sid_str = session_id.to_string();
-        let options = self
+        let mut options = self
             .build_options_with_access(
                 &request.cwd,
                 &model,
@@ -9424,6 +9455,10 @@ impl ChatManager {
                 access,
             )
             .await;
+        if takeover && !super::subagent_takeover::apply(&mut options) {
+            // The prompt names a substitute the CLI was not given: the native tool stays.
+            warn!(session_id = %session_id, "sub-agent takeover decided, but the PO MCP server is not wired: the native tool is kept");
+        }
         let mut client = InteractiveClient::new(options).map_err(|e| {
             super::provider::errors::sdk_open_error("Failed to create InteractiveClient", e)
         })?;
@@ -12555,15 +12590,20 @@ impl ChatManager {
             .get(session_id)
             .ok_or_else(|| anyhow!("Session {} not found or inactive", session_id))?;
 
+        // Take the SAME lock as `finalize_streaming_status` before reading the flag:
+        // either the current turn will drain this hint, or it has already ended and
+        // the idle path below must start a turn. Reading before the lock can queue
+        // a hint behind a turn that finished while we waited, with nobody to drain it.
+        let mut queue = session.pending_messages.lock().await;
         if session.is_streaming.load(Ordering::SeqCst) {
             // Queue the message WITHOUT interrupt — the drain loop will pick it up
             // after the current stream turn ends naturally.
             info!("Injecting hint into session {} (no interrupt)", session_id);
-            let mut queue = session.pending_messages.lock().await;
             queue.push_back(PendingMessage::system_hint(message.to_string()));
             Ok(())
         } else {
             // Not streaming — just send normally (will start a new stream)
+            drop(queue);
             drop(sessions); // Release read lock before calling send_message
             self.send_message(session_id, message).await
         }
@@ -14895,13 +14935,28 @@ impl ChatManager {
                 session_node.capabilities.as_deref(),
             )
             .await;
+        // A resume keeps the access the session was opened with and can only narrow it.
+        let access = super::provider::policy::SessionAccess::for_resume(session_node.access, None);
+        // AUTO-SUB: the same takeover decision as at creation (`subagent_takeover`), from the
+        // conversation as stored — a resume, a restart recovery and a relay to Claude Code
+        // alike. A model pinned by hand since the opening counts as a pin.
+        let takeover = self
+            .claude_code_takes_over(
+                &super::subagent_takeover::TakeoverFacts::of_node(
+                    session_node,
+                    self.model_is_pinned(session_id).await,
+                ),
+                access,
+            )
+            .await;
         // Build options - with resume flag only if we have a cli_session_id
         let (system_prompt, _included_note_ids) = self
             .build_system_prompt_anchored_for(
                 &super::composer::PromptAudience::of(
                     session_node.spawned_by.as_deref(),
                     session_node.provider_id.as_deref().unwrap_or(""),
-                ),
+                )
+                .with_subagent_takeover(takeover),
                 session_node.execution_place,
                 &session_node.cwd,
                 session_node.project_slug.as_deref(),
@@ -14929,8 +14984,6 @@ impl ChatManager {
             session_node.permission_mode.clone(),
         );
 
-        // A resume keeps the access the session was opened with and can only narrow it.
-        let access = super::provider::policy::SessionAccess::for_resume(session_node.access, None);
         let resume_add_dirs = session_node.add_dirs.clone().unwrap_or_default();
 
         // A move re-seeds the router (the quiet close of the switch removed it): a router
@@ -14990,7 +15043,7 @@ impl ChatManager {
         // PO session instead of handing back a dead one.
         let mut resume_with = cli_session_id;
         let client = loop {
-            let options = self
+            let mut options = self
                 .build_options_with_access(
                     &session_node.cwd,
                     &session_node.model,
@@ -15004,6 +15057,9 @@ impl ChatManager {
                     access,
                 )
                 .await;
+            if takeover && !super::subagent_takeover::apply(&mut options) {
+                warn!(session_id = %session_id, "sub-agent takeover decided, but the PO MCP server is not wired: the native tool is kept");
+            }
 
             let mut candidate = InteractiveClient::new(options).map_err(|e| {
                 super::provider::errors::sdk_open_error(
@@ -46909,3 +46965,7 @@ mod host_auth_diagnostic_tests;
 #[cfg(test)]
 #[path = "image_diagnostic_tests.rs"]
 mod image_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "subagent_takeover_delivery_tests.rs"]
+mod subagent_takeover_delivery_tests;

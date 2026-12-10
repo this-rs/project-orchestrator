@@ -303,6 +303,32 @@ impl SessionHooks for SubagentHooks {
     }
 }
 
+/// What [`ChatManager::launch_subagent`] answers: the child is live, and where it runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaunchedSubagent {
+    /// The child session.
+    pub child_session_id: String,
+    /// The provider instance it was opened on (`claude-code` for Claude Code).
+    pub provider: String,
+    /// The model it runs.
+    pub model: String,
+    /// The call id the child's `spawned_by` and its `<task-notification>` carry.
+    pub tool_use_id: String,
+}
+
+/// How a launch learns that its child opened ([`ChatManager::launch_subagent`]).
+struct LaunchSignal {
+    tx: tokio::sync::oneshot::Sender<Result<String, String>>,
+    opened: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// [`LaunchSignal`] as [`ChatManager::open_wait_close`] holds it: where to say the child's
+/// id (or why it could not open), and the flag the background task reads.
+type LaunchReport = (
+    tokio::sync::oneshot::Sender<Result<String, String>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
 /// One running sub-agent of a parent (module documentation): taken before the envelope
 /// counts the parent's live children, given back when the sub-agent ends or its call is dropped.
 pub(crate) struct SubagentSlot {
@@ -579,6 +605,80 @@ impl ChatManager {
         user_claims: Option<crate::auth::jwt::Claims>,
         request: &SubagentRequest,
     ) -> Result<String, String> {
+        self.start_subagent(parent_session_id, user_claims, request, None, None)
+            .await
+    }
+
+    /// AUTO-SUB — the substitute of a Claude Code parent's sub-agent tool (`chat(run_subagent)`,
+    /// [`super::subagent_takeover`]): opens the sub-agent IN THE BACKGROUND exactly as
+    /// [`Self::run_subagent`] opens a native parent's `run_in_background` call — same envelope,
+    /// same Auto routing, same `spawned_by` — and answers once the child is LIVE, with where it
+    /// runs. Its report reaches the parent later as a `<task-notification>`
+    /// ([`Self::wake_with_notification`]), not as a new human message.
+    ///
+    /// It never waits for the child's answer: the MCP call that asks for it goes through an
+    /// HTTP route bounded by the server's timeout, and a foreground child is cancelled when
+    /// its call is dropped. A child that could not open answers `Err` here and is NOT also
+    /// notified (the caller already read the failure).
+    pub(crate) async fn launch_subagent(
+        self: Arc<Self>,
+        parent_session_id: &str,
+        user_claims: Option<crate::auth::jwt::Claims>,
+        request: &SubagentRequest,
+        token_ceiling: Option<&str>,
+    ) -> Result<LaunchedSubagent, String> {
+        let mut request = request.clone();
+        request.run_in_background = true;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let signal = LaunchSignal {
+            tx,
+            opened: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        Arc::clone(&self)
+            .start_subagent(
+                parent_session_id,
+                user_claims,
+                &request,
+                Some(signal),
+                token_ceiling,
+            )
+            .await?;
+        let child_session_id = match rx.await {
+            Ok(Ok(id)) => id,
+            Ok(Err(why)) => return Err(why),
+            Err(_) => return Err("the sub-agent's opening ended before the child was live".into()),
+        };
+        let node = match Uuid::parse_str(&child_session_id) {
+            Ok(uuid) => self.graph.get_chat_session(uuid).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let (provider, model) = match node {
+            Some(node) => (
+                node.provider_id
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_owned()),
+                node.model,
+            ),
+            None => (String::new(), String::new()),
+        };
+        Ok(LaunchedSubagent {
+            child_session_id,
+            provider,
+            model,
+            tool_use_id: request.tool_call_id,
+        })
+    }
+
+    /// [`Self::run_subagent`]; `launch` (only from [`Self::launch_subagent`], always in the
+    /// background) is told the child's id as soon as it is live, or why it could not open.
+    async fn start_subagent(
+        self: Arc<Self>,
+        parent_session_id: &str,
+        user_claims: Option<crate::auth::jwt::Claims>,
+        request: &SubagentRequest,
+        launch: Option<LaunchSignal>,
+        token_ceiling: Option<&str>,
+    ) -> Result<String, String> {
         use super::envelope;
         let refused = |why: String| format!("the sub-agent could not start: {why}");
         let parent_uuid = Uuid::parse_str(parent_session_id).map_err(|e| refused(e.to_string()))?;
@@ -617,7 +717,7 @@ impl ChatManager {
             self.graph.as_ref(),
             self.as_ref(),
             parent_session_id,
-            None,
+            token_ceiling,
             max,
             slot.opening(),
         )
@@ -679,6 +779,8 @@ impl ChatManager {
             task_context: request.description.clone(),
             subagent_type: request.subagent_type.clone(),
             route_auto: route_child,
+            // Routing a child is not permission to leave the person's selected pool.
+            routing_pool: if route_child { routing_pool } else { None },
             // Never wider than the parent (a read-only parent has no `Agent`; defence in depth).
             access: Some(parent.access),
             // ISO2: tool restrictions from the agent type.
@@ -718,13 +820,28 @@ impl ChatManager {
         // before the task is spawned, so a delegation that never runs does not hold it.
         let reuse = self.reuse_for(&child, parent.owner.as_deref(), parent_session_id);
         let (alive, cancelled) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        // A launch is told whether the child opened; its failure to open is the launch's
+        // answer, not a notification on top of it.
+        let (launch_tx, opened_flag) = match launch {
+            Some(LaunchSignal { tx, opened }) => (Some((tx, Arc::clone(&opened))), Some(opened)),
+            None => (None, None),
+        };
         let opening = {
             let manager = Arc::clone(&self);
             let parent = parent_session_id.to_string();
             let tool_use_id = request.tool_call_id.clone();
             tokio::spawn(async move {
                 manager
-                    .open_wait_close(child, cancelled, &parent, &tool_use_id, slot, reuse, delay)
+                    .open_wait_close(
+                        child,
+                        cancelled,
+                        &parent,
+                        &tool_use_id,
+                        slot,
+                        reuse,
+                        delay,
+                        launch_tx,
+                    )
                     .await
             })
         };
@@ -742,6 +859,13 @@ impl ChatManager {
                 let result = opening
                     .await
                     .unwrap_or_else(|e| Err(format!("the sub-agent ended: {e}")));
+                if opened_flag
+                    .as_ref()
+                    .is_some_and(|opened| !opened.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    // A launch whose child never opened: its caller already read why.
+                    return;
+                }
                 let (status, summary) = match &result {
                     Ok(answer) => ("completed", bounded(answer.clone())),
                     Err(err) => ("failed", err.clone()),
@@ -750,7 +874,7 @@ impl ChatManager {
                     "<task-notification tool_use_id=\"{tool_call_id}\" \
                      status=\"{status}\">\n{summary}\n</task-notification>",
                 );
-                if let Err(e) = mgr.inject_hint(&parent_id, &notification).await {
+                if let Err(e) = mgr.wake_with_notification(&parent_id, &notification).await {
                     tracing::warn!(
                         parent = %parent_id,
                         tool_use_id = %tool_call_id,
@@ -876,6 +1000,7 @@ impl ChatManager {
         mut slot: SubagentSlot,
         reuse: Option<Reuse>,
         delay: Option<Duration>,
+        launch: Option<LaunchReport>,
     ) -> Result<String, String> {
         // A resumed warm session already carries the cost of its earlier turns: only what it
         // spends from here on is this call's (PYSR-3).
@@ -888,6 +1013,18 @@ impl ChatManager {
             .await;
         // Live (or failed): the parent's other openings now count the child itself.
         slot.opened();
+        if let Some((tx, flag)) = launch {
+            if opened.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            // Nobody listening any more (the launch's call was dropped) changes nothing.
+            let _ = tx.send(
+                opened
+                    .as_ref()
+                    .map(|(id, _)| id.clone())
+                    .map_err(Clone::clone),
+            );
+        }
         let (child_id, resumed_from) = opened?;
         tracing::info!(parent = %parent_session_id, child = %child_id, tool_use_id = %tool_use_id, resumed = resumed_from.is_some(), "sub-agent started");
         // The child exists from here: whatever ends this task, it is closed first (it stays
