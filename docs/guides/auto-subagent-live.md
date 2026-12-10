@@ -3,7 +3,7 @@
 Références : PO `96e4d822-7530-4eda-b6fd-ce32b27677ec` (qualification),
 `b19b058e-8b3e-4d34-9ae2-fbf5fc21bc81` (Codex),
 `79733555-3b0d-4427-a8d0-95f7bc947718` (contre-expertise).
-Relais : `auto-sdk-20261210-5e4924d2`.
+Relais : `auto-sdk-20261211-7230b1ea`.
 
 **État : recette préparée ; une présence dans le dépôt ne signifie ni compilation
 qualifiée ni exécution live. Aucune dépense n'est autorisée par ce document seul.**
