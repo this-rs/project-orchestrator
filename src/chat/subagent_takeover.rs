@@ -47,6 +47,14 @@ pub const SUBSTITUTE_ACTION: &str = "run_subagent";
 /// que le miroir couvre déjà sans saut inutile (décision 0e5a2dbf, révision mono).
 pub const MIN_ELIGIBLE_ENGINES: usize = 2;
 
+/// Only a conversation's root may hand its native delegation tool to PO.
+/// A routed child's inherited Auto pool is a selection boundary, not permission
+/// to delegate again; a runner's independent prompt does not advertise this tool.
+/// Shared by legacy creation, legacy resume and provider-neutral construction.
+pub(crate) fn root_may_take_over(spawned: bool, runner: bool) -> bool {
+    !spawned && !runner
+}
+
 /// Le nom sous lequel le modèle voit le substitut : `mcp__<serveur>__chat`.
 pub fn substitute_tool_name() -> String {
     format!("mcp__{PO_MCP_SERVER}__chat")
@@ -177,6 +185,150 @@ pub fn apply(options: &mut nexus_claude::ClaudeCodeOptions) -> bool {
     true
 }
 
+/// With the SDK's default empty setting sources, project/user agents are not
+/// loaded (CLI 2.1.337 measured). Explicit plugins still are. Filesystem sources
+/// can also load plugin/managed semantics we cannot port: retain native tools
+/// rather than claiming that an incomplete inventory proved compatibility.
+pub(crate) fn compatibility(
+    options: &nexus_claude::ClaudeCodeOptions,
+) -> super::subagent_types::CustomAgentInventory {
+    use super::subagent_types::{inspect_custom_agents, CustomAgentInventory, NativeAgentReason};
+    let explicit = options
+        .agents
+        .as_ref()
+        .is_some_and(|agents| !agents.is_empty());
+    let inventory = inspect_custom_agents(&[], explicit);
+    if inventory.keeps_native() {
+        return inventory;
+    }
+    let plugin = options
+        .extra_args
+        .keys()
+        .any(|key| key.trim_start_matches('-') == "plugin-dir");
+    if plugin
+        || options
+            .setting_sources
+            .as_ref()
+            .is_some_and(|sources| !sources.is_empty())
+    {
+        return CustomAgentInventory::KeepNative(NativeAgentReason::InventoryUncertain);
+    }
+    CustomAgentInventory::Clear
+}
+
+pub(crate) fn compatibility_notice(reason: super::subagent_types::NativeAgentReason) -> String {
+    format!("Auto sub-agents: native delegation kept ({}) to preserve custom agent semantics; PO routing remains available through chat(run_subagent).", reason.code())
+}
+
+#[allow(deprecated)] // Legacy options are still supported alongside v2.
+pub(crate) fn apply_compatible(options: &mut nexus_claude::ClaudeCodeOptions) -> Option<String> {
+    let notice = compatibility(options)
+        .reason()
+        .map(compatibility_notice)
+        .or_else(|| {
+            (!apply(options)).then(|| {
+                "Auto sub-agents: native delegation kept because the PO MCP substitute is not wired."
+                    .to_owned()
+            })
+        });
+    if notice.is_some() {
+        let section = super::prompt_sections::subagent_takeover_section();
+        if let Some(prompt) = &mut options.system_prompt {
+            *prompt = prompt.replace(&section, "");
+        }
+        match &mut options.system_prompt_v2 {
+            Some(nexus_claude::SystemPrompt::String(prompt))
+            | Some(nexus_claude::SystemPrompt::Preset {
+                append: Some(prompt),
+                ..
+            }) => {
+                *prompt = prompt.replace(&section, "");
+            }
+            _ => {}
+        }
+    }
+    notice
+}
+
+/// Apply the same substitution on the provider-neutral engine. Never withdraw
+/// a native tool unless the replacement MCP server is actually attached.
+pub(crate) fn apply_agent(
+    spec: &mut nexus_claude::agent::SessionSpec,
+    kind: nexus_claude::agent::ProviderKind,
+) -> Result<bool, nexus_claude::agent::ProviderError> {
+    use nexus_claude::agent::{ProviderKind, SystemPromptMode, SystemPromptSpec, ToolPattern};
+    if !spec.mcp_servers.contains_key(PO_MCP_SERVER)
+        || !matches!(kind, ProviderKind::ClaudeCode | ProviderKind::Codex)
+    {
+        return Ok(false);
+    }
+    if kind == ProviderKind::ClaudeCode {
+        // The facade may carry caller-selected filesystem/plugin sources too.
+        // Default PO specs carry none; unknown custom semantics keep native tools.
+        if spec.extension("claude_code").is_some_and(|extension| {
+            ["agents", "extra_args", "setting_sources"]
+                .iter()
+                .any(|key| extension.get(key).is_some())
+        }) {
+            spec.extensions.insert(
+                "po_subagent_fallback".into(),
+                serde_json::json!("custom_agent_inventory_uncertain"),
+            );
+            return Ok(false);
+        }
+    }
+    if kind == ProviderKind::Codex {
+        codex_setting(spec, "disable_native_subagents")?;
+    } else {
+        for tool in TAKEN_OVER_TOOLS {
+            let pattern = ToolPattern::tool(tool);
+            if !spec.policy.deny.contains(&pattern) {
+                spec.policy.deny.push(pattern);
+            }
+        }
+    }
+    let section = super::prompt_sections::subagent_takeover_section();
+    match &mut spec.system_prompt {
+        Some(prompt) if !prompt.text.contains(&section) => {
+            prompt.text.push_str("\n\n");
+            prompt.text.push_str(&section);
+        }
+        None => {
+            spec.system_prompt = Some(SystemPromptSpec {
+                text: section,
+                mode: SystemPromptMode::Append,
+            })
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+pub(crate) fn agent_fallback_notice(spec: &nexus_claude::agent::SessionSpec) -> Option<String> {
+    (spec
+        .extension("po_subagent_fallback")
+        .and_then(serde_json::Value::as_str)
+        == Some("custom_agent_inventory_uncertain"))
+    .then(|| compatibility_notice(super::subagent_types::NativeAgentReason::InventoryUncertain))
+}
+
+/// Codex must constrain its native sandbox too, not only approval-time tool
+/// patterns. Keep approval mode and MCP reads unchanged.
+pub(crate) fn codex_setting(
+    spec: &mut nexus_claude::agent::SessionSpec,
+    name: &str,
+) -> Result<(), nexus_claude::agent::ProviderError> {
+    let extension = spec
+        .extensions
+        .entry("codex".into())
+        .or_insert_with(|| serde_json::json!({}));
+    let object = extension.as_object_mut().ok_or_else(|| {
+        nexus_claude::agent::ProviderError::invalid("codex session extension must be an object")
+    })?;
+    object.insert(name.to_owned(), serde_json::Value::Bool(true));
+    Ok(())
+}
+
 impl ChatManager {
     /// Le serveur MCP de PO pourra-t-il joindre le moteur depuis une session de ce serveur ?
     /// Mode serveur : une URL de bouclage ; mode natif : le canal privé (sans lui, aucun
@@ -234,8 +386,195 @@ impl ChatManager {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // Exercise compatibility with both public prompt representations.
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inherited_auto_pool_never_turns_a_child_or_runner_into_a_routing_root() {
+        let pool = [
+            facts_of("claude-code", "claude-opus", true),
+            facts_of("codex", "gpt-5", true),
+        ];
+        let facts = TakeoverFacts {
+            routing_mode: Some(ConversationRoutingMode::Full),
+            routing_pool: Some(vec![
+                entry("claude-code", "claude-opus"),
+                entry("codex", "gpt-5"),
+            ]),
+            ..Default::default()
+        };
+        let engines = eligible_engines(&pool, facts.ticked(), &subagent_signature(None));
+        assert_eq!(engines, 2, "the inherited pool really is routable");
+        assert!(takes_over(&facts, true, engines, true));
+        for (spawned, runner, expected) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                root_may_take_over(spawned, runner) && takes_over(&facts, true, engines, true),
+                expected,
+                "spawned={spawned}, runner={runner}"
+            );
+        }
+    }
+
+    fn agent_spec(wired: bool) -> nexus_claude::agent::SessionSpec {
+        let mut spec = nexus_claude::agent::SessionSpec::new("/tmp");
+        if wired {
+            spec.mcp_servers.insert(
+                PO_MCP_SERVER.into(),
+                nexus_claude::agent::McpServerSpec::Stdio {
+                    command: "po-mcp".into(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                },
+            );
+        }
+        spec
+    }
+
+    #[test]
+    fn an_agent_takeover_never_removes_tools_without_a_wired_substitute() {
+        use nexus_claude::agent::ProviderKind;
+        for kind in [
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+            ProviderKind::Native,
+        ] {
+            let mut spec = agent_spec(false);
+            assert!(!apply_agent(&mut spec, kind).unwrap());
+            assert!(spec.policy.deny.is_empty());
+            assert!(spec.extensions.is_empty());
+            assert!(spec.system_prompt.is_none());
+        }
+    }
+
+    #[test]
+    fn codex_takeover_is_session_local_preserves_mcp_and_is_idempotent() {
+        use nexus_claude::agent::ProviderKind;
+        let mut spec = agent_spec(true);
+        let mode = spec.policy.mode;
+        spec.extensions.insert(
+            "codex".into(),
+            serde_json::json!({"read_only":true,"other":7}),
+        );
+        let servers = spec.mcp_servers.clone();
+        assert!(apply_agent(&mut spec, ProviderKind::Codex).unwrap());
+        assert_eq!(
+            spec.extensions["codex"],
+            serde_json::json!({"read_only":true,"other":7,"disable_native_subagents":true})
+        );
+        assert_eq!(spec.policy.mode, mode);
+        assert!(spec.policy.deny.is_empty());
+        assert_eq!(spec.mcp_servers.len(), servers.len());
+        let prompt = spec.system_prompt.as_ref().unwrap().text.clone();
+        assert!(prompt.contains("action: \"run_subagent\""));
+        assert!(apply_agent(&mut spec, ProviderKind::Codex).unwrap());
+        assert_eq!(spec.system_prompt.as_ref().unwrap().text, prompt);
+    }
+
+    #[test]
+    fn claude_agent_takeover_keeps_preexisting_denials() {
+        use nexus_claude::agent::{ProviderKind, ToolPattern};
+        let mut spec = agent_spec(true);
+        spec.policy.deny.push(ToolPattern::tool("WebFetch"));
+        assert!(apply_agent(&mut spec, ProviderKind::ClaudeCode).unwrap());
+        assert!(spec.policy.deny.contains(&ToolPattern::tool("WebFetch")));
+        for name in TAKEN_OVER_TOOLS {
+            assert!(spec.policy.deny.contains(&ToolPattern::tool(name)));
+        }
+        assert!(apply_agent(&mut spec, ProviderKind::ClaudeCode).unwrap());
+        assert_eq!(spec.policy.deny.len(), 3);
+    }
+
+    #[test]
+    fn codex_settings_refuse_malformed_namespaces_without_erasing_them() {
+        let mut spec = agent_spec(true);
+        spec.extensions
+            .insert("codex".into(), serde_json::json!("bad"));
+        assert!(codex_setting(&mut spec, "read_only").is_err());
+        assert_eq!(spec.extensions["codex"], serde_json::json!("bad"));
+    }
+
+    #[test]
+    fn default_empty_sources_are_portable_but_custom_semantics_keep_native() {
+        use super::super::subagent_types::CustomAgentInventory;
+        let mut options = options_with(true, &["WebFetch"]);
+        assert_eq!(compatibility(&options), CustomAgentInventory::Clear);
+        options.setting_sources = Some(Vec::new());
+        assert_eq!(compatibility(&options), CustomAgentInventory::Clear);
+        options
+            .extra_args
+            .insert("plugin-dir".into(), Some("/plugin".into()));
+        assert!(compatibility(&options).keeps_native());
+        let section = super::super::prompt_sections::subagent_takeover_section();
+        options.system_prompt = Some(format!("base\n{section}"));
+        let notice = apply_compatible(&mut options).expect("announced fallback");
+        assert!(notice.contains("native delegation kept"));
+        assert!(!notice.contains("/plugin"));
+        assert_eq!(options.disallowed_tools, vec!["WebFetch"]);
+        assert!(!options.system_prompt.as_ref().unwrap().contains(&section));
+    }
+
+    #[test]
+    fn missing_mcp_keeps_native_tools_and_removes_the_disabled_tool_prompt() {
+        let mut options = nexus_claude::ClaudeCodeOptions {
+            system_prompt: Some(format!(
+                "keep this\n{}",
+                super::super::prompt_sections::subagent_takeover_section()
+            )),
+            disallowed_tools: vec!["WebFetch".into()],
+            ..Default::default()
+        };
+        let notice = apply_compatible(&mut options).expect("announced fallback");
+        assert!(notice.contains("not wired"));
+        assert_eq!(options.disallowed_tools, ["WebFetch"]);
+        assert_eq!(options.system_prompt.as_deref(), Some("keep this\n"));
+    }
+
+    #[test]
+    fn fallback_removes_the_disabled_tool_section_from_v2_string_and_preset() {
+        let section = super::super::prompt_sections::subagent_takeover_section();
+        for prompt in [
+            nexus_claude::SystemPrompt::String(format!("keep{section}")),
+            nexus_claude::SystemPrompt::Preset {
+                preset_type: "preset".into(),
+                preset: "claude_code".into(),
+                append: Some(format!("keep{section}")),
+            },
+        ] {
+            let mut options = nexus_claude::ClaudeCodeOptions {
+                system_prompt_v2: Some(prompt),
+                ..Default::default()
+            };
+            assert!(apply_compatible(&mut options).is_some());
+            match options.system_prompt_v2.unwrap() {
+                nexus_claude::SystemPrompt::String(text)
+                | nexus_claude::SystemPrompt::Preset {
+                    append: Some(text), ..
+                } => assert_eq!(text, "keep"),
+                _ => panic!("the original prompt representation must be preserved"),
+            }
+        }
+    }
+
+    #[test]
+    fn agent_custom_sources_never_lose_their_native_tool() {
+        use nexus_claude::agent::ProviderKind;
+        let mut spec = agent_spec(true);
+        spec.extensions.insert(
+            "claude_code".into(),
+            serde_json::json!({"setting_sources":["user"]}),
+        );
+        assert!(!apply_agent(&mut spec, ProviderKind::ClaudeCode).unwrap());
+        assert!(spec.policy.deny.is_empty());
+        assert!(agent_fallback_notice(&spec)
+            .unwrap()
+            .contains("native delegation kept"));
+    }
 
     fn facts_of(provider: &str, model: &str, healthy: bool) -> ModelFacts {
         ModelFacts {

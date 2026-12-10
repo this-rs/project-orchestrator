@@ -43,3 +43,20 @@ Sonde : `/private/tmp/codex-auto-sub-offline/native_spawn_capture.py`, SHA-256
 `6dda278ce0f257410b32b0986d7394a131d1bae7f07c7b5c127b29dd9122fa21`.
 Synthèse originale : SHA-256
 `0a8147e687387c20bd4a40a4cc748857e687f2a06249a0f96faf2f4b1bc3ac7c`.
+
+## Contrôle effectif trouvé ensuite (même CLI)
+
+Les mesures ci-dessus restent valides, mais ne décrivent pas le correctif final.
+Le levier validé est `agents.enabled=false` **et**
+`features.multi_agent_v2.disable_native_tools=true` : les outils natifs sont absents
+et un appel `spawn_agent` forgé est refusé, tandis que MCP réussit toujours.
+Les témoins V1 et V2 lancent réellement un enfant. L'unload/resume d'un thread
+ayant effectivement fini un tour conserve le contrôle. V3 n'a pas été exécuté.
+
+Les six captures et les scripts reproductibles sont versionnés dans Nexus :
+`claude-code-sdk-rs/tests/transcripts/codex/0.174.0/native-control/`.
+Le nouvel adaptateur impose CLI >= 0.174.0 uniquement quand PO demande ce contrôle ;
+les sessions ordinaires conservent leur garde historique. Les 55 tests locaux
+`codex_conformance` sont verts après ajout du veto natif readonly avant Trust.
+Ces preuves restent offline : aucune amélioration de qualité ni recette
+inter-provider payante n'en découle.

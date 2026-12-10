@@ -506,6 +506,9 @@ fn codex_config_in(
     .map_err(|_| ProviderError::invalid("credential reference not allowed"))?;
     let mut config = CodexConfig::new(record.id.clone());
     config.default_model = record.default_model.clone();
+    // The operator's declared instance-wide floor also belongs to Codex.
+    // Do not infer it from a model name or from a private/local catalogue.
+    config.context_window = record.context_window;
     config.cost_basis = cost_basis_of(record);
     config.credential = CredentialRef::from_str(&record.credential_ref)?;
     if let Some(program) = &setup.program {
@@ -946,6 +949,32 @@ mod tests {
             .err()
             .expect("refused");
         assert!(!format!("{err:?}{err}").contains("sk-live"));
+    }
+
+    #[test]
+    fn a_codex_declared_window_reaches_the_real_sdk_capabilities_as_configured() {
+        use nexus_claude::agent::ContextWindowSource;
+        let mut stored = record("none", None);
+        stored.kind = "codex".into();
+        stored.base_url.clear();
+        stored.origin = "process:codex".into();
+        for declared in [None, Some(272_000)] {
+            stored.context_window = declared;
+            let config = codex_config(&stored, &CodexSetup::default()).unwrap();
+            assert_eq!(config.context_window, declared);
+            let provider = build_native_provider(&stored, None).unwrap();
+            assert_eq!(provider.kind(), nexus_claude::agent::ProviderKind::Codex);
+            // No health(), catalog(), open(), login or credential resolution:
+            // these are the real SDK's static capabilities, for ANY model.
+            for model in ["m", "a-model-not-present-in-any-cache"] {
+                let window = provider.capabilities(Some(model)).context_window;
+                assert_eq!(window.map(|w| w.value), declared);
+                assert_eq!(
+                    window.map(|w| w.source),
+                    declared.map(|_| ContextWindowSource::Configured)
+                );
+            }
+        }
     }
 
     #[test]

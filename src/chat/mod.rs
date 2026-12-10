@@ -26,6 +26,9 @@ pub(crate) mod agent_hooks;
 pub mod agent_runtime;
 pub mod anchor;
 pub mod anchor_resolver;
+pub(crate) mod auto_review;
+#[cfg(all(test, unix))]
+mod auto_sub_live_tests;
 #[cfg(all(test, unix))]
 mod cancel_e2e_tests;
 pub mod cancel_relay;
@@ -81,6 +84,7 @@ pub(crate) mod skill_hook;
 pub(crate) mod spill;
 pub mod stages;
 pub mod subagent_takeover;
+pub(crate) mod subagent_types;
 pub(crate) mod subagents;
 pub(crate) mod team;
 pub(crate) mod tool_clock;

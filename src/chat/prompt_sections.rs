@@ -1543,7 +1543,8 @@ pub fn subagent_takeover_section() -> String {
     format!(
         "## Sub-agents in this conversation\n\n\
          Project Orchestrator routes this conversation's sub-agents: the built-in `Task` / \
-         `Agent` tool is disabled here — do not call it. To hand work to a sub-agent, call \
+         `Agent` tool is disabled here — do not call it. Codex native collaboration tools \
+         are disabled too when Codex is the pilot. To hand work to a sub-agent, call \
          `{tool}` with `action: \"{action}\"`, `prompt` (everything the sub-agent needs: it \
          sees nothing else), and optionally `description` (3-5 words) and `subagent_type`. If \
          its schema is not loaded yet, load exactly that tool (ToolSearch `select:{tool}`), \

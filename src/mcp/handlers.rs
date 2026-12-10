@@ -7571,6 +7571,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provider_window_patch_forwards_number_null_and_absence_without_inventing_fields() {
+        let (handler, _) = make_http_handler().await;
+        for expected in [
+            json!({"context_window": 272_000}),
+            json!({"context_window": null}),
+            json!({}),
+        ] {
+            let mut args = expected.clone();
+            args["action"] = json!("update");
+            args["id"] = json!("codex");
+            let result = handler.handle("provider", Some(args)).await.unwrap();
+            assert_eq!(result["method"], "PATCH");
+            assert_eq!(result["path"], "/api/agent/providers/codex");
+            assert_eq!(
+                result["body"], expected,
+                "the DTO sees exactly the published patch"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_provider_update_only_carries_the_fields_it_was_given() {
         let (handler, _) = make_http_handler().await;
         let result = handler

@@ -9084,8 +9084,10 @@ impl ChatManager {
         // taken over when there is something to route (`subagent_takeover`): decided once
         // here, before the prompt (which names the substitute) and the CLI options (which
         // refuse `Task`/`Agent`). A runner session has a prompt of its own: never.
-        let takeover = request.runner_context.is_none()
-            && !self.engine_is_agent(&provider_choice.provider_id)
+        let takeover = super::subagent_takeover::root_may_take_over(
+            request.spawned_by.is_some(),
+            request.runner_context.is_some(),
+        ) && !self.engine_is_agent(&provider_choice.provider_id)
             && self
                 .claude_code_takes_over(
                     &super::subagent_takeover::TakeoverFacts {
@@ -9188,7 +9190,7 @@ impl ChatManager {
         };
         // Report only the final grant: a root removed by the parent's clamp must not be
         // announced as a directory the child can reach.
-        let root_notices = resolved_add_dirs.notices();
+        let mut root_notices = resolved_add_dirs.notices();
 
         // The record both engines keep (`session_record`): the title and preview come
         // from the opening message as typed, and the memory conversation is named
@@ -9455,9 +9457,10 @@ impl ChatManager {
                 access,
             )
             .await;
-        if takeover && !super::subagent_takeover::apply(&mut options) {
-            // The prompt names a substitute the CLI was not given: the native tool stays.
-            warn!(session_id = %session_id, "sub-agent takeover decided, but the PO MCP server is not wired: the native tool is kept");
+        if takeover {
+            if let Some(notice) = super::subagent_takeover::apply_compatible(&mut options) {
+                root_notices.push(notice);
+            }
         }
         let mut client = InteractiveClient::new(options).map_err(|e| {
             super::provider::errors::sdk_open_error("Failed to create InteractiveClient", e)
@@ -9793,86 +9796,91 @@ impl ChatManager {
             let _ = events_tx.send(relayed);
         }
 
-        // Persist the initial user_message event
-        let user_event = ChatEventRecord {
-            id: Uuid::new_v4(),
-            session_id,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: "user_message".to_string(),
-            data: serde_json::to_string(&ChatEvent::UserMessage {
+        // An empty opening stays idle on BOTH engines: the caller may first
+        // open a read-only reviewer, then admit its task under a live execution
+        // lifetime/deadline. Never manufacture an empty user turn in between.
+        if !request.message.is_empty() {
+            // Persist the initial user_message event
+            let user_event = ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: "user_message".to_string(),
+                data: serde_json::to_string(&ChatEvent::UserMessage {
+                    content: request.message.clone(),
+                })
+                .unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self
+                .graph
+                .store_chat_events(session_id, vec![user_event])
+                .await;
+
+            // Emit user_message on local broadcast + NATS (so all clients see it)
+            let user_msg_event = ChatEvent::UserMessage {
                 content: request.message.clone(),
-            })
-            .unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self
-            .graph
-            .store_chat_events(session_id, vec![user_event])
-            .await;
+            };
+            let _ = events_tx.send(user_msg_event.clone());
+            if let Some(ref nats) = self.nats {
+                nats.publish_chat_event(&session_id.to_string(), user_msg_event);
+            }
+            self.notify_attention(&session_id.to_string(), AttentionReason::UserMessage);
 
-        // Emit user_message on local broadcast + NATS (so all clients see it)
-        let user_msg_event = ChatEvent::UserMessage {
-            content: request.message.clone(),
-        };
-        let _ = events_tx.send(user_msg_event.clone());
-        if let Some(ref nats) = self.nats {
-            nats.publish_chat_event(&session_id.to_string(), user_msg_event);
-        }
-        self.notify_attention(&session_id.to_string(), AttentionReason::UserMessage);
+            // The title and preview were set on the node at creation (`session_record`).
 
-        // The title and preview were set on the node at creation (`session_record`).
+            // Send the initial message and start streaming in a background task
+            let session_id_str = session_id.to_string();
+            let graph = self.graph.clone();
+            let active_sessions = self.active_sessions.clone();
+            let message = super::relay::prefixed(relay.and_then(|r| r.text()), &request.message);
+            let events_tx_clone = events_tx.clone();
+            let injector = self.context_injector.clone();
+            let event_emitter = self.event_emitter.clone();
+            let nats = self.nats.clone();
+            let retry_config = self.config.retry.clone();
+            let enrichment_pipeline = self.enrichment_pipeline.clone();
+            let search = self.search.clone();
+            let documents = self.document_store.clone();
+            let cognitive_routing = self.cognitive_routing.clone();
 
-        // Send the initial message and start streaming in a background task
-        let session_id_str = session_id.to_string();
-        let graph = self.graph.clone();
-        let active_sessions = self.active_sessions.clone();
-        let message = super::relay::prefixed(relay.and_then(|r| r.text()), &request.message);
-        let events_tx_clone = events_tx.clone();
-        let injector = self.context_injector.clone();
-        let event_emitter = self.event_emitter.clone();
-        let nats = self.nats.clone();
-        let retry_config = self.config.retry.clone();
-        let enrichment_pipeline = self.enrichment_pipeline.clone();
-        let search = self.search.clone();
-        let documents = self.document_store.clone();
-        let cognitive_routing = self.cognitive_routing.clone();
-
-        let session_id_for_turn = session_id_str.clone();
-        let turn_task = tokio::spawn(async move {
-            Self::stream_response(
-                client,
-                events_tx_clone,
-                message,
-                session_id_str.clone(),
-                graph,
-                active_sessions,
-                interrupt_flag,
-                memory_manager,
-                injector,
-                next_seq,
-                pending_messages,
-                is_streaming,
-                streaming_text,
-                streaming_events,
-                event_emitter,
-                nats,
-                sdk_control_rx,
-                auto_continue,
-                retry_config,
-                enrichment_pipeline,
-                search,
-                documents,
-                cognitive_routing,
-                Uuid::new_v4(),
+            let session_id_for_turn = session_id_str.clone();
+            let turn_task = tokio::spawn(async move {
+                Self::stream_response(
+                    client,
+                    events_tx_clone,
+                    message,
+                    session_id_str.clone(),
+                    graph,
+                    active_sessions,
+                    interrupt_flag,
+                    memory_manager,
+                    injector,
+                    next_seq,
+                    pending_messages,
+                    is_streaming,
+                    streaming_text,
+                    streaming_events,
+                    event_emitter,
+                    nats,
+                    sdk_control_rx,
+                    auto_continue,
+                    retry_config,
+                    enrichment_pipeline,
+                    search,
+                    documents,
+                    cognitive_routing,
+                    Uuid::new_v4(),
+                )
+                .await;
+            });
+            Self::track_stream_task(
+                &self.active_sessions,
+                &session_id_for_turn,
+                turn_task.abort_handle(),
             )
             .await;
-        });
-        Self::track_stream_task(
-            &self.active_sessions,
-            &session_id_for_turn,
-            turn_task.abort_handle(),
-        )
-        .await;
+        }
 
         Ok(CreateSessionResponse {
             session_id: session_id.to_string(),
@@ -10726,7 +10734,10 @@ impl ChatManager {
         // what interrupt() will cancel (fixes Gaps 1, 2, 4, 7, 10).
         let (interrupt_token, result_cursor) = {
             let mut sessions = active_sessions.write().await;
-            if let Some(session) = sessions.get_mut(&session_id) {
+            if let Some(session) = sessions
+                .get_mut(&session_id)
+                .filter(|session| Arc::ptr_eq(&session.client, &client))
+            {
                 let token = CancellationToken::new();
                 session.interrupt_token = token.clone();
                 session.interrupt_flag.store(false, Ordering::SeqCst);
@@ -12625,6 +12636,140 @@ impl ChatManager {
             return Ok(());
         }
         self.inject_hint(session_id, content).await
+    }
+
+    /// A completion belongs to one execution, never to a later resume of its id.
+    /// No inactive session is reopened. A close also cancels preparation of an
+    /// idle legacy turn; the sub-agent's separate close task still owns its slot.
+    pub(crate) async fn wake_with_notification_in_lifetime(
+        &self,
+        session_id: &str,
+        content: &str,
+        lifetime: &CancellationToken,
+    ) -> Result<()> {
+        if lifetime.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(handle) = self.agent_runtime.get(session_id).await {
+            // Check AFTER the async lookup, then use this exact handle. In
+            // particular, never look up the id again when starting the turn.
+            if lifetime.is_cancelled() || handle.closed.is_cancelled() {
+                return Ok(());
+            }
+            return tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => Ok(()),
+                sent = handle.wake_with_background(content) => sent.map(|_| ()),
+            };
+        }
+
+        let sessions = self.active_sessions.read().await;
+        let Some(session) = sessions.get(session_id) else {
+            return Ok(());
+        };
+        let mut queue = session.pending_messages.lock().await;
+        // close removes/cancels under active_sessions' write lock. Holding its
+        // read lock AND the drain's queue lock makes admission generation-bound.
+        if lifetime.is_cancelled() || session.nats_cancel.is_cancelled() {
+            return Ok(());
+        }
+        if session.is_streaming.load(Ordering::SeqCst) {
+            queue.push_back(PendingMessage::system_hint(content.to_owned()));
+            return Ok(());
+        }
+        session.is_streaming.store(true, Ordering::SeqCst);
+        let client = session.client.clone();
+        let stream_task = session.stream_task.clone();
+        let events_tx = session.events_tx.clone();
+        let interrupt_flag = session.interrupt_flag.clone();
+        let memory_manager = session.memory_manager.clone();
+        let next_seq = session.next_seq.clone();
+        let pending_messages = session.pending_messages.clone();
+        let is_streaming = session.is_streaming.clone();
+        let streaming_text = session.streaming_text.clone();
+        let streaming_events = session.streaming_events.clone();
+        let sdk_control_rx = session.sdk_control_rx.clone();
+        let auto_continue = session.auto_continue.clone();
+
+        // Record this as a hint, not as a new human message. Use the captured
+        // sequence/channel too: emit_on_session would look up a replacement id.
+        let hint = ChatEvent::SystemHint {
+            content: content.to_owned(),
+        };
+        if let Ok(uuid) = Uuid::parse_str(session_id) {
+            let record = ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: hint.event_type().to_owned(),
+                data: serde_json::to_string(&hint).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let graph = self.graph.clone();
+            super::post_stream::spawn_write(
+                session_id.to_owned(),
+                "subagent_notification",
+                async move { graph.store_chat_events(uuid, vec![record]).await },
+            );
+        }
+        let _ = events_tx.send(hint.clone());
+        if let Some(nats) = &self.nats {
+            nats.publish_chat_event(session_id, hint);
+        }
+        drop(queue);
+        drop(sessions);
+
+        let session_id = session_id.to_owned();
+        let prompt = content.to_owned();
+        let lifetime = lifetime.clone();
+        let graph = self.graph.clone();
+        let active_sessions = self.active_sessions.clone();
+        let context_injector = self.context_injector.clone();
+        let retry_config = self.config.retry.clone();
+        let enrichment_pipeline = self.enrichment_pipeline.clone();
+        let search = self.search.clone();
+        let documents = self.document_store.clone();
+        let cognitive_routing = self.cognitive_routing.clone();
+        let event_emitter = self.event_emitter.clone();
+        let nats = self.nats.clone();
+        let turn = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => {},
+                _ = ChatManager::stream_response(
+                    client,
+                    events_tx,
+                    prompt,
+                    session_id,
+                    graph,
+                    active_sessions,
+                    interrupt_flag,
+                    memory_manager,
+                    context_injector,
+                    next_seq,
+                    pending_messages,
+                    is_streaming,
+                    streaming_text,
+                    streaming_events,
+                    event_emitter,
+                    nats,
+                    sdk_control_rx,
+                    auto_continue,
+                    retry_config,
+                    enrichment_pipeline,
+                    search,
+                    documents,
+                    cognitive_routing,
+                    Uuid::new_v4(),
+                ) => {},
+            }
+        });
+        // Stop/watchdog owns the task of this captured execution, never a
+        // replacement looked up by the same id after the spawn.
+        *stream_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(turn.abort_handle());
+        Ok(())
     }
 
     /// Relay a team message from `from_session_id` into `to_session_id`.
@@ -14940,7 +15085,13 @@ impl ChatManager {
         // AUTO-SUB: the same takeover decision as at creation (`subagent_takeover`), from the
         // conversation as stored — a resume, a restart recovery and a relay to Claude Code
         // alike. A model pinned by hand since the opening counts as a pin.
-        let takeover = self
+        let takeover = super::subagent_takeover::root_may_take_over(
+            session_node
+                .spawned_by
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            is_runner_spawned(session_node.spawned_by.as_deref()),
+        ) && self
             .claude_code_takes_over(
                 &super::subagent_takeover::TakeoverFacts::of_node(
                     session_node,
@@ -15042,6 +15193,7 @@ impl ChatManager {
         // not alive after its handshake, fall back to a fresh CLI for the SAME
         // PO session instead of handing back a dead one.
         let mut resume_with = cli_session_id;
+        let mut subagent_notice = None;
         let client = loop {
             let mut options = self
                 .build_options_with_access(
@@ -15057,8 +15209,16 @@ impl ChatManager {
                     access,
                 )
                 .await;
-            if takeover && !super::subagent_takeover::apply(&mut options) {
-                warn!(session_id = %session_id, "sub-agent takeover decided, but the PO MCP server is not wired: the native tool is kept");
+            if takeover {
+                if let Some(notice) = super::subagent_takeover::apply_compatible(&mut options) {
+                    // This is a compatibility notice, never permission to replay or reopen
+                    // work on a session that a person closed.
+                    warn!(
+                        session_id,
+                        notice, "native sub-agent tool retained on resume"
+                    );
+                    subagent_notice = Some(notice);
+                }
             }
 
             let mut candidate = InteractiveClient::new(options).map_err(|e| {
@@ -15334,6 +15494,11 @@ impl ChatManager {
             interrupt_flag
         };
         self.notify_attention(session_id, AttentionReason::SessionActive);
+
+        if let Some(content) = subagent_notice {
+            self.emit_session_event(Some(session_id), ChatEvent::SystemHint { content })
+                .await;
+        }
 
         // Spawn NATS interrupt listener for cross-instance interrupt support
         self.spawn_nats_interrupt_listener(
@@ -19708,6 +19873,42 @@ impl ChatManager {
             }
             spec.hooks = Some(Arc::new(gate_hooks));
         }
+        if kind == nexus_claude::agent::ProviderKind::Codex
+            && access == super::provider::policy::SessionAccess::ReadOnly
+        {
+            super::subagent_takeover::codex_setting(&mut spec, "read_only")?;
+            // Codex's native collaboration dispatch does not consult the host's
+            // ToolPattern::Agent deny. A read-only reviewer must not delegate via
+            // that side door either. Older CLIs fail closed on this typed control.
+            super::subagent_takeover::codex_setting(&mut spec, "disable_native_subagents")?;
+        }
+        if remote_cwd.is_none()
+            && matches!(
+                kind,
+                nexus_claude::agent::ProviderKind::ClaudeCode
+                    | nexus_claude::agent::ProviderKind::Codex
+            )
+        {
+            if let Ok(uuid) = Uuid::parse_str(session_id) {
+                if let Ok(Some(node)) = self.graph.get_chat_session(uuid).await {
+                    if super::subagent_takeover::root_may_take_over(
+                        node.spawned_by.as_deref().is_some_and(|s| !s.is_empty()),
+                        runner,
+                    ) && self
+                        .claude_code_takes_over(
+                            &super::subagent_takeover::TakeoverFacts::of_node(
+                                &node,
+                                self.model_is_pinned(session_id).await,
+                            ),
+                            access,
+                        )
+                        .await
+                    {
+                        super::subagent_takeover::apply_agent(&mut spec, kind)?;
+                    }
+                }
+            }
+        }
         Ok(spec)
     }
 
@@ -19924,6 +20125,7 @@ impl ChatManager {
         let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
             spec.extension("host_context_diagnostics"),
         );
+        let subagent_notice = super::subagent_takeover::agent_fallback_notice(&spec);
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         // Bounded below the HTTP request timeout: a provider that does not open in
         // time is a typed `timeout` the person can read, not a bare 408.
@@ -19995,6 +20197,10 @@ impl ChatManager {
         // Live: the token and the router are the session's now (a refusal above left
         // `cleanup` armed, which undoes them).
         cleanup.disarm();
+        if let Some(content) = subagent_notice {
+            self.emit_session_event(Some(&sid), ChatEvent::SystemHint { content })
+                .await;
+        }
         // The session is open: the lists learn it now — a sub-agent opened by an `Agent`
         // call included (it never goes through an HTTP handler) — and BEFORE its first
         // turn starts, so `created` precedes that session's first CRUD `updated` (a turn
@@ -20979,6 +21185,7 @@ impl ChatManager {
         let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
             spec.extension("host_context_diagnostics"),
         );
+        let subagent_notice = super::subagent_takeover::agent_fallback_notice(&spec);
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         let opened = open_dropping_refused_mcp(provider.kind(), spec, |spec| {
             let provider = Arc::clone(&provider);
@@ -21061,6 +21268,9 @@ impl ChatManager {
             .get(&sid)
             .await
             .ok_or_else(|| anyhow!("Session {sid} vanished while resuming"))?;
+        if let Some(content) = subagent_notice {
+            handle.emit(ChatEvent::SystemHint { content }).await;
+        }
         // A resumed session is interactive: on unless the operator's kill switch is off,
         // capped (as on Claude Code; the flag an older version persisted is not read).
         let (on, max) = super::post_stream::session_auto_continue(false, self.config.auto_continue);
@@ -22191,6 +22401,11 @@ impl ChatManager {
             // A message may have landed since the second read: only an idle session with an
             // empty queue is closed, or its new turn would be interrupted.
             if !self.is_idle_for_release(&sid).await {
+                continue;
+            }
+            // Keep the parent through the bounded producer/reviewer handoff too: no
+            // child may be visible during that gap. Explicit close/Stop stays independent.
+            if self.has_subagent_work(&sid) {
                 continue;
             }
             // A delegated child or an open sub-agent mirror still running: the parent is
@@ -23620,6 +23835,7 @@ mod tests {
             max_turns: 10,
             permission: crate::chat::config::PermissionConfig::default(),
             auto_continue: false,
+            auto_review: Default::default(),
             retry: crate::chat::config::RetryConfig::default(),
             process_path: None,
             claude_cli_path: None,
@@ -46969,3 +47185,11 @@ mod image_diagnostic_tests;
 #[cfg(test)]
 #[path = "subagent_takeover_delivery_tests.rs"]
 mod subagent_takeover_delivery_tests;
+
+#[cfg(test)]
+#[path = "subagent_takeover_agent_tests.rs"]
+mod subagent_takeover_agent_tests;
+
+#[cfg(all(test, unix))]
+#[path = "subagent_legacy_empty_tests.rs"]
+mod subagent_legacy_empty_tests;
