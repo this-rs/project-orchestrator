@@ -59,7 +59,7 @@ et ne prétend préserver ni tous les built-ins, ni les agents personnalisés.
 
 ### Codex
 
-SDK requis : commit `5e4924d215c433ffb4270dfc178298fd5bc01d6c` (PR Nexus #170).
+SDK requis : commit `7230b1ea3841aaccbeefd07c8eb6bb9594932346` (PR Nexus #170).
 Le retrait natif exige Codex >= 0.174.0 et les deux contrôles de session
 `agents.enabled=false` + `features.multi_agent_v2.disable_native_tools=true`.
 Les vieux flags `multi_agent=false` seuls ne suffisent pas. L'ouverture et la
