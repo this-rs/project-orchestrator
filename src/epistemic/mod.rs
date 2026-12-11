@@ -5,6 +5,7 @@
 //! derives how much each node can still be trusted from the state of its
 //! support, so a contradiction or a retraction revises what depends on it.
 
+pub mod injection;
 pub mod model;
 pub mod revision;
 

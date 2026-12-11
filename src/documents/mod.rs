@@ -29,7 +29,6 @@ use crate::neo4j::traits::*;
 pub mod align;
 pub mod chunk;
 pub mod extract;
-pub mod injection;
 pub mod store;
 
 pub use align::{locate, Alignment, AlignmentStatus};

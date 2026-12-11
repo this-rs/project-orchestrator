@@ -621,7 +621,7 @@ impl Ingestor {
         // credentials are redacted from the indexed text (the stored bytes are
         // untouched). Redaction is per chunk so offsets and pages keep referring
         // to the extracted text.
-        let (_, screening) = crate::documents::injection::screen(&extracted.text);
+        let (_, screening) = crate::epistemic::injection::screen(&extracted.text);
 
         let text_chunks = chunk_text(&extracted.text, &self.chunk_config);
         let chunks: Vec<DocumentChunk> = text_chunks
@@ -631,7 +631,7 @@ impl Ingestor {
                 let page = extracted.page_of(chunk.interval.start);
                 let mut chunk = DocumentChunk::from_text_chunk(chunk, ordinal, page);
                 if screening.redactions > 0 {
-                    chunk.text = crate::documents::injection::screen(&chunk.text).0;
+                    chunk.text = crate::epistemic::injection::screen(&chunk.text).0;
                 }
                 chunk
             })

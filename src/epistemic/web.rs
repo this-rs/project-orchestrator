@@ -19,10 +19,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::injection::{self, Screening};
 use super::model::{
     EpistemicStatus, Ingestion, Observation, ObservationFlag, Source, SourceKind, TemporalFrame,
 };
-use crate::documents::injection::{self, Screening};
 
 /// The tool name the native (nexus) `WebFetch` is exposed under.
 pub const NATIVE_WEB_FETCH: &str = "mcp__nexus__WebFetch";
