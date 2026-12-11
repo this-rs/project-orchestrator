@@ -327,10 +327,6 @@ async fn serve_connection(
 
 // ── Client side: the packaged stdio binary relays MCP JSON-RPC ────────────────
 
-/// Relay process stdin/stdout ↔ the engine's JSON-RPC channel. The binary does
-/// NOT interpret tools: the engine runs the `McpServer`. The first line sent is
-/// the handshake credential.
-#[cfg(unix)]
 /// What the native channel presents when the token file holds a credential it has not
 /// presented yet: `(the JSON-RPC line, the fresh token)`. `None` when the file is missing,
 /// blank, or still carries what was already presented — a channel never re-presents the
@@ -338,6 +334,7 @@ async fn serve_connection(
 ///
 /// Extracted from the relay loop so the decision is TESTED: the loop itself owns stdin and
 /// stdout of the process, which no test can hand it.
+#[cfg(unix)]
 fn renewal_line(path: &std::path::Path, presented: &str) -> Option<(String, String)> {
     let raw = std::fs::read_to_string(path).ok()?;
     let fresh = raw.trim();
@@ -354,6 +351,10 @@ fn renewal_line(path: &std::path::Path, presented: &str) -> Option<(String, Stri
     Some((line, fresh.to_string()))
 }
 
+/// Relay process stdin/stdout ↔ the engine's JSON-RPC channel. The binary does
+/// NOT interpret tools: the engine runs the `McpServer`. The first line sent is
+/// the handshake credential.
+#[cfg(unix)]
 pub async fn relay(endpoint: String, token: String) -> Result<()> {
     let stream = tokio::net::UnixStream::connect(&endpoint)
         .await
