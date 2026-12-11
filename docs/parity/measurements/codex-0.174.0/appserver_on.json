@@ -1,0 +1,35 @@
+{
+  "case": "appserver_on",
+  "thread_opened": true,
+  "effective_features": {
+    "code_mode_host": true,
+    "multi_agent": true,
+    "multi_agent_v2": false
+  },
+  "mcp_called": true,
+  "turn_started": true,
+  "requests": 1,
+  "captures": [
+    {
+      "path": "/v1/responses",
+      "tools": [
+        "functions",
+        "exec",
+        "wait",
+        "request_user_input",
+        "request_user_input_async",
+        "clock",
+        "sleep",
+        "collaboration",
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ],
+      "mcp_namespace_declared": true
+    }
+  ],
+  "process_exited": true
+}

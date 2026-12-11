@@ -222,6 +222,13 @@ pub(crate) const MAX_LOCKED_VAULT_FALLBACKS: usize = 3;
 /// catalog, and an unbounded list in a log line is noise (review nit).
 const MAX_LOGGED_POOL: usize = 8;
 
+/// Whether a candidate of the project pool may serve as a fallback: not measured unhealthy
+/// (the outage it may be in is what sent us here) and consented for the project. Tool support is
+/// not asked here: a model not probed yet reads "no tools", which is not a measurement.
+fn fallback_worthy(facts: &super::provider::cognitive::candidates::ModelFacts) -> bool {
+    facts.healthy != Some(false) && facts.allowed_for_project
+}
+
 /// The fallback order of a pool, pure so it can be tested without the graph: the candidates still
 /// eligible, and never the refused pair itself. The same provider's OTHER models come first (a
 /// refusal holds one model, not its provider), then the other providers; each group keeps the
@@ -238,12 +245,22 @@ pub(crate) fn order_fallbacks<'a>(
         Some(failed) => provider == failed_provider && model == failed,
         None => provider == failed_provider,
     };
+    let mut sibling_held = false;
     let mut ordered: Vec<(&str, &str)> = candidates
         .into_iter()
-        .filter(|&(provider, model)| !refused(provider, model) && eligible(provider, model))
+        .filter(|&(provider, model)| {
+            if refused(provider, model) {
+                return false;
+            }
+            let free = eligible(provider, model);
+            sibling_held |= !free && provider == failed_provider;
+            free
+        })
         .collect();
+    // A sibling already held says the refusal is probably the account's, not one model's: the
+    // other providers come first then, or two siblings would hand the turn to each other.
     // Stable: the decision's order survives inside each group.
-    ordered.sort_by_key(|&(provider, _)| provider != failed_provider);
+    ordered.sort_by_key(|&(provider, _)| (provider == failed_provider) == sibling_held);
     ordered
         .first()
         .map(|&(provider, model)| (provider.to_string(), model.to_string()))
@@ -5089,8 +5106,41 @@ impl ChatManager {
         } else {
             "terminal_failure"
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, cause)
+        // A send that failed had usually stored the message already.
+        let shown = self.stored_unanswered(session_id, message).await;
+        self.relay_fallback(session_id, failed_provider, pick, message, cause, shown)
             .await
+    }
+
+    /// The last stored events of a session (at most 5 000), oldest first. A long session's
+    /// recent turns are at its END: reading from the start would miss them.
+    async fn recent_chat_events(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<crate::neo4j::models::ChatEventRecord>> {
+        const PAGE: i64 = 5_000;
+        let count = self.graph.count_chat_events(session_id).await?;
+        self.graph
+            .get_chat_events_paginated(session_id, (count - PAGE).max(0), PAGE)
+            .await
+    }
+
+    /// Whether `message` is the thread's last user message and nothing answered it since.
+    async fn stored_unanswered(&self, session_id: &str, message: &str) -> bool {
+        let Ok(uuid) = Uuid::parse_str(session_id) else {
+            return false;
+        };
+        let Ok(records) = self.recent_chat_events(uuid).await else {
+            return false;
+        };
+        for record in records.iter().rev() {
+            match serde_json::from_str::<ChatEvent>(&record.data) {
+                Ok(ChatEvent::UserMessage { content }) => return content == message,
+                Ok(ChatEvent::AssistantText { .. } | ChatEvent::ToolUse { .. }) => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The session's provider is DOWN (its turn was held and the probes still fail): the message
@@ -5110,7 +5160,7 @@ impl ChatManager {
         else {
             return false;
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, "outage")
+        self.relay_fallback(session_id, failed_provider, pick, message, "outage", false)
             .await
     }
 
@@ -5124,16 +5174,25 @@ impl ChatManager {
         pick: super::provider::cognitive::decision::Pick,
         message: &str,
         cause: &'static str,
+        already_shown: bool,
     ) -> bool {
-        tracing::debug!(session_id, failed = %failed_provider, cause, "falling back to another provider");
+        info!(
+            session_id,
+            failed = %failed_provider,
+            to_provider = %pick.provider_id,
+            model = %pick.model,
+            cause,
+            "falling back to another provider"
+        );
         match self
-            .relay_conversation(
+            .relay_conversation_shown(
                 session_id,
                 &pick.provider_id,
                 Some(&pick.model),
                 message,
                 None,
                 super::relay::MOVED_BY_AUTO,
+                already_shown,
             )
             .await
         {
@@ -5182,14 +5241,22 @@ impl ChatManager {
                 !routing.out_of_credit(provider) && !routing.model_held(provider, model)
             })
         };
+        let own_pool = node.routing_pool.as_deref().and_then(|json| {
+            serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok()
+        });
+        // A `primary` conversation ("never substituted") or a model pinned by hand: never
+        // moved, whatever pool it carries. A provider named by the request is imposed only
+        // without a pool (as on resume): with one, it is the pool's pilot.
+        if node.routing_mode.as_deref() == Some("primary")
+            || (node.routed_by.as_deref() == Some("request") && own_pool.is_none())
+            || self.model_is_pinned(session_id).await
+        {
+            return None;
+        }
         // An explicit routing pool: fall back within it only, in the user's order. A
         // pool of one (a pin) offers nothing, and it never falls through to the
         // project pool.
-        if let Some(pool) = node
-            .routing_pool
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok())
-        {
+        if let Some(pool) = own_pool {
             return order_fallbacks(
                 pool.iter()
                     .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
@@ -5199,17 +5266,11 @@ impl ChatManager {
             )
             .map(|(provider, model)| Pick::new(provider, model));
         }
-        // A `primary` conversation ("never substituted"), a provider the request
-        // imposed (`routed_by: request`), or a model pinned by hand: never moved.
-        if node.routing_mode.as_deref() == Some("primary")
-            || node.routed_by.as_deref() == Some("request")
-            || self.model_is_pinned(session_id).await
-        {
-            return None;
-        }
+        // The project pool carries live facts: see `fallback_worthy`.
         let pool = self.routing_pool_known(node.project_slug.as_deref()).await;
         order_fallbacks(
             pool.iter()
+                .filter(|facts| fallback_worthy(facts))
                 .map(|facts| (facts.provider_id.as_str(), facts.model.as_str())),
             failed_provider,
             failed_model,
@@ -8666,7 +8727,10 @@ impl ChatManager {
         // A delegation (an agent caller, a spawned session) follows the settings' stage: it
         // cannot hand its own routing to PO (decision R-S1). Its Auto or pool is dropped, not
         // refused: the delegation still opens, routed as a session that asked nothing.
+        // `route_auto` is the server-only Agent path (serde-skipped), not a child's menu:
+        // its pool was inherited from the parent by PO and must stay a routing boundary.
         let delegated = (request.spawned_by.is_some()
+            && !request.route_auto
             && (request.routing_mode.is_some() || request.routing_pool.is_some()))
         .then(|| {
             warn!("a delegated session cannot choose its routing: routing_mode and routing_pool dropped");
@@ -9006,6 +9070,45 @@ impl ChatManager {
             .session_context_window(&provider_choice.provider_id, &model, None)
             .await;
 
+        // What the session may do: fixed here, persisted on the node, kept by every resume.
+        // Read-only by default only for one that belongs to NOTHING — no project, no
+        // workspace — AND runs in the neutral directory. Each half alone would be wrong: a
+        // `work` project (no source tree, so a neutral cwd) and a workspace that holds no
+        // project yet belong to something the person chose and must be able to write, while
+        // a session given a real directory keeps the access it always had.
+        let unanchored = super::neutral_place::is_neutral_path(&request.cwd)
+            && project_slug.as_deref().is_none_or(str::is_empty)
+            && request.workspace_slug.as_deref().is_none_or(str::is_empty);
+        let access = super::provider::policy::SessionAccess::for_open(request.access, unanchored);
+        // AUTO-SUB: a conversation on the historical Claude Code engine has its sub-agent tool
+        // taken over when there is something to route (`subagent_takeover`): decided once
+        // here, before the prompt (which names the substitute) and the CLI options (which
+        // refuse `Task`/`Agent`). A runner session has a prompt of its own: never.
+        let takeover = super::subagent_takeover::root_may_take_over(
+            request.spawned_by.is_some(),
+            request.runner_context.is_some(),
+        ) && !self.engine_is_agent(&provider_choice.provider_id)
+            && self
+                .claude_code_takes_over(
+                    &super::subagent_takeover::TakeoverFacts {
+                        routing_mode: request.routing_mode,
+                        routing_pool: Self::routing_pool_of(request).map(<[_]>::to_vec),
+                        routed_by: Some(if super::relay::moved_by_auto(relay) {
+                            super::provider::resolver::RoutedBy::Auto
+                                .as_str()
+                                .to_string()
+                        } else {
+                            provider_choice.routed_by.as_str().to_string()
+                        }),
+                        // A new conversation has no pin by hand yet.
+                        hand_pinned: false,
+                        project_slug: project_slug.clone(),
+                        owner: owner.clone(),
+                    },
+                    access,
+                )
+                .await;
+
         // Build system prompt — runner-spawned agents get a dedicated autonomous
         // execution prompt; conversational sessions get the generic PO prompt.
         let (system_prompt, _included_note_ids) =
@@ -9032,7 +9135,8 @@ impl ChatManager {
                 let audience = super::composer::PromptAudience::of(
                     request.spawned_by.as_deref(),
                     &provider_choice.provider_id,
-                );
+                )
+                .with_subagent_takeover(takeover);
                 self.build_system_prompt_anchored_for(
                     &audience,
                     if super::neutral_place::is_neutral_path(&request.cwd) {
@@ -9086,18 +9190,8 @@ impl ChatManager {
         };
         // Report only the final grant: a root removed by the parent's clamp must not be
         // announced as a directory the child can reach.
-        let root_notices = resolved_add_dirs.notices();
+        let mut root_notices = resolved_add_dirs.notices();
 
-        // What the session may do: fixed here, persisted on the node, kept by every resume.
-        // Read-only by default only for one that belongs to NOTHING — no project, no
-        // workspace — AND runs in the neutral directory. Each half alone would be wrong: a
-        // `work` project (no source tree, so a neutral cwd) and a workspace that holds no
-        // project yet belong to something the person chose and must be able to write, while
-        // a session given a real directory keeps the access it always had.
-        let unanchored = super::neutral_place::is_neutral_path(&request.cwd)
-            && project_slug.as_deref().is_none_or(str::is_empty)
-            && request.workspace_slug.as_deref().is_none_or(str::is_empty);
-        let access = super::provider::policy::SessionAccess::for_open(request.access, unanchored);
         // The record both engines keep (`session_record`): the title and preview come
         // from the opening message as typed, and the memory conversation is named
         // here (a relayed session keeps the one it continues).
@@ -9349,7 +9443,7 @@ impl ChatManager {
 
         // Build options and create InteractiveClient
         let sid_str = session_id.to_string();
-        let options = self
+        let mut options = self
             .build_options_with_access(
                 &request.cwd,
                 &model,
@@ -9363,6 +9457,11 @@ impl ChatManager {
                 access,
             )
             .await;
+        if takeover {
+            if let Some(notice) = super::subagent_takeover::apply_compatible(&mut options) {
+                root_notices.push(notice);
+            }
+        }
         let mut client = InteractiveClient::new(options).map_err(|e| {
             super::provider::errors::sdk_open_error("Failed to create InteractiveClient", e)
         })?;
@@ -9697,86 +9796,91 @@ impl ChatManager {
             let _ = events_tx.send(relayed);
         }
 
-        // Persist the initial user_message event
-        let user_event = ChatEventRecord {
-            id: Uuid::new_v4(),
-            session_id,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: "user_message".to_string(),
-            data: serde_json::to_string(&ChatEvent::UserMessage {
+        // An empty opening stays idle on BOTH engines: the caller may first
+        // open a read-only reviewer, then admit its task under a live execution
+        // lifetime/deadline. Never manufacture an empty user turn in between.
+        if !request.message.is_empty() {
+            // Persist the initial user_message event
+            let user_event = ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: "user_message".to_string(),
+                data: serde_json::to_string(&ChatEvent::UserMessage {
+                    content: request.message.clone(),
+                })
+                .unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self
+                .graph
+                .store_chat_events(session_id, vec![user_event])
+                .await;
+
+            // Emit user_message on local broadcast + NATS (so all clients see it)
+            let user_msg_event = ChatEvent::UserMessage {
                 content: request.message.clone(),
-            })
-            .unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self
-            .graph
-            .store_chat_events(session_id, vec![user_event])
-            .await;
+            };
+            let _ = events_tx.send(user_msg_event.clone());
+            if let Some(ref nats) = self.nats {
+                nats.publish_chat_event(&session_id.to_string(), user_msg_event);
+            }
+            self.notify_attention(&session_id.to_string(), AttentionReason::UserMessage);
 
-        // Emit user_message on local broadcast + NATS (so all clients see it)
-        let user_msg_event = ChatEvent::UserMessage {
-            content: request.message.clone(),
-        };
-        let _ = events_tx.send(user_msg_event.clone());
-        if let Some(ref nats) = self.nats {
-            nats.publish_chat_event(&session_id.to_string(), user_msg_event);
-        }
-        self.notify_attention(&session_id.to_string(), AttentionReason::UserMessage);
+            // The title and preview were set on the node at creation (`session_record`).
 
-        // The title and preview were set on the node at creation (`session_record`).
+            // Send the initial message and start streaming in a background task
+            let session_id_str = session_id.to_string();
+            let graph = self.graph.clone();
+            let active_sessions = self.active_sessions.clone();
+            let message = super::relay::prefixed(relay.and_then(|r| r.text()), &request.message);
+            let events_tx_clone = events_tx.clone();
+            let injector = self.context_injector.clone();
+            let event_emitter = self.event_emitter.clone();
+            let nats = self.nats.clone();
+            let retry_config = self.config.retry.clone();
+            let enrichment_pipeline = self.enrichment_pipeline.clone();
+            let search = self.search.clone();
+            let documents = self.document_store.clone();
+            let cognitive_routing = self.cognitive_routing.clone();
 
-        // Send the initial message and start streaming in a background task
-        let session_id_str = session_id.to_string();
-        let graph = self.graph.clone();
-        let active_sessions = self.active_sessions.clone();
-        let message = super::relay::prefixed(relay.and_then(|r| r.text()), &request.message);
-        let events_tx_clone = events_tx.clone();
-        let injector = self.context_injector.clone();
-        let event_emitter = self.event_emitter.clone();
-        let nats = self.nats.clone();
-        let retry_config = self.config.retry.clone();
-        let enrichment_pipeline = self.enrichment_pipeline.clone();
-        let search = self.search.clone();
-        let documents = self.document_store.clone();
-        let cognitive_routing = self.cognitive_routing.clone();
-
-        let session_id_for_turn = session_id_str.clone();
-        let turn_task = tokio::spawn(async move {
-            Self::stream_response(
-                client,
-                events_tx_clone,
-                message,
-                session_id_str.clone(),
-                graph,
-                active_sessions,
-                interrupt_flag,
-                memory_manager,
-                injector,
-                next_seq,
-                pending_messages,
-                is_streaming,
-                streaming_text,
-                streaming_events,
-                event_emitter,
-                nats,
-                sdk_control_rx,
-                auto_continue,
-                retry_config,
-                enrichment_pipeline,
-                search,
-                documents,
-                cognitive_routing,
-                Uuid::new_v4(),
+            let session_id_for_turn = session_id_str.clone();
+            let turn_task = tokio::spawn(async move {
+                Self::stream_response(
+                    client,
+                    events_tx_clone,
+                    message,
+                    session_id_str.clone(),
+                    graph,
+                    active_sessions,
+                    interrupt_flag,
+                    memory_manager,
+                    injector,
+                    next_seq,
+                    pending_messages,
+                    is_streaming,
+                    streaming_text,
+                    streaming_events,
+                    event_emitter,
+                    nats,
+                    sdk_control_rx,
+                    auto_continue,
+                    retry_config,
+                    enrichment_pipeline,
+                    search,
+                    documents,
+                    cognitive_routing,
+                    Uuid::new_v4(),
+                )
+                .await;
+            });
+            Self::track_stream_task(
+                &self.active_sessions,
+                &session_id_for_turn,
+                turn_task.abort_handle(),
             )
             .await;
-        });
-        Self::track_stream_task(
-            &self.active_sessions,
-            &session_id_for_turn,
-            turn_task.abort_handle(),
-        )
-        .await;
+        }
 
         Ok(CreateSessionResponse {
             session_id: session_id.to_string(),
@@ -10630,7 +10734,10 @@ impl ChatManager {
         // what interrupt() will cancel (fixes Gaps 1, 2, 4, 7, 10).
         let (interrupt_token, result_cursor) = {
             let mut sessions = active_sessions.write().await;
-            if let Some(session) = sessions.get_mut(&session_id) {
+            if let Some(session) = sessions
+                .get_mut(&session_id)
+                .filter(|session| Arc::ptr_eq(&session.client, &client))
+            {
                 let token = CancellationToken::new();
                 session.interrupt_token = token.clone();
                 session.interrupt_flag.store(false, Ordering::SeqCst);
@@ -12494,15 +12601,20 @@ impl ChatManager {
             .get(session_id)
             .ok_or_else(|| anyhow!("Session {} not found or inactive", session_id))?;
 
+        // Take the SAME lock as `finalize_streaming_status` before reading the flag:
+        // either the current turn will drain this hint, or it has already ended and
+        // the idle path below must start a turn. Reading before the lock can queue
+        // a hint behind a turn that finished while we waited, with nobody to drain it.
+        let mut queue = session.pending_messages.lock().await;
         if session.is_streaming.load(Ordering::SeqCst) {
             // Queue the message WITHOUT interrupt — the drain loop will pick it up
             // after the current stream turn ends naturally.
             info!("Injecting hint into session {} (no interrupt)", session_id);
-            let mut queue = session.pending_messages.lock().await;
             queue.push_back(PendingMessage::system_hint(message.to_string()));
             Ok(())
         } else {
             // Not streaming — just send normally (will start a new stream)
+            drop(queue);
             drop(sessions); // Release read lock before calling send_message
             self.send_message(session_id, message).await
         }
@@ -12524,6 +12636,140 @@ impl ChatManager {
             return Ok(());
         }
         self.inject_hint(session_id, content).await
+    }
+
+    /// A completion belongs to one execution, never to a later resume of its id.
+    /// No inactive session is reopened. A close also cancels preparation of an
+    /// idle legacy turn; the sub-agent's separate close task still owns its slot.
+    pub(crate) async fn wake_with_notification_in_lifetime(
+        &self,
+        session_id: &str,
+        content: &str,
+        lifetime: &CancellationToken,
+    ) -> Result<()> {
+        if lifetime.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(handle) = self.agent_runtime.get(session_id).await {
+            // Check AFTER the async lookup, then use this exact handle. In
+            // particular, never look up the id again when starting the turn.
+            if lifetime.is_cancelled() || handle.closed.is_cancelled() {
+                return Ok(());
+            }
+            return tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => Ok(()),
+                sent = handle.wake_with_background(content) => sent.map(|_| ()),
+            };
+        }
+
+        let sessions = self.active_sessions.read().await;
+        let Some(session) = sessions.get(session_id) else {
+            return Ok(());
+        };
+        let mut queue = session.pending_messages.lock().await;
+        // close removes/cancels under active_sessions' write lock. Holding its
+        // read lock AND the drain's queue lock makes admission generation-bound.
+        if lifetime.is_cancelled() || session.nats_cancel.is_cancelled() {
+            return Ok(());
+        }
+        if session.is_streaming.load(Ordering::SeqCst) {
+            queue.push_back(PendingMessage::system_hint(content.to_owned()));
+            return Ok(());
+        }
+        session.is_streaming.store(true, Ordering::SeqCst);
+        let client = session.client.clone();
+        let stream_task = session.stream_task.clone();
+        let events_tx = session.events_tx.clone();
+        let interrupt_flag = session.interrupt_flag.clone();
+        let memory_manager = session.memory_manager.clone();
+        let next_seq = session.next_seq.clone();
+        let pending_messages = session.pending_messages.clone();
+        let is_streaming = session.is_streaming.clone();
+        let streaming_text = session.streaming_text.clone();
+        let streaming_events = session.streaming_events.clone();
+        let sdk_control_rx = session.sdk_control_rx.clone();
+        let auto_continue = session.auto_continue.clone();
+
+        // Record this as a hint, not as a new human message. Use the captured
+        // sequence/channel too: emit_on_session would look up a replacement id.
+        let hint = ChatEvent::SystemHint {
+            content: content.to_owned(),
+        };
+        if let Ok(uuid) = Uuid::parse_str(session_id) {
+            let record = ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: hint.event_type().to_owned(),
+                data: serde_json::to_string(&hint).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let graph = self.graph.clone();
+            super::post_stream::spawn_write(
+                session_id.to_owned(),
+                "subagent_notification",
+                async move { graph.store_chat_events(uuid, vec![record]).await },
+            );
+        }
+        let _ = events_tx.send(hint.clone());
+        if let Some(nats) = &self.nats {
+            nats.publish_chat_event(session_id, hint);
+        }
+        drop(queue);
+        drop(sessions);
+
+        let session_id = session_id.to_owned();
+        let prompt = content.to_owned();
+        let lifetime = lifetime.clone();
+        let graph = self.graph.clone();
+        let active_sessions = self.active_sessions.clone();
+        let context_injector = self.context_injector.clone();
+        let retry_config = self.config.retry.clone();
+        let enrichment_pipeline = self.enrichment_pipeline.clone();
+        let search = self.search.clone();
+        let documents = self.document_store.clone();
+        let cognitive_routing = self.cognitive_routing.clone();
+        let event_emitter = self.event_emitter.clone();
+        let nats = self.nats.clone();
+        let turn = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => {},
+                _ = ChatManager::stream_response(
+                    client,
+                    events_tx,
+                    prompt,
+                    session_id,
+                    graph,
+                    active_sessions,
+                    interrupt_flag,
+                    memory_manager,
+                    context_injector,
+                    next_seq,
+                    pending_messages,
+                    is_streaming,
+                    streaming_text,
+                    streaming_events,
+                    event_emitter,
+                    nats,
+                    sdk_control_rx,
+                    auto_continue,
+                    retry_config,
+                    enrichment_pipeline,
+                    search,
+                    documents,
+                    cognitive_routing,
+                    Uuid::new_v4(),
+                ) => {},
+            }
+        });
+        // Stop/watchdog owns the task of this captured execution, never a
+        // replacement looked up by the same id after the spawn.
+        *stream_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(turn.abort_handle());
+        Ok(())
     }
 
     /// Relay a team message from `from_session_id` into `to_session_id`.
@@ -13764,6 +14010,25 @@ impl ChatManager {
         claims: Option<crate::auth::jwt::Claims>,
         moved_by: &str,
     ) -> Result<super::types::SwitchProviderResponse> {
+        self.relay_conversation_shown(
+            session_id, provider, model, message, claims, moved_by, false,
+        )
+        .await
+    }
+
+    /// [`Self::relay_conversation`]; `already_shown`: `message` is in the thread already (the
+    /// send that carried it failed), so it is relayed without being recorded again.
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_conversation_shown(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        message: &str,
+        claims: Option<crate::auth::jwt::Claims>,
+        moved_by: &str,
+        already_shown: bool,
+    ) -> Result<super::types::SwitchProviderResponse> {
         use super::relay;
         use super::types::SwitchProviderError;
 
@@ -13784,7 +14049,11 @@ impl ChatManager {
             .provider_id
             .clone()
             .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_string());
-        if current == provider {
+        // Asked by a person, a move to the provider already in use is refused. The router
+        // may move to a SIBLING model of it: a 402 holds one model, not its provider.
+        let to_sibling =
+            moved_by == relay::MOVED_BY_AUTO && model.is_some_and(|target| target != node.model);
+        if current == provider && !to_sibling {
             return Err(anyhow::Error::new(SwitchProviderError::SameProvider(
                 current,
             )));
@@ -13810,11 +14079,20 @@ impl ChatManager {
         self.settle_cut_turn(session_id).await;
 
         // The conversation so far, from what was stored.
-        let records = self.graph.get_chat_events(previous, 0, 5_000).await?;
-        let events: Vec<ChatEvent> = records
+        let records = self.recent_chat_events(previous).await?;
+        let mut events: Vec<ChatEvent> = records
             .iter()
             .filter_map(|record| serde_json::from_str(&record.data).ok())
             .collect();
+        // The message the failed send had stored is left out of the relayed history: the
+        // model reads it once, after the relay.
+        if already_shown {
+            if let Some(at) = events.iter().rposition(
+                |event| matches!(event, ChatEvent::UserMessage { content } if content == message),
+            ) {
+                events.truncate(at);
+            }
+        }
         // A relay may use 40 % of the target's window when it is known.
         let window = match self.provider_for(provider).await {
             Ok(target) => target
@@ -13837,6 +14115,7 @@ impl ChatManager {
             conversation_id: node.conversation_id.clone(),
             segments: None,
             next_turn: 0,
+            message_already_shown: already_shown,
         };
         // Carry the live router's segmenter state (segments + boundaries) and its segmenter
         // turn counter, BEFORE teardown destroys the live router: the reopened router resumes
@@ -14801,13 +15080,34 @@ impl ChatManager {
                 session_node.capabilities.as_deref(),
             )
             .await;
+        // A resume keeps the access the session was opened with and can only narrow it.
+        let access = super::provider::policy::SessionAccess::for_resume(session_node.access, None);
+        // AUTO-SUB: the same takeover decision as at creation (`subagent_takeover`), from the
+        // conversation as stored — a resume, a restart recovery and a relay to Claude Code
+        // alike. A model pinned by hand since the opening counts as a pin.
+        let takeover = super::subagent_takeover::root_may_take_over(
+            session_node
+                .spawned_by
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            is_runner_spawned(session_node.spawned_by.as_deref()),
+        ) && self
+            .claude_code_takes_over(
+                &super::subagent_takeover::TakeoverFacts::of_node(
+                    session_node,
+                    self.model_is_pinned(session_id).await,
+                ),
+                access,
+            )
+            .await;
         // Build options - with resume flag only if we have a cli_session_id
         let (system_prompt, _included_note_ids) = self
             .build_system_prompt_anchored_for(
                 &super::composer::PromptAudience::of(
                     session_node.spawned_by.as_deref(),
                     session_node.provider_id.as_deref().unwrap_or(""),
-                ),
+                )
+                .with_subagent_takeover(takeover),
                 session_node.execution_place,
                 &session_node.cwd,
                 session_node.project_slug.as_deref(),
@@ -14835,8 +15135,6 @@ impl ChatManager {
             session_node.permission_mode.clone(),
         );
 
-        // A resume keeps the access the session was opened with and can only narrow it.
-        let access = super::provider::policy::SessionAccess::for_resume(session_node.access, None);
         let resume_add_dirs = session_node.add_dirs.clone().unwrap_or_default();
 
         // A move re-seeds the router (the quiet close of the switch removed it): a router
@@ -14895,8 +15193,9 @@ impl ChatManager {
         // not alive after its handshake, fall back to a fresh CLI for the SAME
         // PO session instead of handing back a dead one.
         let mut resume_with = cli_session_id;
+        let mut subagent_notice = None;
         let client = loop {
-            let options = self
+            let mut options = self
                 .build_options_with_access(
                     &session_node.cwd,
                     &session_node.model,
@@ -14910,6 +15209,17 @@ impl ChatManager {
                     access,
                 )
                 .await;
+            if takeover {
+                if let Some(notice) = super::subagent_takeover::apply_compatible(&mut options) {
+                    // This is a compatibility notice, never permission to replay or reopen
+                    // work on a session that a person closed.
+                    warn!(
+                        session_id,
+                        notice, "native sub-agent tool retained on resume"
+                    );
+                    subagent_notice = Some(notice);
+                }
+            }
 
             let mut candidate = InteractiveClient::new(options).map_err(|e| {
                 super::provider::errors::sdk_open_error(
@@ -15185,6 +15495,11 @@ impl ChatManager {
         };
         self.notify_attention(session_id, AttentionReason::SessionActive);
 
+        if let Some(content) = subagent_notice {
+            self.emit_session_event(Some(session_id), ChatEvent::SystemHint { content })
+                .await;
+        }
+
         // Spawn NATS interrupt listener for cross-instance interrupt support
         self.spawn_nats_interrupt_listener(
             session_id,
@@ -15262,32 +15577,36 @@ impl ChatManager {
             },
         );
 
-        // The inbound event: a person's message, or a peer's (typed, with its sender).
-        let (inbound, inbound_type) = inbound_event(message, team);
-        let user_event = ChatEventRecord {
-            id: turn_id,
-            session_id: uuid,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: inbound_type.to_string(),
-            data: serde_json::to_string(&inbound).unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
-        if team.is_none() {
-            // The message that resumes the session is a user message: it counts
-            // (`session_record`), as on the agent engine.
-            if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
-                warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+        // A relayed retry of a message the thread already shows is neither stored nor
+        // shown again.
+        if !relay.is_some_and(|r| r.message_already_shown) {
+            // The inbound event: a person's message, or a peer's (typed, with its sender).
+            let (inbound, inbound_type) = inbound_event(message, team);
+            let user_event = ChatEventRecord {
+                id: turn_id,
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: inbound_type.to_string(),
+                data: serde_json::to_string(&inbound).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
+            if team.is_none() {
+                // The message that resumes the session is a user message: it counts
+                // (`session_record`), as on the agent engine.
+                if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
+                    warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+                }
             }
-        }
 
-        // Emit the inbound event on local broadcast + NATS
-        let _ = events_tx.send(inbound.clone());
-        if let Some(ref nats) = self.nats {
-            nats.publish_chat_event(session_id, inbound);
-        }
-        if team.is_none() {
-            self.notify_attention(session_id, AttentionReason::UserMessage);
+            // Emit the inbound event on local broadcast + NATS
+            let _ = events_tx.send(inbound.clone());
+            if let Some(ref nats) = self.nats {
+                nats.publish_chat_event(session_id, inbound);
+            }
+            if team.is_none() {
+                self.notify_attention(session_id, AttentionReason::UserMessage);
+            }
         }
 
         // Stream in background
@@ -19554,6 +19873,42 @@ impl ChatManager {
             }
             spec.hooks = Some(Arc::new(gate_hooks));
         }
+        if kind == nexus_claude::agent::ProviderKind::Codex
+            && access == super::provider::policy::SessionAccess::ReadOnly
+        {
+            super::subagent_takeover::codex_setting(&mut spec, "read_only")?;
+            // Codex's native collaboration dispatch does not consult the host's
+            // ToolPattern::Agent deny. A read-only reviewer must not delegate via
+            // that side door either. Older CLIs fail closed on this typed control.
+            super::subagent_takeover::codex_setting(&mut spec, "disable_native_subagents")?;
+        }
+        if remote_cwd.is_none()
+            && matches!(
+                kind,
+                nexus_claude::agent::ProviderKind::ClaudeCode
+                    | nexus_claude::agent::ProviderKind::Codex
+            )
+        {
+            if let Ok(uuid) = Uuid::parse_str(session_id) {
+                if let Ok(Some(node)) = self.graph.get_chat_session(uuid).await {
+                    if super::subagent_takeover::root_may_take_over(
+                        node.spawned_by.as_deref().is_some_and(|s| !s.is_empty()),
+                        runner,
+                    ) && self
+                        .claude_code_takes_over(
+                            &super::subagent_takeover::TakeoverFacts::of_node(
+                                &node,
+                                self.model_is_pinned(session_id).await,
+                            ),
+                            access,
+                        )
+                        .await
+                    {
+                        super::subagent_takeover::apply_agent(&mut spec, kind)?;
+                    }
+                }
+            }
+        }
         Ok(spec)
     }
 
@@ -19770,6 +20125,7 @@ impl ChatManager {
         let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
             spec.extension("host_context_diagnostics"),
         );
+        let subagent_notice = super::subagent_takeover::agent_fallback_notice(&spec);
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         // Bounded below the HTTP request timeout: a provider that does not open in
         // time is a typed `timeout` the person can read, not a bare 408.
@@ -19841,6 +20197,10 @@ impl ChatManager {
         // Live: the token and the router are the session's now (a refusal above left
         // `cleanup` armed, which undoes them).
         cleanup.disarm();
+        if let Some(content) = subagent_notice {
+            self.emit_session_event(Some(&sid), ChatEvent::SystemHint { content })
+                .await;
+        }
         // The session is open: the lists learn it now — a sub-agent opened by an `Agent`
         // call included (it never goes through an HTTP handler) — and BEFORE its first
         // turn starts, so `created` precedes that session's first CRUD `updated` (a turn
@@ -20782,6 +21142,7 @@ impl ChatManager {
                 conversation_id: node.conversation_id.clone(),
                 segments: None,
                 next_turn: 0,
+                message_already_shown: false,
             })
         } else {
             None
@@ -20824,6 +21185,7 @@ impl ChatManager {
         let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
             spec.extension("host_context_diagnostics"),
         );
+        let subagent_notice = super::subagent_takeover::agent_fallback_notice(&spec);
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         let opened = open_dropping_refused_mcp(provider.kind(), spec, |spec| {
             let provider = Arc::clone(&provider);
@@ -20906,6 +21268,9 @@ impl ChatManager {
             .get(&sid)
             .await
             .ok_or_else(|| anyhow!("Session {sid} vanished while resuming"))?;
+        if let Some(content) = subagent_notice {
+            handle.emit(ChatEvent::SystemHint { content }).await;
+        }
         // A resumed session is interactive: on unless the operator's kill switch is off,
         // capped (as on Claude Code; the flag an older version persisted is not read).
         let (on, max) = super::post_stream::session_auto_continue(false, self.config.auto_continue);
@@ -20913,9 +21278,12 @@ impl ChatManager {
         if let Some(relay) = relay {
             // The stored thread keeps showing `message` alone; the model sees the relay in
             // front of it (never stored).
-            handle
-                .send_message_relayed(message, &super::relay::prefixed(relay.text(), message))
-                .await
+            let sent = super::relay::prefixed(relay.text(), message);
+            if relay.message_already_shown {
+                handle.send_message_again(message, &sent).await
+            } else {
+                handle.send_message_relayed(message, &sent).await
+            }
         } else if let Some(lost) = fallback_relay.as_ref() {
             // The lost-transcript repair: the same as a switch — the thread shows `message`
             // alone, the model reads the rebuilt history in front of it (never stored).
@@ -22033,6 +22401,11 @@ impl ChatManager {
             // A message may have landed since the second read: only an idle session with an
             // empty queue is closed, or its new turn would be interrupted.
             if !self.is_idle_for_release(&sid).await {
+                continue;
+            }
+            // Keep the parent through the bounded producer/reviewer handoff too: no
+            // child may be visible during that gap. Explicit close/Stop stays independent.
+            if self.has_subagent_work(&sid) {
                 continue;
             }
             // A delegated child or an open sub-agent mirror still running: the parent is
@@ -23462,6 +23835,7 @@ mod tests {
             max_turns: 10,
             permission: crate::chat::config::PermissionConfig::default(),
             auto_continue: false,
+            auto_review: Default::default(),
             retry: crate::chat::config::RetryConfig::default(),
             process_path: None,
             claude_cli_path: None,
@@ -32020,6 +32394,7 @@ mod tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         };
         let mut req = agent_request("hello");
         req.cwd = "/Users/someone/work/proj".into();
@@ -35289,6 +35664,60 @@ mod tests {
         assert!(
             !routing.out_of_credit("a"),
             "an outage is not an exhausted account"
+        );
+    }
+
+    /// A `primary` conversation is never substituted, even when a pool is stored on it: the
+    /// guard comes before the pool, so no pool moves a strict conversation. The same pool on a
+    /// mixed conversation does offer a fallback (the control).
+    #[tokio::test]
+    async fn a_primary_conversation_is_never_moved_even_with_a_pool() {
+        use crate::chat::provider::cognitive::decider::CognitiveRouting;
+        use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+        let state = mock_app_state();
+        let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+            .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+        let pool = serde_json::to_string(&vec![
+            crate::chat::types::RoutingPoolEntry {
+                provider: "a".into(),
+                model: "m1".into(),
+            },
+            crate::chat::types::RoutingPoolEntry {
+                provider: "b".into(),
+                model: "m2".into(),
+            },
+        ])
+        .unwrap();
+        let mut strict = test_chat_session(None);
+        strict.provider_id = Some("a".into());
+        strict.routing_mode = Some("primary".into());
+        strict.routing_pool = Some(pool.clone());
+        graph.create_chat_session(&strict).await.unwrap();
+        assert!(
+            manager
+                .next_fallback_pick(&strict.id.to_string(), "a", None)
+                .await
+                .is_none(),
+            "a strict conversation is never substituted, whatever pool it carries"
+        );
+
+        // A pooled conversation stored `routed_by: request` named its pilot, not an
+        // imposed provider: it still falls back.
+        let mut mixed = test_chat_session(None);
+        mixed.provider_id = Some("a".into());
+        mixed.routed_by = Some("request".into());
+        mixed.routing_mode = Some("mixed".into());
+        mixed.routing_pool = Some(pool);
+        graph.create_chat_session(&mixed).await.unwrap();
+        assert_eq!(
+            manager
+                .next_fallback_pick(&mixed.id.to_string(), "a", None)
+                .await
+                .map(|pick| pick.provider_id),
+            Some("b".to_string()),
+            "the control: a mixed conversation with the same pool does fall back"
         );
     }
 
@@ -44354,6 +44783,39 @@ mod auto_open_bounds_tests {
     }
 
     #[test]
+    fn a_held_sibling_sends_the_fallback_to_another_provider_first() {
+        let pool = [("a", "m1"), ("a", "m2"), ("a", "m3"), ("b", "n")];
+        let held = |provider: &str, model: &str| !(provider == "a" && model == "m1");
+        assert_eq!(
+            order_fallbacks(pool, "a", Some("m2"), held),
+            Some(("b".into(), "n".into())),
+            "m1 is already held: m3 comes after the other provider"
+        );
+        assert_eq!(
+            order_fallbacks([("a", "m1"), ("a", "m3")], "a", Some("m2"), held),
+            Some(("a".into(), "m3".into())),
+            "with nobody else, the free sibling still serves"
+        );
+    }
+
+    #[test]
+    fn the_project_pool_only_offers_usable_candidates() {
+        use crate::chat::provider::cognitive::candidates::ModelFacts;
+        let mut caps = nexus_claude::agent::Capabilities::default();
+        caps.tools = true;
+        let facts = |healthy, allowed| {
+            ModelFacts::from_capabilities("a", "m", &caps, None, healthy, allowed)
+        };
+        assert!(fallback_worthy(&facts(Some(true), true)));
+        assert!(fallback_worthy(&facts(None, true)), "not measured stays in");
+        assert!(!fallback_worthy(&facts(Some(false), true)), "unhealthy");
+        assert!(!fallback_worthy(&facts(Some(true), false)), "not consented");
+        let mut unprobed = facts(Some(true), true);
+        unprobed.supports_tools = false;
+        assert!(fallback_worthy(&unprobed), "not probed yet stays in");
+    }
+
+    #[test]
     fn a_non_402_failure_leaves_the_whole_provider_out_as_before() {
         let pool = [("claude-code", "claude-opus-5-5"), ("codex", "gpt-6.1-sol")];
         assert_eq!(
@@ -46355,6 +46817,7 @@ mod owner_not_silent_tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         }
     }
 
@@ -46718,3 +47181,15 @@ mod host_auth_diagnostic_tests;
 #[cfg(test)]
 #[path = "image_diagnostic_tests.rs"]
 mod image_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "subagent_takeover_delivery_tests.rs"]
+mod subagent_takeover_delivery_tests;
+
+#[cfg(test)]
+#[path = "subagent_takeover_agent_tests.rs"]
+mod subagent_takeover_agent_tests;
+
+#[cfg(all(test, unix))]
+#[path = "subagent_legacy_empty_tests.rs"]
+mod subagent_legacy_empty_tests;

@@ -188,11 +188,11 @@ async-trait = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Chat / Claude Code SDK
-nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "a5df2d1140f9e2583c5e2300e8bbd0d6b35b3a15", features = ["memory", "auto-download", "provider-native", "provider-codex", "provider-acp"] }
+nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346", features = ["memory", "auto-download", "provider-native", "provider-codex", "provider-acp"] }
 # The path resolver of nexus-tools (`files::Scope`), so that the backend confines a session that
 # left trust exactly as the server would (decision fce98b8a; the same resolver, not a second one
 # that could drift: P11b point 8). Same pin as nexus-claude.
-nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "a5df2d1140f9e2583c5e2300e8bbd0d6b35b3a15" }
+nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346" }
 tokio-stream = { workspace = true }
 
 # Auth
@@ -341,11 +341,11 @@ wiremock = "0.6.5"
 proptest = "1"
 # The scripted provider of nexus (a harness that calls the session hooks), for the tests of
 # per-turn model routing. Same pin as the dependency above.
-nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "a5df2d1140f9e2583c5e2300e8bbd0d6b35b3a15", features = ["testkit"] }
+nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346", features = ["testkit"] }
 # The REAL verifier of the signed profile token of nexus-tools (B40): the tests check that the
 # token the backend signs is the one the server accepts, and that a tool outside it never runs.
 # Same pin as above (which contains nexus-tools, #68); adds the test tools.
-nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "a5df2d1140f9e2583c5e2300e8bbd0d6b35b3a15", features = ["test-tools"] }
+nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346", features = ["test-tools"] }
 
 [[bin]]
 name = "orchestrator"

@@ -18,6 +18,8 @@
 %%   src/auth/middleware.rs — is_human_only_mutation (la garde du middleware : préfixes + /api/projects/{slug}/llm-* et /routing)
 %%   src/api/provider_handlers.rs (surface agent) — instance_list/get/create/update/delete/test/status/models/scan_host_key,
 %%                                   agent_grants, Surface, AgentGrant, require_known_caller ; src/auth/tool_profile.rs — /api/agent/providers fermé
+%%   AUTO-CODEX (etape 805757ca) — instance_view expose context_window dans les reponses get/update/list des deux surfaces ;
+%%                                   ajout SOURCE seulement : tests ecrits, qualification backend en cours, en-tete verified global inchange.
 %%   src/api/network_tools_handlers.rs — outils réseau d'une session native (P6) : consentement par origine, navigateur, moteurs de recherche ; écrit les documents que nexus_tools::GraphConsents lit (po-chat-provider)
 %%   src/api/vault_handlers.rs — init/unlock (la phrase de passe dans le corps, rend unlock_proof), require_proof (en-tête x-vault-proof), put_secret, create_grant
 %%                                   (fichier sans propriétaire : montré ici pour la chaîne clé → coffre → instance, V1)
@@ -52,6 +54,9 @@ flowchart TD
         HOSTKEY["✅ POST /providers/ssh-host-key {host, ssh_port?} : ssh-keyscan (arguments explicites, `--` avant l'hôte, jamais un shell), hôte validé par la même charset que le transport, 10 s au total, sortie plafonnée à 64 Ko, kill_on_drop ; renvoie la première clé valide et son empreinte pour qu'une PERSONNE la confirme (TOFU rendu explicite, rien n'est stocké) ; humain seulement, porte A32<br/>test : the_host_key_route_refuses_hostile_hosts_before_any_process_starts, the_first_valid_key_line_is_parsed_and_noise_is_skipped, a_scan_that_hangs_is_cut_at_the_deadline, a_scan_that_never_stops_writing_is_capped"]
         STATUS["✅ GET /providers/{id}/status : santé mesurée<br/>test : a_saved_instances_status_is_its_real_health_not_unknown"]
         PATCH["✅ PUT|PATCH /providers/{id} : l'id ne change jamais ; changer l'origine OU la référence d'identifiant invalide les consentements (consents_invalidated)<br/>test : consent_is_bound_to_the_origin_and_stops_holding_when_it_changes"]
+        CWVIEW["🟠 SOURCE AUTO-CODEX, étape 805757ca : instance_view rend context_window = nombre déclaré ou null (inconnu), même vue pour get/update/list, routes humaines et agent. Le format compact MCP omet null, jamais le nombre. PATCH : absent conserve, null retire, nombre validé stocke ; ne concède aucun consentement, auto_consent reste inchangé. L'ancienne vue omettait même Some : un get sans champ ne prouvait donc pas l'absence en stockage.<br/>Tests ajoutés : the_instance_view_exposes_the_declared_window_and_explicit_unknown ; a_codex_window_roundtrips_through_agent_update_store_get_and_list (router/store en mémoire + capacités SDK statiques). Proxy MCP nombre/null/absent : témoin dans handlers.rs, déjà correctement forwardé. Résultats backend à qualifier, sans modifier la preuve globale historique."]
+        PATCH -. métadonnée relue .-> CWVIEW
+        GETI -. même vue .-> CWVIEW
     end
 
     subgraph quotaroutes["Quota d'un compte (QUOTA) — quota_handlers.rs"]

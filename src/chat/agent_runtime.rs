@@ -899,6 +899,8 @@ pub struct AgentSessionHandle {
     pub streaming_text: Mutex<String>,
     /// Structured events of the turn in progress (mid-stream joins).
     pub streaming_events: Mutex<Vec<ChatEvent>>,
+    /// Set for one turn: its message is already in the thread (a relayed retry of a failed send).
+    shown_already: AtomicBool,
     /// Which turn the session is on, moved as a turn starts: a watchdog armed for
     /// the previous turn (a Stop asked of it, or its tail) stands down instead of
     /// ending the new one.
@@ -1771,6 +1773,16 @@ impl AgentSessionHandle {
     /// relayed history (B-SW) goes in front of the user's message without becoming
     /// part of it.
     pub async fn send_message_relayed(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
+        self.send_relayed(shown, sent, false).await
+    }
+
+    /// [`Self::send_message_relayed`] for a message the thread already shows (the send that
+    /// carried it failed): it reaches the model without being stored or shown again.
+    pub async fn send_message_again(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
+        self.send_relayed(shown, sent, true).await
+    }
+
+    async fn send_relayed(self: &Arc<Self>, shown: &str, sent: &str, again: bool) -> Result<()> {
         // `/compact` the host runs itself (ISO3). Not behind a relayed history: the relay
         // must reach the model, so that message stays a turn.
         let compaction = if shown == sent {
@@ -1805,6 +1817,7 @@ impl AgentSessionHandle {
                 return Ok(());
             }
             self.is_streaming.store(true, Ordering::SeqCst);
+            self.shown_already.store(again, Ordering::SeqCst);
         }
         self.start(PendingMessageKind::User, shown, sent).await
     }
@@ -1961,14 +1974,22 @@ impl AgentSessionHandle {
     /// run's own loop reads it when this turn ends (lowest priority in `chat::drain`).
     /// Returns whether a turn was started (the session was idle).
     pub async fn wake_with_background(self: &Arc<Self>, content: &str) -> Result<bool> {
-        {
+        let started = {
             let mut queue = self.pending.lock().await;
-            if self.is_streaming.load(Ordering::SeqCst) {
-                queue.push_back(PendingMessage::background_output(content.to_string()));
+            if self.closed.is_cancelled() {
                 return Ok(false);
             }
-            self.is_streaming.store(true, Ordering::SeqCst);
-        }
+            if self.is_streaming.load(Ordering::SeqCst) {
+                queue.push_back(PendingMessage::background_output(content.to_string()));
+                false
+            } else {
+                self.is_streaming.store(true, Ordering::SeqCst);
+                true
+            }
+        };
+        // Both admission paths publish exactly once. Never await services or
+        // persistence under pending: observers may need that same queue lock.
+        // Draining BackgroundOutput sends it without publishing it a second time.
         self.emit(ChatEvent::BackgroundOutput {
             source: "background_task".to_string(),
             content: content.to_string(),
@@ -1977,9 +1998,11 @@ impl AgentSessionHandle {
             tool: None,
         })
         .await;
-        self.start(PendingMessageKind::BackgroundOutput, content, content)
-            .await?;
-        Ok(true)
+        if started {
+            self.start(PendingMessageKind::BackgroundOutput, content, content)
+                .await?;
+        }
+        Ok(started)
     }
 
     /// How many messages wait for the running turn to end.
@@ -2133,6 +2156,7 @@ impl AgentSessionHandle {
             crate::chat::residence::global().begin_turn(uuid);
         }
         let from_user = kind == PendingMessageKind::User;
+        let again = from_user && self.shown_already.swap(false, Ordering::SeqCst);
         match kind {
             PendingMessageKind::SystemHint => {
                 self.emit(ChatEvent::SystemHint {
@@ -2143,11 +2167,13 @@ impl AgentSessionHandle {
             // A background output was already shown when it arrived.
             PendingMessageKind::BackgroundOutput => {}
             PendingMessageKind::User => {
-                self.emit(ChatEvent::UserMessage {
-                    content: shown.to_string(),
-                })
-                .await;
-                self.count_user_message().await;
+                if !again {
+                    self.emit(ChatEvent::UserMessage {
+                        content: shown.to_string(),
+                    })
+                    .await;
+                    self.count_user_message().await;
+                }
             }
             // TeamMessage: already persisted and broadcast by drain before
             // this method is called; no re-emit needed here. Does not count
@@ -2219,6 +2245,12 @@ impl AgentSessionHandle {
         // Keep this value even if the operation refuses an advertised positive.
         let image_evidence =
             (!images.is_empty()).then(|| ImageEvidence::from(self.session.capabilities()));
+        // A close while enrichment/admission awaited must not start a turn on
+        // an obsolete execution. The caller retains this exact provider handle.
+        if self.closed.is_cancelled() {
+            self.settle_admission(super::turn_admission::Ending::NeverSent);
+            return Ok(None);
+        }
         let sent_turn = self.session.send_turn(input.clone()).await;
         if sent_turn.is_err() {
             self.settle_admission(super::turn_admission::Ending::NeverSent);
@@ -4022,6 +4054,7 @@ impl AgentRuntime {
             registry: Arc::downgrade(&self.sessions),
             provider_dead: AtomicBool::new(false),
             stop_grace_ms: AtomicU64::new(INTERRUPT_GRACE_DEFAULT.as_millis() as u64),
+            shown_already: AtomicBool::new(false),
             turn_generation: AtomicU64::new(0),
             turn_task: std::sync::Mutex::new(None),
         });
@@ -4034,6 +4067,11 @@ impl AgentRuntime {
                     let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
                 });
                 return Err(refused);
+            }
+            // The old lifetime must end BEFORE a replacement is observable by
+            // id. Completion delivery checks that lifetime after its lookup.
+            if let Some(old) = sessions.get(session_id) {
+                old.closed.cancel();
             }
             self.live_events.attach(session_id, &handle.events_tx);
             sessions.insert(session_id.to_string(), Arc::clone(&handle))
@@ -4052,7 +4090,6 @@ impl AgentRuntime {
                 session_id,
                 "a live agent session was adopted again: the previous handle is closed"
             );
-            old.closed.cancel();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), old.session.close()).await;
             });
@@ -6820,8 +6857,10 @@ mod session_record_tests {
     /// queue and is played when that turn ends.
     #[tokio::test]
     async fn a_background_wake_waits_behind_a_running_turn() {
-        let (_, provider, handle) = rig("native").await;
+        let (graph, provider, handle) = rig("native").await;
         let deadline = Instant::now() + Duration::from_secs(5);
+        let wake = "<task-notification status=\"completed\">child answer</task-notification>";
+        let mut wire = handle.events_tx.subscribe();
         handle.send_message("carry on").await.unwrap();
         while provider.state.turns_started.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline, "the turn never started");
@@ -6829,10 +6868,7 @@ mod session_record_tests {
         }
 
         assert!(
-            !handle
-                .wake_with_background("[background] bg-8 completed.")
-                .await
-                .unwrap(),
+            !handle.wake_with_background(wake).await.unwrap(),
             "a running turn is not interrupted"
         );
         assert_eq!(
@@ -6851,6 +6887,26 @@ mod session_record_tests {
                 queue.back().map(|m| &m.kind)
             );
         }
+        let admitted: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok()).collect();
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|event| matches!(event,
+                ChatEvent::BackgroundOutput { content, .. } if content == wake))
+                .count(),
+            1,
+            "the busy admission is announced before the old turn ends: {admitted:?}"
+        );
+        let uuid = Uuid::parse_str(&handle.session_id).unwrap();
+        let stored = graph.get_chat_events(uuid, 0, 100).await.unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|event| event.event_type == "background_output")
+                .count(),
+            1,
+            "the busy report is durable at admission"
+        );
 
         provider.state.push(done(Some(0.0)));
         while provider.state.turns_started.lock().unwrap().len() < 2 {
@@ -6865,6 +6921,33 @@ mod session_record_tests {
             assert!(Instant::now() < deadline, "the run never ended");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(provider.state.turns_started.lock().unwrap()[1], wake);
+        let drained: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok()).collect();
+        assert!(
+            !drained.iter().any(|event| matches!(event,
+                ChatEvent::BackgroundOutput { content, .. } if content == wake)),
+            "draining the admitted report must not announce it twice: {drained:?}"
+        );
+        let stored = graph.get_chat_events(uuid, 0, 100).await.unwrap();
+        let events: Vec<ChatEvent> = stored
+            .iter()
+            .map(|record| serde_json::from_str(&record.data).unwrap())
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event,
+                ChatEvent::BackgroundOutput { content, .. } if content == wake))
+                .count(),
+            1,
+            "one durable report after admission and drain: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event,
+                ChatEvent::UserMessage { content } if content == wake)),
+            "a child notification is never human input"
+        );
+        assert_eq!(node(&graph, &handle).await.message_count, 2);
     }
 }
 
@@ -10469,3 +10552,7 @@ mod parity_diagnostics_tests {
         assert!(wire.contains("images_refused"));
     }
 }
+
+#[cfg(test)]
+#[path = "agent_adoption_lifetime_tests.rs"]
+mod agent_adoption_lifetime_tests;
