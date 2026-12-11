@@ -942,7 +942,7 @@ jobs:
       - name: Install Tauri CLI
         # Tauri CLI 2.13 includes the bundler fix that passes deep-link URIs
         # through the Linux desktop entry to the running application.
-        run: cargo install tauri-cli --version "=2.12.6"
+        run: cargo install tauri-cli --version "^2.13.0" --locked
 
       # x86_64-apple-darwin: provide ONNX Runtime for dynamic linking
       # (same rationale as build-backend — ort-sys has no prebuilt for macOS Intel)
@@ -1470,7 +1470,17 @@ jobs:
           cp -R "$STAGING/"* "$MOUNT_POINT/"
           # Set volume icon flag (makes Finder show .VolumeIcon.icns)
           SetFile -a C "$MOUNT_POINT" 2>/dev/null || true
-          hdiutil detach "$MOUNT_POINT"
+          # Runners sometimes still hold the volume (Spotlight, XProtect): retry, then force.
+          sync
+          for attempt in 1 2 3 4 5; do
+            hdiutil detach "$MOUNT_POINT" && break
+            if [[ $attempt == 5 ]]; then
+              hdiutil detach -force "$MOUNT_POINT"
+            else
+              echo "::warning::hdiutil detach attempt $attempt failed — retrying"
+              sleep $((attempt * 3))
+            fi
+          done
 
           # Cleanup staging before conversion (free disk space)
           rm -rf "$STAGING"
