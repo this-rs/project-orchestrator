@@ -5193,6 +5193,7 @@ impl ChatManager {
     /// Moves the conversation to `pick` (the next provider after a failure) and relays the message
     /// there. `cause` says why the failed provider is left (`out_of_credit`, `outage`,
     /// `terminal_failure`) and is named in the trace. `true` when the conversation moved.
+    #[allow(clippy::too_many_arguments)]
     async fn relay_fallback(
         &self,
         session_id: &str,
