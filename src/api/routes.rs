@@ -11,6 +11,7 @@ use super::code_handlers;
 use super::document_handlers;
 use super::environment_handlers;
 use super::episode_handlers;
+use super::epistemic_handlers;
 use super::feedback_handlers;
 use super::graph_handlers;
 use super::handlers::{self, OrchestratorState};
@@ -547,6 +548,37 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/projects/{slug}/scaffolding",
             get(project_handlers::get_scaffolding_level)
                 .put(project_handlers::set_scaffolding_level),
+        )
+        // ================================================================
+        // Epistemic layer: standing, revision, contradiction, deduction
+        // ================================================================
+        .route(
+            "/api/epistemic/{id}/standing",
+            get(epistemic_handlers::get_standing),
+        )
+        .route(
+            "/api/epistemic/{id}/journal",
+            get(epistemic_handlers::get_journal),
+        )
+        .route(
+            "/api/epistemic/{id}/retract",
+            post(epistemic_handlers::retract),
+        )
+        .route(
+            "/api/epistemic/{id}/restore",
+            post(epistemic_handlers::restore),
+        )
+        .route(
+            "/api/epistemic/contradictions",
+            post(epistemic_handlers::contradict),
+        )
+        .route(
+            "/api/epistemic/contradictions/resolve",
+            post(epistemic_handlers::resolve_contradiction),
+        )
+        .route(
+            "/api/epistemic/deductions",
+            post(epistemic_handlers::add_deduction),
         )
         // ================================================================
         // Sharing & Privacy (Privacy MVP)

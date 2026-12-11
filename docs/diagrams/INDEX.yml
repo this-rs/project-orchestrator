@@ -525,3 +525,4 @@ diagrams:
     covers:
       - "backend:src/epistemic/**"
       - "backend:src/neo4j/epistemic.rs"
+      - "backend:src/api/epistemic_handlers.rs"

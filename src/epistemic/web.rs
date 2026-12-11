@@ -32,9 +32,53 @@ pub const CLI_WEB_FETCH: &str = "WebFetch";
 /// Query parameters whose values are credentials or session handles. They are
 /// removed from a URL before it is stored, so a stored address never leaks a
 /// token that was valid for one session.
-const SENSITIVE_PARAM_MARKERS: &[&str] = &[
-    "token", "key", "sig", "session", "auth", "password", "secret", "code",
+const SENSITIVE_WORDS: &[&str] = &[
+    "token",
+    "key",
+    "sig",
+    "signature",
+    "session",
+    "sid",
+    "auth",
+    "authorization",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "code",
+    "credential",
+    "credentials",
+    "jwt",
+    "bearer",
 ];
+
+/// Compound names written as one word (`apikey`, `accesstoken`, `x-amz-signature`
+/// once its separators are dropped).
+const SENSITIVE_SUFFIXES: &[&str] = &[
+    "token",
+    "apikey",
+    "secret",
+    "password",
+    "signature",
+    "sessionid",
+    "accesskey",
+    "privatekey",
+];
+
+/// Whether a query parameter name looks like a credential. Matches whole words,
+/// so `keyword` and `design` survive while `access_token` and `X-Amz-Signature`
+/// do not.
+fn is_sensitive_param(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    let words_hit = lowered
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| SENSITIVE_WORDS.contains(&w));
+    let compact: String = lowered
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    words_hit || SENSITIVE_SUFFIXES.iter().any(|m| compact.ends_with(m))
+}
 
 /// Most paragraphs assimilated from one page read.
 pub const MAX_OBSERVATIONS: usize = 200;
@@ -100,6 +144,43 @@ pub fn capture(
     };
     let ingestion = Ingestion::new(&source, CAPTURE_ACTOR, now);
     let (observations, dropped) = assimilate(&ingestion, body, motivated_by.map(|_| now));
+    Some(Capture {
+        source,
+        screening,
+        ingestion,
+        observations,
+        dropped,
+    })
+}
+
+/// Who an uploaded document is attributed to.
+pub const DOCUMENT_ACTOR: &str = "document-upload";
+
+/// Assimilate the extracted text of an uploaded document the way a page is:
+/// a [`Source`] of kind `Document` (identified by the hash of the stored
+/// bytes), one [`Ingestion`], and one observation per paragraph.
+///
+/// Returns `None` when there is no text to assimilate.
+pub fn capture_document(
+    sha256: &str,
+    text: &str,
+    motivated_by: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Option<Capture> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let (_, screening) = injection::screen(text);
+    let source = Source {
+        id: Uuid::new_v4(),
+        kind: SourceKind::Document,
+        url: None,
+        sha256: sha256.to_string(),
+        retrieved_at: now,
+        motivated_by,
+    };
+    let ingestion = Ingestion::new(&source, DOCUMENT_ACTOR, now);
+    let (observations, dropped) = assimilate(&ingestion, text, motivated_by.map(|_| now));
     Some(Capture {
         source,
         screening,
@@ -182,14 +263,20 @@ pub fn clean_url(raw: &str) -> Option<String> {
         None => (rest, None),
     };
 
-    // Drop `user:password@` from the authority.
-    let host_part = match location.rsplit_once('@') {
-        Some((_, host)) => host,
-        None => location,
+    // Drop `user:password@` from the authority only: an `@` in the path
+    // (`/@user`) is part of the address, not credentials.
+    let (authority, path) = match location.find('/') {
+        Some(i) => location.split_at(i),
+        None => (location, ""),
     };
-    if host_part.is_empty() {
+    let host = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    if host.is_empty() {
         return None;
     }
+    let host_part = format!("{host}{path}");
 
     let kept: Vec<&str> = query
         .unwrap_or_default()
@@ -201,7 +288,7 @@ pub fn clean_url(raw: &str) -> Option<String> {
                 .next()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            !SENSITIVE_PARAM_MARKERS.iter().any(|m| key.contains(m))
+            !is_sensitive_param(&key)
         })
         .collect();
 
@@ -320,6 +407,27 @@ mod tests {
         assert_eq!(
             clean_url("https://docs.rs/tokio/latest/").as_deref(),
             Some("https://docs.rs/tokio/latest/")
+        );
+    }
+
+    #[test]
+    fn a_harmless_parameter_survives_and_a_credential_does_not() {
+        assert_eq!(
+            clean_url("https://e.org/s?keyword=rust&design=1&X-Amz-Signature=zz&accessToken=a&sessionid=1")
+                .as_deref(),
+            Some("https://e.org/s?keyword=rust&design=1")
+        );
+    }
+
+    #[test]
+    fn an_at_sign_in_the_path_is_not_a_credential() {
+        assert_eq!(
+            clean_url("https://medium.com/@someone/post").as_deref(),
+            Some("https://medium.com/@someone/post")
+        );
+        assert_eq!(
+            clean_url("https://u:p@e.org/@x?q=1").as_deref(),
+            Some("https://e.org/@x?q=1")
         );
     }
 }

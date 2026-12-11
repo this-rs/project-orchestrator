@@ -96,6 +96,13 @@ const RESTRICTED_ACTIONS: &[(&str, &str)] = &[
     // and /api/plans/{id}/run/*): withheld so the model is not offered a 403.
     ("note", "advance_rfc"),
     ("note", "get_rfc_status"),
+    ("note", "epistemic_standing"),
+    ("note", "epistemic_journal"),
+    ("note", "epistemic_retract"),
+    ("note", "epistemic_restore"),
+    ("note", "epistemic_contradict"),
+    ("note", "epistemic_resolve"),
+    ("note", "epistemic_deduce"),
     ("plan", "cancel_run"),
     ("plan", "remove_trigger"),
     ("plan", "disable_trigger"),
@@ -278,6 +285,8 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "get_entity",
             "list_rfcs",
             "get_rfc_status",
+            "epistemic_standing",
+            "epistemic_journal",
         ],
         &[
             "create",
@@ -289,6 +298,11 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "link_to_entity",
             "unlink_from_entity",
             "advance_rfc",
+            "epistemic_retract",
+            "epistemic_restore",
+            "epistemic_contradict",
+            "epistemic_resolve",
+            "epistemic_deduce",
         ],
     ),
     (
@@ -619,6 +633,8 @@ const CLOSED_ROUTE_PREFIXES: &[&str] = &[
     // questions. The aggregate is for the operator, not for the agent.
     "/api/retrieval-ledger",
     "/api/documents",
+    // revising what was assimilated is a person's act, not a restricted token's
+    "/api/epistemic",
     "/api/feedback",
     "/api/graph",
     "/api/hooks",
@@ -1464,6 +1480,7 @@ mod tests {
             "/api/diagnostics/resources",
             "/api/agent/providers",
             "/api/documents",
+            "/api/epistemic",
             "/api/feedback",
             "/api/graph",
             "/api/hooks",
