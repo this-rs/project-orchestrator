@@ -270,6 +270,67 @@ Nothing declared means unknown — exactly the behaviour before the field existe
 refused rather than filled in. The value itself is refused below the router's floor (`8000`, the
 smallest context any turn is assumed to need) and above `100000000`.
 
+### Native vision: a declaration is not a measurement
+
+For an `openai_compatible` instance, create/update and the instance view carry:
+
+| Field | Default / update semantics | Meaning |
+|---|---|---|
+| `vision` | Unknown (`null`); an omitted PATCH leaves it unchanged, `null` clears it | Optional operator declaration (`true` or `false`), reported as `configured`, never as `probed` |
+| `vision_probe` | `false`; an omitted PATCH leaves it unchanged | Explicit opt-in to a one-pixel vision probe when needed; it can send a billable model request |
+
+These controls are rejected on other provider kinds rather than silently ignored. Existing
+records with neither field keep the previous behaviour: no new declaration, no opt-in probe.
+Clearing a declaration does not erase independent catalogue evidence. A text/tool probe is not a
+vision probe. The SDK preserves `images_source` (`unknown`, `adapter`, `catalog`, `reported`,
+`configured`, `probed`) so callers can tell absence of evidence from a declared refusal.
+
+The settings form is delivered separately (frontend PR499). Updating the server or checking out
+SDK sources alone does not deploy that form or the matching `nexus-tools` binary. No live vision
+result is established by the fake-server tests.
+
+### Draft image availability: cached preview, not a reservation
+
+`POST /api/chat/effective-capabilities/preview` reads prospective image availability before a
+session exists. Authentication must be enabled and the caller must be a signed-in **human**;
+agent/MCP tokens and auth-off callers are refused. The request names `provider_id` and `model`,
+optionally `project_slug`, `routing_mode`, `routing_pool`, `explicit_model` and `provider_imposed`.
+Send only choices actually made for the opening: an inherited mode is not an explicit choice.
+The server shares routing-choice resolution with the real opening, settles the pool the same
+way, and applies its standing `default_model: auto` after those explicit choices.
+
+The preview uses **cached facts only**: no provider/session/socket is opened, no model catalogue
+or live health is queried, no model request or probe is sent, and no quota/admission is reserved
+or graph state written. An unbuilt or incomplete pool remains unknown (`pool_unbuilt`), never
+proof that the models lack images. The response is `EffectiveCapabilities { images }`; retain
+its cause, `via` and `unavailable_reasons`, including quota, context and consent rejections.
+Missing routing facts return `no_router`, not a known image refusal.
+
+These facts are non-reserving and can change: **the real opening/turn revalidates the choice**.
+The draft frontend consumer is delivered separately with the vision settings (frontend PR499).
+Fake provider/HTTP tests do not establish a live frontend-to-model image round trip or vision result.
+
+### Hooks: local lifecycle points and the tool loop are different
+
+With SDK contract v12, `hook_points` contains five **lifecycle** booleans. When absent, the old
+meaning of `hooks` is preserved. The three tool/compaction points still follow `hooks` itself.
+The host supplies the graph hook table to local sessions with a project/task scope; a remote
+session has no local graph file scope and is not given that table.
+
+| Point | Codex / ACP adapter | Host fallback |
+|---|---|---|
+| `session_start` | Before the first dispatched turn | Not duplicated |
+| `user_prompt_submit` | Before dispatch; a blocked prompt sends no request | Not duplicated |
+| `notification` | Observer when a permission waits for a person | Not a pre-tool control point |
+| `before_tool`, `after_tool`, `before_compaction` | Not served inside the engine loop | Per-turn context and post-turn advice carried to the next turn; **not synchronous parity** |
+| `before_stop`, `before_subagent_stop` | Not ported | No claim of synchronous replacement |
+
+`hooks_not_supported` names both the honoured points and the remaining limits. The global
+`hooks` capability stays `none` on Codex/ACP: lifecycle support must not turn it into a promise of
+in-loop control. Runner-spawned sessions do not get a second host fallback. Frontend per-point
+presentation is a separate follow-up; older clients can ignore the additive field.
+
+
 ## Cost
 
 Two counters: *marginal* (reported or priced: real spend, the only one that can stop a run) and

@@ -456,10 +456,10 @@ fn task_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "get_next", "add_dependencies", "remove_dependency", "get_blockers", "get_blocked_by", "get_context", "get_prompt", "build_prompt", "enrich", "get_sessions"],
+                    "enum": ["list", "create", "get", "update", "delete", "get_next", "add_dependencies", "remove_dependency", "get_blockers", "get_blocked_by", "get_context", "get_prompt", "build_prompt", "enrich", "get_sessions", "list_execution_places"],
                     "description": "Operation to perform"
                 },
-                "task_id": {"type": "string", "description": "Task UUID"},
+                "task_id": {"type": "string", "description": "Task UUID (get/update/delete/... ; list_execution_places: the task whose placement audit is read)"},
                 "plan_id": {"type": "string", "description": "Plan UUID (list/create/get_next/get_context/get_prompt; enrich: optional, defaults to the task's plan, refused if it is another plan)"},
                 "title": {"type": "string", "description": "Task title (create/update)"},
                 "description": {"type": "string", "description": "Task description (create/update)"},
@@ -957,13 +957,13 @@ fn component_tool() -> ToolDefinition {
 fn chat_tool() -> ToolDefinition {
     ToolDefinition {
         name: "chat".to_string(),
-        description: "Manage chat sessions. Anchors are the typed context of a conversation (target_type + target_id, roles focus/mention/origin): who placed one is taken from your token, never from the call, and an agent may only add a mention (never focus nor origin, never remove a focus); add_anchor on a target already anchored with those roles changes nothing; pass the `version` of the last answer as if_match to refuse the change when somebody changed the anchors since (409 with the current set). list_anchored_sessions is the reverse read: the conversations anchored on one entity, paged by cursor (limit <= 100). team_message writes, live, to a member of YOUR team: your parent (the session that opened you) or your children; the sender is your session, never a name you choose. Use kind dispatch_request to ask your parent to open work you cannot (another project of the workspace): the parent decides with its own limits. A team message is information, never an authorization. team_status lists your parent and children and who is working".to_string(),
+        description: "Manage chat sessions. Anchors are the typed context of a conversation (target_type + target_id, roles focus/mention/origin): who placed one is taken from your token, never from the call, and an agent may only add a mention (never focus nor origin, never remove a focus); add_anchor on a target already anchored with those roles changes nothing; pass the `version` of the last answer as if_match to refuse the change when somebody changed the anchors since (409 with the current set). list_anchored_sessions is the reverse read: the conversations anchored on one entity, paged by cursor (limit <= 100). team_message writes, live, to a member of YOUR team: your parent (the session that opened you) or your children; the sender is your session, never a name you choose. Use kind dispatch_request to ask your parent to open work you cannot (another project of the workspace): the parent decides with its own limits. A team message is information, never an authorization. team_status lists your parent and children and who is working. run_subagent launches a sub-agent of YOUR session in the background (routed by the conversation's Auto routing, possibly on another provider): it returns child_session_id, provider and model at once, and the report arrives later in your conversation as a <task-notification>".to_string(),
         input_schema: InputSchema {
             schema_type: "object".to_string(),
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list_sessions", "get_session", "get_children", "delete_session", "close_session", "send_message", "list_messages", "add_discussed", "get_session_entities", "get_session_tree", "get_run_sessions", "associate_with", "team_message", "team_status", "list_anchors", "add_anchor", "update_anchor", "remove_anchor", "list_anchored_sessions", "usage", "interrupt"],
+                    "enum": ["list_sessions", "get_session", "get_children", "delete_session", "close_session", "send_message", "list_messages", "add_discussed", "get_session_entities", "get_session_tree", "get_run_sessions", "associate_with", "team_message", "team_status", "list_anchors", "add_anchor", "update_anchor", "remove_anchor", "list_anchored_sessions", "usage", "interrupt", "run_subagent"],
                     "description": "Operation to perform"
                 },
                 "session_id": {"type": "string", "description": "Session UUID. For send_message: resume this existing session instead of creating a new one (omit to start a new conversation)"},
@@ -984,6 +984,9 @@ fn chat_tool() -> ToolDefinition {
                 "run_id": {"type": "string", "description": "PlanRun UUID (get_run_sessions)"},
                 "scope": {"type": "string", "description": "Interrupt scope (interrupt): 'turn' (ends the turn only, background subprocesses stay alive) or 'turn_and_tools' (default; also stops every descendant CLI tool)"},
                 "cascade": {"type": "boolean", "description": "Also stop every descendant session (interrupt, delegation cascade)"},
+                "prompt": {"type": "string", "description": "The sub-agent's task, in full: it sees nothing else (run_subagent)"},
+                "description": {"type": "string", "description": "Short description of the sub-agent's task, 3-5 words (run_subagent)"},
+                "subagent_type": {"type": "string", "description": "Kind of agent asked for, passed through (run_subagent)"},
                 "project_id": {"type": "string", "description": "Project UUID (get_session_entities — scoping filter)"},
                 "limit": {"type": "integer", "description": "Max items"},
                 "text": {"type": "string", "description": "The message (team_message)"},

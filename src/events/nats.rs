@@ -971,6 +971,7 @@ mod tests {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
         ];
 

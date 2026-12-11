@@ -411,9 +411,10 @@ mod tests {
             let state = crate::test_helpers::mock_app_state();
             let routing = CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new()))
                 .with_claude_code_catalog(catalog);
+            let generation = crate::chat::process_env::LaunchSnapshot::capture().generation;
             routing
                 .health
-                .put(CLAUDE_CODE, true, std::time::Instant::now());
+                .put(CLAUDE_CODE, generation, true, std::time::Instant::now());
             let manager = crate::chat::ChatManager::new_without_memory(
                 state.neo4j,
                 state.meili,

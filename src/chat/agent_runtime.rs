@@ -41,7 +41,8 @@ use super::provider::event_map::{
 use super::provider::outage::{HoldPolicy, OutageNotice, OutagePolicy, TurnHold};
 use super::spill::SpillConfig;
 use super::types::{
-    BackgroundTaskInfo, ChatEvent, PendingMessage, PendingMessageKind, PermissionAnswerScope,
+    BackgroundTaskInfo, ChatEvent, HostContextDiagnostic, ImageDiagnostic, ImageEvidence,
+    PendingMessage, PendingMessageKind, PermissionAnswerScope,
 };
 use crate::neo4j::models::ChatEventRecord;
 #[allow(unused_imports)]
@@ -467,9 +468,18 @@ impl CliInput {
 }
 
 /// The error a turn whose images were refused shows: `code: images_refused`, the
-/// `reason` (`unsupported`: the model has no vision; `invalid`: a picture the
-/// provider will not take; `unreadable`: the backend could not read it).
+/// `reason` (`unsupported`: this operation was refused by the adapter or model;
+/// `invalid`: a picture the provider will not take; `unreadable`: the backend
+/// could not read it). A refusal alone does not measure the model's vision.
 pub(crate) fn images_refused(reason: &str, message: String) -> ChatEvent {
+    images_refused_with_diagnostic(reason, message, None)
+}
+
+fn images_refused_with_diagnostic(
+    reason: &str,
+    message: String,
+    image_diagnostic: Option<ImageDiagnostic>,
+) -> ChatEvent {
     ChatEvent::Error {
         message,
         parent_tool_use_id: None,
@@ -477,6 +487,7 @@ pub(crate) fn images_refused(reason: &str, message: String) -> ChatEvent {
         reason: Some(reason.to_string()),
         index: None,
         request_id: None,
+        image_diagnostic,
     }
 }
 
@@ -502,10 +513,20 @@ fn is_nexus_image_refusal(detail: &str) -> bool {
 /// `InvalidRequest` included, is not about the images (`None`): it goes the way
 /// of every failed turn.
 fn image_refusal(error: &ProviderError) -> Option<ChatEvent> {
+    image_refusal_with_evidence(error, None)
+}
+
+/// The same legacy refusal, enriched only by facts captured for this send.
+/// Invalid image contents and unrelated errors never borrow those facts.
+fn image_refusal_with_evidence(
+    error: &ProviderError,
+    evidence: Option<ImageEvidence>,
+) -> Option<ChatEvent> {
     match error {
-        ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused(
+        ProviderError::Unsupported { capability } if capability == "images" => Some(images_refused_with_diagnostic(
             "unsupported",
-            "Error: The active model does not take images: the message was not sent.".to_string(),
+            "Error: Image input is unavailable through this conversation's agent adapter or model: the message was not sent.".to_string(),
+            evidence.map(|evidence| ImageDiagnostic { evidence }),
         )),
         ProviderError::InvalidRequest { detail } if is_nexus_image_refusal(detail) => Some(images_refused(
             "invalid",
@@ -604,6 +625,20 @@ pub fn degraded_features(caps: &Capabilities) -> Vec<String> {
         missing.push(PO_TOOLS_FEATURE);
     }
     missing.into_iter().map(str::to_string).collect()
+}
+
+/// Only the opener that actually constructed B14 may announce its fallback (not runners).
+fn session_degraded_features(caps: &Capabilities, extra: Vec<String>) -> Vec<String> {
+    let mut degraded = degraded_features(caps);
+    if extra.iter().any(|feature| feature == "hooks_fallback") {
+        degraded.retain(|feature| feature != "hooks");
+    }
+    for feature in extra {
+        if !degraded.contains(&feature) {
+            degraded.push(feature);
+        }
+    }
+    degraded
 }
 
 /// What a session of `kind` lacks that its capabilities do not say by themselves, as
@@ -775,6 +810,18 @@ pub trait ProviderSource: Send + Sync {
     /// The instance, when it exists.
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>>;
 
+    /// The instance for a session opened under `launch` (HOST-TOOLCHAIN): a source that
+    /// resolves a CLI from the PATH reads THAT snapshot, not a fresh global one. The default
+    /// delegates to [`Self::get`], so a fake/double is unaffected.
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
+        let _ = launch;
+        self.get(provider_id)
+    }
+
     /// The lifecycle hooks (`UserPromptSubmit`, `Stop`, `SubagentStop`, `Notification`,
     /// `SessionStart`) the HISTORICAL Claude Code engine serves, as the engine hands them to
     /// `agent_hooks::serve_lifecycle`. The agent engine gets its hooks through the provider's
@@ -852,6 +899,8 @@ pub struct AgentSessionHandle {
     pub streaming_text: Mutex<String>,
     /// Structured events of the turn in progress (mid-stream joins).
     pub streaming_events: Mutex<Vec<ChatEvent>>,
+    /// Set for one turn: its message is already in the thread (a relayed retry of a failed send).
+    shown_already: AtomicBool,
     /// Which turn the session is on, moved as a turn starts: a watchdog armed for
     /// the previous turn (a Stop asked of it, or its tail) stands down instead of
     /// ending the new one.
@@ -866,6 +915,8 @@ pub struct AgentSessionHandle {
     tool_policy: serde_json::Value,
     /// What this session does not do (see [`degraded_features`]).
     degraded: Vec<String>,
+    /// Value-free facts captured from the backend spec BEFORE provider open/resume.
+    host_context_diagnostics: Vec<HostContextDiagnostic>,
     next_seq: AtomicI64,
     mapper: Mutex<EventMapper>,
     graph: Arc<dyn GraphStore>,
@@ -1182,6 +1233,7 @@ impl AgentSessionHandle {
             tool_policy,
             engine,
             degraded_features,
+            host_context_diagnostics,
             ..
         } = &mut event
         {
@@ -1189,6 +1241,9 @@ impl AgentSessionHandle {
             // and, when Claude Code was forced here, what it no longer does.
             engine.get_or_insert_with(|| "agent".to_string());
             degraded_features.get_or_insert_with(|| self.degraded.clone());
+            // A provider cannot originate host-auth diagnoses, even a known code.
+            // Only the backend's pre-open launch facts are authoritative here.
+            *host_context_diagnostics = self.host_context_diagnostics.clone();
             provider.get_or_insert_with(|| self.provider.clone());
             capabilities.get_or_insert_with(|| {
                 serde_json::to_value(self.offered_capabilities()).unwrap_or_default()
@@ -1521,6 +1576,38 @@ impl AgentSessionHandle {
     /// What the provider says about the limits of its account, and the refusals that date them
     /// (QUOTA), go to the registry as they arrive: the router excludes the instance until its
     /// reset, and the send path says so. Never an effect on the turn itself.
+    /// A 402 (no credit) names the request's MODEL. Holds THAT model, read from the session; the
+    /// whole instance takes the hold only when the session's model cannot be read (the previous,
+    /// safe behaviour: the refused model is then never picked again). Async: it reads the graph.
+    async fn observe_refused_model(&self, event: &AgentEvent) {
+        let Some(quota) = &self.quota else { return };
+        let refusal = match event {
+            AgentEvent::Done {
+                error: Some(error), ..
+            }
+            | AgentEvent::Error { error } => error,
+            _ => return,
+        };
+        if !super::provider::cognitive::decider::is_out_of_credit(refusal) {
+            return;
+        }
+        let model = match uuid::Uuid::parse_str(&self.session_id) {
+            Ok(uuid) => self
+                .graph
+                .get_chat_session(uuid)
+                .await
+                .ok()
+                .flatten()
+                .map(|node| node.model)
+                .filter(|model| !model.is_empty()),
+            Err(_) => None,
+        };
+        match model {
+            Some(model) => quota.mark_model_out_of_credit(&self.provider_id, &model),
+            None => quota.mark_out_of_credit(&self.provider_id),
+        }
+    }
+
     fn observe_quota(&self, event: &AgentEvent) {
         let Some(quota) = &self.quota else { return };
         let refusal = match event {
@@ -1555,9 +1642,11 @@ impl AgentSessionHandle {
                 // (the model in force); the handle does not otherwise track it.
                 quota.mark_model_rate_limited(&self.provider_id, model, *resets_at_ms, None);
             }
-            error if super::provider::cognitive::decider::is_out_of_credit(error) => {
-                quota.mark_out_of_credit(&self.provider_id);
-            }
+            // A 402 names the request's MODEL, not the account: holding the whole instance here
+            // would take its other models out too. The model is marked where it is known: the
+            // manager's fallback after failure (`fallback_provider_after_failure`).
+            // A 402 is held by `observe_refused_model` (it reads the refused model).
+            error if super::provider::cognitive::decider::is_out_of_credit(error) => {}
             _ => {}
         }
     }
@@ -1586,6 +1675,28 @@ impl AgentSessionHandle {
         if let Some(notice) = notice {
             self.emit_outage(notice).await;
         }
+    }
+
+    /// The provider serving this session is known DOWN: its turn was held and the probes still
+    /// fail (`TurnHold`). A new message then moves on instead of waiting for it.
+    pub(crate) fn provider_is_down(&self) -> bool {
+        self.outage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_down()
+    }
+
+    /// Tests: the provider is known DOWN, as after failed probes.
+    #[cfg(test)]
+    pub(crate) fn force_down_for_tests(&self) {
+        let mut hold = self.outage.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..64 {
+            if hold.is_down() {
+                return;
+            }
+            let _ = hold.record(Outcome::Failure, Instant::now(), None);
+        }
+        assert!(hold.is_down(), "the outage detector never went down");
     }
 
     /// Whether a turn whose retry budget is spent may go on: `Some(wait)` while the
@@ -1743,10 +1854,27 @@ impl AgentSessionHandle {
             .await
     }
 
-    async fn send_message_relayed_with_turn(
+    /// [`Self::send_message_relayed`] for a message the thread already shows (the send that
+    /// carried it failed): it reaches the model without being stored or shown again.
+    pub async fn send_message_again(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
+        self.send_relayed(shown, sent, true, Default::default())
+            .await
+    }
+
+    pub(crate) async fn send_message_relayed_with_turn(
         self: &Arc<Self>,
         shown: &str,
         sent: &str,
+        stamp: crate::chat::provenance::TurnStamp,
+    ) -> Result<()> {
+        self.send_relayed(shown, sent, false, stamp).await
+    }
+
+    async fn send_relayed(
+        self: &Arc<Self>,
+        shown: &str,
+        sent: &str,
+        again: bool,
         stamp: crate::chat::provenance::TurnStamp,
     ) -> Result<()> {
         // `/compact` the host runs itself (ISO3). Not behind a relayed history: the relay
@@ -1783,6 +1911,7 @@ impl AgentSessionHandle {
                 return Ok(());
             }
             self.is_streaming.store(true, Ordering::SeqCst);
+            self.shown_already.store(again, Ordering::SeqCst);
         }
         self.start(PendingMessageKind::User, shown, sent, stamp)
             .await
@@ -1946,14 +2075,22 @@ impl AgentSessionHandle {
     /// run's own loop reads it when this turn ends (lowest priority in `chat::drain`).
     /// Returns whether a turn was started (the session was idle).
     pub async fn wake_with_background(self: &Arc<Self>, content: &str) -> Result<bool> {
-        {
+        let started = {
             let mut queue = self.pending.lock().await;
-            if self.is_streaming.load(Ordering::SeqCst) {
-                queue.push_back(PendingMessage::background_output(content.to_string()));
+            if self.closed.is_cancelled() {
                 return Ok(false);
             }
-            self.is_streaming.store(true, Ordering::SeqCst);
-        }
+            if self.is_streaming.load(Ordering::SeqCst) {
+                queue.push_back(PendingMessage::background_output(content.to_string()));
+                false
+            } else {
+                self.is_streaming.store(true, Ordering::SeqCst);
+                true
+            }
+        };
+        // Both admission paths publish exactly once. Never await services or
+        // persistence under pending: observers may need that same queue lock.
+        // Draining BackgroundOutput sends it without publishing it a second time.
         self.emit(ChatEvent::BackgroundOutput {
             source: "background_task".to_string(),
             content: content.to_string(),
@@ -1962,14 +2099,16 @@ impl AgentSessionHandle {
             tool: None,
         })
         .await;
-        self.start(
-            PendingMessageKind::BackgroundOutput,
-            content,
-            content,
-            Default::default(),
-        )
-        .await?;
-        Ok(true)
+        if started {
+            self.start(
+                PendingMessageKind::BackgroundOutput,
+                content,
+                content,
+                Default::default(),
+            )
+            .await?;
+        }
+        Ok(started)
     }
 
     /// How many messages wait for the running turn to end.
@@ -2138,6 +2277,7 @@ impl AgentSessionHandle {
             crate::chat::residence::global().begin_turn(uuid);
         }
         let from_user = kind == PendingMessageKind::User;
+        let again = from_user && self.shown_already.swap(false, Ordering::SeqCst);
         match kind {
             PendingMessageKind::SystemHint => {
                 self.emit(ChatEvent::SystemHint {
@@ -2148,14 +2288,16 @@ impl AgentSessionHandle {
             // A background output was already shown when it arrived.
             PendingMessageKind::BackgroundOutput => {}
             PendingMessageKind::User => {
-                self.emit_stamped(
-                    ChatEvent::UserMessage {
-                        content: shown.to_string(),
-                    },
-                    stamp,
-                )
-                .await;
-                self.count_user_message().await;
+                if !again {
+                    self.emit_stamped(
+                        ChatEvent::UserMessage {
+                            content: shown.to_string(),
+                        },
+                        stamp,
+                    )
+                    .await;
+                    self.count_user_message().await;
+                }
             }
             // TeamMessage: already persisted and broadcast by drain before
             // this method is called; no re-emit needed here. Does not count
@@ -2221,20 +2363,34 @@ impl AgentSessionHandle {
         if let Some(turns) = &self.admission {
             turns.admit(self.graph.as_ref(), &self.provider_id).await?;
         }
+        // Capture the attempted SESSION, not the opening handle's snapshot or a
+        // routing candidate. Routing/set_model/admission have already finished;
+        // no await or extra routing/catalogue/health read intervenes before send.
+        // Keep this value even if the operation refuses an advertised positive.
+        let image_evidence =
+            (!images.is_empty()).then(|| ImageEvidence::from(self.session.capabilities()));
+        // A close while enrichment/admission awaited must not start a turn on
+        // an obsolete execution. The caller retains this exact provider handle.
+        if self.closed.is_cancelled() {
+            self.settle_admission(super::turn_admission::Ending::NeverSent);
+            return Ok(None);
+        }
         let sent_turn = self.session.send_turn(input.clone()).await;
         if sent_turn.is_err() {
             self.settle_admission(super::turn_admission::Ending::NeverSent);
         }
         let stream = match sent_turn {
             Ok(stream) => stream,
-            Err(error) if !images.is_empty() => match image_refusal(&error) {
-                Some(event) => {
-                    tracing::info!(session_id = %self.session_id, %error, "the provider refused the attached images");
-                    self.emit(event).await;
-                    return Ok(None);
+            Err(error) if !images.is_empty() => {
+                match image_refusal_with_evidence(&error, image_evidence) {
+                    Some(event) => {
+                        tracing::info!(session_id = %self.session_id, %error, "the provider refused the attached images");
+                        self.emit(event).await;
+                        return Ok(None);
+                    }
+                    None => return Err(error),
                 }
-                None => return Err(error),
-            },
+            }
             Err(error) => return Err(error),
         };
         // A user's message the provider accepted is the answer to the question left open, if
@@ -2745,6 +2901,7 @@ impl AgentSessionHandle {
                 // still ends the turn.
                 let terminal = event.is_terminal();
                 self.observe_quota(&event);
+                self.observe_refused_model(&event).await;
                 // A quota refusal is only counted when the turn ENDS on it: a 429
                 // retried then followed by a real error is not a refusal of the account.
                 if terminal {
@@ -3751,6 +3908,7 @@ pub(crate) fn cancel_refused_event(capability: &str) -> ChatEvent {
         reason: Some(capability.to_string()),
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 
@@ -3930,6 +4088,7 @@ impl AgentRuntime {
                 tool_policy,
                 services,
                 extra_degraded,
+                Vec::new(),
                 grants,
                 || Ok::<(), std::convert::Infallible>(()),
             )
@@ -3956,15 +4115,11 @@ impl AgentRuntime {
         tool_policy: serde_json::Value,
         services: Option<Arc<dyn TurnServices>>,
         extra_degraded: Vec<String>,
+        host_context_diagnostics: Vec<HostContextDiagnostic>,
         grants: super::session_grants::SessionGrants,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<Arc<AgentSessionHandle>, E> {
-        let mut degraded = degraded_features(session.capabilities());
-        for feature in extra_degraded {
-            if !degraded.contains(&feature) {
-                degraded.push(feature);
-            }
-        }
+        let degraded = session_degraded_features(session.capabilities(), extra_degraded);
         let (events_tx, _) = broadcast::channel(BROADCAST_BUFFER);
         let handle = Arc::new(AgentSessionHandle {
             session_id: session_id.to_string(),
@@ -3979,6 +4134,7 @@ impl AgentRuntime {
             provider: serde_json::json!({ "id": provider_id, "kind": provider_kind }),
             tool_policy,
             degraded,
+            host_context_diagnostics,
             next_seq: AtomicI64::new(first_seq),
             mapper: Mutex::new(EventMapper::new()),
             graph: Arc::clone(&self.graph),
@@ -4022,6 +4178,7 @@ impl AgentRuntime {
             registry: Arc::downgrade(&self.sessions),
             provider_dead: AtomicBool::new(false),
             stop_grace_ms: AtomicU64::new(INTERRUPT_GRACE_DEFAULT.as_millis() as u64),
+            shown_already: AtomicBool::new(false),
             turn_generation: AtomicU64::new(0),
             turn_task: std::sync::Mutex::new(None),
         });
@@ -4034,6 +4191,11 @@ impl AgentRuntime {
                     let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
                 });
                 return Err(refused);
+            }
+            // The old lifetime must end BEFORE a replacement is observable by
+            // id. Completion delivery checks that lifetime after its lookup.
+            if let Some(old) = sessions.get(session_id) {
+                old.closed.cancel();
             }
             self.live_events.attach(session_id, &handle.events_tx);
             sessions.insert(session_id.to_string(), Arc::clone(&handle))
@@ -4052,7 +4214,6 @@ impl AgentRuntime {
                 session_id,
                 "a live agent session was adopted again: the previous handle is closed"
             );
-            old.closed.cancel();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), old.session.close()).await;
             });
@@ -4132,6 +4293,7 @@ pub(crate) async fn emit_out_of_band(handle: &Arc<AgentSessionHandle>, events: V
     }
     for event in &events {
         handle.observe_quota(event);
+        handle.observe_refused_model(event).await;
     }
     if events.iter().any(process_exited) {
         handle.provider_dead.store(true, Ordering::SeqCst);
@@ -4199,13 +4361,26 @@ impl Drop for PendingGrant<'_> {
 /// [`BuiltinProviders`] (which reads it at every opening).
 pub type ClaudeCliPath = Arc<std::sync::RwLock<Option<String>>>;
 
+#[cfg(all(test, unix))]
+#[path = "toolchain_health_tests.rs"]
+mod toolchain_health_tests;
+
 /// The built-in provider instances: Claude Code, on the CLI path the server is
 /// configured with NOW. The nexus registry replaces this.
 pub struct BuiltinProviders {
     cli_path: ClaudeCliPath,
-    /// The provider built for the path it was built with: rebuilt when the path changes
-    /// (the historical engine reads the path at every opening; so does this one, M2).
-    claude: std::sync::Mutex<(Option<String>, Arc<dyn AgentProvider>)>,
+    /// The service cwd captured once for INSTANCE health, never a future session cwd.
+    /// If capture failed, the explicit SDK health context remains incomplete and is refused.
+    health_cwd: Option<std::path::PathBuf>,
+    /// The provider built for the path AND operator-PATH generation it was built with: rebuilt
+    /// when either changes (the historical engine reads the path at every opening; so does
+    /// this one, M2). The full snapshot also distinguishes explicit same-generation PATHs, so
+    /// the provider carries one PATH policy; the health cwd can differ from a session cwd.
+    claude: std::sync::Mutex<(
+        Option<String>,
+        crate::chat::process_env::LaunchSnapshot,
+        Arc<dyn AgentProvider>,
+    )>,
 }
 
 impl BuiltinProviders {
@@ -4217,23 +4392,56 @@ impl BuiltinProviders {
     /// The built-in instances, on the path `cli_path` holds at each opening.
     pub fn following(cli_path: ClaudeCliPath) -> Self {
         let path = cli_path.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let claude = Self::claude_on(path.clone());
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let health_cwd = std::env::current_dir().ok();
+        let claude = Self::claude_on(
+            path.clone(),
+            launch.process_path.as_deref(),
+            health_cwd.as_deref(),
+        );
         Self {
             cli_path,
-            claude: std::sync::Mutex::new((path, claude)),
+            health_cwd,
+            claude: std::sync::Mutex::new((path, launch, claude)),
         }
     }
 
-    fn claude_on(path: Option<String>) -> Arc<dyn AgentProvider> {
+    fn claude_on(
+        path: Option<String>,
+        snapshot_path: Option<&str>,
+        health_cwd: Option<&std::path::Path>,
+    ) -> Arc<dyn AgentProvider> {
         use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
+        use nexus_claude::transport::spawn::LaunchContext;
         let mut config = ClaudeCodeConfig::default();
+        // Preserve the configured spelling. A bare/relative CLI is resolved by
+        // the SDK only after the actual SessionSpec cwd and PATH are known.
         config.cli_path = path.map(std::path::PathBuf::from);
+        let context = LaunchContext::from_path(snapshot_path.map(Into::into));
+        config.health_context = Some(match health_cwd {
+            Some(cwd) => context.with_cwd(cwd),
+            // Fail closed at health(), without guessing another cwd or switching
+            // back to a host-PATH probe. Opening still has its own SessionSpec.
+            None => context,
+        });
         Arc::new(ClaudeCodeProvider::new(config))
     }
 }
 
 impl ProviderSource for BuiltinProviders {
     fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>> {
+        // No snapshot of its own (a listing, a legacy caller): take one boundary.
+        self.get_with(
+            provider_id,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+    }
+
+    fn get_with(
+        &self,
+        provider_id: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn AgentProvider>> {
         if provider_id != super::provider::resolver::CLAUDE_CODE {
             return None;
         }
@@ -4242,11 +4450,23 @@ impl ProviderSource for BuiltinProviders {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // The generation comes from the SNAPSHOT the opening was built with, not a fresh
+        // global read: snapshot A + global B must give A's CLI (review of 6e4c34720).
         let mut built = self.claude.lock().unwrap_or_else(|e| e.into_inner());
-        if built.0 != path {
-            *built = (path.clone(), Self::claude_on(path));
+        // Explicit snapshots may name a different PATH at the same generation. The full
+        // pair belongs to the key: a generation alone is not the selected launch context.
+        if built.0 != path || built.1 != *launch {
+            *built = (
+                path.clone(),
+                launch.clone(),
+                Self::claude_on(
+                    path,
+                    launch.process_path.as_deref(),
+                    self.health_cwd.as_deref(),
+                ),
+            );
         }
-        Some(Arc::clone(&built.1))
+        Some(Arc::clone(&built.2))
     }
 }
 
@@ -5151,6 +5371,66 @@ mod turn_race_tests {
 mod adopt_tests {
     use super::fake::FakeProvider;
     use super::*;
+
+    #[tokio::test]
+    async fn only_backend_launch_causes_can_appear_on_system_init() {
+        for trusted in [
+            Vec::new(),
+            vec![HostContextDiagnostic::HostGhLoginUnavailable],
+        ] {
+            let graph: Arc<dyn GraphStore> = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+            let runtime = AgentRuntime::new(graph);
+            let provider = FakeProvider::new();
+            let handle = runtime
+                .adopt_admitting(
+                    "host-context-fixture",
+                    "claude-code",
+                    provider.session(),
+                    1,
+                    "native",
+                    serde_json::json!({}),
+                    None,
+                    Vec::new(),
+                    trusted.clone(),
+                    super::super::session_grants::SessionGrants::declaring(Vec::new()),
+                    || Ok::<(), std::convert::Infallible>(()),
+                )
+                .await
+                .unwrap();
+            let mut rx = handle.events_tx.subscribe();
+            // Even a valid CLOSED code on an incoming event is not a host fact.
+            let incoming: ChatEvent = serde_json::from_value(serde_json::json!({
+                "type":"system_init", "cli_session_id":"fake-provider-session",
+                "host_context_diagnostics":["host_gh_timeout"]
+            }))
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), handle.emit(incoming))
+                .await
+                .unwrap();
+            let actual = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let wire = serde_json::to_value(actual).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                runtime.close("host-context-fixture"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(provider.state.closed.load(Ordering::SeqCst));
+            if trusted.is_empty() {
+                assert!(wire.get("host_context_diagnostics").is_none());
+            } else {
+                assert_eq!(
+                    wire["host_context_diagnostics"],
+                    serde_json::to_value(trusted).unwrap()
+                );
+            }
+        }
+    }
+
     /// The handle replaced is ended: its listeners (NATS) stop, its provider
     /// session is closed. Otherwise both handles answer the same NATS subjects and
     /// a message from another instance is played twice.
@@ -6053,6 +6333,55 @@ mod adopt_tests {
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[test]
+    fn attempted_image_evidence_is_copied_not_reconstructed_after_the_refusal() {
+        use nexus_claude::agent::ImageSupportSource;
+        let mut caps = Capabilities::none();
+        caps.images = true;
+        caps.images_source = ImageSupportSource::Reported;
+        let evidence = ImageEvidence::from(&caps);
+        // A later observation cannot change the facts of this attempted send.
+        caps.images = false;
+        caps.images_source = ImageSupportSource::Adapter;
+        let refusal = ProviderError::unsupported("images");
+        let legacy = serde_json::to_value(image_refusal(&refusal).unwrap()).unwrap();
+        let mut enriched =
+            serde_json::to_value(image_refusal_with_evidence(&refusal, Some(evidence)).unwrap())
+                .unwrap();
+        assert_eq!(
+            enriched.as_object_mut().unwrap().remove("image_diagnostic"),
+            Some(serde_json::json!({"evidence": {"images": true, "images_source": "reported"}}))
+        );
+        assert_eq!(
+            enriched, legacy,
+            "message/code/reason and all legacy fields are unchanged"
+        );
+        assert!(!caps.images);
+        assert_eq!(caps.images_source, ImageSupportSource::Adapter);
+    }
+
+    #[test]
+    fn only_unsupported_images_borrows_the_attempted_image_evidence() {
+        let evidence = ImageEvidence::from(&Capabilities::none());
+        let invalid = ProviderError::invalid("image media type `image/bmp` is not one of ...");
+        let invalid_event =
+            serde_json::to_value(image_refusal_with_evidence(&invalid, Some(evidence)).unwrap())
+                .unwrap();
+        assert_eq!(invalid_event["reason"], "invalid");
+        assert!(invalid_event.get("image_diagnostic").is_none());
+        for error in [
+            ProviderError::unsupported("hooks"),
+            ProviderError::Overloaded,
+            ProviderError::invalid("context length exceeded: 140000 tokens, 128000 allowed"),
+        ] {
+            assert!(image_refusal_with_evidence(&error, Some(evidence)).is_none());
+        }
+        let unreadable =
+            serde_json::to_value(images_refused("unreadable", "unchanged".into())).unwrap();
+        assert!(unreadable.get("image_diagnostic").is_none());
+    }
+
     #[test]
     fn the_turn_input_is_the_text_then_the_images_in_order() {
         let images = [
@@ -6724,8 +7053,10 @@ mod session_record_tests {
     /// queue and is played when that turn ends.
     #[tokio::test]
     async fn a_background_wake_waits_behind_a_running_turn() {
-        let (_, provider, handle) = rig("native").await;
+        let (graph, provider, handle) = rig("native").await;
         let deadline = Instant::now() + Duration::from_secs(5);
+        let wake = "<task-notification status=\"completed\">child answer</task-notification>";
+        let mut wire = handle.events_tx.subscribe();
         handle.send_message("carry on").await.unwrap();
         while provider.state.turns_started.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline, "the turn never started");
@@ -6733,10 +7064,7 @@ mod session_record_tests {
         }
 
         assert!(
-            !handle
-                .wake_with_background("[background] bg-8 completed.")
-                .await
-                .unwrap(),
+            !handle.wake_with_background(wake).await.unwrap(),
             "a running turn is not interrupted"
         );
         assert_eq!(
@@ -6755,6 +7083,26 @@ mod session_record_tests {
                 queue.back().map(|m| &m.kind)
             );
         }
+        let admitted: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok()).collect();
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|event| matches!(event,
+                ChatEvent::BackgroundOutput { content, .. } if content == wake))
+                .count(),
+            1,
+            "the busy admission is announced before the old turn ends: {admitted:?}"
+        );
+        let uuid = Uuid::parse_str(&handle.session_id).unwrap();
+        let stored = graph.get_chat_events(uuid, 0, 100).await.unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|event| event.event_type == "background_output")
+                .count(),
+            1,
+            "the busy report is durable at admission"
+        );
 
         provider.state.push(done(Some(0.0)));
         while provider.state.turns_started.lock().unwrap().len() < 2 {
@@ -6769,6 +7117,33 @@ mod session_record_tests {
             assert!(Instant::now() < deadline, "the run never ended");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(provider.state.turns_started.lock().unwrap()[1], wake);
+        let drained: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok()).collect();
+        assert!(
+            !drained.iter().any(|event| matches!(event,
+                ChatEvent::BackgroundOutput { content, .. } if content == wake)),
+            "draining the admitted report must not announce it twice: {drained:?}"
+        );
+        let stored = graph.get_chat_events(uuid, 0, 100).await.unwrap();
+        let events: Vec<ChatEvent> = stored
+            .iter()
+            .map(|record| serde_json::from_str(&record.data).unwrap())
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event,
+                ChatEvent::BackgroundOutput { content, .. } if content == wake))
+                .count(),
+            1,
+            "one durable report after admission and drain: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event,
+                ChatEvent::UserMessage { content } if content == wake)),
+            "a child notification is never human input"
+        );
+        assert_eq!(node(&graph, &handle).await.message_count, 2);
     }
 }
 
@@ -8196,6 +8571,83 @@ mod answered_tests {
             backoff_multiplier: 1.0,
         });
         (provider, handle, host)
+    }
+
+    /// A 402 whose session model cannot be read (no session node) holds the WHOLE instance:
+    /// the safe fallback, so the refused model is never picked again.
+    #[tokio::test]
+    async fn a_402_without_a_readable_model_holds_the_instance() {
+        use crate::chat::provider::limits::ManualClock;
+        let clock = Arc::new(ManualClock::at("2026-10-21T10:00:00Z"));
+        let registry =
+            Arc::new(crate::chat::provider::quota::QuotaRegistry::new().with_clock(clock));
+        let (provider, handle, _host) = session_with_quota(registry.clone(), 0).await;
+        play_events(
+            &provider,
+            &handle,
+            vec![vec![done(
+                true,
+                Some(ProviderError::InvalidRequest {
+                    detail: "HTTP 402 Payment Required".into(),
+                }),
+            )]],
+        )
+        .await;
+        assert!(
+            registry.exhausted("local").is_some(),
+            "no readable model: the instance takes the hold"
+        );
+    }
+
+    /// A 402 that arrives IN THE STREAM names the session's model: that model is held, and the
+    /// instance is not (its other models keep serving). The previous code held the whole instance.
+    #[tokio::test]
+    async fn a_402_in_the_stream_holds_the_refused_model_not_the_instance() {
+        use crate::chat::provider::limits::ManualClock;
+        let clock = Arc::new(ManualClock::at("2026-10-21T10:00:00Z"));
+        let registry =
+            Arc::new(crate::chat::provider::quota::QuotaRegistry::new().with_clock(clock));
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let mut node = crate::test_helpers::test_chat_session(None);
+        node.model = "claude-fable-5-1".into();
+        graph.create_chat_session(&node).await.unwrap();
+        let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+        let runtime = AgentRuntime::new(dyn_graph);
+        runtime.set_quota(registry.clone());
+        let provider = FakeProvider::new();
+        let host = Arc::new(Host::default());
+        let handle = runtime
+            .adopt(
+                &node.id.to_string(),
+                "local",
+                provider.session(),
+                1,
+                "claude_code",
+                serde_json::json!({}),
+                Some(host.clone() as Arc<dyn TurnServices>),
+            )
+            .await;
+        play_events(
+            &provider,
+            &handle,
+            vec![vec![done(
+                true,
+                Some(ProviderError::InvalidRequest {
+                    detail: "HTTP 402 Payment Required".into(),
+                }),
+            )]],
+        )
+        .await;
+        assert!(
+            registry
+                .model_exhausted("local", "claude-fable-5-1")
+                .is_some(),
+            "the refused model is held"
+        );
+        assert!(
+            registry.exhausted("local").is_none(),
+            "the instance keeps serving its other models"
+        );
     }
 
     /// QUOTA: what the provider says about the limits of its account (Claude Code's
@@ -10262,3 +10714,41 @@ mod forget_path_tests {
         only_the_out_of_turn_one_is_left(&handle).await;
     }
 }
+
+#[cfg(test)]
+mod parity_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_constructed_host_fallback_replaces_the_hooks_absence() {
+        let caps = Capabilities::none();
+        let ordinary = session_degraded_features(&caps, Vec::new());
+        assert!(ordinary.iter().any(|feature| feature == "hooks"));
+        assert!(!ordinary.iter().any(|feature| feature == "hooks_fallback"));
+        let fallback = session_degraded_features(
+            &caps,
+            vec!["hooks_fallback".into(), "hooks_fallback".into()],
+        );
+        assert!(!fallback.iter().any(|feature| feature == "hooks"));
+        assert_eq!(
+            fallback
+                .iter()
+                .filter(|feature| *feature == "hooks_fallback")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_adapter_image_refusal_does_not_accuse_the_model() {
+        let event = image_refusal(&ProviderError::unsupported("images")).unwrap();
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("The active model does not take images"));
+        assert!(wire.contains("agent adapter or model"));
+        assert!(wire.contains("images_refused"));
+    }
+}
+
+#[cfg(test)]
+#[path = "agent_adoption_lifetime_tests.rs"]
+mod agent_adoption_lifetime_tests;

@@ -643,6 +643,8 @@ pub struct CatalogSnapshot {
 
 /// Shared, lazily-refreshed cache of the Claude model catalog.
 pub struct ModelCatalogCache {
+    #[cfg(test)]
+    pub(crate) live_snapshot_calls: std::sync::atomic::AtomicUsize,
     inner: RwLock<CacheState>,
     http: reqwest::Client,
     credentials: CredentialSource,
@@ -666,6 +668,8 @@ impl ModelCatalogCache {
 
     fn with_credentials(credentials: CredentialSource) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            live_snapshot_calls: Default::default(),
             inner: RwLock::new(CacheState {
                 models: static_fallback_models(),
                 // Force the first `get_models()` call to treat this as stale
@@ -731,10 +735,24 @@ impl ModelCatalogCache {
         self.snapshot().await.models
     }
 
+    /// The catalog as cached right now, WITHOUT scheduling any refresh: a read-only read for
+    /// a capability preview, which must never spend a network request or open a connection.
+    /// The result is whatever is cached (at minimum the static fallback, `live: false`).
+    pub async fn cached_snapshot(&self) -> CatalogSnapshot {
+        let state = self.inner.read().await;
+        CatalogSnapshot {
+            models: state.models.clone(),
+            live: state.live,
+        }
+    }
+
     /// Like [`Self::get_models`], and whether the list came from the live
     /// Models API (`live`) or is the static fallback. The cognitive router
     /// reads the windows from here, and names "catalog offline" when not live.
     pub async fn snapshot(self: &Arc<Self>) -> CatalogSnapshot {
+        #[cfg(test)]
+        self.live_snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let needs_refresh = {
             let state = self.inner.read().await;
             !state.refreshing && state.fetched_at.elapsed() >= state.ttl
@@ -1742,6 +1760,8 @@ mod tests {
             base_url,
             default_model: None,
             context_window: None,
+            vision: None,
+            vision_probe: false,
             cost_source: "unknown".into(),
             credential_ref: "vault:anthropic-key".into(),
             host: None,

@@ -1,0 +1,93 @@
+{
+  "version": "codex-cli 0.174.0",
+  "transport": "app-server stdio + local fake Responses SSE + fake MCP",
+  "no_real_credentials": true,
+  "paid_model_calls": 0,
+  "cases": [
+    {
+      "case": "spawn_registry_baseline",
+      "effective_features": {
+        "code_mode_host": true,
+        "multi_agent": true,
+        "multi_agent_v2": false
+      },
+      "agents_max_depth_override": null,
+      "mcp_called": true,
+      "spawn_injections": 1,
+      "spawn_ack": {
+        "task_name": "/root/offline_child"
+      },
+      "native_registry": {
+        "agents": [
+          {
+            "agent_name": "/root",
+            "agent_status": "running"
+          },
+          {
+            "agent_name": "/root/offline_child",
+            "agent_status": "running"
+          }
+        ]
+      },
+      "local_http_requests": 4,
+      "process_exited": true
+    },
+    {
+      "case": "spawn_registry_flags_off",
+      "effective_features": {
+        "code_mode_host": true,
+        "multi_agent": false,
+        "multi_agent_v2": false
+      },
+      "agents_max_depth_override": null,
+      "mcp_called": true,
+      "spawn_injections": 1,
+      "spawn_ack": {
+        "task_name": "/root/offline_child"
+      },
+      "native_registry": {
+        "agents": [
+          {
+            "agent_name": "/root",
+            "agent_status": "running"
+          },
+          {
+            "agent_name": "/root/offline_child",
+            "agent_status": "running"
+          }
+        ]
+      },
+      "local_http_requests": 4,
+      "process_exited": true
+    },
+    {
+      "case": "spawn_registry_depth_zero",
+      "effective_features": {
+        "code_mode_host": true,
+        "multi_agent": false,
+        "multi_agent_v2": false
+      },
+      "agents_max_depth_override": 0,
+      "mcp_called": true,
+      "spawn_injections": 1,
+      "spawn_ack": {
+        "task_name": "/root/offline_child"
+      },
+      "native_registry": {
+        "agents": [
+          {
+            "agent_name": "/root",
+            "agent_status": "running"
+          },
+          {
+            "agent_name": "/root/offline_child",
+            "agent_status": "running"
+          }
+        ]
+      },
+      "local_http_requests": 4,
+      "process_exited": true
+    }
+  ],
+  "note": "Child creation is established by the native list_agents registry, not by classifying sparse incremental upstream requests."
+}

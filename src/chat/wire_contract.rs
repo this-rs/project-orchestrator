@@ -487,6 +487,13 @@ fn server_examples() -> Vec<ServerExample> {
                 index: Some(2),
                 // Only a refused permission scope carries it (`permission_scope_unsupported`).
                 request_id: Some(s("pr_1")),
+                // The full sample is a union of optional fields, not one causal operation.
+                image_diagnostic: Some(crate::chat::types::ImageDiagnostic {
+                    evidence: crate::chat::types::ImageEvidence {
+                        images: false,
+                        images_source: nexus_claude::agent::ImageSupportSource::Unknown,
+                    },
+                }),
             },
             ChatEvent::Error {
                 message: s("Tool execution failed: permission denied"),
@@ -495,6 +502,7 @@ fn server_examples() -> Vec<ServerExample> {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
         ),
         ServerExample::new(
@@ -631,6 +639,9 @@ fn server_examples() -> Vec<ServerExample> {
                 policy_mode: Some(s("ask")),
                 engine: Some(s("agent")),
                 degraded_features: Some(vec![s("hooks"), s("subagents")]),
+                host_context_diagnostics: vec![
+                    crate::chat::types::HostContextDiagnostic::HostGhLoginUnavailable,
+                ],
             },
             ChatEvent::SystemInit {
                 cli_session_id: s("cli-session-0001"),
@@ -644,6 +655,7 @@ fn server_examples() -> Vec<ServerExample> {
                 policy_mode: None,
                 engine: None,
                 degraded_features: None,
+                host_context_diagnostics: Vec::new(),
             },
         ),
         ServerExample::new(
@@ -1416,9 +1428,37 @@ fn derived_fields_mark_optional_and_nullable() {
         json!({ "type": "string", "required": false })
     );
 
+    // IMAGES57ff: keep the optional diagnostic in the full sample, never the
+    // legacy minimal sample. The nested six-origin evidence is typed by Error.
+    let error = &doc["events"]["error"];
+    assert_eq!(
+        error["fields"]["image_diagnostic"],
+        json!({"type": "object", "required": false})
+    );
+    assert_eq!(
+        error["examples"]["full"]["image_diagnostic"],
+        json!({
+            "evidence": {"images": false, "images_source": "unknown"}
+        })
+    );
+    assert!(error["examples"]["minimal"]
+        .get("image_diagnostic")
+        .is_none());
+
     // Empty `Vec` skipped → not required.
     let init = &doc["events"]["system_init"]["fields"];
     assert_eq!(init["tools"], json!({ "type": "array", "required": false }));
+    assert_eq!(
+        init["host_context_diagnostics"],
+        json!({"type":"array", "required":false})
+    );
+    assert_eq!(
+        doc["events"]["system_init"]["examples"]["full"]["host_context_diagnostics"],
+        json!(["host_gh_login_unavailable"])
+    );
+    assert!(doc["events"]["system_init"]["examples"]["minimal"]
+        .get("host_context_diagnostics")
+        .is_none());
 }
 
 #[test]

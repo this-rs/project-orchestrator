@@ -43,7 +43,7 @@ use crate::neo4j::traits::*;
 use super::prompt::TOOL_REFERENCE;
 use super::prompt_sections::{
     adapt_subagent_vocabulary, assemble_sections, assemble_sections_weighted, child_section,
-    extract_tool_reference, SECTION_ISO_SCENE,
+    extract_tool_reference, subagent_takeover_section, SECTION_ISO_SCENE,
 };
 use super::routing::{HeuristicRouter, RoutingContext, RoutingDecisionRecord, RoutingProvider};
 use super::stages::status_injection::ProtocolRunStatus;
@@ -69,6 +69,10 @@ pub struct PromptAudience {
     /// notes in its prompt, so a safety classifier does not refuse the turn for context it
     /// never needed. The default is `Restricted` (a root session on Claude Code).
     pub content_policy: super::content_policy::ContentPolicy,
+    /// PO took this Claude Code conversation's sub-agent tool over (AUTO-SUB,
+    /// [`super::subagent_takeover`]): the prompt names the substitute. `false` by default and
+    /// for every other session — the prompt is then unchanged byte for byte.
+    pub subagent_takeover: bool,
 }
 
 impl PromptAudience {
@@ -99,7 +103,14 @@ impl PromptAudience {
             child,
             spawned: spawned_by.is_some_and(|s| !s.trim().is_empty()),
             content_policy: super::content_policy::provider_content_policy(provider_id),
+            subagent_takeover: false,
         }
+    }
+
+    /// This audience, with the sub-agent tool taken over (or not).
+    pub fn with_subagent_takeover(mut self, taken_over: bool) -> Self {
+        self.subagent_takeover = taken_over;
+        self
     }
 
     /// Whether a person reads this conversation's answers in the PO interface, which
@@ -384,6 +395,14 @@ impl FsmPromptComposer {
         if let Some(frame) = &input.audience.child {
             child_owned = child_section(frame);
             parts.push(&child_owned);
+        }
+
+        // AUTO-SUB: the built-in sub-agent tool was taken over — name the substitute, so the
+        // model calls it instead of trying the refused built-in first.
+        let takeover_owned;
+        if input.audience.subagent_takeover {
+            takeover_owned = subagent_takeover_section();
+            parts.push(&takeover_owned);
         }
 
         let cite_owned;
@@ -972,6 +991,31 @@ mod tests {
                 "{spawned:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_takeover_section_is_there_only_when_the_tool_was_taken_over() {
+        let heading = "## Sub-agents in this conversation";
+        let plain = FsmPromptComposer::compose(&ComposerInput {
+            audience: PromptAudience::of(None, "claude-code"),
+            ..plan_input()
+        });
+        assert!(!plain.contains(heading), "no takeover, no section");
+        assert!(!plain.contains("built-in `Task` / `Agent` tool is disabled"));
+        let taken = FsmPromptComposer::compose(&ComposerInput {
+            audience: PromptAudience::of(None, "claude-code").with_subagent_takeover(true),
+            ..plan_input()
+        });
+        assert!(taken.contains(heading), "takeover names the substitute");
+        assert!(taken.contains("`mcp__project-orchestrator__chat`"));
+        assert!(taken.contains("action: \"run_subagent\""));
+        assert!(taken.contains("<task-notification>"));
+        // Off, the prompt is the same byte for byte as an audience that never heard of it.
+        let off = FsmPromptComposer::compose(&ComposerInput {
+            audience: PromptAudience::of(None, "claude-code").with_subagent_takeover(false),
+            ..plan_input()
+        });
+        assert_eq!(off, plain);
     }
 
     #[test]

@@ -2944,9 +2944,10 @@ mod auto_on_a_locked_vault {
         let s = setup(Given::default()).await;
         unlock(&s).await;
         let routing = s.manager.cognitive_routing().unwrap();
+        let generation = crate::chat::process_env::LaunchSnapshot::capture().generation;
         routing
             .health
-            .put("local", false, std::time::Instant::now());
+            .put("local", generation, false, std::time::Instant::now());
         s.manager.vault_unlocked().await;
         resolve(&s)
             .await
@@ -3081,6 +3082,7 @@ mod turn_routing {
                     model: (*m).to_owned(),
                     supports_tools: true,
                     supports_images: true,
+                    images_source: nexus_claude::agent::ImageSupportSource::Configured,
                     context_window: Some(200_000),
                     window_unknown: None,
                     price: None,
@@ -5145,6 +5147,7 @@ mod provider_switch {
                     .into(),
                     supports_tools: true,
                     supports_images: false,
+                    images_source: nexus_claude::agent::ImageSupportSource::Configured,
                     context_window: Some(32_000),
                     window_unknown: None,
                     price: None,
@@ -15167,6 +15170,55 @@ mod native_subagents {
         );
     }
 
+    /// The MCP substitute waits for the opening, not for the answer, and keeps the
+    /// caller's signed ceiling even when the parent's current mode is wider.
+    #[tokio::test]
+    async fn a_subagent_launch_keeps_the_signed_ceiling_and_reports_the_live_pair() {
+        let r = rig_with(answer("CHILD-ANSWER"), "bypassPermissions", 0, 600, None, 0).await;
+        let launched = r
+            .manager
+            .clone()
+            .launch_subagent(
+                &r.parent,
+                None,
+                &SubagentRequest::new("signed_launch", "do it"),
+                Some("plan"),
+            )
+            .await
+            .expect("the launch opens a child");
+        let children = r.children().await;
+        assert_eq!(children.len(), 1);
+        assert_eq!(launched.child_session_id, children[0].id.to_string());
+        assert_eq!(launched.provider, "claude-code");
+        assert_eq!(launched.model, children[0].model);
+        assert_eq!(launched.tool_use_id, "signed_launch");
+        assert_eq!(children[0].permission_mode.as_deref(), Some("plan"));
+        // A fast child can already be finished when its launch receipt reaches the
+        // caller. The durable record and its report, not a racy live snapshot, prove it ran.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let events = r.events_of(&r.parent).await;
+            if events
+                .iter()
+                .any(|e| e.event_type == "background_output" && e.data.contains("CHILD-ANSWER"))
+            {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| e.event_type == "user_message"
+                            && e.data.contains("task-notification")),
+                    "the report is not human input"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the parent never received the background report: {events:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     /// Lot review of #721, finding 1 (decision ed628dad): a child opened by the `Agent` tool
     /// emits exactly ONE CRUD `created`, whose payload names its parent — the client then
     /// refetches its `/children`, where the record's `tool_use_id` joins it to the call. Red
@@ -16060,6 +16112,15 @@ mod native_subagents {
     /// the parent's provider and model.
     #[tokio::test]
     async fn an_auto_parent_routes_its_subagent_to_the_deciders_pick() {
+        assert_auto_subagent_routing(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_auto_subagent_keeps_the_parents_explicit_model_pool() {
+        assert_auto_subagent_routing(true).await;
+    }
+
+    async fn assert_auto_subagent_routing(explicit_pool: bool) {
         // The parent (a pilot) stays on the native built-in; the child (an executor) is
         // routed to a second native provider.
         struct RoleAwareDecider;
@@ -16187,6 +16248,18 @@ mod native_subagents {
         req.message = String::new();
         req.cwd = project.root_path.clone();
         req.routing_mode = Some(crate::chat::provider::cognitive::ConversationRoutingMode::Full);
+        if explicit_pool {
+            req.routing_pool = Some(vec![
+                crate::chat::types::RoutingPoolEntry {
+                    provider: "claude-code".into(),
+                    model: "m".into(),
+                },
+                crate::chat::types::RoutingPoolEntry {
+                    provider: "deepseek".into(),
+                    model: "d1".into(),
+                },
+            ]);
+        }
         let parent = manager.create_session(&req).await.unwrap().session_id;
         // The parent stays on its own pair (the decider's `Pilot` pick); what the child
         // opens is read below, so an inherited provider would be visible here.
@@ -16216,6 +16289,13 @@ mod native_subagents {
             "the child opens on the router's pair, not the parent's"
         );
         assert_eq!(children[0].model, "d1");
+        if explicit_pool {
+            assert_eq!(
+                children[0].routing_pool, pnode.routing_pool,
+                "the child keeps the selected pairs, not the whole catalogue"
+            );
+            assert!(children[0].routing_pool.is_some());
+        }
     }
 
     /// AUTO-SUB (review point 4): a model pinned BY HAND on an Auto parent is never moved,
@@ -16700,6 +16780,7 @@ mod file_scope_lift {
             embedded_obscura: false,
             deny_paths: vec![ssh.clone()],
             host_home: None,
+            process_path: None,
         };
         let consents = nt::GraphConsents(Arc::new(crate::neo4j::mock::MockGraphStore::new()));
         let policy =

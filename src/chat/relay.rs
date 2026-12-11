@@ -248,6 +248,12 @@ pub struct RelayedFrom {
     /// session id (and thus segment seed) — keeps every segment id byte-identical, so the
     /// store's `PRECEDES` links stay valid (no re-base, no orphaning).
     pub next_turn: u32,
+    /// The message being relayed is already in the thread (the turn that failed showed it):
+    /// it is sent to the target, and neither stored nor shown a second time.
+    pub message_already_shown: bool,
+    /// Identity and provenance of the turn when the move happens BEFORE the message was
+    /// stored: the target writes the line under the id already acknowledged to the sender.
+    pub stamp: crate::chat::provenance::TurnStamp,
 }
 
 impl RelayedFrom {
@@ -618,6 +624,8 @@ mod tests {
             conversation_id: None,
             segments: Some(snapshot.clone()),
             next_turn: 2,
+            message_already_shown: false,
+            stamp: Default::default(),
         };
 
         // The snapshot and the turn counter travel with the relay, byte for byte.

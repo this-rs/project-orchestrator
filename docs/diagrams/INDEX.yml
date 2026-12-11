@@ -90,7 +90,7 @@ diagrams:
     file: docs/diagrams/po-chat-manager.mmd
     covers:
       - "backend:src/chat/manager/recovery.rs"
-      - "backend:src/chat/{mod,manager,cost,anchor,anchor_resolver,eval_transverse,agent_e2e_tests,tree,drain,post_stream,control_pump,oob_listener,config,process_env,types,skill_hook,post_tool_hook,hook_ledger,cli_auth,cli_version,model_catalog,compaction_context,message_attachments,pending_queue,posture,relay,refs_wiring_tests,untrusted,neutral_place,session_record,tool_clock,retrieval_trigger,segment_state,segment_tap,event_stream}.rs"
+      - "backend:src/chat/{mod,manager,cost,anchor,anchor_resolver,eval_transverse,agent_e2e_tests,tree,drain,post_stream,control_pump,oob_listener,config,process_env,types,skill_hook,post_tool_hook,hook_ledger,cli_auth,cli_version,model_catalog,compaction_context,message_attachments,pending_queue,posture,relay,refs_wiring_tests,subagent_takeover_agent_tests,subagent_legacy_empty_tests,auto_sub_live_tests,untrusted,neutral_place,session_record,tool_clock,retrieval_trigger,segment_state,segment_tap,event_stream}.rs"
       - "backend:src/notes/coactivation.rs"
       # Arbitrage (PR registre de recuperation) : le registre est appele par
       # notes::manager (entree po-knowledge-notes encore `planned`, donc sans
@@ -120,7 +120,7 @@ diagrams:
     # Arbitrage : auth/middleware.rs reste a po-api ; ici le jeton de session lie
     # (jwt.rs, jwt_crypto.rs, agent_tokens.rs) et l'enveloppe d'une session enfant (chat/envelope.rs).
     covers:
-      - "backend:src/chat/{envelope,delegation_limits,subagents,mirror,session_pool,cancelled_parents}.rs"
+      - "backend:src/chat/{envelope,delegation_limits,subagents,subagent_takeover,subagent_types,subagent_type_policy_tests,auto_review,auto_review_regression_tests,subagent_review_durability_tests,mirror,session_pool,cancelled_parents}.rs"
       - "backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile,token_file,renewal}.rs"
   - name: po-execution-place
     owner: theotime
@@ -140,7 +140,7 @@ diagrams:
       # Arbitrage (H01, provenance) : provenance.rs decide l'auteur d'une parole directe et
       # le contrat de la ligne attribuee ; son ecriture se fait dans emit_one du runtime
       # d'agent, seul bras qui la porte. Il rejoint donc ce dessin, pas po-chat-manager.
-      - "backend:src/chat/{agent_runtime,agent_hooks,cancel_relay,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
+      - "backend:src/chat/{agent_runtime,agent_adoption_lifetime_tests,agent_hooks,cancel_relay,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
       - "backend:src/chat/provider/{transcripts,hooks}.rs"
       - "backend:src/api/team_handlers.rs"
       - "backend:src/chat/activation_registry.rs"

@@ -593,12 +593,24 @@ pub async fn list_pending_execution_places(
     Ok(Json(views))
 }
 
-/// GET /api/execution-places/{id} — a pending placement.
+/// The person a placement read is answered for: the `sub` of a person's own token, of their MCP
+/// token or of an agent session token minted for them (`person_behind`). A read is not an answer,
+/// so an agent reading for its person is served; the server's account, the anonymous user and
+/// any other token see nothing.
+fn reading_person(claims: Option<&axum::Extension<Claims>>) -> Option<&str> {
+    claims.and_then(|c| crate::chat::manager::person_behind(&c.0))
+}
+
+/// GET /api/execution-places/{id} — a pending placement, to its owner only. Anyone else gets the
+/// same 404 as for a placement that does not exist.
 pub async fn get_execution_place(
+    claims: Option<axum::Extension<Claims>>,
     Path(placement_id): Path<Uuid>,
 ) -> Result<Json<ExecutionPlaceView>, AppError> {
+    let person = reading_person(claims.as_ref());
     let pending = PLACEMENTS
         .get(placement_id, Utc::now())
+        .filter(|p| person == Some(p.owner.as_str()))
         .ok_or_else(|| PlacementError::NotFound(placement_id).into_app_error())?;
     Ok(Json(ExecutionPlaceView::of(
         &PlacementMeta::of_pending(&pending),
@@ -606,17 +618,27 @@ pub async fn get_execution_place(
     )))
 }
 
-/// GET /api/tasks/{task_id}/execution-places — the audit of a task, oldest first.
+/// GET /api/tasks/{task_id}/execution-places — the audit of a task, oldest first: the entries of
+/// the caller's own placements only. Nothing of theirs (another person's task, a task without
+/// placements, no person behind the token): 404, so the audit's existence does not leak.
 pub async fn list_execution_place_events(
     State(state): State<OrchestratorState>,
+    claims: Option<axum::Extension<Claims>>,
     Path(task_id): Path<Uuid>,
 ) -> Result<Json<Vec<ExecutionPlaceEvent>>, AppError> {
-    let events = state
+    let person = reading_person(claims.as_ref());
+    let mut events = state
         .orchestrator
         .neo4j_arc()
         .list_execution_place_events(task_id)
         .await
         .map_err(AppError::Internal)?;
+    events.retain(|e| person == Some(e.owner.as_str()));
+    if events.is_empty() {
+        return Err(AppError::NotFound(format!(
+            "No execution place found for task {task_id}"
+        )));
+    }
     Ok(Json(events))
 }
 
@@ -1151,6 +1173,131 @@ mod tests {
             }
             other => panic!("expected 400, got {other:?}"),
         }
+    }
+
+    // ── Reads are scoped to the placement's owner (EXEC-PLACE-SCOPE) ─────────
+
+    async fn read_placement(
+        claims: Option<Claims>,
+        id: Uuid,
+    ) -> Result<Json<ExecutionPlaceView>, AppError> {
+        get_execution_place(claims.map(axum::Extension), Path(id)).await
+    }
+
+    async fn read_audit(
+        f: &Fixture,
+        claims: Option<Claims>,
+    ) -> Result<Json<Vec<ExecutionPlaceEvent>>, AppError> {
+        list_execution_place_events(
+            State(f.state.clone()),
+            claims.map(axum::Extension),
+            Path(f.task_id),
+        )
+        .await
+    }
+
+    fn agent_of(sub: &str) -> Claims {
+        let mut agent = Claims::person(sub, "p@example.org", "P");
+        agent.token_type = Some(crate::auth::jwt::TOKEN_TYPE_AGENT_SESSION.to_string());
+        agent
+    }
+
+    /// Every caller that is not the placement's person: another person (and their agent), the
+    /// server's account, the anonymous user, no claims at all.
+    fn strangers() -> Vec<Option<Claims>> {
+        vec![
+            Some(Claims::person("someone-else", "o@example.org", "O")),
+            Some(agent_of("someone-else")),
+            Some(Claims::service_account("runner")),
+            Some(Claims::anonymous()),
+            None,
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_pending_placement_is_read_by_its_owner_only() {
+        let f = fixture(Some(OWNER), None).await;
+        let pending = ask(&f).await.unwrap();
+        let id = pending.execution_place.placement_id;
+        for stranger in strangers() {
+            match read_placement(stranger.clone(), id).await {
+                Err(AppError::NotFound(_)) => {}
+                other => panic!("{stranger:?} must get 404, got {other:?}"),
+            }
+        }
+        // Out of scope reads exactly like a placement that does not exist.
+        let unknown = read_placement(
+            Some(Claims::person(OWNER, "p@example.org", "P")),
+            Uuid::new_v4(),
+        )
+        .await;
+        assert!(matches!(unknown, Err(AppError::NotFound(_))));
+        // The owner, with their own token or their agent's, is served the same view as before.
+        let expected = serde_json::to_value(&pending.execution_place).unwrap();
+        for owner in [Claims::person(OWNER, "p@example.org", "P"), agent_of(OWNER)] {
+            let Json(view) = read_placement(Some(owner), id).await.unwrap();
+            assert_eq!(serde_json::to_value(&view).unwrap(), expected);
+        }
+        PLACEMENTS.discard(id);
+    }
+
+    #[tokio::test]
+    async fn the_audit_of_a_task_is_read_by_its_owner_only() {
+        let f = fixture(Some(OWNER), None).await;
+        let pending = ask(&f).await.unwrap();
+        let id = pending.execution_place.placement_id;
+        let _ = reject_execution_place(
+            State(f.state.clone()),
+            Some(axum::Extension(Claims::person(OWNER, "p@example.org", "P"))),
+            axum::http::HeaderMap::new(),
+            Path(id),
+        )
+        .await
+        .unwrap();
+        for stranger in strangers() {
+            match read_audit(&f, stranger.clone()).await {
+                Err(AppError::NotFound(_)) => {}
+                other => panic!("{stranger:?} must get 404, got {other:?}"),
+            }
+        }
+        // The owner (own token or their agent's: the MCP reader passes the caller's token) is
+        // served the whole audit, unchanged on the wire.
+        let stored = f.mock.list_execution_place_events(f.task_id).await.unwrap();
+        assert_eq!(stored.len(), 2);
+        for owner in [Claims::person(OWNER, "p@example.org", "P"), agent_of(OWNER)] {
+            let Json(events) = read_audit(&f, Some(owner)).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&events).unwrap(),
+                serde_json::to_value(&stored).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_audit_shows_a_person_only_their_own_placements() {
+        let f = fixture(Some(OWNER), None).await;
+        let pending = ask(&f).await.unwrap();
+        PLACEMENTS.discard(pending.execution_place.placement_id);
+        // Another person's placement on the same task.
+        let mut theirs = f.mock.list_execution_place_events(f.task_id).await.unwrap()[0].clone();
+        theirs.id = Uuid::new_v4();
+        theirs.placement_id = Uuid::new_v4();
+        theirs.owner = "someone-else".to_string();
+        theirs.requested_by = "person:someone-else".to_string();
+        f.mock.create_execution_place_event(&theirs).await.unwrap();
+        let Json(mine) = read_audit(&f, Some(Claims::person(OWNER, "p@example.org", "P")))
+            .await
+            .unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].placement_id, pending.execution_place.placement_id);
+        let Json(other) = read_audit(
+            &f,
+            Some(Claims::person("someone-else", "o@example.org", "O")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].placement_id, theirs.placement_id);
     }
 
     #[test]

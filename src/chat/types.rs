@@ -706,6 +706,68 @@ impl BackgroundTool {
     }
 }
 
+/// Closed, value-free operational causes produced by the backend host-auth seam.
+/// Not provider capabilities, helper output, an identity, or an authentication grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostContextDiagnostic {
+    HostGhNotFound,
+    HostGhLoginUnavailable,
+    HostGhLaunchFailed,
+    HostGhTimeout,
+    HostGhInvalidOutput,
+    HostGhEmptyToken,
+}
+
+impl HostContextDiagnostic {
+    /// Read ONLY the backend-built launch extension, before handing the spec to
+    /// a provider. Unknown values/details are discarded, never displayed or logged.
+    pub(crate) fn from_launch_extension(value: Option<&serde_json::Value>) -> Vec<Self> {
+        let diagnostics: std::collections::BTreeSet<Self> = value
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|code| match code {
+                "host_gh_not_found" => Some(Self::HostGhNotFound),
+                "host_gh_login_unavailable" => Some(Self::HostGhLoginUnavailable),
+                "host_gh_launch_failed" => Some(Self::HostGhLaunchFailed),
+                "host_gh_timeout" => Some(Self::HostGhTimeout),
+                "host_gh_invalid_output" => Some(Self::HostGhInvalidOutput),
+                "host_gh_empty_token" => Some(Self::HostGhEmptyToken),
+                _ => None,
+            })
+            .collect();
+        // At most the six distinct enum variants, even with repeated input codes.
+        diagnostics.into_iter().collect()
+    }
+}
+
+/// The image facts of the session actually attempted, captured immediately before
+/// its send. The source keeps the SDK's six origins; an unknown fact is not a
+/// negative assertion about the model or permission to send another image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageEvidence {
+    pub images: bool,
+    pub images_source: nexus_claude::agent::ImageSupportSource,
+}
+
+impl From<&nexus_claude::agent::Capabilities> for ImageEvidence {
+    fn from(capabilities: &nexus_claude::agent::Capabilities) -> Self {
+        Self {
+            images: capabilities.images,
+            images_source: capabilities.images_source,
+        }
+    }
+}
+
+/// Diagnostic of ONE rejected image operation, not a capability change or gate.
+/// No routing-pool projection is invented when this attempt has no such fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageDiagnostic {
+    pub evidence: ImageEvidence,
+}
+
 /// Events emitted by the chat system (sent via WebSocket / broadcast)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -964,6 +1026,10 @@ pub enum ChatEvent {
         /// several requests waiting puts the refusal on the right one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The pre-send facts of this attempted session, only for Unsupported(images).
+        /// Absent on legacy events and on other refusal causes; never changes the gate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_diagnostic: Option<ImageDiagnostic>,
     },
     /// User's decision on a permission request (allow or deny).
     /// Persisted alongside the original PermissionRequest so the decision
@@ -1063,6 +1129,10 @@ pub enum ChatEvent {
         /// `kind_degraded`, `manager::host_degraded`). Empty on the legacy engine.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         degraded_features: Option<Vec<String>>,
+        /// Backend launch diagnostics only. Empty/absent does not attest host auth;
+        /// the runtime replaces any provider-supplied value with its own launch facts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        host_context_diagnostics: Vec<HostContextDiagnostic>,
     },
     /// Claude Code Dynamic Workflow lifecycle event (intra-task sub-agent fan-out).
     ///
@@ -1686,6 +1756,8 @@ pub enum EffectiveCause {
     PoolHasIt,
     /// The pool is built and none of its eligible candidates has it.
     PoolLacksIt,
+    /// No candidate is eligible; this does not assert that the models lack vision.
+    PoolUnavailable,
 }
 
 /// One capability of a conversation as the user and the composer may rely on it: the
@@ -1701,6 +1773,9 @@ pub struct EffectiveCapability {
     /// The candidates that have it, when the routing pool was read (who PO can route to).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<RoutingPoolEntry>,
+    /// Stable rejection codes, without credentials or request contents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_reasons: Vec<String>,
 }
 
 impl EffectiveCapability {
@@ -1715,6 +1790,7 @@ impl EffectiveCapability {
                 cause
             },
             via: Vec::new(),
+            unavailable_reasons: Vec::new(),
         }
     }
 }
@@ -2545,6 +2621,116 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn host_context_launch_extension_keeps_only_the_six_typed_codes() {
+        use crate::chat::provider::nexus_tools::HostAuthError;
+        let causes = [
+            HostAuthError::GhNotFound,
+            HostAuthError::GhLoginUnavailable,
+            HostAuthError::GhLaunchFailed,
+            HostAuthError::GhTimeout,
+            HostAuthError::GhInvalidOutput,
+            HostAuthError::GhEmptyToken,
+        ];
+        for cause in causes {
+            let value = serde_json::json!([cause.code()]);
+            let codes = HostContextDiagnostic::from_launch_extension(Some(&value));
+            assert_eq!(serde_json::to_value(codes).unwrap(), value);
+        }
+        let mixed = serde_json::json!([
+            "host_gh_timeout", "host_gh_timeout", "host_arbitrary_error",
+            "TEST_ONLY_PRIVATE_OUTPUT:/private/test", {"detail":"TEST_ONLY_TOKEN"}, null, 123
+        ]);
+        let codes = HostContextDiagnostic::from_launch_extension(Some(&mixed));
+        assert_eq!(codes, [HostContextDiagnostic::HostGhTimeout]);
+        assert_eq!(
+            serde_json::to_value(codes).unwrap(),
+            serde_json::json!(["host_gh_timeout"])
+        );
+        for malformed in [
+            serde_json::Value::Null,
+            serde_json::json!({"code":"host_gh_timeout"}),
+            serde_json::json!("host_gh_timeout"),
+        ] {
+            assert!(HostContextDiagnostic::from_launch_extension(Some(&malformed)).is_empty());
+        }
+        assert!(HostContextDiagnostic::from_launch_extension(None).is_empty());
+    }
+
+    #[test]
+    fn host_context_wire_codes_reject_arbitrary_provider_details() {
+        for value in [
+            serde_json::json!("host_unrecognised"),
+            serde_json::json!({"code":"host_gh_timeout"}),
+            serde_json::json!("TEST_ONLY_PRIVATE_OUTPUT:/private/test"),
+        ] {
+            assert!(serde_json::from_value::<HostContextDiagnostic>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_system_init_omits_host_context_diagnostics_and_still_round_trips() {
+        let old = serde_json::json!({"type":"system_init", "cli_session_id":"legacy"});
+        let event: ChatEvent = serde_json::from_value(old.clone()).unwrap();
+        assert!(
+            matches!(&event, ChatEvent::SystemInit {host_context_diagnostics, ..} if host_context_diagnostics.is_empty())
+        );
+        assert_eq!(serde_json::to_value(event).unwrap(), old);
+    }
+
+    #[test]
+    fn legacy_errors_omit_image_diagnostic_and_still_round_trip() {
+        let legacy = serde_json::json!({
+            "type": "error", "message": "unchanged", "code": "images_refused",
+            "reason": "unsupported", "request_id": "request-1"
+        });
+        let event: ChatEvent = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            &event,
+            ChatEvent::Error {
+                image_diagnostic: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+    }
+
+    #[test]
+    fn image_diagnostic_round_trips_all_six_origins_without_rewriting_positive_evidence() {
+        use nexus_claude::agent::ImageSupportSource;
+        for (images, source, spelling) in [
+            (false, ImageSupportSource::Unknown, "unknown"),
+            (false, ImageSupportSource::Adapter, "adapter"),
+            (false, ImageSupportSource::Catalog, "catalog"),
+            (true, ImageSupportSource::Reported, "reported"),
+            (false, ImageSupportSource::Configured, "configured"),
+            (false, ImageSupportSource::Probed, "probed"),
+        ] {
+            let wire = serde_json::json!({
+                "type": "error", "message": "unchanged", "code": "images_refused",
+                "reason": "unsupported", "image_diagnostic": {
+                    "evidence": { "images": images, "images_source": spelling }
+                }
+            });
+            let event: ChatEvent = serde_json::from_value(wire.clone()).unwrap();
+            let ChatEvent::Error {
+                image_diagnostic: Some(diagnostic),
+                ..
+            } = &event
+            else {
+                panic!("the typed diagnostic was lost");
+            };
+            assert_eq!(
+                diagnostic.evidence,
+                ImageEvidence {
+                    images,
+                    images_source: source
+                }
+            );
+            assert_eq!(serde_json::to_value(event).unwrap(), wire);
+        }
+    }
+
+    #[test]
     fn test_chat_request_deserialize() {
         let json = r#"{
             "message": "Hello",
@@ -2819,6 +3005,7 @@ mod tests {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::PermissionDecision {
                 id: "pr_1".into(),
@@ -2872,6 +3059,7 @@ mod tests {
                 policy_mode: None,
                 engine: None,
                 degraded_features: None,
+                host_context_diagnostics: Vec::new(),
             },
             ChatEvent::SystemInit {
                 cli_session_id: "cli-init-456".into(),
@@ -2885,6 +3073,7 @@ mod tests {
                 policy_mode: None,
                 engine: None,
                 degraded_features: None,
+                host_context_diagnostics: Vec::new(),
             },
             ChatEvent::AutoContinue {
                 session_id: "sess-auto-1".into(),
@@ -3235,6 +3424,7 @@ mod tests {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::PermissionRequest {
                 id: "pr1".into(),
@@ -4490,6 +4680,27 @@ mod pool_spans_providers_tests {
             changed("m2", None).fingerprint(),
             Some("model_changed:m2:".to_string()),
             "a switch without a reason keeps its plain key"
+        );
+    }
+}
+
+#[cfg(test)]
+mod effective_capability_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_effective_capabilities_read_without_rejection_details() {
+        let old =
+            serde_json::json!({"value":false,"source":"routing_pool","cause":"pool_lacks_it"});
+        let capability: EffectiveCapability = serde_json::from_value(old).unwrap();
+        assert!(capability.unavailable_reasons.is_empty());
+        let mut next = EffectiveCapability::snapshot(false, EffectiveCause::PoolUnavailable);
+        next.unavailable_reasons.push("window_unknown".into());
+        let wire = serde_json::to_value(next).unwrap();
+        assert_eq!(wire["cause"], "pool_unavailable");
+        assert_eq!(
+            wire["unavailable_reasons"],
+            serde_json::json!(["window_unknown"])
         );
     }
 }

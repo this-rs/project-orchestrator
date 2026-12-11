@@ -172,6 +172,90 @@ fn picks(f: &[crate::chat::provider::errors::FallbackModel]) -> Vec<(String, Str
 }
 
 #[test]
+fn a_402_tries_the_same_providers_other_models_before_another_provider() {
+    let pool = [
+        ("claude-code", "claude-fable-5-1"),
+        ("codex", "gpt-6.1-sol"),
+        ("claude-code", "claude-opus-5-5"),
+        ("deepseek", "deepseek-v4-pro"),
+    ];
+    let picked = order_fallbacks(pool, "claude-code", Some("claude-fable-5-1"), |_, _| true);
+    assert_eq!(
+        picked,
+        Some(("claude-code".into(), "claude-opus-5-5".into())),
+        "a sibling model of the refused one comes before any other provider"
+    );
+}
+
+#[test]
+fn a_fallback_skips_held_models_and_never_returns_the_refused_pair() {
+    let pool = [
+        ("claude-code", "claude-fable-5-1"),
+        ("claude-code", "claude-opus-5-5"),
+        ("codex", "gpt-6.1-sol"),
+    ];
+    let eligible =
+        |provider: &str, model: &str| !(provider == "claude-code" && model == "claude-opus-5-5");
+    assert_eq!(
+        order_fallbacks(pool, "claude-code", Some("claude-fable-5-1"), eligible),
+        Some(("codex".into(), "gpt-6.1-sol".into())),
+        "a held sibling is skipped, the next provider takes over"
+    );
+    assert_eq!(
+        order_fallbacks(
+            [("claude-code", "claude-fable-5-1")],
+            "claude-code",
+            Some("claude-fable-5-1"),
+            |_, _| true
+        ),
+        None,
+        "the refused pair alone offers nothing"
+    );
+}
+
+#[test]
+fn a_held_sibling_sends_the_fallback_to_another_provider_first() {
+    let pool = [("a", "m1"), ("a", "m2"), ("a", "m3"), ("b", "n")];
+    let held = |provider: &str, model: &str| !(provider == "a" && model == "m1");
+    assert_eq!(
+        order_fallbacks(pool, "a", Some("m2"), held),
+        Some(("b".into(), "n".into())),
+        "m1 is already held: m3 comes after the other provider"
+    );
+    assert_eq!(
+        order_fallbacks([("a", "m1"), ("a", "m3")], "a", Some("m2"), held),
+        Some(("a".into(), "m3".into())),
+        "with nobody else, the free sibling still serves"
+    );
+}
+
+#[test]
+fn the_project_pool_only_offers_usable_candidates() {
+    use crate::chat::provider::cognitive::candidates::ModelFacts;
+    let mut caps = nexus_claude::agent::Capabilities::default();
+    caps.tools = true;
+    let facts =
+        |healthy, allowed| ModelFacts::from_capabilities("a", "m", &caps, None, healthy, allowed);
+    assert!(fallback_worthy(&facts(Some(true), true)));
+    assert!(fallback_worthy(&facts(None, true)), "not measured stays in");
+    assert!(!fallback_worthy(&facts(Some(false), true)), "unhealthy");
+    assert!(!fallback_worthy(&facts(Some(true), false)), "not consented");
+    let mut unprobed = facts(Some(true), true);
+    unprobed.supports_tools = false;
+    assert!(fallback_worthy(&unprobed), "not probed yet stays in");
+}
+
+#[test]
+fn a_non_402_failure_leaves_the_whole_provider_out_as_before() {
+    let pool = [("claude-code", "claude-opus-5-5"), ("codex", "gpt-6.1-sol")];
+    assert_eq!(
+        order_fallbacks(pool, "claude-code", None, |_, _| true),
+        Some(("codex".into(), "gpt-6.1-sol".into())),
+        "no model named: the provider is the unit of the failure"
+    );
+}
+
+#[test]
 fn fallbacks_are_the_pick_then_eligible_alternatives_without_the_vault() {
     let d = decision_with(
         Some(("codex", "gpt-5")),
