@@ -131,6 +131,10 @@ pub struct MockGraphStore {
     pub documents: RwLock<HashMap<Uuid, Document>>,
     /// Chunks keyed by their document's id (cascade deletion mirrors HAS_CHUNK)
     pub document_chunks: RwLock<HashMap<Uuid, Vec<DocumentChunk>>>,
+    /// Epistemic sources, observations and deductions keyed by id.
+    pub epistemic_sources: RwLock<HashMap<Uuid, crate::epistemic::Source>>,
+    pub epistemic_observations: RwLock<HashMap<Uuid, crate::epistemic::Observation>>,
+    pub epistemic_deductions: RwLock<HashMap<Uuid, crate::epistemic::Deduction>>,
     /// What `add_discussed` was asked, in order (the entity extraction of a chat message).
     pub discussed_calls: RwLock<Vec<DiscussedCall>>,
     /// LINKED_TO edges between a document and knowledge entities, stored
@@ -525,6 +529,9 @@ impl MockGraphStore {
             notes: RwLock::new(HashMap::new()),
             documents: RwLock::new(HashMap::new()),
             document_chunks: RwLock::new(HashMap::new()),
+            epistemic_sources: RwLock::new(HashMap::new()),
+            epistemic_observations: RwLock::new(HashMap::new()),
+            epistemic_deductions: RwLock::new(HashMap::new()),
             discussed_calls: RwLock::new(Vec::new()),
             document_links: RwLock::new(HashMap::new()),
             chat_sessions: RwLock::new(HashMap::new()),
@@ -12229,6 +12236,59 @@ impl NoteStore for MockGraphStore {
             .await
             .insert(document.id, Vec::new());
         self.upsert_document_chunks(document.id, chunks).await?;
+        Ok(())
+    }
+
+    async fn create_epistemic_source(&self, source: &crate::epistemic::Source) -> Result<()> {
+        self.epistemic_sources
+            .write()
+            .await
+            .insert(source.id, source.clone());
+        Ok(())
+    }
+
+    async fn create_observation(&self, observation: &crate::epistemic::Observation) -> Result<()> {
+        if !self
+            .epistemic_sources
+            .read()
+            .await
+            .contains_key(&observation.source_id)
+        {
+            anyhow::bail!(
+                "observation {} not written: source {} is not in the graph",
+                observation.id,
+                observation.source_id
+            );
+        }
+        self.epistemic_observations
+            .write()
+            .await
+            .insert(observation.id, observation.clone());
+        Ok(())
+    }
+
+    async fn create_deduction(&self, deduction: &crate::epistemic::Deduction) -> Result<()> {
+        let missing: Vec<String> = {
+            let observations = self.epistemic_observations.read().await;
+            let deductions = self.epistemic_deductions.read().await;
+            deduction
+                .premises
+                .iter()
+                .filter(|p| !observations.contains_key(p) && !deductions.contains_key(p))
+                .map(Uuid::to_string)
+                .collect()
+        };
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "deduction {} refused: premises not in the graph: {}",
+                deduction.id,
+                missing.join(", ")
+            );
+        }
+        self.epistemic_deductions
+            .write()
+            .await
+            .insert(deduction.id, deduction.clone());
         Ok(())
     }
 

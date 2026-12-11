@@ -1967,6 +1967,27 @@ impl NoteStore for Neo4jClient {
         self.create_document(document, chunks).await
     }
 
+    async fn create_epistemic_source(
+        &self,
+        source: &crate::epistemic::Source,
+    ) -> anyhow::Result<()> {
+        Neo4jClient::create_epistemic_source(self, source).await
+    }
+
+    async fn create_observation(
+        &self,
+        observation: &crate::epistemic::Observation,
+    ) -> anyhow::Result<()> {
+        Neo4jClient::create_observation(self, observation).await
+    }
+
+    async fn create_deduction(
+        &self,
+        deduction: &crate::epistemic::Deduction,
+    ) -> anyhow::Result<()> {
+        Neo4jClient::create_deduction(self, deduction).await
+    }
+
     async fn get_document(&self, id: Uuid) -> anyhow::Result<Option<Document>> {
         self.get_document(id).await
     }

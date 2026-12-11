@@ -4,6 +4,7 @@
 //! This trait mirrors all public async methods of `Neo4jClient`,
 //! enabling testing with mock implementations and future backend swaps.
 
+use crate::epistemic::{Deduction, Observation, Source};
 use crate::events::trigger::EventTrigger;
 use crate::graph::models::{
     AnalysisProfile, FabricFileAnalyticsUpdate, FileAnalyticsUpdate, FunctionAnalyticsUpdate,
@@ -1742,6 +1743,15 @@ pub trait NoteStore: Send + Sync {
 
     /// Create a document and all of its chunks (batched, one UNWIND per 10K).
     async fn create_document(&self, document: &Document, chunks: &[DocumentChunk]) -> Result<()>;
+
+    /// Write an epistemic [`Source`] (idempotent on its id).
+    async fn create_epistemic_source(&self, source: &Source) -> Result<()>;
+
+    /// Write an epistemic [`Observation`]. Fails when its source is absent.
+    async fn create_observation(&self, observation: &Observation) -> Result<()>;
+
+    /// Write a [`Deduction`]. Fails, writing nothing, when a premise is absent.
+    async fn create_deduction(&self, deduction: &Deduction) -> Result<()>;
 
     /// Get a document by ID
     async fn get_document(&self, id: Uuid) -> Result<Option<Document>>;

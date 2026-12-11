@@ -7,6 +7,7 @@ mod alert;
 mod analytics;
 pub(crate) mod batch;
 pub mod beliefs;
+mod epistemic;
 mod chat;
 pub mod client;
 mod code;
