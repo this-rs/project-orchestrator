@@ -942,7 +942,7 @@ jobs:
       - name: Install Tauri CLI
         # Tauri CLI 2.13 includes the bundler fix that passes deep-link URIs
         # through the Linux desktop entry to the running application.
-        run: cargo install tauri-cli --version "^2.13.0"
+        run: cargo install tauri-cli --version "=2.12.6"
 
       # x86_64-apple-darwin: provide ONNX Runtime for dynamic linking
       # (same rationale as build-backend — ort-sys has no prebuilt for macOS Intel)
