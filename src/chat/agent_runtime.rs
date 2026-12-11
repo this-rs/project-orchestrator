@@ -1861,7 +1861,7 @@ impl AgentSessionHandle {
             .await
     }
 
-    async fn send_message_relayed_with_turn(
+    pub(crate) async fn send_message_relayed_with_turn(
         self: &Arc<Self>,
         shown: &str,
         sent: &str,

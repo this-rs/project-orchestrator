@@ -5117,8 +5117,16 @@ impl ChatManager {
         };
         // A send that failed had usually stored the message already.
         let shown = self.stored_unanswered(session_id, message).await;
-        self.relay_fallback(session_id, failed_provider, pick, message, cause, shown)
-            .await
+        self.relay_fallback(
+            session_id,
+            failed_provider,
+            pick,
+            message,
+            cause,
+            shown,
+            Default::default(),
+        )
+        .await
     }
 
     /// The last stored events of a session (at most 5 000), oldest first. A long session's
@@ -5162,6 +5170,7 @@ impl ChatManager {
         session_id: &str,
         failed_provider: &str,
         message: &str,
+        stamp: super::provenance::TurnStamp,
     ) -> bool {
         let Some(pick) = self
             .next_fallback_pick(session_id, failed_provider, None)
@@ -5169,8 +5178,16 @@ impl ChatManager {
         else {
             return false;
         };
-        self.relay_fallback(session_id, failed_provider, pick, message, "outage", false)
-            .await
+        self.relay_fallback(
+            session_id,
+            failed_provider,
+            pick,
+            message,
+            "outage",
+            false,
+            stamp,
+        )
+        .await
     }
 
     /// Moves the conversation to `pick` (the next provider after a failure) and relays the message
@@ -5184,6 +5201,7 @@ impl ChatManager {
         message: &str,
         cause: &'static str,
         already_shown: bool,
+        stamp: super::provenance::TurnStamp,
     ) -> bool {
         info!(
             session_id,
@@ -5202,6 +5220,7 @@ impl ChatManager {
                 None,
                 super::relay::MOVED_BY_AUTO,
                 already_shown,
+                stamp,
             )
             .await
         {
@@ -12385,7 +12404,15 @@ impl ChatManager {
             // A provider known DOWN does not get the new message: the conversation moves on.
             if handle.provider_is_down()
                 && self
-                    .switch_away_from_outage(session_id, &provider_id, message)
+                    .switch_away_from_outage(
+                        session_id,
+                        &provider_id,
+                        message,
+                        super::provenance::TurnStamp {
+                            id: Some(turn_id),
+                            attribution: attribution.clone(),
+                        },
+                    )
                     .await
             {
                 return Ok(());
@@ -14057,7 +14084,14 @@ impl ChatManager {
         moved_by: &str,
     ) -> Result<super::types::SwitchProviderResponse> {
         self.relay_conversation_shown(
-            session_id, provider, model, message, claims, moved_by, false,
+            session_id,
+            provider,
+            model,
+            message,
+            claims,
+            moved_by,
+            false,
+            Default::default(),
         )
         .await
     }
@@ -14074,6 +14108,7 @@ impl ChatManager {
         claims: Option<crate::auth::jwt::Claims>,
         moved_by: &str,
         already_shown: bool,
+        stamp: super::provenance::TurnStamp,
     ) -> Result<super::types::SwitchProviderResponse> {
         use super::relay;
         use super::types::SwitchProviderError;
@@ -14162,6 +14197,7 @@ impl ChatManager {
             segments: None,
             next_turn: 0,
             message_already_shown: already_shown,
+            stamp,
         };
         // Carry the live router's segmenter state (segments + boundaries) and its segmenter
         // turn counter, BEFORE teardown destroys the live router: the reopened router resumes
@@ -15629,7 +15665,8 @@ impl ChatManager {
             // The inbound event: a person's message, or a peer's (typed, with its sender).
             let (inbound, inbound_type) = inbound_event(message, team);
             let user_event = ChatEventRecord {
-                id: turn_id,
+                // A move before the send keeps the id already acknowledged.
+                id: relay.and_then(|r| r.stamp.id).unwrap_or(turn_id),
                 session_id: uuid,
                 seq: next_seq.fetch_add(1, Ordering::SeqCst),
                 event_type: inbound_type.to_string(),
@@ -21189,6 +21226,7 @@ impl ChatManager {
                 segments: None,
                 next_turn: 0,
                 message_already_shown: false,
+                stamp: Default::default(),
             })
         } else {
             None
@@ -21328,7 +21366,9 @@ impl ChatManager {
             if relay.message_already_shown {
                 handle.send_message_again(message, &sent).await
             } else {
-                handle.send_message_relayed(message, &sent).await
+                handle
+                    .send_message_relayed_with_turn(message, &sent, relay.stamp.clone())
+                    .await
             }
         } else if let Some(lost) = fallback_relay.as_ref() {
             // The lost-transcript repair: the same as a switch — the thread shows `message`
@@ -23898,6 +23938,7 @@ mod owner_not_silent_tests {
             segments: None,
             next_turn: 0,
             message_already_shown: false,
+            stamp: Default::default(),
         }
     }
 

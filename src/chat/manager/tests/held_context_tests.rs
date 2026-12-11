@@ -514,3 +514,297 @@ async fn a_stuck_step_does_not_take_the_next_ones_with_it() {
     );
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+// ── Objective reminders on the agent engine: scoped to the session, bounded ──────
+
+use super::super::post_stream::{OBJECTIVE_REMINDER_MARKER, OBJECTIVE_REMINDER_MAX_IN_A_ROW};
+use crate::neo4j::models::{LinkedTaskInfo, TaskStatus};
+
+/// [`world_on`] with the session's `spawned_by`.
+async fn world_spawned(
+    mock: Arc<crate::neo4j::mock::MockGraphStore>,
+    spawned_by: Option<String>,
+) -> (ChatManager, String) {
+    let graph: Arc<dyn GraphStore> = mock;
+    let manager = ChatManager::new_without_memory(
+        graph.clone(),
+        crate::test_helpers::mock_app_state().meili,
+        test_config(),
+    );
+    let mut session = crate::test_helpers::test_chat_session(Some("held"));
+    session.spawned_by = spawned_by;
+    graph.create_chat_session(&session).await.unwrap();
+    (manager, session.id.to_string())
+}
+
+async fn agent_task(
+    mock: &crate::neo4j::mock::MockGraphStore,
+    status: TaskStatus,
+    title: &str,
+) -> Uuid {
+    let mut task = crate::test_helpers::test_task_titled(title);
+    task.status = status;
+    mock.create_task(Uuid::new_v4(), &task).await.unwrap();
+    task.id
+}
+
+async fn link(mock: &crate::neo4j::mock::MockGraphStore, sid: &str, task: Uuid) {
+    mock.session_links
+        .write()
+        .await
+        .entry(sid.parse().unwrap())
+        .or_default()
+        .linked_tasks
+        .push(LinkedTaskInfo {
+            id: task,
+            title: String::new(),
+            source: "auto".into(),
+        });
+}
+
+/// Reminders a turn of the agent engine queued.
+async fn reminded(s: &ManagerTurnServices, sid: &str, outcome: &TurnOutcome) -> usize {
+    s.after_turn(sid, outcome)
+        .await
+        .hints
+        .iter()
+        .filter(|h| h.contains(OBJECTIVE_REMINDER_MARKER))
+        .count()
+}
+
+fn with_tools(tools: Vec<(&str, serde_json::Value)>) -> TurnOutcome {
+    TurnOutcome {
+        tools: tools.into_iter().map(|(t, i)| (t.to_string(), i)).collect(),
+        ..Default::default()
+    }
+}
+
+fn read_turn() -> TurnOutcome {
+    with_tools(vec![(
+        "Read",
+        serde_json::json!({"file_path": "src/lib.rs"}),
+    )])
+}
+
+/// (a) A session with no linked task is never reminded on the agent engine, though
+/// its project has tasks to do; (b) a linked one sees only its own task.
+#[tokio::test]
+async fn the_agent_engine_reminds_a_session_of_its_own_tasks_only() {
+    let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    agent_task(&mock, TaskStatus::InProgress, "Foreign work").await;
+    let (manager, unlinked) = world_spawned(mock.clone(), None).await;
+    let s = services(&manager, manager.agent_turn_state(&unlinked, false).await);
+    for _ in 0..3 {
+        assert_eq!(reminded(&s, &unlinked, &TurnOutcome::default()).await, 0);
+    }
+    let (manager, linked) = world_spawned(mock.clone(), None).await;
+    let mine = agent_task(&mock, TaskStatus::InProgress, "My work").await;
+    link(&mock, &linked, mine).await;
+    let s = services(&manager, manager.agent_turn_state(&linked, false).await);
+    let after = s.after_turn(&linked, &TurnOutcome::default()).await;
+    let hint = after
+        .hints
+        .iter()
+        .find(|h| h.contains(OBJECTIVE_REMINDER_MARKER))
+        .expect("a reminder");
+    assert!(
+        hint.contains("My work [in_progress]") && !hint.contains("Foreign work"),
+        "{hint}"
+    );
+}
+
+/// (d) reminder → Read → end, repeated: at most the cap. Then two store-side cases
+/// rearm nothing: calls that leave the store as it was (failed or same-status update,
+/// dry-run, refused commit — one scenario), and a real change of a task not linked to
+/// the session; (e) a step of a linked task really completed does.
+#[tokio::test]
+async fn the_agent_engine_rearms_only_on_a_change_in_the_store() {
+    use serde_json::json;
+    let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let (manager, sid) = world_spawned(mock.clone(), None).await;
+    let mine = agent_task(&mock, TaskStatus::InProgress, "My work").await;
+    let foreign = agent_task(&mock, TaskStatus::Pending, "Not mine").await;
+    link(&mock, &sid, mine).await;
+    let s = services(&manager, manager.agent_turn_state(&sid, false).await);
+    let mut total = 0;
+    for _ in 0..6 {
+        total += reminded(&s, &sid, &TurnOutcome::default()).await;
+        total += reminded(&s, &sid, &read_turn()).await;
+    }
+    assert_eq!(total as u32, OBJECTIVE_REMINDER_MAX_IN_A_ROW);
+
+    let update = |task: Uuid, status: &str| {
+        (
+            "mcp__project-orchestrator__task",
+            json!({"action": "update", "task_id": task.to_string(), "status": status}),
+        )
+    };
+    // 1. Calls that leave the store as it was: a `task update` that failed or rewrote
+    //    the same status, a `git commit --dry-run`, a commit its hook refused. The
+    //    engine sees only the calls, and the snapshot only statuses, steps and commits
+    //    (not `updated_at`): from the store's side these are ONE scenario — nothing
+    //    changed — played here in one turn.
+    mock.tasks.write().await.get_mut(&mine).unwrap().status = TaskStatus::InProgress;
+    total += reminded(
+        &s,
+        &sid,
+        &with_tools(vec![
+            update(mine, "completed"),
+            update(mine, "in_progress"),
+            ("Bash", json!({"command": "git commit --dry-run -m x"})),
+            ("Bash", json!({"command": "git commit -m x"})),
+        ]),
+    )
+    .await;
+    // 2. An update of a task that is not this session's, really applied.
+    mock.tasks.write().await.get_mut(&foreign).unwrap().status = TaskStatus::Completed;
+    total += reminded(&s, &sid, &with_tools(vec![update(foreign, "completed")])).await;
+    for _ in 0..3 {
+        total += reminded(&s, &sid, &TurnOutcome::default()).await;
+    }
+    assert_eq!(
+        total as u32, OBJECTIVE_REMINDER_MAX_IN_A_ROW,
+        "no call that left the store unchanged rearmed the reminders"
+    );
+
+    // The positive case: a step of the linked task really completed in the store.
+    let step = crate::test_helpers::test_step(1, "the step");
+    mock.create_step(mine, &step).await.unwrap();
+    reminded(&s, &sid, &read_turn()).await; // the new step is seen, still pending
+    mock.steps.write().await.get_mut(&step.id).unwrap().status =
+        crate::neo4j::models::StepStatus::Completed;
+    assert_eq!(reminded(&s, &sid, &read_turn()).await, 0, "a working turn");
+    assert_eq!(
+        reminded(&s, &sid, &TurnOutcome::default()).await,
+        1,
+        "rearmed by the real change"
+    );
+}
+
+/// A session reopened (resume, restart, engine switch) starts with its reminders
+/// spent: three reopenings in a row, without progress, add none to the first run's cap.
+#[tokio::test]
+async fn the_agent_engine_never_rearms_on_a_reopening() {
+    let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let (manager, sid) = world_spawned(mock.clone(), None).await;
+    let mine = agent_task(&mock, TaskStatus::Pending, "My work").await;
+    link(&mock, &sid, mine).await;
+    let first = services(&manager, manager.agent_turn_state(&sid, false).await);
+    let mut total = 0;
+    for _ in 0..5 {
+        total += reminded(&first, &sid, &TurnOutcome::default()).await;
+    }
+    for _ in 0..3 {
+        let again = services(&manager, manager.agent_turn_state(&sid, true).await);
+        for _ in 0..5 {
+            total += reminded(&again, &sid, &TurnOutcome::default()).await;
+        }
+    }
+    assert_eq!(total as u32, OBJECTIVE_REMINDER_MAX_IN_A_ROW);
+}
+
+/// Reopened on the agent engine, then real progress during its very first turn: the
+/// reference was read at the reopening, so the progress is seen and rearms.
+#[tokio::test]
+async fn the_agent_engine_sees_progress_in_the_first_turn_after_a_reopening() {
+    let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let (manager, sid) = world_spawned(mock.clone(), None).await;
+    let done_soon = agent_task(&mock, TaskStatus::InProgress, "Done soon").await;
+    let next = agent_task(&mock, TaskStatus::Pending, "Next").await;
+    link(&mock, &sid, done_soon).await;
+    link(&mock, &sid, next).await;
+    let s = services(&manager, manager.agent_turn_state(&sid, true).await);
+    mock.tasks.write().await.get_mut(&done_soon).unwrap().status = TaskStatus::Completed;
+    assert_eq!(reminded(&s, &sid, &read_turn()).await, 0);
+    assert_eq!(
+        reminded(&s, &sid, &TurnOutcome::default()).await,
+        1,
+        "the first turn's progress rearmed it"
+    );
+}
+
+/// One rule for both engines (`tracks_own_objectives`): a session with ANY
+/// `spawned_by` does not track objectives, fresh or reopened; one nobody spawned does.
+#[tokio::test]
+async fn no_spawned_session_tracks_objectives_on_either_engine() {
+    use crate::chat::types::SpawnedBy;
+    let (run, task, plan, parent) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let origins = vec![
+        SpawnedBy::Runner {
+            run_id: run,
+            task_id: task,
+            parent_session_id: None,
+        }
+        .to_json_string(),
+        SpawnedBy::Pipeline {
+            run_id: run,
+            task_id: task,
+            wave: 1,
+            parent_session_id: None,
+        }
+        .to_json_string(),
+        SpawnedBy::Gate {
+            run_id: run,
+            task_id: task,
+            gate_name: "g".into(),
+            attempt: 1,
+            parent_session_id: None,
+        }
+        .to_json_string(),
+        SpawnedBy::Trigger {
+            trigger_id: run,
+            run_id: None,
+            task_id: None,
+        }
+        .to_json_string(),
+        SpawnedBy::Conversation {
+            parent_session_id: parent,
+            tool_use_id: None,
+        }
+        .to_json_string(),
+        SpawnedBy::Delegation {
+            plan_id: plan,
+            task_id: task,
+            parent_session_id: Some(parent),
+            scaffolding_level: None,
+        }
+        .to_json_string(),
+        r#"{"type":"protocol_runner"}"#.to_string(),
+    ];
+    for origin in origins {
+        let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let (manager, sid) = world_spawned(mock.clone(), Some(origin.clone())).await;
+        let own = agent_task(&mock, TaskStatus::InProgress, "Its own task").await;
+        link(&mock, &sid, own).await;
+        for reopened in [false, true] {
+            let state = manager.agent_turn_state(&sid, reopened).await;
+            assert!(
+                state.objectives.baseline.lock().unwrap().is_none(),
+                "no reference read for an untracked session: {origin}"
+            );
+            assert!(
+                !state.objectives.enabled,
+                "agent engine, {origin}, reopened={reopened}"
+            );
+        }
+        // The Claude Code engine's two opening sites read the same rule.
+        assert!(!tracks_own_objectives(true), "Claude Code engine, {origin}");
+    }
+    let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let (manager, sid) = world_spawned(mock, None).await;
+    for reopened in [false, true] {
+        assert!(
+            manager
+                .agent_turn_state(&sid, reopened)
+                .await
+                .objectives
+                .enabled
+        );
+    }
+    assert!(tracks_own_objectives(false));
+}

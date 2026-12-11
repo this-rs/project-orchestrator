@@ -8958,6 +8958,7 @@ async fn a_relayed_session_created_event_has_no_switched_from_nor_cwd() {
         segments: None,
         next_turn: 0,
         message_already_shown: false,
+        stamp: Default::default(),
     };
     let mut req = agent_request("hello");
     req.cwd = "/Users/someone/work/proj".into();
@@ -12064,7 +12065,9 @@ async fn an_outage_switch_never_holds_the_provider_out_of_credit() {
         Some(("b".to_string(), "m2".to_string())),
         "the outage falls back to the other provider"
     );
-    let _ = manager.switch_away_from_outage(&sid, "a", "go").await;
+    let _ = manager
+        .switch_away_from_outage(&sid, "a", "go", Default::default())
+        .await;
     let routing = manager.cognitive_routing.as_ref().unwrap();
     assert!(
         !routing.out_of_credit("a"),
