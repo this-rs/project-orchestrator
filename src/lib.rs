@@ -20,6 +20,7 @@ pub mod boot;
 pub mod chat;
 pub mod documents;
 pub mod embeddings;
+pub mod epistemic;
 pub mod episodes;
 pub mod evaluation;
 pub mod events;
