@@ -403,6 +403,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("task", "build_prompt", "build_task_prompt"),
     ("task", "enrich", "enrich_task"),
     ("task", "get_sessions", "get_task_sessions"),
+    ("task", "list_execution_places", "list_task_execution_places"),
     // Day plan
     ("day_plan", "read", "read_day_plan"),
     ("day_plan", "add", "add_to_day_plan"),
@@ -577,6 +578,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("chat", "list_messages", "list_chat_messages"),
     ("chat", "usage", "chat_usage"),
     ("chat", "interrupt", "chat_interrupt"),
+    ("chat", "run_subagent", "chat_run_subagent"),
     ("chat", "add_discussed", "add_discussed"),
     ("chat", "get_session_entities", "get_session_entities"),
     ("chat", "get_session_tree", "get_session_tree"),
@@ -1977,6 +1979,19 @@ impl ToolHandler {
                 let task_id = extract_id(args, "task_id")?;
                 let result = http
                     .get(&format!("/api/tasks/{}/sessions", task_id))
+                    .await?;
+                Ok(Some(result))
+            }
+
+            "list_task_execution_places" => {
+                // READ-ONLY (T5): the append-only audit of a task's execution places, oldest
+                // first. Every event carries its `kind`, the exact resolved `path` and — for a
+                // `confirmed` event — the `actor` and the `detail` that says whether a PERSON
+                // answered or the harness auto-confirmed (`auto:bypassPermissions`). Same read
+                // scope as the REST route it proxies; it mutates nothing.
+                let task_id = extract_id(args, "task_id")?;
+                let result = http
+                    .get(&format!("/api/tasks/{}/execution-places", task_id))
                     .await?;
                 Ok(Some(result))
             }
@@ -4684,6 +4699,22 @@ impl ToolHandler {
                 Ok(Some(result))
             }
 
+            // AUTO-SUB: the parent is the session this MCP server serves (its token, or
+            // `X-Session-Id` without auth): no `session_id` is sent, so none can be forged.
+            "chat_run_subagent" => {
+                let mut body = serde_json::Map::new();
+                body.insert("prompt".to_string(), json!(extract_string(args, "prompt")?));
+                for key in ["description", "subagent_type"] {
+                    if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+                        body.insert(key.to_string(), json!(v));
+                    }
+                }
+                let result = http
+                    .post("/api/chat/subagents", &Value::Object(body))
+                    .await?;
+                Ok(Some(result))
+            }
+
             "add_discussed" => {
                 let id = extract_id(args, "session_id")?;
                 let entities = args.get("entities").cloned().unwrap_or_else(|| json!([]));
@@ -7167,6 +7198,7 @@ mod tests {
             ("get_blockers", "get_task_blockers"),
             ("get_context", "get_task_context"),
             ("get_sessions", "get_task_sessions"),
+            ("list_execution_places", "list_task_execution_places"),
         ] {
             let args = json!({"action": action});
             let (name, _) = handler.resolve_mega_tool("task", &args).unwrap();
@@ -7415,6 +7447,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn chat_run_subagent_posts_the_task_and_never_a_parent_id() {
+        let (handler, _) = make_http_handler().await;
+        let result = handler
+            .handle(
+                "chat",
+                Some(json!({
+                    "action": "run_subagent",
+                    "prompt": "audit the parser",
+                    "description": "audit parser",
+                    "subagent_type": "Explore",
+                    // Ignored: the parent is the session this MCP server serves.
+                    "session_id": UUID1,
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "POST");
+        assert_eq!(result["path"], "/api/chat/subagents");
+        assert_eq!(
+            result["body"],
+            json!({
+                "prompt": "audit the parser",
+                "description": "audit parser",
+                "subagent_type": "Explore",
+            })
+        );
+        // No prompt, no call.
+        assert!(handler
+            .handle("chat", Some(json!({"action": "run_subagent"})))
+            .await
+            .is_err());
+    }
+
     // -- Provider: the agent door of the `provider` mega-tool (B-M1) -------
 
     #[tokio::test]
@@ -7502,6 +7568,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["path"], "/api/agent/providers");
+    }
+
+    #[tokio::test]
+    async fn a_provider_window_patch_forwards_number_null_and_absence_without_inventing_fields() {
+        let (handler, _) = make_http_handler().await;
+        for expected in [
+            json!({"context_window": 272_000}),
+            json!({"context_window": null}),
+            json!({}),
+        ] {
+            let mut args = expected.clone();
+            args["action"] = json!("update");
+            args["id"] = json!("codex");
+            let result = handler.handle("provider", Some(args)).await.unwrap();
+            assert_eq!(result["method"], "PATCH");
+            assert_eq!(result["path"], "/api/agent/providers/codex");
+            assert_eq!(
+                result["body"], expected,
+                "the DTO sees exactly the published patch"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11416,6 +11503,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_http_list_task_execution_places_proxies_the_read_only_audit() {
+        // T5 reader: the MCP action proxies GET /api/tasks/{id}/execution-places, a pure
+        // READ. It must never hit /confirm or /reject — those stay person-only REST.
+        let (handler, _) = make_http_handler().await;
+        // Called through the mega-tool (`task` + `action`), exactly as an MCP client does:
+        // this fails if either the resolution or the dispatch arm is missing.
+        let result = handler
+            .handle(
+                "task",
+                Some(json!({"action": "list_execution_places", "task_id": UUID1})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "GET");
+        let path = result["path"].as_str().unwrap();
+        assert!(
+            path.contains("/tasks/"),
+            "path should be task-scoped: {path}"
+        );
+        assert!(
+            path.ends_with("/execution-places"),
+            "path should hit the audit reader: {path}"
+        );
+        assert!(
+            !path.contains("/confirm") && !path.contains("/reject"),
+            "the reader must never reach a mutation route: {path}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_http_associate_session() {
         let (handler, _) = make_http_handler().await;
         let result = handler
@@ -12402,6 +12519,7 @@ mod tests {
             ("list_anchored_sessions", "list_anchored_sessions"),
             ("usage", "chat_usage"),
             ("interrupt", "chat_interrupt"),
+            ("run_subagent", "chat_run_subagent"),
         ] {
             let args = json!({"action": action});
             let (name, _) = handler.resolve_mega_tool("chat", &args).unwrap();

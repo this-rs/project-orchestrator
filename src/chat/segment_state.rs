@@ -1230,6 +1230,7 @@ mod tests {
             reason: None,
             index: None,
             request_id: None,
+            image_diagnostic: None,
         };
         assert_eq!(s(&error(None)), Some(Signal::Failure));
         assert_eq!(s(&error(Some("sub"))), Some(Signal::Progress));

@@ -1509,12 +1509,16 @@ fn same_model(a: &str, b: &str) -> bool {
     base(a).eq_ignore_ascii_case(base(b))
 }
 
-/// The turn about to start carries an image and the pool KNOWS the pair in force cannot read
-/// it. Staying is then no option: the anti-flapping rules (no two provider moves in a row, no
-/// move on an exploration draw) give way to the hard constraint. A pair the pool does not list (an
-/// alias, a catalogue that does not name it, a pool not built) is NOT blind: nothing says it
-/// cannot read the image, so nothing overrides the guards — the provider refuses honestly if
-/// it really cannot.
+/// The turn about to start carries an image and the model in force is OPERATIONALLY unable to
+/// admit it: `images: false`, whatever the provenance — a known negative, or an unmeasured model
+/// the harness will refuse before `before_turn` can change it (`NativeSession::send_turn`). Staying
+/// is then no option: the anti-flapping rules (no two provider moves in a row, no move on an
+/// exploration draw) give way to the hard constraint, and a proven, eligible vision candidate is
+/// routed to. `unknown` is never turned into a model verdict here — the diagnostic reads
+/// `images_source` separately ([`effective_images`], [`candidates::check`]) so an unmeasured model
+/// is said "not measured", never "without vision". A pair the pool does not list (an alias, a
+/// catalogue that does not name it, a pool not built) is NOT blind: nothing says it cannot read the
+/// image, so nothing overrides the guards — the provider refuses honestly if it really cannot.
 fn cannot_read_turn(router: &TurnRouter, pool: &[ModelFacts], provider: &str, model: &str) -> bool {
     router.turn_has_images()
         && pool
@@ -1783,7 +1787,10 @@ pub(crate) async fn effective_images(
     (snapshot.is_some() || images.value).then_some(images)
 }
 
-async fn effective_images_bounded(router: &TurnRouter, snapshot: bool) -> EffectiveCapability {
+pub(crate) async fn effective_images_bounded(
+    router: &TurnRouter,
+    snapshot: bool,
+) -> EffectiveCapability {
     if snapshot {
         return EffectiveCapability::snapshot(true, EffectiveCause::ModelHasIt);
     }
@@ -1824,22 +1831,36 @@ async fn effective_images_bounded(router: &TurnRouter, snapshot: bool) -> Effect
             }
         })
         .collect();
-    // AUTO-L: the person's list bounds what Auto may reach (with the same fallback).
-    if let Some(list) = person_list(&choice) {
-        auto_models::restrict(&mut pool, list, &router.signature());
-    }
-    if pool.is_empty() {
-        return EffectiveCapability::snapshot(false, EffectiveCause::PoolUnbuilt);
-    }
+    // Prospective image capability: even a draft with no turn input must apply the
+    // person's fallback to IMAGE-eligible models, not to an unrelated text signature.
     let signature = TaskSignature::from_chat_request(
         "",
         true,
         router.project_slug.as_deref(),
         ContextHints::default(),
     );
-    let via: Vec<RoutingPoolEntry> = candidates::apply(Slot::Automatic, &signature, &pool)
-        .map(|filtered| filtered.eligible)
-        .unwrap_or_default()
+    // AUTO-L: the person's list bounds what Auto may reach (with the same fallback).
+    if let Some(list) = person_list(&choice) {
+        auto_models::restrict(&mut pool, list, &signature);
+    }
+    if pool.is_empty() {
+        return EffectiveCapability::snapshot(false, EffectiveCause::PoolUnbuilt);
+    }
+    let filtered = candidates::apply(Slot::Automatic, &signature, &pool).unwrap_or_default();
+    let mut unavailable_reasons: Vec<String> = filtered
+        .rejected
+        .iter()
+        .map(|rejected| rejected.reason.code().to_owned())
+        .collect();
+    unavailable_reasons.sort();
+    unavailable_reasons.dedup();
+    let only_image_refusals = !filtered.rejected.is_empty()
+        && filtered
+            .rejected
+            .iter()
+            .all(|rejected| matches!(rejected.reason, candidates::RejectReason::NoImages));
+    let via: Vec<RoutingPoolEntry> = filtered
+        .eligible
         .into_iter()
         .map(|facts| RoutingPoolEntry {
             provider: facts.provider_id,
@@ -1849,12 +1870,15 @@ async fn effective_images_bounded(router: &TurnRouter, snapshot: bool) -> Effect
     EffectiveCapability {
         value: !via.is_empty(),
         source: EffectiveSource::RoutingPool,
-        cause: if via.is_empty() {
+        cause: if via.is_empty() && only_image_refusals {
             EffectiveCause::PoolLacksIt
+        } else if via.is_empty() {
+            EffectiveCause::PoolUnavailable
         } else {
             EffectiveCause::PoolHasIt
         },
         via,
+        unavailable_reasons,
     }
 }
 
@@ -2553,6 +2577,7 @@ mod provider_move_tests {
             model: model.into(),
             supports_tools: true,
             supports_images: true,
+            images_source: nexus_claude::agent::ImageSupportSource::Configured,
             context_window: Some(200_000),
             window_unknown: None,
             price: None,
@@ -3683,6 +3708,7 @@ mod image_routing_tests {
             model: model.into(),
             supports_tools: true,
             supports_images: images,
+            images_source: nexus_claude::agent::ImageSupportSource::Configured,
             context_window: Some(1_000_000),
             window_unknown: None,
             price: None,
@@ -3876,6 +3902,86 @@ mod image_routing_tests {
     }
 
     #[tokio::test]
+    async fn vision_models_blocked_for_other_reasons_are_not_called_models_without_vision() {
+        let mut unknown = facts("deepseek", "vision", true);
+        unknown.context_window = None;
+        unknown.window_unknown = Some(candidates::UnknownWindow::CatalogOffline);
+        let mut forbidden = facts("deepseek", "vision", true);
+        forbidden.allowed_for_project = false;
+        let mut unhealthy = facts("deepseek", "vision", true);
+        unhealthy.healthy = Some(false);
+        for (candidate, reason) in [
+            (unknown, "window_unknown"),
+            (forbidden, "not_allowed"),
+            (unhealthy, "unhealthy"),
+        ] {
+            let router = self::router(
+                Arc::new(Real::default()),
+                vec![candidate],
+                ProviderRoutingMode::Full,
+                None,
+            );
+            let images = effective_images(&router, Some(false)).await.unwrap();
+            assert!(!images.value);
+            assert_eq!(images.cause, EffectiveCause::PoolUnavailable);
+            assert_eq!(images.unavailable_reasons, [reason]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_or_adapter_vision_is_not_a_known_negative_model_capability() {
+        for (source, reason) in [
+            (
+                nexus_claude::agent::ImageSupportSource::Unknown,
+                "images_unknown",
+            ),
+            (
+                nexus_claude::agent::ImageSupportSource::Adapter,
+                "image_adapter_unavailable",
+            ),
+        ] {
+            let known_text = facts("deepseek", "text", false);
+            let mut other = facts("deepseek", "unmeasured", false);
+            other.images_source = source;
+            let router = self::router(
+                Arc::new(Real::default()),
+                vec![known_text, other],
+                ProviderRoutingMode::Full,
+                None,
+            );
+            let images = effective_images(&router, Some(false)).await.unwrap();
+            assert!(!images.value, "unknown is not permission to send");
+            assert_eq!(images.cause, EffectiveCause::PoolUnavailable);
+            assert!(images.unavailable_reasons.iter().any(|code| code == reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_model_is_still_routed_to_a_proven_vision_candidate() {
+        let decider = Arc::new(Real::default());
+        // The model in force claims nothing about images (unknown, the conservative
+        // `images: false`): the harness will refuse the image before `before_turn` can change
+        // it, so an image turn is still routed to the PROVEN, eligible vision candidate — while
+        // the diagnostic never claims the unmeasured model is "without vision".
+        let mut unknown_flash = facts("deepseek", "flash", false);
+        unknown_flash.images_source = nexus_claude::agent::ImageSupportSource::Unknown;
+        let router = self::router(
+            decider.clone(),
+            vec![unknown_flash, facts("deepseek", "vision", true)],
+            ProviderRoutingMode::Full,
+            None,
+        );
+        router.set_turn_input(&with_picture("what is on this screenshot?"));
+        assert_eq!(model_for_images(&router).await.as_deref(), Some("vision"));
+        let decision = decider.decisions.lock().unwrap().last().cloned().unwrap();
+        assert!(decision.signature.needs_images);
+        // The diagnostic says the pool HAS a vision model, never that it lacks one.
+        let images = effective_images(&router, Some(false)).await.unwrap();
+        assert!(images.value);
+        assert_eq!(images.cause, EffectiveCause::PoolHasIt);
+    }
+
+    #[tokio::test]
     async fn an_empty_pool_falls_back_on_the_snapshot_with_its_cause() {
         let router = self::router(
             Arc::new(Real::default()),
@@ -4061,7 +4167,7 @@ mod image_routing_tests {
             effective_images(&offline, Some(false))
                 .await
                 .map(|i| i.cause),
-            Some(EffectiveCause::PoolLacksIt)
+            Some(EffectiveCause::PoolUnavailable)
         );
         // Not routed, no snapshot: nothing to say either.
         let primary = router_with(ProviderRoutingMode::Primary, LearningStage::Auto, false);
@@ -4655,6 +4761,7 @@ mod segment_tests {
             model: model.into(),
             supports_tools: true,
             supports_images: true,
+            images_source: nexus_claude::agent::ImageSupportSource::Configured,
             context_window: Some(200_000),
             window_unknown: None,
             price: None,

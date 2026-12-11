@@ -248,6 +248,9 @@ pub struct RelayedFrom {
     /// session id (and thus segment seed) — keeps every segment id byte-identical, so the
     /// store's `PRECEDES` links stay valid (no re-base, no orphaning).
     pub next_turn: u32,
+    /// The message being relayed is already in the thread (the turn that failed showed it):
+    /// it is sent to the target, and neither stored nor shown a second time.
+    pub message_already_shown: bool,
 }
 
 impl RelayedFrom {
@@ -618,6 +621,7 @@ mod tests {
             conversation_id: None,
             segments: Some(snapshot.clone()),
             next_turn: 2,
+            message_already_shown: false,
         };
 
         // The snapshot and the turn counter travel with the relay, byte for byte.

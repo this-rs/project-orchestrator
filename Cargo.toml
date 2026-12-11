@@ -187,11 +187,11 @@ async-trait = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Chat / Claude Code SDK
-nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "665528cbf18c00bab6759f8f04199d3b2937b320", features = ["memory", "auto-download", "provider-native", "provider-codex", "provider-acp"] }
+nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346", features = ["memory", "auto-download", "provider-native", "provider-codex", "provider-acp"] }
 # The path resolver of nexus-tools (`files::Scope`), so that the backend confines a session that
 # left trust exactly as the server would (decision fce98b8a; the same resolver, not a second one
 # that could drift: P11b point 8). Same pin as nexus-claude.
-nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "665528cbf18c00bab6759f8f04199d3b2937b320" }
+nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346" }
 
 # The obrain graph engine, for the `obrain` storage backend (src/obrain/). OPTIONAL, behind the
 # `obrain-backend` feature and absent from the default features: a default build neither compiles
@@ -250,7 +250,7 @@ quick-xml = { version = "0.42", optional = true }
 calamine = { version = "0.39", default-features = false, optional = true }
 
 # Home directory detection
-dirs = "6"
+dirs = "7"
 regex = "1.12.3"
 
 # NATS message broker (inter-process event sync)
@@ -265,7 +265,7 @@ dotenvy = "0.15"
 urlencoding = "2.1.3"
 url = "2.5"
 unicode-normalization = "0.1"
-notify = { version = "8.2.0", features = ["macos_fsevent"] }
+notify = { version = "9.0.0", features = ["macos_fsevent"] }
 
 # Embedded frontend (optional — compile dist/ into the binary)
 rust-embed = { version = "8", optional = true }
@@ -380,11 +380,11 @@ wiremock = "0.6.5"
 proptest = "1"
 # The scripted provider of nexus (a harness that calls the session hooks), for the tests of
 # per-turn model routing. Same pin as the dependency above.
-nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "665528cbf18c00bab6759f8f04199d3b2937b320", features = ["testkit"] }
+nexus-claude = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346", features = ["testkit"] }
 # The REAL verifier of the signed profile token of nexus-tools (B40): the tests check that the
 # token the backend signs is the one the server accepts, and that a tool outside it never runs.
 # Same pin as above (which contains nexus-tools, #68); adds the test tools.
-nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "665528cbf18c00bab6759f8f04199d3b2937b320", features = ["test-tools"] }
+nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "7230b1ea3841aaccbeefd07c8eb6bb9594932346", features = ["test-tools"] }
 # Lot T02 — le vertical Plan : les deux crates du module, au MÊME rev que `this-rs`
 # ci-dessus. En dev-deps pour les témoins qui tournent SANS la feature `this-mount`
 # (t02_adapter_plan_read, t02_raccord_lecture) ; le chemin d'usage réel est la dépendance

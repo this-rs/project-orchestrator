@@ -222,6 +222,50 @@ pub(crate) const MAX_LOCKED_VAULT_FALLBACKS: usize = 3;
 /// catalog, and an unbounded list in a log line is noise (review nit).
 const MAX_LOGGED_POOL: usize = 8;
 
+/// Whether a candidate of the project pool may serve as a fallback: not measured unhealthy
+/// (the outage it may be in is what sent us here) and consented for the project. Tool support is
+/// not asked here: a model not probed yet reads "no tools", which is not a measurement.
+fn fallback_worthy(facts: &super::provider::cognitive::candidates::ModelFacts) -> bool {
+    facts.healthy != Some(false) && facts.allowed_for_project
+}
+
+/// The fallback order of a pool, pure so it can be tested without the graph: the candidates still
+/// eligible, and never the refused pair itself. The same provider's OTHER models come first (a
+/// refusal holds one model, not its provider), then the other providers; each group keeps the
+/// order the decision gave.
+pub(crate) fn order_fallbacks<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
+    failed_provider: &str,
+    failed_model: Option<&str>,
+    eligible: impl Fn(&str, &str) -> bool,
+) -> Option<(String, String)> {
+    // A refused MODEL (a 402) excludes that pair only; any other terminal failure is read as
+    // the provider's (no model named), so the whole provider is left out, as before.
+    let refused = |provider: &str, model: &str| match failed_model {
+        Some(failed) => provider == failed_provider && model == failed,
+        None => provider == failed_provider,
+    };
+    let mut sibling_held = false;
+    let mut ordered: Vec<(&str, &str)> = candidates
+        .into_iter()
+        .filter(|&(provider, model)| {
+            if refused(provider, model) {
+                return false;
+            }
+            let free = eligible(provider, model);
+            sibling_held |= !free && provider == failed_provider;
+            free
+        })
+        .collect();
+    // A sibling already held says the refusal is probably the account's, not one model's: the
+    // other providers come first then, or two siblings would hand the turn to each other.
+    // Stable: the decision's order survives inside each group.
+    ordered.sort_by_key(|&(provider, _)| (provider == failed_provider) == sibling_held);
+    ordered
+        .first()
+        .map(|&(provider, model)| (provider.to_string(), model.to_string()))
+}
+
 /// The models Auto could still open on without the vault, best first: its own
 /// pick, then the eligible alternatives by score. None of them depends on the
 /// vault (those came back unhealthy or offline, but the filter says it
@@ -974,12 +1018,26 @@ pub(crate) type NativeProbers =
 
 /// A built provider and the stored record it was built from.
 // (record, the deferred tools the provider was built with — CTX2, a changed list
-// rebuilds it —, the provider)
+// rebuilds it —, the launch snapshot its PATH came from — HOST-TOOLCHAIN, a changed
+// operator PATH rebuilds it —, the provider)
 pub(crate) type NativeCacheEntry = (
     super::provider::settings::InstanceRecord,
     Arc<Vec<String>>,
+    crate::chat::process_env::LaunchSnapshot,
     Arc<dyn nexus_claude::agent::AgentProvider>,
 );
+
+/// Test-only seam (HOST-TOOLCHAIN): when armed in the manager's `publication_gate`, `provider_for_snapshot`
+/// suspends AFTER building a provider and BEFORE publishing it, so a test can change the
+/// operator PATH in between and prove a suspended build from the old PATH publishes nothing
+/// (a controlled barrier, not a deterministic-ordering stand-in). Never compiled outside tests.
+#[cfg(test)]
+pub(crate) struct PublicationGate {
+    /// Notified once the build has finished and the publisher is about to wait.
+    pub built: tokio::sync::Notify,
+    /// Awaited by the publisher before it publishes; the test notifies it to release.
+    pub go: tokio::sync::Notify,
+}
 
 /// Appended to the system prompt of a session on another machine: the model must
 /// not promise tools it was not given.
@@ -1165,6 +1223,13 @@ pub struct ChatManager {
     pub(crate) native_cache: Arc<RwLock<HashMap<String, NativeCacheEntry>>>,
     /// The concrete native harness behind a cache entry, for capability probes.
     pub(crate) native_probers: Arc<RwLock<NativeProbers>>,
+    #[cfg(test)]
+    preview_effects: preview_read_only_tests::PreviewEffects,
+    /// Test-only: a controlled barrier that suspends `provider_for_snapshot` between building
+    /// and publishing, so a test can change the PATH in between (HOST-TOOLCHAIN). Per-manager,
+    /// so it can never affect another test's manager. Compiled out of production.
+    #[cfg(test)]
+    pub(crate) publication_gate: std::sync::Mutex<Option<Arc<PublicationGate>>>,
     /// Nexus memory injector for conversation persistence
     pub(crate) context_injector: Option<Arc<ContextInjector>>,
     /// Memory config (for creating ConversationMemoryManagers)
@@ -3079,6 +3144,7 @@ pub(crate) async fn run_step<F: std::future::Future>(
             reason: Some(step.to_string()),
             index: None,
             request_id: None,
+            image_diagnostic: None,
         });
     }
     out
@@ -3986,6 +4052,91 @@ fn publish_session_token(
     }
 }
 
+/// The routing choice of one opening, resolved the SAME way for a session being opened
+/// ([`ChatManager::register_turn_router`]) and for a read-only preview of a draft (RFC
+/// `ea6c6fac`): the mode/stage, the pin/pool narrowing, the person's Auto list and the
+/// imposed-provider derivation. Read-only and side-effect free.
+struct ResolvedRouterChoice {
+    routing: super::provider::cognitive::RoutingSettings,
+    allowed_models: Option<Vec<String>>,
+    auto_models: Option<Vec<super::types::RoutingPoolEntry>>,
+    trust: bool,
+    provider_imposed: bool,
+    conversation_routes: bool,
+}
+
+/// A read-only extraction must retain the holes as well as the facts: a provider which is
+/// configured but not built yet cannot be evidence that the whole pool lacks a capability.
+#[derive(Default)]
+pub(crate) struct CachedRoutingPool {
+    facts: Vec<super::provider::cognitive::candidates::ModelFacts>,
+    missing_providers: Vec<String>,
+    /// The one launch reading behind these facts, also used for model-switch metadata.
+    /// No reading exists for an early empty extraction (no router/store).
+    launch: Option<crate::chat::process_env::LaunchSnapshot>,
+}
+
+/// The extra directories a session may be given, after the ROOTS resolution
+/// ([`ChatManager::resolve_add_dirs`], HOST-ROOTS).
+///
+/// `dirs` are EFFECTIVE paths: every harness builds its sandbox description out of them, and a
+/// sandbox that names a symlink ALIAS does not describe the paths its tools write. What was
+/// renamed and what was left out is kept here so the opening can SAY it instead of silently
+/// changing what the caller asked for.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResolvedAddDirs {
+    /// The directories to hand every harness, in their effective spelling.
+    pub dirs: Vec<String>,
+    /// `(declared, effective)` for every alias the person named.
+    pub renamed: Vec<(String, String)>,
+    /// `(declared, reason)` for every directory the workspace offered and could not be kept.
+    pub dropped: Vec<(String, String)>,
+}
+
+impl ResolvedAddDirs {
+    /// Keep only the final grant after the parent's clamp. An alias removed from that grant
+    /// must not survive as a notice saying the session's file tools can reach its target.
+    fn with_final_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.renamed
+            .retain(|(_, effective)| dirs.contains(effective));
+        self.dirs = dirs;
+        self
+    }
+
+    /// What the person is told at the opening: where the session really works, and what is not
+    /// part of it. Empty when nothing changed — a temporary directory under a symlinked `/var`
+    /// is the same directory spelled differently, not news.
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        for (declared, effective) in &self.renamed {
+            notices.push(format!(
+                "this session works in {effective}, where {declared} points: that is the \
+                 directory its file tools can reach"
+            ));
+        }
+        for (declared, reason) in &self.dropped {
+            notices.push(format!("{declared} is not part of this session: {reason}"));
+        }
+        notices
+    }
+}
+
+/// The opening's answer with the ROOTS notices FIRST: what the session really works in, and
+/// which directories are not part of it (HOST-ROOTS). The engine's own notices follow, in the
+/// order they were produced.
+fn with_root_notices(
+    mut response: CreateSessionResponse,
+    notices: Vec<String>,
+) -> CreateSessionResponse {
+    if notices.is_empty() {
+        return response;
+    }
+    let mut all = notices;
+    all.append(&mut response.notices);
+    response.notices = all;
+    response
+}
+
 impl ChatManager {
     /// Build the standard enrichment pipeline with optional reasoning engine and trajectory collector.
     ///
@@ -4105,6 +4256,10 @@ impl ChatManager {
             claude_cli: super::cli_version::ClaudeCliProbe::default(),
             native_cache: Arc::new(RwLock::new(HashMap::new())),
             native_probers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            preview_effects: Default::default(),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
             context_injector: None,
             memory_config: None,
             event_emitter: None,
@@ -4230,6 +4385,10 @@ impl ChatManager {
             claude_cli: super::cli_version::ClaudeCliProbe::default(),
             native_cache: Arc::new(RwLock::new(HashMap::new())),
             native_probers: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            preview_effects: Default::default(),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
             context_injector,
             memory_config: Some(memory_config),
             event_emitter: None,
@@ -4419,6 +4578,73 @@ impl ChatManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_router_choice(
+        &self,
+        provider_id: &str,
+        project_slug: Option<&str>,
+        moved_in: bool,
+        provider_imposed: bool,
+        routing_mode: Option<super::provider::cognitive::ConversationRoutingMode>,
+        routing_pool: Option<&[super::types::RoutingPoolEntry]>,
+        owner: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> Option<ResolvedRouterChoice> {
+        let routing =
+            match super::provider::cognitive::load_routing(self.graph.as_ref(), project_slug).await
+            {
+                Ok((mut settings, _)) => {
+                    if let Some(mode) = routing_mode {
+                        settings.mode = mode.pilot_mode();
+                    }
+                    settings
+                }
+                Err(error) => {
+                    warn!(provider_id, error = %error, "routing settings unreadable: no routing");
+                    return None;
+                }
+            };
+        // AUTO-L: the person's list, read once here; the router applies it only while the
+        // conversation is Auto without a pool of its own. Unreadable = every model, never a
+        // refused turn.
+        let auto_models = match owner {
+            Some(person) => {
+                super::provider::cognitive::auto_models::load(self.graph.as_ref(), person)
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(owner = person, error = %error, "auto_models unreadable: every model applies");
+                        None
+                    })
+            }
+            _ => None,
+        };
+        let trust = permission_mode.is_some_and(|mode| {
+            super::provider::policy::parse_mode(mode)
+                .is_some_and(|pair| pair.neutral == nexus_claude::agent::PolicyMode::Trust)
+        });
+        Some(ResolvedRouterChoice {
+            routing,
+            allowed_models: Self::allowed_models_of(routing_pool, provider_id),
+            // R-S2: a pool ticked across two providers or more (the menu's `mixed`) makes the
+            // provider it names its PILOT, not an imposed provider: PO may move the conversation
+            // to the other provider, like `full` restricted to the pool. A `full` conversation
+            // keeps its named provider explicit (decision R-S4, `routes_among_pool`).
+            provider_imposed: provider_imposed
+                && !moved_in
+                && !(routing_mode
+                    != Some(super::provider::cognitive::ConversationRoutingMode::Full)
+                    && super::types::pool_spans_providers(routing_pool)),
+            // Auto, or two models ticked or more: the user's choice for THIS conversation,
+            // decided at the `auto` stage (decision R-S1).
+            conversation_routes: super::provider::cognitive::conversation_routes(
+                routing_mode,
+                routing_pool.map_or(0, |p| p.len()),
+            ),
+            auto_models,
+            trust,
+        })
+    }
+
     /// Builds and registers the per-turn router of a session being opened, `None` without
     /// a decider. The routing mode and stage are read ONCE here for the session's project.
     pub(crate) async fn register_turn_router(
@@ -4462,70 +4688,33 @@ impl ChatManager {
         if named {
             self.pin_session_model(session_id).await;
         }
-        let routing = match super::provider::cognitive::load_routing(
-            self.graph.as_ref(),
-            project_slug,
-        )
-        .await
-        {
-            Ok((mut settings, _)) => {
-                if let Some(mode) = turn.routing_mode {
-                    settings.mode = mode.pilot_mode();
-                }
-                settings
-            }
-            Err(error) => {
-                warn!(session_id, error = %error, "routing settings unreadable: no per-turn routing");
-                return None;
-            }
-        };
-        // AUTO-L: the person's list, read once here (a change applies from the next opening or
-        // resume); the router applies it only while the conversation is Auto without a pool of
-        // its own. Unreadable = every model, never a refused turn.
-        let auto_models = match turn.owner {
-            Some(person) => {
-                super::provider::cognitive::auto_models::load(self.graph.as_ref(), person)
-                    .await
-                    .unwrap_or_else(|error| {
-                        warn!(session_id, %error, "auto_models unreadable: every model applies");
-                        None
-                    })
-            }
-            _ => None,
-        };
-        let trust = turn.permission_mode.is_some_and(|mode| {
-            super::provider::policy::parse_mode(mode)
-                .is_some_and(|pair| pair.neutral == nexus_claude::agent::PolicyMode::Trust)
-        });
+        let choice = self
+            .resolve_router_choice(
+                provider_id,
+                project_slug,
+                turn.moved_in,
+                turn.provider_imposed,
+                turn.routing_mode,
+                turn.routing_pool.as_deref(),
+                turn.owner,
+                turn.permission_mode,
+            )
+            .await?;
         let router = Arc::new(super::agent_hooks::TurnRouter::new(
             super::agent_hooks::TurnRouterSpec {
                 decider,
                 pool,
-                routing,
+                routing: choice.routing,
                 provider_id: provider_id.to_owned(),
                 session_id: Uuid::parse_str(session_id).ok(),
                 project_slug: project_slug.map(str::to_owned),
-                trust,
+                trust: choice.trust,
                 explicit_model: pinned,
-                // R-S2: a pool ticked across two providers or more (the menu's `mixed`)
-                // makes the provider it names its PILOT, not an imposed provider: PO may
-                // move the conversation to the other provider, like `full` restricted to
-                // the pool. A `full` conversation keeps its named provider explicit
-                // (decision R-S4, `routes_among_pool`).
-                provider_imposed: turn.provider_imposed
-                    && !turn.moved_in
-                    && !(turn.routing_mode
-                        != Some(super::provider::cognitive::ConversationRoutingMode::Full)
-                        && super::types::pool_spans_providers(turn.routing_pool.as_deref())),
-                allowed_models,
+                provider_imposed: choice.provider_imposed,
+                allowed_models: choice.allowed_models,
                 routing_pool: turn.routing_pool.clone(),
-                auto_models,
-                // Auto, or two models ticked or more: the user's choice for THIS
-                // conversation, decided at the `auto` stage (decision R-S1).
-                conversation_routes: super::provider::cognitive::conversation_routes(
-                    turn.routing_mode,
-                    turn.routing_pool.as_ref().map_or(0, Vec::len),
-                ),
+                auto_models: choice.auto_models,
+                conversation_routes: choice.conversation_routes,
                 current_model: model.to_owned(),
                 next_turn: turn.next_turn,
                 moved_in: turn.moved_in,
@@ -4586,6 +4775,172 @@ impl ChatManager {
             Some(router) => super::agent_hooks::effective_images(&router, snapshot_images).await?,
             None => EffectiveCapability::snapshot(snapshot_images?, EffectiveCause::NoRouter),
         };
+        Some(EffectiveCapabilities { images })
+    }
+
+    /// The image capability a DRAFT (no session yet) may rely on, given its routing choice (RFC
+    /// `ea6c6fac`): a read-only, prospective `effective_images` over the SAME extraction as a real
+    /// route, but over caches only ([`Self::routing_pool_read_only`] — no build/catalogue/health/
+    /// probe). The routing choice is resolved by the SAME factory as an opening
+    /// (`resolve_router_choice`); nothing is reserved, written or registered. The owner and the
+    /// permission mode come from the authenticated claims; `explicit_model`/`provider_imposed` are
+    /// the request's own choices, never deduced from the mode. An incomplete cache stays `unknown`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn preview_effective_capabilities(
+        &self,
+        project_slug: Option<String>,
+        provider_id: String,
+        model: String,
+        explicit_model: bool,
+        provider_imposed: bool,
+        routing_mode: Option<super::provider::cognitive::ConversationRoutingMode>,
+        routing_pool: Option<Vec<super::types::RoutingPoolEntry>>,
+        owner: Option<String>,
+        permission_mode: Option<String>,
+    ) -> Option<super::types::EffectiveCapabilities> {
+        #[cfg(test)]
+        self.preview_effects
+            .preview_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use super::types::EffectiveCapabilities;
+        // Read the draft's ticks exactly as an opening does (create_session_relayed_at):
+        // empty is no pool, one settled pair names BOTH provider and model and is strict.
+        // The resolved pilot is not necessarily imposed; only the request's explicit flags
+        // seed those fields, until settled_routing itself supplies a singleton's pair.
+        let requested = ChatRequest {
+            provider: provider_imposed.then_some(provider_id.clone()),
+            model: explicit_model.then_some(model.clone()),
+            routing_mode,
+            routing_pool,
+            ..Default::default()
+        };
+        let settled = requested.settled_routing();
+        let request = settled.as_ref().unwrap_or(&requested);
+        // Same ordering as a real opening: settled ticks first, then the operator's
+        // standing Auto choice. An untouched draft must not invent an explicit mode.
+        let routed = routed_by_server_default(&self.config.default_model, request);
+        let request = routed.as_ref().unwrap_or(request);
+        let provider_id = request.provider.clone().unwrap_or(provider_id);
+        let model = request.model.clone().unwrap_or(model);
+        let explicit_model = request.model.is_some();
+        let provider_imposed = request.provider.is_some();
+        let routing_mode = request.routing_mode;
+        let routing_pool = request.routing_pool.clone();
+        let (decider, _) = self.turn_routing.configured()?;
+        let choice = self
+            .resolve_router_choice(
+                provider_id.as_str(),
+                project_slug.as_deref(),
+                false,
+                provider_imposed,
+                routing_mode,
+                routing_pool.as_deref(),
+                owner.as_deref(),
+                permission_mode.as_deref(),
+            )
+            .await?;
+        // The draft's pool and the owner's Auto list name the models the preview may speak about
+        // beyond each provider's default, read from the CACHED providers (no live catalogue): a
+        // vision model named in the pool must not disappear because its catalogue was not fetched.
+        let mut models_of_interest: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for entry in routing_pool.iter().flatten() {
+            models_of_interest
+                .entry(entry.provider.clone())
+                .or_default()
+                .push(entry.model.clone());
+        }
+        for entry in choice.auto_models.iter().flatten() {
+            models_of_interest
+                .entry(entry.provider.clone())
+                .or_default()
+                .push(entry.model.clone());
+        }
+        // The current pair is always of interest, even when it is neither the default nor in the
+        // pool/Auto: a non-default model whose provider is built and whose capability is cached
+        // must answer, never a false `PoolUnbuilt`.
+        models_of_interest
+            .entry(provider_id.clone())
+            .or_default()
+            .push(model.clone());
+        let cached = self
+            .routing_pool_read_only(project_slug.as_deref(), Some(&models_of_interest))
+            .await;
+        let facts = cached.facts;
+        let launch = cached.launch;
+        // A relevant pair missing from the read-only pool is a COLD provider: the pool is
+        // INCOMPLETE, so "the pool lacks vision" is never a valid verdict (unknown, not "no").
+        let incomplete = std::iter::once((provider_id.clone(), model.clone()))
+            .chain(
+                routing_pool
+                    .iter()
+                    .flatten()
+                    .map(|e| (e.provider.clone(), e.model.clone())),
+            )
+            .chain(
+                choice
+                    .auto_models
+                    .iter()
+                    .flatten()
+                    .map(|e| (e.provider.clone(), e.model.clone())),
+            )
+            .any(|(p, m)| !facts.iter().any(|f| f.provider_id == p && f.model == m))
+            // Full without a conversation pool may reach ANY configured local provider (the
+            // person's Auto list has a fallback to that same pool). Looking only at the named
+            // pairs silently omitted cold providers and turned an incomplete cache into "no".
+            || (choice.routing.mode == super::provider::cognitive::ProviderRoutingMode::Full
+                && !choice.provider_imposed
+                && routing_pool.is_none()
+                && !cached.missing_providers.is_empty());
+        // An incomplete cache is UNKNOWN, never a negative: when the current model's provider
+        // was not built yet, the preview says `PoolUnbuilt`, not `not_routed`.
+        let Some(current) = facts
+            .iter()
+            .find(|f| f.provider_id == provider_id && f.model == model)
+        else {
+            return Some(EffectiveCapabilities {
+                images: super::types::EffectiveCapability::snapshot(
+                    false,
+                    super::types::EffectiveCause::PoolUnbuilt,
+                ),
+            });
+        };
+        // `set_model_live` is a real capability (not `supports_tools`): read it from the cached
+        // provider; the snapshot is the model's cached image fact.
+        let snapshot = current.supports_images;
+        let set_model_live = self
+            .cached_set_model_live_with_launch(&provider_id, &model, launch.as_ref()?)
+            .await
+            .unwrap_or(false);
+        let pool: Arc<dyn super::agent_hooks::PoolSource> =
+            Arc::new(super::provider::cognitive::wiring::PreviewPool(facts));
+        let router = super::agent_hooks::TurnRouter::new(super::agent_hooks::TurnRouterSpec {
+            decider,
+            pool,
+            routing: choice.routing,
+            provider_id,
+            session_id: None,
+            project_slug,
+            trust: choice.trust,
+            explicit_model: explicit_model && choice.allowed_models.is_none(),
+            provider_imposed: choice.provider_imposed,
+            allowed_models: choice.allowed_models,
+            routing_pool,
+            auto_models: choice.auto_models,
+            conversation_routes: choice.conversation_routes,
+            current_model: model,
+            next_turn: 0,
+            moved_in: false,
+            segment_store: None,
+            segments: None,
+        });
+        router.set_model_live(set_model_live);
+        let mut images = super::agent_hooks::effective_images_bounded(&router, snapshot).await;
+        // Incomplete pool => a "no vision" verdict is not proven: say `unknown`, keeping the
+        // known rejections (quota/context/consent) untouched.
+        if incomplete && images.cause == super::types::EffectiveCause::PoolLacksIt {
+            images.cause = super::types::EffectiveCause::PoolUnbuilt;
+        }
         Some(EffectiveCapabilities { images })
     }
 
@@ -4717,22 +5072,136 @@ impl ChatManager {
         &self,
         session_id: &str,
         failed_provider: &str,
+        out_of_credit: bool,
         message: &str,
     ) -> bool {
+        // The model that was refused is the session's model in force. A 402 holds THAT model
+        // (its provider's other models stay eligible); any other terminal failure holds nothing.
+        let failed_model = match Uuid::parse_str(session_id) {
+            Ok(uuid) => self
+                .graph
+                .get_chat_session(uuid)
+                .await
+                .ok()
+                .flatten()
+                .map(|node| node.model)
+                .filter(|model| !model.is_empty()),
+            Err(_) => None,
+        };
+        // A 402 with a readable model holds that model only. Any other terminal failure (or a 402
+        // whose model cannot be read) holds the whole instance, exactly as before this change.
         if let Some(routing) = self.cognitive_routing.as_ref() {
-            routing.mark_out_of_credit(failed_provider);
+            match failed_model.as_deref().filter(|_| out_of_credit) {
+                Some(model) => routing.mark_model_out_of_credit(failed_provider, model),
+                None => routing.mark_out_of_credit(failed_provider),
+            }
         }
-        let Some(pick) = self.next_fallback_pick(session_id, failed_provider).await else {
+        // Only a 402 scopes the exclusion to the refused model; any other failure leaves the
+        // provider out.
+        let scope = if out_of_credit {
+            failed_model.as_deref()
+        } else {
+            None
+        };
+        let Some(pick) = self
+            .next_fallback_pick(session_id, failed_provider, scope)
+            .await
+        else {
             return false;
         };
+        // The cause is named in the trace: a 402 holds a model, anything else holds the provider.
+        let cause = if out_of_credit {
+            "out_of_credit"
+        } else {
+            "terminal_failure"
+        };
+        // A send that failed had usually stored the message already.
+        let shown = self.stored_unanswered(session_id, message).await;
+        self.relay_fallback(session_id, failed_provider, pick, message, cause, shown)
+            .await
+    }
+
+    /// The last stored events of a session (at most 5 000), oldest first. A long session's
+    /// recent turns are at its END: reading from the start would miss them.
+    async fn recent_chat_events(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<crate::neo4j::models::ChatEventRecord>> {
+        const PAGE: i64 = 5_000;
+        let count = self.graph.count_chat_events(session_id).await?;
+        self.graph
+            .get_chat_events_paginated(session_id, (count - PAGE).max(0), PAGE)
+            .await
+    }
+
+    /// Whether `message` is the thread's last user message and nothing answered it since.
+    async fn stored_unanswered(&self, session_id: &str, message: &str) -> bool {
+        let Ok(uuid) = Uuid::parse_str(session_id) else {
+            return false;
+        };
+        let Ok(records) = self.recent_chat_events(uuid).await else {
+            return false;
+        };
+        for record in records.iter().rev() {
+            match serde_json::from_str::<ChatEvent>(&record.data) {
+                Ok(ChatEvent::UserMessage { content }) => return content == message,
+                Ok(ChatEvent::AssistantText { .. } | ChatEvent::ToolUse { .. }) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The session's provider is DOWN (its turn was held and the probes still fail): the message
+    /// moves to the next eligible provider or model, as after a terminal failure. Nothing is held
+    /// out of credit: an outage is not an exhausted account, and the health probes say when the
+    /// provider is back. `false` (the message is sent where it was) when no other provider is
+    /// eligible, or the conversation is pinned.
+    async fn switch_away_from_outage(
+        &self,
+        session_id: &str,
+        failed_provider: &str,
+        message: &str,
+    ) -> bool {
+        let Some(pick) = self
+            .next_fallback_pick(session_id, failed_provider, None)
+            .await
+        else {
+            return false;
+        };
+        self.relay_fallback(session_id, failed_provider, pick, message, "outage", false)
+            .await
+    }
+
+    /// Moves the conversation to `pick` (the next provider after a failure) and relays the message
+    /// there. `cause` says why the failed provider is left (`out_of_credit`, `outage`,
+    /// `terminal_failure`) and is named in the trace. `true` when the conversation moved.
+    async fn relay_fallback(
+        &self,
+        session_id: &str,
+        failed_provider: &str,
+        pick: super::provider::cognitive::decision::Pick,
+        message: &str,
+        cause: &'static str,
+        already_shown: bool,
+    ) -> bool {
+        info!(
+            session_id,
+            failed = %failed_provider,
+            to_provider = %pick.provider_id,
+            model = %pick.model,
+            cause,
+            "falling back to another provider"
+        );
         match self
-            .relay_conversation(
+            .relay_conversation_shown(
                 session_id,
                 &pick.provider_id,
                 Some(&pick.model),
                 message,
                 None,
                 super::relay::MOVED_BY_AUTO,
+                already_shown,
             )
             .await
         {
@@ -4769,41 +5238,54 @@ impl ChatManager {
         &self,
         session_id: &str,
         failed_provider: &str,
+        failed_model: Option<&str>,
     ) -> Option<super::provider::cognitive::decision::Pick> {
         use super::provider::cognitive::decision::Pick;
         let uuid = Uuid::parse_str(session_id).ok()?;
         let node = self.graph.get_chat_session(uuid).await.ok().flatten()?;
-        let out_of_credit = |provider: &str| {
-            self.cognitive_routing
-                .as_ref()
-                .is_some_and(|routing| routing.out_of_credit(provider))
+        // Eligible = the account is not held, and neither is THIS model. A model held
+        // elsewhere (a sibling of the failed one) is still a candidate.
+        let eligible = |provider: &str, model: &str| {
+            self.cognitive_routing.as_ref().is_none_or(|routing| {
+                !routing.out_of_credit(provider) && !routing.model_held(provider, model)
+            })
         };
-        // An explicit routing pool: fall back within it only, in the user's order. A
-        // pool of one (a pin) offers nothing, and it never falls through to the
-        // project pool.
-        if let Some(pool) = node
-            .routing_pool
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok())
-        {
-            return pool
-                .into_iter()
-                .find(|entry| entry.provider != failed_provider && !out_of_credit(&entry.provider))
-                .map(|entry| Pick::new(entry.provider, entry.model));
-        }
-        // A `primary` conversation ("never substituted"), a provider the request
-        // imposed (`routed_by: request`), or a model pinned by hand: never moved.
+        let own_pool = node.routing_pool.as_deref().and_then(|json| {
+            serde_json::from_str::<Vec<super::types::RoutingPoolEntry>>(json).ok()
+        });
+        // A `primary` conversation ("never substituted") or a model pinned by hand: never
+        // moved, whatever pool it carries. A provider named by the request is imposed only
+        // without a pool (as on resume): with one, it is the pool's pilot.
         if node.routing_mode.as_deref() == Some("primary")
-            || node.routed_by.as_deref() == Some("request")
+            || (node.routed_by.as_deref() == Some("request") && own_pool.is_none())
             || self.model_is_pinned(session_id).await
         {
             return None;
         }
+        // An explicit routing pool: fall back within it only, in the user's order. A
+        // pool of one (a pin) offers nothing, and it never falls through to the
+        // project pool.
+        if let Some(pool) = own_pool {
+            return order_fallbacks(
+                pool.iter()
+                    .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
+                failed_provider,
+                failed_model,
+                eligible,
+            )
+            .map(|(provider, model)| Pick::new(provider, model));
+        }
+        // The project pool carries live facts: see `fallback_worthy`.
         let pool = self.routing_pool_known(node.project_slug.as_deref()).await;
-        let next = pool.into_iter().find(|facts| {
-            facts.provider_id != failed_provider && !out_of_credit(&facts.provider_id)
-        })?;
-        Some(Pick::new(next.provider_id, next.model))
+        order_fallbacks(
+            pool.iter()
+                .filter(|facts| fallback_worthy(facts))
+                .map(|facts| (facts.provider_id.as_str(), facts.model.as_str())),
+            failed_provider,
+            failed_model,
+            eligible,
+        )
+        .map(|(provider, model)| Pick::new(provider, model))
     }
 
     /// The decision of a model change that could not be sent says so: not applied, and why.
@@ -5198,11 +5680,23 @@ impl ChatManager {
 
     /// Update the process PATH used by Claude CLI subprocesses.
     pub async fn update_process_path(&self, path: Option<String>) {
+        // Acquire the async lock BEFORE publishing: cancelling a future waiting for it
+        // must not change the global PATH/generation without its runtime setting.
+        let mut env = self.env_config.write().await;
         // The factories that start `codex` / an ACP agent have no manager at hand, and
         // they read the operator's PATH from `chat::process_env`: one value, written here
         // and read there, so a probe and a session cannot disagree.
+        // No await separates publication and assignment. Release the env lock before
+        // taking any cache/prober lock; PATH read guards never await an env lock.
         super::process_env::set_operator_path(path.clone());
-        self.env_config.write().await.process_path = path;
+        env.process_path = path;
+        drop(env);
+        // A probe cached under the OLD PATH is not the CLI this PATH names (HOST-TOOLCHAIN):
+        // forget it so the next question looks at the machine again, without waiting out
+        // the TTL. Cached providers need no clearing here — `provider_for` reuses one only
+        // for the PATH value it was built with, so a stale in-flight build can never be
+        // accepted as the entry of the new PATH.
+        self.claude_cli.forget();
     }
 
     /// Update the explicit Claude CLI binary path.
@@ -6763,23 +7257,55 @@ impl ChatManager {
     // ClaudeCodeOptions builder
     // ========================================================================
 
-    /// Resolve additional directories for the Claude CLI `--add-dir` flag.
+    /// Resolve additional directories for the Claude CLI `--add-dir` flag (and every harness's
+    /// sandbox: the list is stored on the session and handed to each engine).
     ///
     /// Priority:
     /// 1. Explicit `add_dirs` from the request → use as-is (with tilde expansion)
     /// 2. `workspace_slug` → resolve all project root_paths, exclude cwd to avoid duplicates
     /// 3. Neither → empty vec (no additional dirs)
+    ///
+    /// ROOTS (HOST-ROOTS, audit `401bf564`). Every kept directory is the EFFECTIVE one
+    /// ([`super::envelope::resolve_harness_root`]): a declared path may be an alias — this
+    /// installation's own `backend` is a symlink — and a harness's sandbox that names an alias
+    /// does not describe the paths its tools write. Resolving is faithful (same directory,
+    /// spelled as the filesystem spells it), and the perimeter stays what was declared:
+    ///
+    /// * an EXPLICIT directory that cannot be represented refuses the opening by name — the
+    ///   caller asked for it, so dropping it silently would change what it asked for, and a
+    ///   lexical reading would grant a directory nobody has seen;
+    /// * a directory the workspace DERIVED that cannot be represented is left out and said —
+    ///   a workspace member can legitimately live on another machine (measured on the obrain
+    ///   workspace, whose `obrain-llm-trainer` sits under a DGX `/home`), and that must not
+    ///   make every session of the workspace fail;
+    /// * a directory whose target lies in a denied place is never granted, whichever way it
+    ///   was named (an alias must not smuggle `~/.claude` into a session).
     pub async fn resolve_add_dirs(
         &self,
         cwd: &str,
         add_dirs: Option<&[String]>,
         workspace_slug: Option<&str>,
         _project_slug: Option<&str>,
-    ) -> Vec<String> {
+    ) -> Result<ResolvedAddDirs> {
+        let denied =
+            super::provider::nexus_tools::host_deny_paths(self.config_yaml_path.as_deref());
         // Case 1: explicit add_dirs
         if let Some(dirs) = add_dirs {
             if !dirs.is_empty() {
-                return dirs.iter().map(|d| expand_tilde(d)).collect();
+                let mut resolved = ResolvedAddDirs::default();
+                for declared in dirs {
+                    let expanded = expand_tilde(declared);
+                    let root = super::envelope::resolve_harness_root(&expanded, &denied)
+                        .map_err(anyhow::Error::new)?;
+                    let effective = root.effective.to_string_lossy().into_owned();
+                    if root.declared_is_alias() {
+                        resolved.renamed.push((declared.clone(), effective.clone()));
+                    }
+                    if !resolved.dirs.contains(&effective) {
+                        resolved.dirs.push(effective);
+                    }
+                }
+                return Ok(resolved);
             }
         }
 
@@ -6788,13 +7314,42 @@ impl ChatManager {
             match self.graph.get_workspace_by_slug(ws_slug).await {
                 Ok(Some(ws)) => match self.graph.list_workspace_projects(ws.id).await {
                     Ok(projects) => {
-                        let expanded_cwd = expand_tilde(cwd);
-                        return projects
-                            .into_iter()
-                            // Projects without a codebase contribute no directory.
-                            .filter_map(|p| p.expanded_root_path())
-                            .filter(|path| *path != expanded_cwd)
-                            .collect();
+                        let expanded_cwd = super::envelope::effective_path(cwd)
+                            .unwrap_or_else(|| std::path::PathBuf::from(expand_tilde(cwd)));
+                        let mut resolved = ResolvedAddDirs::default();
+                        for path in projects.into_iter().filter_map(|p| p.expanded_root_path()) {
+                            // Projects without a codebase contribute no directory, and neither
+                            // does the working directory itself (no duplicate `--add-dir`).
+                            if super::envelope::effective_path(&path).as_deref()
+                                == Some(expanded_cwd.as_path())
+                            {
+                                continue;
+                            }
+                            match super::envelope::resolve_harness_root(&path, &denied) {
+                                Ok(root) => {
+                                    let effective = root.effective.to_string_lossy().into_owned();
+                                    if root.declared_is_alias() {
+                                        resolved.renamed.push((path.clone(), effective.clone()));
+                                    }
+                                    if !resolved.dirs.contains(&effective) {
+                                        resolved.dirs.push(effective);
+                                    }
+                                }
+                                Err(rejection) => {
+                                    tracing::warn!(
+                                        workspace = ws_slug,
+                                        declared = %rejection.declared(),
+                                        error = %rejection,
+                                        "an extra directory of the workspace is left out of the session"
+                                    );
+                                    resolved.dropped.push((
+                                        rejection.declared().to_string(),
+                                        rejection.user_message(),
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(resolved);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -6821,7 +7376,7 @@ impl ChatManager {
         }
 
         // Case 3: no add_dirs
-        Vec::new()
+        Ok(ResolvedAddDirs::default())
     }
 
     /// `dirs` clamped to what `parent_session_id` could already see when it was
@@ -7737,9 +8292,14 @@ impl ChatManager {
         // Inject custom PATH and CLI path from runtime-mutable env config
         {
             let env = self.env_config.read().await;
-            if let Some(ref path) = env.process_path {
-                builder = builder.env("PATH", path);
-                tracing::debug!("Injecting custom PATH into Claude subprocess");
+            // Keep this manager's setting authoritative, including a direct constructor
+            // config that was never published globally. Clearing it restores the same
+            // boot fallback as the agent snapshots, not another manager's recorded PATH.
+            if let Some(path) =
+                super::process_env::path_with_boot_fallback(env.process_path.clone())
+            {
+                builder = builder.env("PATH", &path);
+                tracing::debug!("Injecting configured or boot PATH into Claude subprocess");
             }
             if let Some(ref cli) = env.claude_cli_path {
                 builder = builder.cli_path(cli);
@@ -7942,6 +8502,7 @@ impl ChatManager {
                         reason: None,
                         index: None,
                         request_id: None,
+                        image_diagnostic: None,
                     }],
                     "init" => {
                         // Extract session metadata from init system message
@@ -7985,6 +8546,7 @@ impl ChatManager {
                             // The historical engine does everything: nothing is missing.
                             engine: Some("legacy".to_string()),
                             degraded_features: Some(Vec::new()),
+                            host_context_diagnostics: Vec::new(),
                         }]
                     }
                     "compact_boundary" => {
@@ -8176,7 +8738,10 @@ impl ChatManager {
         // A delegation (an agent caller, a spawned session) follows the settings' stage: it
         // cannot hand its own routing to PO (decision R-S1). Its Auto or pool is dropped, not
         // refused: the delegation still opens, routed as a session that asked nothing.
+        // `route_auto` is the server-only Agent path (serde-skipped), not a child's menu:
+        // its pool was inherited from the parent by PO and must stay a routing boundary.
         let delegated = (request.spawned_by.is_some()
+            && !request.route_auto
             && (request.routing_mode.is_some() || request.routing_pool.is_some()))
         .then(|| {
             warn!("a delegated session cannot choose its routing: routing_mode and routing_pool dropped");
@@ -8299,6 +8864,7 @@ impl ChatManager {
                             reason: None,
                             index: None,
                             request_id: None,
+                            image_diagnostic: None,
                         },
                     )
                     .await;
@@ -8515,6 +9081,45 @@ impl ChatManager {
             .session_context_window(&provider_choice.provider_id, &model, None)
             .await;
 
+        // What the session may do: fixed here, persisted on the node, kept by every resume.
+        // Read-only by default only for one that belongs to NOTHING — no project, no
+        // workspace — AND runs in the neutral directory. Each half alone would be wrong: a
+        // `work` project (no source tree, so a neutral cwd) and a workspace that holds no
+        // project yet belong to something the person chose and must be able to write, while
+        // a session given a real directory keeps the access it always had.
+        let unanchored = super::neutral_place::is_neutral_path(&request.cwd)
+            && project_slug.as_deref().is_none_or(str::is_empty)
+            && request.workspace_slug.as_deref().is_none_or(str::is_empty);
+        let access = super::provider::policy::SessionAccess::for_open(request.access, unanchored);
+        // AUTO-SUB: a conversation on the historical Claude Code engine has its sub-agent tool
+        // taken over when there is something to route (`subagent_takeover`): decided once
+        // here, before the prompt (which names the substitute) and the CLI options (which
+        // refuse `Task`/`Agent`). A runner session has a prompt of its own: never.
+        let takeover = super::subagent_takeover::root_may_take_over(
+            request.spawned_by.is_some(),
+            request.runner_context.is_some(),
+        ) && !self.engine_is_agent(&provider_choice.provider_id)
+            && self
+                .claude_code_takes_over(
+                    &super::subagent_takeover::TakeoverFacts {
+                        routing_mode: request.routing_mode,
+                        routing_pool: Self::routing_pool_of(request).map(<[_]>::to_vec),
+                        routed_by: Some(if super::relay::moved_by_auto(relay) {
+                            super::provider::resolver::RoutedBy::Auto
+                                .as_str()
+                                .to_string()
+                        } else {
+                            provider_choice.routed_by.as_str().to_string()
+                        }),
+                        // A new conversation has no pin by hand yet.
+                        hand_pinned: false,
+                        project_slug: project_slug.clone(),
+                        owner: owner.clone(),
+                    },
+                    access,
+                )
+                .await;
+
         // Build system prompt — runner-spawned agents get a dedicated autonomous
         // execution prompt; conversational sessions get the generic PO prompt.
         let (system_prompt, _included_note_ids) =
@@ -8541,7 +9146,8 @@ impl ChatManager {
                 let audience = super::composer::PromptAudience::of(
                     request.spawned_by.as_deref(),
                     &provider_choice.provider_id,
-                );
+                )
+                .with_subagent_takeover(takeover);
                 self.build_system_prompt_anchored_for(
                     &audience,
                     if super::neutral_place::is_neutral_path(&request.cwd) {
@@ -8561,7 +9167,10 @@ impl ChatManager {
             };
 
         // Persist session in Neo4j
-        // Resolve add_dirs from explicit request, workspace, or empty
+        // Resolve add_dirs from explicit request, workspace, or empty. HOST-ROOTS: the kept
+        // directories are the EFFECTIVE ones, and an explicit directory that cannot be
+        // represented refuses the opening here — before the session exists and before any
+        // harness reads a root (see `resolve_add_dirs`).
         let resolved_add_dirs = self
             .resolve_add_dirs(
                 &request.cwd,
@@ -8569,7 +9178,7 @@ impl ChatManager {
                 request.workspace_slug.as_deref(),
                 request.project_slug.as_deref(),
             )
-            .await;
+            .await?;
         // A spawned session's workspace is inherited (`ParentEnvelope::apply`), but
         // `resolve_add_dirs` above re-reads the workspace's CURRENT membership: if a
         // project was added to it after the parent was itself opened, the resolution
@@ -8583,22 +9192,17 @@ impl ChatManager {
             .and_then(|ctx| ctx.parent_session_id)
         {
             Some(parent_id) => {
-                self.clamp_spawned_add_dirs(resolved_add_dirs, &parent_id)
-                    .await
+                let dirs = self
+                    .clamp_spawned_add_dirs(resolved_add_dirs.dirs.clone(), &parent_id)
+                    .await;
+                resolved_add_dirs.with_final_dirs(dirs)
             }
             None => resolved_add_dirs,
         };
+        // Report only the final grant: a root removed by the parent's clamp must not be
+        // announced as a directory the child can reach.
+        let mut root_notices = resolved_add_dirs.notices();
 
-        // What the session may do: fixed here, persisted on the node, kept by every resume.
-        // Read-only by default only for one that belongs to NOTHING — no project, no
-        // workspace — AND runs in the neutral directory. Each half alone would be wrong: a
-        // `work` project (no source tree, so a neutral cwd) and a workspace that holds no
-        // project yet belong to something the person chose and must be able to write, while
-        // a session given a real directory keeps the access it always had.
-        let unanchored = super::neutral_place::is_neutral_path(&request.cwd)
-            && project_slug.as_deref().is_none_or(str::is_empty)
-            && request.workspace_slug.as_deref().is_none_or(str::is_empty);
-        let access = super::provider::policy::SessionAccess::for_open(request.access, unanchored);
         // The record both engines keep (`session_record`): the title and preview come
         // from the opening message as typed, and the memory conversation is named
         // here (a relayed session keeps the one it continues).
@@ -8629,10 +9233,10 @@ impl ChatManager {
             conversation_id: conversation_id.clone(),
             preview: title_preview.map(|(_, p)| p),
             permission_mode: request.permission_mode.clone(),
-            add_dirs: if resolved_add_dirs.is_empty() {
+            add_dirs: if resolved_add_dirs.dirs.is_empty() {
                 None
             } else {
-                Some(resolved_add_dirs.clone())
+                Some(resolved_add_dirs.dirs.clone())
             },
             spawned_by: request.spawned_by.clone(),
             provider_id: Some(provider_choice.provider_id.clone()),
@@ -8773,7 +9377,7 @@ impl ChatManager {
                     provider_id: &provider_choice.provider_id,
                     model: &model,
                     system_prompt: &system_prompt,
-                    add_dirs: &resolved_add_dirs,
+                    add_dirs: &resolved_add_dirs.dirs,
                     project_slug: project_slug.as_deref(),
                     owner: session_node.owner.as_deref(),
                     relay,
@@ -8781,7 +9385,7 @@ impl ChatManager {
                 })
                 .await?;
             // Its `created` went out from `open_agent_session`, before its first turn.
-            return Ok(opened);
+            return Ok(with_root_notices(opened, root_notices));
         }
 
         // The Claude CLI always switches model live; the opening message was turn 0.
@@ -8850,7 +9454,7 @@ impl ChatManager {
 
         // Build options and create InteractiveClient
         let sid_str = session_id.to_string();
-        let options = self
+        let mut options = self
             .build_options_with_access(
                 &request.cwd,
                 &model,
@@ -8858,12 +9462,17 @@ impl ChatManager {
                 None,
                 request.permission_mode.as_deref(),
                 Some(session_hooks),
-                &resolved_add_dirs,
+                &resolved_add_dirs.dirs,
                 request.user_claims.as_ref(),
                 Some(&sid_str),
                 access,
             )
             .await;
+        if takeover {
+            if let Some(notice) = super::subagent_takeover::apply_compatible(&mut options) {
+                root_notices.push(notice);
+            }
+        }
         let mut client = InteractiveClient::new(options).map_err(|e| {
             super::provider::errors::sdk_open_error("Failed to create InteractiveClient", e)
         })?;
@@ -9198,93 +9807,98 @@ impl ChatManager {
             let _ = events_tx.send(relayed);
         }
 
-        // Persist the initial user_message event
-        let user_event = ChatEventRecord {
-            id: Uuid::new_v4(),
-            session_id,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: "user_message".to_string(),
-            data: serde_json::to_string(&ChatEvent::UserMessage {
+        // An empty opening stays idle on BOTH engines: the caller may first
+        // open a read-only reviewer, then admit its task under a live execution
+        // lifetime/deadline. Never manufacture an empty user turn in between.
+        if !request.message.is_empty() {
+            // Persist the initial user_message event
+            let user_event = ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: "user_message".to_string(),
+                data: serde_json::to_string(&ChatEvent::UserMessage {
+                    content: request.message.clone(),
+                })
+                .unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self
+                .graph
+                .store_chat_events(session_id, vec![user_event])
+                .await;
+
+            // Emit user_message on local broadcast + NATS (so all clients see it)
+            let user_msg_event = ChatEvent::UserMessage {
                 content: request.message.clone(),
-            })
-            .unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self
-            .graph
-            .store_chat_events(session_id, vec![user_event])
-            .await;
+            };
+            let _ = events_tx.send(user_msg_event.clone());
+            if let Some(ref transport) = self.chat_transport {
+                transport.publish_chat_event(&session_id.to_string(), user_msg_event);
+            }
+            self.notify_attention(&session_id.to_string(), AttentionReason::UserMessage);
 
-        // Emit user_message on local broadcast + NATS (so all clients see it)
-        let user_msg_event = ChatEvent::UserMessage {
-            content: request.message.clone(),
-        };
-        let _ = events_tx.send(user_msg_event.clone());
-        if let Some(ref transport) = self.chat_transport {
-            transport.publish_chat_event(&session_id.to_string(), user_msg_event);
-        }
-        self.notify_attention(&session_id.to_string(), AttentionReason::UserMessage);
+            // The title and preview were set on the node at creation (`session_record`).
 
-        // The title and preview were set on the node at creation (`session_record`).
+            // Send the initial message and start streaming in a background task
+            let session_id_str = session_id.to_string();
+            let graph = self.graph.clone();
+            let active_sessions = self.active_sessions.clone();
+            let message = super::relay::prefixed(relay.and_then(|r| r.text()), &request.message);
+            let events_tx_clone = events_tx.clone();
+            let injector = self.context_injector.clone();
+            let event_emitter = self.event_emitter.clone();
+            let nats = self.nats.clone();
+            let retry_config = self.config.retry.clone();
+            let enrichment_pipeline = self.enrichment_pipeline.clone();
+            let search = self.search.clone();
+            let documents = self.document_store.clone();
+            let cognitive_routing = self.cognitive_routing.clone();
 
-        // Send the initial message and start streaming in a background task
-        let session_id_str = session_id.to_string();
-        let graph = self.graph.clone();
-        let active_sessions = self.active_sessions.clone();
-        let message = super::relay::prefixed(relay.and_then(|r| r.text()), &request.message);
-        let events_tx_clone = events_tx.clone();
-        let injector = self.context_injector.clone();
-        let event_emitter = self.event_emitter.clone();
-        let nats = self.nats.clone();
-        let retry_config = self.config.retry.clone();
-        let enrichment_pipeline = self.enrichment_pipeline.clone();
-        let search = self.search.clone();
-        let documents = self.document_store.clone();
-        let cognitive_routing = self.cognitive_routing.clone();
-
-        let session_id_for_turn = session_id_str.clone();
-        let turn_task = tokio::spawn(async move {
-            Self::stream_response(
-                client,
-                events_tx_clone,
-                message,
-                session_id_str.clone(),
-                graph,
-                active_sessions,
-                interrupt_flag,
-                memory_manager,
-                injector,
-                next_seq,
-                pending_messages,
-                is_streaming,
-                streaming_text,
-                streaming_events,
-                event_emitter,
-                nats,
-                sdk_control_rx,
-                auto_continue,
-                retry_config,
-                enrichment_pipeline,
-                search,
-                documents,
-                cognitive_routing,
-                Uuid::new_v4(),
+            let session_id_for_turn = session_id_str.clone();
+            let turn_task = tokio::spawn(async move {
+                Self::stream_response(
+                    client,
+                    events_tx_clone,
+                    message,
+                    session_id_str.clone(),
+                    graph,
+                    active_sessions,
+                    interrupt_flag,
+                    memory_manager,
+                    injector,
+                    next_seq,
+                    pending_messages,
+                    is_streaming,
+                    streaming_text,
+                    streaming_events,
+                    event_emitter,
+                    nats,
+                    sdk_control_rx,
+                    auto_continue,
+                    retry_config,
+                    enrichment_pipeline,
+                    search,
+                    documents,
+                    cognitive_routing,
+                    Uuid::new_v4(),
+                )
+                .await;
+            });
+            Self::track_stream_task(
+                &self.active_sessions,
+                &session_id_for_turn,
+                turn_task.abort_handle(),
             )
             .await;
-        });
-        Self::track_stream_task(
-            &self.active_sessions,
-            &session_id_for_turn,
-            turn_task.abort_handle(),
-        )
-        .await;
+        }
 
         Ok(CreateSessionResponse {
             session_id: session_id.to_string(),
             stream_url: format!("/ws/chat/{}", session_id),
             execution_place: Default::default(),
             access,
-            notices: Vec::new(),
+            notices: root_notices,
         })
     }
 
@@ -10131,7 +10745,10 @@ impl ChatManager {
         // what interrupt() will cancel (fixes Gaps 1, 2, 4, 7, 10).
         let (interrupt_token, result_cursor) = {
             let mut sessions = active_sessions.write().await;
-            if let Some(session) = sessions.get_mut(&session_id) {
+            if let Some(session) = sessions
+                .get_mut(&session_id)
+                .filter(|session| Arc::ptr_eq(&session.client, &client))
+            {
                 let token = CancellationToken::new();
                 session.interrupt_token = token.clone();
                 session.interrupt_flag.store(false, Ordering::SeqCst);
@@ -10509,6 +11126,7 @@ impl ChatManager {
                                     reason: None,
                                     index: None,
                                     request_id: None,
+                                    image_diagnostic: None,
                                 },
                                 &events_tx,
                                 &nats,
@@ -11330,6 +11948,7 @@ impl ChatManager {
                                             reason: None,
                                             index: None,
                                             request_id: None,
+                                            image_diagnostic: None,
                                         },
                                         &events_tx,
                                         &nats,
@@ -11763,6 +12382,14 @@ impl ChatManager {
             // The turn router learns the text when the turn is prepared
             // (`ManagerTurnServices::prepare`): a queued message must not overwrite it.
             let provider_id = handle.provider_id.clone();
+            // A provider known DOWN does not get the new message: the conversation moves on.
+            if handle.provider_is_down()
+                && self
+                    .switch_away_from_outage(session_id, &provider_id, message)
+                    .await
+            {
+                return Ok(());
+            }
             match handle
                 .send_message_attributed(message, turn_id, attribution)
                 .await
@@ -11782,8 +12409,19 @@ impl ChatManager {
                                 || !err.retryable()
                         }) =>
                 {
+                    let out_of_credit = error
+                        .chain()
+                        .find_map(|cause| {
+                            cause.downcast_ref::<nexus_claude::agent::ProviderError>()
+                        })
+                        .is_some_and(super::provider::cognitive::decider::is_out_of_credit);
                     if self
-                        .fallback_provider_after_failure(session_id, &provider_id, message)
+                        .fallback_provider_after_failure(
+                            session_id,
+                            &provider_id,
+                            out_of_credit,
+                            message,
+                        )
                         .await
                     {
                         return Ok(());
@@ -11994,15 +12632,20 @@ impl ChatManager {
             .get(session_id)
             .ok_or_else(|| anyhow!("Session {} not found or inactive", session_id))?;
 
+        // Take the SAME lock as `finalize_streaming_status` before reading the flag:
+        // either the current turn will drain this hint, or it has already ended and
+        // the idle path below must start a turn. Reading before the lock can queue
+        // a hint behind a turn that finished while we waited, with nobody to drain it.
+        let mut queue = session.pending_messages.lock().await;
         if session.is_streaming.load(Ordering::SeqCst) {
             // Queue the message WITHOUT interrupt — the drain loop will pick it up
             // after the current stream turn ends naturally.
             info!("Injecting hint into session {} (no interrupt)", session_id);
-            let mut queue = session.pending_messages.lock().await;
             queue.push_back(PendingMessage::system_hint(message.to_string()));
             Ok(())
         } else {
             // Not streaming — just send normally (will start a new stream)
+            drop(queue);
             drop(sessions); // Release read lock before calling send_message
             self.send_message(session_id, message).await
         }
@@ -12024,6 +12667,140 @@ impl ChatManager {
             return Ok(());
         }
         self.inject_hint(session_id, content).await
+    }
+
+    /// A completion belongs to one execution, never to a later resume of its id.
+    /// No inactive session is reopened. A close also cancels preparation of an
+    /// idle legacy turn; the sub-agent's separate close task still owns its slot.
+    pub(crate) async fn wake_with_notification_in_lifetime(
+        &self,
+        session_id: &str,
+        content: &str,
+        lifetime: &CancellationToken,
+    ) -> Result<()> {
+        if lifetime.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(handle) = self.agent_runtime.get(session_id).await {
+            // Check AFTER the async lookup, then use this exact handle. In
+            // particular, never look up the id again when starting the turn.
+            if lifetime.is_cancelled() || handle.closed.is_cancelled() {
+                return Ok(());
+            }
+            return tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => Ok(()),
+                sent = handle.wake_with_background(content) => sent.map(|_| ()),
+            };
+        }
+
+        let sessions = self.active_sessions.read().await;
+        let Some(session) = sessions.get(session_id) else {
+            return Ok(());
+        };
+        let mut queue = session.pending_messages.lock().await;
+        // close removes/cancels under active_sessions' write lock. Holding its
+        // read lock AND the drain's queue lock makes admission generation-bound.
+        if lifetime.is_cancelled() || session.nats_cancel.is_cancelled() {
+            return Ok(());
+        }
+        if session.is_streaming.load(Ordering::SeqCst) {
+            queue.push_back(PendingMessage::system_hint(content.to_owned()));
+            return Ok(());
+        }
+        session.is_streaming.store(true, Ordering::SeqCst);
+        let client = session.client.clone();
+        let stream_task = session.stream_task.clone();
+        let events_tx = session.events_tx.clone();
+        let interrupt_flag = session.interrupt_flag.clone();
+        let memory_manager = session.memory_manager.clone();
+        let next_seq = session.next_seq.clone();
+        let pending_messages = session.pending_messages.clone();
+        let is_streaming = session.is_streaming.clone();
+        let streaming_text = session.streaming_text.clone();
+        let streaming_events = session.streaming_events.clone();
+        let sdk_control_rx = session.sdk_control_rx.clone();
+        let auto_continue = session.auto_continue.clone();
+
+        // Record this as a hint, not as a new human message. Use the captured
+        // sequence/channel too: emit_on_session would look up a replacement id.
+        let hint = ChatEvent::SystemHint {
+            content: content.to_owned(),
+        };
+        if let Ok(uuid) = Uuid::parse_str(session_id) {
+            let record = ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: hint.event_type().to_owned(),
+                data: serde_json::to_string(&hint).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let graph = self.graph.clone();
+            super::post_stream::spawn_write(
+                session_id.to_owned(),
+                "subagent_notification",
+                async move { graph.store_chat_events(uuid, vec![record]).await },
+            );
+        }
+        let _ = events_tx.send(hint.clone());
+        if let Some(nats) = &self.nats {
+            nats.publish_chat_event(session_id, hint);
+        }
+        drop(queue);
+        drop(sessions);
+
+        let session_id = session_id.to_owned();
+        let prompt = content.to_owned();
+        let lifetime = lifetime.clone();
+        let graph = self.graph.clone();
+        let active_sessions = self.active_sessions.clone();
+        let context_injector = self.context_injector.clone();
+        let retry_config = self.config.retry.clone();
+        let enrichment_pipeline = self.enrichment_pipeline.clone();
+        let search = self.search.clone();
+        let documents = self.document_store.clone();
+        let cognitive_routing = self.cognitive_routing.clone();
+        let event_emitter = self.event_emitter.clone();
+        let nats = self.nats.clone();
+        let turn = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => {},
+                _ = ChatManager::stream_response(
+                    client,
+                    events_tx,
+                    prompt,
+                    session_id,
+                    graph,
+                    active_sessions,
+                    interrupt_flag,
+                    memory_manager,
+                    context_injector,
+                    next_seq,
+                    pending_messages,
+                    is_streaming,
+                    streaming_text,
+                    streaming_events,
+                    event_emitter,
+                    nats,
+                    sdk_control_rx,
+                    auto_continue,
+                    retry_config,
+                    enrichment_pipeline,
+                    search,
+                    documents,
+                    cognitive_routing,
+                    Uuid::new_v4(),
+                ) => {},
+            }
+        });
+        // Stop/watchdog owns the task of this captured execution, never a
+        // replacement looked up by the same id after the spawn.
+        *stream_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(turn.abort_handle());
+        Ok(())
     }
 
     /// Relay a team message from `from_session_id` into `to_session_id`.
@@ -13279,6 +14056,25 @@ impl ChatManager {
         claims: Option<crate::auth::jwt::Claims>,
         moved_by: &str,
     ) -> Result<super::types::SwitchProviderResponse> {
+        self.relay_conversation_shown(
+            session_id, provider, model, message, claims, moved_by, false,
+        )
+        .await
+    }
+
+    /// [`Self::relay_conversation`]; `already_shown`: `message` is in the thread already (the
+    /// send that carried it failed), so it is relayed without being recorded again.
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_conversation_shown(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        message: &str,
+        claims: Option<crate::auth::jwt::Claims>,
+        moved_by: &str,
+        already_shown: bool,
+    ) -> Result<super::types::SwitchProviderResponse> {
         use super::relay;
         use super::types::SwitchProviderError;
 
@@ -13299,7 +14095,11 @@ impl ChatManager {
             .provider_id
             .clone()
             .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_string());
-        if current == provider {
+        // Asked by a person, a move to the provider already in use is refused. The router
+        // may move to a SIBLING model of it: a 402 holds one model, not its provider.
+        let to_sibling =
+            moved_by == relay::MOVED_BY_AUTO && model.is_some_and(|target| target != node.model);
+        if current == provider && !to_sibling {
             return Err(anyhow::Error::new(SwitchProviderError::SameProvider(
                 current,
             )));
@@ -13325,11 +14125,20 @@ impl ChatManager {
         self.settle_cut_turn(session_id).await;
 
         // The conversation so far, from what was stored.
-        let records = self.graph.get_chat_events(previous, 0, 5_000).await?;
-        let events: Vec<ChatEvent> = records
+        let records = self.recent_chat_events(previous).await?;
+        let mut events: Vec<ChatEvent> = records
             .iter()
             .filter_map(|record| serde_json::from_str(&record.data).ok())
             .collect();
+        // The message the failed send had stored is left out of the relayed history: the
+        // model reads it once, after the relay.
+        if already_shown {
+            if let Some(at) = events.iter().rposition(
+                |event| matches!(event, ChatEvent::UserMessage { content } if content == message),
+            ) {
+                events.truncate(at);
+            }
+        }
         // A relay may use 40 % of the target's window when it is known.
         let window = match self.provider_for(provider).await {
             Ok(target) => target
@@ -13352,6 +14161,7 @@ impl ChatManager {
             conversation_id: node.conversation_id.clone(),
             segments: None,
             next_turn: 0,
+            message_already_shown: already_shown,
         };
         // Carry the live router's segmenter state (segments + boundaries) and its segmenter
         // turn counter, BEFORE teardown destroys the live router: the reopened router resumes
@@ -14316,13 +15126,34 @@ impl ChatManager {
                 session_node.capabilities.as_deref(),
             )
             .await;
+        // A resume keeps the access the session was opened with and can only narrow it.
+        let access = super::provider::policy::SessionAccess::for_resume(session_node.access, None);
+        // AUTO-SUB: the same takeover decision as at creation (`subagent_takeover`), from the
+        // conversation as stored — a resume, a restart recovery and a relay to Claude Code
+        // alike. A model pinned by hand since the opening counts as a pin.
+        let takeover = super::subagent_takeover::root_may_take_over(
+            session_node
+                .spawned_by
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            is_runner_spawned(session_node.spawned_by.as_deref()),
+        ) && self
+            .claude_code_takes_over(
+                &super::subagent_takeover::TakeoverFacts::of_node(
+                    session_node,
+                    self.model_is_pinned(session_id).await,
+                ),
+                access,
+            )
+            .await;
         // Build options - with resume flag only if we have a cli_session_id
         let (system_prompt, _included_note_ids) = self
             .build_system_prompt_anchored_for(
                 &super::composer::PromptAudience::of(
                     session_node.spawned_by.as_deref(),
                     session_node.provider_id.as_deref().unwrap_or(""),
-                ),
+                )
+                .with_subagent_takeover(takeover),
                 session_node.execution_place,
                 &session_node.cwd,
                 session_node.project_slug.as_deref(),
@@ -14350,8 +15181,6 @@ impl ChatManager {
             session_node.permission_mode.clone(),
         );
 
-        // A resume keeps the access the session was opened with and can only narrow it.
-        let access = super::provider::policy::SessionAccess::for_resume(session_node.access, None);
         let resume_add_dirs = session_node.add_dirs.clone().unwrap_or_default();
 
         // A move re-seeds the router (the quiet close of the switch removed it): a router
@@ -14410,8 +15239,9 @@ impl ChatManager {
         // not alive after its handshake, fall back to a fresh CLI for the SAME
         // PO session instead of handing back a dead one.
         let mut resume_with = cli_session_id;
+        let mut subagent_notice = None;
         let client = loop {
-            let options = self
+            let mut options = self
                 .build_options_with_access(
                     &session_node.cwd,
                     &session_node.model,
@@ -14425,6 +15255,17 @@ impl ChatManager {
                     access,
                 )
                 .await;
+            if takeover {
+                if let Some(notice) = super::subagent_takeover::apply_compatible(&mut options) {
+                    // This is a compatibility notice, never permission to replay or reopen
+                    // work on a session that a person closed.
+                    warn!(
+                        session_id,
+                        notice, "native sub-agent tool retained on resume"
+                    );
+                    subagent_notice = Some(notice);
+                }
+            }
 
             let mut candidate = InteractiveClient::new(options).map_err(|e| {
                 super::provider::errors::sdk_open_error(
@@ -14700,6 +15541,11 @@ impl ChatManager {
         };
         self.notify_attention(session_id, AttentionReason::SessionActive);
 
+        if let Some(content) = subagent_notice {
+            self.emit_session_event(Some(session_id), ChatEvent::SystemHint { content })
+                .await;
+        }
+
         // Spawn NATS interrupt listener for cross-instance interrupt support
         self.spawn_nats_interrupt_listener(
             session_id,
@@ -14777,32 +15623,36 @@ impl ChatManager {
             },
         );
 
-        // The inbound event: a person's message, or a peer's (typed, with its sender).
-        let (inbound, inbound_type) = inbound_event(message, team);
-        let user_event = ChatEventRecord {
-            id: turn_id,
-            session_id: uuid,
-            seq: next_seq.fetch_add(1, Ordering::SeqCst),
-            event_type: inbound_type.to_string(),
-            data: serde_json::to_string(&inbound).unwrap_or_default(),
-            created_at: chrono::Utc::now(),
-        };
-        let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
-        if team.is_none() {
-            // The message that resumes the session is a user message: it counts
-            // (`session_record`), as on the agent engine.
-            if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
-                warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+        // A relayed retry of a message the thread already shows is neither stored nor
+        // shown again.
+        if !relay.is_some_and(|r| r.message_already_shown) {
+            // The inbound event: a person's message, or a peer's (typed, with its sender).
+            let (inbound, inbound_type) = inbound_event(message, team);
+            let user_event = ChatEventRecord {
+                id: turn_id,
+                session_id: uuid,
+                seq: next_seq.fetch_add(1, Ordering::SeqCst),
+                event_type: inbound_type.to_string(),
+                data: serde_json::to_string(&inbound).unwrap_or_default(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = self.graph.store_chat_events(uuid, vec![user_event]).await;
+            if team.is_none() {
+                // The message that resumes the session is a user message: it counts
+                // (`session_record`), as on the agent engine.
+                if let Err(e) = super::session_record::count_user_message(&self.graph, uuid).await {
+                    warn!(session_id, error = %e, "Failed to count the resuming message (non-fatal)");
+                }
             }
-        }
 
-        // Emit the inbound event on local broadcast + NATS
-        let _ = events_tx.send(inbound.clone());
-        if let Some(ref transport) = self.chat_transport {
-            transport.publish_chat_event(session_id, inbound);
-        }
-        if team.is_none() {
-            self.notify_attention(session_id, AttentionReason::UserMessage);
+            // Emit the inbound event on local broadcast + NATS
+            let _ = events_tx.send(inbound.clone());
+            if let Some(ref transport) = self.chat_transport {
+                transport.publish_chat_event(session_id, inbound);
+            }
+            if team.is_none() {
+                self.notify_attention(session_id, AttentionReason::UserMessage);
+            }
         }
 
         // Stream in background
@@ -15643,6 +16493,7 @@ impl ChatManager {
                 reason: None,
                 index: None,
                 request_id: None,
+                image_diagnostic: None,
             },
             ChatEvent::StreamingStatus {
                 is_streaming: false,
@@ -17094,7 +17945,9 @@ impl ChatManager {
                 Ok((settings, _)) => ProbeScope::for_settings(settings.mode, settings.stage),
                 Err(_) => ProbeScope::None,
             };
-        self.routing_pool_scoped(project_slug, &scope).await
+        self.routing_pool_scoped(project_slug, &scope, false, None)
+            .await
+            .facts
     }
 
     /// [`Self::routing_pool_for`] without any probe: what is already known (a report
@@ -17104,7 +17957,22 @@ impl ChatManager {
         project_slug: Option<&str>,
     ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
         use super::provider::cognitive::decider::ProbeScope;
-        self.routing_pool_scoped(project_slug, &ProbeScope::None)
+        self.routing_pool_scoped(project_slug, &ProbeScope::None, false, None)
+            .await
+            .facts
+    }
+
+    /// [`Self::routing_pool_known`] strictly READ-ONLY: no provider is built cold, no health is
+    /// probed, no live catalogue is fetched and no probe is reserved — a capability preview must
+    /// spend zero requests and open zero connections. What the caches do not know stays unknown,
+    /// never a guessed "without vision".
+    pub(crate) async fn routing_pool_read_only(
+        &self,
+        project_slug: Option<&str>,
+        models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> CachedRoutingPool {
+        use super::provider::cognitive::decider::ProbeScope;
+        self.routing_pool_scoped(project_slug, &ProbeScope::None, true, models_of_interest)
             .await
     }
 
@@ -17112,20 +17980,29 @@ impl ChatManager {
         &self,
         project_slug: Option<&str>,
         scope: &super::provider::cognitive::decider::ProbeScope,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+        read_only: bool,
+        models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> CachedRoutingPool {
         use super::provider::{catalog, store};
         let Some(routing) = self.cognitive_routing.as_ref() else {
-            return Vec::new();
+            return CachedRoutingPool::default();
         };
         let Ok(instances) = store::instances(self.graph.as_ref()).await else {
-            return Vec::new();
+            return CachedRoutingPool::default();
         };
         let consents = store::consents_for(self.graph.as_ref(), project_slug)
             .await
             .unwrap_or_default();
         let store_catalog = catalog::StoreCatalog::new(instances.clone(), &consents);
-        self.routing_pool(routing, &instances, &store_catalog, scope)
-            .await
+        self.routing_pool(
+            routing,
+            &instances,
+            &store_catalog,
+            scope,
+            read_only,
+            models_of_interest,
+        )
+        .await
     }
 
     /// Links the cognitive decision taken for a session to that session, then keeps
@@ -17404,7 +18281,9 @@ impl ChatManager {
         instances: &[super::provider::settings::InstanceRecord],
         store_catalog: &super::provider::catalog::StoreCatalog,
         scope: &super::provider::cognitive::decider::ProbeScope,
-    ) -> Vec<super::provider::cognitive::candidates::ModelFacts> {
+        read_only: bool,
+        models_of_interest: Option<&std::collections::HashMap<String, Vec<String>>>,
+    ) -> CachedRoutingPool {
         use super::provider::cognitive::candidates::ModelFacts;
         use super::provider::cognitive::decider::reserve_probes;
         use super::provider::resolver::{self, InstanceCatalog};
@@ -17413,7 +18292,7 @@ impl ChatManager {
         struct Gathered {
             id: String,
             provider: Arc<dyn nexus_claude::agent::AgentProvider>,
-            healthy: bool,
+            healthy: Option<bool>,
             allowed: bool,
             entries: Vec<(String, Option<nexus_claude::agent::ModelPrice>)>,
         }
@@ -17425,60 +18304,94 @@ impl ChatManager {
                 .filter(|i| !resolver::is_remote_instance(&i.id))
                 .map(|i| i.id.clone()),
         );
+        // ONE launch boundary for the whole pool build (HOST-TOOLCHAIN): live
+        // providers and cached preview facts refer to the SAME PATH and generation.
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let health_generation = launch.generation;
         let mut providers = Vec::new();
+        let mut missing_providers = Vec::new();
         for id in ids {
             // The legacy engine can only drive Claude Code.
             if !self.engine_is_agent(&id) && id != resolver::CLAUDE_CODE {
                 continue;
             }
-            let Ok(provider) = self.provider_for(&id).await else {
+            // Read-only: reuse a provider already built (validated against its record and the
+            // deferred tools) or the built-in Claude Code — never build one cold.
+            let provider = if read_only {
+                if id == resolver::CLAUDE_CODE {
+                    self.provider_source.get_with(&id, &launch)
+                } else {
+                    let Some(record) = instances.iter().find(|i| i.id == id) else {
+                        continue;
+                    };
+                    self.cached_provider(record, &launch).await
+                }
+            } else {
+                self.provider_for_snapshot(&id, &launch).await.ok()
+            };
+            let Some(provider) = provider else {
+                if read_only {
+                    missing_providers.push(id);
+                }
                 continue;
             };
             providers.push((id, provider));
         }
-        // Health of every instance the cache does not know, all at once and each
-        // bounded: one slow endpoint or agent process must not hold the opening
-        // of the conversation (an unbounded, sequential check here returned HTTP
-        // 408 on an Auto opening). Stored with the time it ENDED, so a slow
-        // answer is not already stale when cached. Never stored for an instance
-        // keyed in the vault while the vault is locked: that "unavailable" ends
-        // with the unlock, and a cached one would route around the vault for a
-        // minute after it (review of #689, finding 1).
-        let vault_locked = self.vault_locked();
-        let vault_keyed: std::collections::HashSet<&str> = instances
-            .iter()
-            .filter(|i| keyed_in_vault(i))
-            .map(|i| i.id.as_str())
-            .collect();
-        let unknown: Vec<_> = providers
-            .iter()
-            .filter(|(id, _)| routing.health.get(id, Instant::now()).is_none())
-            .map(|(id, provider)| {
-                let cache = !(vault_locked && vault_keyed.contains(id.as_str()));
-                async move {
-                    let ok = bounded_health(provider.as_ref(), ROUTING_HEALTH_TIMEOUT)
-                        .await
-                        .status
-                        != nexus_claude::agent::HealthStatus::Unavailable;
-                    if cache {
-                        routing.health.put(id, ok, Instant::now());
+        // Read-only: health and catalogues come from the caches only — no probe, no live
+        // `catalog()`. What is not cached stays unknown (`false`), never a cold build.
+        let measured: HashMap<String, bool> = if read_only {
+            HashMap::new()
+        } else {
+            // Health of every instance the cache does not know, all at once and each bounded:
+            // one slow endpoint or agent process must not hold the opening of the conversation.
+            // Stored with the time it ENDED. Never stored for a vault-keyed instance while the
+            // vault is locked (review of #689, finding 1).
+            let vault_locked = self.vault_locked();
+            let vault_keyed: std::collections::HashSet<&str> = instances
+                .iter()
+                .filter(|i| keyed_in_vault(i))
+                .map(|i| i.id.as_str())
+                .collect();
+            let unknown: Vec<_> = providers
+                .iter()
+                .filter(|(id, _)| {
+                    routing
+                        .health
+                        .get(id, health_generation, Instant::now())
+                        .is_none()
+                })
+                .map(|(id, provider)| {
+                    let cache = !(vault_locked && vault_keyed.contains(id.as_str()));
+                    async move {
+                        let ok = bounded_health(provider.as_ref(), ROUTING_HEALTH_TIMEOUT)
+                            .await
+                            .status
+                            != nexus_claude::agent::HealthStatus::Unavailable;
+                        if cache {
+                            routing
+                                .health
+                                .put(id, health_generation, ok, Instant::now());
+                        }
+                        (id.clone(), ok)
                     }
-                    (id.clone(), ok)
-                }
-            })
-            .collect();
-        let measured: HashMap<String, bool> = futures::future::join_all(unknown)
-            .await
-            .into_iter()
-            .collect();
+                })
+                .collect();
+            futures::future::join_all(unknown)
+                .await
+                .into_iter()
+                .collect()
+        };
         let healthy_of = |id: &str| match measured.get(id) {
             Some(ok) => *ok,
-            None => routing.health.get(id, Instant::now()).unwrap_or(false),
+            None => routing
+                .health
+                .get(id, health_generation, Instant::now())
+                .unwrap_or(false),
         };
-        // The catalogs of the healthy instances, all at once and each bounded: a
-        // sequential wait here added `ROUTING_CATALOG_TIMEOUT` per instance (review
-        // of #689, finding 4).
-        let mut catalogs: HashMap<String, Vec<nexus_claude::agent::ModelInfo>> =
+        let mut catalogs: HashMap<String, Vec<nexus_claude::agent::ModelInfo>> = if read_only {
+            HashMap::new()
+        } else {
+            // The catalogs of the healthy instances, all at once and each bounded (review #689).
             futures::future::join_all(providers.iter().filter(|(id, _)| healthy_of(id)).map(
                 |(id, provider)| async move {
                     let models = tokio::time::timeout(ROUTING_CATALOG_TIMEOUT, provider.catalog())
@@ -17491,12 +18404,19 @@ impl ChatManager {
             ))
             .await
             .into_iter()
-            .collect();
+            .collect()
+        };
         let mut gathered = Vec::new();
         let mut probes = Vec::new();
         for (id, provider) in providers {
             let now = Instant::now();
-            let healthy = healthy_of(&id);
+            // Read-only: an absent health is UNKNOWN (`None`), never an invented "unhealthy"
+            // (`Some(false)`); the live route keeps probing.
+            let healthy: Option<bool> = if read_only {
+                routing.health.get(&id, health_generation, now)
+            } else {
+                Some(healthy_of(&id))
+            };
             let default_model = instances
                 .iter()
                 .find(|i| i.id == id)
@@ -17525,13 +18445,25 @@ impl ChatManager {
                     entries.push((model.clone(), None));
                 }
             }
+            // Read-only: the draft's pool/Auto names are the only other models we may speak
+            // about, read from the CACHED provider (no live catalogue). A vision model named in
+            // the pool must not disappear just because its catalogue was not fetched.
+            if read_only {
+                if let Some(extra) = models_of_interest.and_then(|m| m.get(&id)) {
+                    for model in extra {
+                        if !entries.iter().any(|(m, _)| m == model) {
+                            entries.push((model.clone(), None));
+                        }
+                    }
+                }
+            }
             // A native model nobody probed reports no tools and no window, so the hard
             // constraints would drop it for good: probe the instance's models the scope
             // covers, the default first, then the catalogue's order. Bounded: a model
             // the catalogue says has no tools is never probed, an answer (tools,
             // `ModelNoTools`, a refusal of the model) is never sent again, a failure
             // backs off, and an instance never has more than `per_instance` running.
-            if id != resolver::CLAUDE_CODE && healthy {
+            if !read_only && id != resolver::CLAUDE_CODE && healthy.unwrap_or(false) {
                 let wanted: Vec<String> = default_model
                     .iter()
                     .chain(entries.iter().map(|(m, _)| m))
@@ -17542,6 +18474,10 @@ impl ChatManager {
                     .collect();
                 let concrete = self.native_probers.read().await.get(&id).cloned();
                 if let (false, Some(native)) = (wanted.is_empty(), concrete) {
+                    #[cfg(test)]
+                    self.preview_effects
+                        .reservation_attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let reserved = reserve_probes(
                         &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
                         &id,
@@ -17549,6 +18485,10 @@ impl ChatManager {
                         now,
                         &routing.probe_policy,
                     );
+                    #[cfg(test)]
+                    self.preview_effects
+                        .probe_launches
+                        .fetch_add(reserved.len(), std::sync::atomic::Ordering::SeqCst);
                     probes.extend(Self::spawn_probes(routing, &native, &id, reserved));
                 }
             }
@@ -17583,7 +18523,12 @@ impl ChatManager {
             // be chosen ("window unknown: catalog offline"), never a guessed window.
             if id == resolver::CLAUDE_CODE {
                 if let Some(catalog) = routing.claude_code_catalog.as_ref() {
-                    let snapshot = catalog.snapshot().await;
+                    // Read-only: the cached catalog, never a refresh (a preview spends nothing).
+                    let snapshot = if read_only {
+                        catalog.cached_snapshot().await
+                    } else {
+                        catalog.snapshot().await
+                    };
                     let prices: std::collections::HashMap<_, _> = entries.iter().cloned().collect();
                     for facts in super::provider::cognitive::candidates::claude_code_facts(
                         &id,
@@ -17596,7 +18541,7 @@ impl ChatManager {
                                 super::provider::cognitive::candidates::with_anthropic_cache_prices,
                             )
                         },
-                        Some(healthy),
+                        healthy,
                         allowed,
                     ) {
                         seen.insert(facts.model.clone());
@@ -17614,7 +18559,7 @@ impl ChatManager {
                     model,
                     &caps,
                     price,
-                    Some(healthy),
+                    healthy,
                     allowed,
                 ));
             }
@@ -17622,7 +18567,11 @@ impl ChatManager {
         // QUOTA: an account that refuses until a known instant is not unhealthy, it is exhausted, and
         // the filter says so with the instant it is back (a reject reason of its own).
         super::provider::cognitive::candidates::apply_quota(&mut pool, &routing.quota);
-        pool
+        CachedRoutingPool {
+            facts: pool,
+            missing_providers,
+            launch: Some(launch),
+        }
     }
 
     /// Asks the cognitive router about the session being opened. The decision is
@@ -17738,8 +18687,9 @@ impl ChatManager {
             None => ProbeScope::for_settings(settings.mode, settings.stage),
         };
         let mut pool = self
-            .routing_pool(routing, instances, store_catalog, &scope)
-            .await;
+            .routing_pool(routing, instances, store_catalog, &scope, false, None)
+            .await
+            .facts;
         // The models ticked in the menu are the only candidates.
         if let Some(ticked) = ticked {
             pool.retain(|facts| {
@@ -17955,6 +18905,22 @@ impl ChatManager {
         (provider_id == super::provider::resolver::CLAUDE_CODE).then_some(CLAUDE_CODE_FLOOR_WINDOW)
     }
 
+    /// Whether a freshly built provider may be published (cache, prober, router fact). It may,
+    /// unless it was built under an OLDER launch than the one in force now AND for a DIFFERENT
+    /// PATH: a late `A` (older generation, other path) never replaces the current `B`. A build
+    /// whose PATH is the current one is always safe to publish (a same-value rewrite or an
+    /// equal generation is the same reading).
+    ///
+    /// Pure so the ABA sequence is proven without threads: cache `A0`, `B1` in flight, the
+    /// setting back to `A` (`A2`) — `B1` must be rejected even though no cache hit advanced
+    /// any watermark, because the decision is against the launch in force NOW.
+    fn publish_decision(
+        built: &crate::chat::process_env::LaunchSnapshot,
+        current: &crate::chat::process_env::LaunchSnapshot,
+    ) -> bool {
+        built.same_path(current) || built.generation >= current.generation
+    }
+
     /// The provider instance, built-in or stored. A stored instance becomes a
     /// native harness over its OpenAI-compatible endpoint; the result is kept
     /// until the stored record changes.
@@ -17962,8 +18928,27 @@ impl ChatManager {
         &self,
         provider_id: &str,
     ) -> Result<Arc<dyn nexus_claude::agent::AgentProvider>> {
+        // A boundary of its own (a probe, a catalog, a health check): capture the pair once.
+        self.provider_for_snapshot(
+            provider_id,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+        .await
+    }
+
+    /// [`Self::provider_for`] built from an explicit [`LaunchSnapshot`], so an OPENING can
+    /// use ONE reading for the provider it builds AND the session spec it opens (the PATH
+    /// written into `spec.env`), instead of reading the operator PATH twice — the defect of
+    /// 04/12/2026, where the preflight saw A and the open saw B.
+    ///
+    /// [`LaunchSnapshot`]: crate::chat::process_env::LaunchSnapshot
+    pub(crate) async fn provider_for_snapshot(
+        &self,
+        provider_id: &str,
+        snapshot: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Result<Arc<dyn nexus_claude::agent::AgentProvider>> {
         use super::provider::{native_factory, resolver, store};
-        if let Some(provider) = self.provider_source.get(provider_id) {
+        if let Some(provider) = self.provider_source.get_with(provider_id, snapshot) {
             return Ok(provider);
         }
         let record = store::instance(self.graph.as_ref(), provider_id)
@@ -17979,40 +18964,141 @@ impl ChatManager {
         let deferred = self.deferred_tools();
         {
             let cache = self.native_cache.read().await;
-            if let Some((cached, cached_deferred, provider)) = cache.get(provider_id) {
-                if *cached == record && **cached_deferred == *deferred {
+            if let Some((cached, cached_deferred, cached_snapshot, provider)) =
+                cache.get(provider_id)
+            {
+                // Reuse on the PATH value, not the generation: the same PATH describes the
+                // same launch even if it was written twice, and a DIFFERENT one never
+                // reuses the provider built under the old one.
+                if *cached == record
+                    && **cached_deferred == *deferred
+                    && snapshot.same_path(cached_snapshot)
+                {
                     return Ok(Arc::clone(provider));
                 }
             }
         }
-        let (provider, concrete) = native_factory::build_provider_with_handle(
+        #[cfg(test)]
+        self.preview_effects
+            .build_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (provider, concrete) = native_factory::build_provider_with_handle_in(
             &record,
             self.vault.clone(),
             self.native_transcripts.as_deref(),
             &self.acp,
             &self.codex,
             &deferred,
+            snapshot,
         )
         .map_err(anyhow::Error::new)?;
+        // A controlled barrier (tests only) between building and publishing, so a test can
+        // change the operator PATH while this build is suspended and prove it publishes
+        // nothing. Per-manager, compiled out of production.
+        //
+        // The `MutexGuard` is cloned into a plain local FIRST (its own `let`): in edition 2021
+        // an `if let` scrutinee temporary lives until the end of the arm, so writing
+        // `if let Some(gate) = self.publication_gate.lock()…clone()` would hold the std guard
+        // across the `.await` below and make the whole future non-`Send` (providers are spawned).
+        #[cfg(test)]
+        let publication_gate = self
+            .publication_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = publication_gate {
+            gate.built.notify_one();
+            gate.go.notified().await;
+        }
+        // Publish the cache entry, the prober and the router fact TOGETHER, under ONE decision
+        // and in ONE multi-thread critical section. The two async locks (cache, then probers —
+        // the only order used anywhere) are taken FIRST; then `with_launch_snapshot` holds the
+        // PATH READ guard across the comparison AND the three writes, with no `.await` inside
+        // (the guard is a std RwLock read guard and must not cross an await). A concurrent
+        // `set_operator_path` on another thread therefore cannot change the PATH between
+        // reading the launch in force and publishing — "no await between the writes" alone is
+        // not a critical section (review of fc017e37f). The decision is against the launch in
+        // force NOW, not the cached entry's generation: cache A0, a B1 build in flight, the
+        // setting back to A (A2) — an A0 hit advances no watermark, so comparing to the ENTRY
+        // would let the older B1 overwrite the current A (ABA).
         {
+            let mut cache = self.native_cache.write().await;
             let mut probers = self.native_probers.write().await;
-            match concrete {
-                Some(native) => probers.insert(provider_id.to_string(), native),
-                None => probers.remove(provider_id),
-            };
+            crate::chat::process_env::with_launch_snapshot(|current| {
+                if !Self::publish_decision(snapshot, current) {
+                    return;
+                }
+                cache.insert(
+                    provider_id.to_string(),
+                    (record, deferred, snapshot.clone(), Arc::clone(&provider)),
+                );
+                match concrete {
+                    Some(native) => probers.insert(provider_id.to_string(), native),
+                    None => probers.remove(provider_id),
+                };
+                // A rebuilt provider knows no probe: neither does the router.
+                if let Some(routing) = &self.cognitive_routing {
+                    super::provider::cognitive::decider::forget_instance(
+                        &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
+                        provider_id,
+                    );
+                }
+            });
         }
-        // A rebuilt provider knows no probe: neither does the router.
-        if let Some(routing) = &self.cognitive_routing {
-            super::provider::cognitive::decider::forget_instance(
-                &mut routing.probed.lock().unwrap_or_else(|e| e.into_inner()),
-                provider_id,
-            );
-        }
-        self.native_cache.write().await.insert(
-            provider_id.to_string(),
-            (record, deferred, Arc::clone(&provider)),
-        );
         Ok(provider)
+    }
+
+    /// The provider already built and still valid against its record, deferred tools and
+    /// launch PATH, WITHOUT building anything: a read-only cache lookup (`provider_for`'s read
+    /// half). A record not yet built, or whose record/deferred changed, is `None` (the read-only pool
+    /// then declares nothing for it — an honest `Unknown`, never a cold build).
+    async fn cached_provider(
+        &self,
+        record: &super::provider::settings::InstanceRecord,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<Arc<dyn nexus_claude::agent::AgentProvider>> {
+        if let Some(provider) = self.provider_source.get_with(&record.id, launch) {
+            return Some(provider);
+        }
+        let deferred = self.deferred_tools();
+        let cache = self.native_cache.read().await;
+        let (cached, cached_deferred, cached_launch, provider) = cache.get(&record.id)?;
+        (*cached == *record && **cached_deferred == *deferred && launch.same_path(cached_launch))
+            .then(|| Arc::clone(provider))
+    }
+
+    /// The real `set_model_live` of a model, read from the cached provider's capabilities — a
+    /// live model switch is NOT the same thing as "has tools". `None` when the provider is not
+    /// built yet (the caller then says `unknown`, never an invented `false`).
+    #[cfg(test)]
+    async fn cached_set_model_live(&self, provider_id: &str, model: &str) -> Option<bool> {
+        self.cached_set_model_live_with_launch(
+            provider_id,
+            model,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+        .await
+    }
+
+    async fn cached_set_model_live_with_launch(
+        &self,
+        provider_id: &str,
+        model: &str,
+        launch: &crate::chat::process_env::LaunchSnapshot,
+    ) -> Option<bool> {
+        if provider_id == super::provider::resolver::CLAUDE_CODE {
+            return self
+                .provider_source
+                .get_with(provider_id, launch)
+                .map(|provider| provider.capabilities(Some(model)).set_model_live);
+        }
+        let record = super::provider::store::instance(self.graph.as_ref(), provider_id)
+            .await
+            .ok()
+            .flatten()?;
+        let provider = self.cached_provider(&record, launch).await?;
+        Some(provider.capabilities(Some(model)).set_model_live)
     }
 
     /// The working directory on the machine of a `claude_code_remote` instance;
@@ -18102,7 +19188,7 @@ impl ChatManager {
     }
 
     /// The `PolicyMode` a session of `node`'s permission mode and access would open with
-    /// (the same derivation [`Self::build_agent_spec_with_access`] uses for `spec.policy.mode`),
+    /// (the same derivation [`Self::build_agent_spec_with_launch`] uses for `spec.policy.mode`),
     /// `None` when the mode cannot be parsed.
     async fn policy_mode_for(
         &self,
@@ -18325,12 +19411,37 @@ impl ChatManager {
             .await
     }
 
-    /// [`Self::build_agent_spec`] for a session of the given access: the read-only deny list
+    /// Test convenience wrapper for a session of the given access: the read-only deny list
     /// is part of the neutral policy, so it wins over every mode, `trust` included.
+    /// Production openings and resumes pass their explicit launch snapshot instead.
+    #[cfg(test)]
     pub(crate) async fn build_agent_spec_with_access(
         &self,
         i: AgentSpecInput<'_>,
         access: super::provider::policy::SessionAccess,
+    ) -> Result<nexus_claude::agent::SessionSpec> {
+        // A test-only boundary with no opening context: capture the launch pair fresh.
+        // A production OPENING/RESUME passes its captured snapshot to
+        // [`Self::build_agent_spec_with_launch`] instead, so the provider, the spec env, the
+        // nexus-tools MCP env and the `gh` helper are ONE reading (HOST-TOOLCHAIN).
+        self.build_agent_spec_with_launch(
+            i,
+            access,
+            &crate::chat::process_env::LaunchSnapshot::capture(),
+        )
+        .await
+    }
+
+    /// The neutral `SessionSpec` from an explicit launch snapshot: EVERY PATH a session
+    /// derives — the spec env, the nexus-tools MCP env and the `gh` helper built by
+    /// `nt::attach` — comes from the SAME snapshot, never a second read of the live setting.
+    /// A post-construction rewrite of `spec.env` alone is not enough: `attach` has already
+    /// copied the path into `MCP.env` and chosen its helper (review of 288d90033).
+    pub(crate) async fn build_agent_spec_with_launch(
+        &self,
+        i: AgentSpecInput<'_>,
+        access: super::provider::policy::SessionAccess,
+        launch: &crate::chat::process_env::LaunchSnapshot,
     ) -> Result<nexus_claude::agent::SessionSpec> {
         let AgentSpecInput {
             cwd,
@@ -18408,6 +19519,16 @@ impl ChatManager {
         };
         // A remote session runs where `remote_cwd` says; the local path of the
         // project (and a local `~`) means nothing on that machine.
+        //
+        // HOST-ROOTS — WHY THE WORKING DIRECTORY IS LEFT AS DECLARED HERE. The harness that
+        // builds a sandbox description out of it resolves it before its first tool (nexus
+        // `agent::roots`, called by the Codex adapter: `thread/start.cwd` and
+        // `turn/start.writableRoots`), and nexus-tools canonicalizes its own scope; the OS
+        // resolves a process's own `cwd`. Rewriting it HERE was tried and MEASURED as wrong
+        // (04/12/2026): this backend compares a session's `cwd` with a project's `root_path`
+        // (both declared, both possibly the same symlinked tempdir), so canonicalizing one
+        // side alone hides the project from its own session — an end-to-end test of the graph
+        // hooks went red. The cwd stays the person's spelling; the perimeter is unchanged.
         let mut spec = SessionSpec::new(match remote_cwd {
             Some(remote) => remote.to_string(),
             None => expand_tilde(cwd),
@@ -18464,6 +19585,10 @@ impl ChatManager {
             );
         }
         if !is_acp && remote_cwd.is_none() {
+            // Newly opened sessions store EFFECTIVE extra directories from
+            // `ChatManager::resolve_add_dirs` (HOST-ROOTS). This shared builder also reads
+            // older stored lists; passing them through is not a fresh validation or proof
+            // for resume or engine switch. Those boundaries remain a separate slice.
             spec.extra_dirs = add_dirs.iter().map(std::path::PathBuf::from).collect();
         }
         // The native harness has no tool of its own: its files, shell and web are `nexus-tools`,
@@ -18517,6 +19642,10 @@ impl ChatManager {
                             deny_paths: nt::host_deny_paths(self.config_yaml_path.as_deref()),
                             // The native shell's git/gh mirror the host's credentials (decision 2238b1e4).
                             host_home: self.host_home.clone(),
+                            // The launch snapshot, not the live setting: the MCP env and the
+                            // `gh` helper `attach` derives are the SAME PATH the provider and
+                            // the spec got (HOST-TOOLCHAIN).
+                            process_path: launch.process_path.clone(),
                         },
                         &nt::GraphConsents(self.graph.clone()),
                         self.vault.as_deref(),
@@ -18544,6 +19673,18 @@ impl ChatManager {
                             engine = %engine,
                             code = why.code(),
                             "search engine left out of the session"
+                        );
+                    }
+                    // Keep the typed host-auth causes with the launch, not merely in a log line.
+                    // The extension contains codes only: no helper output, path or credential.
+                    if !attachment.host_auth_diagnostics.is_empty() {
+                        spec.extensions.insert(
+                            "host_context_diagnostics".into(),
+                            serde_json::json!(attachment
+                                .host_auth_diagnostics
+                                .iter()
+                                .map(|cause| cause.code())
+                                .collect::<Vec<_>>()),
                         );
                     }
                     // A directory of the scope that is not on this machine: left out, so that a
@@ -18614,15 +19755,14 @@ impl ChatManager {
         // (`/usr/bin:/bin:/usr/sbin:/sbin`) when the server runs as a service: `cargo`, `npm`...
         // were not found (ISO5, measured on session 36d623c8). The secrets below stay
         // Claude Code's.
-        if kind == nexus_claude::agent::ProviderKind::Native && remote_cwd.is_none() {
-            if let Some(path) = self.env_config.read().await.process_path.clone() {
+        // The operator's PATH applies to every local harness, not only native/Claude. It comes
+        // from the launch snapshot, never a second read of the live setting.
+        if remote_cwd.is_none() {
+            if let Some(path) = launch.process_path.clone() {
                 spec.env.set.insert("PATH".to_string(), path);
             }
         }
         if kind == nexus_claude::agent::ProviderKind::ClaudeCode && remote_cwd.is_none() {
-            if let Some(path) = self.env_config.read().await.process_path.clone() {
-                spec.env.set.insert("PATH".to_string(), path);
-            }
             if let Some(token) = vault_token {
                 spec.env.set.insert("PO_VAULT_TOKEN".to_string(), token);
                 // No loopback URL in native desktop mode: there is no listener to reach.
@@ -18637,7 +19777,7 @@ impl ChatManager {
         // The knowledge graph's hooks, for the providers that run hooks in their loop. A
         // remote session has no local project to resolve a file against.
         // A provider that runs none gets the host's fallback (`provider::hooks`, B14).
-        let runs_hooks = super::provider::hooks::provider_takes_hooks(kind, remote_cwd.is_none());
+        let runs_hooks = super::provider::hooks::provider_takes_hooks(remote_cwd.is_none());
         if let Some(scope) = hooks.filter(|_| runs_hooks) {
             let context_source = match (scope.task_id, scope.project_slug) {
                 (Some(task_id), _) => CompactionContextSource::Task(task_id),
@@ -18779,6 +19919,42 @@ impl ChatManager {
             }
             spec.hooks = Some(Arc::new(gate_hooks));
         }
+        if kind == nexus_claude::agent::ProviderKind::Codex
+            && access == super::provider::policy::SessionAccess::ReadOnly
+        {
+            super::subagent_takeover::codex_setting(&mut spec, "read_only")?;
+            // Codex's native collaboration dispatch does not consult the host's
+            // ToolPattern::Agent deny. A read-only reviewer must not delegate via
+            // that side door either. Older CLIs fail closed on this typed control.
+            super::subagent_takeover::codex_setting(&mut spec, "disable_native_subagents")?;
+        }
+        if remote_cwd.is_none()
+            && matches!(
+                kind,
+                nexus_claude::agent::ProviderKind::ClaudeCode
+                    | nexus_claude::agent::ProviderKind::Codex
+            )
+        {
+            if let Ok(uuid) = Uuid::parse_str(session_id) {
+                if let Ok(Some(node)) = self.graph.get_chat_session(uuid).await {
+                    if super::subagent_takeover::root_may_take_over(
+                        node.spawned_by.as_deref().is_some_and(|s| !s.is_empty()),
+                        runner,
+                    ) && self
+                        .claude_code_takes_over(
+                            &super::subagent_takeover::TakeoverFacts::of_node(
+                                &node,
+                                self.model_is_pinned(session_id).await,
+                            ),
+                            access,
+                        )
+                        .await
+                    {
+                        super::subagent_takeover::apply_agent(&mut spec, kind)?;
+                    }
+                }
+            }
+        }
         Ok(spec)
     }
 
@@ -18843,7 +20019,11 @@ impl ChatManager {
             provider_id,
             Self::provider_is_explicit(request),
         )?;
-        let provider = self.provider_for(provider_id).await?;
+        // ONE launch boundary for the whole opening (HOST-TOOLCHAIN): the provider is built,
+        // and the session spec's PATH set, from the SAME snapshot, so the preflight that
+        // vetted the provider and the process the session starts cannot see two PATHs.
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let provider = self.provider_for_snapshot(provider_id, &launch).await?;
         let remote_cwd = self.remote_cwd_of(provider_id).await?;
         let per_session_mcp = Self::carries_per_session_mcp(provider.as_ref(), model, None);
         let sid = session_id.to_string();
@@ -18908,7 +20088,7 @@ impl ChatManager {
             .await;
         cleanup.registered(router);
         let mut spec = self
-            .build_agent_spec_with_access(
+            .build_agent_spec_with_launch(
                 AgentSpecInput {
                     file_scope_lifted: request.file_scope_lifted,
                     cwd: &request.cwd,
@@ -18935,6 +20115,9 @@ impl ChatManager {
                     }),
                 },
                 access,
+                // The SAME snapshot the provider was built from: spec env, MCP env and the
+                // `gh` helper all read THIS, never the live setting.
+                &launch,
             )
             .await?;
         // ISO2: sub-agent type tool restrictions — the child cannot use tools
@@ -18983,6 +20166,12 @@ impl ChatManager {
         // The project's files are on this machine unless the instance is remote.
         let project_dir =
             (!super::provider::resolver::is_remote_instance(provider_id)).then(|| spec.cwd.clone());
+        // Capture ONLY our value-free launch causes before the provider receives
+        // ownership of the spec; no provider event or extension is trusted later.
+        let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
+            spec.extension("host_context_diagnostics"),
+        );
+        let subagent_notice = super::subagent_takeover::agent_fallback_notice(&spec);
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         // Bounded below the HTTP request timeout: a provider that does not open in
         // time is a typed `timeout` the person can read, not a bare 408.
@@ -19041,6 +20230,7 @@ impl ChatManager {
             1,
             tool_policy,
             host_missing,
+            host_context_diagnostics,
             !per_session_mcp || without_mcp,
             project_dir,
             lasting,
@@ -19053,6 +20243,10 @@ impl ChatManager {
         // Live: the token and the router are the session's now (a refusal above left
         // `cleanup` armed, which undoes them).
         cleanup.disarm();
+        if let Some(content) = subagent_notice {
+            self.emit_session_event(Some(&sid), ChatEvent::SystemHint { content })
+                .await;
+        }
         // The session is open: the lists learn it now — a sub-agent opened by an `Agent`
         // call included (it never goes through an HTTP handler) — and BEFORE its first
         // turn starts, so `created` precedes that session's first CRUD `updated` (a turn
@@ -19139,7 +20333,6 @@ impl ChatManager {
         &self,
         session_id: &str,
         provider_id: &str,
-        kind: nexus_claude::agent::ProviderKind,
         caps: &nexus_claude::agent::Capabilities,
     ) -> Option<Arc<super::provider::hooks::HookFallback>> {
         let local = self
@@ -19148,7 +20341,7 @@ impl ChatManager {
             .ok()
             .flatten()
             .is_none();
-        if !super::provider::hooks::HookPlan::for_session(kind, caps, local).needs_fallback() {
+        if !super::provider::hooks::HookPlan::for_session(caps, local).needs_fallback() {
             return None;
         }
         let node = self
@@ -19297,6 +20490,7 @@ impl ChatManager {
         first_seq: i64,
         tool_policy: serde_json::Value,
         mut host_missing: Vec<String>,
+        host_context_diagnostics: Vec<super::types::HostContextDiagnostic>,
         without_mcp: bool,
         project_dir: Option<std::path::PathBuf>,
         lasting: Option<super::lasting_rules::LastingScope>,
@@ -19363,8 +20557,11 @@ impl ChatManager {
         let kind_name = provider_kind_name(&kind);
         // A provider that runs no hook gets the host's door to them (B14).
         let hook_fallback = self
-            .hook_fallback_for(session_id, provider_id, kind, session.capabilities())
+            .hook_fallback_for(session_id, provider_id, session.capabilities())
             .await;
+        if hook_fallback.is_some() {
+            host_missing.push("hooks_fallback".to_string());
+        }
         let handle = self
             .agent_runtime
             .adopt_admitting(
@@ -19386,6 +20583,7 @@ impl ChatManager {
                     ),
                 ),
                 host_missing,
+                host_context_diagnostics,
                 self.session_grants_for(
                     session_id,
                     project_dir.as_deref(),
@@ -19779,7 +20977,10 @@ impl ChatManager {
             .provider_id
             .clone()
             .unwrap_or_else(|| super::provider::resolver::CLAUDE_CODE.to_string());
-        let provider = self.provider_for(&provider_id).await?;
+        // ONE launch boundary for the resume too (HOST-TOOLCHAIN): the provider and the spec
+        // (env, MCP env, gh helper) come from the SAME snapshot, never a second read.
+        let launch = crate::chat::process_env::LaunchSnapshot::capture();
+        let provider = self.provider_for_snapshot(&provider_id, &launch).await?;
         let remote_cwd = self.remote_cwd_of(&provider_id).await?;
         let per_session_mcp = Self::carries_per_session_mcp(
             provider.as_ref(),
@@ -19884,7 +21085,7 @@ impl ChatManager {
             );
         }
         let spec = self
-            .build_agent_spec_with_access(
+            .build_agent_spec_with_launch(
                 AgentSpecInput {
                     file_scope_lifted: node.file_scope_lifted,
                     cwd: &node.cwd,
@@ -19903,6 +21104,7 @@ impl ChatManager {
                     hooks: Some(Self::resume_agent_hook_scope(node)),
                 },
                 access,
+                &launch,
             )
             .await?;
         cleanup.minted(&spec, self.config.jwt_secret.as_deref());
@@ -19986,6 +21188,7 @@ impl ChatManager {
                 conversation_id: node.conversation_id.clone(),
                 segments: None,
                 next_turn: 0,
+                message_already_shown: false,
             })
         } else {
             None
@@ -20023,6 +21226,12 @@ impl ChatManager {
         {
             host_missing.push(super::agent_runtime::PO_TOOLS_FEATURE.to_string());
         }
+        // Capture ONLY our value-free launch causes before the provider receives
+        // ownership of the spec; no provider event or extension is trusted later.
+        let host_context_diagnostics = super::types::HostContextDiagnostic::from_launch_extension(
+            spec.extension("host_context_diagnostics"),
+        );
+        let subagent_notice = super::subagent_takeover::agent_fallback_notice(&spec);
         let mcp_names: Vec<String> = spec.mcp_servers.keys().cloned().collect();
         let opened = open_dropping_refused_mcp(provider.kind(), spec, |spec| {
             let provider = Arc::clone(&provider);
@@ -20081,6 +21290,7 @@ impl ChatManager {
             latest + 1,
             tool_policy,
             host_missing,
+            host_context_diagnostics,
             !per_session_mcp || without_mcp,
             project_dir,
             lasting,
@@ -20104,6 +21314,9 @@ impl ChatManager {
             .get(&sid)
             .await
             .ok_or_else(|| anyhow!("Session {sid} vanished while resuming"))?;
+        if let Some(content) = subagent_notice {
+            handle.emit(ChatEvent::SystemHint { content }).await;
+        }
         // A resumed session is interactive: on unless the operator's kill switch is off,
         // capped (as on Claude Code; the flag an older version persisted is not read).
         let (on, max) = super::post_stream::session_auto_continue(false, self.config.auto_continue);
@@ -20111,9 +21324,12 @@ impl ChatManager {
         if let Some(relay) = relay {
             // The stored thread keeps showing `message` alone; the model sees the relay in
             // front of it (never stored).
-            handle
-                .send_message_relayed(message, &super::relay::prefixed(relay.text(), message))
-                .await
+            let sent = super::relay::prefixed(relay.text(), message);
+            if relay.message_already_shown {
+                handle.send_message_again(message, &sent).await
+            } else {
+                handle.send_message_relayed(message, &sent).await
+            }
         } else if let Some(lost) = fallback_relay.as_ref() {
             // The lost-transcript repair: the same as a switch — the thread shows `message`
             // alone, the model reads the rebuilt history in front of it (never stored).
@@ -20557,6 +21773,7 @@ impl ChatManager {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 },
             )
             .await;
@@ -21232,6 +22449,11 @@ impl ChatManager {
             if !self.is_idle_for_release(&sid).await {
                 continue;
             }
+            // Keep the parent through the bounded producer/reviewer handoff too: no
+            // child may be visible during that gap. Explicit close/Stop stays independent.
+            if self.has_subagent_work(&sid) {
+                continue;
+            }
             // A delegated child or an open sub-agent mirror still running: the parent is
             // not finished (the verdict counts monitors and bash tasks only).
             let has_live_child = self
@@ -21898,6 +23120,14 @@ pub(crate) fn release_unstarted_turn(
 #[cfg(test)]
 #[path = "manager/tests/unstarted_turn_tests.rs"]
 mod unstarted_turn_tests;
+
+#[cfg(all(test, unix))]
+#[path = "toolchain_clear_cycle_tests.rs"]
+mod toolchain_clear_cycle_tests;
+
+#[cfg(all(test, unix))]
+#[path = "toolchain_path_cancel_tests.rs"]
+mod toolchain_path_cancel_tests;
 
 #[cfg(test)]
 #[path = "manager/tests/tests.rs"]
@@ -22667,6 +23897,7 @@ mod owner_not_silent_tests {
             conversation_id: None,
             segments: None,
             next_turn: 0,
+            message_already_shown: false,
         }
     }
 
@@ -23018,3 +24249,27 @@ mod owner_not_silent_tests {
         assert_eq!(named_person(None), None);
     }
 }
+
+#[cfg(test)]
+#[path = "preview_read_only_tests.rs"]
+pub(crate) mod preview_read_only_tests;
+
+#[cfg(all(test, unix))]
+#[path = "host_auth_diagnostic_tests.rs"]
+mod host_auth_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "image_diagnostic_tests.rs"]
+mod image_diagnostic_tests;
+
+#[cfg(test)]
+#[path = "subagent_takeover_delivery_tests.rs"]
+mod subagent_takeover_delivery_tests;
+
+#[cfg(test)]
+#[path = "subagent_takeover_agent_tests.rs"]
+mod subagent_takeover_agent_tests;
+
+#[cfg(all(test, unix))]
+#[path = "subagent_legacy_empty_tests.rs"]
+mod subagent_legacy_empty_tests;

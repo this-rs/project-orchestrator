@@ -629,16 +629,80 @@ fn require_human_reader(state: &OrchestratorState, claims: &Claims) -> Result<()
     }
 }
 
+/// The draft's own routing CHOICE for a read-only capability preview (RFC `ea6c6fac`). Choices
+/// only: the owner and the permission mode come from the authenticated claims, and the facts from
+/// the server's caches. `explicit_model`/`provider_imposed` are the request's own choices, never
+/// deduced from the mode.
+#[derive(Debug, Deserialize)]
+pub struct PreviewEffectiveCapabilitiesRequest {
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub explicit_model: bool,
+    #[serde(default)]
+    pub provider_imposed: bool,
+    #[serde(default)]
+    pub routing_mode: Option<crate::chat::provider::cognitive::ConversationRoutingMode>,
+    #[serde(default)]
+    pub routing_pool: Option<Vec<crate::chat::types::RoutingPoolEntry>>,
+}
+
+/// POST /api/chat/effective-capabilities/preview — what a draft (no session yet) may rely on for
+/// images, given its routing choice. Read-only and reserved to a signed-in user: no provider is
+/// launched, no socket opened, nothing reserved; the real turn revalidates everything. No router
+/// or unreadable settings answer `no_router`, never "without images".
+pub async fn preview_effective_capabilities(
+    State(state): State<OrchestratorState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<PreviewEffectiveCapabilitiesRequest>,
+) -> Result<Json<crate::chat::types::EffectiveCapabilities>, AppError> {
+    require_human_reader(&state, &claims)?;
+    // The preview must never run anonymously: a signed-in human (whose consents apply) is
+    // required. Refuse agent/MCP/off — unlike the log's read guard.
+    if state.auth_config.is_none() || !claims.is_human() {
+        return Err(AppError::Forbidden(
+            "the capability preview requires a signed-in user".to_string(),
+        ));
+    }
+    let manager = chat_manager_of(&state)?;
+    let capabilities = manager
+        .preview_effective_capabilities(
+            body.project_slug,
+            body.provider_id,
+            body.model,
+            body.explicit_model,
+            body.provider_imposed,
+            body.routing_mode,
+            body.routing_pool,
+            Some(claims.sub.clone()),
+            None,
+        )
+        .await
+        .unwrap_or(crate::chat::types::EffectiveCapabilities {
+            images: crate::chat::types::EffectiveCapability::snapshot(
+                false,
+                crate::chat::types::EffectiveCause::NoRouter,
+            ),
+        });
+    Ok(Json(capabilities))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::preview_effective_capabilities;
+    use crate::api::handlers::AppError;
     use crate::api::handlers::{OrchestratorState, ServerState};
     use crate::api::routes::create_router;
+    use crate::auth::jwt::Claims;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
     use crate::orchestrator::{FileWatcher, Orchestrator};
     use crate::test_helpers::{mock_app_state, test_bearer_token};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use axum::{extract::State, Extension, Json};
     use serde_json::{json, Value};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -1221,6 +1285,7 @@ mod tests {
             model: model.into(),
             supports_tools: true,
             supports_images: false,
+            images_source: nexus_claude::agent::ImageSupportSource::Configured,
             context_window: Some(100_000),
             window_unknown: None,
             price,
@@ -1606,5 +1671,439 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{got}");
         let (status, _) = call(&app, req(&root, "PUT", uri, Some(body))).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    // --- IMAGES-PROVENANCE: the capability preview requires a signed-in human (RFC ea6c6fac) ---
+
+    #[tokio::test]
+    async fn the_preview_refuses_a_non_human_token() {
+        let app = app().await;
+        let body = json!({"provider_id": "deepseek", "model": "flash"});
+        // An agent (service account) and a service/MCP token are not human: refused before any
+        // routing. The same guard refuses an anonymous request when auth is disabled.
+        let (status, got) = call(
+            &app,
+            req(
+                &agent_bearer(),
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(body),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_human_preview_without_a_router_answers_no_router() {
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let manager = Arc::new(crate::chat::ChatManager::new_without_memory(
+            graph,
+            crate::test_helpers::mock_app_state().meili,
+            Default::default(),
+        ));
+        let state = state_with(Some(manager), crate::test_helpers::test_auth_config()).await;
+        let app = create_router(state);
+        let body = json!({"provider_id": "deepseek", "model": "flash"});
+        let (status, got) = call(
+            &app,
+            human(
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(body),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["images"]["cause"], "no_router");
+    }
+
+    #[tokio::test]
+    async fn a_human_http_preview_answers_strict_unknown_for_a_configured_cold_provider() {
+        use crate::chat::manager::preview_read_only_tests::{record, Fixture};
+        let fixture = Fixture::new(vec![record("p")], vec![]).await;
+        let before = fixture.baseline().await;
+        let app = create_router(
+            state_with(
+                Some(fixture.manager.clone()),
+                crate::test_helpers::test_auth_config(),
+            )
+            .await,
+        );
+        let (status, got) = call(
+            &app,
+            human(
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({
+                    "provider_id":"p", "model":"text", "routing_mode":"full"
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["images"]["value"], false);
+        assert_eq!(
+            got["images"]["cause"], "pool_unbuilt",
+            "always-None/no_router is not an acceptable cold preview: {got}"
+        );
+        assert_eq!(fixture.preview_call_count(), 1);
+        fixture.assert_read_only(before).await;
+    }
+
+    #[tokio::test]
+    async fn a_human_http_preview_uses_the_cached_current_non_default_model() {
+        use crate::chat::manager::preview_read_only_tests::{
+            caps, record, CachedProvider, Fixture,
+        };
+        use nexus_claude::agent::ProviderKind;
+        for (provider, kind, stored_kind) in [
+            ("p", ProviderKind::Native, "openai_compatible"),
+            ("codex", ProviderKind::Codex, "codex"),
+            ("acp-local", ProviderKind::Acp, "acp"),
+            ("claude-code", ProviderKind::ClaudeCode, ""),
+        ] {
+            let mut r = record(provider);
+            r.kind = stored_kind.into();
+            let records = if provider == "claude-code" {
+                vec![]
+            } else {
+                vec![r]
+            };
+            let fixture = Fixture::new(
+                records,
+                vec![CachedProvider::new(
+                    provider,
+                    kind,
+                    &[
+                        ("text", caps(false, true)),
+                        ("vision-non-default", caps(true, true)),
+                    ],
+                )],
+            )
+            .await;
+            let before = fixture.baseline().await;
+            let app = create_router(
+                state_with(
+                    Some(fixture.manager.clone()),
+                    crate::test_helpers::test_auth_config(),
+                )
+                .await,
+            );
+            for mode in ["primary", "mixed", "full"] {
+                let (status, got) = call(&app, human("POST", "/api/chat/effective-capabilities/preview", Some(json!({
+                    "provider_id":provider, "model":"vision-non-default", "routing_mode":mode
+                })))).await;
+                assert_eq!(status, StatusCode::OK, "{provider}/{mode}: {got}");
+                assert_eq!(got["images"]["value"], true, "{provider}/{mode}: {got}");
+                assert_eq!(got["images"]["cause"], "model_has_it");
+            }
+            assert_eq!(fixture.preview_call_count(), 3);
+            fixture.assert_read_only(before).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_human_http_preview_uses_the_authenticated_owners_auto_list_not_body_identity() {
+        use crate::chat::manager::preview_read_only_tests::{
+            caps, entry, record, CachedProvider, Fixture,
+        };
+        use nexus_claude::agent::ProviderKind;
+        let fixture = Fixture::new(
+            vec![record("p"), record("q")],
+            vec![
+                CachedProvider::new("p", ProviderKind::Native, &[("text", caps(false, true))]),
+                CachedProvider::new(
+                    "q",
+                    ProviderKind::Codex,
+                    &[
+                        ("text", caps(false, false)),
+                        ("vision-non-default", caps(true, false)),
+                    ],
+                ),
+            ],
+        )
+        .await;
+        let person = Uuid::new_v4();
+        crate::chat::provider::cognitive::auto_models::store(
+            fixture.graph.as_ref(),
+            &person.to_string(),
+            &[entry("q", "vision-non-default")],
+        )
+        .await
+        .unwrap();
+        let before = fixture.baseline().await;
+        let app = create_router(
+            state_with(
+                Some(fixture.manager.clone()),
+                crate::test_helpers::test_auth_config(),
+            )
+            .await,
+        );
+        let (status, got) = call(
+            &app,
+            req(
+                &person_bearer(person),
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({
+                    "provider_id":"p", "model":"text", "routing_mode":"full",
+                    "owner":"not-the-person", "permission_mode":"trust"
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["images"]["value"], true, "{got}");
+        assert_eq!(got["images"]["cause"], "pool_has_it");
+        assert_eq!(
+            got["images"]["via"],
+            json!([{"provider":"q", "model":"vision-non-default"}])
+        );
+        fixture.assert_read_only(before).await;
+    }
+
+    #[tokio::test]
+    async fn the_http_preview_refuses_an_active_mcp_token_before_calling_the_manager() {
+        use crate::chat::manager::preview_read_only_tests::{record, Fixture};
+        let fixture = Fixture::new(vec![record("p")], vec![]).await;
+        let before = fixture.baseline().await;
+        let state = state_with(
+            Some(fixture.manager.clone()),
+            crate::test_helpers::test_auth_config(),
+        )
+        .await;
+        let user = Uuid::new_v4();
+        let (token, jti) = crate::auth::jwt::encode_mcp_token(
+            user,
+            "person@ffs.holdings",
+            "Person",
+            "mcp:read",
+            &crate::test_helpers::test_auth_config().jwt_secret,
+            3600,
+        )
+        .unwrap();
+        state
+            .orchestrator
+            .neo4j_arc()
+            .create_mcp_token(
+                user,
+                &jti,
+                "preview-test",
+                "mcp:read",
+                chrono::Utc::now() + chrono::Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        let app = create_router(state);
+        let (status, got) = call(
+            &app,
+            req(
+                &format!("Bearer {token}"),
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({"provider_id":"p", "model":"text"})),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "must reach the human guard, not fail token liveness: {got}"
+        );
+        assert_eq!(fixture.preview_call_count(), 0);
+        fixture.assert_read_only(before).await;
+    }
+
+    #[tokio::test]
+    async fn the_http_preview_refuses_auth_off_even_with_an_authorization_header() {
+        use crate::chat::manager::preview_read_only_tests::{record, Fixture};
+        let fixture = Fixture::new(vec![record("p")], vec![]).await;
+        let before = fixture.baseline().await;
+        let mut state = state_with(
+            Some(fixture.manager.clone()),
+            crate::test_helpers::test_auth_config(),
+        )
+        .await;
+        Arc::get_mut(&mut state).unwrap().auth_config = None;
+        let app = create_router(state);
+        let (status, got) = call(
+            &app,
+            human(
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({"provider_id":"p", "model":"text"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{got}");
+        assert_eq!(fixture.preview_call_count(), 0);
+        fixture.assert_read_only(before).await;
+    }
+
+    #[tokio::test]
+    async fn the_preview_handler_checks_human_auth_by_itself_before_the_manager() {
+        use crate::chat::manager::preview_read_only_tests::{record, Fixture};
+        let fixture = Fixture::new(vec![record("p")], vec![]).await;
+        let before = fixture.baseline().await;
+        let state = state_with(
+            Some(fixture.manager.clone()),
+            crate::test_helpers::test_auth_config(),
+        )
+        .await;
+        let person = Claims::person(&Uuid::new_v4().to_string(), "person@ffs.holdings", "Person");
+        for claims in [
+            Claims {
+                token_type: Some(crate::auth::jwt::TOKEN_TYPE_AGENT_SESSION.into()),
+                ..person.clone()
+            },
+            Claims {
+                token_type: Some(crate::auth::jwt::TOKEN_TYPE_MCP.into()),
+                ..person.clone()
+            },
+            Claims::anonymous(),
+        ] {
+            let err = preview_effective_capabilities(
+                State(state.clone()),
+                Extension(claims),
+                Json(serde_json::from_value(json!({"provider_id":"p", "model":"text"})).unwrap()),
+            )
+            .await
+            .expect_err("a non-human must fail even without the middleware");
+            assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        }
+        // A forged human extension cannot make auth-off an authenticated preview either.
+        let mut off = state_with(
+            Some(fixture.manager.clone()),
+            crate::test_helpers::test_auth_config(),
+        )
+        .await;
+        Arc::get_mut(&mut off).unwrap().auth_config = None;
+        let err = preview_effective_capabilities(
+            State(off),
+            Extension(person),
+            Json(serde_json::from_value(json!({"provider_id":"p", "model":"text"})).unwrap()),
+        )
+        .await
+        .expect_err("auth off must not enter the manager");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        assert_eq!(fixture.preview_call_count(), 0);
+        fixture.assert_read_only(before).await;
+    }
+
+    #[tokio::test]
+    async fn a_human_http_preview_settles_ticks_and_uses_the_warm_auto_image_fallback() {
+        use crate::chat::manager::preview_read_only_tests::{
+            caps, entry, record, CachedProvider, Fixture,
+        };
+        use nexus_claude::agent::ProviderKind;
+        let fixture = Fixture::new(
+            vec![record("p"), record("q")],
+            vec![
+                CachedProvider::new(
+                    "p",
+                    ProviderKind::Native,
+                    &[("text", caps(false, true)), ("vision", caps(true, false))],
+                ),
+                CachedProvider::new("q", ProviderKind::Codex, &[("text", caps(true, false))]),
+            ],
+        )
+        .await;
+        let person = Uuid::new_v4();
+        crate::chat::provider::cognitive::auto_models::store(
+            fixture.graph.as_ref(),
+            &person.to_string(),
+            &[entry("p", "text")],
+        )
+        .await
+        .unwrap();
+        let before = fixture.baseline().await;
+        let app = create_router(
+            state_with(
+                Some(fixture.manager.clone()),
+                crate::test_helpers::test_auth_config(),
+            )
+            .await,
+        );
+        let bearer = person_bearer(person);
+        let (status, unbounded) = call(
+            &app,
+            req(
+                &bearer,
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({
+                    "provider_id":"p", "model":"text", "routing_mode":"full"
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{unbounded}");
+        assert_eq!(
+            unbounded["images"]["value"], true,
+            "the listed blind P must fall back to warm Q"
+        );
+        assert_eq!(unbounded["images"]["cause"], "pool_has_it");
+        assert_eq!(
+            unbounded["images"]["via"],
+            json!([{"provider":"q", "model":"text"}])
+        );
+        let (status, empty) = call(
+            &app,
+            req(
+                &bearer,
+                "POST",
+                "/api/chat/effective-capabilities/preview",
+                Some(json!({
+                    "provider_id":"p", "model":"text", "routing_mode":"full", "routing_pool":[]
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty, unbounded, "[] settles to no conversation pool");
+        for (provider, model, pool, cause, value) in [
+            (
+                "p",
+                "text",
+                vec![entry("p", "vision")],
+                "model_has_it",
+                true,
+            ),
+            ("q", "text", vec![entry("p", "text")], "not_routed", false),
+            (
+                "q",
+                "text",
+                vec![entry(" p ", " text "), entry("p", "text")],
+                "not_routed",
+                false,
+            ),
+            (
+                "p",
+                "text",
+                vec![entry("q", "text"), entry(" q ", " text ")],
+                "model_has_it",
+                true,
+            ),
+        ] {
+            let (status, got) = call(
+                &app,
+                req(
+                    &bearer,
+                    "POST",
+                    "/api/chat/effective-capabilities/preview",
+                    Some(json!({
+                        "provider_id":provider, "model":model, "routing_mode":"full",
+                        "routing_pool":pool
+                    })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            assert_eq!(got["images"]["cause"], cause, "{got}");
+            assert_eq!(got["images"]["value"], value, "{got}");
+        }
+        assert_eq!(fixture.preview_call_count(), 6);
+        fixture.assert_read_only(before).await;
     }
 }

@@ -230,6 +230,7 @@ fn instance_view(i: &InstanceRecord) -> Value {
     let mut view = json!({
         "id": i.id, "kind": i.kind, "preset": i.preset, "label": i.label,
         "base_url": i.base_url, "origin": i.origin, "default_model": i.default_model,
+        "context_window": i.context_window,
         "cost_source": i.cost_source, "credential_ref": i.credential_ref, "builtin": false,
     });
     // RL1: additive — the limits travel with the instance they belong to, so the
@@ -239,6 +240,12 @@ fn instance_view(i: &InstanceRecord) -> Value {
     view["rate_limit"] = serde_json::to_value(&i.rate_limit).unwrap_or_else(|_| json!([]));
     // B30: auto_consent bypasses per-project consent for trusted local instances.
     view["auto_consent"] = json!(i.auto_consent);
+    // Additive (IMAGES-PROVENANCE): the vision declaration (`null` when nothing is
+    // declared, else the bool) and the probe opt-in (`false`/`true`) travel with the
+    // instance, so the settings are not write-only. A declaration is `configured`,
+    // never a measurement.
+    view["vision"] = json!(i.vision);
+    view["vision_probe"] = json!(i.vision_probe);
     // Additive: only a remote instance carries the machine fields. The pinned key
     // is public; its fingerprint is what a human compares. The SSH private key is
     // only ever referenced (`credential_ref`), never present.
@@ -1027,12 +1034,31 @@ pub async fn send_journal(
 
 /// The stored default stays first and is kept even when the endpoint does not
 /// list it (some gateways answer with a partial list); duplicates collapse.
+#[cfg(test)]
 fn merge_listed_models(mut listed: Vec<String>, default: Option<&str>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     listed.retain(|m| seen.insert(m.clone()));
     if let Some(d) = default {
         listed.retain(|m| m != d);
         listed.insert(0, d.to_string());
+    }
+    listed
+}
+
+/// Reorder without rebuilding entries: rebuilding from ids loses modalities and provenance.
+fn merge_model_catalog(
+    mut listed: Vec<nexus_claude::agent::ModelInfo>,
+    default: Option<&str>,
+) -> Vec<nexus_claude::agent::ModelInfo> {
+    let mut seen = std::collections::HashSet::new();
+    listed.retain(|model| seen.insert(model.id.clone()));
+    if let Some(default) = default {
+        let model = listed
+            .iter()
+            .position(|model| model.id == default)
+            .map(|index| listed.remove(index))
+            .unwrap_or_else(|| nexus_claude::agent::ModelInfo::new(default));
+        listed.insert(0, model);
     }
     listed
 }
@@ -1078,7 +1104,7 @@ async fn instance_models(state: &OrchestratorState, id: &str) -> Result<Value, A
     // default with an empty picker, so no session could ever name a model.
     // A refusal or an unreachable endpoint falls back to the stored default; the
     // chat shows its own state card for the failure when a session is opened.
-    let listed = match crate::chat::provider::native_factory::list_models(
+    let listed = match crate::chat::provider::native_factory::list_model_info(
         &record,
         Some(state.vault.clone()),
     )
@@ -1093,11 +1119,11 @@ async fn instance_models(state: &OrchestratorState, id: &str) -> Result<Value, A
     if listed.is_empty() {
         return Ok(json!(stored));
     }
-    let ids = merge_listed_models(listed, record.default_model.as_deref());
-    Ok(json!(ids
-        .iter()
-        .map(|m| json!({ "id": m }))
-        .collect::<Vec<_>>()))
+    // A real Codex catalogue may have deliberately removed an unsupported configured default.
+    let default = record.default_model.as_deref().filter(|default| {
+        record.kind != "codex" || listed.iter().any(|model| model.id == *default)
+    });
+    Ok(json!(merge_model_catalog(listed, default)))
 }
 
 // ============================================================================
@@ -2136,6 +2162,111 @@ mod agent_surface_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_codex_window_roundtrips_through_agent_update_store_get_and_list() {
+        let (app, graph) = app().await;
+        let token = session("codex-window-roundtrip", Some("default"));
+        let id = "codex-window-roundtrip";
+        let route = format!("/api/agent/providers/{id}");
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/agent/providers",
+            Some(json!({
+                "id": id, "kind": "codex", "label": "Codex window fixture",
+                "credential_ref": "none", "cost_source": "subscription",
+            })),
+            &token,
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created.get("context_window"), Some(&Value::Null));
+        let (status, body) = call(
+            &app,
+            "PATCH",
+            &route,
+            Some(json!({"context_window": 272_000})),
+            &token,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let updated: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated["context_window"], json!(272_000));
+        assert_eq!(updated["consents_invalidated"], json!(false));
+        assert_eq!(updated["auto_consent"], json!(false));
+        let key = format!("{INSTANCE_PREFIX}{id}");
+        let stored: InstanceRecord =
+            serde_json::from_str(&graph.get_llm_setting(GLOBAL, &key).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(stored.context_window, Some(272_000));
+        assert!(!stored.auto_consent);
+        let caps = crate::chat::provider::native_factory::declared_capabilities(&stored);
+        let window = caps
+            .context_window
+            .expect("stored declaration reaches actual SDK caps without opening a process");
+        assert_eq!(window.value, 272_000);
+        assert_eq!(
+            window.source,
+            nexus_claude::agent::ContextWindowSource::Configured
+        );
+        for (route, auth) in [
+            (route.clone(), token.clone()),
+            (format!("/api/chat/providers/{id}"), person()),
+        ] {
+            let (status, body) = call(&app, "GET", &route, None, &auth).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["context_window"],
+                json!(272_000)
+            );
+        }
+        let (status, body) = call(&app, "GET", "/api/agent/providers", None, &token).await;
+        assert_eq!(status, 200, "{body}");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let listed = list["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        assert_eq!(listed["context_window"], json!(272_000));
+        // Absent preserves the floor, null clears it; neither grants consent.
+        for patch in [
+            json!({"label": "label only"}),
+            json!({"context_window": null}),
+        ] {
+            let expected = if patch.get("context_window").is_some() {
+                Value::Null
+            } else {
+                json!(272_000)
+            };
+            let (status, body) = call(&app, "PATCH", &route, Some(patch), &token).await;
+            assert_eq!(status, 200, "{body}");
+            let view: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(view.get("context_window"), Some(&expected));
+            assert_eq!(view["consents_invalidated"], json!(false));
+            assert_eq!(view["auto_consent"], json!(false));
+        }
+        let cleared: InstanceRecord =
+            serde_json::from_str(&graph.get_llm_setting(GLOBAL, &key).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(cleared.context_window, None);
+        assert!(
+            crate::chat::provider::native_factory::declared_capabilities(&cleared)
+                .context_window
+                .is_none()
+        );
+        assert!(
+            graph
+                .list_llm_settings("journal", "provider:")
+                .await
+                .unwrap()
+                .is_empty(),
+            "metadata is not a permission grant"
+        );
+    }
+
     /// Reading what the settings page reads, with a session token: the tool has
     /// to be usable, and it never hands back a secret.
     #[tokio::test]
@@ -2361,6 +2492,53 @@ mod tests {
     }
 
     #[test]
+    fn the_instance_view_exposes_the_declared_window_and_explicit_unknown() {
+        let mut record = InstanceRecord {
+            id: "codex-window".into(),
+            kind: "codex".into(),
+            context_window: Some(272_000),
+            ..Default::default()
+        };
+        let view = instance_view(&record);
+        assert_eq!(view.get("context_window"), Some(&json!(272_000)));
+        assert!(crate::mcp::formatter::json_to_compact(&view).contains("context_window: 272000"));
+        record.context_window = None;
+        let unknown = instance_view(&record);
+        assert_eq!(
+            unknown.get("context_window"),
+            Some(&Value::Null),
+            "unknown is explicit in the API, not an omitted field"
+        );
+    }
+
+    #[test]
+    fn the_instance_view_exposes_the_vision_declaration_and_probe() {
+        let mut draft = st::InstanceDraft {
+            id: Some("nim".into()),
+            kind: Some("openai_compatible".into()),
+            base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            credential_ref: Some("vault:nvidia-nim".into()),
+            ..Default::default()
+        };
+        draft.vision = Some(true);
+        draft.vision_probe = Some(true);
+        let record = st::record_from_draft(&draft, &EndpointPolicy::default(), &[]).unwrap();
+        let view = instance_view(&record);
+        // The settings round-trip: a declaration and a probe opt-in come back, so
+        // they are not write-only.
+        assert_eq!(view["vision"], serde_json::json!(true));
+        assert_eq!(view["vision_probe"], serde_json::json!(true));
+        // Nothing declared claims nothing: `null`, probe off.
+        let plain = InstanceRecord {
+            id: "plain".into(),
+            ..Default::default()
+        };
+        let view = instance_view(&plain);
+        assert!(view["vision"].is_null());
+        assert_eq!(view["vision_probe"], serde_json::json!(false));
+    }
+
+    #[test]
     fn the_limits_report_of_an_instance_is_the_golden_shape() {
         let path = format!(
             "{}/tests/fixtures/rate_limit/limits.json",
@@ -2388,5 +2566,34 @@ mod tests {
         assert_eq!(report["limits"][3]["credential"], "vault:nvidia-nim");
         assert!(report["limits"][0]["used"].is_null());
         assert!(!report.to_string().contains("sk-"));
+    }
+}
+
+#[cfg(test)]
+mod parity_model_catalog_tests {
+    use super::merge_model_catalog;
+    use nexus_claude::agent::{ContextWindow, ContextWindowSource, ModelInfo};
+
+    #[test]
+    fn catalog_reordering_preserves_optional_model_facts() {
+        let mut model = ModelInfo::new("vision");
+        model.supports_images = Some(true);
+        model.input_modalities = Some(vec!["text".into(), "image".into()]);
+        model.context_window = Some(ContextWindow {
+            value: 128_000,
+            source: ContextWindowSource::Catalog,
+        });
+        let original = model.clone();
+        let models = merge_model_catalog(vec![ModelInfo::new("text"), model], Some("vision"));
+        assert_eq!(models[0], original);
+        assert_eq!(models[1].id, "text");
+    }
+
+    #[test]
+    fn an_unlisted_configured_default_does_not_invent_vision_or_context() {
+        let models = merge_model_catalog(vec![ModelInfo::new("listed")], Some("configured"));
+        assert_eq!(models[0].id, "configured");
+        assert_eq!(models[0].supports_images, None);
+        assert_eq!(models[0].context_window, None);
     }
 }

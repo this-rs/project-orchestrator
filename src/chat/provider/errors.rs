@@ -567,6 +567,12 @@ pub fn sdk_open_error(context: &str, err: nexus_claude::SdkError) -> anyhow::Err
 /// The code a session refused for lack of a slot answers with (HTTP 429).
 pub const SESSION_LIMIT_REACHED: &str = "session_limit_reached";
 
+/// The code an opening refused because one of the session's directories cannot be represented
+/// answers with (HTTP 422). HOST-ROOTS: the caller named a directory the sandbox cannot
+/// describe — absent, dangling, not a directory, or pointing into a place no session may reach.
+/// The person can act on it (name the effective directory); retrying unchanged cannot succeed.
+pub const ROOT_UNREPRESENTABLE: &str = "root_unrepresentable";
+
 /// The session table is full: `active` live sessions on both engines, `limit` allowed. A
 /// capacity limit, not a server fault (issue #876): the caller can wait, close a session or
 /// ask a person. The message keeps the historical wording (`Maximum number of active
@@ -624,6 +630,25 @@ pub fn classify_open_error(err: &anyhow::Error, provider_id: Option<&str>) -> Op
         }
         if let Some(full) = cause.downcast_ref::<SessionLimitReached>() {
             return Some(full.failure());
+        }
+        // HOST-ROOTS: a directory the caller named cannot be represented as a sandbox root.
+        // Only the path the CALLER wrote is echoed — never the target an alias resolved to,
+        // which may be a place the caller is not meant to learn about.
+        if let Some(root) = cause.downcast_ref::<crate::chat::envelope::RootRejection>() {
+            return Some(OpenFailure {
+                status: 422,
+                code: ROOT_UNREPRESENTABLE,
+                message: root.user_message(),
+                provider_id: None,
+                program: None,
+                action: Some("name_the_effective_directory".to_string()),
+                retryable: false,
+                retry_after_ms: None,
+                resets_at_ms: None,
+                fallbacks: None,
+                consent_scope: None,
+                candidates: None,
+            });
         }
         if let Some(locked) = cause.downcast_ref::<AutoVaultLocked>() {
             let mut failure = open_failure(&ProviderError::CredentialsLocked, None);

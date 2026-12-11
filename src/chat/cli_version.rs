@@ -288,15 +288,28 @@ fn is_local_build(cli_path: &Path) -> bool {
 pub fn claude_cli_present(configured: Option<&str>) -> bool {
     match configured.map(str::trim).filter(|p| !p.is_empty()) {
         Some(path) => resolve_configured_cli(path).is_some(),
-        None => find_claude_cli().is_ok(),
+        // The operator's PATH first: the CLI the server actually RUNS is the one a
+        // provider child searches, not the bare `PATH` a service manager handed the
+        // server. MESURÉ le 04/12/2026: a `claude` under the operator's `~/.local/bin`
+        // was invisible here while a session would have run it. When it is not there,
+        // nexus's own search still answers (an SDK-downloaded CLI lives in a cache, not
+        // on a PATH), so a working built-in is never reported missing.
+        None => {
+            let on_operator = crate::chat::process_env::operator_path()
+                .and_then(|path| resolve_cli_in("claude", Some(path.into())));
+            on_operator.is_some() || find_claude_cli().is_ok()
+        }
     }
 }
 
 /// The file a configured CLI path names, as a spawn would find it: a value with a path
-/// separator is that file; a bare name (`claude`) is looked up in the server's PATH, the
-/// way `Command::new` does (review of #722, finding 2).
+/// separator is that file; a bare name (`claude`) is looked up in the operator's PATH — the
+/// one a provider child carries — then the server's own (review of #722, finding 2).
 pub fn resolve_configured_cli(configured: &str) -> Option<std::path::PathBuf> {
-    resolve_cli_in(configured, std::env::var_os("PATH"))
+    let path_var = crate::chat::process_env::operator_path()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    resolve_cli_in(configured, path_var)
 }
 
 fn resolve_cli_in(
@@ -422,6 +435,30 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_explicit_lookup_never_falls_back_to_another_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(resolve_cli_in("claude", Some(path.into())), Some(cli));
+        assert_eq!(
+            resolve_cli_in("po-toolchain-missing", Some(path.into())),
+            None,
+            "do not fall back to the available default claude"
+        );
+        let blocked = dir.path().join("po-toolchain-blocked");
+        std::fs::write(&blocked, "not executable").unwrap();
+        std::fs::set_permissions(blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            resolve_cli_in("po-toolchain-blocked", Some(path.into())),
+            None
+        );
+    }
 
     #[test]
     fn a_configured_cli_path_is_present_only_when_the_file_is_there() {

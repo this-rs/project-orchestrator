@@ -319,6 +319,163 @@ pub fn is_within(root: &str, candidate: &str) -> bool {
 }
 
 // ============================================================================
+// Roots: the effective directories a harness is given
+// ============================================================================
+
+/// The effective spelling of `path`, when the filesystem can answer for it: symlinks, `..`
+/// and the system's own prefixes resolved.
+///
+/// `None` when it does not resolve. An absent or dangling path has NO effective spelling, and
+/// a lexical guess is exactly what must never stand in for it: a dangling alias read as its
+/// own name would authorize a directory nobody has seen, the day its target appears.
+pub fn effective_path(path: &str) -> Option<PathBuf> {
+    std::fs::canonicalize(crate::expand_tilde(path)).ok()
+}
+
+/// `path` folded lexically (`~` expanded, `.`/`..` collapsed) without touching the filesystem.
+fn lexical_path(path: &str) -> PathBuf {
+    let expanded = crate::expand_tilde(path);
+    let mut out = PathBuf::new();
+    for component in Path::new(&expanded).components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The denied place `path` (already effective) sits in, if any.
+///
+/// A denied path that does not exist is still denied: it is resolved as far as it goes, and
+/// both its written and its real spelling count, so a place created after the session started
+/// is denied too. This is what stops an alias from smuggling `~/.claude` into a session: the
+/// alias is named inside an innocent directory, and its TARGET is what is judged.
+pub fn denied_place(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
+    denied.iter().find_map(|place| {
+        let written = lexical_path(&place.to_string_lossy());
+        let real = std::fs::canonicalize(place).unwrap_or_else(|_| written.clone());
+        (path.starts_with(&real) || path.starts_with(&written)).then(|| place.clone())
+    })
+}
+
+/// Why a root the host asked for cannot be handed to a harness as declared.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RootRejection {
+    /// The path does not resolve (absent, dangling alias, unreadable, or not a directory).
+    /// No sandbox can represent a directory that is not there, and no lexical reading may
+    /// stand in for it.
+    #[error(
+        "the directory '{declared}' cannot be resolved ({reason}): the session's file tools \
+         cannot be given a perimeter that does not exist"
+    )]
+    Unresolvable { declared: String, reason: String },
+    /// The path resolves into a place no file tool may reach. Naming an alias must never
+    /// grant its target.
+    #[error(
+        "the directory '{declared}' resolves to '{effective}', which no session's file tools \
+         may reach: name the directory you mean explicitly"
+    )]
+    Denied { declared: String, effective: String },
+}
+
+impl RootRejection {
+    /// The path the caller wrote, as written.
+    pub fn declared(&self) -> &str {
+        match self {
+            Self::Unresolvable { declared, .. } | Self::Denied { declared, .. } => declared,
+        }
+    }
+
+    /// What the person reads. Only the path THEY wrote appears: an alias's target is not
+    /// repeated, since it can be a place the session is not meant to learn about.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Unresolvable { declared, .. } => format!(
+                "The directory '{declared}' cannot be used: it does not exist, or it is not a \
+                 directory. A session cannot work in a directory its file tools cannot reach."
+            ),
+            Self::Denied { declared, .. } => format!(
+                "The directory '{declared}' points to a place no session may reach. Name the \
+                 directory you mean itself, explicitly."
+            ),
+        }
+    }
+}
+
+/// One declared root, as the filesystem spells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveRoot {
+    /// The path the host wrote.
+    pub declared: String,
+    /// Where it really is.
+    pub effective: PathBuf,
+}
+
+impl EffectiveRoot {
+    /// Whether the declared spelling differs from the effective one.
+    pub fn renamed(&self) -> bool {
+        self.declared != self.effective.to_string_lossy()
+    }
+
+    /// Whether the person named an ALIAS — the declared path itself is a symlink.
+    ///
+    /// This is what a notice is for: `/var` → `/private/var` rewrites every temporary
+    /// directory without anyone naming an alias, so a difference alone is not news. A leaf
+    /// that is a link is a choice, and the person is told what it granted.
+    pub fn declared_is_alias(&self) -> bool {
+        self.renamed()
+            && std::fs::symlink_metadata(crate::expand_tilde(&self.declared))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+    }
+}
+
+/// Validate one root the harness is about to receive: what the filesystem says it is, or a
+/// named [`RootRejection`].
+///
+/// The rule is the Roots row of `docs/parity/host-context.md`: validate the EFFECTIVE path and
+/// preserve the authorized perimeter. Resolving an alias is faithful — the effective path names
+/// the very same directory — so it is not a widening; what is refused is a root that does not
+/// resolve (nothing to represent) and a root whose target lies in a denied place (a grant the
+/// alias would otherwise smuggle in). Permission is not decided here beyond that deny list: the
+/// parent envelope already judged the declared paths.
+pub fn resolve_harness_root(
+    declared: &str,
+    denied: &[PathBuf],
+) -> Result<EffectiveRoot, RootRejection> {
+    let effective = effective_path(declared).ok_or_else(|| RootRejection::Unresolvable {
+        declared: declared.to_string(),
+        reason: "it does not exist or cannot be read".to_string(),
+    })?;
+    if !effective.is_dir() {
+        return Err(RootRejection::Unresolvable {
+            declared: declared.to_string(),
+            reason: "it is not a directory".to_string(),
+        });
+    }
+    if let Some(place) = denied_place(&effective, denied) {
+        tracing::warn!(
+            declared = %declared,
+            effective = %effective.display(),
+            denied = %place.display(),
+            "root refused: an alias must not grant a denied place"
+        );
+        return Err(RootRejection::Denied {
+            declared: declared.to_string(),
+            effective: effective.to_string_lossy().into_owned(),
+        });
+    }
+    Ok(EffectiveRoot {
+        declared: declared.to_string(),
+        effective,
+    })
+}
+
+// ============================================================================
 // The envelope
 // ============================================================================
 
@@ -1744,5 +1901,137 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "envelope_not_a_child");
+    }
+
+    // ========================================================================
+    // Roots: effective paths, without widening the perimeter (HOST-ROOTS)
+    // ========================================================================
+
+    /// A tree with a real directory and aliases of it.
+    fn root_tree() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tree = tempfile::tempdir().unwrap();
+        let real = tree.path().canonicalize().unwrap();
+        (tree, real)
+    }
+
+    /// The backend case: the project root is a symlink. The harness must be given the real
+    /// tree — a sandbox that names the alias describes no path a tool ever touches — and the
+    /// person is told what their alias granted.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_root_resolves_to_the_tree_it_names() {
+        let (tree, real) = root_tree();
+        let project = real.join("backend");
+        std::fs::create_dir_all(&project).unwrap();
+        let alias = real.join("alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+
+        let root = resolve_harness_root(&alias.to_string_lossy(), &[]).expect("resolves");
+        assert_eq!(root.effective, project.canonicalize().unwrap());
+        assert!(root.renamed(), "the alias is said");
+        assert!(root.declared_is_alias(), "the person named an alias");
+        drop(tree);
+    }
+
+    /// The system's own temporary prefix is a symlink on macOS (`/var` → `/private/var`): the
+    /// path is still effective, but nobody named an alias, so nothing is announced.
+    #[test]
+    fn a_rewritten_temporary_prefix_is_not_an_alias() {
+        let (tree, real) = root_tree();
+        let root = resolve_harness_root(&real.to_string_lossy(), &[]).expect("resolves");
+        let declared_was_a_link = std::fs::symlink_metadata(real.to_string_lossy().as_ref())
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        assert_eq!(
+            root.declared_is_alias(),
+            declared_was_a_link && root.renamed()
+        );
+        drop(tree);
+    }
+
+    /// An alias whose target lies OUTSIDE the directory that holds it is resolved the same
+    /// way: it names its target, so the effective path is what the sandbox gets.
+    #[cfg(unix)]
+    #[test]
+    fn an_external_alias_is_resolved_the_same_way() {
+        let (tree, real) = root_tree();
+        let outside = tempfile::tempdir().unwrap();
+        let alias = real.join("escape");
+        std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
+
+        let root = resolve_harness_root(&alias.to_string_lossy(), &[]).expect("resolves");
+        assert_eq!(root.effective, outside.path().canonicalize().unwrap());
+        drop(tree);
+    }
+
+    /// A DENIED place: naming an alias must never grant its target. The refusal names the path
+    /// the caller wrote, not where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn an_alias_into_a_denied_place_is_refused() {
+        let (tree, real) = root_tree();
+        let claude = real.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let innocent = real.join("innocent");
+        std::os::unix::fs::symlink(&claude, &innocent).unwrap();
+
+        let rejection =
+            resolve_harness_root(&innocent.to_string_lossy(), std::slice::from_ref(&claude))
+                .expect_err("an alias must not smuggle a denied place in");
+        assert!(matches!(rejection, RootRejection::Denied { .. }));
+        assert!(rejection.user_message().contains("innocent"));
+        assert!(
+            !rejection.user_message().contains(".claude"),
+            "the target is not repeated: {}",
+            rejection.user_message()
+        );
+        drop(tree);
+    }
+
+    /// Absent and dangling: nothing to represent, and nothing read lexically.
+    #[cfg(unix)]
+    #[test]
+    fn an_absent_or_dangling_root_is_named() {
+        let (tree, real) = root_tree();
+        let missing = real.join("not-there");
+        let err = resolve_harness_root(&missing.to_string_lossy(), &[]).expect_err("absent");
+        assert!(matches!(err, RootRejection::Unresolvable { .. }));
+        assert!(err.user_message().contains("not-there"));
+
+        let dangling = real.join("later");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        let err = resolve_harness_root(&dangling.to_string_lossy(), &[]).expect_err("dangling");
+        assert!(matches!(err, RootRejection::Unresolvable { .. }));
+        drop(tree);
+    }
+
+    /// A target that MOVED: the alias resolves while the target is there, and stops resolving
+    /// after it moved — it never keeps the old grant under the old name.
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_target_stops_resolving() {
+        let (tree, real) = root_tree();
+        let before = real.join("before");
+        std::fs::create_dir_all(&before).unwrap();
+        let alias = real.join("moved");
+        std::os::unix::fs::symlink(&before, &alias).unwrap();
+        assert!(resolve_harness_root(&alias.to_string_lossy(), &[]).is_ok());
+
+        std::fs::rename(&before, real.join("after")).unwrap();
+        let err = resolve_harness_root(&alias.to_string_lossy(), &[]).expect_err("moved");
+        assert!(matches!(err, RootRejection::Unresolvable { .. }));
+        drop(tree);
+    }
+
+    /// A file is not a root.
+    #[test]
+    fn a_file_is_not_a_root() {
+        let (tree, real) = root_tree();
+        let file = real.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let err = resolve_harness_root(&file.to_string_lossy(), &[]).expect_err("a file");
+        assert!(matches!(err, RootRejection::Unresolvable { .. }));
+        assert!(err.to_string().contains("not a directory"));
+        drop(tree);
     }
 }

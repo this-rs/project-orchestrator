@@ -8,22 +8,22 @@ Un seul scénario, joué sur les moteurs mesurables, même assertion par fonctio
 - **Claude Code** : moteur historique (`CHAT_PROVIDER_PATH=legacy`) sur `fake_claude`, le faux CLI du dépôt nexus ;
 - **Claude Code (moteur agent)** : le même CLI et le même transcript, piloté par le moteur agent à travers la façade Claude Code de nexus (`CHAT_PROVIDER_PATH=agent`) ;
 - **natif** : moteur agent, instance OpenAI-compatible sur `fake_openai`, outils project-orchestrator sur `fake_mcp`, outils de base sur le vrai `nexus-tools` ;
-- **Codex** : harnais Codex — `fake_codex` présent dans `nexus/src/bin/fake_codex.rs`, replay de transcripts JSONL ; les écarts de capacité (hooks, images…) sont MESURÉS contre les capacités du provider (contract §5), `provider_switch.relay` par replay, le reste `not_measured` ;
+- **Codex** : harnais Codex — `fake_codex` présent dans `nexus/src/bin/fake_codex.rs`, replay de transcripts JSONL ; les refus résiduels sont contrôlés contre le contrat du provider (§5), sans attester l'exécution des callbacks du graphe. `provider_switch.relay` est mesuré par replay ; les trois points lifecycle servis et le transport image restent `not_measured` dans ce scénario ;
 - **opencode** : harnais opencode — `fake_opencode` absent, toutes les fonctions `not_measured` (YARDSTICK, tâche 87eb345e) ;
-- **ACP** : harnais ACP — `fake_acp` présent dans `nexus/src/bin/fake_acp.rs`, replay de transcripts JSONL ; les écarts de capacité (hooks…) sont MESURÉS contre les capacités du provider, `provider_switch.relay` par replay, le reste `not_measured`.
+- **ACP** : harnais ACP — `fake_acp` présent dans `nexus/src/bin/fake_acp.rs`, replay de transcripts JSONL ; les refus résiduels sont contrôlés contre le contrat du provider, sans attester l'exécution des callbacks du graphe. `provider_switch.relay` est mesuré par replay ; les trois points lifecycle servis restent `not_measured` dans ce scénario, comme les fonctions non exercées.
 
-`ok` : mesuré et conforme. `gap (cause, tâche)` : mesuré absent, cause `harnais` (le backend ou le harnais nexus ne le fait pas) ou `modèle` (le modèle ne le peut pas), fermé par la tâche PO nommée (plan 5ad54c48 « Parité totale », ou e87abcc2 « Claude Code devient optionnel » pour une tâche M…). `declared (cause, tâche)` : écart déclaré dans EXPECTED mais le scénario n'a PAS tourné sur ce moteur (pas de transcript dédié) ; distinct de `gap` (mesuré) et de `not_measured` (impossible à exercer). `not_measured` : les faux binaires ne permettent pas de l'exercer sur ce moteur (raison ci-dessous). Un écart non déclaré, ou un écart déclaré qui disparaît, fait échouer le test.
+`ok` : mesuré et conforme. `gap (cause, tâche)` : mesuré absent, cause `harnais` (le backend ou le harnais nexus ne le fait pas) ou `modèle` (le modèle ne le peut pas), fermé par la tâche PO nommée (plan 5ad54c48 « Parité totale », ou e87abcc2 « Claude Code devient optionnel » pour une tâche M…). `declared (cause, tâche)` : écart déclaré dans EXPECTED mais le scénario n'a PAS tourné sur ce moteur (pas de transcript dédié) ; distinct de `gap` (mesuré) et de `not_measured` (non exercé dans le scénario actuel). `not_measured` : les faux binaires ou leurs transcripts actuels ne permettent pas encore de l'exercer sur ce moteur (raison ci-dessous). Un écart non déclaré, ou un écart déclaré qui disparaît, fait échouer le test.
 
 | Fonction | Ce qui est vérifié | Claude Code | Claude Code (moteur agent) | natif | Codex | opencode | ACP |
 |---|---|---|---|---|---|---|---|
 | `hooks.before_tool` | le hook PreToolUse du graphe est consulté avant un outil | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
 | `hooks.after_tool` | le hook PostToolUse du graphe répond après un Grep bruyant (find_references) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
 | `hooks.before_compaction` | le hook PreCompact du graphe nomme le projet dans les instructions du résumé (Claude Code : `systemMessage`, le champ que lit le CLI) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
-| `hooks.session_start` | le hook SessionStart du graphe est consulté à l'ouverture de la session (contract v7) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
-| `hooks.user_prompt_submit` | le hook UserPromptSubmit du graphe est consulté avant chaque tour (contract v7) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
+| `hooks.session_start` | le hook SessionStart du graphe est consulté à l'ouverture de la session (contract v7) | ok | ok | ok | not_measured | not_measured | not_measured |
+| `hooks.user_prompt_submit` | le hook UserPromptSubmit du graphe est consulté avant chaque tour (contract v7) | ok | ok | ok | not_measured | not_measured | not_measured |
 | `hooks.stop` | le hook Stop du graphe est consulté avant la fin du tour ; un block fait continuer le tour avec la raison (contract v7) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
 | `hooks.subagent_stop` | le hook SubagentStop du graphe est consulté quand un sous-agent s'arrête (contract v7) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
-| `hooks.notification` | le hook Notification du graphe est appelé quand une permission est attendue (contract v7) | ok | ok | ok | gap (harnais, ISO4) | not_measured | gap (harnais, ISO4) |
+| `hooks.notification` | le hook Notification du graphe est appelé quand une permission est attendue (contract v7) | ok | ok | ok | not_measured | not_measured | not_measured |
 | `compaction` | compaction_started et compact_boundary sur le fil | ok | ok | ok | not_measured | not_measured | not_measured |
 | `compaction.manual` | `/compact <instructions>` envoyé depuis le chat : Claude Code reçoit la commande telle quelle (le CLI compacte, compact_boundary trigger manual) ; le natif compacte hors tour (AgentSession::compact), les instructions et le hook PreCompact dans la requête de résumé, aucun tour envoyé au modèle, compaction_started / compact_boundary trigger manual sur le fil (ISO3) | ok | ok | ok | not_measured | not_measured | gap (harnais, ISO4) |
 | `message_queue` | un message envoyé pendant un tour l'interrompt et passe ensuite | ok | ok | ok | not_measured | not_measured | not_measured |
@@ -46,7 +46,7 @@ Un seul scénario, joué sur les moteurs mesurables, même assertion par fonctio
 | `enrichment` | le contexte du graphe précède le message du tour | ok | ok | ok | not_measured | not_measured | not_measured |
 | `refs` | une référence #kind:id atteint le modèle en pointeur po-context | ok | ok | ok | not_measured | not_measured | not_measured |
 | `provider_switch.relay` | la bascule vers ce moteur relaie la conversation sur le même fil (provider_switched) | ok | ok | ok | ok | not_measured | ok |
-| `images` | une image jointe atteint le provider en bloc image | ok | ok | ok | gap (harnais, ISO4) | not_measured | not_measured |
+| `images` | une image jointe atteint le provider en bloc image | ok | ok | ok | not_measured | not_measured | not_measured |
 | `session_record` | le dossier de session porte message_count, total_cost_usd et un titre | ok | ok | ok | not_measured | not_measured | not_measured |
 | `background_tasks` | une tâche d'arrière-plan est suivie (active_tasks_update) | ok | ok | ok | gap (harnais, ISO4) | not_measured | not_measured |
 | `cancel_task` | cancel_task arrête une tâche d'arrière-plan | ok | ok | ok | gap (harnais, ISO4) | not_measured | not_measured |
@@ -69,34 +69,27 @@ Un **vert attesté** est une cellule que ce scénario a jouée sur ce moteur et 
 | Claude Code | 36 | 0 | 0 | 5 | 0 | 41 |
 | Claude Code (moteur agent) | 36 | 0 | 0 | 5 | 0 | 41 |
 | natif | 40 | 0 | 0 | 1 | 0 | 41 |
-| Codex | 1 | 0 | 12 | 28 | 0 | 41 |
+| Codex | 1 | 0 | 8 | 32 | 0 | 41 |
 | opencode | 0 | 0 | 0 | 41 | 0 | 41 |
-| ACP | 1 | 0 | 10 | 30 | 0 | 41 |
+| ACP | 1 | 0 | 7 | 33 | 0 | 41 |
 
 ## Écarts mesurés
 
 | Moteur | Fonction | Cause | Tâche | Ce qui manque |
 |---|---|---|---|---|
-| Codex | `hooks.before_tool` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.after_tool` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.before_compaction` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.session_start` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.user_prompt_submit` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.stop` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.subagent_stop` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `hooks.notification` | harnais | ISO4 | Codex v1 n'a pas d'exécutable relais pour les hooks (A40) ; `SessionSpec::hooks` est ignoré avec `provider_notice { hooks_not_supported }` |
-| Codex | `images` | harnais | ISO4 | Codex v1 n'accepte pas les blocs image (A12) |
+| Codex | `hooks.before_tool` | harnais | ISO4 | appel annoncé sans callback de hook pour bloquer ou remplacer l'entrée avant l'outil |
+| Codex | `hooks.after_tool` | harnais | ISO4 | aucun canal d'injection du résultat du hook après l'outil au milieu du tour |
+| Codex | `hooks.before_compaction` | harnais | ISO4 | compaction annoncée sans canal pour les instructions du hook PreCompact |
+| Codex | `hooks.stop` | harnais | ISO4 | le harnais ne porte pas le hook Stop avant la fin du tour, ni son block de continuation |
+| Codex | `hooks.subagent_stop` | harnais | ISO4 | le harnais ne porte pas le hook SubagentStop avant la fin du tour enfant |
 | Codex | `background_tasks` | harnais | ISO4 | `tool_cancel` et `background_tasks` ne sont pas supportés par Codex ; `interrupt` est le seul mécanisme de coupe-circuit |
 | Codex | `cancel_task` | harnais | ISO4 | `tool_cancel` et `background_tasks` ne sont pas supportés par Codex ; `interrupt` est le seul mécanisme de coupe-circuit |
 | Codex | `ask_user_question` | harnais | ISO4 | requestUserInput est expérimental en v1 ; le backend le synthétise mais ne peut pas l'interroger via Codex |
-| ACP | `hooks.before_tool` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.after_tool` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.before_compaction` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.session_start` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.user_prompt_submit` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.stop` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.subagent_stop` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
-| ACP | `hooks.notification` | harnais | ISO4 | L'harnais ACP envoie `provider_notice { hooks_not_supported }` à l'ouverture ; `SessionSpec::hooks` est ignoré |
+| ACP | `hooks.before_tool` | harnais | ISO4 | appel annoncé sans callback de hook pour bloquer ou remplacer l'entrée avant l'outil |
+| ACP | `hooks.after_tool` | harnais | ISO4 | aucun canal d'injection du résultat du hook après l'outil au milieu du tour |
+| ACP | `hooks.before_compaction` | harnais | ISO4 | le harnais ACP ne porte pas le hook PreCompact |
+| ACP | `hooks.stop` | harnais | ISO4 | le harnais ne porte pas le hook Stop avant la fin du tour, ni son block de continuation |
+| ACP | `hooks.subagent_stop` | harnais | ISO4 | le harnais ne porte pas le hook SubagentStop avant la fin du tour enfant |
 | ACP | `compaction.manual` | harnais | ISO4 | /compact n'est pas transmis à un agent ACP : la compaction manuelle n'a pas de canal côté harnais |
 | ACP | `nexus_tools` | harnais | ISO4 | ACP utilise son propre environnement d'outils ; nexus-tools n'est pas joint à une session ACP |
 
@@ -115,6 +108,9 @@ Un **vert attesté** est une cellule que ce scénario a jouée sur ce moteur et 
 | Claude Code (moteur agent) | `subagents.types` | la validation des types est propre au natif (ISO2) ; sur Claude Code le CLI gère ses propres types d'agents |
 | Claude Code (moteur agent) | `anthropic_messages` | le CLI Claude parle lui-même l'API Messages et pose ses propres points de cache : fake_claude rejoue un transcript, la requête au modèle n'est pas visible du harnais |
 | natif | `subagents.background` | le scénario turn-based ne peut pas exercer inject_hint sans entrée script ; chemin testé par les tests unitaires ISO2 |
+| Codex | `hooks.session_start` | point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34) |
+| Codex | `hooks.user_prompt_submit` | point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34) |
+| Codex | `hooks.notification` | point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34) |
 | Codex | `compaction` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
 | Codex | `compaction.manual` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
 | Codex | `message_queue` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
@@ -136,6 +132,7 @@ Un **vert attesté** est une cellule que ce scénario a jouée sur ce moteur et 
 | Codex | `tool_result.huge` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
 | Codex | `enrichment` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
 | Codex | `refs` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
+| Codex | `images` | transport image porté par le SDK, mais ce mini-scénario n'envoie aucune pièce jointe ; un catalogue absent laisse images_source=unknown, sans refus du modèle (IMAGES-MESURE) |
 | Codex | `session_record` | fake_codex (nexus src/bin/fake_codex.rs) rejoue des transcripts JSONL déterministes ; cette fonction exige un transcript dédié non encore écrit (ISO4) |
 | Codex | `subagents` | collabToolCall (sous-agents Codex) NOT VERIFIED dans la suite nexus ; transcript nécessaire |
 | Codex | `subagents.background` | collabToolCall (sous-agents Codex) NOT VERIFIED dans la suite nexus ; transcript nécessaire |
@@ -184,6 +181,9 @@ Un **vert attesté** est une cellule que ce scénario a jouée sur ce moteur et 
 | opencode | `system_init.degraded` | fake_opencode n'existe pas dans le dépôt nexus ; le scénario ne peut pas être joué sans binaire faux déterministe (YARDSTICK, tâche 87eb345e) |
 | opencode | `session_limits` | fake_opencode n'existe pas dans le dépôt nexus ; le scénario ne peut pas être joué sans binaire faux déterministe (YARDSTICK, tâche 87eb345e) |
 | opencode | `anthropic_messages` | fake_opencode n'existe pas dans le dépôt nexus ; le scénario ne peut pas être joué sans binaire faux déterministe (YARDSTICK, tâche 87eb345e) |
+| ACP | `hooks.session_start` | point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34) |
+| ACP | `hooks.user_prompt_submit` | point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34) |
+| ACP | `hooks.notification` | point lifecycle servi par l'adaptateur SDK ; le mini-scénario vérifie le relais, pas encore l'exécution du hook du graphe à cette frontière (HOOKS-PARITE, e9254d34) |
 | ACP | `compaction` | fake_acp (nexus src/bin/fake_acp.rs) rejoue des transcripts JSONL ; le scénario de parité complet n'est pas encore adapté pour cette fonction (ISO4) |
 | ACP | `message_queue` | fake_acp (nexus src/bin/fake_acp.rs) rejoue des transcripts JSONL ; le scénario de parité complet n'est pas encore adapté pour cette fonction (ISO4) |
 | ACP | `auto_continue` | fake_acp (nexus src/bin/fake_acp.rs) rejoue des transcripts JSONL ; le scénario de parité complet n'est pas encore adapté pour cette fonction (ISO4) |

@@ -262,6 +262,9 @@ pub struct ChatConfig {
     /// `CHAT_NATIVE_SESSION_MAX_TOKENS`; `0` means unset. ISO5: a 10 M default, cache reads
     /// included, stopped every later turn of a conversation.
     pub native_session_max_tokens: Option<u64>,
+    /// Optional one-shot independent read-only review of complex Auto children.
+    /// `CHAT_AUTO_REVIEW` is a bounded JSON policy; disabled by default.
+    pub auto_review: super::auto_review::AutoReviewPolicy,
 }
 
 /// Environment variable selecting the [`ProviderPath`].
@@ -507,6 +510,9 @@ impl ChatConfig {
             lasting_rules_dir: Self::lasting_rules_dir_from_env(),
             native_turn_timeout_secs: Self::positive_from_env(NATIVE_TURN_TIMEOUT_VAR),
             native_session_max_tokens: Self::positive_from_env(NATIVE_SESSION_MAX_TOKENS_VAR),
+            auto_review: super::auto_review::AutoReviewPolicy::parse(
+                std::env::var("CHAT_AUTO_REVIEW").ok().as_deref(),
+            ),
         }
     }
 
@@ -834,6 +840,7 @@ mod tests {
             lasting_rules_dir: None,
             native_turn_timeout_secs: None,
             native_session_max_tokens: None,
+            auto_review: Default::default(),
         };
 
         assert_eq!(config.default_model, "claude-sonnet-4-6");

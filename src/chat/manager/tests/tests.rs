@@ -1,5 +1,304 @@
 use super::*;
 
+/// ABA (HOST-TOOLCHAIN): cache A0, a B1 build in flight, the setting back to A (A2). A hit
+/// on A0 advances no watermark, so the decision is made against the launch in force NOW —
+/// the older B1 (other path, older generation) is rejected, while the current A or a
+/// same-path B is accepted. The cache entry, the prober and the router fact are published
+/// together under this ONE decision (a single `if may_publish` block), so this verdict
+/// governs all three publications.
+#[test]
+fn a_late_build_from_an_older_path_never_replaces_the_current_launch() {
+    use crate::chat::process_env::LaunchSnapshot;
+    let a0 = LaunchSnapshot {
+        process_path: Some("/A:/bin".into()),
+        generation: 0,
+    };
+    let b1 = LaunchSnapshot {
+        process_path: Some("/B:/bin".into()),
+        generation: 1,
+    };
+    let a2 = LaunchSnapshot {
+        process_path: Some("/A:/bin".into()),
+        generation: 2,
+    };
+    // B1 was built under the OLD PATH B; the launch in force now is A (A2): rejected.
+    assert!(!ChatManager::publish_decision(&b1, &a2));
+    // The A build, or any same-PATH build, is publishable.
+    assert!(ChatManager::publish_decision(&a0, &a2));
+    assert!(ChatManager::publish_decision(&a2, &a2));
+    // A genuinely current B (same path as the build) publishes.
+    let b_now = LaunchSnapshot {
+        process_path: Some("/B:/bin".into()),
+        generation: 1,
+    };
+    assert!(ChatManager::publish_decision(&b1, &b_now));
+}
+
+/// The REAL cache + prober witness of the same rule (HOST-TOOLCHAIN): build and publish a
+/// provider under the launch in force B, then a LATE build under an OLDER generation A that
+/// is not the launch in force — it must not replace the cached provider nor its prober. A
+/// fresh capture under B reuses the SAME `Arc` (cache) and the SAME prober (native_probers).
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_late_build_under_an_older_generation_never_replaces_the_current_provider() {
+    use crate::chat::process_env::LaunchSnapshot;
+    use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (state, graph, _search) = crate::test_helpers::mock_app_state_with_stores();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+    // A native instance (builds offline, no process; its prober is a real one).
+    let rec = InstanceRecord {
+        id: "aba".into(),
+        kind: "openai_compatible".into(),
+        preset: Some("llama_server".into()),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        origin: "http://127.0.0.1:9".into(),
+        default_model: Some("m".into()),
+        credential_ref: "none".into(),
+        ..Default::default()
+    };
+    let body = serde_json::to_string(&rec).unwrap();
+    graph
+        .put_llm_setting(GLOBAL, &format!("{INSTANCE_PREFIX}aba"), &body)
+        .await
+        .unwrap();
+    // The launch in force is B: build and publish it (cache + prober).
+    crate::chat::process_env::set_operator_path(Some("/B:/bin".into()));
+    let snap_b = LaunchSnapshot::capture();
+    let b = manager.provider_for_snapshot("aba", &snap_b).await.unwrap();
+    let prober_b = manager.native_probers.read().await.get("aba").cloned();
+    // A LATE build under an OLDER generation (A), which is not the launch in force (B).
+    let snap_a = LaunchSnapshot {
+        process_path: Some("/A:/bin".into()),
+        generation: snap_b.generation.saturating_sub(1),
+    };
+    let _late_a = manager.provider_for_snapshot("aba", &snap_a).await.unwrap();
+    // The cache and the prober still hold B: a fresh capture under B reuses the SAME Arcs.
+    let b2 = manager
+        .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+        .await
+        .unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&b, &b2),
+        "the late A replaced the cached B provider"
+    );
+    match (
+        &prober_b,
+        &manager.native_probers.read().await.get("aba").cloned(),
+    ) {
+        (Some(x), Some(y)) => assert!(
+            std::sync::Arc::ptr_eq(x, y),
+            "the late A replaced B's prober"
+        ),
+        _ => panic!("a native provider must have published a prober"),
+    }
+    crate::chat::process_env::set_operator_path(None);
+}
+
+/// A CONTROLLED barrier (HOST-TOOLCHAIN): cache A0; a B build is SUSPENDED between building
+/// and publishing; the PATH then goes back to A (A2); the B build is RELEASED. It must
+/// publish nothing — the launch in force at publish time is A, not B. Because the decision
+/// and the three writes happen under the PATH read guard (held until the writes finish), a
+/// setter on another thread cannot slip between them; here the suspension itself changes the
+/// PATH before release. The cache and the prober are then still A's (same `Arc`).
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_build_suspended_before_publication_publishes_nothing_after_the_path_returns() {
+    use crate::chat::process_env::LaunchSnapshot;
+    use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+    use std::sync::Arc;
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (state, graph, _search) = crate::test_helpers::mock_app_state_with_stores();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+    let rec = InstanceRecord {
+        id: "aba".into(),
+        kind: "openai_compatible".into(),
+        preset: Some("llama_server".into()),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        origin: "http://127.0.0.1:9".into(),
+        default_model: Some("m".into()),
+        credential_ref: "none".into(),
+        ..Default::default()
+    };
+    let body = serde_json::to_string(&rec).unwrap();
+    graph
+        .put_llm_setting(GLOBAL, &format!("{INSTANCE_PREFIX}aba"), &body)
+        .await
+        .unwrap();
+    // 1) PATH A: build and publish A (cache A0, prober A). Gate disarmed.
+    crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+    let snap_a = LaunchSnapshot::capture();
+    let a = manager.provider_for_snapshot("aba", &snap_a).await.unwrap();
+    let prober_a = manager.native_probers.read().await.get("aba").cloned();
+    // 2) PATH B: arm the barrier and START a build under B; it suspends after building.
+    crate::chat::process_env::set_operator_path(Some("/B:/bin".into()));
+    let snap_b = LaunchSnapshot::capture();
+    let gate = Arc::new(PublicationGate {
+        built: tokio::sync::Notify::new(),
+        go: tokio::sync::Notify::new(),
+    });
+    *manager
+        .publication_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+    let mut build =
+        Box::pin(async { manager.provider_for_snapshot("aba", &snap_b).await.unwrap() });
+    // Drive the B build until it suspends at the gate (or fail if it finished without it).
+    tokio::select! {
+        _ = gate.built.notified() => {}
+        _ = &mut build => panic!("the B build published without suspending at the gate"),
+    }
+    // B is suspended BEFORE publication. PATH goes back to A (A2).
+    crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+    // A REAL hit on A2 WHILE B is suspended: the cache still answers A, no watermark move.
+    let hit = manager
+        .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+        .await
+        .unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&a, &hit),
+        "the A2 hit must return the cached A"
+    );
+    // Release B: it must publish nothing.
+    gate.go.notify_one();
+    let _late_b = build.await;
+    *manager
+        .publication_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    // After release a fresh capture still returns A: neither cache nor prober was replaced.
+    let a2 = manager
+        .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+        .await
+        .unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&a, &a2),
+        "the suspended B build replaced the cached A"
+    );
+    match (
+        &prober_a,
+        &manager.native_probers.read().await.get("aba").cloned(),
+    ) {
+        (Some(x), Some(y)) => assert!(
+            std::sync::Arc::ptr_eq(x, y),
+            "the suspended B build replaced A's prober"
+        ),
+        _ => panic!("a native provider must have published a prober"),
+    }
+    crate::chat::process_env::set_operator_path(None);
+}
+
+/// A decider that never routes: the router-fact test only touches `probed`, never `decide`.
+struct NeverRoutes;
+#[async_trait::async_trait]
+impl crate::chat::provider::cognitive::decision::Decider for NeverRoutes {
+    async fn decide(
+        &self,
+        _request: &crate::chat::provider::cognitive::decision::DecideRequest,
+    ) -> anyhow::Result<crate::chat::provider::cognitive::decision::CognitiveDecision> {
+        anyhow::bail!("the router-fact test never routes")
+    }
+}
+
+/// The THIRD publication (the router fact) moves with the SAME decision as the cache and the
+/// prober, and is not forgotten on a rejected build (HOST-TOOLCHAIN). A real publish forgets
+/// the instance from `routing.probed`; a build rejected after the PATH returned leaves the
+/// fact untouched. The `cognitive_routing` case earlier tests could not cover.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_real_publish_forgets_the_router_fact_and_a_rejected_build_keeps_it() {
+    use crate::chat::process_env::LaunchSnapshot;
+    use crate::chat::provider::cognitive::decider::{CognitiveRouting, ProbeLog, ProbeMark};
+    use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+    use std::sync::Arc;
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (state, graph, _search) = crate::test_helpers::mock_app_state_with_stores();
+    // A cognitive router around a decider that never routes: only `probed` is exercised.
+    let routing = CognitiveRouting::with_decider(Arc::new(NeverRoutes));
+    let probed = Arc::clone(&routing.probed);
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+        .with_cognitive_routing(routing);
+    let rec = InstanceRecord {
+        id: "aba".into(),
+        kind: "openai_compatible".into(),
+        preset: Some("llama_server".into()),
+        base_url: "http://127.0.0.1:9/v1".into(),
+        origin: "http://127.0.0.1:9".into(),
+        default_model: Some("m".into()),
+        credential_ref: "none".into(),
+        ..Default::default()
+    };
+    graph
+        .put_llm_setting(
+            GLOBAL,
+            &format!("{INSTANCE_PREFIX}aba"),
+            &serde_json::to_string(&rec).unwrap(),
+        )
+        .await
+        .unwrap();
+    let fact = || ("aba".to_string(), "m".to_string());
+    let has_fact = |probed: &Arc<std::sync::Mutex<ProbeLog>>| {
+        probed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&fact())
+    };
+    // 1) A REAL publish forgets the router fact (the 3rd publication fires with cache+prober).
+    crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+    probed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(fact(), ProbeMark::Concluded);
+    let _a = manager
+        .provider_for_snapshot("aba", &LaunchSnapshot::capture())
+        .await
+        .unwrap();
+    assert!(
+        !has_fact(&probed),
+        "a real publish must forget the router fact"
+    );
+    // 2) A REJECTED build leaves it: seed, suspend B, PATH back to A, release -> rejected.
+    probed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(fact(), ProbeMark::Concluded);
+    crate::chat::process_env::set_operator_path(Some("/B:/bin".into()));
+    let snap_b = LaunchSnapshot::capture();
+    let gate = Arc::new(PublicationGate {
+        built: tokio::sync::Notify::new(),
+        go: tokio::sync::Notify::new(),
+    });
+    *manager
+        .publication_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+    let mut build =
+        Box::pin(async { manager.provider_for_snapshot("aba", &snap_b).await.unwrap() });
+    tokio::select! {
+        _ = gate.built.notified() => {}
+        _ = &mut build => panic!("the B build published without suspending at the gate"),
+    }
+    crate::chat::process_env::set_operator_path(Some("/A:/bin".into()));
+    gate.go.notify_one();
+    let _late_b = build.await;
+    *manager
+        .publication_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    assert!(
+        has_fact(&probed),
+        "a rejected build must NOT forget the router fact"
+    );
+    crate::chat::process_env::set_operator_path(None);
+}
+
 /// RM-4 — une session finie par un chat relie ses commits à sa tâche.
 ///
 /// C'est le chaînon qui manquait : `TaskEnricher` existait et n'était branché que sur
@@ -132,6 +431,7 @@ pub(super) fn test_config() -> ChatConfig {
         max_turns: 10,
         permission: crate::chat::config::PermissionConfig::default(),
         auto_continue: false,
+        auto_review: Default::default(),
         retry: crate::chat::config::RetryConfig::default(),
         process_path: None,
         claude_cli_path: None,
@@ -1670,6 +1970,166 @@ async fn test_build_options_mcp_server_config() {
     }
 }
 
+// ── Native desktop: the private channel or nothing, never the HTTP loopback ──
+
+fn native_authority(secret: Option<&str>) -> Arc<crate::mcp::channel_caps::ChannelAuthority> {
+    Arc::new(crate::mcp::channel_caps::ChannelAuthority::new(
+        std::path::PathBuf::from("/tmp/po-mcp-native-test.sock"),
+        secret.map(str::to_string),
+        3600,
+    ))
+}
+
+fn native_claims() -> crate::auth::jwt::Claims {
+    crate::auth::jwt::Claims {
+        sub: "native-user".into(),
+        email: "native@example.test".into(),
+        name: "Native".into(),
+        iat: 0,
+        exp: 0,
+        token_type: None,
+        scope: None,
+        jti: None,
+    }
+}
+
+#[tokio::test]
+async fn an_http_engine_keeps_the_loopback_url_and_no_channel() {
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+    let env = manager
+        .po_mcp_env(None, None, Some("http-s1"), None, false)
+        .await;
+    assert!(env.contains_key("PO_SERVER_URL"));
+    assert!(!env.contains_key("PO_MCP_CHANNEL"));
+    assert!(!env.contains_key(crate::mcp::channel_caps::TRANSPORT_ENV));
+    assert!(manager.mcp_http_url().is_some());
+}
+
+#[tokio::test]
+async fn native_off_hands_the_channel_and_a_revocable_identity_never_the_url() {
+    let state = mock_app_state();
+    let authority = native_authority(None);
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+        .with_native_mcp(Some(authority.clone()));
+    let env = manager
+        .po_mcp_env(None, None, Some("native-off-s1"), Some("read_only"), false)
+        .await;
+    assert!(!env.contains_key("PO_SERVER_URL"), "{:?}", env.keys());
+    assert_eq!(
+        env.get(crate::mcp::channel_caps::TRANSPORT_ENV)
+            .map(String::as_str),
+        Some("native")
+    );
+    assert_eq!(
+        env.get("PO_MCP_CHANNEL").map(String::as_str),
+        Some("/tmp/po-mcp-native-test.sock")
+    );
+    let token = env
+        .get("PO_AUTH_TOKEN")
+        .expect("a token minted for the session");
+    let caps = authority.authenticate(token).expect("live handshake");
+    assert_eq!(caps.session_id.as_deref(), Some("native-off-s1"));
+    assert_eq!(
+        caps.tool_profile,
+        crate::auth::tool_profile::ToolProfile::ReadOnly
+    );
+    // Closing the session revokes the capability.
+    crate::auth::agent_tokens::revoke_session("native-off-s1");
+    assert!(authority.authenticate(token).is_none());
+}
+
+#[tokio::test]
+async fn native_off_without_a_session_gets_no_endpoint_and_no_url() {
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+        .with_native_mcp(Some(native_authority(None)));
+    let env = manager.po_mcp_env(None, None, None, None, false).await;
+    for key in ["PO_SERVER_URL", "PO_MCP_CHANNEL", "PO_AUTH_TOKEN"] {
+        assert!(
+            !env.contains_key(key),
+            "{key} must not be set: {:?}",
+            env.keys()
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_state_does_not_depend_on_the_bind() {
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config())
+        .with_native_mcp(None);
+    assert!(manager.mcp_http_url().is_none());
+    let env = manager
+        .po_mcp_env(None, None, Some("native-unbound-s1"), None, false)
+        .await;
+    // Marked native even with nothing to hand out, so the child never reaches HTTP.
+    assert_eq!(
+        env.get(crate::mcp::channel_caps::TRANSPORT_ENV)
+            .map(String::as_str),
+        Some("native")
+    );
+    for key in ["PO_SERVER_URL", "PO_MCP_CHANNEL", "PO_AUTH_TOKEN"] {
+        assert!(
+            !env.contains_key(key),
+            "{key} must not be set: {:?}",
+            env.keys()
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn native_on_hands_the_signed_session_token_over_the_channel() {
+    // Mutates the process-wide operator PATH: serialise with every other mutator.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let state = mock_app_state();
+    let mut config = test_config();
+    config.jwt_secret = Some("native-on-secret".to_string());
+    let authority = native_authority(Some("native-on-secret"));
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config)
+        .with_native_mcp(Some(authority.clone()));
+    let claims = native_claims();
+    let env = manager
+        .po_mcp_env(None, Some(&claims), Some("native-on-s1"), None, false)
+        .await;
+    assert!(!env.contains_key("PO_SERVER_URL"), "{:?}", env.keys());
+    assert!(env.contains_key("PO_MCP_CHANNEL"));
+    let token = env.get("PO_AUTH_TOKEN").expect("the signed session token");
+    let caps = authority.authenticate(token).expect("live handshake");
+    assert_eq!(caps.session_id.as_deref(), Some("native-on-s1"));
+    assert_eq!(caps.auth_token.as_deref(), Some(token.as_str()));
+    crate::auth::agent_tokens::revoke_session("native-on-s1");
+    assert!(authority.authenticate(token).is_none());
+}
+
+#[tokio::test]
+async fn native_on_with_the_channel_unbound_drops_the_credentials_and_the_url() {
+    let state = mock_app_state();
+    let mut config = test_config();
+    config.jwt_secret = Some("native-on-secret".to_string());
+    let manager =
+        ChatManager::new_without_memory(state.neo4j, state.meili, config).with_native_mcp(None);
+    let claims = native_claims();
+    let env = manager
+        .po_mcp_env(None, Some(&claims), Some("native-on-s2"), None, false)
+        .await;
+    for key in [
+        "PO_SERVER_URL",
+        "PO_MCP_CHANNEL",
+        "PO_AUTH_TOKEN",
+        "PO_VAULT_TOKEN",
+    ] {
+        assert!(
+            !env.contains_key(key),
+            "{key} must not be set: {:?}",
+            env.keys()
+        );
+    }
+}
+
 // ── The knowledge graph's hooks on the agent engine ─────────────────────
 
 fn scope(runner: bool) -> Option<AgentHookScope> {
@@ -1681,7 +2141,7 @@ fn scope(runner: bool) -> Option<AgentHookScope> {
 }
 
 #[tokio::test]
-async fn the_agent_engine_gives_the_graph_hooks_only_to_providers_that_run_hooks() {
+async fn the_agent_engine_gives_the_graph_hooks_to_every_local_provider_and_none_remote() {
     use nexus_claude::agent::ProviderKind;
     let state = mock_app_state();
     let mut config = test_config();
@@ -1719,9 +2179,14 @@ async fn the_agent_engine_gives_the_graph_hooks_only_to_providers_that_run_hooks
     // Native runs them in its loop; so does Claude Code (its hook protocol).
     assert!(has_hooks(ProviderKind::Native, None, scope(false)).await);
     assert!(has_hooks(ProviderKind::ClaudeCode, None, scope(false)).await);
-    // Codex and ACP ignore them (and say so): they are not handed any.
-    assert!(!has_hooks(ProviderKind::Codex, None, scope(false)).await);
-    assert!(!has_hooks(ProviderKind::Acp, None, scope(false)).await);
+    // Codex and ACP are handed the table too: they serve the lifecycle points they
+    // compose themselves (session_start, user_prompt_submit, notification) and say what
+    // they ignore. The loop's door is decided by the capability, never by the kind.
+    assert!(has_hooks(ProviderKind::Codex, None, scope(false)).await);
+    assert!(has_hooks(ProviderKind::Acp, None, scope(false)).await);
+    // A local runner gets the table too (the lifecycle points); the FALLBACK is not
+    // built for it (`hook_fallback_for` refuses runner-spawned sessions).
+    assert!(has_hooks(ProviderKind::Native, None, scope(true)).await);
     // A remote machine has no local project to resolve a file against.
     assert!(!has_hooks(ProviderKind::ClaudeCode, Some("~/w"), scope(false)).await);
     // No scope, no hooks.
@@ -1772,13 +2237,25 @@ async fn a_native_session_spec_carries_the_conversation_id_for_the_request_log()
     assert!(claude.extension("native").is_none(), "{claude:?}");
 }
 
-/// M2: a local Claude Code on the agent engine gets in its own environment what the
-/// historical engine gives its CLI (`build_options`): the operator's PATH, and what
-/// `orchestrator secret get` needs in its shell. Not a remote one, not another provider.
+/// M2 / HOST-TOOLCHAIN: every local harness gets the operator's PATH; only local
+/// Claude Code receives its vault helper context. A remote machine gets neither.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_local_claude_code_on_the_agent_engine_gets_the_shell_environment_of_the_historical_engine(
 ) {
     use nexus_claude::agent::ProviderKind;
+    // Mutates the process-wide operator PATH: serialise with every reader and mutator,
+    // and put it back (even on panic) so it does not leak into the rest of the process.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct RestorePath(Option<String>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            crate::chat::process_env::set_operator_path(self.0.take());
+        }
+    }
+    let _restore = RestorePath(crate::chat::process_env::operator_path());
     let state = mock_app_state();
     let mut config = test_config();
     config.jwt_secret = Some("test-secret-key-minimum-32-chars!!".into());
@@ -1835,18 +2312,22 @@ async fn a_local_claude_code_on_the_agent_engine_gets_the_shell_environment_of_t
     assert!(env_of(ProviderKind::ClaudeCode, Some("~/w"))
         .await
         .is_empty());
-    // A local native session gets the PATH (its shell, nexus-tools, inherits it: under
-    // launchd the server's own is /usr/bin:/bin:/usr/sbin:/sbin, ISO5), and nothing else.
-    let native = env_of(ProviderKind::Native, None).await;
-    assert_eq!(
-        native.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["PATH"],
-        "{native:?}"
-    );
-    assert_eq!(
-        native.get("PATH").map(String::as_str),
-        Some("/opt/tools/bin:/usr/bin:/bin")
-    );
+    // The same configured PATH reaches every other local harness, without the
+    // Claude-only credential context. This was previously missing for Codex and ACP.
+    for kind in [ProviderKind::Native, ProviderKind::Codex, ProviderKind::Acp] {
+        let env = env_of(kind, None).await;
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["PATH"],
+            "{kind:?}: {:?}",
+            env.keys()
+        );
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/opt/tools/bin:/usr/bin:/bin"),
+            "{kind:?}"
+        );
+    }
     assert!(env_of(ProviderKind::Native, Some("~/w")).await.is_empty());
 }
 
@@ -2112,7 +2593,12 @@ async fn a_remote_session_spec_runs_in_the_remote_directory_with_no_local_server
 /// An agent that takes no MCP server per session (OpenClaw's ACP bridge) is not
 /// given the PO server, and the host reports what the session lacks.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_provider_without_per_session_mcp_gets_no_po_server_and_it_is_reported() {
+    // Mutates the process-wide operator PATH: serialise with every other mutator.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use nexus_claude::agent::ProviderKind;
     let state = mock_app_state();
     let mut config = test_config();
@@ -2162,7 +2648,15 @@ async fn a_provider_without_per_session_mcp_gets_no_po_server_and_it_is_reported
 /// bounded by its policy: a denied tool and the web tools (no project, so no
 /// network consent) are not in its `--tools`. Claude Code has its own tools: no `nexus`.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_native_session_gets_the_nexus_tools_server_bounded_by_its_policy() {
+    // Reads the process-wide operator PATH (it adds `PATH` to the server's env when set),
+    // and compares that env EXACTLY: serialise with every test that mutates it. Without the
+    // lock, a shared-process run (`cargo test`, as in Code Coverage) sees another test's
+    // PATH; nextest's one process per test hid it.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use nexus_claude::agent::{McpServerSpec, ProviderKind};
     let state = mock_app_state();
     let mut config = test_config();
@@ -2266,6 +2760,83 @@ async fn a_native_session_gets_the_nexus_tools_server_bounded_by_its_policy() {
         .await
         .mcp_servers
         .contains_key("nexus"));
+}
+
+/// HOST-AUTH: a failed default-host mirror keeps its typed cause with the launch,
+/// without carrying helper output, host paths or an empty credential. Both binaries
+/// are fixtures; no real gh login or tools server is consulted.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_native_launch_keeps_only_the_typed_host_auth_diagnostic() {
+    use nexus_claude::agent::{McpServerSpec, ProviderKind};
+    use std::os::unix::fs::PermissionsExt;
+    // Mutates the process-wide operator PATH: serialise with every reader and mutator,
+    // and put it back (even on panic) so it does not leak into the rest of the process.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct RestorePath(Option<String>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            crate::chat::process_env::set_operator_path(self.0.take());
+        }
+    }
+    let _restore = RestorePath(crate::chat::process_env::operator_path());
+    let home = tempfile::tempdir().unwrap();
+    for (name, script) in [
+        ("gh", "#!/bin/sh\nprintf fixture-private-login-detail >&2\nexit 1\n"),
+        (
+            "nexus-tools",
+            "#!/bin/sh\n[ \"$1\" = --capabilities ] || exit 9\nprintf '%s\\n' '{\"shell_env_inherit\":true}'\n",
+        ),
+    ] {
+        let program = home.path().join(name);
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let state = mock_app_state();
+    let mut config = test_config();
+    config.nexus_tools_path = Some(home.path().join("nexus-tools"));
+    let mut manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
+    manager.host_home = Some(home.path().to_path_buf());
+    manager
+        .update_process_path(Some(home.path().to_string_lossy().into_owned()))
+        .await;
+    let spec = manager
+        .build_agent_spec(AgentSpecInput {
+            file_scope_lifted: false,
+            cwd: "/tmp",
+            model: "fixture",
+            system_prompt: "fixture",
+            permission_mode: None,
+            add_dirs: &[],
+            user_claims: None,
+            session_id: "host-auth-diagnostic-fixture",
+            third_party: true,
+            max_tokens: None,
+            max_cost_usd: None,
+            kind: ProviderKind::Native,
+            remote_cwd: None,
+            per_session_mcp: false,
+            hooks: None,
+        })
+        .await
+        .unwrap();
+    crate::auth::agent_tokens::revoke_session("host-auth-diagnostic-fixture");
+    let diagnostic = spec.extension("host_context_diagnostics").unwrap();
+    assert_eq!(
+        diagnostic,
+        &serde_json::json!(["host_gh_login_unavailable"])
+    );
+    let wire = serde_json::to_string(diagnostic).unwrap();
+    assert!(!wire.contains("fixture-private-login-detail"));
+    assert!(!wire.contains(home.path().to_str().unwrap()));
+    let Some(McpServerSpec::Stdio { env, .. }) = spec.mcp_servers.get("nexus") else {
+        panic!("the fixture tools server must be attached");
+    };
+    assert!(!env.contains_key("NEXUS_TOOLS_GH_TOKEN"));
+    assert!(!env.contains_key("GH_TOKEN"));
 }
 
 /// P11b point 7: a server of a native session named `nexus` (or `browser`) is refused,
@@ -2392,6 +2963,320 @@ async fn a_native_session_without_nexus_tools_has_no_nexus_server() {
         .unwrap();
     assert!(!spec.mcp_servers.contains_key("nexus"));
 }
+
+/// HOST-TOOLCHAIN: `build_agent_spec_with_launch` reads the PATH from its SNAPSHOT, not the
+/// live operator setting — the live setting says B, the opening's snapshot says A, the spec
+/// carries A. The same snapshot feeds the nexus-tools MCP env and the `gh` helper, so a
+/// post-construction rewrite of `spec.env` alone would not have fixed them (the defect the
+/// review of 288d90033 found).
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn the_builder_takes_its_path_from_the_snapshot_not_the_live_setting() {
+    use crate::chat::provider::policy::SessionAccess;
+    use nexus_claude::agent::ProviderKind;
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+    // The live setting says B; the opening snapshot says A.
+    crate::chat::process_env::set_operator_path(Some("/live-B:/bin".into()));
+    let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
+        "/snap-A:/bin".into(),
+    ));
+    let spec = manager
+        .build_agent_spec_with_launch(
+            AgentSpecInput {
+                file_scope_lifted: false,
+                cwd: "/tmp",
+                model: "m",
+                system_prompt: "p",
+                permission_mode: None,
+                add_dirs: &[],
+                user_claims: None,
+                session_id: "toolchain-spec",
+                third_party: true,
+                max_tokens: None,
+                max_cost_usd: None,
+                kind: ProviderKind::Native,
+                remote_cwd: None,
+                per_session_mcp: true,
+                hooks: None,
+            },
+            SessionAccess::Normal,
+            &snapshot,
+        )
+        .await
+        .expect("a spec");
+    assert_eq!(
+        spec.env.set.get("PATH").map(String::as_str),
+        Some("/snap-A:/bin"),
+        "the spec PATH comes from the snapshot, never the live B"
+    );
+    crate::chat::process_env::set_operator_path(None);
+}
+
+/// The nexus-tools MCP server's env PATH comes from the SAME snapshot as the spec env: a
+/// `config` (live) PATH of B with a snapshot A gives the attached `nexus` server A too. A
+/// post-construction rewrite of `spec.env` alone would have left the MCP env at B (the
+/// original defect), so this asserts the DERIVED env, not just `spec.env`.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn the_nexus_mcp_env_path_comes_from_the_snapshot_too() {
+    use crate::chat::provider::policy::SessionAccess;
+    use nexus_claude::agent::{McpServerSpec, ProviderKind};
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let graph = std::sync::Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let state = mock_app_state_with_graph(graph);
+    let mut config = test_config();
+    config.jwt_secret = Some("test-secret-key-minimum-32-chars!!".into());
+    let (_bin, program) = fake_nexus_tools();
+    config.nexus_tools_path = Some(program);
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
+    // The live setting says B; the opening snapshot says A.
+    crate::chat::process_env::set_operator_path(Some("/live-B:/bin".into()));
+    let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
+        "/snap-A:/bin".into(),
+    ));
+    let claims = crate::auth::jwt::Claims::service_account("toolchain-mcp");
+    let spec = manager
+        .build_agent_spec_with_launch(
+            AgentSpecInput {
+                file_scope_lifted: false,
+                cwd: "/work/app",
+                model: "m",
+                system_prompt: "p",
+                permission_mode: None,
+                add_dirs: &[],
+                user_claims: Some(&claims),
+                session_id: "toolchain-mcp",
+                third_party: true,
+                max_tokens: None,
+                max_cost_usd: None,
+                kind: ProviderKind::Native,
+                remote_cwd: None,
+                per_session_mcp: true,
+                hooks: Some(AgentHookScope {
+                    project_slug: Some("proj".into()),
+                    task_id: None,
+                    runner: false,
+                }),
+            },
+            SessionAccess::Normal,
+            &snapshot,
+        )
+        .await
+        .expect("a spec");
+    assert_eq!(
+        spec.env.set.get("PATH").map(String::as_str),
+        Some("/snap-A:/bin"),
+        "spec env PATH"
+    );
+    let Some(McpServerSpec::Stdio { env, .. }) = spec.mcp_servers.get("nexus") else {
+        panic!("the nexus tools server must be attached");
+    };
+    assert_eq!(
+        env.get("PATH").map(String::as_str),
+        Some("/snap-A:/bin"),
+        "the nexus MCP env PATH must come from the snapshot, not the live B"
+    );
+    crate::chat::process_env::set_operator_path(None);
+}
+
+/// The BUILT-IN Claude provider resolves its CLI from the LAUNCH SNAPSHOT, not the live
+/// operator PATH: a `config` (live) PATH of B with a snapshot A makes `health()` version A
+/// (9.9.9), not B (1.0.0). Harmless shell helpers; no network, no account.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn the_builtin_claude_resolves_its_cli_from_the_launch_snapshot() {
+    use crate::chat::agent_runtime::{BuiltinProviders, ProviderSource};
+    use crate::chat::process_env::LaunchSnapshot;
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let a_cli = a.path().join("claude");
+    let b_cli = b.path().join("claude");
+    std::fs::write(&a_cli, b"#!/bin/sh\necho '9.9.9 (Claude Code)'\n").unwrap();
+    std::fs::write(&b_cli, b"#!/bin/sh\necho '1.0.0 (Claude Code)'\n").unwrap();
+    for p in [&a_cli, &b_cli] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The LIVE operator PATH says B; the opening snapshot says A.
+    crate::chat::process_env::set_operator_path(Some(b.path().to_string_lossy().into_owned()));
+    let snapshot =
+        LaunchSnapshot::from_process_path(Some(a.path().to_string_lossy().into_owned()));
+    let builtin = BuiltinProviders::new(None);
+    let provider = builtin
+        .get_with("claude-code", &snapshot)
+        .expect("a builtin provider");
+    let health = provider.health().await;
+    assert_eq!(
+        health.version.as_deref(),
+        Some("9.9.9"),
+        "the builtin must version A (9.9.9), not the live B (1.0.0)"
+    );
+    crate::chat::process_env::set_operator_path(None);
+}
+
+/// Execute a REAL fake CLI selected from snapshot A while the live PATH and the
+/// builtin's initial cache say B at the SAME generation. Health's shell uses only builtins
+/// with private HOME/XDG; the real fake process additionally starts with an empty env.
+/// No phase invokes an installed provider CLI or reads a developer account.
+#[cfg(unix)]
+#[allow(clippy::await_holding_lock)]
+async fn assert_builtin_health_and_open_use_the_snapshot(configured: Option<String>) {
+    use crate::chat::agent_runtime::{BuiltinProviders, ProviderSource};
+    use crate::chat::process_env::LaunchSnapshot;
+    use futures::StreamExt as _;
+    use nexus_claude::agent::{AgentEvent, SessionSpec, StopReason, TurnInput};
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct RestorePath(Option<String>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            crate::chat::process_env::set_operator_path(self.0.take());
+        }
+    }
+    let _restore = RestorePath(crate::chat::process_env::operator_path());
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("A");
+    let b = dir.path().join("B");
+    let fake = crate::chat::agent_e2e_tests::fake_bin("fake_claude");
+    let fake = std::path::absolute(fake).unwrap();
+    let quote =
+        |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    for (root, version, answer) in [(&a, "9.9.9", "snapshot A"), (&b, "8.8.8", "live B")] {
+        for name in ["home", "xdg-config", "xdg-data", "xdg-cache", "tmp"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let transcript = root.join("transcript.jsonl");
+        let lines = [
+            serde_json::json!({"op":"await_stdin", "contains":"\"type\":\"user\"", "timeout_ms":5000}),
+            serde_json::json!({"op":"emit_json", "json":{"type":"system", "subtype":"init", "session_id":"path-fake", "model":"fake", "tools":[], "permissionMode":"default", "apiKeySource":"none"}}),
+            serde_json::json!({"op":"emit_json", "json":{"type":"assistant", "message":{"id":"path-msg", "type":"message", "role":"assistant", "model":"fake", "stop_reason":"end_turn", "content":[{"type":"text", "text":answer}]}}}),
+            serde_json::json!({"op":"emit_json", "json":{"type":"result", "subtype":"success", "duration_ms":1, "duration_api_ms":1, "is_error":false, "num_turns":1, "session_id":"path-fake", "total_cost_usd":0.0, "result":answer}}),
+            serde_json::json!({"op":"wait_eof", "timeout_ms":10000, "optional":true}),
+        ];
+        std::fs::write(
+            &transcript,
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let calls = quote(&root.join("calls"));
+        let wrapper = format!(
+            "#!/bin/sh\nHOME={home}; XDG_CONFIG_HOME={xdg_config}; XDG_DATA_HOME={xdg_data}; XDG_CACHE_HOME={xdg_cache}; TMPDIR={tmp}; export HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME TMPDIR\nif [ \"$1\" = --version ]; then printf 'version\\n' >> {calls}; printf '%s\\n' '{version} (Claude Code)'; exit 0; fi\nprintf 'open\\n' >> {calls}\nexec /usr/bin/env -i HOME={} XDG_CONFIG_HOME={} XDG_DATA_HOME={} XDG_CACHE_HOME={} TMPDIR={} PATH=/usr/bin:/bin FAKE_CLAUDE_TRANSCRIPT={} FAKE_CLAUDE_MAX_RUNTIME_MS=10000 {} \"$@\"\n",
+            quote(&root.join("home")), quote(&root.join("xdg-config")), quote(&root.join("xdg-data")), quote(&root.join("xdg-cache")), quote(&root.join("tmp")), quote(&transcript), quote(&fake),
+            home = quote(&root.join("home")), xdg_config = quote(&root.join("xdg-config")), xdg_data = quote(&root.join("xdg-data")), xdg_cache = quote(&root.join("xdg-cache")), tmp = quote(&root.join("tmp")),
+        );
+        let cli = root.join("claude");
+        std::fs::write(&cli, wrapper).unwrap();
+        std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    crate::chat::process_env::set_operator_path(Some(b.display().to_string()));
+    let snapshot = LaunchSnapshot::from_process_path(Some(a.display().to_string()));
+    let current = LaunchSnapshot::capture();
+    assert_eq!(
+        snapshot.generation, current.generation,
+        "same-generation witness"
+    );
+    assert_ne!(snapshot.process_path, current.process_path);
+    let builtin = BuiltinProviders::new(configured);
+    let provider = builtin.get_with("claude-code", &snapshot).expect("builtin");
+    let health = tokio::time::timeout(Duration::from_secs(5), provider.health())
+        .await
+        .expect("bounded fake health");
+    assert_eq!(
+        health.version.as_deref(),
+        Some("9.9.9"),
+        "health must select snapshot A"
+    );
+    let mut spec = SessionSpec::new(dir.path());
+    for (name, value) in [
+        ("PATH", a.clone()),
+        ("HOME", a.join("home")),
+        ("XDG_CONFIG_HOME", a.join("xdg-config")),
+        ("XDG_DATA_HOME", a.join("xdg-data")),
+        ("XDG_CACHE_HOME", a.join("xdg-cache")),
+        ("TMPDIR", a.join("tmp")),
+    ] {
+        spec.env
+            .set
+            .insert(name.to_string(), value.display().to_string());
+    }
+    let session = tokio::time::timeout(Duration::from_secs(10), provider.open(spec))
+        .await
+        .expect("bounded fake open")
+        .expect("fake CLI opens");
+    let mut events = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_turn(TurnInput::text("PATH witness")),
+    )
+    .await
+    .expect("bounded fake send")
+    .expect("fake turn accepted");
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut answer = String::new();
+        let mut error = false;
+        while let Some(event) = events.next().await {
+            match event {
+                AgentEvent::Text { text, .. } => answer.push_str(&text),
+                AgentEvent::Error { .. } => error = true,
+                AgentEvent::Done {
+                    stop_reason,
+                    is_error,
+                    ..
+                } => return (answer, Some(stop_reason), error || is_error),
+                _ => {}
+            }
+        }
+        (answer, None, error)
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), session.close())
+        .await
+        .expect("bounded fake close")
+        .expect("fake closes");
+    let (answer, reason, error) = result.expect("bounded fake result");
+    assert_eq!(answer, "snapshot A", "the actual CLI turn must come from A");
+    assert_eq!(reason, Some(StopReason::Completed));
+    assert!(!error, "Closed/Error is not a successful fake turn");
+    assert!(std::fs::read_to_string(a.join("calls"))
+        .unwrap()
+        .lines()
+        .any(|line| line == "open"));
+    assert!(
+        !std::fs::read_to_string(b.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == "open"),
+        "live B must never be opened"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn builtin_health_and_a_real_fake_open_agree_on_the_same_generation_snapshot() {
+    assert_builtin_health_and_open_use_the_snapshot(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_configured_bare_cli_uses_the_snapshot_for_health_and_a_real_fake_open() {
+    assert_builtin_health_and_open_use_the_snapshot(Some("claude".into())).await;
+}
+
 #[test]
 fn a_session_without_per_session_mcp_reports_the_missing_po_tools() {
     let mut caps = nexus_claude::agent::Capabilities::none();
@@ -3357,12 +4242,95 @@ async fn test_resolve_add_dirs_explicit() {
     let state = mock_app_state();
     let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
 
-    let dirs = vec!["/path/a".to_string(), "/path/b".to_string()];
+    // HOST-ROOTS: the kept directories are the EFFECTIVE ones. A directory that is not
+    // there is refused by name (an explicit root the caller asked for is never silently
+    // dropped, and never read lexically).
+    let tree = tempfile::tempdir().unwrap();
+    let a = tree.path().join("a");
+    let b = tree.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let dirs = vec![
+        a.to_string_lossy().into_owned(),
+        b.to_string_lossy().into_owned(),
+    ];
     let result = manager
         .resolve_add_dirs("/tmp", Some(&dirs), None, None)
-        .await;
+        .await
+        .expect("both directories exist");
 
-    assert_eq!(result, vec!["/path/a", "/path/b"]);
+    assert_eq!(
+        result.dirs,
+        vec![
+            a.canonicalize().unwrap().to_string_lossy().into_owned(),
+            b.canonicalize().unwrap().to_string_lossy().into_owned()
+        ]
+    );
+    assert!(result.dropped.is_empty());
+
+    let missing = vec!["/definitely/not/there".to_string()];
+    let error = manager
+        .resolve_add_dirs("/tmp", Some(&missing), None, None)
+        .await
+        .expect_err("a directory that is not there cannot be a root");
+    let rejection = error
+        .downcast_ref::<crate::chat::envelope::RootRejection>()
+        .expect("named, not a bare string");
+    assert!(rejection.user_message().contains("/definitely/not/there"));
+}
+
+/// THE BACKEND CASE (audit `401bf564`, HOST-ROOTS): the project root this very installation
+/// registers is a symlink. The session must be handed the real tree — a harness's sandbox
+/// that names the alias does not describe the paths its tools write — and the person must be
+/// told which directory that is.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_resolve_add_dirs_resolves_a_symlinked_project_root() {
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+    let tree = tempfile::tempdir().unwrap();
+    let real = tree.path().join("real-tree");
+    std::fs::create_dir_all(&real).unwrap();
+    let alias = tree.path().join("backend");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let dirs = vec![alias.to_string_lossy().into_owned()];
+    let result = manager
+        .resolve_add_dirs("/tmp", Some(&dirs), None, None)
+        .await
+        .expect("an alias that resolves is kept");
+
+    assert_eq!(
+        result.dirs,
+        vec![real.canonicalize().unwrap().to_string_lossy().into_owned()],
+        "the harness is given the tree the alias names"
+    );
+    assert_eq!(result.renamed.len(), 1, "and the person is told");
+    assert!(result.notices()[0].contains(&result.dirs[0]));
+}
+
+/// A DANGLING alias on an explicit root: nothing to represent, and nothing may be granted
+/// the day the target appears.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_resolve_add_dirs_refuses_a_dangling_explicit_root() {
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
+    let tree = tempfile::tempdir().unwrap();
+    let dangling = tree.path().join("later");
+    std::os::unix::fs::symlink(tree.path().join("not-yet"), &dangling).unwrap();
+
+    let dirs = vec![dangling.to_string_lossy().into_owned()];
+    let error = manager
+        .resolve_add_dirs("/tmp", Some(&dirs), None, None)
+        .await
+        .expect_err("a dangling alias grants nothing");
+    assert!(
+        error
+            .downcast_ref::<crate::chat::envelope::RootRejection>()
+            .is_some(),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -3370,42 +4338,53 @@ async fn test_resolve_add_dirs_empty() {
     let state = mock_app_state();
     let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
 
-    let result = manager.resolve_add_dirs("/tmp", None, None, None).await;
-    assert!(result.is_empty());
+    let result = manager
+        .resolve_add_dirs("/tmp", None, None, None)
+        .await
+        .unwrap();
+    assert!(result.dirs.is_empty());
+    assert!(result.notices().is_empty());
 }
 
 #[tokio::test]
 async fn test_resolve_add_dirs_workspace() {
     let state = mock_app_state();
 
-    // Create a workspace and projects
+    // Create a workspace and projects. HOST-ROOTS: a workspace member whose directory is
+    // not on this machine (measured on the obrain workspace) is LEFT OUT and said, never a
+    // silent grant and never an opening failure; the cwd itself is never duplicated.
+    let tree = tempfile::tempdir().unwrap();
+    let dir_a = tree.path().join("proj-a");
+    let dir_b = tree.path().join("proj-b");
+    let dir_cwd = tree.path().join("proj-cwd");
+    for dir in [&dir_a, &dir_b, &dir_cwd] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
     let ws = crate::test_helpers::test_workspace();
     state.neo4j.create_workspace(&ws).await.unwrap();
 
-    let mut p1 = crate::test_helpers::test_project();
-    p1.root_path = "/home/user/proj-a".to_string();
-    state.neo4j.create_project(&p1).await.unwrap();
+    for (path, project) in [
+        (dir_a.as_path(), crate::test_helpers::test_project()),
+        (dir_b.as_path(), crate::test_helpers::test_project()),
+        (dir_cwd.as_path(), crate::test_helpers::test_project()),
+    ] {
+        let mut project = project;
+        project.root_path = path.to_string_lossy().into_owned();
+        state.neo4j.create_project(&project).await.unwrap();
+        state
+            .neo4j
+            .add_project_to_workspace(ws.id, project.id)
+            .await
+            .unwrap();
+    }
+    // A member of another machine: it contributes no directory, and says why.
+    let mut remote = crate::test_helpers::test_project();
+    remote.root_path = "/home/triviere/obrain-llm-trainer".to_string();
+    state.neo4j.create_project(&remote).await.unwrap();
     state
         .neo4j
-        .add_project_to_workspace(ws.id, p1.id)
-        .await
-        .unwrap();
-
-    let mut p2 = crate::test_helpers::test_project();
-    p2.root_path = "/home/user/proj-b".to_string();
-    state.neo4j.create_project(&p2).await.unwrap();
-    state
-        .neo4j
-        .add_project_to_workspace(ws.id, p2.id)
-        .await
-        .unwrap();
-
-    let mut p3 = crate::test_helpers::test_project();
-    p3.root_path = "/home/user/proj-cwd".to_string();
-    state.neo4j.create_project(&p3).await.unwrap();
-    state
-        .neo4j
-        .add_project_to_workspace(ws.id, p3.id)
+        .add_project_to_workspace(ws.id, remote.id)
         .await
         .unwrap();
 
@@ -3413,13 +4392,213 @@ async fn test_resolve_add_dirs_workspace() {
 
     // cwd matches p3, so only p1 and p2 should be returned
     let result = manager
-        .resolve_add_dirs("/home/user/proj-cwd", None, Some(&ws.slug), None)
-        .await;
+        .resolve_add_dirs(&dir_cwd.to_string_lossy(), None, Some(&ws.slug), None)
+        .await
+        .unwrap();
 
-    assert_eq!(result.len(), 2);
-    assert!(result.contains(&"/home/user/proj-a".to_string()));
-    assert!(result.contains(&"/home/user/proj-b".to_string()));
-    assert!(!result.contains(&"/home/user/proj-cwd".to_string()));
+    assert_eq!(result.dirs.len(), 2);
+    assert!(result
+        .dirs
+        .contains(&dir_a.canonicalize().unwrap().to_string_lossy().into_owned()));
+    assert!(result
+        .dirs
+        .contains(&dir_b.canonicalize().unwrap().to_string_lossy().into_owned()));
+    assert!(
+        !result.dirs.contains(
+            &dir_cwd
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "the working directory is not an extra directory"
+    );
+    assert_eq!(result.dropped.len(), 1, "the member of another machine");
+    assert!(result
+        .notices()
+        .iter()
+        .any(|n| n.contains("obrain-llm-trainer")));
+}
+
+/// The actual opening response must use the value-free rejection, not Display's
+/// diagnostic (which contains the denied effective target). No host secret is read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workspace_denied_root_notice_does_not_disclose_its_target() {
+    let (manager, graph, fake) = agent_manager();
+    let tree = tempfile::tempdir().unwrap();
+    let cwd = tree.path().join("work");
+    let denied = tree.path().join(".env");
+    let alias = tree.path().join("workspace-member");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&denied).unwrap();
+    std::os::unix::fs::symlink(&denied, &alias).unwrap();
+    // The configured file's neighbouring .env is denied by the existing host policy.
+    let config = tree.path().join("config.yaml");
+    std::fs::write(&config, "# synthetic config marker\n").unwrap();
+    let manager = manager.with_config_yaml_path(config);
+    let workspace = crate::test_helpers::test_workspace();
+    graph.create_workspace(&workspace).await.unwrap();
+    let mut project = test_project();
+    project.root_path = alias.to_string_lossy().into_owned();
+    graph.create_project(&project).await.unwrap();
+    graph
+        .add_project_to_workspace(workspace.id, project.id)
+        .await
+        .unwrap();
+
+    let mut request = agent_request("open the workspace");
+    request.cwd = cwd.to_string_lossy().into_owned();
+    request.workspace_slug = Some(workspace.slug);
+    let response = manager
+        .create_session(&request)
+        .await
+        .expect("a derived denial does not refuse the opening");
+    let declared = alias.to_string_lossy().into_owned();
+    let effective = denied
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        response
+            .notices
+            .iter()
+            .any(|notice| notice.contains(&declared)),
+        "the omitted member is named"
+    );
+    assert!(
+        response
+            .notices
+            .iter()
+            .all(|notice| !notice.contains(&effective)),
+        "the denied target stays out of the opening response: {:?}",
+        response.notices
+    );
+    let node = graph
+        .get_chat_session(Uuid::parse_str(&response.session_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(node.add_dirs.unwrap_or_default().is_empty());
+    assert!(fake
+        .state
+        .opened_specs
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .extra_dirs
+        .is_empty());
+    manager.close_session(&response.session_id).await.unwrap();
+}
+
+/// Read the real opening's notices, stored grant and provider spec. A project that joined
+/// the parent's workspace later cannot survive the clamp merely as a claimed grant.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_spawned_opening_announces_only_aliases_kept_after_the_parent_clamp() {
+    let (manager, graph, fake) = agent_manager();
+    let tree = tempfile::tempdir().unwrap();
+    let parent_root = tree.path().join("parent");
+    let kept = parent_root.join("kept-tree");
+    let removed = tree.path().join("outside-tree");
+    let kept_alias = tree.path().join("kept-alias");
+    let removed_alias = tree.path().join("removed-alias");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::create_dir_all(&removed).unwrap();
+    std::os::unix::fs::symlink(&kept, &kept_alias).unwrap();
+    std::os::unix::fs::symlink(&removed, &removed_alias).unwrap();
+    let workspace = crate::test_helpers::test_workspace();
+    graph.create_workspace(&workspace).await.unwrap();
+    let mut parent = test_chat_session(None);
+    parent.cwd = parent_root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    parent.workspace_slug = Some(workspace.slug.clone());
+    parent.permission_mode = Some("acceptEdits".into());
+    parent.owner = Some("roots-fixture-person".into());
+    graph.create_chat_session(&parent).await.unwrap();
+    // Both members are offered after the parent's empty extra-directory grant was frozen.
+    for (name, alias) in [("kept", &kept_alias), ("removed", &removed_alias)] {
+        let mut project = crate::test_helpers::test_project_named(name);
+        project.root_path = alias.to_string_lossy().into_owned();
+        graph.create_project(&project).await.unwrap();
+        graph
+            .add_project_to_workspace(workspace.id, project.id)
+            .await
+            .unwrap();
+    }
+    let offered = manager
+        .resolve_add_dirs(&parent.cwd, None, Some(&workspace.slug), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        offered.renamed.len(),
+        2,
+        "both aliases reach resolution before the clamp"
+    );
+
+    let mut request = agent_request("open a child");
+    request.cwd = parent.cwd.clone();
+    request.spawned_by = Some(crate::chat::envelope::conversation_spawned_by(parent.id));
+    // The MCP/Agent callers apply this envelope before the common manager opening.
+    crate::chat::envelope::resolve_envelope(
+        graph.as_ref(),
+        &manager,
+        &parent.id.to_string(),
+        None,
+        manager.max_live_children(),
+    )
+    .await
+    .unwrap()
+    .apply(&mut request, "default")
+    .unwrap();
+    let response = manager.create_session(&request).await.unwrap();
+    let effective = kept.canonicalize().unwrap();
+    let root_notices: Vec<_> = response
+        .notices
+        .iter()
+        .filter(|notice| notice.contains("directory its file tools can reach"))
+        .collect();
+    assert_eq!(
+        root_notices.len(),
+        1,
+        "only the final grant may be announced: {:?}",
+        response.notices
+    );
+    assert!(root_notices[0].contains(kept_alias.to_string_lossy().as_ref()));
+    assert!(response
+        .notices
+        .iter()
+        .all(|notice| !notice.contains(removed_alias.to_string_lossy().as_ref())));
+    let node = graph
+        .get_chat_session(Uuid::parse_str(&response.session_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        node.workspace_slug.as_deref(),
+        Some(workspace.slug.as_str()),
+        "the workspace branch is really inherited"
+    );
+    assert_eq!(
+        node.add_dirs.unwrap_or_default(),
+        vec![effective.to_string_lossy().into_owned()]
+    );
+    assert_eq!(
+        fake.state
+            .opened_specs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .extra_dirs,
+        vec![effective]
+    );
+    manager.close_session(&response.session_id).await.unwrap();
 }
 
 #[tokio::test]
@@ -3429,8 +4608,9 @@ async fn test_resolve_add_dirs_workspace_not_found() {
 
     let result = manager
         .resolve_add_dirs("/tmp", None, Some("nonexistent-ws"), None)
-        .await;
-    assert!(result.is_empty());
+        .await
+        .unwrap();
+    assert!(result.dirs.is_empty());
 }
 
 #[tokio::test]
@@ -5113,6 +6293,7 @@ fn an_error_event() -> ChatEvent {
         reason: None,
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 
@@ -7779,6 +8960,7 @@ async fn a_relayed_session_created_event_has_no_switched_from_nor_cwd() {
         conversation_id: None,
         segments: None,
         next_turn: 0,
+        message_already_shown: false,
     };
     let mut req = agent_request("hello");
     req.cwd = "/Users/someone/work/proj".into();
@@ -10316,7 +11498,13 @@ async fn forcing_claude_code_onto_the_agent_engine_says_what_is_missing() {
     assert_eq!(wire["engine"], "agent", "{wire}");
     let degraded: Vec<String> = serde_json::from_value(wire["degraded_features"].clone())
         .unwrap_or_else(|_| panic!("degraded_features missing: {wire}"));
-    for lost in ["hooks", "compaction", "images"] {
+    assert_host_hook_fallback(&wire, &degraded);
+    for lost in [
+        "compaction",
+        "images",
+        "project_orchestrator_tools",
+        "subagents",
+    ] {
         assert!(
             degraded.iter().any(|d| d == lost),
             "{lost} must be listed: {degraded:?}"
@@ -10349,6 +11537,23 @@ async fn real_agent_system_init(
     serde_json::to_value(&init).unwrap()
 }
 
+/// B14 exists around this session's turns; it does not add protocol/synchronous hooks.
+fn assert_host_hook_fallback(wire: &serde_json::Value, degraded: &[String]) {
+    assert_eq!(wire["capabilities"]["hooks"], "none", "{wire}");
+    assert_eq!(
+        degraded
+            .iter()
+            .filter(|d| d.as_str() == "hooks_fallback")
+            .count(),
+        1,
+        "one constructed host fallback must be reported: {degraded:?}"
+    );
+    assert!(
+        !degraded.iter().any(|d| d == "hooks"),
+        "the fallback replaces the blanket hooks absence: {degraded:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_agent_system_init_lists_what_the_session_capabilities_do_not_cover() {
     // A provider that declares images and a compaction signal: those two are not missing.
@@ -10362,8 +11567,8 @@ async fn the_agent_system_init_lists_what_the_session_capabilities_do_not_cover(
     assert_eq!(wire["engine"], "agent", "{wire}");
     let degraded: Vec<String> =
         serde_json::from_value(wire["degraded_features"].clone()).expect("a list");
-    // This provider runs no hooks in its loop: the graph hooks are listed...
-    assert!(degraded.iter().any(|d| d == "hooks"), "{degraded:?}");
+    // The provider runs no hooks in its loop, but the opener constructed B14.
+    assert_host_hook_fallback(&wire, &degraded);
     // ...what the engine ported is not claimed missing...
     let ported = ["enrichment", "message_queue", "auto_continue", "nats"];
     assert!(
@@ -10379,8 +11584,12 @@ async fn the_agent_system_init_lists_what_the_session_capabilities_do_not_cover(
     // A provider that declares neither: both are listed.
     let (manager, _graph, fake) = agent_manager();
     let wire = real_agent_system_init(&manager, &fake).await;
-    let degraded: Vec<String> = serde_json::from_value(wire["degraded_features"].clone()).unwrap();
-    assert!(degraded.iter().any(|d| d == "images") && degraded.iter().any(|d| d == "compaction"));
+    let degraded: Vec<String> =
+        serde_json::from_value(wire["degraded_features"].clone()).unwrap();
+    assert_host_hook_fallback(&wire, &degraded);
+    assert!(
+        degraded.iter().any(|d| d == "images") && degraded.iter().any(|d| d == "compaction")
+    );
 }
 
 /// M2, gaps D2 and D3 of M0: what the provider's KIND tells beyond its capabilities
@@ -10632,7 +11841,7 @@ async fn the_fallback_picks_the_next_pool_provider_and_none_when_it_is_alone() {
     session.routing_pool = Some(serde_json::to_string(&pool).unwrap());
     graph.create_chat_session(&session).await.unwrap();
     let pick = manager
-        .next_fallback_pick(&session.id.to_string(), "a")
+        .next_fallback_pick(&session.id.to_string(), "a", None)
         .await
         .expect("a fallback among the pool");
     assert_eq!(pick.provider_id, "b");
@@ -10650,7 +11859,7 @@ async fn the_fallback_picks_the_next_pool_provider_and_none_when_it_is_alone() {
     );
     graph.create_chat_session(&alone).await.unwrap();
     assert!(manager
-        .next_fallback_pick(&alone.id.to_string(), "a")
+        .next_fallback_pick(&alone.id.to_string(), "a", None)
         .await
         .is_none());
 }
@@ -10791,11 +12000,17 @@ async fn the_fallback_after_a_failure_skips_an_instance_whose_quota_is_used_up()
     let sid = session.id.to_string();
 
     quota.mark_rate_limited("b", Some(quota.now_ms() + 3_600_000), None);
-    let pick = manager.next_fallback_pick(&sid, "a").await.expect("c");
+    let pick = manager
+        .next_fallback_pick(&sid, "a", None)
+        .await
+        .expect("c");
     assert_eq!(pick.provider_id, "c", "b refuses for an hour");
 
     clock.advance(std::time::Duration::from_secs(3_601));
-    let pick = manager.next_fallback_pick(&sid, "a").await.expect("b");
+    let pick = manager
+        .next_fallback_pick(&sid, "a", None)
+        .await
+        .expect("b");
     assert_eq!(
         pick.provider_id, "b",
         "back at its reset, nobody did anything"
@@ -10820,10 +12035,133 @@ fn the_manager_shares_the_gate_it_was_given() {
     );
 }
 
-/// The failed provider is abandoned (marked out of credit) even when the pool
-/// holds no other provider: the fallback then returns `false`, never loops.
+/// An outage is never recorded as an exhausted account: whether or not the switch found a
+/// target, the provider is not held out of credit.
 #[tokio::test]
-async fn a_failed_provider_is_abandoned_even_when_no_fallback_is_eligible() {
+async fn an_outage_switch_never_holds_the_provider_out_of_credit() {
+    use crate::chat::provider::cognitive::decider::CognitiveRouting;
+    use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+    let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+        .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+    let mut session = test_chat_session(None);
+    session.provider_id = Some("a".into());
+    session.routing_pool = Some(
+        serde_json::to_string(&vec![
+            crate::chat::types::RoutingPoolEntry {
+                provider: "a".into(),
+                model: "m1".into(),
+            },
+            crate::chat::types::RoutingPoolEntry {
+                provider: "b".into(),
+                model: "m2".into(),
+            },
+        ])
+        .unwrap(),
+    );
+    graph.create_chat_session(&session).await.unwrap();
+    let sid = session.id.to_string();
+    // The target exists, so the switch has somewhere to go (the assertion below must not be vacuous).
+    let target = manager.next_fallback_pick(&sid, "a", None).await;
+    assert_eq!(
+        target.map(|pick| (pick.provider_id, pick.model)),
+        Some(("b".to_string(), "m2".to_string())),
+        "the outage falls back to the other provider"
+    );
+    let _ = manager.switch_away_from_outage(&sid, "a", "go").await;
+    let routing = manager.cognitive_routing.as_ref().unwrap();
+    assert!(
+        !routing.out_of_credit("a"),
+        "an outage is not an exhausted account"
+    );
+}
+
+/// A `primary` conversation is never substituted, even when a pool is stored on it: the
+/// guard comes before the pool, so no pool moves a strict conversation. The same pool on a
+/// mixed conversation does offer a fallback (the control).
+#[tokio::test]
+async fn a_primary_conversation_is_never_moved_even_with_a_pool() {
+    use crate::chat::provider::cognitive::decider::CognitiveRouting;
+    use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+    let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+        .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+    let pool = serde_json::to_string(&vec![
+        crate::chat::types::RoutingPoolEntry {
+            provider: "a".into(),
+            model: "m1".into(),
+        },
+        crate::chat::types::RoutingPoolEntry {
+            provider: "b".into(),
+            model: "m2".into(),
+        },
+    ])
+    .unwrap();
+    let mut strict = test_chat_session(None);
+    strict.provider_id = Some("a".into());
+    strict.routing_mode = Some("primary".into());
+    strict.routing_pool = Some(pool.clone());
+    graph.create_chat_session(&strict).await.unwrap();
+    assert!(
+        manager
+            .next_fallback_pick(&strict.id.to_string(), "a", None)
+            .await
+            .is_none(),
+        "a strict conversation is never substituted, whatever pool it carries"
+    );
+
+    // A pooled conversation stored `routed_by: request` named its pilot, not an
+    // imposed provider: it still falls back.
+    let mut mixed = test_chat_session(None);
+    mixed.provider_id = Some("a".into());
+    mixed.routed_by = Some("request".into());
+    mixed.routing_mode = Some("mixed".into());
+    mixed.routing_pool = Some(pool);
+    graph.create_chat_session(&mixed).await.unwrap();
+    assert_eq!(
+        manager
+            .next_fallback_pick(&mixed.id.to_string(), "a", None)
+            .await
+            .map(|pick| pick.provider_id),
+        Some("b".to_string()),
+        "the control: a mixed conversation with the same pool does fall back"
+    );
+}
+
+/// Any terminal failure other than a 402 holds the WHOLE provider, as before the
+/// per-model change: later decisions do not pick the failed provider again.
+#[tokio::test]
+async fn a_non_402_terminal_failure_still_holds_the_whole_provider() {
+    use crate::chat::provider::cognitive::decider::CognitiveRouting;
+    use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
+    let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+    let dyn_graph: Arc<dyn GraphStore> = graph.clone();
+    let state = mock_app_state();
+    let manager = ChatManager::new_without_memory(dyn_graph, state.meili, test_config())
+        .with_cognitive_routing(CognitiveRouting::new(Arc::new(InMemoryRoutingStore::new())));
+    let mut session = test_chat_session(None);
+    session.provider_id = Some("a".into());
+    graph.create_chat_session(&session).await.unwrap();
+
+    let moved = manager
+        .fallback_provider_after_failure(&session.id.to_string(), "a", false, "go")
+        .await;
+    assert!(!moved, "no other provider to fall back to");
+    let routing = manager.cognitive_routing.as_ref().unwrap();
+    assert!(
+        routing.out_of_credit("a"),
+        "a non-402 failure keeps holding the whole provider"
+    );
+}
+
+/// A 402 holds the REFUSED MODEL of the failed provider, not the provider: its siblings stay
+/// eligible. With no other target the fallback returns `false` and never loops.
+#[tokio::test]
+async fn a_402_holds_the_refused_model_and_never_the_whole_provider() {
     use crate::chat::provider::cognitive::decider::CognitiveRouting;
     use crate::chat::provider::cognitive::store::InMemoryRoutingStore;
     let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
@@ -10837,13 +12175,17 @@ async fn a_failed_provider_is_abandoned_even_when_no_fallback_is_eligible() {
     graph.create_chat_session(&session).await.unwrap();
 
     let moved = manager
-        .fallback_provider_after_failure(&session.id.to_string(), "a", "go")
+        .fallback_provider_after_failure(&session.id.to_string(), "a", true, "go")
         .await;
     assert!(!moved, "no other provider to fall back to");
     let routing = manager.cognitive_routing.as_ref().unwrap();
     assert!(
-        routing.out_of_credit("a"),
-        "the failed provider is abandoned (out of credit)"
+        routing.model_held("a", &session.model),
+        "the refused model is held out of credit"
+    );
+    assert!(
+        !routing.out_of_credit("a"),
+        "the provider as a whole keeps serving its other models"
     );
     assert_eq!(
         graph.chat_sessions.read().await.len(),
@@ -12451,6 +13793,7 @@ fn test_streaming_events_filter_includes_structured_events() {
             reason: None,
             index: None,
             request_id: None,
+            image_diagnostic: None,
         },
         ChatEvent::Result {
             session_id: "cli-123".into(),
@@ -15607,7 +16950,12 @@ async fn test_build_options_without_path_no_injection() {
 // ================================================================
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_runtime_env_config_update_methods() {
+    // Mutates the process-wide operator PATH: serialise with every other mutator.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let state = mock_app_state();
     let config = test_config();
     let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
@@ -15649,7 +16997,12 @@ async fn test_runtime_env_config_update_methods() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn test_runtime_env_config_affects_build_options() {
+    // Mutates the process-wide operator PATH: serialise with every other mutator.
+    let _operator_path_guard = crate::chat::process_env::OPERATOR_PATH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let state = mock_app_state();
     let config = test_config();
     let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);

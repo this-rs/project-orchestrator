@@ -168,6 +168,7 @@ impl EventMapper {
                 policy_mode: policy_mode.map(|m| neutral_name(m).to_string()),
                 engine: None,
                 degraded_features: None,
+                host_context_diagnostics: Vec::new(),
             }],
             // In a turn the echo of the user's own message is not an event
             // (the backend already emitted `user_message`).
@@ -407,6 +408,7 @@ impl EventMapper {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 }]
             }
             // A turn its time limit or a session budget stopped: said as such, with the
@@ -421,6 +423,7 @@ impl EventMapper {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 }]
             }
             // A compaction that failed (nexus native harness, #105) no longer ends the turn:
@@ -435,6 +438,7 @@ impl EventMapper {
                     reason: None,
                     index: None,
                     request_id: None,
+                    image_diagnostic: None,
                 }]
             }
             // An advisory the person may have to act on (`credentials_locked` and
@@ -623,8 +627,44 @@ pub(crate) fn notice_message(kind: &str, data: &Value) -> String {
             }
         }
         "model_recovered" => "The model answers again.".to_string(),
+        "hooks_not_supported" => hooks_notice_message(data),
         _ => format!("The provider reported: {}.", kind.replace('_', " ")),
     }
+}
+
+/// The sentence a `hooks_not_supported` notice becomes: the points the engine serves and the
+/// ones it does not, read from the payload — never a blanket "hooks not supported" that would
+/// hide the served lifecycle points. An old payload (no `points`, the pre-parity shape) keeps
+/// the honest blanket: the engine ran none of the host's hooks.
+fn hooks_notice_message(data: &Value) -> String {
+    let honoured: Vec<String> = data
+        .get("honored")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut points: Vec<String> = data
+        .get("points")
+        .and_then(Value::as_object)
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    if points.is_empty() {
+        return "This engine runs none of the host's hooks.".to_string();
+    }
+    points.sort();
+    let served = if honoured.is_empty() {
+        "no hook".to_string()
+    } else {
+        honoured.join(", ")
+    };
+    format!(
+        "The engine serves {served}; it does not serve {}.",
+        points.join(", ")
+    )
 }
 
 /// The text shown for a compaction that failed: what could not be done, and what happened
@@ -701,6 +741,7 @@ fn error_event(error: &ProviderError) -> ChatEvent {
         reason: None,
         index: None,
         request_id: None,
+        image_diagnostic: None,
     }
 }
 
@@ -2151,6 +2192,7 @@ mod tests {
             policy_mode,
             engine,
             degraded_features,
+            host_context_diagnostics,
         }] = init.as_slice()
         else {
             panic!("SessionStarted maps to one system_init: {init:?}");
@@ -2167,6 +2209,7 @@ mod tests {
         assert!(policy_mode.is_none());
         assert!(engine.is_none());
         assert!(degraded_features.is_none());
+        assert!(host_context_diagnostics.is_empty());
 
         let changed = AgentEvent::ModelChanged {
             model: "example-model-large".into(),
@@ -2202,6 +2245,39 @@ mod tests {
         assert!(
             crate::refs::cite::cited_refs(text).is_empty(),
             "a tool result is data, never a citation of the agent: {text:?}"
+        );
+    }
+
+    /// A `hooks_not_supported` notice names, point by point, what the engine serves and
+    /// what it does not: the three served lifecycle points are said, the five loop/stop
+    /// points are said (sorted, so the sentence is stable whatever the map's order).
+    #[test]
+    fn a_hooks_notice_names_the_served_points_and_the_limits() {
+        let data = json!({
+            "provider": "acp",
+            "honored": ["session_start", "user_prompt_submit", "notification"],
+            "points": {
+                "before_tool": "announcement_only",
+                "after_tool": "no_mid_turn_injection",
+                "before_compaction": "not_carried",
+                "before_stop": "not_carried",
+                "before_subagent_stop": "not_carried"
+            }
+        });
+        assert_eq!(
+            notice_message("hooks_not_supported", &data),
+            "The engine serves session_start, user_prompt_submit, notification; it does not \
+             serve after_tool, before_compaction, before_stop, before_subagent_stop, before_tool."
+        );
+    }
+
+    /// The pre-parity payload carried no `points`: the blanket stays, honest — the engine
+    /// ran none of the host's hooks.
+    #[test]
+    fn an_old_hooks_notice_keeps_the_honest_blanket() {
+        assert_eq!(
+            notice_message("hooks_not_supported", &json!({ "provider": "codex" })),
+            "This engine runs none of the host's hooks."
         );
     }
 }

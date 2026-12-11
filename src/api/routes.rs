@@ -2290,6 +2290,11 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/chat/sessions/{id}/interrupt",
             post(chat_handlers::interrupt_session),
         )
+        // AUTO-SUB: a sub-agent of the CALLER's own session (the parent is the session its
+        // token is bound to, never an id from the body), launched in the background and
+        // routed by the conversation's Auto routing: the substitute of a Claude Code
+        // parent's `Task` when PO took it over (`chat::subagent_takeover`).
+        .route("/api/chat/subagents", post(chat_handlers::run_subagent))
         // How THIS conversation is routed (the chat menu: Auto or the models ticked),
         // stored on the session, never in the settings. Human only.
         .route(
@@ -2525,6 +2530,10 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/chat/routing/report",
             get(routing_handlers::get_report),
+        )
+        .route(
+            "/api/chat/effective-capabilities/preview",
+            post(routing_handlers::preview_effective_capabilities),
         )
         .route(
             "/api/projects/{slug}/routing",
@@ -3180,6 +3189,37 @@ mod tests {
             interrupt, sibling,
             "/interrupt must be mounted, like its sibling /cancel-tools (got {interrupt:?}, sibling {sibling:?})"
         );
+    }
+
+    /// `POST /api/chat/subagents` (AUTO-SUB) is mounted behind auth, and its own handler
+    /// answers: a person's token is refused (403, the handler's word), where an absent
+    /// sibling path answers 404.
+    #[tokio::test]
+    async fn test_chat_run_subagent_route_is_mounted() {
+        let app = test_app_no_frontend().await;
+        let token = crate::test_helpers::test_bearer_token();
+        let answer_of = |app: Router, path: &'static str, token: String| async move {
+            let res = app
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .header("authorization", token)
+                        .body(Body::from(r#"{"prompt":"x"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).to_string())
+        };
+        let (status, body) = answer_of(app.clone(), "/api/chat/subagents", token.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("run_subagent"), "{body}");
+        let (absent, _) = answer_of(app, "/api/chat/no-such-subagents", token).await;
+        assert_ne!(absent, StatusCode::FORBIDDEN);
     }
 
     /// Build a test router with serve_frontend disabled

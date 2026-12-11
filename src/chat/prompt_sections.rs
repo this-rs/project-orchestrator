@@ -1533,6 +1533,32 @@ pub fn child_section(frame: &ChildFrame) -> String {
     }
 }
 
+/// The section a Claude Code conversation gets when PO took its sub-agent tool over
+/// (AUTO-SUB, [`super::subagent_takeover`]), and never otherwise: the built-in `Task`/`Agent`
+/// is refused, and the substitute is an MCP tool deferred behind ToolSearch — without its
+/// exact name the model first tries the refused built-in (measured, CLI 2.1.337).
+pub fn subagent_takeover_section() -> String {
+    let tool = super::subagent_takeover::substitute_tool_name();
+    let action = super::subagent_takeover::SUBSTITUTE_ACTION;
+    format!(
+        "## Sub-agents in this conversation\n\n\
+         Project Orchestrator routes this conversation's sub-agents: the built-in `Task` / \
+         `Agent` tool is disabled here — do not call it. Codex native collaboration tools \
+         are disabled too when Codex is the pilot. To hand work to a sub-agent, call \
+         `{tool}` with `action: \"{action}\"`, `prompt` (everything the sub-agent needs: it \
+         sees nothing else), and optionally `description` (3-5 words) and `subagent_type`. If \
+         its schema is not loaded yet, load exactly that tool (ToolSearch `select:{tool}`), \
+         then call it.\n\
+         - The sub-agent may run on another provider and model, chosen by the routing; the \
+         call returns at once with `child_session_id`, `provider`, `model` and `status: \
+         \"launched\"`.\n\
+         - It runs in the background: its final report arrives later in this conversation as \
+         a `<task-notification>` message. Do not poll for it; carry on, or end your turn.\n\
+         - Independent pieces of work can be launched one after the other, then their \
+         reports read as they come."
+    )
+}
+
 // ============================================================================
 // 3D scenes — the ```iso-scene block the chat interface draws
 // ============================================================================

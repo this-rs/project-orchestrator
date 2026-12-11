@@ -23,13 +23,38 @@
 //!
 //! The ledger is the same type on both doors: provider-neutral, reset on the
 //! compaction signal whichever door brings it.
+//!
+//! ## Codex and ACP: the loop has no door, the lifecycle points do
+//!
+//! Neither protocol carries a hook **inside the tool/compaction loop**. The `codex`
+//! app-server only **announces** a call (`item/started`, answered by nothing) and
+//! closes it with `item/completed`; ACP announces it with `session/update: tool_call`
+//! and closes it with `tool_call_update`. Their one pre-execution gate is a
+//! **permission** (`item/…/requestApproval`, `session/request_permission`): a subset
+//! of the tools, allow/deny, decided by the session's policy — not this hook table.
+//! An event emitted once the call started never controls what happens before it.
+//!
+//! The **lifecycle** points are another story: the adapters compose `turn/start`,
+//! `session/prompt` and the permission ask themselves, so they serve
+//! `session_start` (context opens the first turn), `user_prompt_submit` (asked before
+//! the request; a block sends **no** turn and closes with `done { num_turns: 0 }`)
+//! and `notification` (once per permission ask). `Capabilities::hook_points` says so,
+//! point by point. This module therefore no longer treats the provider kind as
+//! all-or-nothing: the table is handed to any **local** session
+//! ([`provider_takes_hooks`]) and the provider announces what it ignores
+//! (`hooks_not_supported`), while [`HookPlan`] keeps the loop's door on the capability
+//! (`hooks == in_protocol`). Codex and ACP are therefore `Host` for the loop — which is
+//! exactly what [`HookFallback`] plays: per-turn skill context, advice carried to the
+//! next turn, ledger reset on the compaction signal. Nothing is doubled, and the
+//! lifecycle points come from the same table. Matrix and evidence:
+//! `nexus/docs/hooks-parity.md`.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use nexus_claude::agent::{Capabilities, HookSupport, ProviderKind};
+use nexus_claude::agent::{Capabilities, HookSupport};
 use serde_json::Value;
 
 use crate::chat::hook_ledger::{HookLedger, HookPoint};
@@ -52,19 +77,26 @@ pub(crate) struct HookPlan {
     pub before_compaction: Door,
 }
 
-/// Whether the host hands the graph's hook table to a session of `kind`
-/// (`SessionSpec::hooks`). A remote session has no local project to resolve a file
-/// against: it is given none.
-pub(crate) fn provider_takes_hooks(kind: ProviderKind, local: bool) -> bool {
-    local && matches!(kind, ProviderKind::Native | ProviderKind::ClaudeCode)
+/// Whether the host hands the graph's hook table to a session (`SessionSpec::hooks`).
+///
+/// The provider decides **point by point** what it serves and says what it ignores
+/// (`provider_notice { hooks_not_supported }`), so this no longer switches on the
+/// provider kind: a local session is handed the table, and a remote one is not (it has
+/// no local project to resolve a file against). The three loop points are still judged
+/// by [`HookPlan`], from the frozen capability — a provider that does not serve them
+/// keeps the host's fallback, and the lifecycle points it does serve come from the
+/// same table.
+pub(crate) fn provider_takes_hooks(local: bool) -> bool {
+    local
 }
 
 impl HookPlan {
-    /// The plan of a session of `kind` whose frozen capabilities are `caps`. The
-    /// provider's door needs both: the host handed it the table, and the provider
-    /// says it calls it (`HookSupport::InProtocol`; `None` and `Command` ignore it).
-    pub(crate) fn for_session(kind: ProviderKind, caps: &Capabilities, local: bool) -> Self {
-        let door = if provider_takes_hooks(kind, local) && caps.hooks == HookSupport::InProtocol {
+    /// The plan of a session whose frozen capabilities are `caps`. The provider's door
+    /// needs both: the host handed it the table, and the provider says it calls it
+    /// (`HookSupport::InProtocol`; `None` and `Command` ignore it, and the lifecycle
+    /// points served outside the loop do not change the loop's door).
+    pub(crate) fn for_session(caps: &Capabilities, local: bool) -> Self {
+        let door = if provider_takes_hooks(local) && caps.hooks == HookSupport::InProtocol {
             Door::Provider
         } else {
             Door::Host
@@ -345,26 +377,50 @@ mod tests {
         caps
     }
 
+    /// A provider that serves lifecycle points but no loop hook: `hooks` stays `none`,
+    /// the lifecycle points are declared separately (contract v12, additive).
+    fn lifecycle_caps() -> Capabilities {
+        let mut caps = Capabilities::none();
+        let mut points = nexus_claude::agent::HookPoints::NONE;
+        points.session_start = true;
+        points.user_prompt_submit = true;
+        points.notification = true;
+        caps.hook_points = Some(points);
+        caps
+    }
+
+    /// Lifecycle points served do NOT move the loop to the provider: the three loop
+    /// points follow `hooks` alone, so a provider that serves only lifecycle points keeps
+    /// the host's fallback for the loop.
     #[test]
-    fn the_provider_plays_the_hooks_only_when_it_is_handed_them_and_calls_them() {
+    fn lifecycle_points_do_not_move_the_loop_to_the_provider() {
+        let plan = HookPlan::for_session(&lifecycle_caps(), true);
+        assert_eq!(
+            (plan.before_tool, plan.after_tool, plan.before_compaction),
+            (Door::Host, Door::Host, Door::Host)
+        );
+        assert!(plan.needs_fallback());
+    }
+
+    #[test]
+    fn the_provider_plays_the_loop_hooks_only_when_it_calls_them() {
+        // The table is handed to any LOCAL session; the capability alone decides the
+        // loop's door, so no provider kind is special-cased here.
         let in_protocol = caps(HookSupport::InProtocol);
-        for kind in [ProviderKind::Native, ProviderKind::ClaudeCode] {
-            let plan = HookPlan::for_session(kind, &in_protocol, true);
-            assert_eq!(plan.before_tool, Door::Provider, "{kind:?}");
-            assert!(!plan.needs_fallback(), "{kind:?}");
-            // A remote session is handed no table.
-            assert!(HookPlan::for_session(kind, &in_protocol, false).needs_fallback());
-        }
-        // A provider that says it runs no hook falls back, whatever its kind.
+        let plan = HookPlan::for_session(&in_protocol, true);
+        assert_eq!(plan.before_tool, Door::Provider);
+        assert!(!plan.needs_fallback());
+        // A remote session is handed no table.
+        assert!(HookPlan::for_session(&in_protocol, false).needs_fallback());
+        // A provider that says it runs none of the loop hooks falls back: Codex and ACP
+        // serve their lifecycle points elsewhere and land in exactly this case.
         for support in [HookSupport::None, HookSupport::Command] {
-            let plan = HookPlan::for_session(ProviderKind::Native, &caps(support), true);
+            let plan = HookPlan::for_session(&caps(support), true);
             assert_eq!(
                 (plan.before_tool, plan.after_tool, plan.before_compaction),
                 (Door::Host, Door::Host, Door::Host)
             );
-        }
-        for kind in [ProviderKind::Codex, ProviderKind::Acp] {
-            assert!(HookPlan::for_session(kind, &in_protocol, true).needs_fallback());
+            assert!(plan.needs_fallback());
         }
     }
 

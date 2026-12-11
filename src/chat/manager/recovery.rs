@@ -683,6 +683,7 @@ impl ChatManager {
             index: None,
             // Not a permission refusal: it names no request (P11 field).
             request_id: None,
+            image_diagnostic: None,
         };
         let record = ChatEventRecord {
             id: Uuid::new_v4(),
