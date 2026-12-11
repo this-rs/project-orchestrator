@@ -14,7 +14,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 /// The outcome of screening one piece of text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -79,11 +79,19 @@ static SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bsk-[A-Za-z0-9_\-]{16,}",
         r"\bghp_[A-Za-z0-9]{20,}",
         r"\bAKIA[0-9A-Z]{16}\b",
-        r"(?i)\b(api[_-]?key|access[_-]?token|password|mot de passe|secret)\s*[:=]\s*\S{6,}",
     ]
     .iter()
     .map(|p| Regex::new(p).expect("secret pattern compiles"))
     .collect()
+});
+
+/// `name = value` credentials. Only a value containing a digit is redacted:
+/// `password: String,` in a code listing is a type, not a password.
+static ASSIGNED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:api[_-]?key|access[_-]?token|password|mot de passe|secret)\s*[:=]\s*(\S{6,})",
+    )
+    .expect("assigned secret pattern compiles")
 });
 
 /// Screen `text`: report the directives it contains and redact its credentials.
@@ -106,6 +114,17 @@ pub fn screen(text: &str) -> (String, Screening) {
             redacted = re.replace_all(&redacted, REDACTED).into_owned();
         }
     }
+
+    let redacted = ASSIGNED_SECRET
+        .replace_all(&redacted, |found: &Captures<'_>| {
+            if found[1].chars().any(|c| c.is_ascii_digit()) {
+                redactions += 1;
+                REDACTED.to_owned()
+            } else {
+                found[0].to_owned()
+            }
+        })
+        .into_owned();
 
     (
         redacted,
@@ -182,6 +201,14 @@ mod tests {
         assert!(!out.contains("abcdef123456"));
         assert!(!out.contains("ghp_abcdefghijklmnopqrstuvwxyz0123"));
         assert!(out.contains(REDACTED));
+    }
+
+    #[test]
+    fn a_type_annotation_is_not_mistaken_for_a_password() {
+        let code = "pub struct Login { password: String, secret: Option<Vault> }";
+        let (out, s) = screen(code);
+        assert_eq!(out, code);
+        assert_eq!(s.redactions, 0);
     }
 
     #[test]
