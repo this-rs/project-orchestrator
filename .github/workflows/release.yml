@@ -1470,7 +1470,17 @@ jobs:
           cp -R "$STAGING/"* "$MOUNT_POINT/"
           # Set volume icon flag (makes Finder show .VolumeIcon.icns)
           SetFile -a C "$MOUNT_POINT" 2>/dev/null || true
-          hdiutil detach "$MOUNT_POINT"
+          # Runners sometimes still hold the volume (Spotlight, XProtect): retry, then force.
+          sync
+          for attempt in 1 2 3 4 5; do
+            hdiutil detach "$MOUNT_POINT" && break
+            if [[ $attempt == 5 ]]; then
+              hdiutil detach -force "$MOUNT_POINT"
+            else
+              echo "::warning::hdiutil detach attempt $attempt failed — retrying"
+              sleep $((attempt * 3))
+            fi
+          done
 
           # Cleanup staging before conversion (free disk space)
           rm -rf "$STAGING"
