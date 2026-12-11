@@ -421,4 +421,76 @@ export default config;
         assert!(has_module_extension("a/Foo.svelte"));
         assert!(!has_module_extension("a/components"));
     }
+
+    /// The watcher's single-file path: the app is found by walking UP from the
+    /// source file to the nearest `svelte.config.*`; nothing above means no app.
+    #[test]
+    fn discover_walks_up_to_the_nearest_config_or_finds_no_app() {
+        let dir = std::env::temp_dir().join(format!("po-kit-discover-{}", std::process::id()));
+        let app = dir.join("apps").join("admin");
+        std::fs::create_dir_all(app.join("src").join("routes")).unwrap();
+        std::fs::write(
+            app.join("svelte.config.js"),
+            "export default { kit: { alias: { $ui: 'src/ui' } } };",
+        )
+        .unwrap();
+        let page = app.join("src").join("routes").join("+page.svelte");
+        let page = page.to_string_lossy().replace('\\', "/");
+
+        let apps = SvelteKitApps::discover(&page);
+        assert!(!apps.is_empty());
+        let found = apps.app_for(&page).expect("the enclosing app");
+        assert_eq!(found.root, app.to_string_lossy().replace('\\', "/"));
+        assert_eq!(
+            found.expand("$ui/Button.svelte"),
+            Some(format!("{}/src/ui/Button.svelte", found.root))
+        );
+
+        // No config in any directory above: no app at all.
+        let lonely = dir.join("elsewhere").join("x.ts");
+        std::fs::create_dir_all(lonely.parent().unwrap()).unwrap();
+        let lonely = lonely.to_string_lossy().replace('\\', "/");
+        let none = SvelteKitApps::discover(&lonely);
+        assert!(none.is_empty());
+        assert!(none.app_for(&lonely).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only `kit.alias` string pairs are aliases: a spread, a numeric or
+    /// computed key, a non-string target, Vite's own `resolve.alias` and an
+    /// `alias` that is not an object literal are all left out.
+    #[test]
+    fn alias_objects_keep_only_string_pairs_under_kit() {
+        let app = KitApp::new(
+            "/repo",
+            r#"
+const shared = {};
+export default {
+  vite: { resolve: { alias: { '@vite': 'src/vite' } } },
+  kit: {
+    alias: {
+      ...shared,
+      1: 'src/one',
+      [shared.k]: 'src/k',
+      $num: 42,
+      $tpl: `src/tpl`,
+      $ok: 'src/ok',
+    },
+  },
+};
+"#,
+        );
+        let mut aliases = app.aliases.clone();
+        aliases.sort();
+        assert_eq!(
+            aliases,
+            [
+                ("$lib".to_string(), "src/lib".to_string()),
+                ("$ok".to_string(), "src/ok".to_string()),
+            ]
+        );
+
+        let app = KitApp::new("/repo", "export default { kit: { alias: shared } };");
+        assert_eq!(app.aliases, [("$lib".to_string(), "src/lib".to_string())]);
+    }
 }

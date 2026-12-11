@@ -1014,6 +1014,16 @@ mod tests {
     }
 
     #[test]
+    fn component_names_never_start_with_a_digit_and_src_is_no_name() {
+        // `404.svelte` → `_404`: an identifier never starts with a digit.
+        assert_eq!(component_name("src/routes/404.svelte"), "_404");
+        // `index` keeps its name when the directory is `src` or absent.
+        assert_eq!(component_name("src/index.svelte"), "Index");
+        assert_eq!(component_name("index.svelte"), "Index");
+        assert_eq!(component_name(""), "Component");
+    }
+
+    #[test]
     fn snippet_params_keep_names_and_types() {
         let p = snippet_params("item: Item<{ a: 1, b: 2 }>, index = 0, opt?: string");
         let names: Vec<_> = p.iter().map(|p| p.name.as_str()).collect();

@@ -7995,6 +7995,126 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    /// A SvelteKit app on disk, as the watcher's single-file path sees it:
+    /// a config at the root, `tsconfig.json` for `@/`, a page and its modules.
+    fn sveltekit_on_disk() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in ["src/lib/components", "src/routes", "src/shared"] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("svelte.config.js"),
+            "export default { kit: { alias: { $components: 'src/lib/components' } } };",
+        )
+        .unwrap();
+        for rel in [
+            "src/lib/api.ts",
+            "src/lib/components/Row.svelte",
+            "src/routes/+page.svelte",
+            "src/routes/+page.ts",
+            "src/shared/x.ts",
+        ] {
+            std::fs::write(root.join(rel), "").unwrap();
+        }
+        let root = root.to_string_lossy().replace('\\', "/");
+        let page = format!("{root}/src/routes/+page.svelte");
+        (dir, root, page)
+    }
+
+    /// Filesystem resolution (#1435): the SvelteKit app is DISCOVERED from the
+    /// source file, once per file, and `@/x` falls back to the nearest package
+    /// root. No project file list is involved.
+    #[tokio::test]
+    async fn test_resolve_typescript_import_discovers_the_sveltekit_app_on_disk() {
+        let (_dir, root, page) = sveltekit_on_disk();
+        let orch = Orchestrator::new(mock_app_state()).await.unwrap();
+        let mut kit = None;
+        {
+            let mut resolve =
+                |import: &str| orch.resolve_typescript_import(import, &page, &mut kit);
+
+            assert_eq!(resolve("$lib/api"), Some(format!("{root}/src/lib/api.ts")));
+            assert_eq!(
+                resolve("$components/Row.svelte"),
+                Some(format!("{root}/src/lib/components/Row.svelte"))
+            );
+            assert_eq!(
+                resolve("./+page"),
+                Some(format!("{root}/src/routes/+page.ts"))
+            );
+            // No kit alias matches `@/`: the nearest `tsconfig.json` is the root.
+            assert_eq!(
+                resolve("@/shared/x"),
+                Some(format!("{root}/src/shared/x.ts"))
+            );
+            assert_eq!(
+                resolve("$app/navigation"),
+                None,
+                "a framework module has no file"
+            );
+            assert_eq!(resolve("svelte"), None, "a package is never resolved");
+            assert_eq!(resolve("$lib/missing"), None);
+        }
+        assert!(
+            kit.is_some(),
+            "the app is discovered once and kept for the file"
+        );
+    }
+
+    /// The language switch, both without and with a resolution context.
+    #[tokio::test]
+    async fn test_resolve_imports_for_language_routes_svelte_python_and_the_rest() {
+        let (_dir, root, page) = sveltekit_on_disk();
+        let import = |path: &str| crate::neo4j::models::ImportNode {
+            path: path.to_string(),
+            alias: None,
+            items: Vec::new(),
+            file_path: page.clone(),
+            line: 1,
+            occurrence: 0,
+        };
+        let orch = Orchestrator::new(mock_app_state()).await.unwrap();
+        let api = format!("{root}/src/lib/api.ts");
+
+        // Legacy path: the app is discovered on disk.
+        let mut kit = None;
+        assert_eq!(
+            orch.resolve_imports_for_language(&import("$lib/api"), &page, "svelte", &mut kit),
+            vec![api.clone()]
+        );
+        // The same path, reached through the context-less fallback.
+        assert_eq!(
+            orch.resolve_imports_for_language_with_ctx(&import("$lib/api"), &page, "svelte", None),
+            vec![api.clone()]
+        );
+        // With a context: the SuffixIndex and the apps come from the synced paths.
+        let paths = vec![
+            format!("{root}/svelte.config.js"),
+            api.clone(),
+            page.clone(),
+        ];
+        let mut ctx = crate::resolver::ImportResolutionContext::new(&paths);
+        assert_eq!(
+            orch.resolve_imports_for_language_with_ctx(
+                &import("$lib/api"),
+                &page,
+                "svelte",
+                Some(&mut ctx),
+            ),
+            vec![api.clone()]
+        );
+        // Python and an unknown language take their own branches.
+        let app_py = format!("{root}/pkg/app.py");
+        assert!(orch
+            .resolve_imports_for_language(&import(".missing"), &app_py, "python", &mut None)
+            .is_empty());
+        assert!(orch
+            .resolve_imports_for_language(&import("x"), &page, "cobol", &mut None)
+            .is_empty());
+    }
+
     #[test]
     fn test_resolve_typescript_import_indexed_relative() {
         let paths = vec![

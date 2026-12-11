@@ -2520,6 +2520,158 @@ fn test_svelte_file_without_script() {
     assert!(parsed.function_calls.is_empty());
 }
 
+fn svelte_props(
+    parsed: &project_orchestrator::parser::ParsedFile,
+) -> Vec<(String, Option<String>)> {
+    parsed
+        .functions
+        .iter()
+        .find(|f| f.name == "EventList")
+        .expect("the component")
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.type_name.clone()))
+        .collect()
+}
+
+/// `let props: Props<T> = $props()` keeps the whole bag as ONE parameter;
+/// `<script generics>` names the component's type parameters; an empty
+/// `@component` comment documents nothing.
+#[test]
+fn test_svelte_props_as_one_bag_with_generics() {
+    let parsed = parse_svelte(
+        r#"<!-- @component -->
+<!-- a plain comment, not the component's -->
+<script lang="ts" generics="T extends { id: string }, U">
+  interface Props<T> { items: T[]; pick: (t: T) => void; count: number; }
+  let props: Props<T> = $props();
+</script>
+{props.count}
+"#,
+    );
+    let component = parsed
+        .functions
+        .iter()
+        .find(|f| f.name == "EventList")
+        .unwrap();
+    assert_eq!(
+        component.docstring, None,
+        "an empty @component says nothing"
+    );
+    assert_eq!(component.generics, ["T", "U"]);
+    assert_eq!(
+        svelte_props(&parsed),
+        [("props".to_string(), Some("Props<T>".to_string()))]
+    );
+}
+
+/// Destructuring forms: a renamed key keeps the PROP's name, a quoted key
+/// loses its quotes, a rest stays `...rest`; the types come from a type
+/// alias, skipping a method and an untyped member. A declarator without a
+/// value (`let x;`) is walked over.
+#[test]
+fn test_svelte_destructured_props_keep_the_prop_names() {
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  type Props = { class?: string; 'data-id': number; onpick(): void; loose; };
+  let x;
+  let { class: className, 'data-id': id, ...rest }: Props = $props();
+</script>
+"#,
+    );
+    assert_eq!(
+        svelte_props(&parsed),
+        [
+            ("class".to_string(), Some("string".to_string())),
+            ("data-id".to_string(), Some("number".to_string())),
+            ("...rest".to_string(), None),
+        ]
+    );
+}
+
+/// Where prop types come from: an interface reached through a GENERIC type
+/// name, nowhere when the alias is not an object type or the annotation is
+/// not a named type.
+#[test]
+fn test_svelte_prop_types_come_from_the_named_object_type_or_nowhere() {
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  interface Props<T> { items: T[]; loose; }
+  let { items, loose }: Props<string> = $props();
+</script>
+"#,
+    );
+    assert_eq!(
+        svelte_props(&parsed),
+        [
+            ("items".to_string(), Some("T[]".to_string())),
+            ("loose".to_string(), None),
+        ]
+    );
+
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  type Props = string;
+  let { a }: Props = $props();
+</script>
+"#,
+    );
+    assert_eq!(svelte_props(&parsed), [("a".to_string(), None)]);
+
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  let { a }: Foo[] = $props();
+</script>
+"#,
+    );
+    assert_eq!(svelte_props(&parsed), [("a".to_string(), None)]);
+}
+
+/// A script without `$props()` gives no parameters; an empty script is no script.
+#[test]
+fn test_svelte_script_without_props_and_empty_script() {
+    let parsed = parse_svelte("<script>\n  let n = 1;\n  tick();\n</script>\n{n}\n");
+    assert!(
+        svelte_props(&parsed).is_empty(),
+        "no $props(): no parameters"
+    );
+    assert_eq!(svelte_calls_of(&parsed, "EventList"), ["tick"]);
+
+    let parsed = parse_svelte("<script></script>\n<p>x</p>\n");
+    assert_eq!(parsed.functions.len(), 1, "only the component itself");
+    assert!(parsed.function_calls.is_empty());
+}
+
+/// Markup forms beyond the main fixture: `svelte:*` elements, an end tag, a
+/// `<svelte:component this={X}>`, a `$store` directive target, an arrow
+/// handler (its inner call counts, the arrow itself names nothing), a value
+/// of two statements, an `{#each}` over a call and an `{#await}` with catch.
+#[test]
+fn test_svelte_markup_edge_forms() {
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  import Widget from './Widget.svelte';
+  let n = 1;
+  const save = () => persist(n);
+</script>
+<svelte:head><title>x</title></svelte:head>
+<Child></Child>
+<svelte:component this={Widget} />
+<div use:$store transition:fade|local={opts}></div>
+<button onclick={() => save()} onblur={a; b}>go</button>
+<span onfocus={ }></span>
+{#each load() as item (item.id)}{item}{/each}
+{#await fetchAll(n) then rows}{rows}{:catch e}{e}{/await}
+"#,
+    );
+    assert_eq!(
+        svelte_calls_of(&parsed, "EventList"),
+        ["Child", "Widget", "fade", "fetchAll", "load", "save"]
+    );
+    // `const save = () => persist(n)`: persist belongs to save, not to the component.
+    assert_eq!(svelte_calls_of(&parsed, "save"), ["persist"]);
+}
+
 #[test]
 fn test_svelte_parser_stays_usable_for_typescript_afterwards() {
     // Injection narrows the TypeScript parser's ranges; they must be reset.
