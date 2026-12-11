@@ -62,10 +62,11 @@
 //! refuses, and never answers a request that was not asked. Grants live in the session's
 //! memory: another session (or the same one after a restart) asks again.
 //!
-//! Lasting approvals (`always`, P11b) go through the same comparator, stricter
-//! ([`lasting_grant_for`]: no file tool, one simple command without operator, redirection
-//! or glob), and are kept by `chat::lasting_rules` per person and project; the backend
-//! answers the later requests they cover ([`cover`]), never the provider.
+//! Lasting approvals (`always`, P11b) are stricter than session grants (no file writes,
+//! one simple allowlisted read-only command without operator, redirection or glob). A
+//! command rule is bound to the executable; arguments vary, but each later invocation is
+//! rechecked against the same safety allowlist. Rules are kept per person and project; the
+//! backend answers covered requests, never the provider.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -318,6 +319,7 @@ pub struct AskedCall {
 }
 
 /// What a session grant of a call would be, before the input is looked at.
+#[derive(Clone, Copy)]
 enum Kind {
     Exact,
     Command,
@@ -435,6 +437,8 @@ impl AskedCall {
 pub enum SessionGrant {
     /// Exactly this call again.
     Exact { tool: String, input: String },
+    /// This allowlisted read-only command, with any arguments that pass the safety checks.
+    CommandPrefix { tool: String, input: String },
 }
 
 impl SessionGrant {
@@ -465,6 +469,27 @@ impl SessionGrant {
                         }
                     }
                     _ => format!("{tool} {input}"),
+                }
+            }
+            Self::CommandPrefix { tool, input } => {
+                let value = serde_json::from_str::<Value>(input).ok();
+                let program = value
+                    .as_ref()
+                    .and_then(|v| v.get("command").and_then(Value::as_str))
+                    .unwrap_or_default();
+                let extras: Vec<String> = value
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| k.as_str() != "command")
+                    .map(|(k, v)| format!("{}={v}", Value::String(k.clone())))
+                    .collect();
+                let scope = format!("{tool}: {program} (arguments variables)");
+                if extras.is_empty() {
+                    scope
+                } else {
+                    format!("{scope} [{}]", extras.join(", "))
                 }
             }
         }
@@ -509,6 +534,30 @@ pub(crate) fn canonical_input(call: &AskedCall) -> Option<String> {
         return Some(canonical_json(&input));
     }
     Some(canonical_json(&call.input))
+}
+
+/// Input kept by an `always` rule. Command approvals are scoped to the executable
+/// (and, if the allowlisted command syntax ever grows subcommands, its stable verb),
+/// not the transient operands/options. The request is still revalidated by
+/// `command_is_lasting` on every use, so a later unsafe invocation cannot match.
+fn lasting_input(call: &AskedCall) -> Option<String> {
+    if !call.is_command() {
+        return canonical_input(call);
+    }
+    let Value::String(line) = call.input.get("command")? else {
+        return None;
+    };
+    let commands = simple_commands(line)?;
+    let [words] = commands.as_slice() else {
+        return None;
+    };
+    let program = words.first()?.text.clone();
+    let mut input = call.input.clone();
+    input["command"] = Value::String(program);
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("description");
+    }
+    Some(canonical_json(&input))
 }
 
 /// One word of a shell line, its quotes removed.
@@ -720,9 +769,9 @@ const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 /// - a tool name holding a pattern character (`*`, `?`, `[`, `(`...) never matches
 ///   anything: a rule is the identical call, never a pattern.
 ///
-/// What a lasting grant covers is the IDENTICAL call (canonical input), never a prefix:
-/// `cat README.md` approved for good covers `cat README.md`, not `cat x >> ~/.zshrc`, not
-/// `cat other.md`. A wrapper (`env`, `sudo`, `timeout`, `xargs`, `sh -c`...), a program
+/// A lasting command grant covers the same executable with varying arguments; every
+/// invocation must still pass the safety checks above. A wrapper (`env`, `sudo`, `timeout`,
+/// `xargs`, `sh -c`...), a program
 /// given by path (`/usr/bin/env`), an interpreter or a task runner is off the allowlist,
 /// so it is never approved for good at all.
 pub fn lasting_grant_for(call: &AskedCall) -> Option<SessionGrant> {
@@ -761,7 +810,14 @@ pub(crate) fn lasting_grant_with(
     if matches!(kind, Kind::Command) && !command_is_lasting(call) {
         return None;
     }
-    grant_with(call, read_only_mcp)
+    if matches!(kind, Kind::Command) {
+        Some(SessionGrant::CommandPrefix {
+            tool: call.tool.clone(),
+            input: lasting_input(call)?,
+        })
+    } else {
+        grant_with(call, read_only_mcp)
+    }
 }
 
 /// Whether some string of `value` (keys included) holds a bidi control or another invisible
@@ -1340,8 +1396,8 @@ mod tests {
     /// the line), so a line that holds one is its own grant; the grant of `ls` covers only
     /// `ls`.
     #[test]
-    fn ls_granted_for_the_session_covers_only_the_identical_line_a_seen_redirection_is_its_own_grant(
-    ) {
+    fn ls_granted_for_the_session_covers_only_the_identical_line_a_seen_redirection_is_its_own_grant()
+     {
         let grants = granted(&bash("ls"));
         let redirected = bash("ls > ../.ssh/authorized_keys");
         assert!(
@@ -1815,9 +1871,11 @@ mod tests {
             call(Asker::ClaudeCode, "Bash", None, input)
         };
         let grants = granted(&with("list the files", json!({})));
-        assert!(grants
-            .covering(&with("show me the directory", json!({})))
-            .is_some());
+        assert!(
+            grants
+                .covering(&with("show me the directory", json!({})))
+                .is_some()
+        );
         for extra in [
             json!({ "run_in_background": true }),
             json!({ "dangerouslyDisableSandbox": true }),
@@ -1863,9 +1921,11 @@ mod tests {
         let grants = granted(&read("a.rs"));
         assert!(grants.covering(&read("a.rs")).is_some());
         assert!(grants.covering(&read("b.rs")).is_none());
-        assert!(grants
-            .covering(&read("/Users/me/.ssh/id_ed25519"))
-            .is_none());
+        assert!(
+            grants
+                .covering(&read("/Users/me/.ssh/id_ed25519"))
+                .is_none()
+        );
         assert_eq!(
             grant_for(&read("a.rs")).unwrap().describe(),
             r#"mcp__nexus__Read {"file_path":"a.rs"}"#
@@ -2056,14 +2116,16 @@ mod tests {
             }
         }
         // Nor a `nexus` tool the adapter did not name, even "declared".
-        assert!(declared(&["mcp__nexus__Read"])
-            .grant_for(&call(
-                Asker::Native,
-                "mcp__nexus__Read",
-                None,
-                json!({ "file_path": "x" }),
-            ))
-            .is_none());
+        assert!(
+            declared(&["mcp__nexus__Read"])
+                .grant_for(&call(
+                    Asker::Native,
+                    "mcp__nexus__Read",
+                    None,
+                    json!({ "file_path": "x" }),
+                ))
+                .is_none()
+        );
     }
 
     /// A declared third party's MCP tool named like a command tool goes through the
@@ -2161,13 +2223,15 @@ mod tests {
             );
         }
         // `TaskStop` of nexus-tools: not on the allowlist either.
-        assert!(grant_for(&call(
-            Asker::Native,
-            "mcp__nexus__TaskStop",
-            Some("TaskStop"),
-            json!({ "task_id": "t" }),
-        ))
-        .is_none());
+        assert!(
+            grant_for(&call(
+                Asker::Native,
+                "mcp__nexus__TaskStop",
+                Some("TaskStop"),
+                json!({ "task_id": "t" }),
+            ))
+            .is_none()
+        );
         // Even a grant made up for them does not cover their next call.
         let mut grants = SessionGrants::default();
         let skill = call(Asker::ClaudeCode, "Skill", None, json!({ "skill": "x" }));
@@ -2266,21 +2330,27 @@ mod tests {
         });
         assert!(grants.covering(&without).is_none());
         // No tool name (`mcp__<server>` only, no canonical): never granted.
-        assert!(session
-            .grant_for(&call(
-                Asker::Codex,
-                "mcp__acme",
-                None,
-                json!({ "target": "staging" }),
-            ))
-            .is_none());
-        assert!(session
-            .grant_for(&mcp(None, json!({ "target": "staging" })))
-            .is_none());
+        assert!(
+            session
+                .grant_for(&call(
+                    Asker::Codex,
+                    "mcp__acme",
+                    None,
+                    json!({ "target": "staging" }),
+                ))
+                .is_none()
+        );
+        assert!(
+            session
+                .grant_for(&mcp(None, json!({ "target": "staging" })))
+                .is_none()
+        );
         // A non-object input is not a call's arguments.
-        assert!(session
-            .grant_for(&mcp(Some("mcp__acme__deploy"), json!("staging")))
-            .is_none());
+        assert!(
+            session
+                .grant_for(&mcp(Some("mcp__acme__deploy"), json!("staging")))
+                .is_none()
+        );
         // A declared Codex MCP tool named like a command tool goes through the command
         // checks.
         let shell = |command: &str| {
@@ -2323,20 +2393,24 @@ mod tests {
                 "{input}"
             );
         }
-        assert!(session
-            .grant_for(&codex(json!({ "target": "staging" })))
-            .is_some());
+        assert!(
+            session
+                .grant_for(&codex(json!({ "target": "staging" })))
+                .is_some()
+        );
     }
 
     #[test]
     fn codex_permission_profiles_and_other_providers_are_never_granted() {
-        assert!(grant_for(&call(
-            Asker::Codex,
-            "request_permissions",
-            None,
-            json!({ "network": true }),
-        ))
-        .is_none());
+        assert!(
+            grant_for(&call(
+                Asker::Codex,
+                "request_permissions",
+                None,
+                json!({ "network": true }),
+            ))
+            .is_none()
+        );
         // A Codex tool named like a built-in is not one.
         for tool in ["Read", "Write", "Bash", "mcp__nexus__Read"] {
             assert!(
@@ -2384,13 +2458,15 @@ mod tests {
         assert!(grant_for(&call(Asker::ClaudeCode, "unknown", None, json!({}))).is_none());
         assert!(grant_for(&call(Asker::ClaudeCode, "", None, json!({}))).is_none());
         assert!(grant_for(&call(Asker::ClaudeCode, "Bash", None, json!({}))).is_none());
-        assert!(grant_for(&call(
-            Asker::ClaudeCode,
-            "Bash",
-            None,
-            json!({ "command": 42 })
-        ))
-        .is_none());
+        assert!(
+            grant_for(&call(
+                Asker::ClaudeCode,
+                "Bash",
+                None,
+                json!({ "command": 42 })
+            ))
+            .is_none()
+        );
     }
 
     // ------------------------------------------------------------ lasting (P11b)
@@ -2402,28 +2478,22 @@ mod tests {
         lasting_grant_for(asked).as_ref() == Some(&rule)
     }
 
-    /// The adversarial corpus of the P11 security review (blockers 1 and 2), on both
-    /// engines: an approval "always" never covers more than the identical call, and a
-    /// wrapper, an interpreter or a program able to run something is never approved for
-    /// good.
+    /// An `always` rule covers future safe invocations of the same executable, but never
+    /// a different executable, an unsafe invocation, or a shell chain.
     #[test]
-    fn lasting_cat_readme_never_covers_a_redirection_or_another_file() {
+    fn lasting_command_prefix_allows_variable_arguments_but_not_other_commands() {
         for (granted, asked) in [
+            (bash("cat README.md"), bash("ls x")),
+            (bash("ls"), bash("cat README.md")),
             (bash("cat README.md"), bash("cat x >> ~/.zshrc")),
             (bash("cat README.md"), bash("cat README.md >> ../.zshrc")),
             (bash("cat README.md"), bash("cat README.md; rm -rf ..")),
-            (bash("cat README.md"), bash("cat other.md")),
-            (
-                native_bash("cat README.md"),
-                native_bash("cat x >> ~/.zshrc"),
-            ),
+            (bash("ls"), bash("ls > out")),
+            (native_bash("cat README.md"), native_bash("ls x")),
             (
                 native_bash("cat README.md"),
                 native_bash("cat README.md > out"),
             ),
-            (bash("ls"), bash("ls > ~/.ssh/authorized_keys")),
-            (bash("ls"), bash("ls > ../.ssh/authorized_keys")),
-            (bash("ls"), bash("ls -la")),
             (
                 native_bash("ls"),
                 native_bash("ls > ../.ssh/authorized_keys"),
@@ -2439,6 +2509,15 @@ mod tests {
         assert!(lasting_covers(
             &bash("cat README.md"),
             &bash(" cat README.md ")
+        ));
+        assert!(lasting_covers(
+            &bash("cat README.md"),
+            &bash("cat another.txt")
+        ));
+        assert!(lasting_covers(&bash("ls"), &bash("ls -la src")));
+        assert!(lasting_covers(
+            &native_bash("cat README.md"),
+            &native_bash("cat another.txt")
         ));
         assert!(lasting_covers(&native_bash("ls"), &native_bash("ls")));
         // A rule of one engine never answers the other (the tool names differ).
@@ -2575,13 +2654,15 @@ mod tests {
             json!({"q": 1}),
         );
         assert!(lasting_grant_with(&codex, &["mcp__acme__q".to_string()]).is_none());
-        assert!(lasting_grant_for(&call(
-            Asker::Other,
-            "Read",
-            None,
-            json!({"file_path": "/x"})
-        ))
-        .is_none());
+        assert!(
+            lasting_grant_for(&call(
+                Asker::Other,
+                "Read",
+                None,
+                json!({"file_path": "/x"})
+            ))
+            .is_none()
+        );
     }
 
     #[test]

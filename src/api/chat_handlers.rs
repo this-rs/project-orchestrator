@@ -12,8 +12,8 @@ use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
 
 #[allow(unused_imports)]
 use axum::{
-    extract::{Path, Query, State},
     Json,
+    extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,7 +43,7 @@ pub(crate) fn person_lifts_file_scope(
     caller: &crate::chat::envelope::SpawnCaller,
     request: &crate::chat::types::ChatRequest,
 ) -> bool {
-    use crate::chat::envelope::{mode_rank, SpawnCaller, TRUST_RANK};
+    use crate::chat::envelope::{SpawnCaller, TRUST_RANK, mode_rank};
     matches!(caller, SpawnCaller::Human)
         && request.session_id.is_none()
         && request
@@ -992,7 +992,7 @@ pub async fn interrupt_session(
         other => {
             return Err(AppError::BadRequest(format!(
                 "unknown interrupt scope '{other}' (expected 'turn' or 'turn_and_tools')"
-            )))
+            )));
         }
     };
 
@@ -1220,7 +1220,7 @@ pub struct PermissionRuleView {
     /// The engine it holds on: `claude_code` (the Claude Code CLI) or `native`.
     pub engine: String,
     pub tool: String,
-    /// What it covers, as the decisions say it (`Bash: cat README.md`): the identical call.
+    /// What it covers, as the decisions say it (`Bash: cat (arguments variables)`).
     pub rule: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub session_id: Option<String>,
@@ -1340,7 +1340,7 @@ pub async fn respond_permission(
     claims: Option<axum::Extension<crate::auth::jwt::Claims>>,
     Json(body): Json<PermissionAnswerRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    use crate::chat::attention::{permission_status, PermissionStatus};
+    use crate::chat::attention::{PermissionStatus, permission_status};
     use crate::chat::manager::PermissionDeliveryError;
 
     let chat_manager = state.chat_manager.as_ref().ok_or_else(|| {
@@ -3092,7 +3092,7 @@ mod tests {
     /// address on creation, which is not what these tests are about: they point the
     /// instance at a local fake endpoint.
     async fn models_app(kind: &str, base_url: &str, default_model: Option<&str>) -> axum::Router {
-        use crate::chat::provider::settings::{InstanceRecord, GLOBAL, INSTANCE_PREFIX};
+        use crate::chat::provider::settings::{GLOBAL, INSTANCE_PREFIX, InstanceRecord};
         let state = mock_server_state().await;
         let record = InstanceRecord {
             id: "local".into(),
@@ -3238,8 +3238,8 @@ mod tests {
     #[tokio::test]
     async fn get_provider_is_refused_to_an_agent_token() {
         use crate::api::provider_handlers::get_provider;
-        use axum::extract::{Path, State};
         use axum::Extension;
+        use axum::extract::{Path, State};
 
         let state = mock_server_state().await;
         let record = serde_json::json!({
@@ -5407,7 +5407,7 @@ mod tests {
     // Action routes: POST .../permissions/{request_id} and POST .../messages
     // ====================================================================
 
-    use crate::chat::manager::{test_support, ChatManager};
+    use crate::chat::manager::{ChatManager, test_support};
     use crate::chat::types::ChatEvent;
     use crate::neo4j::models::ChatEventRecord;
 
@@ -5749,7 +5749,10 @@ mod tests {
         let (status, body) = call(&h.app, as_person("GET", list.clone(), alice)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["enabled"], true);
-        assert_eq!(body["rules"][0]["rule"], "Bash: cat README.md", "{body}");
+        assert_eq!(
+            body["rules"][0]["rule"], "Bash: cat (arguments variables)",
+            "{body}"
+        );
         assert_eq!(body["rules"][0]["engine"], "claude_code", "{body}");
         assert_eq!(body["rules"][0]["holds"], true, "{body}");
         let (_, body) = call(
@@ -6066,12 +6069,13 @@ mod tests {
             assert_eq!(body["code"], "mirror_read_only", "{body}");
             assert_eq!(body["retryable"], false, "{body}");
         }
-        assert!(h
-            .graph
-            .get_chat_events(mirror, 0, 100)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            h.graph
+                .get_chat_events(mirror, 0, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(!h.manager.is_session_active(&mirror.to_string()).await);
         assert_eq!(
             h.graph.get_session_children(_parent).await.unwrap().len(),
@@ -6886,15 +6890,15 @@ pub mod anchors {
     use crate::api::handlers::{AppError, OrchestratorState};
     use crate::auth::jwt::Claims;
     use crate::chat::anchor::{
-        validate_target_id, Anchor, AnchorActor, AnchorError, AnchorOp, AnchorRole, AnchorSet,
-        AnchorSetChange, AnchorState, AnchorTargetType, NewAnchor,
+        Anchor, AnchorActor, AnchorError, AnchorOp, AnchorRole, AnchorSet, AnchorSetChange,
+        AnchorState, AnchorTargetType, NewAnchor, validate_target_id,
     };
     use crate::chat::types::ChatSession;
     use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
-    use axum::extract::{Path, Query, State};
-    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-    use axum::response::{IntoResponse, Response};
     use axum::Json;
+    use axum::extract::{Path, Query, State};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeSet;
     use uuid::Uuid;
@@ -7336,7 +7340,7 @@ pub mod anchors {
             other => {
                 return Err(AppError::BadRequest(format!(
                     "unknown action `{other}` (expected promote or demote)"
-                )))
+                )));
             }
         };
         match apply(&state, session_id, op, if_match).await {
@@ -7450,7 +7454,7 @@ pub mod anchors {
         };
         use axum::body::Body;
         use axum::http::Request;
-        use serde_json::{json, Value};
+        use serde_json::{Value, json};
         use std::sync::Arc;
         use tower::ServiceExt;
 
@@ -7848,10 +7852,12 @@ pub mod anchors {
             assert_eq!(stale.status, StatusCode::CONFLICT);
             let promoted = call(&f.app, "PATCH", &one, &human(), Some("\"2\""), Some(patch)).await;
             assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.body);
-            assert!(promoted.body["anchor"]["roles"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("focus")));
+            assert!(
+                promoted.body["anchor"]["roles"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("focus"))
+            );
             let gone = call(&f.app, "DELETE", &one, &human(), Some("\"3\""), None).await;
             assert_eq!(gone.status, StatusCode::OK);
             assert_eq!(gone.etag.as_deref(), Some("\"4\""));
@@ -7949,12 +7955,13 @@ pub mod anchors {
             )
             .await;
             assert!(!refused.status.is_success(), "{}", refused.status);
-            assert!(f
-                .graph
-                .list_session_anchors(other)
-                .await
-                .unwrap()
-                .is_empty());
+            assert!(
+                f.graph
+                    .list_session_anchors(other)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             // never focus, nor origin
             for role in ["focus", "origin"] {
                 let r = call(
@@ -8054,11 +8061,13 @@ pub mod anchors {
         #[tokio::test]
         async fn the_set_version_scenario_on_the_mock() {
             let store = MockGraphStore::new();
-            assert!(store
-                .get_anchor_set(Uuid::new_v4())
-                .await
-                .unwrap()
-                .is_none());
+            assert!(
+                store
+                    .get_anchor_set(Uuid::new_v4())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let s = test_chat_session(None);
             store.create_chat_session(&s).await.unwrap();
             let sid = s.id;
