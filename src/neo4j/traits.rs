@@ -4,7 +4,7 @@
 //! This trait mirrors all public async methods of `Neo4jClient`,
 //! enabling testing with mock implementations and future backend swaps.
 
-use crate::epistemic::{Deduction, Observation, Source};
+use crate::epistemic::{Deduction, Ingestion, Observation, RevisionRecord, Source, Standing};
 use crate::events::trigger::EventTrigger;
 use crate::graph::models::{
     AnalysisProfile, FabricFileAnalyticsUpdate, FileAnalyticsUpdate, FunctionAnalyticsUpdate,
@@ -1747,11 +1747,32 @@ pub trait NoteStore: Send + Sync {
     /// Write an epistemic [`Source`] (idempotent on its id).
     async fn create_epistemic_source(&self, source: &Source) -> Result<()>;
 
-    /// Write an epistemic [`Observation`]. Fails when its source is absent.
+    /// Write an [`Ingestion`]. Fails when its source is absent.
+    async fn create_ingestion(&self, ingestion: &Ingestion) -> Result<()>;
+
+    /// Write an epistemic [`Observation`]. Fails when its source or ingestion is absent.
     async fn create_observation(&self, observation: &Observation) -> Result<()>;
 
     /// Write a [`Deduction`]. Fails, writing nothing, when a premise is absent.
     async fn create_deduction(&self, deduction: &Deduction) -> Result<()>;
+
+    /// Withdraw or restore a node's support; returns the deductions resting on it.
+    async fn set_retracted(&self, id: Uuid, retracted: bool, cause: &str) -> Result<Vec<Uuid>>;
+
+    /// Open or resolve a contradiction; returns the deductions resting on either side.
+    async fn set_contradiction(
+        &self,
+        a: Uuid,
+        b: Uuid,
+        open: bool,
+        cause: &str,
+    ) -> Result<Vec<Uuid>>;
+
+    /// Whether a node can currently be relied on, derived from its whole support.
+    async fn epistemic_standing(&self, id: Uuid) -> Result<Standing>;
+
+    /// Every recorded change to a node, oldest first.
+    async fn revision_journal(&self, id: Uuid) -> Result<Vec<RevisionRecord>>;
 
     /// Get a document by ID
     async fn get_document(&self, id: Uuid) -> Result<Option<Document>>;

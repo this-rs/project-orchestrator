@@ -9,9 +9,9 @@ pub mod model;
 pub mod revision;
 
 pub use model::{
-    Deduction, DeductionError, EpistemicStatus, Observation, ObservationError, ObservationFlag,
-    Source, SourceKind, TemporalFrame,
+    Deduction, DeductionError, EpistemicStatus, Ingestion, Observation, ObservationError,
+    ObservationFlag, Source, SourceKind, TemporalFrame,
 };
-pub use revision::{BeliefNetwork, Change, JournalEntry, RevisionError, Standing};
+pub use revision::{BeliefNetwork, Change, JournalEntry, RevisionError, RevisionRecord, Standing};
 
 pub mod web;

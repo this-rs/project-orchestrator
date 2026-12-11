@@ -1175,6 +1175,14 @@ impl AgentSessionHandle {
                     calls.insert(id.clone(), (tool.clone(), input.clone()));
                 }
             }
+            // The input can arrive after the call was announced with an empty one.
+            ChatEvent::ToolUseInputResolved { id, input, .. } => {
+                if let Ok(mut calls) = self.web_fetches.lock() {
+                    if let Some((_, known)) = calls.get_mut(id) {
+                        *known = input.clone();
+                    }
+                }
+            }
             ChatEvent::ToolResult {
                 id,
                 result,
@@ -1209,11 +1217,27 @@ impl AgentSessionHandle {
                 let graph = Arc::clone(&self.graph);
                 let session_id = self.session_id.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = graph.create_epistemic_source(&captured.source).await {
+                    if captured.dropped > 0 {
+                        tracing::info!(
+                            %session_id,
+                            dropped = captured.dropped,
+                            "page too long: its last paragraphs were not assimilated"
+                        );
+                    }
+                    let written: anyhow::Result<()> = async {
+                        graph.create_epistemic_source(&captured.source).await?;
+                        graph.create_ingestion(&captured.ingestion).await?;
+                        for observation in &captured.observations {
+                            graph.create_observation(observation).await?;
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(e) = written {
                         tracing::warn!(
                             %session_id,
                             error = %e,
-                            "the source of a page read could not be recorded"
+                            "a page read could not be recorded"
                         );
                     }
                 });
@@ -6560,6 +6584,60 @@ mod session_record_tests {
             provider_session_id: None,
             structured_output: None,
             error: None,
+        }
+    }
+
+    /// A page read through a real turn is recorded, including when its input only
+    /// arrives after the call was announced with an empty one.
+    #[tokio::test]
+    async fn a_page_read_in_a_turn_is_recorded_as_a_source_and_observations() {
+        for late_input in [false, true] {
+            let (graph, provider, handle) = rig("native").await;
+            handle.send_message("go").await.unwrap();
+            let call = |input: serde_json::Value, complete: bool| AgentEvent::ToolCall {
+                id: "w1".into(),
+                name: "mcp__nexus__WebFetch".into(),
+                input,
+                category: nexus_claude::agent::ToolCategory::Other,
+                canonical: Some("WebFetch".into()),
+                input_complete: complete,
+                seq: None,
+                parent: None,
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while provider.state.turns_started.lock().unwrap().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the turn never started"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if late_input {
+                provider.state.push(call(serde_json::json!({}), false));
+            }
+            provider.state.push(call(
+                serde_json::json!({ "url": "https://example.org/spec?token=abc" }),
+                true,
+            ));
+            provider.state.push(AgentEvent::ToolResult {
+                id: "w1".into(),
+                output: Some(nexus_claude::agent::ToolOutput::Text(
+                    "Le seuil est 3.".into(),
+                )),
+                is_error: false,
+                seq: None,
+                parent: None,
+            });
+            while graph.epistemic_observations.read().await.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "nothing recorded (late input: {late_input})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let sources = graph.epistemic_sources.read().await;
+            let source = sources.values().next().unwrap();
+            assert_eq!(source.url.as_deref(), Some("https://example.org/spec"));
         }
     }
 

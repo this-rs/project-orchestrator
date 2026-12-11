@@ -1974,6 +1974,43 @@ impl NoteStore for Neo4jClient {
         Neo4jClient::create_epistemic_source(self, source).await
     }
 
+    async fn create_ingestion(
+        &self,
+        ingestion: &crate::epistemic::Ingestion,
+    ) -> anyhow::Result<()> {
+        Neo4jClient::create_ingestion(self, ingestion).await
+    }
+
+    async fn set_retracted(
+        &self,
+        id: Uuid,
+        retracted: bool,
+        cause: &str,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        Neo4jClient::set_retracted(self, id, retracted, cause).await
+    }
+
+    async fn set_contradiction(
+        &self,
+        a: Uuid,
+        b: Uuid,
+        open: bool,
+        cause: &str,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        Neo4jClient::set_contradiction(self, a, b, open, cause).await
+    }
+
+    async fn epistemic_standing(&self, id: Uuid) -> anyhow::Result<crate::epistemic::Standing> {
+        Neo4jClient::epistemic_standing(self, id).await
+    }
+
+    async fn revision_journal(
+        &self,
+        id: Uuid,
+    ) -> anyhow::Result<Vec<crate::epistemic::RevisionRecord>> {
+        Neo4jClient::revision_journal(self, id).await
+    }
+
     async fn create_observation(
         &self,
         observation: &crate::epistemic::Observation,

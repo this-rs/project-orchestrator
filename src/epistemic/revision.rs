@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -41,6 +42,15 @@ pub struct JournalEntry {
     pub cause: String,
 }
 
+/// A journal entry as persisted in the graph, dated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionRecord {
+    pub node: Uuid,
+    pub change: Change,
+    pub cause: String,
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Added,
@@ -48,6 +58,41 @@ pub enum Change {
     Restored,
     ContradictionOpened { with: Uuid },
     ContradictionResolved { with: Uuid },
+}
+
+impl Change {
+    /// The stored name of the change.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Change::Added => "added",
+            Change::Retracted => "retracted",
+            Change::Restored => "restored",
+            Change::ContradictionOpened { .. } => "contradiction_opened",
+            Change::ContradictionResolved { .. } => "contradiction_resolved",
+        }
+    }
+
+    /// The other side of a contradiction, when the change has one.
+    pub fn other(&self) -> Option<Uuid> {
+        match self {
+            Change::ContradictionOpened { with } | Change::ContradictionResolved { with } => {
+                Some(*with)
+            }
+            _ => None,
+        }
+    }
+
+    /// The inverse of [`Self::name`] and [`Self::other`].
+    pub fn from_stored(name: &str, other: Option<Uuid>) -> Option<Self> {
+        Some(match (name, other) {
+            ("added", _) => Change::Added,
+            ("retracted", _) => Change::Retracted,
+            ("restored", _) => Change::Restored,
+            ("contradiction_opened", Some(with)) => Change::ContradictionOpened { with },
+            ("contradiction_resolved", Some(with)) => Change::ContradictionResolved { with },
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -195,6 +240,31 @@ impl BeliefNetwork {
         Ok(Standing::Valid)
     }
 
+    /// The deductions resting, directly or not, on any of `ids`.
+    pub fn dependents(&self, ids: &[Uuid]) -> Vec<Uuid> {
+        let mut reached: HashSet<Uuid> = ids.iter().copied().collect();
+        let mut found = Vec::new();
+        loop {
+            let next: Vec<Uuid> = self
+                .nodes
+                .iter()
+                .filter(|(id, node)| {
+                    !reached.contains(id)
+                        && node
+                            .premises
+                            .as_ref()
+                            .is_some_and(|p| p.iter().any(|p| reached.contains(p)))
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if next.is_empty() {
+                return found;
+            }
+            reached.extend(next.iter().copied());
+            found.extend(next);
+        }
+    }
+
     pub fn journal(&self) -> &[JournalEntry] {
         &self.journal
     }
@@ -299,6 +369,20 @@ mod tests {
             net.contradict(a, a, "x"),
             Err(RevisionError::SelfContradiction)
         );
+    }
+
+    #[test]
+    fn dependents_are_found_through_a_chain() {
+        let mut net = BeliefNetwork::new();
+        let obs = Uuid::new_v4();
+        net.add_observation(obs, "lu").unwrap();
+        let d1 = deduce(vec![obs]);
+        net.add_deduction(&d1, "d1").unwrap();
+        let d2 = deduce(vec![d1.id]);
+        net.add_deduction(&d2, "d2").unwrap();
+        let found = net.dependents(&[obs]);
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&d1.id) && found.contains(&d2.id));
     }
 
     #[test]

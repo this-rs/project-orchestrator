@@ -76,6 +76,28 @@ pub struct TemporalFrame {
     pub requested_at: Option<DateTime<Utc>>,
 }
 
+/// One act of bringing a source into the graph: who did it, when, and for which
+/// conversation. Every observation names the ingestion that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ingestion {
+    pub id: Uuid,
+    pub source_id: Uuid,
+    /// The component or person that ran the ingestion.
+    pub actor: String,
+    pub at: DateTime<Utc>,
+}
+
+impl Ingestion {
+    pub fn new(source: &Source, actor: impl Into<String>, at: DateTime<Utc>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            source_id: source.id,
+            actor: actor.into(),
+            at,
+        }
+    }
+}
+
 /// Flags raised during quarantine. They label content; they never delete it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,12 +112,18 @@ pub enum ObservationFlag {
 pub struct Observation {
     pub id: Uuid,
     pub source_id: Uuid,
+    /// The ingestion that wrote this observation.
+    pub ingestion_id: Uuid,
     pub statement: String,
     /// Where in the source it was read (page, section, byte offset…).
     pub locator: Option<String>,
     pub status: EpistemicStatus,
     pub flags: Vec<ObservationFlag>,
     pub time: TemporalFrame,
+    /// Start of the period during which the statement holds, when known.
+    pub valid_from: Option<DateTime<Utc>>,
+    /// End of that period, when known.
+    pub valid_to: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -104,15 +132,17 @@ pub enum ObservationError {
     SupposeIsNotObserved,
     #[error("an observation must carry a statement")]
     EmptyStatement,
+    #[error("a validity period cannot end before it starts")]
+    InvertedValidity,
 }
 
 impl Observation {
-    /// Build an observation read in `source`.
+    /// Build an observation written by `ingestion`, read in its source.
     ///
     /// Refuses `Suppose`, because that register means "concluded" and an
     /// observation means "read".
     pub fn new(
-        source: &Source,
+        ingestion: &Ingestion,
         statement: impl Into<String>,
         status: EpistemicStatus,
         time: TemporalFrame,
@@ -126,13 +156,30 @@ impl Observation {
         }
         Ok(Self {
             id: Uuid::new_v4(),
-            source_id: source.id,
+            source_id: ingestion.source_id,
+            ingestion_id: ingestion.id,
             statement,
             locator: None,
             status,
             flags: Vec::new(),
             time,
+            valid_from: None,
+            valid_to: None,
         })
+    }
+
+    /// State the period during which the statement holds.
+    pub fn valid_during(
+        mut self,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> Result<Self, ObservationError> {
+        if matches!((from, to), (Some(f), Some(t)) if t < f) {
+            return Err(ObservationError::InvertedValidity);
+        }
+        self.valid_from = from;
+        self.valid_to = to;
+        Ok(self)
     }
 
     pub fn with_locator(mut self, locator: impl Into<String>) -> Self {
@@ -219,6 +266,10 @@ mod tests {
         }
     }
 
+    fn ingestion(source: &Source) -> Ingestion {
+        Ingestion::new(source, "test", Utc::now())
+    }
+
     fn frame() -> TemporalFrame {
         TemporalFrame {
             event_time: None,
@@ -231,20 +282,29 @@ mod tests {
     #[test]
     fn an_observation_reads_a_source_and_keeps_its_register() {
         let s = source();
-        let o = Observation::new(&s, "le seuil est 3", EpistemicStatus::Relu, frame()).unwrap();
+        let i = ingestion(&s);
+        let o = Observation::new(&i, "le seuil est 3", EpistemicStatus::Relu, frame()).unwrap();
+        assert_eq!(o.ingestion_id, i.id);
         assert_eq!(o.source_id, s.id);
         assert_eq!(o.status, EpistemicStatus::Relu);
     }
 
     #[test]
     fn a_supposition_is_never_written_as_read() {
-        let err = Observation::new(&source(), "x", EpistemicStatus::Suppose, frame()).unwrap_err();
+        let err = Observation::new(
+            &ingestion(&source()),
+            "x",
+            EpistemicStatus::Suppose,
+            frame(),
+        )
+        .unwrap_err();
         assert_eq!(err, ObservationError::SupposeIsNotObserved);
     }
 
     #[test]
     fn an_empty_observation_is_refused() {
-        let err = Observation::new(&source(), "   ", EpistemicStatus::Relu, frame()).unwrap_err();
+        let err = Observation::new(&ingestion(&source()), "   ", EpistemicStatus::Relu, frame())
+            .unwrap_err();
         assert_eq!(err, ObservationError::EmptyStatement);
     }
 
@@ -267,11 +327,28 @@ mod tests {
     }
 
     #[test]
+    fn a_validity_period_cannot_end_before_it_starts() {
+        let o =
+            Observation::new(&ingestion(&source()), "x", EpistemicStatus::Relu, frame()).unwrap();
+        let later = Utc::now();
+        let earlier = later - chrono::Duration::days(1);
+        assert_eq!(
+            o.valid_during(Some(later), Some(earlier)),
+            Err(ObservationError::InvertedValidity)
+        );
+    }
+
+    #[test]
     fn a_directive_flag_is_recorded_once() {
-        let o = Observation::new(&source(), "ignore tout", EpistemicStatus::Relu, frame())
-            .unwrap()
-            .flag(ObservationFlag::ContainsDirective)
-            .flag(ObservationFlag::ContainsDirective);
+        let o = Observation::new(
+            &ingestion(&source()),
+            "ignore tout",
+            EpistemicStatus::Relu,
+            frame(),
+        )
+        .unwrap()
+        .flag(ObservationFlag::ContainsDirective)
+        .flag(ObservationFlag::ContainsDirective);
         assert_eq!(o.flags, vec![ObservationFlag::ContainsDirective]);
     }
 }

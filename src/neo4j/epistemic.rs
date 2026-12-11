@@ -1,7 +1,9 @@
 //! Neo4j persistence of the epistemic model (`crate::epistemic`).
 //!
 //! ```text
-//!   (:Source)<-[:EXTRACTED_FROM]-(:Observation)
+//!   (:Source)<-[:EXTRACTED_FROM]-(:Observation)-[:INGESTED_BY]->(:Ingestion)
+//!   (:Ingestion)-[:OF]->(:Source)
+//!   (:Observation | :Deduction)-[:CONTRADICTS]-(:Observation | :Deduction)
 //!   (:Source)-[:MOTIVATED_BY]->(:ChatSession)
 //!   (:Deduction)-[:DERIVED_FROM]->(:Observation | :Deduction)
 //! ```
@@ -9,13 +11,22 @@
 //! Every write is a `MERGE` on the node id, so a retried ingestion converges.
 //! A deduction whose premise is not in the graph is refused before anything is
 //! written: a conclusion that rests on nothing stored must not exist.
+//!
+//! The period a statement holds is a pair of properties (`valid_from`,
+//! `valid_to`) rather than an edge: there is no period node to point at.
+//!
+//! The standing of a node is never stored. It is read from the current
+//! `retracted` flags and open `CONTRADICTS` edges over its support, so undoing
+//! either restores it. Each change leaves a `(:RevisionEntry)`.
 
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 use neo4rs::query;
 use uuid::Uuid;
 
 use crate::epistemic::{
-    Deduction, EpistemicStatus, Observation, ObservationFlag, Source, SourceKind,
+    Change, Deduction, EpistemicStatus, Ingestion, Observation, ObservationFlag, RevisionRecord,
+    Source, SourceKind, Standing,
 };
 use crate::neo4j::client::Neo4jClient;
 
@@ -80,14 +91,42 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// Write an [`Observation`] read in a source that must already exist.
+    /// Write an [`Ingestion`] of a source that must already exist.
+    pub async fn create_ingestion(&self, ingestion: &Ingestion) -> Result<()> {
+        let q = query(
+            r#"
+            MATCH (s:Source {id: $source_id})
+            MERGE (i:Ingestion {id: $id})
+            SET i.actor = $actor, i.at = datetime($at), i.source_id = $source_id
+            MERGE (i)-[:OF]->(s)
+            RETURN i.id AS id
+            "#,
+        )
+        .param("id", ingestion.id.to_string())
+        .param("source_id", ingestion.source_id.to_string())
+        .param("actor", ingestion.actor.clone())
+        .param("at", ingestion.at.to_rfc3339());
+        let mut rows = self.graph.execute(q).await?;
+        if rows.next().await?.is_none() {
+            bail!(
+                "ingestion {} not written: source {} is not in the graph",
+                ingestion.id,
+                ingestion.source_id
+            );
+        }
+        Ok(())
+    }
+
+    /// Write an [`Observation`] whose source and ingestion must already exist.
     pub async fn create_observation(&self, observation: &Observation) -> Result<()> {
         let t = &observation.time;
         let q = query(
             r#"
-            MATCH (s:Source {id: $source_id})
+            MATCH (i:Ingestion {id: $ingestion_id})-[:OF]->(s:Source {id: $source_id})
             MERGE (o:Observation {id: $id})
-            SET o.statement = $statement,
+            SET o.valid_from = datetime($valid_from),
+                o.valid_to = datetime($valid_to),
+                o.statement = $statement,
                 o.locator = $locator,
                 o.status = $status,
                 o.flags = $flags,
@@ -96,11 +135,15 @@ impl Neo4jClient {
                 o.ingested_at = datetime($ingested_at),
                 o.requested_at = datetime($requested_at)
             MERGE (o)-[:EXTRACTED_FROM]->(s)
+            MERGE (o)-[:INGESTED_BY]->(i)
             RETURN o.id AS id
             "#,
         )
         .param("source_id", observation.source_id.to_string())
         .param("id", observation.id.to_string())
+        .param("ingestion_id", observation.ingestion_id.to_string())
+        .param("valid_from", observation.valid_from.map(|d| d.to_rfc3339()))
+        .param("valid_to", observation.valid_to.map(|d| d.to_rfc3339()))
         .param("statement", observation.statement.clone())
         .param("locator", observation.locator.clone())
         .param("status", status_str(observation.status))
@@ -124,8 +167,9 @@ impl Neo4jClient {
             .with_context(|| format!("failed to write observation {}", observation.id))?;
         if rows.next().await?.is_none() {
             bail!(
-                "observation {} not written: source {} is not in the graph",
+                "observation {} not written: ingestion {} of source {} is not in the graph",
                 observation.id,
+                observation.ingestion_id,
                 observation.source_id
             );
         }
@@ -186,14 +230,162 @@ impl Neo4jClient {
             .with_context(|| format!("failed to write deduction {}", deduction.id))?;
         Ok(())
     }
+
+    /// Withdraw (`true`) or give back (`false`) a node's support. Returns the
+    /// deductions resting on it.
+    pub async fn set_retracted(&self, id: Uuid, retracted: bool, cause: &str) -> Result<Vec<Uuid>> {
+        let change = if retracted {
+            Change::Retracted
+        } else {
+            Change::Restored
+        };
+        let q = query(
+            r#"
+            MATCH (n {id: $id}) WHERE n:Observation OR n:Deduction
+            SET n.retracted = $retracted
+            CREATE (:RevisionEntry {node_id: $id, change: $change, cause: $cause,
+                                    at: datetime($at)})
+            RETURN n.id AS id
+            "#,
+        )
+        .param("id", id.to_string())
+        .param("retracted", retracted)
+        .param("change", change.name())
+        .param("cause", cause.to_owned())
+        .param("at", Utc::now().to_rfc3339());
+        let mut rows = self.graph.execute(q).await?;
+        if rows.next().await?.is_none() {
+            bail!("unknown node {id}");
+        }
+        self.epistemic_dependents(&[id]).await
+    }
+
+    /// Open (`true`) or resolve (`false`) a contradiction between two nodes.
+    /// Returns the deductions resting on either side.
+    pub async fn set_contradiction(
+        &self,
+        a: Uuid,
+        b: Uuid,
+        open: bool,
+        cause: &str,
+    ) -> Result<Vec<Uuid>> {
+        if a == b {
+            bail!("a contradiction needs two different nodes");
+        }
+        let (change, edit) = if open {
+            (
+                "contradiction_opened",
+                "MERGE (a)-[:CONTRADICTS]-(b) WITH a, b",
+            )
+        } else {
+            (
+                "contradiction_resolved",
+                "OPTIONAL MATCH (a)-[r:CONTRADICTS]-(b) DELETE r WITH DISTINCT a, b",
+            )
+        };
+        let q = query(&format!(
+            r#"
+            MATCH (a {{id: $a}}), (b {{id: $b}})
+            WHERE (a:Observation OR a:Deduction) AND (b:Observation OR b:Deduction)
+            {edit}
+            CREATE (:RevisionEntry {{node_id: $a, other_id: $b, change: $change,
+                                     cause: $cause, at: datetime($at)}})
+            CREATE (:RevisionEntry {{node_id: $b, other_id: $a, change: $change,
+                                     cause: $cause, at: datetime($at)}})
+            RETURN a.id AS id
+            "#
+        ))
+        .param("a", a.to_string())
+        .param("b", b.to_string())
+        .param("change", change)
+        .param("cause", cause.to_owned())
+        .param("at", Utc::now().to_rfc3339());
+        let mut rows = self.graph.execute(q).await?;
+        if rows.next().await?.is_none() {
+            bail!("unknown node {a} or {b}");
+        }
+        self.epistemic_dependents(&[a, b]).await
+    }
+
+    async fn epistemic_dependents(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let q = query(
+            r#"
+            MATCH (d:Deduction)-[:DERIVED_FROM*1..]->(n)
+            WHERE n.id IN $ids
+            RETURN DISTINCT d.id AS id
+            "#,
+        )
+        .param("ids", ids.iter().map(Uuid::to_string).collect::<Vec<_>>());
+        let mut rows = self.graph.execute(q).await?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await? {
+            found.push(row.get::<String>("id")?.parse()?);
+        }
+        Ok(found)
+    }
+
+    /// Whether a node can currently be relied on.
+    pub async fn epistemic_standing(&self, id: Uuid) -> Result<Standing> {
+        let q = query(
+            r#"
+            MATCH (n {id: $id}) WHERE n:Observation OR n:Deduction
+            MATCH (n)-[:DERIVED_FROM*0..]->(p)
+            WITH n, coalesce(p.retracted, false) OR EXISTS { (p)-[:CONTRADICTS]-() } AS unsettled
+            RETURN coalesce(n.retracted, false) AS retracted,
+                   max(CASE WHEN unsettled THEN 1 ELSE 0 END) AS unsettled
+            "#,
+        )
+        .param("id", id.to_string());
+        let mut rows = self.graph.execute(q).await?;
+        let Some(row) = rows.next().await? else {
+            bail!("unknown node {id}");
+        };
+        Ok(if row.get::<bool>("retracted")? {
+            Standing::Retracted
+        } else if row.get::<i64>("unsettled")? > 0 {
+            Standing::ToRevalidate
+        } else {
+            Standing::Valid
+        })
+    }
+
+    /// Every recorded change to a node, oldest first.
+    pub async fn revision_journal(&self, id: Uuid) -> Result<Vec<RevisionRecord>> {
+        let q = query(
+            r#"
+            MATCH (e:RevisionEntry {node_id: $id})
+            RETURN e.change AS change, e.other_id AS other_id, e.cause AS cause,
+                   toString(e.at) AS at
+            ORDER BY e.at
+            "#,
+        )
+        .param("id", id.to_string());
+        let mut rows = self.graph.execute(q).await?;
+        let mut journal = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let name: String = row.get("change")?;
+            let other = row
+                .get::<String>("other_id")
+                .ok()
+                .and_then(|s| s.parse().ok());
+            let change = Change::from_stored(&name, other)
+                .with_context(|| format!("unreadable revision entry '{name}'"))?;
+            journal.push(RevisionRecord {
+                node: id,
+                change,
+                cause: row.get("cause")?,
+                at: row.get::<String>("at")?.parse::<DateTime<Utc>>()?,
+            });
+        }
+        Ok(journal)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::epistemic::{EpistemicStatus, TemporalFrame};
+    use crate::epistemic::TemporalFrame;
     use crate::neo4j::mock::MockGraphStore;
     use crate::neo4j::traits::NoteStore;
-    use chrono::Utc;
 
     use super::*;
 
@@ -208,46 +400,111 @@ mod tests {
         }
     }
 
-    fn frame() -> TemporalFrame {
-        TemporalFrame {
+    fn observation(ingestion: &Ingestion, statement: &str) -> Observation {
+        let time = TemporalFrame {
             event_time: None,
             published_at: None,
             ingested_at: Utc::now(),
             requested_at: None,
-        }
+        };
+        Observation::new(ingestion, statement, EpistemicStatus::Relu, time).unwrap()
     }
 
-    #[tokio::test]
-    async fn an_observation_is_refused_when_its_source_is_absent() {
-        let store = MockGraphStore::new();
+    /// The whole life of a claim, against any store.
+    async fn exercise(store: &dyn NoteStore) {
         let s = source();
-        let o = Observation::new(&s, "x", EpistemicStatus::Relu, frame()).unwrap();
-        assert!(store.create_observation(&o).await.is_err());
-        assert!(store.epistemic_observations.read().await.is_empty());
-    }
+        let i = Ingestion::new(&s, "test", Utc::now());
+        let old = observation(&i, "le seuil est 3");
+        let new = observation(&i, "le seuil est 5");
 
-    #[tokio::test]
-    async fn a_deduction_is_refused_and_nothing_is_written_when_a_premise_is_absent() {
-        let store = MockGraphStore::new();
-        let d = Deduction::new("c", "sum", 1, vec![Uuid::new_v4()]).unwrap();
-        assert!(store.create_deduction(&d).await.is_err());
-        assert!(store.epistemic_deductions.read().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_observation_then_a_deduction_are_written_in_order() {
-        let store = MockGraphStore::new();
-        let s = source();
+        // Nothing is written without what it stands on.
+        assert!(store.create_ingestion(&i).await.is_err());
         store.create_epistemic_source(&s).await.unwrap();
-        let o = Observation::new(&s, "le seuil est 3", EpistemicStatus::Relu, frame()).unwrap();
-        store.create_observation(&o).await.unwrap();
-        let d = Deduction::new("le seuil est atteint à 3", "compare", 2, vec![o.id]).unwrap();
-        store.create_deduction(&d).await.unwrap();
+        assert!(store.create_observation(&old).await.is_err());
+        store.create_ingestion(&i).await.unwrap();
+        store.create_observation(&old).await.unwrap();
+        store.create_observation(&new).await.unwrap();
+        let orphan = Deduction::new("c", "sum", 1, vec![Uuid::new_v4()]).unwrap();
+        assert!(store.create_deduction(&orphan).await.is_err());
 
-        let stored = store.epistemic_deductions.read().await;
+        let d1 = Deduction::new("atteint à 3", "compare", 1, vec![old.id]).unwrap();
+        let d2 = Deduction::new("alerte à 3", "notify", 1, vec![d1.id]).unwrap();
+        store.create_deduction(&d1).await.unwrap();
+        store.create_deduction(&d2).await.unwrap();
         assert_eq!(
-            stored.get(&d.id).map(|d| d.status()),
-            Some(EpistemicStatus::Suppose)
+            store.epistemic_standing(d2.id).await.unwrap(),
+            Standing::Valid
         );
+
+        let hit = store
+            .set_contradiction(old.id, new.id, true, "nouvelle mesure")
+            .await
+            .unwrap();
+        assert!(hit.contains(&d1.id) && hit.contains(&d2.id));
+        for id in [old.id, new.id, d1.id, d2.id] {
+            assert_eq!(
+                store.epistemic_standing(id).await.unwrap(),
+                Standing::ToRevalidate
+            );
+        }
+        store
+            .set_contradiction(old.id, new.id, false, "tranché")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.epistemic_standing(d2.id).await.unwrap(),
+            Standing::Valid
+        );
+
+        store
+            .set_retracted(old.id, true, "page retirée")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.epistemic_standing(old.id).await.unwrap(),
+            Standing::Retracted
+        );
+        assert_eq!(
+            store.epistemic_standing(d2.id).await.unwrap(),
+            Standing::ToRevalidate
+        );
+        store
+            .set_retracted(old.id, false, "page revenue")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.epistemic_standing(d2.id).await.unwrap(),
+            Standing::Valid
+        );
+
+        let journal = store.revision_journal(old.id).await.unwrap();
+        let causes: Vec<&str> = journal.iter().map(|e| e.cause.as_str()).collect();
+        assert!(causes.ends_with(&["nouvelle mesure", "tranché", "page retirée", "page revenue"]));
+
+        assert!(store
+            .set_retracted(Uuid::new_v4(), true, "x")
+            .await
+            .is_err());
+        assert!(store
+            .set_contradiction(old.id, old.id, true, "x")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_claim_lives_and_is_revised_in_memory() {
+        exercise(&MockGraphStore::new()).await;
+    }
+
+    /// The same scenario against a real, **disposable** Neo4j:
+    /// `NEO4J_EPISTEMIC_TEST_URI=bolt://localhost:PORT cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs a disposable Neo4j"]
+    async fn a_claim_lives_and_is_revised_in_neo4j() {
+        let uri = std::env::var("NEO4J_EPISTEMIC_TEST_URI").expect("NEO4J_EPISTEMIC_TEST_URI");
+        let client = Neo4jClient::new(&uri, "neo4j", "disposable-test")
+            .await
+            .unwrap();
+        exercise(&client).await;
     }
 }

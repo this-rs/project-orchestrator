@@ -476,6 +476,11 @@ impl Neo4jClient {
             // Its chunks too: MERGE on DocumentChunk.id is the ingestion hot path.
             "CREATE CONSTRAINT document_id IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE",
             "CREATE CONSTRAINT document_chunk_id IF NOT EXISTS FOR (c:DocumentChunk) REQUIRE c.id IS UNIQUE",
+            // Epistemic nodes: every one is MERGEd on its id.
+            "CREATE CONSTRAINT epistemic_source_id IF NOT EXISTS FOR (s:Source) REQUIRE s.id IS UNIQUE",
+            "CREATE CONSTRAINT epistemic_ingestion_id IF NOT EXISTS FOR (i:Ingestion) REQUIRE i.id IS UNIQUE",
+            "CREATE CONSTRAINT epistemic_observation_id IF NOT EXISTS FOR (o:Observation) REQUIRE o.id IS UNIQUE",
+            "CREATE CONSTRAINT epistemic_deduction_id IF NOT EXISTS FOR (d:Deduction) REQUIRE d.id IS UNIQUE",
             // Workspace constraints
             "CREATE CONSTRAINT workspace_id IF NOT EXISTS FOR (w:Workspace) REQUIRE w.id IS UNIQUE",
             "CREATE CONSTRAINT workspace_slug IF NOT EXISTS FOR (w:Workspace) REQUIRE w.slug IS UNIQUE",
@@ -590,6 +595,7 @@ impl Neo4jClient {
             "CREATE INDEX document_session IF NOT EXISTS FOR (d:Document) ON (d.session_id)",
             // DocumentChunk.ordinal — every chunk read is ORDER BY ordinal.
             "CREATE INDEX document_chunk_ordinal IF NOT EXISTS FOR (c:DocumentChunk) ON (c.ordinal)",
+            "CREATE INDEX revision_entry_node IF NOT EXISTS FOR (e:RevisionEntry) ON (e.node_id)",
             // Workspace indexes
             "CREATE INDEX workspace_name IF NOT EXISTS FOR (w:Workspace) ON (w.name)",
             "CREATE INDEX ws_milestone_workspace IF NOT EXISTS FOR (wm:WorkspaceMilestone) ON (wm.workspace_id)",
