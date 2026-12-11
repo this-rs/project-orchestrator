@@ -2463,6 +2463,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         // Collect resolved import relationships in memory, then batch-write
         let mut import_rels: Vec<(String, String, String)> = Vec::new();
         let mut symbol_rels: Vec<(String, String, Option<Uuid>)> = Vec::new();
+        // Without a context, the file's SvelteKit app is discovered once, not per import.
+        let mut legacy_kit = None;
         for import in &parsed.imports {
             // Resolve imports to file paths (language-aware)
             let resolved_files = match ctx {
@@ -2472,7 +2474,12 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                     &parsed.language,
                     Some(&mut *c),
                 ),
-                None => self.resolve_imports_for_language(import, &parsed.path, &parsed.language),
+                None => self.resolve_imports_for_language(
+                    import,
+                    &parsed.path,
+                    &parsed.language,
+                    &mut legacy_kit,
+                ),
             };
             for target_file in &resolved_files {
                 import_rels.push((
@@ -3172,51 +3179,48 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     /// Handles: `./relative`, `../parent`, `@/alias` paths.
     /// Tries extensions: .ts, .tsx, .js, .jsx, then /index.ts, /index.js
     /// Skips bare specifiers (npm packages like `react`, `lodash`).
-    fn resolve_typescript_import(&self, import_path: &str, source_file: &str) -> Option<String> {
-        // Only resolve relative imports
-        if !import_path.starts_with('.') && !import_path.starts_with('@') {
-            return None; // npm package — skip
-        }
+    /// Filesystem-based TypeScript / JavaScript / Svelte resolution (the watcher's
+    /// single-file path, which has no project file list).
+    ///
+    /// `kit` holds the SvelteKit app of `source_file`, discovered on the first
+    /// import that needs it and reused for the file's other imports.
+    fn resolve_typescript_import(
+        &self,
+        import_path: &str,
+        source_file: &str,
+        kit: &mut Option<crate::resolver::sveltekit::SvelteKitApps>,
+    ) -> Option<String> {
+        use crate::resolver::sveltekit;
 
-        let source_path = Path::new(source_file);
-        let source_dir = source_path.parent()?;
-
-        let target = if import_path.starts_with('.') {
-            source_dir.join(import_path)
+        let source_file = source_file.replace('\\', "/");
+        let absolute = source_file.starts_with('/');
+        let target = Self::typescript_import_target(import_path, &source_file, |source| {
+            kit.get_or_insert_with(|| sveltekit::SvelteKitApps::discover(source))
+                .app_for(source)
+                .and_then(|app| app.expand(import_path))
+                .or_else(|| {
+                    // `@/x` resolves against the nearest package root, not the cwd.
+                    let rest = import_path.strip_prefix("@/")?;
+                    let mut root = Path::new(source).parent()?;
+                    while !root.join("tsconfig.json").exists()
+                        && !root.join("package.json").exists()
+                    {
+                        root = root.parent()?;
+                    }
+                    Some(root.join("src").join(rest).to_string_lossy().into_owned())
+                })
+        })?;
+        let target = if absolute {
+            format!("/{target}")
         } else {
-            // @/ alias — try to find project root with tsconfig
-            let mut root = source_dir;
-            loop {
-                if root.join("tsconfig.json").exists() || root.join("package.json").exists() {
-                    break;
-                }
-                root = root.parent()?;
-                if root.as_os_str().is_empty() {
-                    return None;
-                }
-            }
-            root.join("src").join(&import_path[2..]) // @/foo → src/foo
+            target
         };
 
-        // Try extensions in order
-        let extensions = [".ts", ".tsx", ".js", ".jsx"];
-        for ext in &extensions {
-            let with_ext = target.with_extension(&ext[1..]);
-            if with_ext.exists() {
-                return Some(normalize_path(&with_ext.to_string_lossy()));
-            }
-        }
-
-        // Try index files
-        let index_files = ["index.ts", "index.tsx", "index.js", "index.jsx"];
-        for idx in &index_files {
-            let index_path = target.join(idx);
-            if index_path.exists() {
-                return Some(normalize_path(&index_path.to_string_lossy()));
-            }
-        }
-
-        None
+        sveltekit::module_candidates(&target)
+            .into_iter()
+            .filter(|c| c != &target || sveltekit::has_module_extension(c))
+            .find(|c| Path::new(c).is_file())
+            .map(|c| normalize_path(&c))
     }
 
     /// Resolve a Python import path to a file path
@@ -3312,13 +3316,29 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     ///
     /// When a resolution context is provided, uses SuffixIndex for O(1) lookups
     /// and caches results. Falls back to filesystem-based resolution otherwise.
+    ///
+    /// Legacy filesystem-based resolution, for a file synced on its own.
+    /// `kit` caches the file's SvelteKit app across its imports (start with
+    /// `None` for each file).
     fn resolve_imports_for_language(
         &self,
         import: &ImportNode,
         parsed_path: &str,
         language: &str,
+        kit: &mut Option<crate::resolver::sveltekit::SvelteKitApps>,
     ) -> Vec<String> {
-        self.resolve_imports_for_language_with_ctx(import, parsed_path, language, None)
+        match language {
+            "rust" => self.resolve_rust_imports(&import.path, parsed_path),
+            "typescript" | "javascript" | "tsx" | "jsx" | "svelte" => self
+                .resolve_typescript_import(&import.path, parsed_path, kit)
+                .into_iter()
+                .collect(),
+            "python" => self
+                .resolve_python_import(&import.path, parsed_path)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Resolve import paths using optional ImportResolutionContext.
@@ -3342,11 +3362,12 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                         parsed_path,
                         &ctx.suffix_index,
                     ),
-                    "typescript" | "javascript" | "tsx" | "jsx" => {
+                    "typescript" | "javascript" | "tsx" | "jsx" | "svelte" => {
                         Self::resolve_typescript_import_indexed(
                             &import.path,
                             parsed_path,
                             &ctx.suffix_index,
+                            &ctx.sveltekit,
                         )
                         .into_iter()
                         .collect()
@@ -3433,21 +3454,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
 
                 result
             }
-            None => {
-                // Legacy fallback: filesystem-based resolution
-                match language {
-                    "rust" => self.resolve_rust_imports(&import.path, parsed_path),
-                    "typescript" | "javascript" | "tsx" | "jsx" => self
-                        .resolve_typescript_import(&import.path, parsed_path)
-                        .into_iter()
-                        .collect(),
-                    "python" => self
-                        .resolve_python_import(&import.path, parsed_path)
-                        .into_iter()
-                        .collect(),
-                    _ => Vec::new(),
-                }
-            }
+            // Legacy fallback: filesystem-based resolution
+            None => self.resolve_imports_for_language(import, parsed_path, language, &mut None),
         }
     }
 
@@ -3576,59 +3584,53 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         import_path: &str,
         source_file: &str,
         index: &crate::resolver::SuffixIndex,
+        sveltekit: &crate::resolver::sveltekit::SvelteKitApps,
     ) -> Option<String> {
-        // Only resolve relative imports and @/ aliases
-        if !import_path.starts_with('.') && !import_path.starts_with('@') {
-            return None; // npm package — skip
-        }
+        use crate::resolver::sveltekit;
 
+        let target = Self::typescript_import_target(import_path, source_file, |source| {
+            sveltekit
+                .app_for(source)
+                .and_then(|app| app.expand(import_path))
+        })?;
+        sveltekit::module_candidates(&target)
+            .into_iter()
+            .filter(|c| c != &target || sveltekit::has_module_extension(c))
+            .find_map(|c| index.get(&c).map(str::to_string))
+    }
+
+    /// Where a TypeScript / JavaScript / Svelte import points, before any
+    /// extension is tried: a path relative to nothing (leading `/` dropped,
+    /// `.`/`..` folded), or `None` for a package, a framework module
+    /// (`$app/*`, `$env/*`, `./$types`) or an unknown alias.
+    ///
+    /// `expand_alias` maps a SvelteKit alias (`$lib/x`, `kit.alias`) of the
+    /// importing file's app to a path.
+    fn typescript_import_target(
+        import_path: &str,
+        source_file: &str,
+        expand_alias: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        if crate::resolver::sveltekit::is_framework_module(import_path) {
+            return None;
+        }
+        // Windows paths (`C:\\proj\\src\\App.tsx`): the logic below splits on `/`.
+        let source_file = source_file.replace('\\', "/");
+        let source_file = source_file.as_str();
         if import_path.starts_with('.') {
-            // Relative import: resolve against source directory
             let source_dir = source_file
                 .rsplit_once('/')
                 .map(|(dir, _)| dir)
                 .unwrap_or("");
-            let target = resolve_relative_path(source_dir, import_path);
-
-            // Try extensions
-            let extensions = ["ts", "tsx", "js", "jsx"];
-            for ext in &extensions {
-                let with_ext = format!("{}.{}", target, ext);
-                if let Some(resolved) = index.get(&with_ext) {
-                    return Some(resolved.to_string());
-                }
-            }
-
-            // Try index files
-            let index_files = ["index.ts", "index.tsx", "index.js", "index.jsx"];
-            for idx in &index_files {
-                let index_path = format!("{}/{}", target, idx);
-                if let Some(resolved) = index.get(&index_path) {
-                    return Some(resolved.to_string());
-                }
-            }
-        } else if let Some(after_alias) = import_path.strip_prefix("@/") {
-            // @/ alias — try src/ prefix
-            let target = format!("src/{}", after_alias);
-
-            let extensions = ["ts", "tsx", "js", "jsx"];
-            for ext in &extensions {
-                let with_ext = format!("{}.{}", target, ext);
-                if let Some(resolved) = index.get(&with_ext) {
-                    return Some(resolved.to_string());
-                }
-            }
-
-            let index_files = ["index.ts", "index.tsx", "index.js", "index.jsx"];
-            for idx in &index_files {
-                let index_path = format!("{}/{}", target, idx);
-                if let Some(resolved) = index.get(&index_path) {
-                    return Some(resolved.to_string());
-                }
-            }
+            return Some(resolve_relative_path(source_dir, import_path));
         }
-
-        None
+        if let Some(expanded) = expand_alias(source_file) {
+            return Some(resolve_relative_path("", &expanded.replace('\\', "/")));
+        }
+        // `@/x` → `src/x` (Vite/Vue convention); any other bare specifier is a package.
+        import_path
+            .strip_prefix("@/")
+            .map(|rest| resolve_relative_path("src", rest))
     }
 
     /// Resolve Go import using SuffixIndex and go.mod module path.
@@ -7993,6 +7995,126 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    /// A SvelteKit app on disk, as the watcher's single-file path sees it:
+    /// a config at the root, `tsconfig.json` for `@/`, a page and its modules.
+    fn sveltekit_on_disk() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in ["src/lib/components", "src/routes", "src/shared"] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("svelte.config.js"),
+            "export default { kit: { alias: { $components: 'src/lib/components' } } };",
+        )
+        .unwrap();
+        for rel in [
+            "src/lib/api.ts",
+            "src/lib/components/Row.svelte",
+            "src/routes/+page.svelte",
+            "src/routes/+page.ts",
+            "src/shared/x.ts",
+        ] {
+            std::fs::write(root.join(rel), "").unwrap();
+        }
+        let root = root.to_string_lossy().replace('\\', "/");
+        let page = format!("{root}/src/routes/+page.svelte");
+        (dir, root, page)
+    }
+
+    /// Filesystem resolution (#1435): the SvelteKit app is DISCOVERED from the
+    /// source file, once per file, and `@/x` falls back to the nearest package
+    /// root. No project file list is involved.
+    #[tokio::test]
+    async fn test_resolve_typescript_import_discovers_the_sveltekit_app_on_disk() {
+        let (_dir, root, page) = sveltekit_on_disk();
+        let orch = Orchestrator::new(mock_app_state()).await.unwrap();
+        let mut kit = None;
+        {
+            let mut resolve =
+                |import: &str| orch.resolve_typescript_import(import, &page, &mut kit);
+
+            assert_eq!(resolve("$lib/api"), Some(format!("{root}/src/lib/api.ts")));
+            assert_eq!(
+                resolve("$components/Row.svelte"),
+                Some(format!("{root}/src/lib/components/Row.svelte"))
+            );
+            assert_eq!(
+                resolve("./+page"),
+                Some(format!("{root}/src/routes/+page.ts"))
+            );
+            // No kit alias matches `@/`: the nearest `tsconfig.json` is the root.
+            assert_eq!(
+                resolve("@/shared/x"),
+                Some(format!("{root}/src/shared/x.ts"))
+            );
+            assert_eq!(
+                resolve("$app/navigation"),
+                None,
+                "a framework module has no file"
+            );
+            assert_eq!(resolve("svelte"), None, "a package is never resolved");
+            assert_eq!(resolve("$lib/missing"), None);
+        }
+        assert!(
+            kit.is_some(),
+            "the app is discovered once and kept for the file"
+        );
+    }
+
+    /// The language switch, both without and with a resolution context.
+    #[tokio::test]
+    async fn test_resolve_imports_for_language_routes_svelte_python_and_the_rest() {
+        let (_dir, root, page) = sveltekit_on_disk();
+        let import = |path: &str| crate::neo4j::models::ImportNode {
+            path: path.to_string(),
+            alias: None,
+            items: Vec::new(),
+            file_path: page.clone(),
+            line: 1,
+            occurrence: 0,
+        };
+        let orch = Orchestrator::new(mock_app_state()).await.unwrap();
+        let api = format!("{root}/src/lib/api.ts");
+
+        // Legacy path: the app is discovered on disk.
+        let mut kit = None;
+        assert_eq!(
+            orch.resolve_imports_for_language(&import("$lib/api"), &page, "svelte", &mut kit),
+            vec![api.clone()]
+        );
+        // The same path, reached through the context-less fallback.
+        assert_eq!(
+            orch.resolve_imports_for_language_with_ctx(&import("$lib/api"), &page, "svelte", None),
+            vec![api.clone()]
+        );
+        // With a context: the SuffixIndex and the apps come from the synced paths.
+        let paths = vec![
+            format!("{root}/svelte.config.js"),
+            api.clone(),
+            page.clone(),
+        ];
+        let mut ctx = crate::resolver::ImportResolutionContext::new(&paths);
+        assert_eq!(
+            orch.resolve_imports_for_language_with_ctx(
+                &import("$lib/api"),
+                &page,
+                "svelte",
+                Some(&mut ctx),
+            ),
+            vec![api.clone()]
+        );
+        // Python and an unknown language take their own branches.
+        let app_py = format!("{root}/pkg/app.py");
+        assert!(orch
+            .resolve_imports_for_language(&import(".missing"), &app_py, "python", &mut None)
+            .is_empty());
+        assert!(orch
+            .resolve_imports_for_language(&import("x"), &page, "cobol", &mut None)
+            .is_empty());
+    }
+
     #[test]
     fn test_resolve_typescript_import_indexed_relative() {
         let paths = vec![
@@ -8007,6 +8129,7 @@ mod tests {
             "./Button",
             "src/components/App.tsx",
             &index,
+            &Default::default(),
         );
         assert_eq!(result, Some("src/components/Button.tsx".to_string()));
 
@@ -8015,6 +8138,7 @@ mod tests {
             "../utils/helpers",
             "src/components/App.tsx",
             &index,
+            &Default::default(),
         );
         assert_eq!(result, Some("src/utils/helpers.ts".to_string()));
     }
@@ -8032,6 +8156,7 @@ mod tests {
             "@/components/Button",
             "src/pages/Home.tsx",
             &index,
+            &Default::default(),
         );
         assert_eq!(result, Some("src/components/Button.tsx".to_string()));
     }
@@ -8042,9 +8167,147 @@ mod tests {
         let index = crate::resolver::SuffixIndex::build(&paths);
 
         // npm package — should return None
-        let result =
-            Orchestrator::resolve_typescript_import_indexed("react", "src/main.ts", &index);
+        let result = Orchestrator::resolve_typescript_import_indexed(
+            "react",
+            "src/main.ts",
+            &index,
+            &Default::default(),
+        );
         assert_eq!(result, None);
+    }
+
+    /// A SvelteKit app nested in a monorepo, as gonnado is (`frontend/`).
+    fn sveltekit_fixture() -> (
+        crate::resolver::SuffixIndex,
+        crate::resolver::sveltekit::SvelteKitApps,
+    ) {
+        let paths: Vec<String> = [
+            "/repo/frontend/svelte.config.js",
+            "/repo/frontend/src/lib/api.ts",
+            "/repo/frontend/src/lib/util.ts",
+            "/repo/frontend/src/lib/filters/shared.svelte.ts",
+            "/repo/frontend/src/lib/components/EventCard.svelte",
+            "/repo/frontend/src/lib/components/Row.svelte",
+            "/repo/frontend/src/routes/+page.svelte",
+            "/repo/frontend/src/routes/+page.ts",
+            "/repo/backend/src/lib/api.ts",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let index = crate::resolver::SuffixIndex::build(&paths);
+        // `SvelteKitApps::from_paths` reads the config from disk; give it inline.
+        let apps = crate::resolver::sveltekit::SvelteKitApps::from_apps(vec![
+            crate::resolver::sveltekit::KitApp::new(
+                "/repo/frontend",
+                "export default { kit: { alias: { $components: 'src/lib/components' } } };",
+            ),
+        ]);
+        (index, apps)
+    }
+
+    #[test]
+    fn test_resolve_sveltekit_imports_indexed() {
+        let (index, apps) = sveltekit_fixture();
+        let page = "/repo/frontend/src/routes/+page.svelte";
+        let resolve = |import: &str| {
+            Orchestrator::resolve_typescript_import_indexed(import, page, &index, &apps)
+        };
+
+        // `$lib` resolves inside THIS app, never to backend/src/lib/api.ts
+        assert_eq!(
+            resolve("$lib/api").as_deref(),
+            Some("/repo/frontend/src/lib/api.ts")
+        );
+        // a component, imported with its extension
+        assert_eq!(
+            resolve("$lib/components/EventCard.svelte").as_deref(),
+            Some("/repo/frontend/src/lib/components/EventCard.svelte")
+        );
+        // a runes module imported as `x.svelte`
+        assert_eq!(
+            resolve("$lib/filters/shared.svelte").as_deref(),
+            Some("/repo/frontend/src/lib/filters/shared.svelte.ts")
+        );
+        // kit.alias
+        assert_eq!(
+            resolve("$components/Row.svelte").as_deref(),
+            Some("/repo/frontend/src/lib/components/Row.svelte")
+        );
+        // ESM `.js` specifier of a TypeScript file
+        assert_eq!(
+            resolve("$lib/util.js").as_deref(),
+            Some("/repo/frontend/src/lib/util.ts")
+        );
+        // relative
+        assert_eq!(
+            resolve("./+page").as_deref(),
+            Some("/repo/frontend/src/routes/+page.ts")
+        );
+        assert_eq!(
+            Orchestrator::resolve_typescript_import_indexed(
+                "./Row.svelte",
+                "/repo/frontend/src/lib/components/EventCard.svelte",
+                &index,
+                &apps,
+            )
+            .as_deref(),
+            Some("/repo/frontend/src/lib/components/Row.svelte")
+        );
+    }
+
+    #[test]
+    fn test_typescript_import_target_reads_windows_paths() {
+        // Review #1435: the Windows binary is shipped; a source path with
+        // backslashes must still give the importing file's directory.
+        let target = |import: &str, alias: Option<&str>| {
+            Orchestrator::typescript_import_target(import, r"C:\proj\src\App.tsx", |_| {
+                alias.map(str::to_string)
+            })
+        };
+        assert_eq!(
+            target("./Button", None).as_deref(),
+            Some("C:/proj/src/Button")
+        );
+        assert_eq!(
+            target("../lib/util", None).as_deref(),
+            Some("C:/proj/lib/util")
+        );
+        assert_eq!(
+            target("$lib/api", Some(r"C:\proj\src\lib\api")).as_deref(),
+            Some("C:/proj/src/lib/api")
+        );
+    }
+
+    #[test]
+    fn test_sveltekit_framework_modules_stay_unresolved() {
+        // `$app/*`, `$env/*` and `./$types` are provided by the framework at
+        // build time; no file of the project may be taken for them.
+        let (index, apps) = sveltekit_fixture();
+        let page = "/repo/frontend/src/routes/+page.ts";
+        for import in [
+            "$app/navigation",
+            "$env/static/public",
+            "./$types",
+            "$service-worker",
+            "svelte",
+        ] {
+            assert_eq!(
+                Orchestrator::resolve_typescript_import_indexed(import, page, &index, &apps),
+                None,
+                "{import}"
+            );
+        }
+        // Outside any SvelteKit app, `$lib` means nothing.
+        assert_eq!(
+            Orchestrator::resolve_typescript_import_indexed(
+                "$lib/api",
+                "/repo/backend/src/main.ts",
+                &index,
+                &apps
+            ),
+            None
+        );
     }
 
     #[test]

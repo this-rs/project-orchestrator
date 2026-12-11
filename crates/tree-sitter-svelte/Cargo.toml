@@ -1,0 +1,26 @@
+[package]
+name = "tree-sitter-svelte"
+version = "1.0.2"
+edition = "2021"
+description = "Svelte 5 grammar for tree-sitter (ABI 14), with {@attach} support"
+license = "MIT"
+publish = false
+# Vendored from tree-sitter-grammars/tree-sitter-svelte v1.0.2 (commit 774a65a,
+# published on crates.io as tree-sitter-svelte-ng 1.0.2), by Amaan Qureshi.
+# Local patch: `attach.patch` adds the Svelte 5.29 `{@attach expr}` start-tag
+# attribute (node `attach_tag`); test in test/corpus/snippets.txt.
+# Why vendored rather than depended on: the published crate has no {@attach}
+# and was last released 2024-09. Decision 957eb49b (Project Orchestrator).
+#
+# Regenerate src/ after editing grammar.js (grammar.js requires the HTML grammar):
+#   npm install --ignore-scripts tree-sitter-html@0.23.0 tree-sitter-cli@0.25.10
+#   npx tree-sitter generate && npx tree-sitter test
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[dev-dependencies]
+tree-sitter = "0.27"
+
+[build-dependencies]
+cc = "1.2"

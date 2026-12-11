@@ -1,0 +1,28 @@
+diff --git a/grammar.js b/grammar.js
+index c39de05..843d374 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -119,6 +119,7 @@ module.exports = grammar(HTML, {
+           )),
+         ),
+         alias($.expression, $.attribute_name),
++        $.attach_tag,
+       ),
+     ),
+ 
+@@ -297,6 +298,15 @@ module.exports = grammar(HTML, {
+       '}',
+     ),
+ 
++    // Svelte 5.29+: `{@attach expr}` inside a start tag.
++    _attach_tag: _ => tag('@', 'attach'),
++    attach_tag: $ => seq(
++      '{',
++      alias($._attach_tag, $.expression_tag),
++      $._tag_value,
++      '}',
++    ),
++
+     attribute_name: _ => /[^<>{}"'/=\s]+/,
+ 
+     attribute_value: _ => /[^<>{}"'=\s]+/,

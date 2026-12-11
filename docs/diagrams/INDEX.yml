@@ -226,7 +226,8 @@ diagrams:
       - "backend:Cargo.toml"
       - "backend:xtask/**"
       - "backend:.cargo/config.toml"
-      - "backend:crates/**"
+      # Arbitrage : crates/tree-sitter-svelte est a po-svelte-indexing (grammaire du pipeline Svelte).
+      - "backend:crates/{neural-routing-core,neural-routing-gnn,neural-routing-nn,neural-routing-policy,neural-routing-runtime,tree-sitter-dart,tree-sitter-hcl}/**"
       - "backend:tests/*.rs"
       - "backend:.github/workflows/{ci,security,release}.yml"
       - "backend:.github/dependabot.yml"
@@ -410,7 +411,8 @@ diagrams:
     status: planned
     covers:
       - "backend:src/parser/{mod,ast_cache,helpers,noise_filter}.rs"
-      - "backend:src/resolver/**"
+      # Arbitrage : src/resolver/sveltekit.rs (alias SvelteKit) est a po-svelte-indexing.
+      - "backend:src/resolver/{mod,resolve_cache,suffix_index,symbol_table}.rs"
       - "backend:src/orchestrator/{mod,runner,watcher}.rs"
   - name: po-website-docs
     owner: theotime
@@ -505,3 +507,12 @@ diagrams:
       # Lecture des entiers non signes (compte, taille, duree) depuis le graphe : un
       # negatif est 0 ou None, jamais un geant. Transverse a tous les lecteurs src/neo4j/.
       - "backend:src/neo4j/unsigned.rs"
+  - name: po-svelte-indexing
+    owner: julien
+    status: verified
+    file: docs/diagrams/po-svelte-indexing.mmd
+    # Le pipeline Svelte 5 du graphe de code : grammaire, injection TypeScript, extracteur, alias SvelteKit.
+    covers:
+      - "backend:crates/tree-sitter-svelte/**"
+      - "backend:src/parser/languages/svelte.rs"
+      - "backend:src/resolver/sveltekit.rs"

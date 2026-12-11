@@ -135,6 +135,7 @@ tree-sitter-scala = "0.26"
 tree-sitter-zig = "1.1"
 tree-sitter-hcl = { path = "crates/tree-sitter-hcl" }
 tree-sitter-dart = { path = "crates/tree-sitter-dart" }
+tree-sitter-svelte = { path = "crates/tree-sitter-svelte" }
 
 # CLI
 clap = { version = "4.5", features = ["derive", "env"] }
