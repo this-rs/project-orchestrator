@@ -521,7 +521,7 @@ diagrams:
     owner: theotime
     status: verified
     file: docs/diagrams/po-knowledge-assimilation.mmd
-    verified_sha: 0053a526a
+    verified_sha: c4c83ee61
     covers:
       - "backend:src/epistemic/**"
       - "backend:src/neo4j/epistemic.rs"
