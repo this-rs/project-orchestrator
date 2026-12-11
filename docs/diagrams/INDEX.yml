@@ -516,12 +516,11 @@ diagrams:
       - "backend:crates/tree-sitter-svelte/**"
       - "backend:src/parser/languages/svelte.rs"
       - "backend:src/resolver/sveltekit.rs"
-||||||| parent of 1e25a9d2d (docs(diagrams): po-knowledge-assimilation, relevé contre 0053a526a)
   - name: po-knowledge-assimilation
     owner: theotime
     status: verified
     file: docs/diagrams/po-knowledge-assimilation.mmd
-    verified_sha: c4c83ee61
+    verified_sha: d81a8e06a
     covers:
       - "backend:src/epistemic/**"
       - "backend:src/neo4j/epistemic.rs"
