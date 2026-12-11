@@ -1857,7 +1857,8 @@ impl AgentSessionHandle {
     /// [`Self::send_message_relayed`] for a message the thread already shows (the send that
     /// carried it failed): it reaches the model without being stored or shown again.
     pub async fn send_message_again(self: &Arc<Self>, shown: &str, sent: &str) -> Result<()> {
-        self.send_relayed(shown, sent, true, Default::default()).await
+        self.send_relayed(shown, sent, true, Default::default())
+            .await
     }
 
     async fn send_message_relayed_with_turn(

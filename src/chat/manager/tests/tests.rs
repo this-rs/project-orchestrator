@@ -2981,9 +2981,8 @@ async fn the_builder_takes_its_path_from_the_snapshot_not_the_live_setting() {
     let manager = ChatManager::new_without_memory(state.neo4j, state.meili, test_config());
     // The live setting says B; the opening snapshot says A.
     crate::chat::process_env::set_operator_path(Some("/live-B:/bin".into()));
-    let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
-        "/snap-A:/bin".into(),
-    ));
+    let snapshot =
+        crate::chat::process_env::LaunchSnapshot::from_process_path(Some("/snap-A:/bin".into()));
     let spec = manager
         .build_agent_spec_with_launch(
             AgentSpecInput {
@@ -3038,9 +3037,8 @@ async fn the_nexus_mcp_env_path_comes_from_the_snapshot_too() {
     let manager = ChatManager::new_without_memory(state.neo4j, state.meili, config);
     // The live setting says B; the opening snapshot says A.
     crate::chat::process_env::set_operator_path(Some("/live-B:/bin".into()));
-    let snapshot = crate::chat::process_env::LaunchSnapshot::from_process_path(Some(
-        "/snap-A:/bin".into(),
-    ));
+    let snapshot =
+        crate::chat::process_env::LaunchSnapshot::from_process_path(Some("/snap-A:/bin".into()));
     let claims = crate::auth::jwt::Claims::service_account("toolchain-mcp");
     let spec = manager
         .build_agent_spec_with_launch(
@@ -3110,8 +3108,7 @@ async fn the_builtin_claude_resolves_its_cli_from_the_launch_snapshot() {
     }
     // The LIVE operator PATH says B; the opening snapshot says A.
     crate::chat::process_env::set_operator_path(Some(b.path().to_string_lossy().into_owned()));
-    let snapshot =
-        LaunchSnapshot::from_process_path(Some(a.path().to_string_lossy().into_owned()));
+    let snapshot = LaunchSnapshot::from_process_path(Some(a.path().to_string_lossy().into_owned()));
     let builtin = BuiltinProviders::new(None);
     let provider = builtin
         .get_with("claude-code", &snapshot)
@@ -11584,12 +11581,9 @@ async fn the_agent_system_init_lists_what_the_session_capabilities_do_not_cover(
     // A provider that declares neither: both are listed.
     let (manager, _graph, fake) = agent_manager();
     let wire = real_agent_system_init(&manager, &fake).await;
-    let degraded: Vec<String> =
-        serde_json::from_value(wire["degraded_features"].clone()).unwrap();
+    let degraded: Vec<String> = serde_json::from_value(wire["degraded_features"].clone()).unwrap();
     assert_host_hook_fallback(&wire, &degraded);
-    assert!(
-        degraded.iter().any(|d| d == "images") && degraded.iter().any(|d| d == "compaction")
-    );
+    assert!(degraded.iter().any(|d| d == "images") && degraded.iter().any(|d| d == "compaction"));
 }
 
 /// M2, gaps D2 and D3 of M0: what the provider's KIND tells beyond its capabilities

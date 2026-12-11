@@ -194,9 +194,8 @@ fn a_fallback_skips_held_models_and_never_returns_the_refused_pair() {
         ("claude-code", "claude-opus-5-5"),
         ("codex", "gpt-6.1-sol"),
     ];
-    let eligible = |provider: &str, model: &str| {
-        !(provider == "claude-code" && model == "claude-opus-5-5")
-    };
+    let eligible =
+        |provider: &str, model: &str| !(provider == "claude-code" && model == "claude-opus-5-5");
     assert_eq!(
         order_fallbacks(pool, "claude-code", Some("claude-fable-5-1"), eligible),
         Some(("codex".into(), "gpt-6.1-sol".into())),
@@ -235,9 +234,8 @@ fn the_project_pool_only_offers_usable_candidates() {
     use crate::chat::provider::cognitive::candidates::ModelFacts;
     let mut caps = nexus_claude::agent::Capabilities::default();
     caps.tools = true;
-    let facts = |healthy, allowed| {
-        ModelFacts::from_capabilities("a", "m", &caps, None, healthy, allowed)
-    };
+    let facts =
+        |healthy, allowed| ModelFacts::from_capabilities("a", "m", &caps, None, healthy, allowed);
     assert!(fallback_worthy(&facts(Some(true), true)));
     assert!(fallback_worthy(&facts(None, true)), "not measured stays in");
     assert!(!fallback_worthy(&facts(Some(false), true)), "unhealthy");
