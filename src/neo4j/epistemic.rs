@@ -496,15 +496,21 @@ mod tests {
         exercise(&MockGraphStore::new()).await;
     }
 
-    /// The same scenario against a real, **disposable** Neo4j:
-    /// `NEO4J_EPISTEMIC_TEST_URI=bolt://localhost:PORT cargo test -- --ignored`.
+    /// The same scenario against a real, disposable Neo4j. Coverage CI
+    /// provides PARITY_NEO4J_* during the workspace lib suite; the ordinary
+    /// unit job has no service, so only that job skips the real-store branch.
     #[tokio::test]
-    #[ignore = "needs a disposable Neo4j"]
     async fn a_claim_lives_and_is_revised_in_neo4j() {
-        let uri = std::env::var("NEO4J_EPISTEMIC_TEST_URI").expect("NEO4J_EPISTEMIC_TEST_URI");
-        let client = Neo4jClient::new(&uri, "neo4j", "disposable-test")
-            .await
-            .unwrap();
+        let Some(uri) = std::env::var("PARITY_NEO4J_URI")
+            .ok()
+            .or_else(|| std::env::var("NEO4J_EPISTEMIC_TEST_URI").ok())
+        else {
+            return;
+        };
+        let user = std::env::var("PARITY_NEO4J_USER").unwrap_or_else(|_| "neo4j".into());
+        let password =
+            std::env::var("PARITY_NEO4J_PASSWORD").unwrap_or_else(|_| "disposable-test".into());
+        let client = Neo4jClient::new(&uri, &user, &password).await.unwrap();
         exercise(&client).await;
     }
 }
