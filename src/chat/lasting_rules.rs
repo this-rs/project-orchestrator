@@ -1,9 +1,10 @@
 //! Lasting approvals ("always", P11b): where they are kept and how they are read back.
 //!
 //! What an `always` approval covers is decided by the backend's strict comparator
-//! (`session_grants::lasting_grant_for`): the IDENTICAL call, for a narrower set of calls
-//! than a session grant (no file write, a single simple command without redirection,
-//! operator or glob). A lasting rule is NEVER handed to a provider: not to the `allow`
+//! (`session_grants::lasting_grant_for`): an identical read/tool call, or the same
+//! allowlisted read-only command with arguments rechecked on every invocation, for a
+//! narrower set of calls than a session grant (no file write, chain, redirection or glob).
+//! A lasting rule is NEVER handed to a provider: not to the `allow`
 //! list of nexus, not to the Claude Code CLI's settings (`localSettings`,
 //! `updatedPermissions`). The provider is answered `once`; the backend answers itself the
 //! later requests a rule covers, in any session of the same person on the same project.
@@ -85,7 +86,7 @@ pub struct LastingRule {
     pub canonical: Option<String>,
     /// The call's input, as approved.
     pub input: Value,
-    /// What it covers, as the user is shown it (`Bash: cat README.md`).
+    /// What it covers, as the user is shown it (`Bash: cat (arguments variables)`).
     pub rule: String,
     pub created_at: DateTime<Utc>,
     /// The session where it was approved.
@@ -627,8 +628,11 @@ mod tests {
     fn a_rule_holds_for_its_person_and_project_only() {
         let (_d, store) = store();
         let alice = scope(&store, "alice", "proj");
-        keep(&alice, &bash("cat README.md"));
+        let rule = keep(&alice, &bash("cat README.md"));
+        assert_eq!(rule.rule, "Bash: cat (arguments variables)");
         assert!(covered(&alice, &bash("cat README.md")));
+        assert!(covered(&alice, &bash("cat another.txt")));
+        assert!(!covered(&alice, &bash("ls -la")));
         assert!(!covered(
             &scope(&store, "bob", "proj"),
             &bash("cat README.md")
@@ -690,14 +694,16 @@ mod tests {
         // A working directory inside the root that is a link escaping it.
         let link = root.join("escape");
         std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        assert!(LastingScope::of_session(
-            Some(&store),
-            Some("alice"),
-            Some("proj"),
-            Some(&root),
-            &link
-        )
-        .is_none());
+        assert!(
+            LastingScope::of_session(
+                Some(&store),
+                Some("alice"),
+                Some("proj"),
+                Some(&root),
+                &link
+            )
+            .is_none()
+        );
         // A link TO the root resolves to it: the same place.
         let alias = d.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
@@ -732,7 +738,7 @@ mod tests {
         let b = keep(&alice, &bash("ls"));
         assert_ne!(a.id, b.id);
         assert_ne!(a.rule, b.rule, "they read differently");
-        assert_eq!(a.rule, "Bash: ls [\"timeout\"=5000]");
+        assert_eq!(a.rule, "Bash: ls (arguments variables) [\"timeout\"=5000]");
         // Keys read as JSON strings (review of #714, nit C): a key holding `=` or `, `
         // never reads like two fields.
         let forged = AskedCall {
@@ -774,9 +780,11 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names
-            .iter()
-            .all(|n| n.ends_with(".json") || n.ends_with(".lock")));
+        assert!(
+            names
+                .iter()
+                .all(|n| n.ends_with(".json") || n.ends_with(".lock"))
+        );
     }
 
     #[test]
@@ -929,7 +937,7 @@ mod tests {
     /// a COMMAND in that session any more; a read of an absolute path still is.
     #[tokio::test]
     async fn after_a_command_that_may_move_the_shell_no_lasting_rule_covers_a_command() {
-        use super::super::session_grants::{cover, SessionGrants};
+        use super::super::session_grants::{SessionGrants, cover};
         let (_d, store) = store();
         let alice = scope(&store, "alice", "proj");
         let inside = project_root(&store).join("notes.txt");
@@ -970,7 +978,7 @@ mod tests {
     /// the root stays eligible and covered.
     #[tokio::test]
     async fn after_the_shell_moved_nothing_that_depends_on_the_cwd_is_offered_kept_or_covered() {
-        use super::super::session_grants::{cover, SessionGrants};
+        use super::super::session_grants::{SessionGrants, cover};
         let (d, store) = store();
         let alice = scope(&store, "alice", "proj");
         let root = project_root(&store);
