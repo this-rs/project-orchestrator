@@ -131,6 +131,16 @@ pub struct MockGraphStore {
     pub documents: RwLock<HashMap<Uuid, Document>>,
     /// Chunks keyed by their document's id (cascade deletion mirrors HAS_CHUNK)
     pub document_chunks: RwLock<HashMap<Uuid, Vec<DocumentChunk>>>,
+    /// Epistemic sources, observations and deductions keyed by id.
+    pub epistemic_sources: RwLock<HashMap<Uuid, crate::epistemic::Source>>,
+    pub epistemic_observations: RwLock<HashMap<Uuid, crate::epistemic::Observation>>,
+    pub epistemic_deductions: RwLock<HashMap<Uuid, crate::epistemic::Deduction>>,
+    pub epistemic_ingestions: RwLock<HashMap<Uuid, crate::epistemic::Ingestion>>,
+    /// Revision state, and when each journal entry was recorded (same order).
+    pub epistemic_beliefs: RwLock<(
+        crate::epistemic::BeliefNetwork,
+        Vec<chrono::DateTime<chrono::Utc>>,
+    )>,
     /// What `add_discussed` was asked, in order (the entity extraction of a chat message).
     pub discussed_calls: RwLock<Vec<DiscussedCall>>,
     /// LINKED_TO edges between a document and knowledge entities, stored
@@ -525,6 +535,11 @@ impl MockGraphStore {
             notes: RwLock::new(HashMap::new()),
             documents: RwLock::new(HashMap::new()),
             document_chunks: RwLock::new(HashMap::new()),
+            epistemic_sources: RwLock::new(HashMap::new()),
+            epistemic_observations: RwLock::new(HashMap::new()),
+            epistemic_deductions: RwLock::new(HashMap::new()),
+            epistemic_ingestions: RwLock::new(HashMap::new()),
+            epistemic_beliefs: RwLock::new(Default::default()),
             discussed_calls: RwLock::new(Vec::new()),
             document_links: RwLock::new(HashMap::new()),
             chat_sessions: RwLock::new(HashMap::new()),
@@ -12229,6 +12244,141 @@ impl NoteStore for MockGraphStore {
             .await
             .insert(document.id, Vec::new());
         self.upsert_document_chunks(document.id, chunks).await?;
+        Ok(())
+    }
+
+    async fn create_epistemic_source(&self, source: &crate::epistemic::Source) -> Result<()> {
+        self.epistemic_sources
+            .write()
+            .await
+            .insert(source.id, source.clone());
+        Ok(())
+    }
+
+    async fn create_ingestion(&self, ingestion: &crate::epistemic::Ingestion) -> Result<()> {
+        if !self
+            .epistemic_sources
+            .read()
+            .await
+            .contains_key(&ingestion.source_id)
+        {
+            anyhow::bail!(
+                "ingestion {} not written: source {} is not in the graph",
+                ingestion.id,
+                ingestion.source_id
+            );
+        }
+        self.epistemic_ingestions
+            .write()
+            .await
+            .insert(ingestion.id, ingestion.clone());
+        Ok(())
+    }
+
+    async fn set_retracted(&self, id: Uuid, retracted: bool, cause: &str) -> Result<Vec<Uuid>> {
+        let mut beliefs = self.epistemic_beliefs.write().await;
+        let (net, dates) = &mut *beliefs;
+        if retracted {
+            net.retract(id, cause)?;
+        } else {
+            net.restore(id, cause)?;
+        }
+        dates.resize(net.journal().len(), Utc::now());
+        Ok(net.dependents(&[id]))
+    }
+
+    async fn set_contradiction(
+        &self,
+        a: Uuid,
+        b: Uuid,
+        open: bool,
+        cause: &str,
+    ) -> Result<Vec<Uuid>> {
+        let mut beliefs = self.epistemic_beliefs.write().await;
+        let (net, dates) = &mut *beliefs;
+        if open {
+            net.contradict(a, b, cause)?;
+        } else {
+            net.resolve_contradiction(a, b, cause)?;
+        }
+        dates.resize(net.journal().len(), Utc::now());
+        Ok(net.dependents(&[a, b]))
+    }
+
+    async fn epistemic_standing(&self, id: Uuid) -> Result<crate::epistemic::Standing> {
+        Ok(self.epistemic_beliefs.read().await.0.standing(id)?)
+    }
+
+    async fn revision_journal(&self, id: Uuid) -> Result<Vec<crate::epistemic::RevisionRecord>> {
+        let beliefs = self.epistemic_beliefs.read().await;
+        Ok(beliefs
+            .0
+            .journal()
+            .iter()
+            .zip(&beliefs.1)
+            .filter(|(entry, _)| entry.node == id)
+            .map(|(entry, at)| crate::epistemic::RevisionRecord {
+                node: entry.node,
+                change: entry.change.clone(),
+                cause: entry.cause.clone(),
+                at: *at,
+            })
+            .collect())
+    }
+
+    async fn create_observation(&self, observation: &crate::epistemic::Observation) -> Result<()> {
+        let ingested = self
+            .epistemic_ingestions
+            .read()
+            .await
+            .get(&observation.ingestion_id)
+            .is_some_and(|i| i.source_id == observation.source_id);
+        if !ingested {
+            anyhow::bail!(
+                "observation {} not written: ingestion {} of source {} is not in the graph",
+                observation.id,
+                observation.ingestion_id,
+                observation.source_id
+            );
+        }
+        self.epistemic_observations
+            .write()
+            .await
+            .insert(observation.id, observation.clone());
+        let mut beliefs = self.epistemic_beliefs.write().await;
+        let (net, dates) = &mut *beliefs;
+        // A retried write finds the node already there: that is the MERGE.
+        let _ = net.add_observation(observation.id, "ingested");
+        dates.resize(net.journal().len(), Utc::now());
+        Ok(())
+    }
+
+    async fn create_deduction(&self, deduction: &crate::epistemic::Deduction) -> Result<()> {
+        let missing: Vec<String> = {
+            let observations = self.epistemic_observations.read().await;
+            let deductions = self.epistemic_deductions.read().await;
+            deduction
+                .premises
+                .iter()
+                .filter(|p| !observations.contains_key(p) && !deductions.contains_key(p))
+                .map(Uuid::to_string)
+                .collect()
+        };
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "deduction {} refused: premises not in the graph: {}",
+                deduction.id,
+                missing.join(", ")
+            );
+        }
+        self.epistemic_deductions
+            .write()
+            .await
+            .insert(deduction.id, deduction.clone());
+        let mut beliefs = self.epistemic_beliefs.write().await;
+        let (net, dates) = &mut *beliefs;
+        let _ = net.add_deduction(deduction, "deduced");
+        dates.resize(net.journal().len(), Utc::now());
         Ok(())
     }
 

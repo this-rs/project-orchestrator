@@ -918,6 +918,13 @@ Manage knowledge notes.
 | list_rfcs | `project_id` | List all RFCs with lifecycle state |
 | advance_rfc | `note_id` (req), `trigger` (req) | Fire lifecycle transition on RFC (propose/accept/implement/reject) |
 | get_rfc_status | `note_id` (req) | Get RFC lifecycle status and protocol run details |
+| epistemic_standing | `claim_id` (req) | Read the derived standing of an observation or deduction; never treat it as a stored certainty. |
+| epistemic_journal | `claim_id` (req) | Read the causal revision journal for a claim. |
+| epistemic_retract | `claim_id`, `cause` (req) | Retract a claim and revalidate dependent deductions. |
+| epistemic_restore | `claim_id`, `cause` (req) | Restore a retracted claim and recompute dependent standings. |
+| epistemic_contradict | `claim_id`, `other_id`, `cause` (req) | Record a contradiction between two claims. |
+| epistemic_resolve | `claim_id`, `other_id`, `cause` (req) | Resolve a contradiction and recompute standings. |
+| epistemic_deduce | `statement`, `rule`, `premises` (req), `rule_version` | Create an explicitly derived claim with named premises; never assimilate it as source text. |
 
 ## workspace
 Manage workspaces.

@@ -1010,6 +1010,9 @@ pub struct AgentSessionHandle {
     /// Whether an oversized tool result is spilled out of the transcript
     /// (`super::spill`): the budget and preview sizes this session keeps.
     spill: SpillConfig,
+    /// The page reads in flight, by tool-call id: the tool and its input, kept until the
+    /// result arrives so the page is recorded as a source (`epistemic::web`).
+    web_fetches: std::sync::Mutex<std::collections::HashMap<String, (String, serde_json::Value)>>,
     /// Where what the provider says about its account's limits goes (QUOTA): the registry the
     /// router and the send path read. `None`: nothing is kept.
     quota: Option<Arc<super::provider::quota::QuotaRegistry>>,
@@ -1159,6 +1162,90 @@ impl AgentSessionHandle {
         }
     }
 
+    /// Record a successful page read as a source, from its call and its result.
+    ///
+    /// A failed write is logged and never reaches the answer: provenance must not slow
+    /// down, or break, the conversation it documents.
+    fn record_page_read(&self, event: &ChatEvent) {
+        match event {
+            ChatEvent::ToolUse {
+                id, tool, input, ..
+            } if crate::epistemic::web::is_web_fetch(tool) => {
+                if let Ok(mut calls) = self.web_fetches.lock() {
+                    calls.insert(id.clone(), (tool.clone(), input.clone()));
+                }
+            }
+            // The input can arrive after the call was announced with an empty one.
+            ChatEvent::ToolUseInputResolved { id, input, .. } => {
+                if let Ok(mut calls) = self.web_fetches.lock() {
+                    if let Some((_, known)) = calls.get_mut(id) {
+                        *known = input.clone();
+                    }
+                }
+            }
+            ChatEvent::ToolResult {
+                id,
+                result,
+                is_error,
+                ..
+            } => {
+                let call = self
+                    .web_fetches
+                    .lock()
+                    .ok()
+                    .and_then(|mut calls| calls.remove(id));
+                let Some((tool, input)) = call else {
+                    return;
+                };
+                let Some(captured) = crate::epistemic::web::capture(
+                    &tool,
+                    &input,
+                    result,
+                    *is_error,
+                    self.uuid,
+                    chrono::Utc::now(),
+                ) else {
+                    return;
+                };
+                if captured.screening.directive {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        matched = ?captured.screening.matched,
+                        "a fetched page contains directives: kept as data, never obeyed"
+                    );
+                }
+                let graph = Arc::clone(&self.graph);
+                let session_id = self.session_id.clone();
+                tokio::spawn(async move {
+                    if captured.dropped > 0 {
+                        tracing::info!(
+                            %session_id,
+                            dropped = captured.dropped,
+                            "page too long: its last paragraphs were not assimilated"
+                        );
+                    }
+                    let written: anyhow::Result<()> = async {
+                        graph.create_epistemic_source(&captured.source).await?;
+                        graph.create_ingestion(&captured.ingestion).await?;
+                        for observation in &captured.observations {
+                            graph.create_observation(observation).await?;
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(e) = written {
+                        tracing::warn!(
+                            %session_id,
+                            error = %e,
+                            "a page read could not be recorded"
+                        );
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// [`Self::emit`] for one event; returns the id of a permission request a grant of
     /// this session covers, and that grant as the user is shown it.
     async fn emit_one(
@@ -1166,6 +1253,9 @@ impl AgentSessionHandle {
         mut event: ChatEvent,
     ) -> Option<(String, super::session_grants::Cover)> {
         self.touch();
+        // Provenance of the pages read (`epistemic::web`): recorded from the whole result,
+        // before any spill shortens it. The write runs on its own task, never awaited here.
+        self.record_page_read(&event);
         // Spill an oversized tool result BEFORE it reaches the transcript, the
         // observers and the broadcast: the stored `tool_result` (the model-facing
         // copy) keeps a bounded preview, and the full text lands in a
@@ -4043,6 +4133,7 @@ impl AgentRuntime {
             retry: std::sync::RwLock::new(RetryConfig::default()),
             outage: std::sync::Mutex::new(TurnHold::new(provider_id)),
             spill: self.spill,
+            web_fetches: std::sync::Mutex::new(std::collections::HashMap::new()),
             quota: self.quota.read().unwrap_or_else(|e| e.into_inner()).clone(),
             admission: self
                 .gate
@@ -6493,6 +6584,60 @@ mod session_record_tests {
             provider_session_id: None,
             structured_output: None,
             error: None,
+        }
+    }
+
+    /// A page read through a real turn is recorded, including when its input only
+    /// arrives after the call was announced with an empty one.
+    #[tokio::test]
+    async fn a_page_read_in_a_turn_is_recorded_as_a_source_and_observations() {
+        for late_input in [false, true] {
+            let (graph, provider, handle) = rig("native").await;
+            handle.send_message("go").await.unwrap();
+            let call = |input: serde_json::Value, complete: bool| AgentEvent::ToolCall {
+                id: "w1".into(),
+                name: "mcp__nexus__WebFetch".into(),
+                input,
+                category: nexus_claude::agent::ToolCategory::Other,
+                canonical: Some("WebFetch".into()),
+                input_complete: complete,
+                seq: None,
+                parent: None,
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while provider.state.turns_started.lock().unwrap().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the turn never started"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if late_input {
+                provider.state.push(call(serde_json::json!({}), false));
+            }
+            provider.state.push(call(
+                serde_json::json!({ "url": "https://example.org/spec?token=abc" }),
+                true,
+            ));
+            provider.state.push(AgentEvent::ToolResult {
+                id: "w1".into(),
+                output: Some(nexus_claude::agent::ToolOutput::Text(
+                    "Le seuil est 3.".into(),
+                )),
+                is_error: false,
+                seq: None,
+                parent: None,
+            });
+            while graph.epistemic_observations.read().await.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "nothing recorded (late input: {late_input})"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let sources = graph.epistemic_sources.read().await;
+            let source = sources.values().next().unwrap();
+            assert_eq!(source.url.as_deref(), Some("https://example.org/spec"));
         }
     }
 

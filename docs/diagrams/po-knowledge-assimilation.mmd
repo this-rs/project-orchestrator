@@ -1,0 +1,28 @@
+%% name: po-knowledge-assimilation
+%% covers: backend:src/epistemic/** backend:src/neo4j/epistemic.rs backend:src/api/epistemic_handlers.rs
+%% verified: d81a8e06a
+%% ---
+%% PROUVE : ce qu'une page lue ecrit dans le graphe et comment une affirmation se revise,
+%%   tel que le code le fait au sha ci-dessus.
+%%   Assimiler (Observation, lue) et deduire (Deduction, toujours SUPPOSE) sont deux types.
+%%   L'etat d'un noeud n'est jamais stocke : il se lit sur tout son soutien.
+%% NON COUVERT : aucune deduction n'est produite automatiquement (l'API en enregistre une
+%%   quand on lui donne regle et premisses) ; images, formules, schemas et preuves ne sont
+%%   pas extraits ; pas d'embedding ni de retention des observations.
+flowchart TD
+  DOC["document ingere"] --> QUAR["epistemic::injection::screen<br/>avertissement, fragments expurges"]
+  DOC --> CAPD["epistemic::web::capture_document<br/>Source document, hash des octets"]
+  CAPD --> SRC
+  CALL["ToolUse WebFetch<br/>(entree parfois resolue apres coup)"] --> RES["ToolResult reussi"]
+  RES --> CAP["epistemic::web::capture<br/>URL nettoyee, SHA-256, quarantaine"]
+  CAP -->|echec, adresse non web, corps vide| NONE["rien n'est ecrit"]
+  CAP --> SRC[("Source<br/>page (natif) ou summary (CLI)")]
+  SRC -->|MOTIVATED_BY| SESSION[("ChatSession")]
+  ING[("Ingestion")] -->|OF| SRC
+  OBS[("Observation x200 max<br/>relu, contains_directive")] -->|EXTRACTED_FROM| SRC
+  OBS -->|INGESTED_BY| ING
+  DED[("Deduction<br/>suppose, regle versionnee")] -->|DERIVED_FROM| OBS
+  OBS <-->|CONTRADICTS| OTHER[("Observation ou Deduction")]
+  API["/api/epistemic/* et note(epistemic_*)<br/>retract, restore, contradict, resolve, deduce"] --> CHANGE
+  CHANGE["set_retracted / set_contradiction"] --> LOG[("RevisionEntry<br/>cause, date")]
+  CHANGE --> READ["epistemic_standing<br/>Valid / ToRevalidate / Retracted"]
