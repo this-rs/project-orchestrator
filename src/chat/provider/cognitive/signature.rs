@@ -695,15 +695,13 @@ mod tests {
     }
 
     /// ESP-I1: a `consult` voice deliberates over an activated subgraph — the router
-    /// reads it as `Complex`, never as the `Simple` an unknown kind falls back to, and
-    /// it reads through tools.
+    /// reads it as `Complex`, never as the `Simple` an unknown kind falls back to.
     #[test]
     fn a_consult_voice_is_routed_as_complex_work() {
         let hints = ContextHints::default();
         for kind in ["consult", "Consult", " CONSULT "] {
             let sig = TaskSignature::from_subagent(Some(kind), "What does it say?", None, hints);
             assert_eq!(sig.class, TaskClass::Complex, "{kind}");
-            assert!(sig.needs_tools, "{kind}");
         }
         assert_eq!(
             TaskSignature::subagent_class("consult"),

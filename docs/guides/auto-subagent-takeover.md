@@ -111,8 +111,8 @@ Le nettoyage conserve les bornes existantes du manager. Ce n'est pas une garanti
 USD Codex : un coût d'abonnement/inconnu n'est pas un coût nul. Les plafonds agrégés
 parent/frères non réservables interdisent la revue au lieu d'inventer une réserve.
 
-`research` et `code-reviewer` ont un accès durable readonly. Les noms d'outils
-interdits seuls ne suffisent pas : Codex reçoit un sandbox readonly immuable,
+`research`, `code-reviewer` et `consult` ont un accès durable readonly. Les noms
+d'outils interdits seuls ne suffisent pas : Codex reçoit un sandbox readonly immuable,
 avec veto des élargissements natifs **avant Trust**. Les lectures MCP restent
 régies par leur propre politique, sans bascule globale en PlanOnly.
 
