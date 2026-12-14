@@ -1804,7 +1804,10 @@ pub trait NoteStore: Send + Sync {
     /// - `add_voices` links `(:ConsultRun)-[:VOICED_BY]->(:ChatSession)`, one per
     ///   voice; each session must exist. Existing voices are kept.
     /// - Moving to a final status (`completed`, `refused`, `failed`) stamps
-    ///   `completed_at`.
+    ///   `completed_at` (RFC 3339 UTC, from the caller's clock like `created_at`).
+    ///
+    /// The final-status guard holds under concurrency: the run's write lock is
+    /// taken before its status is read.
     ///
     /// Fails, writing nothing, when the run is unknown, when it already has a
     /// final status (a final status is never left), when a tree or voice
@@ -1831,8 +1834,12 @@ pub trait NoteStore: Send + Sync {
     /// scope and to every project an entity is attached to: a note's
     /// `project_id`; every project of a decision (through each of its tasks'
     /// plans, and attached directly); for the persona scope, also the project
-    /// of each known file or function through which the entity entered. One
-    /// excluded project is enough to drop the entity. A note attached to no
+    /// of each file or function the persona `KNOWS` through which the entity
+    /// entered. Files or functions the entity is linked to but that the
+    /// persona does not know are NOT considered (a note linked to a known file
+    /// of A and to an unknown file of an excluded B stays in scope) — a
+    /// choice awaiting the user's decision, see PR #1465. One excluded
+    /// project is enough to drop the entity. A note attached to no
     /// project at all (no `project_id`, entered through files of no project)
     /// stays in scope: nothing excludes it. A workspace drops the excluded
     /// projects entirely. An unknown scope yields an empty set. Both lists

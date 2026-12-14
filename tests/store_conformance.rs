@@ -3130,6 +3130,28 @@ pub mod conformance {
                 "the shared decision leaves the workspace when {excluded} is excluded"
             );
         }
+        // Documented behaviour, pending the user's decision (PR #1465): only
+        // the files the persona KNOWS count; a note of A also linked to B's
+        // file, unknown to persona A, stays in A's persona scope when B is
+        // excluded.
+        let straddling = a_note(Some(f.a.id), "note de A liée aussi au fichier de B");
+        store.create_note(&straddling).await.unwrap();
+        for path in &f.files {
+            store
+                .link_note_to_entity(straddling.id, &EntityType::File, path, None, None)
+                .await
+                .unwrap();
+        }
+        let persona_a = store
+            .scope_entities(&ConsultScope::Persona(f.persona_a.id), &[f.b.id])
+            .await
+            .unwrap();
+        assert!(
+            persona_a.notes.contains(&straddling.id),
+            "an unknown file's project is not considered: {persona_a:?}"
+        );
+        store.delete_note(straddling.id).await.unwrap();
+
         for project in [f.a.id, f.b.id] {
             let scoped = store
                 .scope_entities(&ConsultScope::Project(project), &[])

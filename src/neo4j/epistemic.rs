@@ -284,29 +284,37 @@ impl Neo4jClient {
             }
         }
 
-        // One statement: the producer is matched first and guards the whole
-        // write (a session deleted since the check writes nothing), a replay
-        // with another producer replaces the edge rather than adding one.
+        // One statement: the producer and every premise are matched first
+        // and guard the whole write (a session or a premise gone since the
+        // checks above writes nothing, so no deduction is left without its
+        // premises); a replay with another producer replaces the edge rather
+        // than adding one.
+        let mut distinct = premises.clone();
+        distinct.sort();
+        distinct.dedup();
         let q = query(
             r#"
             OPTIONAL MATCH (c:ChatSession {id: $session_id})
             WITH c WHERE $session_id IS NULL OR c IS NOT NULL
+            UNWIND $premises AS pid
+            OPTIONAL MATCH (o:Observation {id: pid})
+            OPTIONAL MATCH (e:Deduction {id: pid})
+            WITH c, collect(DISTINCT coalesce(o, e)) AS found
+            WHERE size(found) = size($premises)
             MERGE (d:Deduction {id: $id})
             SET d.statement = $statement,
                 d.rule = $rule,
                 d.rule_version = $rule_version,
                 d.status = $status
-            WITH d, c
+            WITH d, c, found
             OPTIONAL MATCH (d)-[old:PRODUCED_BY]->(prev)
             WHERE c IS NOT NULL AND prev <> c
             DELETE old
-            WITH DISTINCT d, c
+            WITH DISTINCT d, c, found
             FOREACH (_ IN CASE WHEN c IS NULL THEN [] ELSE [1] END |
                 MERGE (d)-[:PRODUCED_BY]->(c))
-            WITH d
-            UNWIND $premises AS pid
-            MATCH (p {id: pid})
-            WHERE p:Observation OR p:Deduction
+            WITH d, found
+            UNWIND found AS p
             MERGE (d)-[:DERIVED_FROM]->(p)
             RETURN count(p) AS linked
             "#,
@@ -317,7 +325,7 @@ impl Neo4jClient {
         .param("rule_version", i64::from(deduction.rule_version))
         .param("status", status_str(deduction.status()))
         .param("session_id", deduction.produced_by.map(|s| s.to_string()))
-        .param("premises", premises);
+        .param("premises", distinct);
         let mut rows = self
             .graph
             .execute(q)
@@ -464,11 +472,18 @@ impl Neo4jClient {
         let q = query(
             r#"
             MATCH (r:ConsultRun {id: $id})
+            // Take the run's write lock BEFORE reading its status (the
+            // documented `SET _LOCK_` idiom, removed at once): two concurrent
+            // updates then see each other's status, and a final status is
+            // never left even under concurrency.
+            SET r._lock = true
+            REMOVE r._lock
+            WITH r
             WHERE NOT r.status IN $final
             SET r.status = coalesce($status, r.status),
                 r.spent_json = coalesce($spent, r.spent_json),
                 r.digest_json = coalesce($digest, r.digest_json),
-                r.completed_at = CASE WHEN $status IN $final THEN datetime()
+                r.completed_at = CASE WHEN $status IN $final THEN datetime($now)
                                       ELSE r.completed_at END
             WITH r
             OPTIONAL MATCH (r)-[old:ACTIVATED]->()
@@ -487,6 +502,7 @@ impl Neo4jClient {
         )
         .param("id", id.to_string())
         .param("final", FINAL_CONSULT_STATUSES.to_vec())
+        .param("now", Utc::now().to_rfc3339())
         .param("status", update.status.map(|s| s.as_str()))
         .param(
             "spent",
