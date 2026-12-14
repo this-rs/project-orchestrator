@@ -2604,8 +2604,68 @@ pub mod conformance {
             ConsultStatus::Completed
         );
 
+        // The edges go with the nodes: a deleted parent or voice is no longer read back.
         store.delete_chat_session(parent.id).await.unwrap();
         store.delete_chat_session(voice.id).await.unwrap();
+        let orphaned = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(
+            orphaned.parent_session, None,
+            "MOTIVATED_BY went with the parent"
+        );
+        assert!(orphaned.voices.is_empty(), "VOICED_BY went with the voice");
+        assert_eq!(
+            orphaned.run.motivated_by, parent.id,
+            "the run keeps its own record"
+        );
+        store
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+    }
+
+    /// A spend that is not a finite number is refused before anything is
+    /// written: JSON cannot hold it, and the run would no longer read back.
+    pub async fn check_consult_run_refuses_non_finite_spend(store: &dyn GraphStore) {
+        let project = a_project("consult-finite");
+        store.create_project(&project).await.unwrap();
+        let parent = a_chat_session();
+        store.create_chat_session(&parent).await.unwrap();
+        let spend = |cost: f64| VoiceSpend {
+            session_id: parent.id,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: cost,
+        };
+
+        let mut bad = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        bad.spent = vec![spend(f64::NAN)];
+        assert!(store.create_consult_run(&bad).await.is_err());
+        assert!(store.get_consult_trace(bad.id).await.unwrap().is_none());
+
+        let run = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        store.create_consult_run(&run).await.unwrap();
+        for cost in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(store
+                .update_consult_run(
+                    run.id,
+                    &ConsultRunUpdate {
+                        status: Some(ConsultStatus::Deliberating),
+                        spent: Some(vec![spend(cost)]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err());
+        }
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(
+            trace.run, run,
+            "nothing was written, the run still reads back"
+        );
+
+        store.delete_chat_session(parent.id).await.unwrap();
         store
             .delete_project(project.id, &project.name)
             .await
@@ -2728,6 +2788,26 @@ pub mod conformance {
         );
         assert_eq!(found[0].produced_by, Some(voice.id));
 
+        // Replayed with another voice: the provenance is replaced, not doubled.
+        let second = a_chat_session();
+        store.create_chat_session(&second).await.unwrap();
+        store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    add_voices: vec![second.id],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let revoiced = voiced.clone().produced_by(second.id);
+        store.create_deduction(&revoiced).await.unwrap();
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        let found: Vec<&Deduction> = trace.deductions.iter().map(|t| &t.deduction).collect();
+        assert_eq!(found, vec![&revoiced], "one deduction, one producer");
+
+        store.delete_chat_session(second.id).await.unwrap();
         store.delete_chat_session(parent.id).await.unwrap();
         store.delete_chat_session(voice.id).await.unwrap();
         store
@@ -2980,6 +3060,93 @@ pub mod conformance {
         drop_scope_fixture(store, f).await;
     }
 
+    /// Consent holds on every project an entity is attached to: a note without
+    /// project that reached the scope through a file of an excluded project
+    /// stays out, and so does a decision of two projects when either is excluded.
+    pub async fn check_scope_entities_consent_on_every_attached_project(store: &dyn GraphStore) {
+        let f = scope_fixture(store).await;
+
+        // A note of no project, linked to B's file (which persona B knows).
+        let loose = a_note(None, "note sans projet sur store.rs");
+        store.create_note(&loose).await.unwrap();
+        store
+            .link_note_to_entity(loose.id, &EntityType::File, &f.files[1], None, None)
+            .await
+            .unwrap();
+        // A decision of a task whose plan belongs to A and to B, on A's file.
+        let plan = a_plan(f.a.id, "plan partagé", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        store.link_plan_to_project(plan.id, f.a.id).await.unwrap();
+        store.link_plan_to_project(plan.id, f.b.id).await.unwrap();
+        let task = a_task(Some("tâche partagée"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let mut shared = a_decision_with("décision de A et de B");
+        shared.status = DecisionStatus::Accepted;
+        store.create_decision(task.id, &shared).await.unwrap();
+        store
+            .add_decision_affects(shared.id, "file", &f.files[0], None)
+            .await
+            .unwrap();
+
+        let open = store
+            .scope_entities(&ConsultScope::Persona(f.persona_b.id), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            open,
+            ScopeEntities {
+                notes: sorted([f.notes_a[0], f.note_b, loose.id]),
+                decisions: sorted([f.decisions_a[0], f.decision_b, shared.id]),
+            },
+            "a note without project stays in scope when nothing excludes it"
+        );
+        let without_b = store
+            .scope_entities(&ConsultScope::Persona(f.persona_b.id), &[f.b.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            without_b,
+            ScopeEntities {
+                notes: vec![f.notes_a[0]],
+                decisions: vec![f.decisions_a[0]],
+            },
+            "excluding B drops the loose note on B's file and the decision shared with B"
+        );
+        for excluded in [f.a.id, f.b.id] {
+            let persona_a = store
+                .scope_entities(&ConsultScope::Persona(f.persona_a.id), &[excluded])
+                .await
+                .unwrap();
+            assert!(
+                !persona_a.decisions.contains(&shared.id),
+                "the shared decision leaves when {excluded} is excluded: {persona_a:?}"
+            );
+            let workspace = store
+                .scope_entities(&ConsultScope::Workspace(f.workspace.id), &[excluded])
+                .await
+                .unwrap();
+            assert!(
+                !workspace.decisions.contains(&shared.id),
+                "the shared decision leaves the workspace when {excluded} is excluded"
+            );
+        }
+        for project in [f.a.id, f.b.id] {
+            let scoped = store
+                .scope_entities(&ConsultScope::Project(project), &[])
+                .await
+                .unwrap();
+            assert!(
+                scoped.decisions.contains(&shared.id),
+                "the shared decision belongs to {project}"
+            );
+        }
+
+        store.delete_plan(plan.id).await.unwrap();
+        store.delete_decision(shared.id).await.unwrap();
+        store.delete_note(loose.id).await.unwrap();
+        drop_scope_fixture(store, f).await;
+    }
+
     /// From notes and decisions up to the personas that know what they touch,
     /// ranked by cumulated KNOWS weight.
     pub async fn check_personas_for_entities(store: &dyn GraphStore) {
@@ -3004,6 +3171,24 @@ pub mod conformance {
             .await
             .unwrap()
             .is_empty());
+
+        // Two notes linked to the same file are two paths; an id given twice
+        // counts once.
+        let twin = a_note(Some(f.a.id), "seconde note sur policy.rs");
+        store.create_note(&twin).await.unwrap();
+        store
+            .link_note_to_entity(twin.id, &EntityType::File, &f.files[0], None, None)
+            .await
+            .unwrap();
+        let ranked = store
+            .personas_for_entities(&[f.notes_a[0], twin.id, f.notes_a[0]])
+            .await
+            .unwrap();
+        let ids: Vec<Uuid> = ranked.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![f.persona_a.id, f.persona_b.id], "{ranked:?}");
+        assert!((ranked[0].1 - 1.2).abs() < 1e-9, "A: 0.6 + 0.6, {ranked:?}");
+        assert!((ranked[1].1 - 0.2).abs() < 1e-9, "B: 0.1 + 0.1, {ranked:?}");
+        store.delete_note(twin.id).await.unwrap();
 
         drop_scope_fixture(store, f).await;
     }
@@ -3034,7 +3219,19 @@ pub mod conformance {
         assert!((stored.energy - 0.9).abs() < 1e-9);
         assert!((stored.success_rate - 0.48).abs() < 1e-9);
         assert_eq!(stored.activation_count, 5);
-        assert!(stored.last_activated.is_some());
+        let recent = |at: Option<DateTime<Utc>>| {
+            at.is_some_and(|at| (Utc::now() - at).num_seconds().abs() < 300)
+        };
+        assert!(
+            recent(stored.last_activated),
+            "last_activated reads back: {:?}",
+            stored.last_activated
+        );
+        assert!(
+            recent(stored.updated_at),
+            "updated_at reads back: {:?}",
+            stored.updated_at
+        );
 
         for _ in 0..12 {
             store
@@ -3299,6 +3496,8 @@ macro_rules! all_checks {
                 check_datetime_roundtrip_and_arithmetic,
                 check_ordering_is_deterministic_across_pages,
                 check_consult_run_lifecycle,
+                check_consult_run_refuses_non_finite_spend,
+                check_scope_entities_consent_on_every_attached_project,
                 check_observation_sourced_from_a_graph_node,
                 check_deduction_provenance_produced_by,
                 check_scope_entities_persona_and_project,
