@@ -87,9 +87,10 @@ reste une décision du modèle, pas un verdict de vérification de l'hôte.
 La complexité vient ici de TaskSignature.from_subagent : classe du type demandé
 plus un bonus de longueur, pas une analyse sémantique du travail. Sans
 subagent_type, la base Simple vaut 2 et le bonus ne dépasse pas 2 : le seuil
-opérateur par défaut 6 ne déclenche donc pas de revue. research et code-reviewer
-sont toujours exclus. Le smoke live abaisse le seuil à 1 et demande explicitement
-general-purpose : il vérifie le câblage, pas cette classification par défaut.
+opérateur par défaut 6 ne déclenche donc pas de revue. research, code-reviewer
+et consult (voix de consultation, lecture seule) sont toujours exclus. Le smoke
+live abaisse le seuil à 1 et demande explicitement general-purpose : il vérifie
+le câblage, pas cette classification par défaut.
 
 La réservation physique reste tenue jusqu'à l'admission de la notification
 background, sans garder un ticket d'ouverture fictif. Une revue ne dit completed
