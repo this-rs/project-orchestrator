@@ -324,6 +324,9 @@ impl TaskSignature {
             "general-purpose" | "claude" | "fork" | "web-fetch" | "code-reviewer" => {
                 TaskClass::Complex
             }
+            // A consultation voice (ESP-I1): deliberates over an activated subgraph and
+            // answers with cited claims — synthesis, not a lookup.
+            "consult" => TaskClass::Complex,
             // Designing an approach rather than carrying it out.
             "plan" => TaskClass::Creative,
             _ => return None,
@@ -335,7 +338,7 @@ impl TaskSignature {
     fn subagent_needs_tools(kind: &str) -> bool {
         match kind.trim().to_lowercase().as_str() {
             "explore" | "claude-code-guide" | "general-purpose" | "plan" | "web-fetch"
-            | "claude" | "fork" | "research" | "code-reviewer" => true,
+            | "claude" | "fork" | "research" | "code-reviewer" | "consult" => true,
             _ => true,
         }
     }
@@ -689,5 +692,20 @@ mod tests {
         // PO types still need tools (they read files, run bash).
         assert!(sig(Some("research")).needs_tools);
         assert!(sig(Some("code-reviewer")).needs_tools);
+    }
+
+    /// ESP-I1: a `consult` voice deliberates over an activated subgraph — the router
+    /// reads it as `Complex`, never as the `Simple` an unknown kind falls back to.
+    #[test]
+    fn a_consult_voice_is_routed_as_complex_work() {
+        let hints = ContextHints::default();
+        for kind in ["consult", "Consult", " CONSULT "] {
+            let sig = TaskSignature::from_subagent(Some(kind), "What does it say?", None, hints);
+            assert_eq!(sig.class, TaskClass::Complex, "{kind}");
+        }
+        assert_eq!(
+            TaskSignature::subagent_class("consult"),
+            Some(TaskClass::Complex)
+        );
     }
 }
