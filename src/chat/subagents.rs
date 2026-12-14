@@ -167,6 +167,17 @@ pub(crate) fn resolve_subagent_type(name: &str) -> Option<SubagentTypeDef> {
             access: SessionAccess::ReadOnly,
             denied_tools: &["Edit", "Write", "NotebookEdit"],
         },
+        // ── Voice of a graph consultation (ESP-I1, RFC agents d'espace §3.2 step 4) ──
+        // Deliberates over an activated subgraph: read-only, and unable to delegate.
+        // The non-delegation comes from this read-only ceiling, not from a depth
+        // counter: the access refuses Bash, BashOutput, KillShell, Task and Agent
+        // (`policy.rs`, `READ_ONLY_DENIED_*`), and the `read_only` tool profile of its
+        // token withholds every write action — `chat.run_subagent` included.
+        "consult" => SubagentTypeDef {
+            class: TaskClass::Complex,
+            access: SessionAccess::ReadOnly,
+            denied_tools: &["Edit", "Write", "NotebookEdit"],
+        },
         _ => return None,
     })
 }
@@ -183,6 +194,7 @@ pub(crate) fn known_subagent_type_list() -> String {
         "web-fetch",
         "research",
         "code-reviewer",
+        "consult",
     ]
     .join(", ")
 }
