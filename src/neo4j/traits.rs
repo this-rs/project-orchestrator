@@ -1760,8 +1760,9 @@ pub trait NoteStore: Send + Sync {
     ///
     /// Provenance: when `deduction.produced_by` names a chat session, the
     /// deduction is linked `(:Deduction)-[:PRODUCED_BY]->(:ChatSession)`; an
-    /// absent session refuses the write, writing nothing. `None` writes no
-    /// edge: a deduction without provenance stays valid.
+    /// absent session refuses the write, writing nothing. A replay naming
+    /// another session replaces the edge (one producer per deduction). `None`
+    /// writes no edge: a deduction without provenance stays valid.
     async fn create_deduction(&self, deduction: &Deduction) -> Result<()>;
 
     /// Withdraw or restore a node's support; returns the deductions resting on it.
@@ -1791,7 +1792,7 @@ pub trait NoteStore: Send + Sync {
     /// | :Workspace)` (its `scope`).
     ///
     /// Fails, writing nothing, when the parent session or the consulted node is
-    /// absent. Idempotent on the id: a second call with the same id writes
+    /// absent, or when a spend is not a finite number. Idempotent on the id: a second call with the same id writes
     /// nothing over the existing run (a retry converges, a replay never resets
     /// a finished run).
     async fn create_consult_run(&self, run: &ConsultRun) -> Result<()>;
@@ -1806,12 +1807,13 @@ pub trait NoteStore: Send + Sync {
     ///   `completed_at`.
     ///
     /// Fails, writing nothing, when the run is unknown, when it already has a
-    /// final status (a final status is never left), or when a tree or voice
-    /// session is absent.
+    /// final status (a final status is never left), when a tree or voice
+    /// session is absent, or when a spend is not a finite number.
     async fn update_consult_run(&self, id: Uuid, update: &ConsultRunUpdate) -> Result<ConsultRun>;
 
     /// Read a run back with everything it wrote, from its edges: parent
-    /// session, consulted node, activated tree, voices, and the deductions
+    /// session, consulted node, activated tree, voices (an edge goes with the
+    /// node it reaches: a deleted session is no longer read back), and the deductions
     /// `PRODUCED_BY` one of its voices with the graph nodes they cite (through
     /// observations whose source is a [`crate::epistemic::SourceKind::GraphNode`]).
     /// `None` when the run is unknown. Lists are sorted by id.
@@ -1826,9 +1828,15 @@ pub trait NoteStore: Send + Sync {
     /// - workspace: the union of its projects' notes and decisions.
     ///
     /// `excluded_projects` (the parent session's consent) applies to every
-    /// scope: an entity of an excluded project is never returned, and a
-    /// workspace drops those projects entirely. An unknown scope yields an
-    /// empty set. Both lists are sorted by id.
+    /// scope and to every project an entity is attached to: a note's
+    /// `project_id`; every project of a decision (through each of its tasks'
+    /// plans, and attached directly); for the persona scope, also the project
+    /// of each known file or function through which the entity entered. One
+    /// excluded project is enough to drop the entity. A note attached to no
+    /// project at all (no `project_id`, entered through files of no project)
+    /// stays in scope: nothing excludes it. A workspace drops the excluded
+    /// projects entirely. An unknown scope yields an empty set. Both lists
+    /// are sorted by id.
     async fn scope_entities(
         &self,
         scope: &ConsultScope,
@@ -1839,7 +1847,7 @@ pub trait NoteStore: Send + Sync {
     /// files and functions it is `LINKED_TO` (note) or `AFFECTS` (decision),
     /// then to the personas that `KNOWS` them. Each persona is ranked by the
     /// sum of the `KNOWS` weights over every path, highest first (ties by id).
-    /// Unknown ids are ignored.
+    /// Unknown ids are ignored; an id given twice counts once.
     async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>>;
 
     /// Fold one consultation outcome into a persona: `activation_count` + 1,

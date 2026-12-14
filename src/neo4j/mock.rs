@@ -509,47 +509,61 @@ pub struct MockConsultRun {
 }
 
 impl MockGraphStore {
-    /// The project a decision belongs to: its task's plan's project, else the
-    /// project it is attached to directly (`coalesce(link.project, direct)`).
-    async fn mock_decision_project(&self, decision_id: Uuid) -> Option<Uuid> {
-        let task = self
+    /// Every project a decision is attached to: the projects of each of its
+    /// tasks' plans, and the projects it is attached to directly.
+    async fn mock_decision_projects(&self, decision_id: Uuid) -> Vec<Uuid> {
+        let tasks: Vec<Uuid> = self
             .task_decisions
             .read()
             .await
             .iter()
-            .find(|(_, ds)| ds.contains(&decision_id))
-            .map(|(t, _)| *t);
-        let via_task = match task {
-            Some(t) => {
-                let plan = self
-                    .plan_tasks
-                    .read()
-                    .await
-                    .iter()
-                    .find(|(_, ts)| ts.contains(&t))
-                    .map(|(p, _)| *p);
-                match plan {
-                    Some(plan) => self
-                        .project_plans
-                        .read()
-                        .await
-                        .iter()
-                        .find(|(_, ps)| ps.contains(&plan))
-                        .map(|(pr, _)| *pr),
-                    None => None,
-                }
-            }
-            None => None,
-        };
-        match via_task {
-            Some(p) => Some(p),
-            None => self
-                .project_decisions
+            .filter(|(_, ds)| ds.contains(&decision_id))
+            .map(|(t, _)| *t)
+            .collect();
+        let plans: Vec<Uuid> = self
+            .plan_tasks
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ts)| ts.iter().any(|t| tasks.contains(t)))
+            .map(|(p, _)| *p)
+            .collect();
+        let mut projects: Vec<Uuid> = self
+            .project_plans
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ps)| ps.iter().any(|p| plans.contains(p)))
+            .map(|(pr, _)| *pr)
+            .collect();
+        projects.extend(
+            self.project_decisions
                 .read()
                 .await
                 .iter()
-                .find(|(_, ds)| ds.contains(&decision_id))
+                .filter(|(_, ds)| ds.contains(&decision_id))
                 .map(|(p, _)| *p),
+        );
+        projects.sort();
+        projects.dedup();
+        projects
+    }
+
+    /// The project of a file (by path) or a function (by its graph id,
+    /// `path:name:line`), as Neo4j reads `x.project_id`.
+    async fn mock_code_project(&self, kind: &EntityType, id: &str) -> Option<Uuid> {
+        let files = self.files.read().await;
+        match kind {
+            EntityType::File => files.get(id).and_then(|f| f.project_id),
+            EntityType::Function => self
+                .functions
+                .read()
+                .await
+                .values()
+                .find(|f| format!("{}:{}:{}", f.file_path, f.name, f.line_start) == id)
+                .and_then(|f| files.get(&f.file_path))
+                .and_then(|f| f.project_id),
+            _ => None,
         }
     }
 }
@@ -12468,6 +12482,14 @@ impl NoteStore for MockGraphStore {
 
     async fn create_consult_run(&self, run: &crate::epistemic::model::ConsultRun) -> Result<()> {
         use crate::epistemic::model::ConsultScope;
+        if let Some(bad) = crate::epistemic::model::non_finite_spend(&run.spent) {
+            anyhow::bail!(
+                "consult run {} refused: spend of voice {} is not finite ({})",
+                run.id,
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
         if !self
             .chat_sessions
             .read()
@@ -12512,6 +12534,17 @@ impl NoteStore for MockGraphStore {
         id: Uuid,
         update: &crate::epistemic::model::ConsultRunUpdate,
     ) -> Result<crate::epistemic::model::ConsultRun> {
+        if let Some(bad) = update
+            .spent
+            .as_deref()
+            .and_then(crate::epistemic::model::non_finite_spend)
+        {
+            anyhow::bail!(
+                "consult run {id}: spend of voice {} is not finite ({})",
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
         let mut runs = self.consult_runs.write().await;
         let Some(entry) = runs.get_mut(&id) else {
             anyhow::bail!("unknown consult run {id}");
@@ -12562,8 +12595,22 @@ impl NoteStore for MockGraphStore {
     ) -> Result<Option<crate::epistemic::model::ConsultTrace>> {
         use crate::epistemic::model::{CitedNode, ConsultTrace, TracedDeduction};
         use crate::epistemic::SourceKind;
-        let Some(entry) = self.consult_runs.read().await.get(&id).cloned() else {
+        let Some(mut entry) = self.consult_runs.read().await.get(&id).cloned() else {
             return Ok(None);
+        };
+        // An edge goes with the node it reaches, as DETACH DELETE does.
+        let (parent, consulted) = {
+            let sessions = self.chat_sessions.read().await;
+            entry.voices.retain(|v| sessions.contains_key(v));
+            let parent = sessions.contains_key(&entry.parent).then_some(entry.parent);
+            use crate::epistemic::model::ConsultScope;
+            let consulted = match entry.consulted {
+                ConsultScope::Persona(p) => self.personas.read().await.contains_key(&p),
+                ConsultScope::Project(p) => self.projects.read().await.contains_key(&p),
+                ConsultScope::Workspace(w) => self.workspaces.read().await.contains_key(&w),
+            }
+            .then_some(entry.consulted);
+            (parent, consulted)
         };
         let producers = self.deduction_producers.read().await;
         let deductions = self.epistemic_deductions.read().await;
@@ -12606,8 +12653,8 @@ impl NoteStore for MockGraphStore {
         voices.sort();
         Ok(Some(ConsultTrace {
             run: entry.run,
-            parent_session: Some(entry.parent),
-            consulted: Some(entry.consulted),
+            parent_session: parent,
+            consulted,
             activated_tree: entry.tree,
             voices,
             deductions: traced,
@@ -12632,54 +12679,80 @@ impl NoteStore for MockGraphStore {
                     .unwrap_or_default(),
             ),
         };
-        let allowed = |project: Option<Uuid>| match project {
-            Some(p) => !excluded_projects.contains(&p),
-            None => true,
-        };
+        let excluded = |attached: &[Uuid]| attached.iter().any(|p| excluded_projects.contains(p));
         let notes = self.notes.read().await;
         let decisions = self.decisions.read().await;
         let mut found_notes: Vec<Uuid> = Vec::new();
         let mut found_decisions: Vec<Uuid> = Vec::new();
         match (scope, projects) {
             (ConsultScope::Persona(persona), _) => {
-                let mut known: std::collections::HashSet<String> = self
+                // What the persona KNOWS, with the project of each.
+                let mut known: HashMap<String, Option<Uuid>> = HashMap::new();
+                let files: Vec<String> = self
                     .persona_files
                     .read()
                     .await
                     .get(persona)
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
-                known.extend(
-                    self.persona_functions
-                        .read()
-                        .await
-                        .get(persona)
-                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default(),
-                );
+                for path in files {
+                    let project = self.mock_code_project(&EntityType::File, &path).await;
+                    known.insert(path, project);
+                }
+                let functions: Vec<String> = self
+                    .persona_functions
+                    .read()
+                    .await
+                    .get(persona)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                for id in functions {
+                    let project = self.mock_code_project(&EntityType::Function, &id).await;
+                    known.insert(id, project);
+                }
                 for (note_id, anchors) in self.note_anchors.read().await.iter() {
-                    let touches = anchors.iter().any(|a| {
-                        matches!(a.entity_type, EntityType::File | EntityType::Function)
-                            && known.contains(&a.entity_id)
-                    });
-                    if touches {
-                        if let Some(note) = notes.get(note_id) {
-                            if allowed(note.project_id) {
-                                found_notes.push(*note_id);
-                            }
-                        }
+                    let Some(note) = notes.get(note_id) else {
+                        continue;
+                    };
+                    let via: Vec<Option<Uuid>> = anchors
+                        .iter()
+                        .filter(|a| {
+                            matches!(a.entity_type, EntityType::File | EntityType::Function)
+                        })
+                        .filter_map(|a| known.get(&a.entity_id).copied())
+                        .collect();
+                    if via.is_empty() {
+                        continue;
+                    }
+                    let attached: Vec<Uuid> =
+                        via.into_iter().flatten().chain(note.project_id).collect();
+                    if !excluded(&attached) {
+                        found_notes.push(*note_id);
                     }
                 }
-                for (decision_id, affects) in self.decision_affects.read().await.iter() {
-                    let touches = affects.iter().any(|a| {
-                        (a.entity_type == "file" || a.entity_type == "function")
-                            && known.contains(&a.entity_id)
-                    });
-                    if touches
-                        && decisions.contains_key(decision_id)
-                        && allowed(self.mock_decision_project(*decision_id).await)
-                    {
-                        found_decisions.push(*decision_id);
+                let affects: Vec<(Uuid, Vec<Option<Uuid>>)> = self
+                    .decision_affects
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|(d, _)| decisions.contains_key(d))
+                    .map(|(d, rels)| {
+                        let via = rels
+                            .iter()
+                            .filter(|a| a.entity_type == "file" || a.entity_type == "function")
+                            .filter_map(|a| known.get(&a.entity_id).copied())
+                            .collect();
+                        (*d, via)
+                    })
+                    .collect();
+                for (decision_id, via) in affects {
+                    if via.is_empty() {
+                        continue;
+                    }
+                    let mut attached: Vec<Uuid> = via.into_iter().flatten().collect();
+                    attached.extend(self.mock_decision_projects(decision_id).await);
+                    if !excluded(&attached) {
+                        found_decisions.push(decision_id);
                     }
                 }
             }
@@ -12694,11 +12767,8 @@ impl NoteStore for MockGraphStore {
                     .map(|n| n.id)
                     .collect();
                 for id in decisions.keys() {
-                    if self
-                        .mock_decision_project(*id)
-                        .await
-                        .is_some_and(|p| projects.contains(&p))
-                    {
+                    let attached = self.mock_decision_projects(*id).await;
+                    if attached.iter().any(|p| projects.contains(p)) && !excluded(&attached) {
                         found_decisions.push(*id);
                     }
                 }
@@ -12716,14 +12786,15 @@ impl NoteStore for MockGraphStore {
     }
 
     async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
-        // Entity → the files and functions it touches (with multiplicity, one
-        // per edge, as the Cypher paths are counted).
+        // Entity (each id once) → the files and functions it touches, one per
+        // edge, as the Cypher paths are counted.
         let mut touched: Vec<(EntityType, String)> = Vec::new();
         let anchors = self.note_anchors.read().await;
         let affects = self.decision_affects.read().await;
         let notes = self.notes.read().await;
         let decisions = self.decisions.read().await;
-        for id in ids {
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.iter().filter(|id| seen.insert(**id)) {
             if notes.contains_key(id) {
                 for a in anchors.get(id).into_iter().flatten() {
                     if matches!(a.entity_type, EntityType::File | EntityType::Function) {

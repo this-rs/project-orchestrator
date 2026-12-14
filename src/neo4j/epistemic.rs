@@ -34,8 +34,8 @@ use neo4rs::query;
 use uuid::Uuid;
 
 use crate::epistemic::model::{
-    CitedNode, ConsultBudget, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultStatus,
-    ConsultTrace, ScopeEntities, TracedDeduction, VoiceSpend,
+    non_finite_spend, CitedNode, ConsultBudget, ConsultRun, ConsultRunUpdate, ConsultScope,
+    ConsultStatus, ConsultTrace, ScopeEntities, TracedDeduction, VoiceSpend,
 };
 use crate::epistemic::{
     Change, Deduction, EpistemicStatus, Ingestion, Observation, ObservationFlag, RevisionRecord,
@@ -46,17 +46,22 @@ use crate::neo4j::client::Neo4jClient;
 /// The final statuses of a run, as stored.
 const FINAL_CONSULT_STATUSES: [&str; 3] = ["completed", "refused", "failed"];
 
-/// The project of a decision: its task's plan's project, else the project it
-/// is attached to directly (same resolution as `list_decisions_by_status`).
-/// Expects `d` bound; leaves `d, project_id`.
-const DECISION_PROJECT: &str = r#"
+/// Every project a decision is attached to: the projects of each of its
+/// tasks' plans, and the projects it is attached to directly. Expects `d`
+/// bound, and carries the variables of `carry` (`"a, b,"` or `""`); leaves
+/// `d, <carry> attached_projects`.
+fn decision_projects(carry: &str) -> String {
+    format!(
+        r#"
     OPTIONAL MATCH (t:Task)-[:INFORMED_BY]->(d)
     OPTIONAL MATCH (proj:Project)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t)
-    WITH d, head(collect(proj.id)) AS via_task
+    WITH d, {carry} collect(DISTINCT proj.id) AS via_task
     OPTIONAL MATCH (direct:Project)-[:HAS_DECISION]->(d)
-    WITH d, via_task, head(collect(direct.id)) AS direct_project
-    WITH d, coalesce(via_task, direct_project) AS project_id
-"#;
+    WITH d, {carry} via_task, collect(DISTINCT direct.id) AS via_direct
+    WITH d, {carry} via_task + via_direct AS attached_projects
+"#
+    )
+}
 
 fn scope_label(scope: &ConsultScope) -> &'static str {
     match scope {
@@ -279,18 +284,31 @@ impl Neo4jClient {
             }
         }
 
+        // One statement: the producer is matched first and guards the whole
+        // write (a session deleted since the check writes nothing), a replay
+        // with another producer replaces the edge rather than adding one.
         let q = query(
             r#"
+            OPTIONAL MATCH (c:ChatSession {id: $session_id})
+            WITH c WHERE $session_id IS NULL OR c IS NOT NULL
             MERGE (d:Deduction {id: $id})
             SET d.statement = $statement,
                 d.rule = $rule,
                 d.rule_version = $rule_version,
                 d.status = $status
+            WITH d, c
+            OPTIONAL MATCH (d)-[old:PRODUCED_BY]->(prev)
+            WHERE c IS NOT NULL AND prev <> c
+            DELETE old
+            WITH DISTINCT d, c
+            FOREACH (_ IN CASE WHEN c IS NULL THEN [] ELSE [1] END |
+                MERGE (d)-[:PRODUCED_BY]->(c))
             WITH d
             UNWIND $premises AS pid
             MATCH (p {id: pid})
             WHERE p:Observation OR p:Deduction
             MERGE (d)-[:DERIVED_FROM]->(p)
+            RETURN count(p) AS linked
             "#,
         )
         .param("id", deduction.id.to_string())
@@ -298,25 +316,22 @@ impl Neo4jClient {
         .param("rule", deduction.rule.clone())
         .param("rule_version", i64::from(deduction.rule_version))
         .param("status", status_str(deduction.status()))
+        .param("session_id", deduction.produced_by.map(|s| s.to_string()))
         .param("premises", premises);
-        self.graph
-            .run(q)
+        let mut rows = self
+            .graph
+            .execute(q)
             .await
             .with_context(|| format!("failed to write deduction {}", deduction.id))?;
-
-        if let Some(session) = deduction.produced_by {
-            let link = query(
-                r#"
-                MATCH (d:Deduction {id: $id})
-                MATCH (c:ChatSession {id: $session_id})
-                MERGE (d)-[:PRODUCED_BY]->(c)
-                "#,
-            )
-            .param("id", deduction.id.to_string())
-            .param("session_id", session.to_string());
-            self.graph.run(link).await.with_context(|| {
-                format!("failed to link deduction {} to its voice", deduction.id)
-            })?;
+        let linked = match rows.next().await? {
+            Some(row) => row.get::<i64>("linked")?,
+            None => 0,
+        };
+        if linked == 0 {
+            bail!(
+                "deduction {} not written: its producer or its premises left the graph meanwhile",
+                deduction.id
+            );
         }
         Ok(())
     }
@@ -337,6 +352,14 @@ impl Neo4jClient {
 
     /// See [`crate::neo4j::traits::NoteStore::create_consult_run`].
     pub async fn create_consult_run(&self, run: &ConsultRun) -> Result<()> {
+        if let Some(bad) = non_finite_spend(&run.spent) {
+            bail!(
+                "consult run {} refused: spend of voice {} is not finite ({})",
+                run.id,
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
         let cypher = format!(
             r#"
             MATCH (c:ChatSession {{id: $parent}})
@@ -402,6 +425,13 @@ impl Neo4jClient {
         id: Uuid,
         update: &ConsultRunUpdate,
     ) -> Result<ConsultRun> {
+        if let Some(bad) = update.spent.as_deref().and_then(non_finite_spend) {
+            bail!(
+                "consult run {id}: spend of voice {} is not finite ({})",
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
         // Refuse before writing anything.
         let q = query("MATCH (r:ConsultRun {id: $id}) RETURN r.status AS status")
             .param("id", id.to_string());
@@ -635,7 +665,9 @@ impl Neo4jClient {
                     MATCH (:Persona {id: $persona})-[:KNOWS]->(x)
                     WHERE x:File OR x:Function
                     MATCH (n:Note)-[:LINKED_TO]->(x)
-                    WHERE n.project_id IS NULL OR NOT n.project_id IN $excluded
+                    WITH n, collect(x.project_id) AS via
+                    WITH n, [p IN via + [n.project_id] WHERE p IS NOT NULL] AS attached
+                    WHERE none(p IN attached WHERE p IN $excluded)
                     RETURN collect(DISTINCT n.id) AS ids
                     "#,
                 )
@@ -646,11 +678,13 @@ impl Neo4jClient {
                     MATCH (:Persona {{id: $persona}})-[:KNOWS]->(x)
                     WHERE x:File OR x:Function
                     MATCH (d:Decision)-[:AFFECTS]->(x)
-                    WITH DISTINCT d
-                    {DECISION_PROJECT}
-                    WHERE project_id IS NULL OR NOT project_id IN $excluded
+                    WITH d, collect(x.project_id) AS via
+                    {projects}
+                    WITH d, [p IN via + attached_projects WHERE p IS NOT NULL] AS attached
+                    WHERE none(p IN attached WHERE p IN $excluded)
                     RETURN collect(DISTINCT d.id) AS ids
-                    "#
+                    "#,
+                    projects = decision_projects("via,")
                 ))
                 .param("persona", persona.to_string())
                 .param("excluded", excluded);
@@ -694,12 +728,15 @@ impl Neo4jClient {
                     WITH collect(via_task) + collect(direct) AS candidates
                     UNWIND candidates AS d
                     WITH DISTINCT d
-                    {DECISION_PROJECT}
-                    WHERE project_id IN $projects
+                    {projects}
+                    WHERE any(p IN attached_projects WHERE p IN $projects)
+                      AND none(p IN attached_projects WHERE p IN $excluded)
                     RETURN collect(DISTINCT d.id) AS ids
-                    "#
+                    "#,
+                    projects = decision_projects("")
                 ))
-                .param("projects", projects);
+                .param("projects", projects)
+                .param("excluded", excluded);
                 (notes, decisions)
             }
         };

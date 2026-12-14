@@ -377,6 +377,19 @@ pub struct VoiceSpend {
     pub cost_usd: f64,
 }
 
+impl VoiceSpend {
+    /// JSON has no `NaN` nor infinity: a spend that is not finite cannot be
+    /// stored and read back, so the stores refuse it.
+    pub fn is_finite(&self) -> bool {
+        self.cost_usd.is_finite()
+    }
+}
+
+/// The first spend that cannot be stored, if any.
+pub fn non_finite_spend(spent: &[VoiceSpend]) -> Option<&VoiceSpend> {
+    spent.iter().find(|s| !s.is_finite())
+}
+
 /// A question asked of a scope (a `(:ConsultRun)` node).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsultRun {
