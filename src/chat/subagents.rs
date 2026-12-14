@@ -3106,12 +3106,24 @@ mod consult_voice_tests {
         }
     }
 
-    /// Opens a `consult` child of a parent of the given access through the real
-    /// `launch_subagent`, on an in-memory provider; returns the stored child and the
-    /// spec it was opened with.
+    /// Opens a `consult` child of a parent of the given access (see [`launch_typed`]).
     async fn launch_consult(
         kind: ProviderKind,
         parent_access: SessionAccess,
+    ) -> (
+        crate::neo4j::models::ChatSessionNode,
+        nexus_claude::agent::SessionSpec,
+    ) {
+        launch_typed(kind, parent_access, "consult").await
+    }
+
+    /// Opens a child of type `subagent_type` under a parent of the given access through
+    /// the real `launch_subagent`, on an in-memory provider; returns the stored child and
+    /// the spec it was opened with.
+    async fn launch_typed(
+        kind: ProviderKind,
+        parent_access: SessionAccess,
+        subagent_type: &str,
     ) -> (
         crate::neo4j::models::ChatSessionNode,
         nexus_claude::agent::SessionSpec,
@@ -3142,7 +3154,7 @@ mod consult_voice_tests {
         parent.access = parent_access;
         graph.create_chat_session(&parent).await.unwrap();
         let mut request = SubagentRequest::new("consult-voice", "what does the graph say?");
-        request.subagent_type = Some("consult".into());
+        request.subagent_type = Some(subagent_type.into());
         let launched = tokio::time::timeout(
             Duration::from_secs(5),
             manager
@@ -3151,7 +3163,7 @@ mod consult_voice_tests {
         )
         .await
         .expect("the fake child opens without a human or model call")
-        .expect("a consult voice is a known type");
+        .unwrap_or_else(|e| panic!("{subagent_type} is a known type: {e:?}"));
         let node = graph
             .get_chat_session(Uuid::parse_str(&launched.child_session_id).unwrap())
             .await
@@ -3201,8 +3213,20 @@ mod consult_voice_tests {
             let (node, spec) = launch_consult(kind, SessionAccess::Normal).await;
             assert_eq!(node.access, SessionAccess::ReadOnly, "{kind:?}");
 
-            // The profile the session token carries for that access.
-            let profile = ToolProfile::from_name(node.access.tool_profile());
+            // The profile the voice's MCP server is really started with: the
+            // environment of the spec it was opened with, where the read-only flag
+            // wins over any token (`mcp::transport::tool_profile_from_token`).
+            let env = match spec.mcp_servers.get("project-orchestrator") {
+                Some(nexus_claude::agent::McpServerSpec::Stdio { env, .. }) => env.clone(),
+                other => panic!("stdio MCP server expected: {kind:?}: {other:?}"),
+            };
+            let flag = env.get(crate::auth::tool_profile::TOOL_PROFILE_ENV);
+            assert_eq!(
+                flag.map(String::as_str),
+                Some(crate::auth::tool_profile::READ_ONLY),
+                "the voice's MCP server is started read-only: {kind:?}"
+            );
+            let profile = ToolProfile::from_name(flag.map(String::as_str));
             assert_eq!(profile, ToolProfile::ReadOnly, "{kind:?}");
             let tools = profile.filter_tools(crate::mcp::tools::all_tools());
 
@@ -3269,26 +3293,32 @@ mod consult_voice_tests {
         }
     }
 
-    /// (c) The voice never widens its parent's ceiling: a read-only parent gets a
-    /// read-only voice, and over every known type and every parent access the child's
-    /// access is the narrower of the two, never wider than the parent's.
+    /// (c) The voice never widens its parent's ceiling, read from what the real
+    /// `launch_subagent` persists: under a read-only parent EVERY known type opens
+    /// read-only (the parent's ceiling holds even for a type whose own is `Normal`),
+    /// and under a parent that may do anything the child gets its type's own ceiling —
+    /// `consult` read-only.
     #[tokio::test]
     async fn a_consult_voice_never_widens_the_parent_ceiling() {
-        let (node, _) = launch_consult(ProviderKind::Native, SessionAccess::ReadOnly).await;
-        assert_eq!(node.access, SessionAccess::ReadOnly);
-
         let known = known_subagent_type_list();
+        assert!(known.split(", ").any(|name| name == "consult"));
         for name in known.split(", ") {
             let def = resolve_subagent_type(name).unwrap();
-            for parent in [SessionAccess::Normal, SessionAccess::ReadOnly] {
-                let child = parent.narrowest(def.access);
-                if parent == SessionAccess::ReadOnly {
-                    assert_eq!(child, SessionAccess::ReadOnly, "{name} under {parent:?}");
-                }
-                if name == "consult" {
-                    assert_eq!(child, SessionAccess::ReadOnly, "{name} under {parent:?}");
-                }
-            }
+            let (under_read_only, _) =
+                launch_typed(ProviderKind::Native, SessionAccess::ReadOnly, name).await;
+            assert_eq!(
+                under_read_only.access,
+                SessionAccess::ReadOnly,
+                "{name} under a read-only parent"
+            );
+            let (under_normal, _) =
+                launch_typed(ProviderKind::Native, SessionAccess::Normal, name).await;
+            assert_eq!(
+                under_normal.access, def.access,
+                "{name} under a normal parent"
+            );
         }
+        let (voice, _) = launch_consult(ProviderKind::Native, SessionAccess::Normal).await;
+        assert_eq!(voice.access, SessionAccess::ReadOnly);
     }
 }
