@@ -2025,6 +2025,48 @@ impl NoteStore for Neo4jClient {
         Neo4jClient::create_deduction(self, deduction).await
     }
 
+    async fn create_consult_run(
+        &self,
+        run: &crate::epistemic::model::ConsultRun,
+    ) -> anyhow::Result<()> {
+        Neo4jClient::create_consult_run(self, run).await
+    }
+
+    async fn update_consult_run(
+        &self,
+        id: Uuid,
+        update: &crate::epistemic::model::ConsultRunUpdate,
+    ) -> anyhow::Result<crate::epistemic::model::ConsultRun> {
+        Neo4jClient::update_consult_run(self, id, update).await
+    }
+
+    async fn get_consult_trace(
+        &self,
+        id: Uuid,
+    ) -> anyhow::Result<Option<crate::epistemic::model::ConsultTrace>> {
+        Neo4jClient::get_consult_trace(self, id).await
+    }
+
+    async fn scope_entities(
+        &self,
+        scope: &crate::epistemic::model::ConsultScope,
+        excluded_projects: &[Uuid],
+    ) -> anyhow::Result<crate::epistemic::model::ScopeEntities> {
+        Neo4jClient::scope_entities(self, scope, excluded_projects).await
+    }
+
+    async fn personas_for_entities(&self, ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, f64)>> {
+        Neo4jClient::personas_for_entities(self, ids).await
+    }
+
+    async fn record_persona_outcome(
+        &self,
+        persona_id: Uuid,
+        outcome: crate::epistemic::model::ConsultOutcome,
+    ) -> anyhow::Result<(f64, f64)> {
+        Neo4jClient::record_persona_outcome(self, persona_id, outcome).await
+    }
+
     async fn get_document(&self, id: Uuid) -> anyhow::Result<Option<Document>> {
         self.get_document(id).await
     }
