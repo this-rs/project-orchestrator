@@ -694,6 +694,9 @@ pub async fn delete_search_engine(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     require_human(&state, &claims)?;
+    // An unreadable register is not an empty one: do not forget the engine
+    // and leave a grant that a later engine with the same id could inherit.
+    state.vault.try_grants(Utc::now())?;
     let removed = state
         .orchestrator
         .neo4j()
@@ -708,12 +711,11 @@ pub async fn delete_search_engine(
         ));
     }
     let grant_id = format!("{TOOL_PROVIDER_PREFIX}{id}");
-    let now = Utc::now();
-    for grant in state.vault.grants(now) {
-        if matches!(&grant.scope, GrantScope::Provider(p) if *p == grant_id) {
-            state.vault.revoke(grant.id, now)?;
-        }
-    }
+    // Include grants committed while the graph deletion was in flight.
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || vault.revoke_provider_grants(&grant_id, Utc::now()))
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 

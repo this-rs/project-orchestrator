@@ -140,7 +140,7 @@ impl Throttle {
 #[derive(Debug)]
 pub struct VaultService {
     vault: Arc<Mutex<Vault>>,
-    grants: Mutex<GrantBook>,
+    grants: GrantBook,
     masker: SharedMasker,
     requests: Mutex<HashMap<Uuid, SecretRequest>>,
     throttle: Mutex<Throttle>,
@@ -184,7 +184,7 @@ impl VaultService {
         let grants = GrantBook::load(GrantBook::default_path_beside(&path))?;
         Ok(Self {
             vault: Arc::new(Mutex::new(Vault::load(path)?)),
-            grants: Mutex::new(grants),
+            grants,
             masker,
             requests: Mutex::new(HashMap::new()),
             throttle: Mutex::new(Throttle::default()),
@@ -370,7 +370,22 @@ impl VaultService {
     }
 
     pub fn grants(&self, now: DateTime<Utc>) -> Vec<Grant> {
-        lock(&self.grants).list(now)
+        self.grants.list(now)
+    }
+
+    /// Management views must distinguish an unreadable register from no grants.
+    pub(crate) fn try_grants(&self, now: DateTime<Utc>) -> Result<Vec<Grant>, ServiceError> {
+        self.usable()?;
+        Ok(self.grants.active(now)?)
+    }
+
+    pub(crate) fn revoke_provider_grants(
+        &self,
+        instance: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
+        self.usable()?;
+        Ok(self.grants.revoke_provider(instance, now)?)
     }
 
     pub fn grant(
@@ -386,11 +401,11 @@ impl VaultService {
                 validate_name(n)?;
             }
         }
-        Ok(lock(&self.grants).create(secrets, scope, duration, note, now)?)
+        Ok(self.grants.create(secrets, scope, duration, note, now)?)
     }
 
     pub fn revoke(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, ServiceError> {
-        Ok(lock(&self.grants).revoke(id, now)?)
+        Ok(self.grants.revoke(id, now)?)
     }
 
     /// The one path by which a value leaves the vault. The caller identity
@@ -411,7 +426,7 @@ impl VaultService {
             session_id,
             project_slug,
         };
-        if let Err(denied) = authorize(unlocked, exists, &lock(&self.grants), &req, now) {
+        if let Err(denied) = authorize(unlocked, exists, &self.grants, &req, now) {
             // The name and the reason only — never a value.
             tracing::warn!(secret = name, session_id, reason = %denied, "vault: access refused");
             return Err(denied.into());
@@ -444,7 +459,7 @@ impl VaultService {
         if let Err(denied) = super::grants::authorize_provider(
             unlocked,
             exists,
-            &lock(&self.grants),
+            &self.grants,
             name,
             instance_id,
             now,
@@ -473,7 +488,7 @@ impl VaultService {
             session_id,
             project_slug,
         };
-        authorize(unlocked, exists, &lock(&self.grants), &req, now).is_ok()
+        authorize(unlocked, exists, &self.grants, &req, now).is_ok()
     }
 
     /// What a session may know: the vault state and, per secret, its name and
@@ -486,7 +501,8 @@ impl VaultService {
     ) -> AgentView {
         let mut vault = lock(&self.vault);
         let unlocked = vault.is_unlocked(now);
-        let grants = lock(&self.grants);
+        // One consistent view for all names, not a disk read per secret.
+        let grants = self.grants(now);
         let secrets = vault
             .list()
             .into_iter()
@@ -497,7 +513,7 @@ impl VaultService {
                     project_slug,
                 };
                 AgentSecretView {
-                    granted: grants.covering(&req, now).is_some(),
+                    granted: grants.iter().any(|g| g.covers(&req, now)),
                     name: m.name,
                     description: m.description,
                 }
@@ -616,6 +632,63 @@ mod tests {
     }
 
     // ── provider credentials (decision A26) ────────────────────────────────
+
+    #[tokio::test]
+    async fn two_open_engines_see_grant_revoke_and_reauthorization_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            VaultService::open(
+                dir.path().join("vault.json"),
+                KdfParams::insecure_for_tests(),
+                SharedMasker::default(),
+            )
+            .unwrap()
+        };
+        let settings = open();
+        settings
+            .init(PASS.into(), Duration::hours(1))
+            .await
+            .unwrap();
+        settings
+            .put("demo-key", "synthetic-test-value", None, Utc::now())
+            .unwrap();
+        let chat = open();
+        chat.unlock(PASS.into(), Duration::hours(1)).await.unwrap();
+        let now = Utc::now();
+        let grant = |scope| {
+            settings
+                .grant(
+                    SecretSelector::Names(["demo-key".to_owned()].into()),
+                    scope,
+                    Duration::days(30),
+                    None,
+                    now,
+                )
+                .unwrap()
+        };
+        let provider = || GrantScope::Provider("deepseek".into());
+        let access = || {
+            chat.read_for_provider("demo-key", "deepseek", now)
+                .map(|_| ())
+        };
+        let denied = Err(ServiceError::Denied(Denied::NoGrant));
+        let first = grant(provider());
+        assert_eq!(access(), Ok(()));
+        assert!(!chat.read_for_agent_check("demo-key", "s", None, now));
+        assert!(settings.revoke(first.id, now).unwrap());
+        assert_eq!(access(), denied);
+        let agent = grant(GrantScope::Anywhere);
+        assert_eq!(access(), denied);
+        assert!(chat.available_to("s", None, now).secrets[0].granted);
+        assert!(chat.read_for_agent("demo-key", "s", None, now).is_ok());
+        assert!(settings.revoke(agent.id, now).unwrap());
+        assert!(!chat.read_for_agent_check("demo-key", "s", None, now));
+        assert!(chat.read_for_agent("demo-key", "s", None, now).is_err());
+        let renewed = grant(provider());
+        assert_eq!(chat.grants(now), vec![renewed]);
+        assert_eq!(access(), Ok(()));
+        assert!(chat.read_for_provider("demo-key", "another", now).is_err());
+    }
 
     #[tokio::test]
     async fn the_server_reads_a_provider_key_only_under_a_provider_grant_for_that_instance() {

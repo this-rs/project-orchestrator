@@ -482,6 +482,76 @@ async fn search_engine_refuses_a_raw_key_and_invalid_drafts_with_typed_codes() {
 }
 
 #[tokio::test]
+async fn search_engine_deletion_revokes_grants_committed_during_the_graph_write() {
+    use crate::vault::{GrantScope, SecretSelector};
+    use std::sync::atomic::Ordering;
+
+    let graph = Arc::new(MockGraphStore::new());
+    let state = state_on(graph.clone()).await;
+    let app = create_router(state.clone());
+    let body = json!({"id": "brave", "engine": "brave", "credential_ref": "vault:brave_key"});
+    let (status, _) = call(&app, human("POST", ENGINES, Some(body))).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let key = format!("{}brave", super::SEARCH_PROVIDER_PREFIX);
+    graph.stall_llm_setting_deletes(&key);
+    let writes = graph.preview_write_calls.load(Ordering::SeqCst);
+    let deletion = tokio::spawn(async move {
+        call(&app, human("DELETE", &format!("{ENGINES}/brave"), None))
+            .await
+            .0
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while graph.preview_write_calls.load(Ordering::SeqCst) == writes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deletion reached the graph");
+    let now = chrono::Utc::now();
+    let grant = |id: &str| {
+        state
+            .vault
+            .grant(
+                SecretSelector::Names(["brave_key".to_owned()].into()),
+                GrantScope::Provider(id.into()),
+                chrono::Duration::hours(1),
+                None,
+                now,
+            )
+            .unwrap()
+    };
+    grant("tool:brave");
+    let other = grant("tool:other");
+    graph.release_llm_setting_deletes(&key);
+    assert_eq!(deletion.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(state.vault.grants(now), vec![other]);
+}
+
+#[tokio::test]
+async fn search_engine_deletion_does_not_skip_revocation_when_grants_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = Arc::new(MockGraphStore::new());
+    let mut state = state_on(graph.clone()).await;
+    Arc::get_mut(&mut state).unwrap().vault = Arc::new(
+        crate::vault::VaultService::open(
+            dir.path().join("vault.json"),
+            crate::vault::crypto::KdfParams::insecure_for_tests(),
+            crate::vault::SharedMasker::default(),
+        )
+        .unwrap(),
+    );
+    let app = create_router(state);
+    let body = json!({"id": "brave", "engine": "brave", "credential_ref": "vault:brave_key"});
+    let (status, _) = call(&app, human("POST", ENGINES, Some(body))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    std::fs::write(dir.path().join("vault-grants.json"), b"broken").unwrap();
+    let (status, _) = call(&app, human("DELETE", &format!("{ENGINES}/brave"), None)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(GraphConsents(graph).search_providers().await.len(), 1);
+}
+
+#[tokio::test]
 async fn search_engine_key_is_granted_under_tool_id_only_by_its_reference_and_revoked_with_it() {
     let (app, _) = app().await;
     let (status, _) = call(

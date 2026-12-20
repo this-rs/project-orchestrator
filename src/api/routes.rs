@@ -302,6 +302,9 @@ fn build_cors(state: &OrchestratorState) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::COOKIE,
+            // The browser must be able to submit the proof returned by
+            // unlock. This does not change allowed origins or proof checks.
+            header::HeaderName::from_static(vault_handlers::PROOF_HEADER),
             // optimistic concurrency of the anchors API
             header::IF_MATCH,
         ])

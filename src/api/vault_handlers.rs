@@ -127,7 +127,12 @@ pub async fn get_vault(
         status: v.status(now),
         unavailable: v.unavailable_reason().map(str::to_string),
         secrets: v.list(),
-        grants: v.grants(now),
+        // Keep the startup error visible instead of querying its empty stand-in.
+        grants: if v.unavailable_reason().is_some() {
+            Vec::new()
+        } else {
+            v.try_grants(now)?
+        },
         requests: v.pending_requests(now),
     }))
 }
@@ -259,13 +264,20 @@ pub async fn create_grant(
     if let GrantScope::Provider(instance) = &body.scope {
         validate_provider_grant(state.orchestrator.neo4j(), instance, &body.secrets).await?;
     }
-    let grant = state.vault.grant(
-        body.secrets,
-        body.scope,
-        minutes(body.minutes, DEFAULT_GRANT_MINUTES),
-        body.note,
-        Utc::now(),
-    )?;
+    // A different engine may be committing a grant. Do not wait for the
+    // writer lock (or fsync) on a Tokio request worker.
+    let vault = state.vault.clone();
+    let grant = tokio::task::spawn_blocking(move || {
+        vault.grant(
+            body.secrets,
+            body.scope,
+            minutes(body.minutes, DEFAULT_GRANT_MINUTES),
+            body.note,
+            Utc::now(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
     Ok((StatusCode::CREATED, Json(grant)))
 }
 
@@ -341,7 +353,11 @@ pub async fn revoke_grant(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     require_human(&state, &claims)?;
-    if state.vault.revoke(id, Utc::now())? {
+    let vault = state.vault.clone();
+    let revoked = tokio::task::spawn_blocking(move || vault.revoke(id, Utc::now()))
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
+    if revoked {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound("no such grant".to_string()))
@@ -1032,6 +1048,39 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_grant_preflight_allows_proof_only_for_trusted_origins() {
+        use axum::http::header;
+        let _serial = SERIAL.lock().await;
+        let (app, _) = app().await;
+        for origin in ["https://tauri.localhost", "https://untrusted.invalid"] {
+            let request = Request::builder()
+                .method("OPTIONS")
+                .uri("/api/vault/grants")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization,content-type,x-vault-proof",
+                )
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let headers = response.headers();
+            if origin == "https://untrusted.invalid" {
+                assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+                continue;
+            }
+            assert!(response.status().is_success());
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            assert!(headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                .to_str()
+                .unwrap()
+                .split(',')
+                .any(|h| h.trim().eq_ignore_ascii_case(super::PROOF_HEADER)));
+        }
     }
 
     #[tokio::test]
