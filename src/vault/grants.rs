@@ -211,29 +211,11 @@ impl GrantBook {
         })
     }
 
-    fn update(
-        &self,
-        now: DateTime<Utc>,
-        approval: Option<&Grant>,
-        change: impl FnOnce(&mut Vec<Grant>) -> bool,
-    ) -> io::Result<bool> {
-        let _lock = lock_file(&self.path.with_extension("json.lock"))?;
-        // Merge with ALL committed records, including grants that this engine
-        // does not trust. Never hold the in-process mutex during lock waits or fsync.
-        let mut file = Self::read(&self.path)?;
-        file.grants.retain(|g| now < g.expires_at);
-        let changed = change(&mut file.grants);
-        if changed {
-            let bytes = serde_json::to_vec_pretty(&file)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            write_private(&self.path, &bytes)?;
-        }
-        let mut approved = self.approvals()?;
-        Self::narrow(&mut approved, &file.grants, now);
-        if let Some(grant) = approval {
-            approved.push(grant.clone());
-        }
-        Ok(changed)
+    pub(super) fn writer(&self) -> io::Result<GrantWriter<'_>> {
+        Ok(GrantWriter {
+            book: self,
+            _lock: lock_file(&self.path.with_extension("json.lock"))?,
+        })
     }
 
     pub fn create(
@@ -244,25 +226,12 @@ impl GrantBook {
         note: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<Grant, std::io::Error> {
-        let duration = duration.clamp(Duration::minutes(1), MAX_GRANT);
-        let grant = Grant {
-            id: Uuid::new_v4(),
-            secrets,
-            scope,
-            created_at: now,
-            expires_at: now + duration,
-            note,
-        };
-        self.update(now, Some(&grant), |grants| {
-            grants.push(grant.clone());
-            true
-        })?;
-        Ok(grant)
+        self.writer()?.create(secrets, scope, duration, note, now)
     }
 
     /// Returns whether a grant was removed.
     pub fn revoke(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, std::io::Error> {
-        self.update(now, None, |grants| {
+        self.writer()?.update(now, None, |grants| {
             let before = grants.len();
             grants.retain(|g| g.id != id);
             before != grants.len()
@@ -272,7 +241,7 @@ impl GrantBook {
     /// Remove every grant for this exact instance from the snapshot read
     /// under the writer lock, never from a list captured before an await.
     pub(super) fn revoke_provider(&self, instance: &str, now: DateTime<Utc>) -> io::Result<()> {
-        self.update(now, None, |grants| {
+        self.writer()?.update(now, None, |grants| {
             let before = grants.len();
             grants.retain(|g| !matches!(&g.scope, GrantScope::Provider(id) if id == instance));
             before != grants.len()
@@ -308,6 +277,62 @@ impl GrantBook {
     ) -> Option<Grant> {
         self.find(now, |g| g.covers_provider(secret, instance, now))
             .ok()
+    }
+}
+
+/// Keep the OS lock through the caller's final proof check and publication.
+pub(super) struct GrantWriter<'a> {
+    book: &'a GrantBook,
+    _lock: std::fs::File,
+}
+
+impl GrantWriter<'_> {
+    fn update(
+        &self,
+        now: DateTime<Utc>,
+        approval: Option<&Grant>,
+        change: impl FnOnce(&mut Vec<Grant>) -> bool,
+    ) -> io::Result<bool> {
+        // Merge with ALL committed records, including grants that this engine
+        // does not trust. Never hold the in-process mutex during lock waits or fsync.
+        let mut file = GrantBook::read(&self.book.path)?;
+        file.grants.retain(|g| now < g.expires_at);
+        let changed = change(&mut file.grants);
+        if changed {
+            let bytes = serde_json::to_vec_pretty(&file)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_private(&self.book.path, &bytes)?;
+        }
+        let mut approved = self.book.approvals()?;
+        GrantBook::narrow(&mut approved, &file.grants, now);
+        if let Some(grant) = approval {
+            approved.push(grant.clone());
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn create(
+        &self,
+        secrets: SecretSelector,
+        scope: GrantScope,
+        duration: Duration,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Grant, std::io::Error> {
+        let duration = duration.clamp(Duration::minutes(1), MAX_GRANT);
+        let grant = Grant {
+            id: Uuid::new_v4(),
+            secrets,
+            scope,
+            created_at: now,
+            expires_at: now + duration,
+            note,
+        };
+        self.update(now, Some(&grant), |grants| {
+            grants.push(grant.clone());
+            true
+        })?;
+        Ok(grant)
     }
 }
 

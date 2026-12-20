@@ -392,6 +392,16 @@ impl VaultService {
         Ok(self.grants.revoke_provider(instance, now)?)
     }
 
+    /// Acquire before validating the unlock proof. Never wait for another
+    /// process with the vault mutex held, or on an async request worker.
+    pub(crate) fn grant_writer(&self) -> Result<VaultGrantWriter<'_>, ServiceError> {
+        self.usable()?;
+        Ok(VaultGrantWriter {
+            service: self,
+            writer: self.grants.writer()?,
+        })
+    }
+
     pub fn grant(
         &self,
         secrets: SecretSelector,
@@ -400,12 +410,8 @@ impl VaultService {
         note: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<Grant, ServiceError> {
-        if let SecretSelector::Names(names) = &secrets {
-            for n in names {
-                validate_name(n)?;
-            }
-        }
-        Ok(self.grants.create(secrets, scope, duration, note, now)?)
+        self.grant_writer()?
+            .grant(secrets, scope, duration, note, now)
     }
 
     pub fn revoke(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, ServiceError> {
@@ -579,7 +585,44 @@ impl VaultService {
         duration: Duration,
         now: DateTime<Utc>,
     ) -> Result<(SecretRequest, Option<Grant>), ServiceError> {
-        let request = lock(&self.requests)
+        self.grant_writer()?
+            .answer_request(id, answer, scope, duration, now)
+    }
+}
+
+/// All answers, including declines, check for a pending request under the
+/// same writer guard. A failed answer leaves it pending; only one can commit.
+pub(crate) struct VaultGrantWriter<'a> {
+    service: &'a VaultService,
+    writer: super::grants::GrantWriter<'a>,
+}
+
+impl VaultGrantWriter<'_> {
+    pub(crate) fn grant(
+        &self,
+        secrets: SecretSelector,
+        scope: GrantScope,
+        duration: Duration,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Grant, ServiceError> {
+        if let SecretSelector::Names(names) = &secrets {
+            for n in names {
+                validate_name(n)?;
+            }
+        }
+        Ok(self.writer.create(secrets, scope, duration, note, now)?)
+    }
+
+    pub(crate) fn answer_request(
+        &self,
+        id: Uuid,
+        answer: RequestAnswer,
+        scope: Option<GrantScope>,
+        duration: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<(SecretRequest, Option<Grant>), ServiceError> {
+        let request = lock(&self.service.requests)
             .get(&id)
             .filter(|r| now - r.created_at < REQUEST_TTL)
             .cloned()
@@ -588,17 +631,17 @@ impl VaultService {
             RequestAnswer::Decline => None,
             RequestAnswer::Provide { value, description } => {
                 let value = zeroize::Zeroizing::new(value);
-                self.put(&request.name, &value, description, now)?;
+                self.service.put(&request.name, &value, description, now)?;
                 Some(self.grant_for(&request, scope, duration, now)?)
             }
             RequestAnswer::GrantExisting => {
-                if !self.contains(&request.name) {
+                if !self.service.contains(&request.name) {
                     return Err(VaultError::UnknownSecret.into());
                 }
                 Some(self.grant_for(&request, scope, duration, now)?)
             }
         };
-        lock(&self.requests).remove(&id);
+        lock(&self.service.requests).remove(&id);
         Ok((request, grant))
     }
 

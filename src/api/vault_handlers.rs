@@ -284,10 +284,10 @@ async fn validate_and_grant(
     // A different engine may be committing a grant. Do not wait for the
     // writer lock (or fsync) on a Tokio request worker.
     let grant = tokio::task::spawn_blocking(move || {
-        // The vault may have locked during the lifecycle wait or graph read.
+        let writer = state.vault.grant_writer()?;
+        // The proof may have expired during the graph read or either lock wait.
         require_proof(&state, &headers)?;
-        state
-            .vault
+        writer
             .grant(
                 body.secrets,
                 body.scope,
@@ -460,16 +460,25 @@ pub async fn answer_request(
             None => require_proof(&state, &headers)?,
         }
     }
-    // Providing or granting a secret also takes the cross-process writer lock.
+    // The writer also serializes competing answers to the same card.
     let vault = state.vault.clone();
-    let (request, grant) = tokio::task::spawn_blocking(move || {
-        vault.answer_request(
+    let (request, grant, new_proof) = tokio::task::spawn_blocking(move || {
+        let writer = vault.grant_writer()?;
+        let now = Utc::now();
+        if !matches!(answer, RequestAnswer::Decline) {
+            let proof = new_proof
+                .as_deref()
+                .or_else(|| headers.get(PROOF_HEADER)?.to_str().ok());
+            vault.check_proof(proof, now)?;
+        }
+        let (request, grant) = writer.answer_request(
             id,
             answer,
             body.scope,
             minutes(body.minutes, DEFAULT_GRANT_MINUTES),
-            Utc::now(),
-        )
+            now,
+        )?;
+        Ok::<_, ServiceError>((request, grant, new_proof))
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))??;
@@ -1304,6 +1313,105 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("demo-secret"));
         assert!(!body.contains(VALUE));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn locking_while_a_grant_waits_invalidates_direct_and_card_approvals() {
+        let _serial = SERIAL.lock().await;
+        for card in [false, true] {
+            let (app, state) = app().await;
+            let t = tokens();
+            let proof = open_with_secret(&app, &t).await;
+            let (path, body) = if card {
+                let request = state
+                    .vault
+                    .open_request("demo-secret", "test", "session-1", None, chrono::Utc::now())
+                    .unwrap();
+                (
+                    format!("/api/vault/requests/{}/answer", request.id),
+                    serde_json::json!({"action":"grant"}),
+                )
+            } else {
+                (
+                    "/api/vault/grants".to_owned(),
+                    serde_json::json!({
+                        "secrets":{"kind":"names","names":["demo-secret"]},
+                        "scope":{"kind":"session","value":"session-1"}
+                    }),
+                )
+            };
+            let held = crate::vault::grants::lock_file(
+                &state.vault.grant_path().with_extension("json.lock"),
+            )
+            .unwrap();
+            let pending = call_with_proof(&app, "POST", &path, &t.human, Some(&proof), Some(body));
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
+            state.vault.lock_now();
+            drop(held);
+            assert_eq!(pending.await.0, StatusCode::CONFLICT);
+            assert!(state.vault.grants(chrono::Utc::now()).is_empty());
+            assert_eq!(
+                state.vault.pending_requests(chrono::Utc::now()).len(),
+                usize::from(card)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_answers_to_one_request_cannot_both_succeed() {
+        let _serial = SERIAL.lock().await;
+        let (app, state) = app().await;
+        let t = tokens();
+        let proof = open_with_secret(&app, &t).await;
+        let request = state
+            .vault
+            .open_request("demo-secret", "test", "session-1", None, chrono::Utc::now())
+            .unwrap();
+        let path = format!("/api/vault/requests/{}/answer", request.id);
+        let held =
+            crate::vault::grants::lock_file(&state.vault.grant_path().with_extension("json.lock"))
+                .unwrap();
+        let approval = call_with_proof(
+            &app,
+            "POST",
+            &path,
+            &t.human,
+            Some(&proof),
+            Some(serde_json::json!({"action":"grant"})),
+        );
+        tokio::pin!(approval);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut approval)
+                .await
+                .is_err()
+        );
+        let ((granted, _), (declined, _), ()) = tokio::join!(
+            approval,
+            call(
+                &app,
+                "POST",
+                &path,
+                &t.human,
+                Some(serde_json::json!({"action":"decline"}))
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                drop(held);
+            }
+        );
+        assert!(matches!(
+            (granted, declined),
+            (StatusCode::OK, StatusCode::NOT_FOUND) | (StatusCode::NOT_FOUND, StatusCode::OK)
+        ));
+        assert_eq!(
+            state.vault.grants(chrono::Utc::now()).len(),
+            usize::from(granted == StatusCode::OK)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
