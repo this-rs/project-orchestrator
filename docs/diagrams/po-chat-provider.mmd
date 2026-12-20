@@ -1,6 +1,6 @@
 %% name: po-chat-provider
-%% covers: backend:src/chat/provider/{catalog,circuit_breaker,credentials,endpoint_guard,errors,event_map,listing,mod,native_factory,nexus_tools,oneshot,outage,policy,quota,resolver,settings,store}.rs backend:src/chat/provider/limits/** backend:src/chat/deferred_tools.rs backend:src/logging.rs
-%% verified: d3f96b172
+%% covers: backend:src/chat/provider/{catalog,circuit_breaker,credentials,endpoint_guard,errors,event_map,listing,mod,native_factory,nexus_tools,oneshot,outage,policy,quota,resolver,settings,store}.rs backend:src/chat/provider/limits/** backend:src/chat/deferred_tools.rs backend:src/logging.rs backend:src/vault/{grants,service}.rs
+%% verified: 5c740ffeb
 %% ---
 %% PROUVE : le RÉSOLVEUR backend de provider (décisions A1, A16, A18, A29, A43) : quel
 %%   provider/modèle pour une demande, comment une erreur d'ouverture devient un statut HTTP
@@ -129,7 +129,7 @@ flowchart TD
     EFFCAP["✅ F-R4 : models[].capabilities (et ChatSession.capabilities, system_init.capabilities) = le snapshot PAR MODÈLE figé à l'ouverture (A4), inchangé ;<br/>ce que l'utilisateur et le composeur peuvent opposer à une conversation ROUTÉE est ChatSession.effective_capabilities.images {value, source snapshot | routing_pool, cause, via} (GET /api/chat/sessions/{id}, PUT …/routing), calculé sur les candidats du routage — voir po-cognitive-routing (IMAGES)<br/>test : chat::agent_hooks::image_routing_tests"]
     LIST -.-> EFFCAP
     subgraph creds["credentials.rs — VaultCredentialResolver (CredentialResolver nexus)"]
-        GRANTS["✅ GrantBook : lecture du dernier registre publié à chaque autorisation ;<br/>un droit pour les agents ne couvre jamais une instance de provider.<br/>Test : two_open_engines_see_grant_revoke_and_reauthorization_without_restart"]
+        GRANTS["✅ GrantBook : le registre publié peut réduire les droits du moteur, jamais les étendre à chaud.<br/>Accord exact chargé au démarrage ou accordé ici, encore présent et non expiré ;<br/>un autre processus ne peut pas activer un ajout dans un moteur déjà ouvert.<br/>Test : two_open_engines_observe_revocations_but_only_local_approval_can_widen_access"]
         WRITER["✅ Création / révocation : verrou du fichier voisin vault-grants.json.lock,<br/>relecture sous verrou puis remplacement atomique du registre.<br/>Test : stale_writer_keeps_an_unexpired_provider_grant_and_never_resurrects_it"]
         WRITER --> GRANTS
         GRANTS --> CRED
