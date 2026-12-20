@@ -1,6 +1,6 @@
 %% name: po-provider-settings
 %% covers: backend:src/api/provider_handlers.rs backend:src/api/network_tools_handlers.rs backend:src/api/quota_handlers.rs
-%% verified: 56a9659c
+%% verified: d3f96b172
 %% ---
 %% PROUVE : les routes de réglages des providers (A15, A19, A24, A25, A28, A32, A37) : instances, test de
 %%   connexion, consentement, rôles, alias, politique de modèle, journal d'envoi. La logique pure est dans
@@ -138,7 +138,8 @@ flowchart TD
         VLOCK["✅ coffre fermé au moment du test : /providers/test répond 200, ok false, health {state auth_required, code credentials_locked} — un verdict, aucune connexion<br/>test : the_test_route_always_answers_200_with_a_verdict"]
         VPLACE["⚪ au point d'usage : réglages (SettingsErrorCard, test ou vérification d'une instance) ⇒ VaultUnlock en place puis nouvelle vérification ; chat (ProviderStateCard) ⇒ déverrouiller et renvoyer, ou un modèle sans coffre<br/>test frontend : SettingsErrorCard.vault, ProviderStateCard"]
         VSETUP --> VFIRST
-        VFIRST --> VKEY
+        VPROOF["✅ Droit du coffre distinct du consentement du projet :<br/>les origines HTTP déjà autorisées peuvent envoyer x-vault-proof ;<br/>le serveur vérifie la personne, la preuve et la référence exacte de l’instance.<br/>Test : vault_grant_preflight_allows_proof_only_for_trusted_origins"]
+        VFIRST --> VPROOF --> VKEY
         VKEY --> VLOCK
         VLOCK --> VPLACE
     end
