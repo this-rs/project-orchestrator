@@ -598,6 +598,38 @@ pub async fn list_search_engines(
     ))
 }
 
+/// A tool grant belongs to one lifetime of a search engine. Serialize its
+/// validation + commit with deletion and recreation, including other servers
+/// sharing this vault. Never hold the register's own writer lock across an
+/// await: this separate lock is only taken by these three management routes.
+pub(super) async fn with_search_engine_lock<T: Send + 'static>(
+    state: &OrchestratorState,
+    change: impl std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+) -> Result<T, AppError> {
+    let path = state.vault.grant_path().with_extension("json.tools.lock");
+    let guard = tokio::task::spawn_blocking(move || crate::vault::grants::lock_file(&path))
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .map_err(|e| AppError::Internal(e.into()))?;
+    // A disconnected HTTP client must not drop the guard while an already
+    // started graph operation or blocking register write is still running.
+    tokio::spawn(async move {
+        let _guard = guard;
+        change.await
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?
+}
+
+async fn revoke_engine_grants(state: &OrchestratorState, id: &str) -> Result<(), AppError> {
+    let grant_id = format!("{TOOL_PROVIDER_PREFIX}{id}");
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || vault.revoke_provider_grants(&grant_id, Utc::now()))
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
+    Ok(())
+}
+
 /// POST /api/chat/search-engines — declare an engine (human only). 409 when the id exists.
 pub async fn create_search_engine(
     State(state): State<OrchestratorState>,
@@ -606,6 +638,13 @@ pub async fn create_search_engine(
 ) -> Result<(StatusCode, Json<SearchEngineView>), AppError> {
     require_human(&state, &claims)?;
     let record = engine_record(&body)?;
+    with_search_engine_lock(&state, insert_search_engine(state.clone(), record)).await
+}
+
+async fn insert_search_engine(
+    state: OrchestratorState,
+    record: SearchProviderRecord,
+) -> Result<(StatusCode, Json<SearchEngineView>), AppError> {
     let graph = state.orchestrator.neo4j();
     let key = format!("{SEARCH_PROVIDER_PREFIX}{}", record.id);
     if graph
@@ -621,6 +660,10 @@ pub async fn create_search_engine(
         ));
     }
     let document = serde_json::to_string(&record).map_err(|e| AppError::Internal(e.into()))?;
+    // A former process may have crashed after deleting the graph row. Never
+    // publish a replacement which could inherit an orphan grant. A duplicate
+    // POST above must not revoke the current engine's grants.
+    revoke_engine_grants(&state, &record.id).await?;
     graph
         .put_llm_setting(GLOBAL, &key, &document)
         .await
@@ -694,26 +737,42 @@ pub async fn delete_search_engine(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     require_human(&state, &claims)?;
-    let removed = state
-        .orchestrator
-        .neo4j()
-        .delete_llm_setting(GLOBAL, &format!("{SEARCH_PROVIDER_PREFIX}{id}"))
-        .await
-        .map_err(AppError::Internal)?;
-    if !removed {
-        return Err(refused(
+    with_search_engine_lock(&state, remove_search_engine(state.clone(), id)).await
+}
+
+async fn remove_search_engine(
+    state: OrchestratorState,
+    id: String,
+) -> Result<StatusCode, AppError> {
+    let graph = state.orchestrator.neo4j();
+    let key = format!("{SEARCH_PROVIDER_PREFIX}{id}");
+    let missing = || {
+        refused(
             StatusCode::NOT_FOUND,
             "search_engine_not_found",
             "no search engine has this id",
-        ));
+        )
+    };
+    if graph
+        .get_llm_setting(GLOBAL, &key)
+        .await
+        .map_err(AppError::Internal)?
+        .is_none()
+    {
+        return Err(missing());
     }
-    let grant_id = format!("{TOOL_PROVIDER_PREFIX}{id}");
-    let now = Utc::now();
-    for grant in state.vault.grants(now) {
-        if matches!(&grant.scope, GrantScope::Provider(p) if *p == grant_id) {
-            state.vault.revoke(grant.id, now)?;
-        }
+    // A failed revoke (including a busy register) must leave the engine
+    // addressable for retry. A failed graph delete can only narrow access.
+    revoke_engine_grants(&state, &id).await?;
+    if !graph
+        .delete_llm_setting(GLOBAL, &key)
+        .await
+        .map_err(AppError::Internal)?
+    {
+        return Err(missing());
     }
+    // Catch direct service writers not going through the management routes.
+    revoke_engine_grants(&state, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

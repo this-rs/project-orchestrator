@@ -157,6 +157,7 @@ diagrams:
       - "backend:src/api/provider_handlers.rs"
       - "backend:src/api/network_tools_handlers.rs"
       - "backend:src/api/quota_handlers.rs"
+      - "backend:src/api/vault_handlers.rs"
   - name: po-chat-provider
     owner: theotime
     status: verified
@@ -170,6 +171,7 @@ diagrams:
       # Arbitrage : src/logging.rs (journal persistant) existe pour garder les avis du harnais et les
       # refus du coffre au-dela du terminal ; il est dessine ici, a cote de event_map qui les produit.
       - "backend:src/logging.rs"
+      - "backend:src/vault/{grants,service}.rs"
   - name: po-cognitive-routing
     owner: theotime
     status: verified
@@ -280,6 +282,9 @@ diagrams:
       - "frontend:src/atoms/execConfirm.ts"
       - "frontend:src/services/executionPlace.ts"
       - "frontend:src/utils/executionPlace.ts"
+      - "frontend:src/components/chat/{ProviderStateCard,ProviderVaultLink,RoutingSelectionMenu}.tsx"
+      - "frontend:src/constants/providerErrors.ts"
+      - "frontend:src/pages/VaultPage.tsx"
   - name: po-frontend-shell
     owner: theotime
     status: planned

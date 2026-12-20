@@ -1,6 +1,6 @@
 %% name: po-frontend-chat
-%% covers: frontend:src/services/{chatWebSocket,chat,wsAdapter}.ts frontend:src/hooks/{useChat,useChatUrlSync,useSessionTree,useEffectiveCapabilities}.ts frontend:src/hooks/runner/useConversationWs.ts frontend:src/atoms/{chat,modelCatalog}.ts frontend:src/utils/chatAssembly.ts frontend:src/types/chat.ts frontend:src/constants/models.ts frontend:src/components/chat/{ChatPanel,ChatInput,ActivityBar,ChatMessages,ChatMessageBubble,ChatSessionContext,PermissionRequestBlock,PermissionSettingsPanel,SessionList}.tsx frontend:src/components/chat/{messageQueue,inputAction,runningActivity,chatUrlState,sessionListUtils,sessionActivity}.ts frontend:src/components/chat/tools/** frontend:src/components/chat/{SecretRequestTray,ExecPlaceConfirmTray}.tsx frontend:src/atoms/execConfirm.ts frontend:src/services/executionPlace.ts frontend:src/utils/executionPlace.ts
-%% verified: 5573620a
+%% covers: frontend:src/services/{chatWebSocket,chat,wsAdapter}.ts frontend:src/hooks/{useChat,useChatUrlSync,useSessionTree,useEffectiveCapabilities}.ts frontend:src/hooks/runner/useConversationWs.ts frontend:src/atoms/{chat,modelCatalog}.ts frontend:src/utils/chatAssembly.ts frontend:src/types/chat.ts frontend:src/constants/models.ts frontend:src/components/chat/{ChatPanel,ChatInput,ActivityBar,ChatMessages,ChatMessageBubble,ChatSessionContext,PermissionRequestBlock,PermissionSettingsPanel,SessionList}.tsx frontend:src/components/chat/{messageQueue,inputAction,runningActivity,chatUrlState,sessionListUtils,sessionActivity}.ts frontend:src/components/chat/tools/** frontend:src/components/chat/{SecretRequestTray,ExecPlaceConfirmTray}.tsx frontend:src/atoms/execConfirm.ts frontend:src/services/executionPlace.ts frontend:src/utils/executionPlace.ts frontend:src/components/chat/{ProviderStateCard,ProviderVaultLink,RoutingSelectionMenu}.tsx frontend:src/constants/providerErrors.ts frontend:src/pages/VaultPage.tsx
+%% verified: 5c740ffeb
 %% ---
 %% PROUVE : le harness de chat côté navigateur — du socket /ws/chat/{id} au rendu
 %%   des blocs et à la réponse aux demandes de permission — tel que le code le fait
@@ -112,6 +112,9 @@ flowchart TD
         REDUCE --> AUTOAPPROVE
         REDUCE --> UNHANDLED
         REDUCE --> TOOLSCANCEL
+        VFAIL["✅ frontend 679eba2e : provider_switched en direct et en rejeu → instance du tour ; un ancien résultat de recherche ne change pas la session active ;<br/>sur un refus de bascule, provider_id du serveur ou cible de la requête refusée.<br/>Tests : useChat.interruptedTurn, chatAssembly, RoutingSelectionMenu.switch"]
+        VGRANT["✅ Clé du coffre illisible ≠ connexion CLI. ProviderVaultLink ne transporte que l’identifiant.<br/>VaultPage distingue les échéances des agents et de l’instance, exige un choix valide et une preuve humaine.<br/>Aucun octroi par navigation ou renvoi automatique après 403/409. Tests : ProviderStateCard, VaultPage"]
+        REDUCE --> VFAIL --> VGRANT
         REDUCE --> ASKQ
     end
 
