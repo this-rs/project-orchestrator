@@ -258,6 +258,23 @@ pub async fn create_grant(
 ) -> Result<(StatusCode, Json<Grant>), AppError> {
     require_human(&state, &claims)?;
     require_proof(&state, &headers)?;
+    if matches!(&body.scope, GrantScope::Provider(id)
+        if id.starts_with(crate::chat::provider::nexus_tools::TOOL_PROVIDER_PREFIX))
+    {
+        return super::network_tools_handlers::with_search_engine_lock(
+            &state,
+            validate_and_grant(state.clone(), headers, body),
+        )
+        .await;
+    }
+    validate_and_grant(state, headers, body).await
+}
+
+async fn validate_and_grant(
+    state: OrchestratorState,
+    headers: HeaderMap,
+    body: CreateGrantBody,
+) -> Result<(StatusCode, Json<Grant>), AppError> {
     // A grant to a provider instance lets the SERVER read that key to send it to
     // that instance's endpoint: it must name the key the instance is configured
     // with, on an instance that exists, and nothing else.
@@ -266,15 +283,19 @@ pub async fn create_grant(
     }
     // A different engine may be committing a grant. Do not wait for the
     // writer lock (or fsync) on a Tokio request worker.
-    let vault = state.vault.clone();
     let grant = tokio::task::spawn_blocking(move || {
-        vault.grant(
-            body.secrets,
-            body.scope,
-            minutes(body.minutes, DEFAULT_GRANT_MINUTES),
-            body.note,
-            Utc::now(),
-        )
+        // The vault may have locked during the lifecycle wait or graph read.
+        require_proof(&state, &headers)?;
+        state
+            .vault
+            .grant(
+                body.secrets,
+                body.scope,
+                minutes(body.minutes, DEFAULT_GRANT_MINUTES),
+                body.note,
+                Utc::now(),
+            )
+            .map_err(AppError::from)
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))??;
@@ -439,13 +460,19 @@ pub async fn answer_request(
             None => require_proof(&state, &headers)?,
         }
     }
-    let (request, grant) = state.vault.answer_request(
-        id,
-        answer,
-        body.scope,
-        minutes(body.minutes, DEFAULT_GRANT_MINUTES),
-        Utc::now(),
-    )?;
+    // Providing or granting a secret also takes the cross-process writer lock.
+    let vault = state.vault.clone();
+    let (request, grant) = tokio::task::spawn_blocking(move || {
+        vault.answer_request(
+            id,
+            answer,
+            body.scope,
+            minutes(body.minutes, DEFAULT_GRANT_MINUTES),
+            Utc::now(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
     emit_to_session(
         &state,
         &request.session_id,
@@ -1277,6 +1304,40 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("demo-secret"));
         assert!(!body.contains(VALUE));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn answering_a_card_does_not_block_the_worker_while_waiting_for_a_grant_writer() {
+        let _serial = SERIAL.lock().await;
+        let (app, state) = app().await;
+        let t = tokens();
+        let proof = open_with_secret(&app, &t).await;
+        let request = state
+            .vault
+            .open_request("demo-secret", "test", "session-1", None, chrono::Utc::now())
+            .unwrap();
+        let path = format!("/api/vault/requests/{}/answer", request.id);
+        let lock =
+            crate::vault::grants::lock_file(&state.vault.grant_path().with_extension("json.lock"))
+                .unwrap();
+        // Only this runtime thread can release the competing writer. A
+        // synchronous answer would time out on the lock and return HTTP 500.
+        let ((status, _), ()) = tokio::join!(
+            biased;
+            call_with_proof(&app, "POST", &path, &t.human, Some(&proof),
+                Some(serde_json::json!({"action": "grant"}))),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                drop(lock);
+            }
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.vault.read_for_agent_check(
+            "demo-secret",
+            "session-1",
+            None,
+            chrono::Utc::now()
+        ));
     }
 
     #[tokio::test]

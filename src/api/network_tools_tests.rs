@@ -492,6 +492,26 @@ async fn search_engine_deletion_revokes_grants_committed_during_the_graph_write(
     let body = json!({"id": "brave", "engine": "brave", "credential_ref": "vault:brave_key"});
     let (status, _) = call(&app, human("POST", ENGINES, Some(body))).await;
     assert_eq!(status, StatusCode::CREATED);
+    let proof = state
+        .vault
+        .init(
+            "synthetic-vault-test-only".into(),
+            chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let mut request = human(
+        "POST",
+        "/api/vault/grants",
+        Some(json!({
+            "secrets": {"kind": "names", "names": ["brave_key"]},
+            "scope": {"kind": "provider", "value": "tool:brave"}
+        })),
+    );
+    request
+        .headers_mut()
+        .insert("x-vault-proof", proof.parse().unwrap());
+    let grant_app = app.clone();
 
     let key = format!("{}brave", super::SEARCH_PROVIDER_PREFIX);
     graph.stall_llm_setting_deletes(&key);
@@ -508,6 +528,15 @@ async fn search_engine_deletion_revokes_grants_committed_during_the_graph_write(
     })
     .await
     .expect("deletion reached the graph");
+    // The record is still visible. A new HTTP grant must wait until the
+    // deletion finishes, then validate against the now-missing engine.
+    let pending = call(&grant_app, request);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
     let now = chrono::Utc::now();
     let grant = |id: &str| {
         state
@@ -525,7 +554,87 @@ async fn search_engine_deletion_revokes_grants_committed_during_the_graph_write(
     let other = grant("tool:other");
     graph.release_llm_setting_deletes(&key);
     assert_eq!(deletion.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(pending.await.0, StatusCode::NOT_FOUND);
     assert_eq!(state.vault.grants(now), vec![other]);
+}
+
+#[tokio::test]
+async fn search_engine_creation_discards_only_orphan_grants_and_never_a_live_engines_grant() {
+    use crate::vault::{GrantScope, SecretSelector};
+    let state = state_on(Arc::new(MockGraphStore::new())).await;
+    let app = create_router(state.clone());
+    let body = json!({"id": "brave", "engine": "brave", "credential_ref": "vault:brave_key"});
+    let now = chrono::Utc::now();
+    let grant = |id: &str| {
+        state
+            .vault
+            .grant(
+                SecretSelector::Names(["brave_key".to_owned()].into()),
+                GrantScope::Provider(id.into()),
+                chrono::Duration::hours(1),
+                None,
+                now,
+            )
+            .unwrap()
+    };
+    // Previous process exited after removing the graph row but before cleanup.
+    grant("tool:brave");
+    let other = grant("tool:other");
+    let (status, created) = call(&app, human("POST", ENGINES, Some(body.clone()))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["key_granted"], false);
+    let live = grant("tool:brave");
+    assert_eq!(
+        call(&app, human("POST", ENGINES, Some(body))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(state.vault.grants(now), vec![other, live]);
+}
+
+#[tokio::test]
+async fn failed_grant_write_keeps_the_search_engine_available_for_a_delete_retry() {
+    use crate::vault::{GrantScope, SecretSelector};
+    let dir = tempfile::tempdir().unwrap();
+    let graph = Arc::new(MockGraphStore::new());
+    let mut state = state_on(graph.clone()).await;
+    Arc::get_mut(&mut state).unwrap().vault = Arc::new(
+        crate::vault::VaultService::open(
+            dir.path().join("vault.json"),
+            crate::vault::crypto::KdfParams::insecure_for_tests(),
+            crate::vault::SharedMasker::default(),
+        )
+        .unwrap(),
+    );
+    let app = create_router(state.clone());
+    let body = json!({"id": "brave", "engine": "brave", "credential_ref": "vault:brave_key"});
+    assert_eq!(
+        call(&app, human("POST", ENGINES, Some(body))).await.0,
+        StatusCode::CREATED
+    );
+    let now = chrono::Utc::now();
+    let live = state
+        .vault
+        .grant(
+            SecretSelector::Names(["brave_key".to_owned()].into()),
+            GrantScope::Provider("tool:brave".into()),
+            chrono::Duration::hours(1),
+            None,
+            now,
+        )
+        .unwrap();
+    // The register is readable; only the atomic replacement will fail.
+    let temp = dir.path().join("vault-grants.json.tmp");
+    std::fs::create_dir(&temp).unwrap();
+    let delete = || human("DELETE", &format!("{ENGINES}/brave"), None);
+    assert_eq!(
+        call(&app, delete()).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(GraphConsents(graph).search_providers().await.len(), 1);
+    assert_eq!(state.vault.grants(now), vec![live]);
+    std::fs::remove_dir(temp).unwrap();
+    assert_eq!(call(&app, delete()).await.0, StatusCode::NO_CONTENT);
+    assert!(state.vault.grants(now).is_empty());
 }
 
 #[tokio::test]
