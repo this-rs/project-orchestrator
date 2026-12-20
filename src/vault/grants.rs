@@ -16,9 +16,10 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -124,22 +125,53 @@ struct GrantFile {
     grants: Vec<Grant>,
 }
 
-/// Each engine can outlive a change made by another. Only the path is
-/// long-lived: a grant (or a revocation) takes effect at atomic replacement.
+// Lock a stable sibling, NOT the JSON inode replaced at every commit.
+// Acquisition is blocking and bounded; asynchronous callers must acquire
+// it on a blocking worker. The writer and tool lifecycle use separate locks.
+pub(crate) fn lock_file(path: &Path) -> io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(path)?;
+    // A suspended engine must not block a request indefinitely. Contention
+    // normally only lasts for a small JSON write and fsync.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// The startup snapshot and explicit local approvals are an upper bound,
+/// not a cache. Another engine can revoke a grant but a file edit by a
+/// same-user process cannot widen access in an already running engine.
 #[derive(Debug)]
 pub struct GrantBook {
-    path: PathBuf,
+    pub(super) path: PathBuf,
+    approved: Mutex<Vec<Grant>>,
 }
 
 impl GrantBook {
     pub fn load(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let book = Self { path: path.into() };
-        book.read()?; // Preserve the startup check for malformed stores.
-        Ok(book)
+        let path = path.into();
+        let approved = Mutex::new(Self::read(&path)?.grants);
+        Ok(Self { path, approved })
     }
 
-    fn read(&self) -> io::Result<GrantFile> {
-        match std::fs::read(&self.path) {
+    fn read(path: &Path) -> io::Result<GrantFile> {
+        match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(GrantFile::default()),
@@ -151,12 +183,25 @@ impl GrantBook {
         vault_path.with_file_name("vault-grants.json")
     }
 
-    /// Active grants only; expired ones are dropped from view (and from disk on
-    /// the next write).
+    // Match the entire record, not just its UUID: the selector, scope or
+    // expiration could have been edited in place. Never re-admit a grant
+    // once its removal has been observed, even if an old file reappears.
+    fn narrow(approved: &mut Vec<Grant>, disk: &[Grant], now: DateTime<Utc>) {
+        let current: HashMap<_, _> = disk.iter().map(|g| (g.id, g)).collect();
+        approved.retain(|g| now < g.expires_at && current.get(&g.id) == Some(&g));
+    }
+
+    fn approvals(&self) -> io::Result<std::sync::MutexGuard<'_, Vec<Grant>>> {
+        self.approved
+            .lock()
+            .map_err(|_| io::Error::other("grant state unavailable"))
+    }
+
+    /// The management view and access decisions use the same effective set.
     pub(super) fn active(&self, now: DateTime<Utc>) -> io::Result<Vec<Grant>> {
-        let mut grants = self.read()?.grants;
-        grants.retain(|g| now < g.expires_at);
-        Ok(grants)
+        let mut approved = self.approvals()?;
+        Self::narrow(&mut approved, &Self::read(&self.path)?.grants, now);
+        Ok(approved.clone())
     }
 
     pub fn list(&self, now: DateTime<Utc>) -> Vec<Grant> {
@@ -166,49 +211,29 @@ impl GrantBook {
         })
     }
 
-    // Lock a stable sibling, NOT the JSON inode replaced at every commit.
-    // Serialize the entire read/modify/rename across processes. No await or
-    // callbacks into the vault while holding the OS lock.
-    fn writer_lock(&self) -> io::Result<std::fs::File> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let lock = opts.open(self.path.with_extension("json.lock"))?;
-        // A suspended engine must not block a request indefinitely. Contention
-        // normally only lasts for a small JSON write and fsync.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match lock.try_lock() {
-                Ok(()) => return Ok(lock),
-                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-
     fn update(
         &self,
         now: DateTime<Utc>,
+        approval: Option<&Grant>,
         change: impl FnOnce(&mut Vec<Grant>) -> bool,
     ) -> io::Result<bool> {
-        let _lock = self.writer_lock()?;
-        let mut grants = self.active(now)?;
-        if !change(&mut grants) {
-            return Ok(false);
+        let _lock = lock_file(&self.path.with_extension("json.lock"))?;
+        // Merge with ALL committed records, including grants that this engine
+        // does not trust. Never hold the in-process mutex during lock waits or fsync.
+        let mut file = Self::read(&self.path)?;
+        file.grants.retain(|g| now < g.expires_at);
+        let changed = change(&mut file.grants);
+        if changed {
+            let bytes = serde_json::to_vec_pretty(&file)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_private(&self.path, &bytes)?;
         }
-        let bytes = serde_json::to_vec_pretty(&GrantFile { grants })
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_private(&self.path, &bytes)?;
-        Ok(true)
+        let mut approved = self.approvals()?;
+        Self::narrow(&mut approved, &file.grants, now);
+        if let Some(grant) = approval {
+            approved.push(grant.clone());
+        }
+        Ok(changed)
     }
 
     pub fn create(
@@ -228,7 +253,7 @@ impl GrantBook {
             expires_at: now + duration,
             note,
         };
-        self.update(now, |grants| {
+        self.update(now, Some(&grant), |grants| {
             grants.push(grant.clone());
             true
         })?;
@@ -237,7 +262,7 @@ impl GrantBook {
 
     /// Returns whether a grant was removed.
     pub fn revoke(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool, std::io::Error> {
-        self.update(now, |grants| {
+        self.update(now, None, |grants| {
             let before = grants.len();
             grants.retain(|g| g.id != id);
             before != grants.len()
@@ -247,7 +272,7 @@ impl GrantBook {
     /// Remove every grant for this exact instance from the snapshot read
     /// under the writer lock, never from a list captured before an await.
     pub(super) fn revoke_provider(&self, instance: &str, now: DateTime<Utc>) -> io::Result<()> {
-        self.update(now, |grants| {
+        self.update(now, None, |grants| {
             let before = grants.len();
             grants.retain(|g| !matches!(&g.scope, GrantScope::Provider(id) if id == instance));
             before != grants.len()
@@ -255,10 +280,13 @@ impl GrantBook {
         Ok(())
     }
 
-    fn find(&self, predicate: impl Fn(&Grant) -> bool) -> Result<Grant, Denied> {
-        self.read()
+    fn find(
+        &self,
+        now: DateTime<Utc>,
+        predicate: impl Fn(&Grant) -> bool,
+    ) -> Result<Grant, Denied> {
+        self.active(now)
             .map_err(|_| Denied::GrantsUnavailable)?
-            .grants
             .into_iter()
             .find(predicate)
             .ok_or(Denied::NoGrant)
@@ -268,7 +296,7 @@ impl GrantBook {
     /// caller must separately check that the vault is open and the secret exists
     /// (see [`authorize`]).
     pub fn covering(&self, req: &AccessRequest<'_>, now: DateTime<Utc>) -> Option<Grant> {
-        self.find(|g| g.covers(req, now)).ok()
+        self.find(now, |g| g.covers(req, now)).ok()
     }
 
     /// The grant that lets the server read `secret` for a provider instance.
@@ -278,7 +306,8 @@ impl GrantBook {
         instance: &str,
         now: DateTime<Utc>,
     ) -> Option<Grant> {
-        self.find(|g| g.covers_provider(secret, instance, now)).ok()
+        self.find(now, |g| g.covers_provider(secret, instance, now))
+            .ok()
     }
 }
 
@@ -299,7 +328,7 @@ pub fn authorize_provider(
     if !secret_exists {
         return Err(Denied::UnknownSecret);
     }
-    book.find(|g| g.covers_provider(secret, instance, now))
+    book.find(now, |g| g.covers_provider(secret, instance, now))
         .map(|g| g.id)
 }
 
@@ -319,7 +348,7 @@ pub fn authorize(
     if !secret_exists {
         return Err(Denied::UnknownSecret);
     }
-    book.find(|g| g.covers(req, now)).map(|g| g.id)
+    book.find(now, |g| g.covers(req, now)).map(|g| g.id)
 }
 
 /// Same atomic, owner-only write as the vault file: temp file created 0600,
@@ -384,6 +413,59 @@ mod tests {
     }
 
     #[test]
+    fn external_records_never_expand_an_open_engine_even_after_a_local_write() {
+        let (_d, engine) = book();
+        let other = GrantBook::load(&engine.path).unwrap();
+        let external = provider_grant(&other);
+        assert_eq!(
+            authorize_provider(true, true, &engine, "demo-secret", "deepseek", t0()),
+            Err(Denied::NoGrant)
+        );
+        let local = engine
+            .create(
+                names(&["agent-only"]),
+                GrantScope::Anywhere,
+                MAX_GRANT,
+                None,
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(engine.list(t0()), vec![local.clone()]);
+        // A stale local writer neither approved nor erased the other record.
+        assert_eq!(
+            GrantBook::load(&engine.path).unwrap().list(t0()),
+            vec![external, local]
+        );
+    }
+
+    #[test]
+    fn changing_a_grant_in_place_or_restoring_an_observed_revocation_cannot_reauthorize() {
+        let (_d, engine) = book();
+        let original = provider_grant(&engine);
+        let before = std::fs::read(&engine.path).unwrap();
+        let mut edited = original.clone();
+        edited.scope = GrantScope::Anywhere;
+        edited.secrets = SecretSelector::All;
+        let data = serde_json::to_vec(&GrantFile {
+            grants: vec![edited],
+        })
+        .unwrap();
+        std::fs::write(&engine.path, data).unwrap();
+        assert_eq!(
+            authorize(true, true, &engine, &req("other", "s", None), t0()),
+            Err(Denied::NoGrant)
+        );
+        std::fs::write(&engine.path, &before).unwrap();
+        assert!(engine.list(t0()).is_empty());
+
+        let reader = GrantBook::load(&engine.path).unwrap();
+        assert!(engine.revoke(original.id, t0()).unwrap());
+        assert!(reader.list(t0()).is_empty());
+        std::fs::write(&engine.path, &before).unwrap();
+        assert!(reader.list(t0()).is_empty());
+    }
+
+    #[test]
     fn stale_writer_keeps_an_unexpired_provider_grant_and_never_resurrects_it() {
         let (_d, first) = book();
         let second = GrantBook::load(&first.path).unwrap();
@@ -407,6 +489,30 @@ mod tests {
         assert!(second.revoke(provider.id, later).unwrap());
         assert!(!first.revoke(provider.id, later).unwrap());
         assert!(GrantBook::load(&first.path).unwrap().list(later).is_empty());
+    }
+
+    #[test]
+    fn a_stalled_writer_does_not_block_reads_or_leave_a_phantom_grant() {
+        let (_d, engine) = book();
+        let grant = provider_grant(&engine);
+        let held = lock_file(&engine.path.with_extension("json.lock")).unwrap();
+        assert_eq!(engine.list(t0()), vec![grant.clone()]);
+        let error = engine
+            .create(
+                SecretSelector::All,
+                GrantScope::Anywhere,
+                MAX_GRANT,
+                None,
+                t0(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        assert_eq!(engine.list(t0()), vec![grant.clone()]);
+        assert_eq!(
+            GrantBook::load(&engine.path).unwrap().list(t0()),
+            vec![grant]
+        );
     }
 
     #[test]
@@ -439,7 +545,12 @@ mod tests {
         let (_d, b) = book();
         let grant = provider_grant(&b);
         std::fs::write(&b.path, b"broken").unwrap();
-        assert!(authorize_provider(true, true, &b, "demo-secret", "deepseek", t0()).is_err());
+        assert_eq!(
+            authorize_provider(true, true, &b, "demo-secret", "deepseek", t0()),
+            Err(Denied::GrantsUnavailable)
+        );
+        assert!(b.active(t0()).is_err());
+        assert!(b.list(t0()).is_empty());
         assert!(b.revoke(grant.id, t0()).is_err());
         assert!(b
             .create(

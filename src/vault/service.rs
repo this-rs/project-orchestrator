@@ -369,6 +369,10 @@ impl VaultService {
         Ok(())
     }
 
+    pub(crate) fn grant_path(&self) -> &std::path::Path {
+        &self.grants.path
+    }
+
     pub fn grants(&self, now: DateTime<Utc>) -> Vec<Grant> {
         self.grants.list(now)
     }
@@ -634,7 +638,7 @@ mod tests {
     // ── provider credentials (decision A26) ────────────────────────────────
 
     #[tokio::test]
-    async fn two_open_engines_see_grant_revoke_and_reauthorization_without_restart() {
+    async fn two_open_engines_observe_revocations_but_only_local_approval_can_widen_access() {
         let dir = tempfile::tempdir().unwrap();
         let open = || {
             VaultService::open(
@@ -656,15 +660,14 @@ mod tests {
         chat.unlock(PASS.into(), Duration::hours(1)).await.unwrap();
         let now = Utc::now();
         let grant = |scope| {
-            settings
-                .grant(
-                    SecretSelector::Names(["demo-key".to_owned()].into()),
-                    scope,
-                    Duration::days(30),
-                    None,
-                    now,
-                )
-                .unwrap()
+            chat.grant(
+                SecretSelector::Names(["demo-key".to_owned()].into()),
+                scope,
+                Duration::days(30),
+                None,
+                now,
+            )
+            .unwrap()
         };
         let provider = || GrantScope::Provider("deepseek".into());
         let access = || {
@@ -672,7 +675,23 @@ mod tests {
                 .map(|_| ())
         };
         let denied = Err(ServiceError::Denied(Denied::NoGrant));
+        let external = settings
+            .grant(
+                SecretSelector::All,
+                GrantScope::Anywhere,
+                Duration::hours(1),
+                None,
+                now,
+            )
+            .unwrap();
+        assert!(!chat.available_to("s", None, now).secrets[0].granted);
+        assert!(!chat.read_for_agent_check("demo-key", "s", None, now));
+        assert!(chat.read_for_agent("demo-key", "s", None, now).is_err());
+        assert!(settings.revoke(external.id, now).unwrap());
         let first = grant(provider());
+        assert!(settings
+            .read_for_provider("demo-key", "deepseek", now)
+            .is_err());
         assert_eq!(access(), Ok(()));
         assert!(!chat.read_for_agent_check("demo-key", "s", None, now));
         assert!(settings.revoke(first.id, now).unwrap());
