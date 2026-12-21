@@ -3230,6 +3230,11 @@ pub trait AnalyticsStore: Send + Sync {
     /// `project = Some(p)` : la fondation de CE projet. `None` : l'échelle globale, qui
     /// n'est pas un fourre-tout — elle contient ce qui est ancré dans des fichiers de
     /// **plusieurs** projets (l'escalade), plus ce qui est né global.
+    ///
+    /// Le store remonte les éligibles et leur mesure ; le score
+    /// ([`crate::graph::rules::rank_score`]), le tri et la troncature à `limit` ont UNE
+    /// définition, [`crate::graph::rules::rank_foundation`], que chaque implémentation
+    /// appelle. Aucun `ORDER BY … LIMIT` de requête ne doit choisir avant elle.
     async fn ranked_foundation(
         &self,
         project: Option<Uuid>,
