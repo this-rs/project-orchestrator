@@ -1605,6 +1605,8 @@ pub fn deny_paths_for(places: &HostPlaces) -> Vec<PathBuf> {
             "config.yaml",
             "vault.json",
             "vault-grants.json",
+            "vault-grants.json.lock",
+            "vault-grants.json.tools.lock",
             "identity.key",
             "documents",
             "native-transcripts",
@@ -3502,6 +3504,8 @@ mod tests {
             config,
             elsewhere.path().join(".env"),
             app.path().join("vault.json"),
+            app.path().join("vault-grants.json.lock"),
+            app.path().join("vault-grants.json.tools.lock"),
             app.path().join("identity.key"),
             // An entry of the app directory nobody named yet.
             app.path().join("some-future-store.db"),

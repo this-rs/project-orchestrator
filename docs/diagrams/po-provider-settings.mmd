@@ -1,6 +1,6 @@
 %% name: po-provider-settings
-%% covers: backend:src/api/provider_handlers.rs backend:src/api/network_tools_handlers.rs backend:src/api/quota_handlers.rs
-%% verified: 56a9659c
+%% covers: backend:src/api/provider_handlers.rs backend:src/api/network_tools_handlers.rs backend:src/api/quota_handlers.rs backend:src/api/vault_handlers.rs
+%% verified: 5c740ffeb
 %% ---
 %% PROUVE : les routes de réglages des providers (A15, A19, A24, A25, A28, A32, A37) : instances, test de
 %%   connexion, consentement, rôles, alias, politique de modèle, journal d'envoi. La logique pure est dans
@@ -98,6 +98,8 @@ flowchart TD
         NTSE["✅ GET/POST /api/chat/search-engines, DELETE /{id} : search_provider:&lt;id&gt; (global), clé par référence vault: seulement (secret_value_refused) ; grant Provider du tool &lt;id&gt; par POST /api/vault/grants nommant exactement la référence ; supprimer révoque ses grants<br/>test : search_engine_is_declared_by_vault_reference_listed_and_removed, search_engine_refuses_a_raw_key_and_invalid_drafts_with_typed_codes, search_engine_key_is_granted_under_tool_id_only_by_its_reference_and_revoked_with_it"]
         NTOBS["✅ moteur obscura (sans clé) : credential_ref none, PAS de base_url ni de chemin dans le corps (l'exécutable est la configuration du serveur : chat.obscura_path / OBSCURA_BIN absolu, sinon le moteur intégré à nexus-tools, sinon dsh-obscura-nav du PATH) ; origine consentie = https://html.duckduckgo.com ; MOTEUR INTÉGRÉ : si le nexus-tools du serveur embarque Obscura et qu'aucun moteur obscura n'est déclaré, la liste ajoute obscura-builtin (builtin: true, non stocké, non supprimable)<br/>test : an_obscura_engine_is_declared_keyless_and_gives_websearch_once_duckduckgo_is_consented, search_engine_refuses_a_raw_key_and_invalid_drafts_with_typed_codes"]
         NTORD["✅ PUT /api/chat/search-engines {order} : search_engine_order (global), humain seulement ; la liste (GET, vue projet) ET les --search-engine de nexus-tools suivent cet ordre (nexus-tools essaie ses moteurs dans l ordre de ses drapeaux) ; un moteur non nommé (ou déclaré après) vient ensuite, par id ; SANS document (toute installation antérieure) ou document illisible = ordre par id, aucune migration ; id inconnu 400 search_engine_not_found, doublon ou autre forme 400 invalid_search_engine_order<br/>test : the_search_engine_order_chosen_on_the_route_is_the_order_nexus_tools_receives, search_engines_reach_nexus_tools_in_the_chosen_order_and_by_id_without_one"]
+        NTLOCK["✅ Déclaration, suppression et validation + octroi : verrou de cycle de vie distinct du verrou d’écriture du coffre.<br/>Retrait des droits avant suppression et avant réutilisation d’un identifiant libre ; si la suppression du graphe échoue, le droit reste retiré.<br/>Tests : search_engine_deletion_revokes_grants_committed_during_the_graph_write, failed_grant_write_keeps_the_search_engine_available_for_a_delete_retry"]
+        NTSE --> NTLOCK
         NTSE --> NTOBS
         NTSE --> NTORD
         NTE2E["✅ consentement par la route ⇒ la session native suivante reçoit WebFetch ; révoqué ⇒ plus<br/>test : a_native_session_is_offered_webfetch_once_the_project_consents_to_an_origin_by_the_route, network_tools_mutations_are_refused_to_an_agent_token_and_reads_are_not"]
@@ -138,7 +140,9 @@ flowchart TD
         VLOCK["✅ coffre fermé au moment du test : /providers/test répond 200, ok false, health {state auth_required, code credentials_locked} — un verdict, aucune connexion<br/>test : the_test_route_always_answers_200_with_a_verdict"]
         VPLACE["⚪ au point d'usage : réglages (SettingsErrorCard, test ou vérification d'une instance) ⇒ VaultUnlock en place puis nouvelle vérification ; chat (ProviderStateCard) ⇒ déverrouiller et renvoyer, ou un modèle sans coffre<br/>test frontend : SettingsErrorCard.vault, ProviderStateCard"]
         VSETUP --> VFIRST
-        VFIRST --> VKEY
+        VPROOF["✅ Droit du coffre distinct du consentement du projet :<br/>les origines HTTP déjà autorisées peuvent envoyer x-vault-proof ;<br/>le serveur vérifie la personne, la preuve et la référence exacte de l’instance.<br/>Test : vault_grant_preflight_allows_proof_only_for_trusted_origins"]
+        VCARD["✅ Octroi ou réponse positive : preuve revérifiée après la prise du verrou d’écriture, hors du worker Tokio.<br/>Les réponses concurrentes se sérialisent : une seule consomme la carte, une erreur la laisse réessayable.<br/>Tests : locking_while_a_grant_waits_invalidates_direct_and_card_approvals, two_answers_to_one_request_cannot_both_succeed"]
+        VFIRST --> VPROOF --> VCARD --> VKEY
         VKEY --> VLOCK
         VLOCK --> VPLACE
     end
