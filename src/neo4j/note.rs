@@ -3058,20 +3058,69 @@ impl Neo4jClient {
         if notes.len() < 2 {
             return Ok(0);
         }
-        let mut pairs: Vec<BoltMap> = Vec::new();
-        for i in 0..notes.len() {
-            for j in (i + 1)..notes.len() {
-                pairs.push(bolt_map(&[
-                    ("a", notes[i].to_string().into()),
-                    ("b", notes[j].to_string().into()),
-                ]));
+        // The degree ceiling, decided before anything is written: see
+        // `plan_pairs`. Only the notes of `project` are candidates.
+        let policy = crate::neurons::forgetting::DecayPolicy::default();
+        let project_str = project.to_string();
+        let (plan, _) = self
+            .plan_synapse_pairs(notes, policy.max_degree, |p| p == project_str)
+            .await?;
+        let pairs: Vec<BoltMap> = plan
+            .write
+            .iter()
+            .map(|(a, b)| bolt_map(&[("a", a.to_string().into()), ("b", b.to_string().into())]))
+            .collect();
+        let edges: Vec<BoltMap> = plan
+            .reinforce
+            .iter()
+            .map(|(a, b)| bolt_map(&[("a", a.to_string().into()), ("b", b.to_string().into())]))
+            .collect();
+
+        let mut written = 0usize;
+
+        // Edges that exist and are only reinforced: the pair is complete, or
+        // the ceiling refuses the direction it misses. Never a creation.
+        if !edges.is_empty() {
+            let reinforce_only = r#"
+                UNWIND $items AS edge
+                MATCH (a:Note {id: edge.a})-[s:SYNAPSE]->(b:Note {id: edge.b})
+                WHERE a.project_id = $project AND b.project_id = $project AND a.id <> b.id
+                SET s.weight = CASE
+                      WHEN s.weight + 0.2 > 1.0 THEN 1.0 ELSE s.weight + 0.2 END,
+                    s.reinforcement_count = coalesce(s.reinforcement_count, 0) + 1,
+                    s.last_reinforced_at = datetime(), s.decayed_at = datetime(),
+                    s.rule = $rule,
+                    s.measure = $measure, s.at = $at, s.last_session = $session
+                RETURN count(s) AS n
+            "#;
+            let mut result = self
+                .graph
+                .execute(
+                    query(reinforce_only)
+                        .param("items", edges)
+                        .param("project", project.to_string())
+                        .param("session", session.to_string())
+                        .param("rule", provenance.rule.clone())
+                        .param("measure", provenance.measure.clone())
+                        .param("at", provenance.at.clone()),
+                )
+                .await?;
+            if let Some(row) = result.next().await? {
+                written += usize::try_from(row.get::<i64>("n").unwrap_or(0)).unwrap_or(0);
             }
+        }
+        if pairs.is_empty() {
+            return Ok(written);
         }
 
         let cypher = r#"
             UNWIND $items AS pair
             MATCH (a:Note {id: pair.a}), (b:Note {id: pair.b})
             WHERE a.project_id = $project AND b.project_id = $project AND a.id <> b.id
+              // The ceiling again, at the write: a pair planned while another
+              // writer filled an endpoint is dropped rather than created.
+              AND COUNT { (a)-[:SYNAPSE]->() } < $max_degree
+              AND COUNT { (b)-[:SYNAPSE]->() } < $max_degree
             // Same revival as reinforce_synapses: an archived pair comes back
             // at its weight, never at the 0.5 of a new edge.
             OPTIONAL MATCH (a)-[f1:FORGOTTEN]->(b)
@@ -3097,7 +3146,11 @@ impl Neo4jClient {
               ON MATCH SET s2.weight = CASE
                   WHEN s2.weight + 0.2 > 1.0 THEN 1.0 ELSE s2.weight + 0.2 END,
                 s2.reinforcement_count = coalesce(s2.reinforcement_count, 0) + 1
-            SET s2.last_reinforced_at = datetime(), s2.rule = $rule,
+            // `decayed_at` on BOTH directions: without it the return edge kept
+            // its old stamp and the next forgetting pass charged it for the
+            // time before this reinforcement.
+            SET s2.last_reinforced_at = datetime(), s2.decayed_at = datetime(),
+                s2.rule = $rule,
                 s2.measure = $measure, s2.at = $at, s2.last_session = $session
             RETURN count(s1) + count(s2) AS n
         "#;
@@ -3111,17 +3164,109 @@ impl Neo4jClient {
                     .param("rule", provenance.rule.clone())
                     .param("measure", provenance.measure.clone())
                     .param("at", provenance.at.clone())
-                    .param(
-                        "revive_floor",
-                        crate::neurons::forgetting::DecayPolicy::default().forget_threshold,
-                    ),
+                    .param("max_degree", policy.max_degree as i64)
+                    .param("revive_floor", policy.forget_threshold),
             )
             .await?;
         let n: i64 = match result.next().await? {
             Some(row) => row.get("n").unwrap_or(0),
             None => 0,
         };
-        Ok(usize::try_from(n).unwrap_or(0))
+        Ok(written + usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Read what the degree ceiling needs about `note_ids` and plan the pairs.
+    ///
+    /// Two reads, no write: the project and the outgoing `SYNAPSE` degree of
+    /// each note that exists, and the directed edges already drawn inside the
+    /// set. `same_project` says which project a note must belong to; a pair is
+    /// a candidate only when both notes pass it AND share that project, which
+    /// is the guard the write queries repeat.
+    ///
+    /// Returns the plan and the degrees after it. The read and the write are
+    /// two statements: two concurrent callers can each be granted the last
+    /// free slot of a note, so the write queries check the ceiling again.
+    async fn plan_synapse_pairs(
+        &self,
+        note_ids: &[Uuid],
+        max_degree: usize,
+        same_project: impl Fn(&str) -> bool,
+    ) -> Result<(
+        crate::notes::coactivation::PairPlan,
+        std::collections::HashMap<Uuid, usize>,
+    )> {
+        let ids: Vec<String> = note_ids.iter().map(|id| id.to_string()).collect();
+
+        let mut project_of: std::collections::HashMap<Uuid, String> =
+            std::collections::HashMap::new();
+        let mut degree: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+        let mut result = self
+            .graph
+            .execute(
+                query(
+                    r#"
+                    UNWIND $ids AS nid
+                    MATCH (n:Note {id: nid})
+                    RETURN DISTINCT n.id AS id, coalesce(n.project_id, '') AS project,
+                           COUNT { (n)-[:SYNAPSE]->() } AS degree
+                    "#,
+                )
+                .param("ids", ids.clone()),
+            )
+            .await?;
+        while let Some(row) = result.next().await? {
+            let Ok(id) = row.get::<String>("id").unwrap_or_default().parse::<Uuid>() else {
+                continue;
+            };
+            let project: String = row.get("project").unwrap_or_default();
+            if project.is_empty() || !same_project(&project) {
+                continue;
+            }
+            project_of.insert(id, project);
+            degree.insert(
+                id,
+                usize::try_from(row.get::<i64>("degree").unwrap_or(0)).unwrap_or(0),
+            );
+        }
+
+        let mut existing: std::collections::HashSet<(Uuid, Uuid)> =
+            std::collections::HashSet::new();
+        let mut result = self
+            .graph
+            .execute(
+                query(
+                    r#"
+                    MATCH (a:Note)-[:SYNAPSE]->(b:Note)
+                    WHERE a.id IN $ids AND b.id IN $ids
+                    RETURN DISTINCT a.id AS a, b.id AS b
+                    "#,
+                )
+                .param("ids", ids),
+            )
+            .await?;
+        while let Some(row) = result.next().await? {
+            let a = row.get::<String>("a").unwrap_or_default().parse::<Uuid>();
+            let b = row.get::<String>("b").unwrap_or_default().parse::<Uuid>();
+            if let (Ok(a), Ok(b)) = (a, b) {
+                existing.insert((a, b));
+            }
+        }
+
+        // Every unique pair of the set, in the order received, between notes
+        // that exist and share one known project.
+        let mut pairs: Vec<(Uuid, Uuid)> = Vec::new();
+        for i in 0..note_ids.len() {
+            for j in (i + 1)..note_ids.len() {
+                let (a, b) = (note_ids[i], note_ids[j]);
+                match (project_of.get(&a), project_of.get(&b)) {
+                    (Some(pa), Some(pb)) if pa == pb && a != b => pairs.push((a, b)),
+                    _ => {}
+                }
+            }
+        }
+        let plan =
+            crate::notes::coactivation::plan_pairs(&pairs, &mut degree, &existing, max_degree);
+        Ok((plan, degree))
     }
 
     /// Reinforce synapses between co-activated notes (Hebbian learning).
@@ -3134,6 +3279,13 @@ impl Neo4jClient {
     /// `project_id` — cross-project pairs and unknown projects are skipped by
     /// the query. The returned count is exact: 2 directed synapses per pair that was
     /// really reinforced (skipped pairs are not counted).
+    ///
+    /// Bounded by [`DecayPolicy::max_degree`]: a pair CREATES (or revives from
+    /// `:FORGOTTEN`) an edge only when both notes have fewer outgoing synapses
+    /// than the ceiling; an edge that exists is reinforced whatever the degree,
+    /// and a refused pair keeps its archive. See
+    /// [`crate::notes::coactivation::plan_pairs`].
+    ///
     /// Uses a single UNWIND query to batch all pairs instead of N*(N-1)/2
     /// individual queries, reducing 45 queries (10 notes) to 1.
     ///
@@ -3150,14 +3302,53 @@ impl Neo4jClient {
             );
         }
 
-        // Build all unique pairs as BoltMaps for UNWIND
-        let mut pairs: Vec<BoltMap> = Vec::new();
-        for i in 0..note_ids.len() {
-            for j in (i + 1)..note_ids.len() {
-                pairs.push(bolt_map(&[
-                    ("a", note_ids[i].to_string().into()),
-                    ("b", note_ids[j].to_string().into()),
-                ]));
+        // The degree ceiling, decided before anything is written: a pair
+        // creates (or revives) an edge only when both notes are under
+        // `DecayPolicy::max_degree`; what exists is still reinforced.
+        let policy = crate::neurons::forgetting::DecayPolicy::default();
+        let (plan, _) = self
+            .plan_synapse_pairs(note_ids, policy.max_degree, |_| true)
+            .await?;
+        let pairs: Vec<BoltMap> = plan
+            .write
+            .iter()
+            .map(|(a, b)| bolt_map(&[("a", a.to_string().into()), ("b", b.to_string().into())]))
+            .collect();
+        let edges: Vec<BoltMap> = plan
+            .reinforce
+            .iter()
+            .map(|(a, b)| bolt_map(&[("a", a.to_string().into()), ("b", b.to_string().into())]))
+            .collect();
+
+        // Edges that exist and are only reinforced (complete pairs, and the
+        // existing direction of a pair the ceiling refuses to complete). Same
+        // SET as the `ON MATCH` below; never a creation, never a revival.
+        let reinforce_only = r#"
+            UNWIND $items AS edge
+            MATCH (a:Note {id: edge.a})-[s:SYNAPSE]->(b:Note {id: edge.b})
+            WHERE a.project_id IS NOT NULL AND a.project_id <> '' AND a.project_id = b.project_id AND a.id <> b.id
+            SET s.weight = CASE
+                  WHEN s.weight + $boost > 1.0 THEN 1.0
+                  ELSE s.weight + $boost
+              END,
+                s.last_reinforced_at = datetime(),
+                s.decayed_at = datetime(),
+                s.reinforcement_count = coalesce(s.reinforcement_count, 0) + 1,
+                s.source = CASE WHEN s.source IS NULL OR s.source = 'cosine' THEN 'coactivation' ELSE s.source END
+            RETURN count(s) AS reinforced
+            "#;
+        let mut reinforced_edges = 0usize;
+        for chunk in edges.chunks(super::batch::BATCH_SIZE) {
+            let mut result = self
+                .graph
+                .execute(
+                    query(reinforce_only)
+                        .param("items", chunk.to_vec())
+                        .param("boost", boost),
+                )
+                .await?;
+            if let Some(row) = result.next().await? {
+                reinforced_edges += row.get::<i64>("reinforced").unwrap_or(0) as usize;
             }
         }
 
@@ -3165,6 +3356,10 @@ impl Neo4jClient {
             UNWIND $items AS pair
             MATCH (a:Note {id: pair.a}), (b:Note {id: pair.b})
             WHERE a.project_id IS NOT NULL AND a.project_id <> '' AND a.project_id = b.project_id AND a.id <> b.id
+              // The ceiling again, at the write: a pair planned while another
+              // writer filled an endpoint is dropped rather than created.
+              AND COUNT { (a)-[:SYNAPSE]->() } < $max_degree
+              AND COUNT { (b)-[:SYNAPSE]->() } < $max_degree
             // An ARCHIVED edge revives: the pair keeps its history instead of
             // restarting as a brand-new 0.5, and the archive row goes away.
             OPTIONAL MATCH (a)-[f1:FORGOTTEN]->(b)
@@ -3212,10 +3407,8 @@ impl Neo4jClient {
                     query(cypher)
                         .param("items", chunk.to_vec())
                         .param("boost", boost)
-                        .param(
-                            "revive_floor",
-                            crate::neurons::forgetting::DecayPolicy::default().forget_threshold,
-                        ),
+                        .param("max_degree", policy.max_degree as i64)
+                        .param("revive_floor", policy.forget_threshold),
                 )
                 .await?;
             if let Some(row) = result.next().await? {
@@ -3223,8 +3416,9 @@ impl Neo4jClient {
             }
         }
 
-        // Each reinforced pair creates/updates 2 synapses (bidirectional)
-        Ok(reinforced_pairs * 2)
+        // A written pair creates/updates 2 synapses (bidirectional); the
+        // reinforce-only edges are counted one by one.
+        Ok(reinforced_pairs * 2 + reinforced_edges)
     }
 
     /// Weaken the synapses of ONE node (note or decision) by `amount` and

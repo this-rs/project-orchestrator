@@ -88,6 +88,16 @@ pub struct DecayPolicy {
     pub min_degree: usize,
     /// Share of the walked edges one pass may archive at most.
     pub max_archive_fraction: f64,
+    /// Outgoing synapses above which a note gets no NEW edge.
+    ///
+    /// A ceiling at the WRITE: `reinforce_synapses` and `coactivate_session`
+    /// create (or revive) an edge only when both endpoints are under it, and
+    /// keep reinforcing the edges that exist. Without it a note's degree was
+    /// bounded only by the size of its project (measured: ~250 edges per note
+    /// on a 2 201-note project). Twice the largest co-activation set
+    /// ([`crate::notes::coactivation::MAX_COACTIVATION_SET`]): a note can sit
+    /// in two full contexts before its neighbourhood closes.
+    pub max_degree: usize,
 }
 
 impl Default for DecayPolicy {
@@ -108,6 +118,7 @@ impl Default for DecayPolicy {
             protection_floor: 0.15,
             min_degree: 3,
             max_archive_fraction: 0.05,
+            max_degree: 48,
         }
     }
 }

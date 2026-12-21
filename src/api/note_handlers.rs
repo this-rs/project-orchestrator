@@ -1855,8 +1855,11 @@ pub async fn reinforce_neurons(
         neurons_boosted += 1;
     }
 
+    // The client chooses the set: it is cut like every other co-activation
+    // (the energy boost above still reaches every note sent).
+    let wired = crate::notes::coactivation::coactivation_set(body.note_ids.clone());
     let synapses_reinforced = neo4j
-        .reinforce_synapses(&body.note_ids, synapse_boost)
+        .reinforce_synapses(&wired, synapse_boost)
         .await
         .map_err(AppError::Internal)?;
 
@@ -1877,6 +1880,7 @@ pub async fn reinforce_neurons(
     Ok(Json(serde_json::json!({
         "neurons_boosted": neurons_boosted,
         "synapses_reinforced": synapses_reinforced,
+        "notes_wired": wired.len(),
         "energy_boost": energy_boost,
         "synapse_boost": synapse_boost,
     })))

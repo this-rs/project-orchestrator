@@ -6124,8 +6124,10 @@ pub async fn reinforce_isomorphic_synapses(
                         project_id.to_string(),
                     ));
             }
-            // Reinforce synapses between all note pairs
-            match neo4j.reinforce_synapses(&note_ids, synapse_boost).await {
+            // Reinforce synapses between the note pairs of a bounded set: a
+            // large isomorphic group used to wire every note of every member.
+            let wired = crate::notes::coactivation::coactivation_set(note_ids.clone());
+            match neo4j.reinforce_synapses(&wired, synapse_boost).await {
                 Ok(count) => {
                     total_synapses_reinforced += count as u64;
                     total_groups += 1;

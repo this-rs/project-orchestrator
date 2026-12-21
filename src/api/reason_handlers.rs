@@ -113,6 +113,9 @@ pub struct ReasonFeedbackResponse {
     pub neurons_boosted: u64,
     /// Number of synapses reinforced.
     pub synapses_reinforced: usize,
+    /// Notes whose pairs were reinforced: the followed notes, cut to
+    /// `MAX_COACTIVATION_SET`. Lower than the notes sent when the set was cut.
+    pub notes_wired: usize,
     /// Energy boost applied.
     pub energy_boost: f64,
     /// Synapse weight boost applied.
@@ -265,6 +268,9 @@ pub async fn reason_feedback(
 
     let mut neurons_boosted = 0u64;
     let mut synapses_reinforced = 0usize;
+    // The client chooses the set: it is cut like every other co-activation.
+    let wired = crate::notes::coactivation::coactivation_set(followed_notes.clone());
+    let mut notes_wired = 0usize;
     let mut scars_applied = 0usize;
 
     if energy_boost > 0.0 {
@@ -279,13 +285,11 @@ pub async fn reason_feedback(
         }
 
         // Reinforce synapses between the followed nodes (Hebbian: co-activated = stronger)
-        if followed_notes.len() >= 2 {
-            match neo4j
-                .reinforce_synapses(&followed_notes, synapse_boost)
-                .await
-            {
+        if wired.len() >= 2 {
+            match neo4j.reinforce_synapses(&wired, synapse_boost).await {
                 Ok(count) => {
                     synapses_reinforced = count;
+                    notes_wired = wired.len();
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -382,6 +386,7 @@ pub async fn reason_feedback(
         applied: true,
         neurons_boosted,
         synapses_reinforced,
+        notes_wired,
         energy_boost,
         synapse_boost,
         scars_applied,
@@ -508,6 +513,7 @@ mod tests {
             applied: true,
             neurons_boosted: 3,
             synapses_reinforced: 2,
+            notes_wired: 2,
             energy_boost: 0.15,
             synapse_boost: 0.05,
             scars_applied: 0,
@@ -532,6 +538,7 @@ mod tests {
             applied: true,
             neurons_boosted: 0,
             synapses_reinforced: 0,
+            notes_wired: 0,
             energy_boost: 0.0,
             synapse_boost: 0.0,
             scars_applied: 5,

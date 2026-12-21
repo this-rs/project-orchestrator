@@ -469,9 +469,13 @@ async fn reinforce_project_files(
     }
 
     // Hebbian synapse reinforcement
+    // Duplicates merged in the order received (the notes of a file come sorted
+    // by importance), then cut to `MAX_COACTIVATION_SET`: a commit that touches
+    // many files used to wire the union of all their notes.
     let mut synapse_count = 0usize;
-    all_note_ids.sort();
-    all_note_ids.dedup();
+    let mut seen = HashSet::new();
+    all_note_ids.retain(|id| seen.insert(*id));
+    let all_note_ids = crate::notes::coactivation::coactivation_set(all_note_ids);
     if all_note_ids.len() >= 2 {
         match graph_store
             .reinforce_synapses(&all_note_ids, config.commit_synapse_boost)

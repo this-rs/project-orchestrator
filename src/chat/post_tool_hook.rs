@@ -334,6 +334,62 @@ mod tests {
         HookContext { signal: None }
     }
 
+    /// A file with many notes must not wire them all together: 60 notes on one
+    /// file used to become 60 × 59 synapses on the first tool call (measured in
+    /// production: ~250 edges per note). The set is cut to
+    /// `MAX_COACTIVATION_SET`, and no note ends above `max_degree`.
+    #[tokio::test]
+    async fn file_reinforcement_wires_a_bounded_set_of_a_hub_file() {
+        use crate::notes::coactivation::MAX_COACTIVATION_SET;
+        let max_degree = crate::neurons::forgetting::DecayPolicy::default().max_degree;
+        let mock = MockGraphStore::new();
+        let project = uuid::Uuid::new_v4();
+        let mut ids = Vec::new();
+        for _ in 0..60 {
+            let n = crate::notes::Note::new(
+                Some(project),
+                crate::notes::NoteType::Guideline,
+                "n".into(),
+                "t".into(),
+            );
+            mock.create_note(&n).await.unwrap();
+            mock.link_note_to_entity(
+                n.id,
+                &crate::notes::EntityType::File,
+                "src/hub.rs",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            ids.push(n.id);
+        }
+
+        for _ in 0..3 {
+            reinforce_file_notes(&mock, "src/hub.rs", project).await;
+        }
+
+        let mut degrees = Vec::new();
+        for id in &ids {
+            degrees.push(mock.get_synapses(*id).await.unwrap().len());
+        }
+        let wired = degrees.iter().filter(|d| **d > 0).count();
+        let worst = degrees.iter().copied().max().unwrap_or(0);
+        assert_eq!(
+            wired, MAX_COACTIVATION_SET,
+            "the set wired is cut to {MAX_COACTIVATION_SET} notes, not the 60 of the file"
+        );
+        assert_eq!(
+            worst,
+            MAX_COACTIVATION_SET - 1,
+            "a wired note is linked to the others of its set only"
+        );
+        assert!(
+            worst <= max_degree,
+            "no note above max_degree ({max_degree}): got {worst}"
+        );
+    }
+
     /// T0f-bis: a touched file warms the notes of the session's project only.
     #[tokio::test]
     async fn file_reinforcement_touches_only_the_session_project() {
