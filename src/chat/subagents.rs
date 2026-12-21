@@ -167,6 +167,17 @@ pub(crate) fn resolve_subagent_type(name: &str) -> Option<SubagentTypeDef> {
             access: SessionAccess::ReadOnly,
             denied_tools: &["Edit", "Write", "NotebookEdit"],
         },
+        // ── Voice of a graph consultation (ESP-I1, RFC agents d'espace §3.2 step 4) ──
+        // Deliberates over an activated subgraph: read-only, and unable to delegate.
+        // The non-delegation comes from this read-only ceiling, not from a depth
+        // counter: the access refuses Bash, BashOutput, KillShell, Task and Agent
+        // (`policy.rs`, `READ_ONLY_DENIED_*`), and the `read_only` tool profile of its
+        // token withholds every write action — `chat.run_subagent` included.
+        "consult" => SubagentTypeDef {
+            class: TaskClass::Complex,
+            access: SessionAccess::ReadOnly,
+            denied_tools: &["Edit", "Write", "NotebookEdit"],
+        },
         _ => return None,
     })
 }
@@ -183,6 +194,7 @@ pub(crate) fn known_subagent_type_list() -> String {
         "web-fetch",
         "research",
         "code-reviewer",
+        "consult",
     ]
     .join(", ")
 }
@@ -3054,3 +3066,259 @@ mod tests {
 #[cfg(test)]
 #[path = "subagent_review_durability_tests.rs"]
 mod subagent_review_durability_tests;
+
+/// ESP-I1 — the `consult` voice (RFC agents d'espace, §3.2 step 4 and §8): a read-only
+/// child that cannot delegate. Its non-delegation comes from the read-only profile, not
+/// from a depth counter: `chat.run_subagent` is a WRITE action, so the `read_only` tool
+/// profile withholds it from the tool list and refuses it when called anyway.
+#[cfg(test)]
+mod consult_voice_tests {
+    use super::*;
+    use crate::auth::tool_profile::ToolProfile;
+    use crate::chat::agent_runtime::fake::FakeProvider;
+    use crate::chat::config::{ChatConfig, PermissionConfig, ProviderPath};
+    use crate::mcp::protocol::ToolCallParams;
+    use crate::neo4j::mock::MockGraphStore;
+    use nexus_claude::agent::{PolicyDecision, ProviderKind, ToolCategory};
+    use std::path::PathBuf;
+
+    /// The action enum of `tool` in a tool list, empty when the tool is not listed.
+    fn actions_of(tools: &[crate::mcp::protocol::ToolDefinition], tool: &str) -> Vec<String> {
+        tools
+            .iter()
+            .find(|t| t.name == tool)
+            .and_then(|t| t.input_schema.properties.as_ref())
+            .and_then(|p| p.get("action"))
+            .and_then(|a| a.get("enum"))
+            .and_then(|e| e.as_array())
+            .map(|e| {
+                e.iter()
+                    .filter_map(|a| a.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn call(tool: &str, action: &str) -> ToolCallParams {
+        ToolCallParams {
+            name: tool.to_owned(),
+            arguments: Some(serde_json::json!({ "action": action })),
+        }
+    }
+
+    /// Opens a `consult` child of a parent of the given access (see [`launch_typed`]).
+    async fn launch_consult(
+        kind: ProviderKind,
+        parent_access: SessionAccess,
+    ) -> (
+        crate::neo4j::models::ChatSessionNode,
+        nexus_claude::agent::SessionSpec,
+    ) {
+        launch_typed(kind, parent_access, "consult").await
+    }
+
+    /// Opens a child of type `subagent_type` under a parent of the given access through
+    /// the real `launch_subagent`, on an in-memory provider; returns the stored child and
+    /// the spec it was opened with.
+    async fn launch_typed(
+        kind: ProviderKind,
+        parent_access: SessionAccess,
+        subagent_type: &str,
+    ) -> (
+        crate::neo4j::models::ChatSessionNode,
+        nexus_claude::agent::SessionSpec,
+    ) {
+        let graph = Arc::new(MockGraphStore::new());
+        let manager = ChatManager::new_without_memory(
+            graph.clone(),
+            crate::test_helpers::mock_app_state().meili,
+            ChatConfig {
+                provider_path: ProviderPath::Agent,
+                mcp_server_path: PathBuf::from("/nonexistent/mcp"),
+                permission: PermissionConfig {
+                    mode: "bypassPermissions".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeProvider::new();
+        *fake.kind.lock().unwrap() = kind;
+        let manager = Arc::new(manager.with_provider_source(Arc::new(fake.clone())));
+        manager.enable_subagents();
+        let mut parent = crate::test_helpers::test_chat_session(None);
+        parent.cwd = dir.path().to_string_lossy().into_owned();
+        parent.provider_id = Some("claude-code".into());
+        parent.permission_mode = Some("bypassPermissions".into());
+        parent.access = parent_access;
+        graph.create_chat_session(&parent).await.unwrap();
+        let mut request = SubagentRequest::new("consult-voice", "what does the graph say?");
+        request.subagent_type = Some(subagent_type.into());
+        let launched = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager
+                .clone()
+                .launch_subagent(&parent.id.to_string(), None, &request, None),
+        )
+        .await
+        .expect("the fake child opens without a human or model call")
+        .unwrap_or_else(|e| panic!("{subagent_type} is a known type: {e:?}"));
+        let node = graph
+            .get_chat_session(Uuid::parse_str(&launched.child_session_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let spec = fake.state.opened_specs.lock().unwrap()[0].clone();
+        (node, spec)
+    }
+
+    /// (a) The type resolves, case-insensitively, to a read-only ceiling with the edit
+    /// tools denied, and the error list of known types names it. Bash, BashOutput,
+    /// KillShell, Task and Agent are NOT repeated here: the read-only access refuses
+    /// them already (`policy.rs`, `READ_ONLY_DENIED_*`), which the test checks too.
+    #[test]
+    fn consult_resolves_to_a_read_only_voice_and_is_listed() {
+        for name in ["consult", "Consult", " CONSULT "] {
+            let def = resolve_subagent_type(name).expect("consult is a known type");
+            assert_eq!(def.access, SessionAccess::ReadOnly, "{name}");
+            assert_eq!(
+                def.denied_tools,
+                &["Edit", "Write", "NotebookEdit"],
+                "{name}"
+            );
+            assert_eq!(def.class, TaskClass::Complex, "{name}");
+        }
+        assert!(known_subagent_type_list()
+            .split(", ")
+            .any(|known| known == "consult"));
+        // The access already refuses the shell and every way of spawning an agent.
+        let access_denied = SessionAccess::ReadOnly.denied_tools();
+        for tool in ["Bash", "BashOutput", "KillShell", "Task", "Agent"] {
+            assert!(access_denied.iter().any(|t| t == tool), "{tool}");
+        }
+    }
+
+    /// (b) Non-recursion. A voice opened with the `consult` type, under a parent that
+    /// may do anything, is stored read-only; the tool list its token's profile gives it
+    /// holds neither `chat.run_subagent` nor any write action of `reasoning`, and a call
+    /// made anyway is refused. Natively, `Agent` and `Task` are denied by its policy.
+    #[tokio::test]
+    async fn a_consult_voice_cannot_delegate_nor_write_reasoning() {
+        for kind in [
+            ProviderKind::Native,
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+        ] {
+            let (node, spec) = launch_consult(kind, SessionAccess::Normal).await;
+            assert_eq!(node.access, SessionAccess::ReadOnly, "{kind:?}");
+
+            // The profile the voice's MCP server is really started with: the
+            // environment of the spec it was opened with, where the read-only flag
+            // wins over any token (`mcp::transport::tool_profile_from_token`).
+            let env = match spec.mcp_servers.get("project-orchestrator") {
+                Some(nexus_claude::agent::McpServerSpec::Stdio { env, .. }) => env.clone(),
+                other => panic!("stdio MCP server expected: {kind:?}: {other:?}"),
+            };
+            let flag = env.get(crate::auth::tool_profile::TOOL_PROFILE_ENV);
+            assert_eq!(
+                flag.map(String::as_str),
+                Some(crate::auth::tool_profile::READ_ONLY),
+                "the voice's MCP server is started read-only: {kind:?}"
+            );
+            let profile = ToolProfile::from_name(flag.map(String::as_str));
+            assert_eq!(profile, ToolProfile::ReadOnly, "{kind:?}");
+            let tools = profile.filter_tools(crate::mcp::tools::all_tools());
+
+            let chat = actions_of(&tools, "chat");
+            assert!(!chat.is_empty(), "the voice still reads its chat: {kind:?}");
+            assert!(
+                !chat.iter().any(|a| a == "run_subagent"),
+                "a consult voice must not see chat.run_subagent: {kind:?}"
+            );
+            let reasoning = actions_of(&tools, "reasoning");
+            assert!(
+                reasoning.iter().any(|a| a == "reason"),
+                "the voice still reasons on the graph: {kind:?}"
+            );
+            // `reason_feedback` writes (`tool_profile.rs`, the `reasoning` row): it is
+            // withheld, and so is every action of the full list the voice does not see,
+            // each refused when called directly.
+            assert!(
+                !reasoning.iter().any(|a| a == "reason_feedback"),
+                "a consult voice must not see reasoning.reason_feedback: {kind:?}"
+            );
+            let full = actions_of(&crate::mcp::tools::all_tools(), "reasoning");
+            assert!(full.iter().any(|a| a == "reason_feedback"));
+            for action in full.iter().filter(|a| !reasoning.contains(a)) {
+                assert!(
+                    crate::mcp::server::profile_refusal(profile, &call("reasoning", action))
+                        .is_some(),
+                    "reasoning.{action} called directly: {kind:?}"
+                );
+            }
+
+            // A direct call is refused at the MCP boundary, with or without an action.
+            let refusal =
+                crate::mcp::server::profile_refusal(profile, &call("chat", "run_subagent"))
+                    .expect("chat.run_subagent called directly must be refused");
+            assert!(refusal.contains("chat.run_subagent"), "{refusal}");
+            assert!(
+                crate::mcp::server::profile_refusal(
+                    profile,
+                    &ToolCallParams {
+                        name: "chat".into(),
+                        arguments: None
+                    }
+                )
+                .is_some(),
+                "a call naming no action is refused: {kind:?}"
+            );
+
+            // The native way of spawning an agent is closed too.
+            for tool in ["Agent", "Task"] {
+                assert_eq!(
+                    spec.policy.decide(tool, None, ToolCategory::Agent),
+                    PolicyDecision::Deny,
+                    "{kind:?}/{tool}"
+                );
+            }
+            for tool in ["Edit", "Write", "NotebookEdit"] {
+                assert_eq!(
+                    spec.policy.decide(tool, None, ToolCategory::Edit),
+                    PolicyDecision::Deny,
+                    "{kind:?}/{tool}"
+                );
+            }
+        }
+    }
+
+    /// (c) The voice never widens its parent's ceiling, read from what the real
+    /// `launch_subagent` persists: under a read-only parent EVERY known type opens
+    /// read-only (the parent's ceiling holds even for a type whose own is `Normal`),
+    /// and under a parent that may do anything the child gets its type's own ceiling —
+    /// `consult` read-only.
+    #[tokio::test]
+    async fn a_consult_voice_never_widens_the_parent_ceiling() {
+        let known = known_subagent_type_list();
+        assert!(known.split(", ").any(|name| name == "consult"));
+        for name in known.split(", ") {
+            let def = resolve_subagent_type(name).unwrap();
+            let (under_read_only, _) =
+                launch_typed(ProviderKind::Native, SessionAccess::ReadOnly, name).await;
+            assert_eq!(
+                under_read_only.access,
+                SessionAccess::ReadOnly,
+                "{name} under a read-only parent"
+            );
+            let (under_normal, _) =
+                launch_typed(ProviderKind::Native, SessionAccess::Normal, name).await;
+            assert_eq!(
+                under_normal.access, def.access,
+                "{name} under a normal parent"
+            );
+        }
+        let (voice, _) = launch_consult(ProviderKind::Native, SessionAccess::Normal).await;
+        assert_eq!(voice.access, SessionAccess::ReadOnly);
+    }
+}

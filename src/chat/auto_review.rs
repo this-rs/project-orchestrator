@@ -149,7 +149,10 @@ fn reviewable(policy: &AutoReviewPolicy, request: &SubagentRequest) -> Result<()
         .subagent_type
         .as_deref()
         .map(|kind| kind.trim().to_ascii_lowercase());
-    if matches!(kind.as_deref(), Some("research" | "code-reviewer")) {
+    if matches!(
+        kind.as_deref(),
+        Some("research" | "code-reviewer" | "consult")
+    ) {
         return Err(ReviewSkip::ExcludedType);
     }
     let signature = TaskSignature::from_subagent(
@@ -515,6 +518,28 @@ mod tests {
             assert!(!AutoReviewPolicy::parse(raw).enabled);
         }
         assert!(AutoReviewPolicy::parse(Some(r#"{"enabled":true,"timeout_secs":5}"#)).enabled);
+    }
+
+    /// ESP-I1: a `consult` voice is `Complex` work for the router, so a long question
+    /// would pass the review threshold — and N voices would buy N reviews of a
+    /// read-only deliberation. It is excluded like the reviewer and the researcher.
+    #[test]
+    fn a_consult_voice_never_triggers_a_review() {
+        for kind in ["consult", "CONSULT", " Consult "] {
+            let mut req = SubagentRequest::new("id", "x".repeat(10_000));
+            req.subagent_type = Some(kind.into());
+            assert_eq!(
+                reviewable(
+                    &AutoReviewPolicy {
+                        min_complexity: 1,
+                        ..AutoReviewPolicy::default()
+                    },
+                    &req
+                ),
+                Err(ReviewSkip::ExcludedType),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

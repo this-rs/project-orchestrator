@@ -87,9 +87,10 @@ reste une décision du modèle, pas un verdict de vérification de l'hôte.
 La complexité vient ici de TaskSignature.from_subagent : classe du type demandé
 plus un bonus de longueur, pas une analyse sémantique du travail. Sans
 subagent_type, la base Simple vaut 2 et le bonus ne dépasse pas 2 : le seuil
-opérateur par défaut 6 ne déclenche donc pas de revue. research et code-reviewer
-sont toujours exclus. Le smoke live abaisse le seuil à 1 et demande explicitement
-general-purpose : il vérifie le câblage, pas cette classification par défaut.
+opérateur par défaut 6 ne déclenche donc pas de revue. research, code-reviewer
+et consult (voix de consultation, lecture seule) sont toujours exclus. Le smoke
+live abaisse le seuil à 1 et demande explicitement general-purpose : il vérifie
+le câblage, pas cette classification par défaut.
 
 La réservation physique reste tenue jusqu'à l'admission de la notification
 background, sans garder un ticket d'ouverture fictif. Une revue ne dit completed
@@ -110,8 +111,8 @@ Le nettoyage conserve les bornes existantes du manager. Ce n'est pas une garanti
 USD Codex : un coût d'abonnement/inconnu n'est pas un coût nul. Les plafonds agrégés
 parent/frères non réservables interdisent la revue au lieu d'inventer une réserve.
 
-`research` et `code-reviewer` ont un accès durable readonly. Les noms d'outils
-interdits seuls ne suffisent pas : Codex reçoit un sandbox readonly immuable,
+`research`, `code-reviewer` et `consult` ont un accès durable readonly. Les noms
+d'outils interdits seuls ne suffisent pas : Codex reçoit un sandbox readonly immuable,
 avec veto des élargissements natifs **avant Trust**. Les lectures MCP restent
 régies par leur propre politique, sans bascule globale en PlanOnly.
 

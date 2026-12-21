@@ -118,10 +118,20 @@ fn readonly_builtin_and_po_types_keep_their_ceiling_and_routing_class() {
         (" Explore ", TaskClass::Simple),
         ("PLAN", TaskClass::Creative),
         ("Claude-Code-Guide", TaskClass::Simple),
+        ("consult", TaskClass::Complex),
+        (" Consult ", TaskClass::Complex),
     ] {
         let definition = resolve_subagent_type(name).unwrap();
         assert_eq!(definition.access, SessionAccess::ReadOnly, "{name}");
         assert_eq!(definition.class, class, "{name}");
+        // The router reads `signature.rs`, not the registry: the two must agree.
+        let routed = crate::chat::provider::cognitive::signature::TaskSignature::from_subagent(
+            Some(name),
+            "x",
+            None,
+            Default::default(),
+        );
+        assert_eq!(routed.class, class, "routed class of {name}");
         for tool in ["Edit", "Write", "NotebookEdit"] {
             assert!(definition.denied_tools.contains(&tool), "{name}/{tool}");
         }
