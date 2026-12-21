@@ -621,6 +621,80 @@ async fn test_data_migrations_repair_an_upgraded_install() {
         0.5
     );
 
+    // Edges that lead nowhere: an end that is no longer a live note. The pass
+    // archives them whatever their reinforcement count (the floor used to keep
+    // them for ever), the catch-up clears the stock, and an older archive of
+    // the pair is REPLACED, not doubled.
+    let x = Uuid::new_v4();
+    cleanup.later(DELETE_SCOPE, x.to_string());
+    raw.run(
+        query(
+            "CREATE (a:Note {id: randomUUID(), project_id: $p, status: 'active'})
+             CREATE (b:Note {id: randomUUID(), project_id: $p, status: 'archived'})
+             CREATE (a)-[:SYNAPSE {weight: 0.6, source: 'coactivation', reinforcement_count: 5,
+                     created_at: datetime(), last_reinforced_at: datetime()}]->(b)
+             CREATE (b)-[:SYNAPSE {weight: 0.6, source: 'coactivation', reinforcement_count: 5,
+                     created_at: datetime(), last_reinforced_at: datetime()}]->(a)
+             CREATE (a)-[:FORGOTTEN {weight: 0.01, forgotten_reason: 'decay'}]->(b)",
+        )
+        .param("p", x.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client.count_inactive_synapses(Some(x)).await.unwrap(),
+        (2, 2),
+        "two directed edges towards an archived note, both protected"
+    );
+    let dead_end_pass = client.decay_project_synapses(x, &policy()).await.unwrap();
+    assert_eq!(
+        (dead_end_pass.archived, dead_end_pass.archived_inactive),
+        (1, 1),
+        "the pass archives a dead end despite its 5 reinforcements, within its cap: {dead_end_pass:?}"
+    );
+    assert_eq!(
+        client.archive_inactive_synapses(Some(x)).await.unwrap(),
+        1,
+        "the catch-up clears what the cap left"
+    );
+    assert_eq!(
+        client.archive_inactive_synapses(Some(x)).await.unwrap(),
+        0,
+        "idempotent: an archived edge is no longer a SYNAPSE"
+    );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p})-[s:SYNAPSE]->() RETURN count(s) AS c",
+            &x.to_string()
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p})-[f:FORGOTTEN]->()
+             WHERE f.forgotten_reason = 'endpoint_inactive' AND f.reinforcement_count = 5
+               AND f.weight > 0.5
+             RETURN count(f) AS c",
+            &x.to_string()
+        )
+        .await,
+        2,
+        "one archive per direction, counters and weight kept"
+    );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p})-[f:FORGOTTEN]->() RETURN count(f) AS c",
+            &x.to_string()
+        )
+        .await,
+        2,
+        "the older archive of the pair was replaced, not doubled"
+    );
+
     // ------------------------------------------------------------------
     // 5b. Dormant project (no sync nor chat for weeks): its knowledge is
     //     frozen — coming back months later must find it intact.

@@ -2655,6 +2655,18 @@ pub trait AnalyticsStore: Send + Sync {
         self.decay_synapses(policy).await
     }
 
+    /// The `SYNAPSE` edges with an end that is no longer a live note
+    /// ([`crate::notes::LIVE_NOTE_STATUSES`]): `(edges, of which reinforced
+    /// `protected_after` times)`. Read-only. `project_id` restricts to the
+    /// edges with an end in that project; `None` is the whole instance.
+    async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)>;
+
+    /// Archive — never destroy — the edges
+    /// [`Self::count_inactive_synapses`] counts, as `:FORGOTTEN` with
+    /// `forgotten_reason = 'endpoint_inactive'`. Bounded batches, idempotent.
+    /// Returns how many edges moved.
+    async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize>;
+
     /// Weaken one node's synapses (see the Neo4j implementation). Defaults to
     /// a no-op for stores without synapse storage.
     async fn weaken_node_synapses(

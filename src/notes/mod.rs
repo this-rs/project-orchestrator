@@ -54,6 +54,18 @@ pub fn is_current_knowledge_at(note: &Note, now: chrono::DateTime<chrono::Utc>) 
         && note.validity_at(now) == Validity::Current
 }
 
+/// The statuses of a note that can still be reached: what the vector search,
+/// the synapse backfill and the spreading activation all filter on. A `SYNAPSE`
+/// whose end is outside this set leads nowhere, and the forgetting pass
+/// archives it (`neurons::forgetting`).
+pub const LIVE_NOTE_STATUSES: [&str; 2] = ["active", "needs_review"];
+
+/// Whether a note of this status can still be reached (see
+/// [`LIVE_NOTE_STATUSES`]).
+pub fn is_live_status(status: NoteStatus) -> bool {
+    matches!(status, NoteStatus::Active | NoteStatus::NeedsReview)
+}
+
 /// `created_by` of the audit-trail notes skill evolution writes.
 pub const SKILL_EVOLUTION_AUTHOR: &str = "skill-evolution";
 

@@ -2005,6 +2005,43 @@ pub struct PurgeAutoObservedBody {
     pub dry_run: Option<bool>,
 }
 
+/// POST /api/notes/neurons/archive-inactive — the synapses that lead nowhere
+///
+/// A `SYNAPSE` with an end that is no longer a live note (archived, obsolete,
+/// stale) was never cleaned by any status change. This reports how many there
+/// are (`to_archive`) and how many of them were reinforced enough to be kept
+/// for ever (`protected`); when `dry_run` is false it ARCHIVES them as
+/// `:FORGOTTEN` (`forgotten_reason = 'endpoint_inactive'`). Nothing is ever
+/// deleted, and `dry_run` defaults to TRUE.
+///
+/// The work is `neurons::forgetting::archive_inactive_synapses`, so the HTTP
+/// route and the MCP action cannot drift apart; this function is only the wire.
+pub async fn archive_inactive_synapses(
+    State(state): State<OrchestratorState>,
+    Json(body): Json<ArchiveInactiveSynapsesBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    crate::neurons::forgetting::archive_inactive_synapses(
+        state.orchestrator.neo4j(),
+        body.project_id,
+        body.dry_run.unwrap_or(true),
+    )
+    .await
+    .map(Json)
+    .map_err(AppError::Internal)
+}
+
+/// POST /api/notes/neurons/archive-inactive body.
+#[derive(Debug, Default, Deserialize)]
+pub struct ArchiveInactiveSynapsesBody {
+    /// Restrict to the edges with an end in one project; absent = the whole
+    /// instance.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    /// `true` (the default) reports and writes nothing.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
 /// POST /api/notes/consolidate-memory — Batch memory consolidation
 ///
 /// Biomimicry: Elun SleepSystem consolidation. Evaluates all non-consolidated

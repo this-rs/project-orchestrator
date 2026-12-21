@@ -19,6 +19,45 @@ use uuid::Uuid;
 /// (0.02 × 0.05): the memory of a failure must outlive the links it scarred.
 const SCAR_DECAY_PER_PASS: f64 = 0.02 * 0.05;
 
+/// Cypher predicate: `var` is a note that can no longer be reached.
+///
+/// Only a `:Note` with a KNOWN status outside [`crate::notes::LIVE_NOTE_STATUSES`]
+/// (bound as `$live`). A `:Decision` end is not judged by a note's status, and a
+/// note with no status at all is left alone: unknown is not a reason to archive.
+pub(crate) fn inactive_note(var: &str) -> String {
+    format!("({var}:Note AND {var}.status IS NOT NULL AND NOT {var}.status IN $live)")
+}
+
+/// [`crate::notes::LIVE_NOTE_STATUSES`], as the `$live` parameter.
+fn live_note_statuses() -> Vec<String> {
+    crate::notes::LIVE_NOTE_STATUSES
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The end of every query that archives `SYNAPSE` edges `(a)-[s]->(b)`: at most
+/// `$cap` of them become `:FORGOTTEN` — weight, provenance, counters and dates
+/// copied, plus `forgotten_at` and `forgotten_reason = $reason` — and the
+/// `SYNAPSE` goes. Never destroyed.
+///
+/// The archive of the pair is REPLACED, not doubled: a pair archived, recreated
+/// by the backfill (`create_synapses` does not look at the archive) and archived
+/// again used to stack a second `:FORGOTTEN` edge.
+pub(crate) const ARCHIVE_SYNAPSE_TAIL: &str = r#"
+            WITH a, b, s
+            LIMIT $cap
+            OPTIONAL MATCH (a)-[old:FORGOTTEN]->(b)
+            WITH a, b, s, collect(old) AS stale
+            FOREACH (x IN stale | DELETE x)
+            CREATE (a)-[f:FORGOTTEN]->(b)
+            SET f += properties(s),
+                f.forgotten_at = datetime(),
+                f.forgotten_reason = $reason
+            DELETE s
+            RETURN count(f) AS archived
+"#;
+
 /// The `project_id` Cypher parameter of a note write.
 ///
 /// `None` must reach the database as a NULL, never as an empty string: an empty
@@ -3567,9 +3606,11 @@ impl Neo4jClient {
         // similarity edge (created by the backfill, never reinforced).
         let decay_q = format!(
             r#"
-            MATCH (a)-[s:SYNAPSE]->()
+            MATCH (a)-[s:SYNAPSE]->(b)
             WHERE true {guard}
             WITH s,
+                 // The protection floor only holds between two LIVE notes.
+                 NOT ({inactive_a} OR {inactive_b}) AS alive,
                  coalesce(s.reinforcement_count, 0) AS rc,
                  CASE WHEN s.source = 'coactivation' THEN $half_life_coactivation
                       ELSE $half_life_similarity END AS h,
@@ -3583,26 +3624,35 @@ impl Neo4jClient {
                      coalesce(s.decayed_at, datetime()),
                      datetime()
                  ).seconds AS elapsed
-            WITH s, rc, h,
+            WITH s, rc, h, alive,
                  CASE WHEN elapsed < 0 THEN 0 ELSE elapsed END AS elapsed
-            WITH s, rc,
+            WITH s, rc, alive,
                  s.weight * (2 ^ (-(toFloat(elapsed)) / (h * 86400.0))) AS raw
             WITH s, rc,
-                 CASE WHEN rc >= $protected_after AND raw < $protection_floor
-                      THEN $protection_floor ELSE raw END AS w
+                 // `DecayPolicy::decayed_in_pass`: the floor stops a fall, it
+                 // never lifts — min(weight before, floor). A floor above the
+                 // stored weight (`legacy(_, 0.1)`: 0.75) used to RAISE it.
+                 CASE WHEN alive AND rc >= $protected_after AND raw < $protection_floor
+                      THEN CASE WHEN s.weight < $protection_floor
+                                THEN s.weight ELSE $protection_floor END
+                      ELSE raw END AS w
             SET s.weight = w, s.decayed_at = datetime()
             RETURN count(s) AS decayed,
                    sum(CASE WHEN w < $dormancy THEN 1 ELSE 0 END) AS dormant,
                    sum(CASE WHEN rc >= $protected_after THEN 1 ELSE 0 END) AS protected
             "#,
-            guard = guard
+            guard = guard,
+            inactive_a = inactive_note("a"),
+            inactive_b = inactive_note("b"),
         );
+        let live = live_note_statuses();
         let mut result = self
             .graph
             .execute(
                 query(&decay_q)
                     .param("scope", scope.clone())
                     .param("dormant", dormant.clone())
+                    .param("live", live.clone())
                     .param("half_life_coactivation", policy.half_life_days)
                     .param("half_life_similarity", policy.similarity_half_life_days)
                     .param("protected_after", policy.protected_after as i64)
@@ -3619,14 +3669,59 @@ impl Neo4jClient {
             None => PassReport::default(),
         };
 
-        // ---- 2. Archive, never destroy ---------------------------------
+        // One cap for the whole pass, shared by the two archive steps: a
+        // single pass can never empty a graph.
+        let cap = policy.archive_cap(report.decayed);
+
+        // ---- 2. Archive the edges that lead nowhere ----------------------
+        // An end that is no longer a live note (archived, obsolete, stale):
+        // nothing can travel the edge, and no status change ever cleaned it.
+        // NO protection, age or degree condition here — a thrice-reinforced
+        // edge towards an archived note was kept at the floor for ever
+        // (measured 16/12/2026: 29 % of 552 410 edges). Archived, never
+        // destroyed: the note can come back, and a reinforcement revives the
+        // edge at its weight.
+        let inactive_q = format!(
+            r#"
+            MATCH (a)-[s:SYNAPSE]->(b)
+            WHERE true {guard}
+              AND ({inactive_a} OR {inactive_b})
+            {tail}
+            "#,
+            guard = guard,
+            inactive_a = inactive_note("a"),
+            inactive_b = inactive_note("b"),
+            tail = ARCHIVE_SYNAPSE_TAIL,
+        );
+        let mut result = self
+            .graph
+            .execute(
+                query(&inactive_q)
+                    .param("scope", scope.clone())
+                    .param("dormant", dormant.clone())
+                    .param("live", live)
+                    .param(
+                        "reason",
+                        crate::neurons::forgetting::FORGOTTEN_ENDPOINT_INACTIVE,
+                    )
+                    .param("cap", cap as i64),
+            )
+            .await?;
+        report.archived_inactive = match result.next().await? {
+            Some(row) => row.get::<i64>("archived").unwrap_or(0) as usize,
+            None => 0,
+        };
+        report.archived = report.archived_inactive;
+
+        // ---- 3. Archive, never destroy ---------------------------------
         // Three conditions, all required: below the forget threshold, never
         // proven by use, untouched for `forget_after_days`. Two floors: a node
         // keeps at least `min_degree` edges, and one pass archives at most
-        // `archive_cap` edges, so a single pass can never empty a graph.
-        let cap = policy.archive_cap(report.decayed);
-        let archive_q = format!(
-            r#"
+        // `archive_cap` edges (what step 2 took is deducted).
+        let remaining = cap.saturating_sub(report.archived_inactive);
+        if remaining > 0 {
+            let archive_q = format!(
+                r#"
             MATCH (a)-[s:SYNAPSE]->(b)
             WHERE true {guard}
               AND s.weight < $forget_threshold
@@ -3635,34 +3730,30 @@ impl Neo4jClient {
                   < datetime() - duration({{days: $forget_after_days}})
               AND COUNT {{ (a)-[:SYNAPSE]->() }} > $min_degree
               AND COUNT {{ (b)-[:SYNAPSE]->() }} > $min_degree
-            WITH a, b, s
-            LIMIT $cap
-            CREATE (a)-[f:FORGOTTEN]->(b)
-            SET f += properties(s),
-                f.forgotten_at = datetime(),
-                f.forgotten_reason = 'decay'
-            DELETE s
-            RETURN count(f) AS archived
+            {tail}
             "#,
-            guard = guard
-        );
-        let mut result = self
-            .graph
-            .execute(
-                query(&archive_q)
-                    .param("scope", scope)
-                    .param("dormant", dormant)
-                    .param("forget_threshold", policy.forget_threshold)
-                    .param("protected_after", policy.protected_after as i64)
-                    .param("forget_after_days", policy.forget_after_days)
-                    .param("min_degree", policy.min_degree as i64)
-                    .param("cap", cap as i64),
-            )
-            .await?;
-        report.archived = match result.next().await? {
-            Some(row) => row.get::<i64>("archived").unwrap_or(0) as usize,
-            None => 0,
-        };
+                guard = guard,
+                tail = ARCHIVE_SYNAPSE_TAIL,
+            );
+            let mut result = self
+                .graph
+                .execute(
+                    query(&archive_q)
+                        .param("scope", scope)
+                        .param("dormant", dormant)
+                        .param("forget_threshold", policy.forget_threshold)
+                        .param("protected_after", policy.protected_after as i64)
+                        .param("forget_after_days", policy.forget_after_days)
+                        .param("min_degree", policy.min_degree as i64)
+                        .param("reason", crate::neurons::forgetting::FORGOTTEN_BY_DECAY)
+                        .param("cap", remaining as i64),
+                )
+                .await?;
+            report.archived += match result.next().await? {
+                Some(row) => row.get::<i64>("archived").unwrap_or(0) as usize,
+                None => 0,
+            };
+        }
         // Reaching the cap means the pass stopped early: what is left is for
         // the next one, and the caller must see it rather than believe the
         // graph is clean.
@@ -3673,11 +3764,12 @@ impl Neo4jClient {
             dormant = report.dormant,
             protected = report.protected,
             archived = report.archived,
+            archived_inactive = report.archived_inactive,
             capped = report.capped,
             "forgetting pass"
         );
 
-        // ---- 3. Decay knowledge scars (20x slower than synapse decay) ---
+        // ---- 4. Decay knowledge scars (20x slower than synapse decay) ---
         // Biomimicry: Elun Scar — scars heal very slowly, allowing the system
         // to remember failures.
         let scar_decay_rate = SCAR_DECAY_PER_PASS;
@@ -3708,6 +3800,100 @@ impl Neo4jClient {
         }
 
         Ok(report)
+    }
+
+    /// The stock of `SYNAPSE` edges that lead nowhere: an end that is no longer
+    /// a live note. Returns `(edges, of which protected)` — protected meaning
+    /// reinforced [`DecayPolicy::protected_after`] times, the ones the pass used
+    /// to keep at the floor for ever. Read-only.
+    ///
+    /// `project_id` restricts to the edges with an end in that project; `None`
+    /// is the whole instance (and the only way to reach the notes a deleted
+    /// project left without a `project_id`).
+    pub async fn count_inactive_synapses(
+        &self,
+        project_id: Option<Uuid>,
+    ) -> Result<(usize, usize)> {
+        let q = format!(
+            r#"
+            MATCH (a)-[s:SYNAPSE]->(b)
+            WHERE ($scope IS NULL OR a.project_id = $scope OR b.project_id = $scope)
+              AND ({inactive_a} OR {inactive_b})
+            RETURN count(s) AS total,
+                   sum(CASE WHEN coalesce(s.reinforcement_count, 0) >= $protected_after
+                            THEN 1 ELSE 0 END) AS protected
+            "#,
+            inactive_a = inactive_note("a"),
+            inactive_b = inactive_note("b"),
+        );
+        let mut result = self
+            .graph
+            .execute(
+                query(&q)
+                    .param("scope", project_id.map(|p| p.to_string()))
+                    .param("live", live_note_statuses())
+                    .param(
+                        "protected_after",
+                        DecayPolicy::default().protected_after as i64,
+                    ),
+            )
+            .await?;
+        Ok(match result.next().await? {
+            Some(row) => (
+                row.get::<i64>("total").unwrap_or(0) as usize,
+                row.get::<i64>("protected").unwrap_or(0) as usize,
+            ),
+            None => (0, 0),
+        })
+    }
+
+    /// Archive — never destroy — the stock [`Self::count_inactive_synapses`]
+    /// counts, as `:FORGOTTEN` with `forgotten_reason = 'endpoint_inactive'`.
+    ///
+    /// The catch-up of what the forgetting pass now does a capped share of at
+    /// each run. Bounded batches in a bounded loop, so the call is safe on a
+    /// live instance; idempotent, since an archived edge is no longer a
+    /// `SYNAPSE` and a second call finds nothing. An explicit operator action:
+    /// unlike the pass, it does not skip the dormant projects. Returns how many
+    /// edges moved.
+    pub async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize> {
+        use crate::neurons::forgetting::{
+            FORGOTTEN_ENDPOINT_INACTIVE, INACTIVE_ARCHIVE_BATCH, INACTIVE_ARCHIVE_MAX_BATCHES,
+        };
+
+        let q = format!(
+            r#"
+            MATCH (a)-[s:SYNAPSE]->(b)
+            WHERE ($scope IS NULL OR a.project_id = $scope OR b.project_id = $scope)
+              AND ({inactive_a} OR {inactive_b})
+            {tail}
+            "#,
+            inactive_a = inactive_note("a"),
+            inactive_b = inactive_note("b"),
+            tail = ARCHIVE_SYNAPSE_TAIL,
+        );
+        let mut total = 0usize;
+        for _ in 0..INACTIVE_ARCHIVE_MAX_BATCHES {
+            let mut result = self
+                .graph
+                .execute(
+                    query(&q)
+                        .param("scope", project_id.map(|p| p.to_string()))
+                        .param("live", live_note_statuses())
+                        .param("reason", FORGOTTEN_ENDPOINT_INACTIVE)
+                        .param("cap", INACTIVE_ARCHIVE_BATCH as i64),
+                )
+                .await?;
+            let archived = match result.next().await? {
+                Some(row) => row.get::<i64>("archived").unwrap_or(0) as usize,
+                None => 0,
+            };
+            total += archived;
+            if archived == 0 {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// Apply scars to nodes traversed during a failed reasoning path.
@@ -4634,5 +4820,40 @@ mod project_param_tests {
         );
         let id = Uuid::new_v4();
         assert_eq!(note_project_param(Some(id)), Some(id.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod dead_end_archive_tests {
+    use super::{inactive_note, ARCHIVE_SYNAPSE_TAIL};
+
+    /// The Cypher side of the same rule: the archive of the pair is deleted
+    /// before the new one is created, in the one tail every archiving query
+    /// shares.
+    #[test]
+    fn the_archive_query_replaces_the_archive_of_the_pair() {
+        let tail = ARCHIVE_SYNAPSE_TAIL;
+        let stale = tail
+            .find("OPTIONAL MATCH (a)-[old:FORGOTTEN]->(b)")
+            .expect("reads the archive the pair already has");
+        let delete = tail.find("DELETE x").expect("deletes it");
+        let create = tail
+            .find("CREATE (a)-[f:FORGOTTEN]->(b)")
+            .expect("creates the new one");
+        assert!(stale < delete && delete < create, "{tail}");
+        assert!(tail.contains("f += properties(s)"), "keeps every property");
+        assert!(tail.contains("f.forgotten_reason = $reason"));
+        assert!(tail.contains("LIMIT $cap"), "bounded");
+    }
+
+    /// The predicate of a dead end: a note with a KNOWN status that is not
+    /// live. A decision, or a note without status, is never judged.
+    #[test]
+    fn the_dead_end_predicate_only_judges_a_note_with_a_known_status() {
+        assert_eq!(
+            inactive_note("b"),
+            "(b:Note AND b.status IS NOT NULL AND NOT b.status IN $live)"
+        );
+        assert_eq!(crate::notes::LIVE_NOTE_STATUSES, ["active", "needs_review"]);
     }
 }

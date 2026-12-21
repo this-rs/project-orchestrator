@@ -1470,6 +1470,10 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/notes/purge-auto-observed",
             post(note_handlers::purge_auto_observed),
         )
+        .route(
+            "/api/notes/neurons/archive-inactive",
+            post(note_handlers::archive_inactive_synapses),
+        )
         // Runner feedback analysis
         .route(
             "/api/admin/analyze-runner-feedback",
