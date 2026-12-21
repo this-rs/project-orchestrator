@@ -1910,19 +1910,31 @@ impl NoteStore for ObrainGraphStore {
     // ------------------------------------------------------------------
 
     async fn create_epistemic_source(&self, _source: &Source) -> Result<()> {
-        refus("NoteStore::create_epistemic_source", "domaine épistémique non porté")
+        refus(
+            "NoteStore::create_epistemic_source",
+            "domaine épistémique non porté",
+        )
     }
 
     async fn create_ingestion(&self, _ingestion: &Ingestion) -> Result<()> {
-        refus("NoteStore::create_ingestion", "domaine épistémique non porté")
+        refus(
+            "NoteStore::create_ingestion",
+            "domaine épistémique non porté",
+        )
     }
 
     async fn create_observation(&self, _observation: &Observation) -> Result<()> {
-        refus("NoteStore::create_observation", "domaine épistémique non porté")
+        refus(
+            "NoteStore::create_observation",
+            "domaine épistémique non porté",
+        )
     }
 
     async fn create_deduction(&self, _deduction: &Deduction) -> Result<()> {
-        refus("NoteStore::create_deduction", "domaine épistémique non porté")
+        refus(
+            "NoteStore::create_deduction",
+            "domaine épistémique non porté",
+        )
     }
 
     async fn set_retracted(&self, _id: Uuid, _retracted: bool, _cause: &str) -> Result<Vec<Uuid>> {
@@ -1936,15 +1948,24 @@ impl NoteStore for ObrainGraphStore {
         _open: bool,
         _cause: &str,
     ) -> Result<Vec<Uuid>> {
-        refus("NoteStore::set_contradiction", "domaine épistémique non porté")
+        refus(
+            "NoteStore::set_contradiction",
+            "domaine épistémique non porté",
+        )
     }
 
     async fn epistemic_standing(&self, _id: Uuid) -> Result<Standing> {
-        refus("NoteStore::epistemic_standing", "domaine épistémique non porté")
+        refus(
+            "NoteStore::epistemic_standing",
+            "domaine épistémique non porté",
+        )
     }
 
     async fn revision_journal(&self, _id: Uuid) -> Result<Vec<RevisionRecord>> {
-        refus("NoteStore::revision_journal", "domaine épistémique non porté")
+        refus(
+            "NoteStore::revision_journal",
+            "domaine épistémique non porté",
+        )
     }
 }
 
