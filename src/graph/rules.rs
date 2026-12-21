@@ -357,7 +357,7 @@ pub const STRONG_LINK_MIN_WEIGHT: f64 = 0.5;
 /// Plafond des liens forts comptés par le score.
 ///
 /// Au-delà, « plus connectée » ne veut plus dire « plus utile » : 20 liens forts valent
-/// 40 points, exactement la prime d'une note `critical`. Non calibré non plus.
+/// 40 points, un de moins que la prime d'une note `critical`. Non calibré non plus.
 pub const STRONG_LINKS_CAP: i64 = 20;
 
 /// Plafond des ancres comptées par le score : une note liée à 1 741 fichiers est souvent
@@ -365,7 +365,14 @@ pub const STRONG_LINKS_CAP: i64 = 20;
 pub const FOUNDATION_ANCHORS_CAP: i64 = 10;
 
 /// Prime d'une note `critical` sur une note `high`.
-pub const FOUNDATION_CRITICAL_BONUS: f64 = 40.0;
+///
+/// Un point de plus que le maximum des liens forts (2 × [`STRONG_LINKS_CAP`] = 40) : à
+/// ancres et énergie égales, une note `critical` passe devant une note `high`, quel que
+/// soit le nombre de liens de celle-ci. À 40, les deux étaient à égalité et l'identifiant
+/// décidait. La prime ne rend PAS l'importance absolue : une note `high` très ancrée et
+/// très liée (jusqu'à 40 + 10 + 10 = 60) peut encore passer devant une note `critical`
+/// isolée (41 + 1 + 8 = 50).
+pub const FOUNDATION_CRITICAL_BONUS: f64 = 41.0;
 
 /// Borne de sûreté de la lecture des éligibles, AVANT le score.
 ///
@@ -378,7 +385,7 @@ pub const FOUNDATION_CANDIDATE_BOUND: usize = 500;
 
 /// Le classement d'une note dans une fondation. Une seule définition, pure.
 ///
-/// `40·(critical) + 2·min(liens_forts, 20) + min(ancres, 10) + 10·énergie`.
+/// `41·(critical) + 2·min(liens_forts, 20) + min(ancres, 10) + 10·énergie`.
 ///
 /// - l'**importance** passe devant : c'est la seule chose qu'une personne a DITE de la
 ///   note ;
@@ -398,8 +405,8 @@ pub const FOUNDATION_CANDIDATE_BOUND: usize = 500;
 /// 2 liens forts valait 2·2 + 1 + 10 = 15 : la sélection suivait la connectivité, pas
 /// l'utilité.
 ///
-/// Égalité connue : à ancres et énergie égales, une note `critical` sans lien fort (40) et
-/// une note `high` à 20 liens forts ou plus (40) ont le même score ; l'identifiant départage.
+/// À ancres et énergie égales, une note `critical` sans lien fort (41) passe devant une
+/// note `high` à 20 liens forts ou plus (40) : voir [`FOUNDATION_CRITICAL_BONUS`].
 pub fn rank_score(critical: bool, strong_links: i64, anchors: i64, energy: f64) -> f64 {
     let importance = if critical {
         FOUNDATION_CRITICAL_BONUS
@@ -1387,7 +1394,7 @@ mod tests {
     #[test]
     fn the_rank_score_puts_importance_first_and_caps_links_and_anchors() {
         assert_eq!(rank_score(false, 0, 0, 0.0), 0.0);
-        assert_eq!(rank_score(true, 0, 0, 0.0), 40.0, "critical is worth 40");
+        assert_eq!(rank_score(true, 0, 0, 0.0), 41.0, "critical is worth 41");
         assert_eq!(
             rank_score(false, 1, 0, 0.0),
             2.0,
@@ -1428,22 +1435,24 @@ mod tests {
 
     /// L'importance passe devant la connectivité. Valeurs qui tranchent sans ambiguïté, à
     /// ancres (1) et énergie (1,0) égales :
-    /// - `critical` SANS lien = 40 + 0 + 1 + 10 = 51 ;
-    /// - `high` à 19 liens forts = 0 + 38 + 1 + 10 = 49 → la critical passe devant ;
-    /// - `high` à 20 liens forts ou plus = 0 + 40 + 1 + 10 = 51 → ÉGALITÉ exacte, voulue par
-    ///   la formule (prime 40 = 2 × plafond 20) et départagée par l'identifiant ;
-    /// - `critical` à UN lien fort = 53 → devant n'importe quelle `high`, même à 5 000 liens.
+    /// - `critical` SANS lien = 41 + 0 + 1 + 10 = 52 ;
+    /// - `high` à 20 liens forts ou plus = 0 + 40 + 1 + 10 = 51 → la critical passe devant,
+    ///   même face à 5 000 liens (prime 41 = 2 × plafond 20 + 1) ;
+    /// - la prime n'est pas absolue : une `high` très ancrée (10 ancres, 20 liens, énergie
+    ///   1,0 = 60) passe devant une `critical` isolée (1 ancre, énergie 0,8 = 50).
     #[test]
     fn a_critical_note_outranks_a_connected_high_one() {
         let critical_alone = rank_score(true, 0, 1, 1.0);
-        assert_eq!(critical_alone, 51.0);
-        assert!(critical_alone > rank_score(false, 19, 1, 1.0));
-        assert_eq!(
-            critical_alone,
-            rank_score(false, 20, 1, 1.0),
-            "the known tie: the id decides"
+        assert_eq!(critical_alone, 52.0);
+        assert!(
+            critical_alone > rank_score(false, 20, 1, 1.0),
+            "no tie at the cap: importance decides, not the id"
         );
-        assert!(rank_score(true, 1, 1, 1.0) > rank_score(false, 5_000, 1, 1.0));
+        assert!(critical_alone > rank_score(false, 5_000, 1, 1.0));
+        assert!(
+            rank_score(false, 20, 10, 1.0) > rank_score(true, 0, 1, 0.8),
+            "the bonus is not absolute: anchors and links still count"
+        );
     }
 
     /// LA définition du tri : score décroissant, identifiant croissant à égalité, puis la
@@ -1462,7 +1471,11 @@ mod tests {
             2,
         );
         let ids: Vec<Uuid> = ranked.iter().map(|c| c.note).collect();
-        assert_eq!(ids, vec![best, low], "53, then the 51 tie broken by id");
+        assert_eq!(
+            ids,
+            vec![best, low],
+            "54, then 52: the high note at 51 is truncated"
+        );
         assert_eq!(ranked[0].synapses, ranked[0].strong_links);
     }
 
@@ -1471,7 +1484,7 @@ mod tests {
     /// A : `critical`, énergie 1,0, 2 liens de poids 0,9 vers des notes actives.
     /// B : `high`, énergie 0,8, 300 liens de poids 0,2, dont un tiers vers des notes archivées.
     /// Avec l'ancienne formule (`2·degré brut + ancres + 10·énergie`) B valait 609 et A 15.
-    /// Avec la nouvelle A vaut 40 + 4 + 1 + 10 = 55 et B 0 + 0 + 1 + 8 = 9.
+    /// Avec la nouvelle A vaut 41 + 4 + 1 + 10 = 56 et B 0 + 0 + 1 + 8 = 9.
     #[tokio::test]
     async fn a_critical_note_with_two_strong_links_outranks_three_hundred_weak_ones() {
         use crate::notes::models::EntityType;
@@ -1540,7 +1553,7 @@ mod tests {
         );
         assert_eq!(first[0].strong_links, 2);
         assert_eq!(first[0].anchors, 1);
-        assert_eq!(first[0].score, 55.0);
+        assert_eq!(first[0].score, 56.0);
 
         let both = graph.ranked_foundation(Some(project.id), 6).await.unwrap();
         let of_b = both.iter().find(|c| c.note == b.id).expect("B is eligible");

@@ -926,7 +926,7 @@ async fn a_critical_note_with_two_strong_links_outranks_three_hundred_weak_ones(
     );
     assert_eq!(first[0].strong_links, 2, "distinct neighbours, not edges");
     assert_eq!(first[0].anchors, 1);
-    assert_eq!(first[0].score, 55.0, "40 + 2·2 + 1 + 10·1.0");
+    assert_eq!(first[0].score, 56.0, "41 + 2·2 + 1 + 10·1.0");
 
     let both = e
         .client
