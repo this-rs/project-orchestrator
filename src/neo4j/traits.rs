@@ -1830,17 +1830,18 @@ pub trait NoteStore: Send + Sync {
     ///   tasks, or attached directly);
     /// - workspace: the union of its projects' notes and decisions.
     ///
-    /// `excluded_projects` (the parent session's consent) applies to every
-    /// scope and to every project an entity is attached to: a note's
-    /// `project_id`; every project of a decision (through each of its tasks'
-    /// plans, and attached directly); for the persona scope, also the project
-    /// of each file or function the persona `KNOWS` through which the entity
-    /// entered. Files or functions the entity is linked to but that the
-    /// persona does not know are NOT considered (a note linked to a known file
-    /// of A and to an unknown file of an excluded B stays in scope) — a
-    /// choice awaiting the user's decision, see PR #1465. One excluded
-    /// project is enough to drop the entity. A note attached to no
-    /// project at all (no `project_id`, entered through files of no project)
+    /// `excluded_projects` (the parent session's consent) is a property of the
+    /// ENTITY, not of the scope nor of the path that reached it: an entity is
+    /// dropped as soon as one project it is attached to is excluded. Attached
+    /// means: a note's `project_id`; every project of a decision (through each
+    /// of its tasks' plans, and attached directly); and the project of every
+    /// file or function the entity is linked to (`LINKED_TO` for a note,
+    /// `AFFECTS` for a decision), whether or not the persona `KNOWS` it.
+    /// The rule is the same in the three scopes, so one entity gets one
+    /// verdict for one excluded set: a note of A also linked to a file of an
+    /// excluded B is out of A's persona scope, of A's project scope and of
+    /// the workspace (decided on 22/12/2026, see PR #1465). A note attached
+    /// to no project at all (no `project_id`, linked to files of no project)
     /// stays in scope: nothing excludes it. A workspace drops the excluded
     /// projects entirely. An unknown scope yields an empty set. Both lists
     /// are sorted by id.

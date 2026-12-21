@@ -681,7 +681,10 @@ impl Neo4jClient {
                     MATCH (:Persona {id: $persona})-[:KNOWS]->(x)
                     WHERE x:File OR x:Function
                     MATCH (n:Note)-[:LINKED_TO]->(x)
-                    WITH n, collect(x.project_id) AS via
+                    WITH DISTINCT n
+                    OPTIONAL MATCH (n)-[:LINKED_TO]->(y)
+                    WHERE y:File OR y:Function
+                    WITH n, collect(y.project_id) AS via
                     WITH n, [p IN via + [n.project_id] WHERE p IS NOT NULL] AS attached
                     WHERE none(p IN attached WHERE p IN $excluded)
                     RETURN collect(DISTINCT n.id) AS ids
@@ -694,7 +697,10 @@ impl Neo4jClient {
                     MATCH (:Persona {{id: $persona}})-[:KNOWS]->(x)
                     WHERE x:File OR x:Function
                     MATCH (d:Decision)-[:AFFECTS]->(x)
-                    WITH d, collect(x.project_id) AS via
+                    WITH DISTINCT d
+                    OPTIONAL MATCH (d)-[:AFFECTS]->(y)
+                    WHERE y:File OR y:Function
+                    WITH d, collect(y.project_id) AS via
                     {projects}
                     WITH d, [p IN via + attached_projects WHERE p IS NOT NULL] AS attached
                     WHERE none(p IN attached WHERE p IN $excluded)
@@ -731,10 +737,15 @@ impl Neo4jClient {
                 let notes = query(
                     r#"
                     MATCH (n:Note) WHERE n.project_id IN $projects
+                    OPTIONAL MATCH (n)-[:LINKED_TO]->(y)
+                    WHERE y:File OR y:Function
+                    WITH n, collect(y.project_id) AS via
+                    WHERE none(p IN via WHERE p IN $excluded)
                     RETURN collect(DISTINCT n.id) AS ids
                     "#,
                 )
-                .param("projects", projects.clone());
+                .param("projects", projects.clone())
+                .param("excluded", excluded.clone());
                 let decisions = query(&format!(
                     r#"
                     MATCH (scope:Project) WHERE scope.id IN $projects
@@ -744,12 +755,15 @@ impl Neo4jClient {
                     WITH collect(via_task) + collect(direct) AS candidates
                     UNWIND candidates AS d
                     WITH DISTINCT d
+                    OPTIONAL MATCH (d)-[:AFFECTS]->(y)
+                    WHERE y:File OR y:Function
+                    WITH d, collect(y.project_id) AS via
                     {projects}
                     WHERE any(p IN attached_projects WHERE p IN $projects)
-                      AND none(p IN attached_projects WHERE p IN $excluded)
+                      AND none(p IN attached_projects + via WHERE p IN $excluded)
                     RETURN collect(DISTINCT d.id) AS ids
                     "#,
-                    projects = decision_projects("")
+                    projects = decision_projects("via,")
                 ))
                 .param("projects", projects)
                 .param("excluded", excluded);

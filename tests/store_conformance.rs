@@ -3062,7 +3062,9 @@ pub mod conformance {
 
     /// Consent holds on every project an entity is attached to: a note without
     /// project that reached the scope through a file of an excluded project
-    /// stays out, and so does a decision of two projects when either is excluded.
+    /// stays out, so does a decision of two projects when either is excluded,
+    /// and so does an entity linked to a file of an excluded project, in
+    /// every scope and whether or not the persona knows that file.
     pub async fn check_scope_entities_consent_on_every_attached_project(store: &dyn GraphStore) {
         let f = scope_fixture(store).await;
 
@@ -3130,26 +3132,55 @@ pub mod conformance {
                 "the shared decision leaves the workspace when {excluded} is excluded"
             );
         }
-        // Documented behaviour, pending the user's decision (PR #1465): only
-        // the files the persona KNOWS count; a note of A also linked to B's
-        // file, unknown to persona A, stays in A's persona scope when B is
-        // excluded.
+        // One entity, one verdict (decided on 22/12/2026, PR #1465): consent
+        // reads every file an entity is linked to, known to the persona or
+        // not, and the same way in the three scopes. A note and a decision of
+        // A, each also on B's file (which persona A does not know), are in
+        // every scope of A while nothing is excluded, and leave all three
+        // when B is.
         let straddling = a_note(Some(f.a.id), "note de A liée aussi au fichier de B");
         store.create_note(&straddling).await.unwrap();
+        let mut on_b_too = a_decision_with("décision de A, aussi sur le fichier de B");
+        on_b_too.status = DecisionStatus::Accepted;
+        store
+            .create_decision_global(&on_b_too, Some(f.a.id))
+            .await
+            .unwrap();
         for path in &f.files {
             store
                 .link_note_to_entity(straddling.id, &EntityType::File, path, None, None)
                 .await
                 .unwrap();
+            store
+                .add_decision_affects(on_b_too.id, "file", path, None)
+                .await
+                .unwrap();
         }
-        let persona_a = store
-            .scope_entities(&ConsultScope::Persona(f.persona_a.id), &[f.b.id])
-            .await
-            .unwrap();
-        assert!(
-            persona_a.notes.contains(&straddling.id),
-            "an unknown file's project is not considered: {persona_a:?}"
-        );
+        for scope in [
+            ConsultScope::Persona(f.persona_a.id),
+            ConsultScope::Project(f.a.id),
+            ConsultScope::Workspace(f.workspace.id),
+        ] {
+            let unrestricted = store.scope_entities(&scope, &[]).await.unwrap();
+            assert!(
+                unrestricted.notes.contains(&straddling.id),
+                "nothing excluded, the note is in {scope:?}: {unrestricted:?}"
+            );
+            assert!(
+                unrestricted.decisions.contains(&on_b_too.id),
+                "nothing excluded, the decision is in {scope:?}: {unrestricted:?}"
+            );
+            let b_excluded = store.scope_entities(&scope, &[f.b.id]).await.unwrap();
+            assert!(
+                !b_excluded.notes.contains(&straddling.id),
+                "a note linked to a file of excluded B leaves {scope:?}: {b_excluded:?}"
+            );
+            assert!(
+                !b_excluded.decisions.contains(&on_b_too.id),
+                "a decision on a file of excluded B leaves {scope:?}: {b_excluded:?}"
+            );
+        }
+        store.delete_decision(on_b_too.id).await.unwrap();
         store.delete_note(straddling.id).await.unwrap();
 
         for project in [f.a.id, f.b.id] {

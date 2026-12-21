@@ -12682,77 +12682,75 @@ impl NoteStore for MockGraphStore {
         let excluded = |attached: &[Uuid]| attached.iter().any(|p| excluded_projects.contains(p));
         let notes = self.notes.read().await;
         let decisions = self.decisions.read().await;
+        // The files and functions each note is LINKED_TO and each decision
+        // AFFECTS: consent is read on all of them, in every scope.
+        let mut note_code: HashMap<Uuid, Vec<(EntityType, String)>> = HashMap::new();
+        for (note_id, anchors) in self.note_anchors.read().await.iter() {
+            let code: Vec<(EntityType, String)> = anchors
+                .iter()
+                .filter(|a| matches!(a.entity_type, EntityType::File | EntityType::Function))
+                .map(|a| (a.entity_type.clone(), a.entity_id.clone()))
+                .collect();
+            note_code.insert(*note_id, code);
+        }
+        let mut decision_code: HashMap<Uuid, Vec<(EntityType, String)>> = HashMap::new();
+        for (decision_id, rels) in self.decision_affects.read().await.iter() {
+            let mut code: Vec<(EntityType, String)> = Vec::new();
+            for rel in rels {
+                match rel.entity_type.as_str() {
+                    "file" => code.push((EntityType::File, rel.entity_id.clone())),
+                    "function" => code.push((EntityType::Function, rel.entity_id.clone())),
+                    _ => {}
+                }
+            }
+            decision_code.insert(*decision_id, code);
+        }
         let mut found_notes: Vec<Uuid> = Vec::new();
         let mut found_decisions: Vec<Uuid> = Vec::new();
         match (scope, projects) {
             (ConsultScope::Persona(persona), _) => {
-                // What the persona KNOWS, with the project of each.
-                let mut known: HashMap<String, Option<Uuid>> = HashMap::new();
-                let files: Vec<String> = self
-                    .persona_files
-                    .read()
-                    .await
-                    .get(persona)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                for path in files {
-                    let project = self.mock_code_project(&EntityType::File, &path).await;
-                    known.insert(path, project);
+                // What the persona KNOWS: an entity enters through one of these.
+                let mut known = std::collections::HashSet::<String>::new();
+                if let Some(files) = self.persona_files.read().await.get(persona) {
+                    known.extend(files.keys().cloned());
                 }
-                let functions: Vec<String> = self
-                    .persona_functions
-                    .read()
-                    .await
-                    .get(persona)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
-                for id in functions {
-                    let project = self.mock_code_project(&EntityType::Function, &id).await;
-                    known.insert(id, project);
+                if let Some(functions) = self.persona_functions.read().await.get(persona) {
+                    known.extend(functions.keys().cloned());
                 }
-                for (note_id, anchors) in self.note_anchors.read().await.iter() {
+                for (note_id, code) in &note_code {
                     let Some(note) = notes.get(note_id) else {
                         continue;
                     };
-                    let via: Vec<Option<Uuid>> = anchors
-                        .iter()
-                        .filter(|a| {
-                            matches!(a.entity_type, EntityType::File | EntityType::Function)
-                        })
-                        .filter_map(|a| known.get(&a.entity_id).copied())
-                        .collect();
-                    if via.is_empty() {
+                    if !code.iter().any(|(_, id)| known.contains(id)) {
                         continue;
                     }
-                    let attached: Vec<Uuid> =
-                        via.into_iter().flatten().chain(note.project_id).collect();
+                    // Consent reads EVERY file or function the note is linked
+                    // to, known to the persona or not.
+                    let mut attached: Vec<Uuid> = note.project_id.into_iter().collect();
+                    for (kind, id) in code {
+                        if let Some(project) = self.mock_code_project(kind, id).await {
+                            attached.push(project);
+                        }
+                    }
                     if !excluded(&attached) {
                         found_notes.push(*note_id);
                     }
                 }
-                let affects: Vec<(Uuid, Vec<Option<Uuid>>)> = self
-                    .decision_affects
-                    .read()
-                    .await
-                    .iter()
-                    .filter(|(d, _)| decisions.contains_key(d))
-                    .map(|(d, rels)| {
-                        let via = rels
-                            .iter()
-                            .filter(|a| a.entity_type == "file" || a.entity_type == "function")
-                            .filter_map(|a| known.get(&a.entity_id).copied())
-                            .collect();
-                        (*d, via)
-                    })
-                    .collect();
-                for (decision_id, via) in affects {
-                    if via.is_empty() {
+                for (decision_id, code) in &decision_code {
+                    if !decisions.contains_key(decision_id) {
                         continue;
                     }
-                    let mut attached: Vec<Uuid> = via.into_iter().flatten().collect();
-                    attached.extend(self.mock_decision_projects(decision_id).await);
+                    if !code.iter().any(|(_, id)| known.contains(id)) {
+                        continue;
+                    }
+                    let mut attached = self.mock_decision_projects(*decision_id).await;
+                    for (kind, id) in code {
+                        if let Some(project) = self.mock_code_project(kind, id).await {
+                            attached.push(project);
+                        }
+                    }
                     if !excluded(&attached) {
-                        found_decisions.push(decision_id);
+                        found_decisions.push(*decision_id);
                     }
                 }
             }
@@ -12761,14 +12759,37 @@ impl NoteStore for MockGraphStore {
                     .into_iter()
                     .filter(|p| !excluded_projects.contains(p))
                     .collect();
-                found_notes = notes
-                    .values()
-                    .filter(|n| n.project_id.is_some_and(|p| projects.contains(&p)))
-                    .map(|n| n.id)
-                    .collect();
+                for note in notes.values() {
+                    if !note.project_id.is_some_and(|p| projects.contains(&p)) {
+                        continue;
+                    }
+                    // The note's own project is in scope; a file or function it
+                    // is linked to may still belong to an excluded project.
+                    let mut linked: Vec<Uuid> = Vec::new();
+                    if let Some(code) = note_code.get(&note.id) {
+                        for (kind, id) in code {
+                            if let Some(project) = self.mock_code_project(kind, id).await {
+                                linked.push(project);
+                            }
+                        }
+                    }
+                    if !excluded(&linked) {
+                        found_notes.push(note.id);
+                    }
+                }
                 for id in decisions.keys() {
-                    let attached = self.mock_decision_projects(*id).await;
-                    if attached.iter().any(|p| projects.contains(p)) && !excluded(&attached) {
+                    let mut attached = self.mock_decision_projects(*id).await;
+                    if !attached.iter().any(|p| projects.contains(p)) {
+                        continue;
+                    }
+                    if let Some(code) = decision_code.get(id) {
+                        for (kind, code_id) in code {
+                            if let Some(project) = self.mock_code_project(kind, code_id).await {
+                                attached.push(project);
+                            }
+                        }
+                    }
+                    if !excluded(&attached) {
                         found_decisions.push(*id);
                     }
                 }
