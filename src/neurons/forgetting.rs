@@ -67,7 +67,10 @@
 //!   it. `legacy` used to put that floor at 7.5 × the caller's threshold (0.75
 //!   with the default of the admin action), so a "decay" pass pushed every
 //!   proven edge UP to 0.75: the floor of `legacy` is now capped at the default
-//!   one ([`DecayPolicy::legacy`]).
+//!   one ([`DecayPolicy::legacy`]). "Never dormant" holds for the default policy
+//!   and for a `legacy` threshold at or under the floor; with a higher `legacy`
+//!   threshold a proven edge held at the floor is still COUNTED as dormant in
+//!   the report (the only reader of that threshold), and nothing else changes.
 //! - **One archive per direction, never poorer.** Archiving a pair that already
 //!   has a `:FORGOTTEN` edge (archived, recreated by the backfill, archived
 //!   again) merges the two instead of stacking a second one: the highest weight

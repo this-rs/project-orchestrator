@@ -61,7 +61,7 @@ pub(crate) const ARCHIVE_SYNAPSE_TAIL: &str = r#"
             FOREACH (x IN stale | DELETE x)
             CREATE (a)-[f:FORGOTTEN]->(b)
             SET f += properties(s),
-                f.weight = CASE WHEN old_weight IS NOT NULL AND old_weight > s.weight
+                f.weight = CASE WHEN old_weight IS NOT NULL AND old_weight > coalesce(s.weight, -1.0)
                                 THEN old_weight ELSE s.weight END,
                 f.reinforcement_count =
                     CASE WHEN old_rc IS NOT NULL AND old_rc > coalesce(s.reinforcement_count, 0)
