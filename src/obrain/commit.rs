@@ -181,7 +181,7 @@ const ETIQUETTE_FICHIER: &str = "File";
 const TOUCHE: &str = "TOUCHES";
 const CO_CHANGE: &str = "CO_CHANGED";
 const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
-const RESULTAT: &str = "RESULTED_IN";
+pub(super) const RESULTAT: &str = "RESULTED_IN";
 pub(super) const RESOUT: &str = "RESOLVED_BY";
 const BROUILLON: &str = "_brouillon";
 

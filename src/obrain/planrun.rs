@@ -668,6 +668,12 @@ impl IndexExecutions {
         Ok(self.executions_d_agent.get(&id).map(|f| f.noeud))
     }
 
+    /// A deleted plan is gone, with the mark it carried. Its runs and its triggers stay, as in
+    /// Neo4j.
+    pub(super) fn oublier_plan(&mut self, plan: Uuid) {
+        self.marques.remove(&plan);
+    }
+
     /// The executions that `garde` keeps, the first started first.
     fn executions_ou(
         &self,

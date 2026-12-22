@@ -540,59 +540,62 @@ impl IndexDecisions {
             .unwrap_or_default())
     }
 
-    /// What deleting `tache` does to its decisions.
+    /// What deleting these tasks does to their decisions. `Err` when one of the decisions, or a
+    /// project they are to be left to, could not be read.
     pub(super) fn detachement(
         &self,
         db: &ObrainDB,
         etat: &Etat,
-        tache: Uuid,
+        taches: &HashSet<Uuid>,
     ) -> Result<Detachement> {
-        let siennes = self.entrees_de_la_tache(tache)?;
-        if siennes.is_empty() {
-            return Ok(Detachement::default());
-        }
-        let projets = Attaches::projets_de_la_tache(etat, tache);
-        let projets = plan::projets_existants(db, &etat.projets, &projets).with_context(|| {
-            format!("la tâche {tache} a des décisions, qui seraient à laisser à son projet")
-        })?;
-        let (projets, noeuds): (BTreeSet<Uuid>, Vec<NodeId>) = projets.into_iter().unzip();
-        let mut aretes = Vec::new();
-        for e in &siennes {
+        let mut detachement = Detachement::default();
+        for e in self.entrees_des_taches(taches)? {
+            let siennes = e.attaches.taches.iter().filter(|t| taches.contains(t));
+            let projets: BTreeSet<Uuid> = siennes
+                .flat_map(|t| Attaches::projets_de_la_tache(etat, *t))
+                .collect();
+            let id = e.decision.id;
+            let projets = plan::projets_existants(db, &etat.projets, &projets)
+                .with_context(|| format!("la décision {id} serait à laisser à son projet"))?;
+            let (projets, noeuds): (BTreeSet<Uuid>, Vec<NodeId>) = projets.into_iter().unzip();
             let manquants = projets_a_rattacher(db, e.noeud, &noeuds);
-            aretes.extend(manquants.into_iter().map(|p| (p, e.noeud)));
+            let aretes = manquants.into_iter().map(|p| (p, e.noeud));
+            detachement.aretes.extend(aretes);
+            detachement.decisions.push((id, projets));
         }
-        Ok(Detachement {
-            ids: siennes.iter().map(|e| e.decision.id).collect(),
-            aretes,
-            projets,
-        })
+        Ok(detachement)
     }
 
-    /// The task is gone, its decisions are not ([`Detachement`]).
-    pub(super) fn oublier_tache(&mut self, tache: Uuid, d: &Detachement) {
-        for id in &d.ids {
+    /// The tasks are gone, their decisions are not ([`Detachement`]).
+    pub(super) fn oublier_taches(&mut self, taches: &HashSet<Uuid>, d: &Detachement) {
+        for (id, projets) in &d.decisions {
             if let Some(e) = self.par_id.get_mut(id) {
-                e.attaches.taches.remove(&tache);
-                e.attaches.projets.extend(&d.projets);
+                e.attaches.taches.retain(|t| !taches.contains(t));
+                e.attaches.projets.extend(projets);
             }
         }
     }
 
     fn entrees_de_la_tache(&self, tache: Uuid) -> Result<Vec<&EntreeDecision>> {
-        let raisons: Vec<&str> = self
-            .quarantaine
-            .iter()
-            .filter(|q| q.attaches.taches.contains(&tache))
-            .map(|q| q.raison.as_str())
-            .collect();
+        self.entrees_des_taches(&HashSet::from([tache]))
+    }
+
+    /// The decisions of these tasks, each one once, the first one first; `Err` when one of them
+    /// could not be read.
+    fn entrees_des_taches(&self, taches: &HashSet<Uuid>) -> Result<Vec<&EntreeDecision>> {
+        let de_l_une = |a: &Attaches| a.taches.iter().any(|t| taches.contains(t));
+        let illisibles = self.quarantaine.iter().filter(|q| de_l_une(&q.attaches));
+        let raisons: Vec<&str> = illisibles.map(|q| q.raison.as_str()).collect();
         if !raisons.is_empty() {
+            let taches: Vec<String> = taches.iter().map(Uuid::to_string).collect();
             bail!(
-                "tâche {tache} : décision(s) en quarantaine, non lue(s) à l'ouverture ({}) ; la \
+                "tâche(s) {} : décision(s) en quarantaine, non lue(s) à l'ouverture ({}) ; la \
                  réponse serait partielle, elle est refusée",
+                taches.join(", "),
                 raisons.join(" ; ")
             );
         }
-        let siennes = |e: &&EntreeDecision| e.attaches.taches.contains(&tache);
+        let siennes = |e: &&EntreeDecision| de_l_une(&e.attaches);
         let mut v: Vec<&EntreeDecision> = self.par_id.values().filter(siennes).collect();
         v.sort_by(|a, b| plus_recente(b, a));
         Ok(v)
@@ -728,17 +731,21 @@ impl IndexDecisions {
     }
 }
 
-/// The decisions of a deleted task survive it, held by the projects of its plan, as in Neo4j.
+/// The decisions of deleted tasks survive them, held by the projects of their plans, as in Neo4j.
 #[derive(Default)]
 pub(super) struct Detachement {
-    pub(super) ids: Vec<Uuid>,
+    /// Each decision, and the projects it is left to.
+    decisions: Vec<(Uuid, BTreeSet<Uuid>)>,
     /// The `HAS_DECISION` edges that are missing: (project, decision).
     aretes: Vec<(NodeId, NodeId)>,
-    projets: BTreeSet<Uuid>,
 }
 
 impl Detachement {
-    /// Draws the missing edges. Call it before any edge of the task goes.
+    pub(super) fn ids(&self) -> Vec<Uuid> {
+        self.decisions.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Draws the missing edges. Call it before any edge of a task goes.
     pub(super) fn ecrire(&self, w: &mut Ecriture<'_>) -> Result<()> {
         for (projet, decision) in &self.aretes {
             w.etape()?;

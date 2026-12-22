@@ -10002,6 +10002,7 @@ impl PlanStore for MockGraphStore {
             }
         }
         self.plan_commits.write().await.remove(&plan_id);
+        self.plan_third_party_writes.write().await.remove(&plan_id);
         if self.plans.write().await.remove(&plan_id).is_some() {
             // DETACH DELETE drops every HAS_PLAN, not only plan.project_id's.
             for ids in self.project_plans.write().await.values_mut() {

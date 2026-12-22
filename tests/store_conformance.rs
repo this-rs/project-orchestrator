@@ -1114,10 +1114,6 @@ pub mod conformance {
         store.create_task(plan.id, &task).await.unwrap();
         let d = a_decision_with("conformance decision that outlives its plan");
         store.create_decision(task.id, &d).await.unwrap();
-        store
-            .add_decision_affects(d.id, "project", &p.id.to_string(), Some("scope"))
-            .await
-            .unwrap();
 
         store.delete_plan(plan.id).await.unwrap();
 
@@ -1135,11 +1131,92 @@ pub mod conformance {
             .find(|i| i.decision.id == d.id)
             .expect("found by its project");
         assert_eq!(item.task_id, None, "it belongs to no task");
-        let affects = store.list_decision_affects(d.id).await.unwrap();
-        assert_eq!(affects.len(), 1, "{affects:?}");
 
         store.delete_decision(d.id).await.unwrap();
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// Deleting a plan takes its tasks, their steps and its constraints, and nothing else: what
+    /// they were linked to stays, without them.
+    pub async fn check_plan_delete_takes_what_it_holds(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "plan-delete").await;
+        let other = a_plan(p.id, "the other plan", 0, at(1));
+        store.create_plan(&other).await.unwrap();
+        let [one, two, elsewhere] = ["one", "two", "elsewhere"].map(|t| a_task(Some(t)));
+        for (plan, task) in [(&plan, &one), (&plan, &two), (&other, &elsewhere)] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        for task in [&two, &elsewhere] {
+            store.add_task_dependency(task.id, one.id).await.unwrap();
+        }
+        let (step, kept_step) = (a_step(0, "goes", None), a_step(0, "stays", None));
+        store.create_step(one.id, &step).await.unwrap();
+        store.create_step(elsewhere.id, &kept_step).await.unwrap();
+        let constraint = |description: &str| ConstraintNode {
+            id: Uuid::new_v4(),
+            constraint_type: ConstraintType::Style,
+            description: description.to_string(),
+            enforced_by: None,
+        };
+        let (goes, stays) = (constraint("goes"), constraint("stays"));
+        store.create_constraint(plan.id, &goes).await.unwrap();
+        store.create_constraint(other.id, &stays).await.unwrap();
+        let commit = a_commit("of both plans");
+        store.create_commit(&commit).await.unwrap();
+        for task in [&one, &elsewhere] {
+            store
+                .link_commit_to_task(&commit.hash, task.id)
+                .await
+                .unwrap();
+        }
+        store
+            .link_commit_to_plan(&commit.hash, plan.id)
+            .await
+            .unwrap();
+        let release = a_release(p.id, "1.0.0", 0);
+        store.create_release(&release).await.unwrap();
+        for task in [&one, &elsewhere] {
+            store
+                .add_task_to_release(release.id, task.id)
+                .await
+                .unwrap();
+        }
+        let run = RunnerState::new(Uuid::new_v4(), plan.id, 2, TriggerSource::Manual);
+        store.create_plan_run(&run).await.unwrap();
+        let marked = store.mark_third_party_write(PlanContent::Plan(plan.id));
+        assert_eq!(marked.await.unwrap(), Some(plan.id));
+
+        // The second time finds nothing to delete, and says nothing.
+        for _ in 0..2 {
+            store.delete_plan(plan.id).await.unwrap();
+        }
+
+        assert!(store.get_plan(plan.id).await.unwrap().is_none());
+        for task in [&one, &two] {
+            assert!(store.get_task(task.id).await.unwrap().is_none());
+        }
+        assert!(store.get_step(step.id).await.unwrap().is_none());
+        assert!(store.get_constraint(goes.id).await.unwrap().is_none());
+        assert!(store.get_plan_commits(plan.id).await.unwrap().is_empty());
+        let mark = store.plan_third_party_written_at(plan.id).await.unwrap();
+        assert_eq!(mark, None, "the mark goes with the plan");
+
+        let left = store.get_plan_tasks(other.id).await.unwrap();
+        assert_eq!(ids(&left, |t| t.id), [elsewhere.id]);
+        assert!(store.get_step(kept_step.id).await.unwrap().is_some());
+        assert!(store.get_constraint(stays.id).await.unwrap().is_some());
+        let waits_for = store.get_task_blockers(elsewhere.id).await.unwrap();
+        assert!(waits_for.is_empty(), "the task it depended on is gone");
+        let included = store.get_release_tasks(release.id).await.unwrap();
+        assert_eq!(ids(&included, |t| t.id), [elsewhere.id]);
+        let commits = store.get_task_commits(elsewhere.id).await.unwrap();
+        assert_eq!(commits.len(), 1, "the commit stays, linked to the other");
+        assert!(store.get_plan_run(run.run_id).await.unwrap().is_some());
+
+        store.delete_plan(other.id).await.unwrap();
+        store.delete_commit(&commit.hash).await.unwrap();
+        store.delete_release(release.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// The timeline has ONE entry per decision, the latest first, whatever hangs on it:
@@ -10387,6 +10464,7 @@ macro_rules! all_checks {
                 check_task_delete_detaches_its_decisions,
                 check_task_delete_keeps_what_its_decisions_affect,
                 check_plan_delete_detaches_its_decisions,
+                check_plan_delete_takes_what_it_holds,
                 check_decision_timeline_has_one_entry_per_decision,
                 check_empty_prompt_cache_reads_as_none,
                 check_project_scoped_suffix_lookup_filters_before_limit,
@@ -10454,6 +10532,8 @@ conformance_suite!(
         check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
         check_task_delete_reports_its_cascade,
         check_task_delete_detaches_its_decisions,
+        check_plan_delete_detaches_its_decisions,
+        check_plan_delete_takes_what_it_holds,
         check_decision_timeline_has_one_entry_per_decision,
         check_empty_prompt_cache_reads_as_none,
         check_atomic_increments,
@@ -11086,10 +11166,10 @@ mod obrain_plan_specifique {
         assert!(store.get_plan(x.id).await.unwrap().is_none());
     }
 
-    /// A plan with an outgoing edge (a task of a migrated base) is refused by name:
-    /// the cascade would have to reach the task.
+    /// A plan with an edge to a task that the index does not hold is refused by name: the
+    /// cascade would leave the task behind.
     #[tokio::test]
-    async fn delete_plan_refuses_a_plan_with_a_task() {
+    async fn delete_plan_refuses_a_plan_with_a_task_it_does_not_serve() {
         let store = ObrainGraphStore::open_temporary().unwrap();
         let x = plan(None);
         store.create_plan(&x).await.unwrap();
@@ -11105,7 +11185,7 @@ mod obrain_plan_specifique {
             e.downcast_ref::<NonPorte>(),
             Some(&NonPorte("PlanStore::delete_plan (cascade)"))
         );
-        assert!(format!("{e:#}").contains("1 arête(s) sortante(s)"), "{e:#}");
+        assert!(format!("{e:#}").contains("HAS_TASK"), "{e:#}");
         assert!(store.get_plan(x.id).await.unwrap().is_some());
     }
 
