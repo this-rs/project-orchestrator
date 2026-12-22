@@ -31,6 +31,7 @@ impl Neo4jClient {
                 updated_at: datetime($updated_at)
             })
             CREATE (t)-[:HAS_STEP]->(s)
+            RETURN s.id AS created_id
             "#,
         )
         .param("task_id", task_id.to_string())
@@ -45,7 +46,10 @@ impl Neo4jClient {
         .param("created_at", now.clone())
         .param("updated_at", now);
 
-        self.graph.run(q).await?;
+        let mut result = self.graph.execute(q).await?;
+        if result.next().await?.is_none() {
+            anyhow::bail!("Failed to create step: Task {task_id} not found in Neo4j");
+        }
         Ok(())
     }
 

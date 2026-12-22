@@ -756,6 +756,22 @@ pub mod conformance {
     // 5. The "entity absent" matrix.
     // ------------------------------------------------------------------
 
+    /// What is to hang on an item that does not exist is refused, and is not written: the caller
+    /// would hold an id that names nothing.
+    pub async fn check_creation_needs_its_parent(store: &dyn GraphStore) {
+        use project_orchestrator::neo4j::models::{ConstraintNode, ConstraintType, StepNode};
+        let ghost = Uuid::new_v4();
+        let constraint = ConstraintNode::new(ConstraintType::Style, "no plan".into(), None);
+        assert!(store.create_constraint(ghost, &constraint).await.is_err());
+        assert!(store.get_constraint(constraint.id).await.unwrap().is_none());
+        let task = a_task(Some("no plan"));
+        assert!(store.create_task(ghost, &task).await.is_err());
+        assert!(store.get_task(task.id).await.unwrap().is_none());
+        let step = StepNode::new(0, "no task".into(), None);
+        assert!(store.create_step(ghost, &step).await.is_err());
+        assert!(store.get_step(step.id).await.unwrap().is_none());
+    }
+
     /// For an id nobody created: reads say `None`, updates and deletes are a
     /// silent no-op (or `false`) where the trait returns a flag, an increment
     /// reports 0.0, and the optimistic-lock update is the one call that errs.
@@ -3843,6 +3859,11 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
          create_alert inserts by id without the dedup_key MERGE (two alerts, occurrence_count 1 each, both ids readable)",
     ),
     mock(
+        "check_creation_needs_its_parent",
+        "create_task and create_step do not look for the plan or the task they hang on: many unit tests seed one alone \
+         (Neo4j: refused, nothing written; the API answers 404 on every backend)",
+    ),
+    mock(
         "check_merge_idempotence",
         "upsert_file/batch_upsert_files do not link the file to its project (count_project_files 0 after an upsert); \
          add_task_dependency pushes a duplicate edge on repeat",
@@ -3958,6 +3979,7 @@ macro_rules! all_checks {
             $factory,
             [
                 check_uniqueness,
+                check_creation_needs_its_parent,
                 check_merge_idempotence,
                 check_protocol_scope_rule,
                 check_cas_protocol_run,
