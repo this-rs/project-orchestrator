@@ -5988,9 +5988,9 @@ dependencies = [
 
 [[package]]
 name = "orion"
-version = "0.18.1"
+version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce166f9a98c32a49ccf0684ea3be1a99cdebc0694d96e487ee5df844591a3403"
+checksum = "84f0aada8804ae528b6e68c4b3c255d41a6ed3d6dfbc4e0d5e90c3af728dbbb6"
 dependencies = [
  "cmov",
  "fiat-crypto",

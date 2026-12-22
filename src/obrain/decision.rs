@@ -124,7 +124,7 @@ use uuid::Uuid;
 use super::vecteur::{Embedding, VecteurStocke};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{project, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{project, synapse, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::episodes::distill_models::SharingConsent;
 use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
@@ -520,6 +520,7 @@ impl IndexDecisions {
         // Neo4j has no quarantine and would return that project's id.
         for (noeud, id) in vus {
             let (projets, taches) = liens_du_noeud(db, projets, noeud);
+            synapse::supprimer_creations_coupees(db, noeud, rapport);
             let entree = index.par_id.get_mut(&id).expect("décision indexée");
             entree.projets = projets;
             entree.taches = taches;
