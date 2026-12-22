@@ -17,6 +17,7 @@ pub mod environment_handlers;
 pub mod episode_handlers;
 #[cfg(test)]
 mod episode_session_tests;
+pub mod epistemic_handlers;
 pub mod execution_place_handlers;
 pub mod feedback_handlers;
 pub mod graph_handlers;

@@ -72,6 +72,7 @@ use uuid::Uuid;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use crate::epistemic::{Deduction, Ingestion, Observation, RevisionRecord, Source, Standing};
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::traits::NoteStore;
 use crate::notes::provenance;
@@ -118,6 +119,14 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::get_propagated_notes",
     "NoteStore::get_workspace_notes_for_project",
     "NoteStore::update_staleness_scores",
+    "NoteStore::create_epistemic_source",
+    "NoteStore::create_ingestion",
+    "NoteStore::create_observation",
+    "NoteStore::create_deduction",
+    "NoteStore::set_retracted",
+    "NoteStore::set_contradiction",
+    "NoteStore::epistemic_standing",
+    "NoteStore::revision_journal",
 ];
 
 /// Entity types whose domain this backend ports: the only ones it can link.
@@ -1891,6 +1900,72 @@ impl NoteStore for ObrainGraphStore {
         offset: usize,
     ) -> Result<(Vec<Note>, usize)> {
         self.lire(|_, etat| etat.notes.notes_sans_vecteur(limit, offset))
+    }
+
+    // ------------------------------------------------------------------
+    // Epistemic nodes (sources, ingestions, observations, deductions, their
+    // standing and their revision journal): not ported. They came with
+    // `main` (#1450) while this backend was built; each is refused by name,
+    // never answered with an empty journal or a default standing.
+    // ------------------------------------------------------------------
+
+    async fn create_epistemic_source(&self, _source: &Source) -> Result<()> {
+        refus(
+            "NoteStore::create_epistemic_source",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn create_ingestion(&self, _ingestion: &Ingestion) -> Result<()> {
+        refus(
+            "NoteStore::create_ingestion",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn create_observation(&self, _observation: &Observation) -> Result<()> {
+        refus(
+            "NoteStore::create_observation",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn create_deduction(&self, _deduction: &Deduction) -> Result<()> {
+        refus(
+            "NoteStore::create_deduction",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn set_retracted(&self, _id: Uuid, _retracted: bool, _cause: &str) -> Result<Vec<Uuid>> {
+        refus("NoteStore::set_retracted", "domaine épistémique non porté")
+    }
+
+    async fn set_contradiction(
+        &self,
+        _a: Uuid,
+        _b: Uuid,
+        _open: bool,
+        _cause: &str,
+    ) -> Result<Vec<Uuid>> {
+        refus(
+            "NoteStore::set_contradiction",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn epistemic_standing(&self, _id: Uuid) -> Result<Standing> {
+        refus(
+            "NoteStore::epistemic_standing",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn revision_journal(&self, _id: Uuid) -> Result<Vec<RevisionRecord>> {
+        refus(
+            "NoteStore::revision_journal",
+            "domaine épistémique non porté",
+        )
     }
 }
 

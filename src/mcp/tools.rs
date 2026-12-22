@@ -784,9 +784,16 @@ fn note_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "search", "search_semantic", "confirm", "invalidate", "supersede", "link_to_entity", "unlink_from_entity", "get_context", "get_needing_review", "list_project", "get_propagated", "get_entity", "get_context_knowledge", "get_propagated_knowledge", "list_rfcs", "advance_rfc", "get_rfc_status"],
+                    "enum": ["list", "create", "get", "update", "delete", "search", "search_semantic", "confirm", "invalidate", "supersede", "link_to_entity", "unlink_from_entity", "get_context", "get_needing_review", "list_project", "get_propagated", "get_entity", "get_context_knowledge", "get_propagated_knowledge", "list_rfcs", "advance_rfc", "get_rfc_status", "epistemic_standing", "epistemic_journal", "epistemic_retract", "epistemic_restore", "epistemic_contradict", "epistemic_resolve", "epistemic_deduce"],
                     "description": "Operation to perform"
                 },
+                "claim_id": {"type": "string", "description": "Observation or deduction UUID (epistemic_standing/journal/retract/restore/contradict/resolve)"},
+                "other_id": {"type": "string", "description": "The claim it contradicts (epistemic_contradict/resolve)"},
+                "cause": {"type": "string", "description": "Why the claim is retracted, restored, contested or settled (required)"},
+                "statement": {"type": "string", "description": "The conclusion (epistemic_deduce)"},
+                "rule": {"type": "string", "description": "Name of the rule that draws it (epistemic_deduce)"},
+                "rule_version": {"type": "integer", "description": "Version of the rule (epistemic_deduce, default 1)"},
+                "premises": {"type": "array", "items": {"type": "string"}, "description": "UUIDs of the observations or deductions it rests on (epistemic_deduce, at least one)"},
                 "note_id": {"type": "string", "description": "Note UUID"},
                 "project_id": {"type": "string", "description": "Project UUID"},
                 "note_type": {"type": "string", "description": "Type: guideline, gotcha, pattern, context, tip, observation, assertion, rfc"},

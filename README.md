@@ -47,7 +47,7 @@ Project Orchestrator gives your AI agents a shared brain. Instead of each agent 
 - **Protocol FSM Engine** — Define and run hierarchical finite state machines for repeatable workflows
 - **RFC Lifecycle** — Propose, review, accept, and track architectural decisions through a formal protocol
 - **Knowledge Fabric** — Bio-inspired neural network connecting notes, decisions, and code via synapses
-- **Multi-Language Parsing** — Tree-sitter support for Rust, TypeScript, Python, Go, and 12 more languages
+- **Multi-Language Parsing** — Tree-sitter support for Rust, TypeScript, Python, Go, Svelte, and 13 more languages
 - **Multi-Project Workspaces** — Group related projects with shared context, contracts, and milestones
 - **MCP Integration** — 33 mega-tools available for Claude Code, OpenAI Agents, and Cursor
 - **Autonomous Runner** — Execute plans automatically with parallel wave dispatch and agent personas
@@ -735,6 +735,8 @@ chat:
 | Scala | `.scala` |
 | Zig | `.zig` |
 | HCL/Terraform | `.tf`, `.tfvars` |
+| Dart | `.dart` |
+| Svelte 5 | `.svelte` (scripts and markup; SvelteKit `$lib` and `kit.alias` imports) |
 
 ---
 

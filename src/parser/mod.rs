@@ -38,6 +38,7 @@ pub enum SupportedLanguage {
     Zig,
     Hcl,
     Dart,
+    Svelte,
 }
 
 impl SupportedLanguage {
@@ -62,6 +63,7 @@ impl SupportedLanguage {
             "zig" => Some(Self::Zig),
             "tf" | "tfvars" => Some(Self::Hcl),
             "dart" => Some(Self::Dart),
+            "svelte" => Some(Self::Svelte),
             _ => None,
         }
     }
@@ -86,6 +88,7 @@ impl SupportedLanguage {
             Self::Zig => tree_sitter_zig::LANGUAGE.into(),
             Self::Hcl => tree_sitter_hcl::LANGUAGE.into(),
             Self::Dart => tree_sitter_dart::LANGUAGE.into(),
+            Self::Svelte => tree_sitter_svelte::LANGUAGE.into(),
         }
     }
 
@@ -109,6 +112,7 @@ impl SupportedLanguage {
             Self::Zig => "zig",
             Self::Hcl => "hcl",
             Self::Dart => "dart",
+            Self::Svelte => "svelte",
         }
     }
 
@@ -132,6 +136,7 @@ impl SupportedLanguage {
             Self::Zig,
             Self::Hcl,
             Self::Dart,
+            Self::Svelte,
         ]
     }
 }
@@ -139,6 +144,9 @@ impl SupportedLanguage {
 /// Code parser using tree-sitter
 pub struct CodeParser {
     parsers: HashMap<SupportedLanguage, Parser>,
+    /// TypeScript parser for injected code (Svelte scripts and expressions),
+    /// separate from `parsers` because injection changes its included ranges.
+    injection: Parser,
 }
 
 impl CodeParser {
@@ -154,7 +162,12 @@ impl CodeParser {
             parsers.insert(*lang, parser);
         }
 
-        Ok(Self { parsers })
+        let mut injection = Parser::new();
+        injection
+            .set_language(&SupportedLanguage::TypeScript.tree_sitter_language())
+            .context("Failed to set language for the TypeScript injection parser")?;
+
+        Ok(Self { parsers, injection })
     }
 
     /// Parse a file and extract code structure
@@ -272,6 +285,15 @@ impl CodeParser {
             }
             SupportedLanguage::Dart => {
                 languages::dart::extract(&root, content, &path_str, &mut parsed)?;
+            }
+            SupportedLanguage::Svelte => {
+                languages::svelte::extract(
+                    &root,
+                    content,
+                    &path_str,
+                    &mut self.injection,
+                    &mut parsed,
+                )?;
             }
         }
 
@@ -1167,12 +1189,13 @@ mod tests {
         assert_eq!(SupportedLanguage::Zig.as_str(), "zig");
         assert_eq!(SupportedLanguage::Hcl.as_str(), "hcl");
         assert_eq!(SupportedLanguage::Dart.as_str(), "dart");
+        assert_eq!(SupportedLanguage::Svelte.as_str(), "svelte");
     }
 
     #[test]
-    fn test_all_returns_17_languages() {
+    fn test_all_returns_18_languages() {
         let all = SupportedLanguage::all();
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), 18);
     }
 
     #[test]
@@ -1195,6 +1218,7 @@ mod tests {
         assert!(all.contains(&SupportedLanguage::Zig));
         assert!(all.contains(&SupportedLanguage::Hcl));
         assert!(all.contains(&SupportedLanguage::Dart));
+        assert!(all.contains(&SupportedLanguage::Svelte));
     }
 
     // =========================================================================

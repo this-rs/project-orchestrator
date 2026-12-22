@@ -21,6 +21,7 @@ pub mod chat;
 pub mod documents;
 pub mod embeddings;
 pub mod episodes;
+pub mod epistemic;
 pub mod evaluation;
 pub mod events;
 #[cfg(unix)]
@@ -3905,6 +3906,7 @@ auth:
     /// mention the key keeps the old behaviour byte for byte.
     #[test]
     fn test_server_bind_addr_defaults_to_all_interfaces() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let yaml = r#"
 server:
   port: 17690
@@ -3932,6 +3934,7 @@ neo4j:
     /// the server binds, and the env override wins like every other setting.
     #[test]
     fn test_server_bind_addr_loopback_is_honoured() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let yaml = r#"
 server:
   port: 17690
@@ -3966,6 +3969,7 @@ server:
     /// default would hand every interface to whoever asked for loopback.
     #[test]
     fn test_server_bind_addr_rejects_non_ip() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let yaml = r#"
 server:
   port: 17690

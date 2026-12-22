@@ -2322,3 +2322,420 @@ fn typescript_import_has_occurrence_zero() {
         .expect("TypeScript import should be extracted");
     assert_eq!(imp.occurrence, 0);
 }
+
+// ============================================================================
+// Svelte 5
+// ============================================================================
+
+const SVELTE_COMPONENT: &str = r#"<!--
+@component
+Lists events and lets the user pick one.
+-->
+<h1>{title}</h1>
+
+<script module lang="ts">
+  export const PAGE_SIZE = 20;
+  export function formatDate(d: Date): string {
+    return d.toISOString();
+  }
+</script>
+
+<script lang="ts">
+  import Row from './Row.svelte';
+  import { load } from '$lib/api';
+
+  interface Props {
+    title: string;
+    items: Item[];
+    onpick?: (item: Item) => void;
+  }
+
+  let { title, items = [], onpick, ...rest }: Props = $props();
+  let count = $state(0);
+  let doubled = $derived.by(() => count * 2);
+
+  $effect(() => {
+    refresh(items.length);
+  });
+
+  function save(item: Item) {
+    persist(item);
+  }
+
+  const reset = () => {
+    count = 0;
+  };
+</script>
+
+{#snippet row(item: Item, index)}
+  <Row {item} onclick={() => onpick?.(item)} />
+  {@render badge(index)}
+{/snippet}
+
+<ul use:tooltip={title} {@attach observe(items.length)}>
+  {#each visible(items) as item (item.id)}
+    {@render row(item, 0)}
+  {:else}
+    <Empty />
+  {/each}
+</ul>
+<button onclick={save} onmouseenter={handlers.hover}>{label(count)}</button>
+<Picker onpick={save} online={count} once={flag} />
+{#await load(title) then data}{data}{/await}
+"#;
+
+fn parse_svelte(src: &str) -> project_orchestrator::parser::ParsedFile {
+    let mut parser = CodeParser::new().unwrap();
+    parser
+        .parse_file(Path::new("src/lib/EventList.svelte"), src)
+        .expect("svelte component parses")
+}
+
+fn svelte_calls_of<'a>(
+    parsed: &'a project_orchestrator::parser::ParsedFile,
+    caller: &str,
+) -> Vec<&'a str> {
+    let mut calls: Vec<&str> = parsed
+        .function_calls
+        .iter()
+        .filter(|c| c.caller_id.split(':').nth(1) == Some(caller))
+        .map(|c| c.callee_name.as_str())
+        .collect();
+    calls.sort();
+    calls
+}
+
+#[test]
+fn test_svelte_line_numbers_are_those_of_the_component_file() {
+    // The script sits BELOW markup: a parser handed the script body alone
+    // would count from the <script> tag and be off by its line.
+    let parsed = parse_svelte(SVELTE_COMPONENT);
+    let line_of = |needle: &str| {
+        SVELTE_COMPONENT
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap() as u32
+            + 1
+    };
+    let save = parsed.functions.iter().find(|f| f.name == "save").unwrap();
+    assert_eq!(save.line_start, line_of("function save("));
+    let format = parsed
+        .functions
+        .iter()
+        .find(|f| f.name == "formatDate")
+        .unwrap();
+    assert_eq!(format.line_start, line_of("export function formatDate"));
+    let snippet = parsed.functions.iter().find(|f| f.name == "row").unwrap();
+    assert_eq!(snippet.line_start, line_of("{#snippet row"));
+    let call = parsed
+        .function_calls
+        .iter()
+        .find(|c| c.callee_name == "label")
+        .unwrap();
+    assert_eq!(call.line, line_of("{label(count)}"));
+}
+
+#[test]
+fn test_svelte_component_is_a_function_with_its_props() {
+    let parsed = parse_svelte(SVELTE_COMPONENT);
+    assert_eq!(parsed.language, "svelte");
+    let component = parsed
+        .functions
+        .iter()
+        .find(|f| f.name == "EventList")
+        .expect("the component is a function named after its file");
+    assert_eq!(component.line_start, 1);
+    assert_eq!(
+        component.line_end as usize,
+        SVELTE_COMPONENT.lines().count() + 1
+    );
+    assert_eq!(
+        component.docstring.as_deref(),
+        Some("Lists events and lets the user pick one.")
+    );
+    let props: Vec<(&str, Option<&str>)> = component
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.type_name.as_deref()))
+        .collect();
+    assert_eq!(
+        props,
+        [
+            ("title", Some("string")),
+            ("items", Some("Item[]")),
+            ("onpick", Some("(item: Item) => void")),
+            ("...rest", None),
+        ]
+    );
+}
+
+#[test]
+fn test_svelte_extracts_both_scripts_and_imports() {
+    let parsed = parse_svelte(SVELTE_COMPONENT);
+    let names: Vec<&str> = parsed.functions.iter().map(|f| f.name.as_str()).collect();
+    for expected in ["formatDate", "save", "reset", "row", "EventList"] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+    let imports: Vec<&str> = parsed.imports.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(imports, ["./Row.svelte", "$lib/api"]);
+    assert!(parsed.traits.iter().any(|t| t.name == "Props"));
+}
+
+#[test]
+fn test_svelte_markup_uses_become_calls_of_the_component() {
+    let parsed = parse_svelte(SVELTE_COMPONENT);
+    assert_eq!(
+        svelte_calls_of(&parsed, "EventList"),
+        [
+            "Empty",   // <Empty />
+            "Picker",  // <Picker … />
+            "hover",   // onmouseenter={handlers.hover}
+            "label",   // {label(count)}
+            "load",    // {#await load(title) then data}
+            "observe", // {@attach observe(…)}
+            "refresh", // $effect(() => refresh(…)) in the script body
+            "row",     // {@render row(item, 0)}
+            "save",    // onclick={save}
+            "save",    // onpick={save}: a callback prop naming a function of the component
+            "tooltip", // use:tooltip
+            "visible", // {#each visible(items) as item}
+        ],
+        "runes ($props, $state, $derived.by, $effect) must never appear; \
+         `online={{count}}` and `once={{flag}}` hand values, not functions"
+    );
+    // Calls inside functions belong to those functions, not to the component.
+    assert_eq!(svelte_calls_of(&parsed, "save"), ["persist"]);
+    // A snippet's body is the snippet's.
+    assert_eq!(svelte_calls_of(&parsed, "row"), ["Row", "badge", "onpick"]);
+}
+
+#[test]
+fn test_svelte_file_without_script() {
+    let parsed = parse_svelte("<p class=\"x\">Hello</p>\n");
+    assert_eq!(parsed.functions.len(), 1, "only the component itself");
+    assert!(parsed.imports.is_empty());
+    assert!(parsed.function_calls.is_empty());
+}
+
+fn svelte_props(
+    parsed: &project_orchestrator::parser::ParsedFile,
+) -> Vec<(String, Option<String>)> {
+    parsed
+        .functions
+        .iter()
+        .find(|f| f.name == "EventList")
+        .expect("the component")
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.type_name.clone()))
+        .collect()
+}
+
+/// `let props: Props<T> = $props()` keeps the whole bag as ONE parameter;
+/// `<script generics>` names the component's type parameters; an empty
+/// `@component` comment documents nothing.
+#[test]
+fn test_svelte_props_as_one_bag_with_generics() {
+    let parsed = parse_svelte(
+        r#"<!-- @component -->
+<!-- a plain comment, not the component's -->
+<script lang="ts" generics="T extends { id: string }, U">
+  interface Props<T> { items: T[]; pick: (t: T) => void; count: number; }
+  let props: Props<T> = $props();
+</script>
+{props.count}
+"#,
+    );
+    let component = parsed
+        .functions
+        .iter()
+        .find(|f| f.name == "EventList")
+        .unwrap();
+    assert_eq!(
+        component.docstring, None,
+        "an empty @component says nothing"
+    );
+    assert_eq!(component.generics, ["T", "U"]);
+    assert_eq!(
+        svelte_props(&parsed),
+        [("props".to_string(), Some("Props<T>".to_string()))]
+    );
+}
+
+/// Destructuring forms: a renamed key keeps the PROP's name, a quoted key
+/// loses its quotes, a rest stays `...rest`; the types come from a type
+/// alias, skipping a method and an untyped member. A declarator without a
+/// value (`let x;`) is walked over.
+#[test]
+fn test_svelte_destructured_props_keep_the_prop_names() {
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  type Props = { class?: string; 'data-id': number; onpick(): void; loose; };
+  let x;
+  let { class: className, 'data-id': id, ...rest }: Props = $props();
+</script>
+"#,
+    );
+    assert_eq!(
+        svelte_props(&parsed),
+        [
+            ("class".to_string(), Some("string".to_string())),
+            ("data-id".to_string(), Some("number".to_string())),
+            ("...rest".to_string(), None),
+        ]
+    );
+}
+
+/// Where prop types come from: an interface reached through a GENERIC type
+/// name, nowhere when the alias is not an object type or the annotation is
+/// not a named type.
+#[test]
+fn test_svelte_prop_types_come_from_the_named_object_type_or_nowhere() {
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  interface Props<T> { items: T[]; loose; }
+  let { items, loose }: Props<string> = $props();
+</script>
+"#,
+    );
+    assert_eq!(
+        svelte_props(&parsed),
+        [
+            ("items".to_string(), Some("T[]".to_string())),
+            ("loose".to_string(), None),
+        ]
+    );
+
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  type Props = string;
+  let { a }: Props = $props();
+</script>
+"#,
+    );
+    assert_eq!(svelte_props(&parsed), [("a".to_string(), None)]);
+
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  let { a }: Foo[] = $props();
+</script>
+"#,
+    );
+    assert_eq!(svelte_props(&parsed), [("a".to_string(), None)]);
+}
+
+/// A script without `$props()` gives no parameters; an empty script is no script.
+#[test]
+fn test_svelte_script_without_props_and_empty_script() {
+    let parsed = parse_svelte("<script>\n  let n = 1;\n  tick();\n</script>\n{n}\n");
+    assert!(
+        svelte_props(&parsed).is_empty(),
+        "no $props(): no parameters"
+    );
+    assert_eq!(svelte_calls_of(&parsed, "EventList"), ["tick"]);
+
+    let parsed = parse_svelte("<script></script>\n<p>x</p>\n");
+    assert_eq!(parsed.functions.len(), 1, "only the component itself");
+    assert!(parsed.function_calls.is_empty());
+}
+
+/// Markup forms beyond the main fixture: `svelte:*` elements, an end tag, a
+/// `<svelte:component this={X}>`, a `$store` directive target, an arrow
+/// handler (its inner call counts, the arrow itself names nothing), a value
+/// of two statements, an `{#each}` over a call and an `{#await}` with catch.
+#[test]
+fn test_svelte_markup_edge_forms() {
+    let parsed = parse_svelte(
+        r#"<script lang="ts">
+  import Widget from './Widget.svelte';
+  let n = 1;
+  const save = () => persist(n);
+</script>
+<svelte:head><title>x</title></svelte:head>
+<Child></Child>
+<svelte:component this={Widget} />
+<div use:$store transition:fade|local={opts}></div>
+<button onclick={() => save()} onblur={a; b}>go</button>
+<span onfocus={ }></span>
+{#each load() as item (item.id)}{item}{/each}
+{#await fetchAll(n) then rows}{rows}{:catch e}{e}{/await}
+"#,
+    );
+    assert_eq!(
+        svelte_calls_of(&parsed, "EventList"),
+        ["Child", "Widget", "fade", "fetchAll", "load", "save"]
+    );
+    // `const save = () => persist(n)`: persist belongs to save, not to the component.
+    assert_eq!(svelte_calls_of(&parsed, "save"), ["persist"]);
+}
+
+#[test]
+fn test_svelte_parser_stays_usable_for_typescript_afterwards() {
+    // Injection narrows the TypeScript parser's ranges; they must be reset.
+    let mut parser = CodeParser::new().unwrap();
+    parser
+        .parse_file(Path::new("A.svelte"), SVELTE_COMPONENT)
+        .unwrap();
+    let ts = parser
+        .parse_file(
+            Path::new("b.ts"),
+            "export function one() {}\nexport function two() {}\n",
+        )
+        .unwrap();
+    assert_eq!(ts.functions.len(), 2);
+}
+
+/// Parse every `.svelte` file under `$SVELTE_CORPUS` and report totals.
+/// `SVELTE_CORPUS=/path/to/app/src cargo test --test parser_tests svelte_corpus -- --ignored --nocapture`
+#[test]
+#[ignore = "needs SVELTE_CORPUS pointing at a real Svelte app"]
+fn svelte_corpus() {
+    let Ok(root) = std::env::var("SVELTE_CORPUS") else {
+        eprintln!("SVELTE_CORPUS not set");
+        return;
+    };
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if !p.ends_with("node_modules") {
+                    walk(&p, out);
+                }
+            } else if p.extension().is_some_and(|e| e == "svelte") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(Path::new(&root), &mut files);
+    let mut parser = CodeParser::new().unwrap();
+    let (mut funcs, mut calls, mut imports, mut props, mut failures) = (0, 0, 0, 0, Vec::new());
+    let started = std::time::Instant::now();
+    for f in &files {
+        let src = std::fs::read_to_string(f).unwrap();
+        match parser.parse_file(f, &src) {
+            Ok(p) => {
+                funcs += p.functions.len();
+                calls += p.function_calls.len();
+                imports += p.imports.len();
+                props += p
+                    .functions
+                    .iter()
+                    .filter(|x| x.line_start == 1)
+                    .map(|x| x.params.len())
+                    .sum::<usize>();
+            }
+            Err(e) => failures.push(format!("{}: {e}", f.display())),
+        }
+    }
+    eprintln!(
+        "{} files in {:?}: {funcs} functions, {props} props, {calls} calls, {imports} imports, {} failures",
+        files.len(),
+        started.elapsed(),
+        failures.len()
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+}

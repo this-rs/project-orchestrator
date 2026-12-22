@@ -22,6 +22,7 @@ mod day_plan;
 mod decision;
 pub mod document;
 mod environment;
+mod epistemic;
 mod event_trigger;
 mod execution_place;
 mod feature_graph;

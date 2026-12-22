@@ -1,0 +1,56 @@
+%% name: po-svelte-indexing
+%% covers: backend:crates/tree-sitter-svelte/** backend:src/parser/languages/svelte.rs backend:src/resolver/sveltekit.rs
+%% verified: bfc2a21a
+%% ---
+%% PROUVE : comment un composant Svelte 5 entre dans le graphe de code, tel que le code le fait.
+%%   Deux couches, comme dans les editeurs : la grammaire Svelte (crates/tree-sitter-svelte, vendorisee
+%%   depuis tree-sitter-grammars v1.0.2 + regle {@attach}) lit la STRUCTURE ; le TypeScript des scripts
+%%   et de chaque expression du markup est lu par la grammaire TypeScript par INJECTION
+%%   (Parser::set_included_ranges sur le texte COMPLET) : les positions sont celles du fichier .svelte,
+%%   rien n'est decoupe ni masque. Le parseur d'injection est remis a plage vide apres chaque fichier.
+%%   Le composant est une Function (CALLS ne relie que des Function ; un composant Svelte 5 compile en
+%%   fonction), nommee comme le compilateur (EventForm.svelte -> EventForm, +page.svelte -> _page),
+%%   props de $props() en parametres. Snippets = Function. <Child/>, {@render}, {@attach},
+%%   use:/transition:/in:/out:/animate: = appels du composant ou du snippet englobant. Un nom passe a
+%%   un attribut on<evenement DOM> (onclick) ou on:x est un appel ; a une autre prop on… (onpick sur un
+%%   composant) seulement s'il nomme une fonction du composant, un snippet ou un import : online={x} n'en
+%%   est pas un. Les runes ($state, $derived.by, ...) ne sont jamais des appels.
+%%   Imports : $lib et kit.alias (svelte.config.* lu statiquement, jamais execute) resolus DANS l'app
+%%   SvelteKit du fichier ; $app/*, $env/*, $service-worker, ./$types : modules du framework, NON resolus.
+%% ---
+%% SOURCES LUES :
+%%   crates/tree-sitter-svelte/ — grammar.js, attach.patch, src/lib.rs (LANGUAGE, test parses_svelte5_component)
+%%   src/parser/mod.rs — SupportedLanguage::Svelte, CodeParser::injection, dispatch de parse_file_with_tree
+%%   src/parser/languages/svelte.rs — extract, component_name, extract_props, Markup::walk
+%%   src/resolver/sveltekit.rs — SvelteKitApps::{from_paths,discover,app_for}, KitApp::expand,
+%%                               is_framework_module, module_candidates
+%%   src/orchestrator/runner.rs — resolve_typescript_import_indexed / resolve_typescript_import,
+%%                               typescript_import_target, bras "svelte" de resolve_imports_for_language_with_ctx
+%% ---
+%% NON ETABLI : les routes SvelteKit (+page, +server, load) ne sont pas encore des points d'entree ;
+%%   kit.files.lib (deplacement de $lib) n'est pas lu ; un alias calcule (path.resolve(...)) au lieu
+%%   d'une chaine litterale est ignore.
+%% ---
+flowchart TD
+  F[".svelte"]
+  SG["grammaire Svelte<br/>scripts, elements, blocs, tags<br/>test: svelte_corpus (gonnado, 246/246)"]
+  INJ["TypeScript par injection<br/>set_included_ranges sur le texte complet<br/>test: test_svelte_line_numbers_are_those_of_the_component_file"]
+  RST["plages remises a vide<br/>test: test_svelte_parser_stays_usable_for_typescript_afterwards"]
+  TSX["extracteur TypeScript<br/>fonctions, classes, interfaces, imports"]
+  COMP["composant = Function<br/>nom du compilateur, props = parametres<br/>test: test_svelte_component_is_a_function_with_its_props"]
+  MK["markup : Child, render, handlers, attach, use:<br/>runes exclues ; prop on… = appel seulement si elle nomme une fonction<br/>test: test_svelte_markup_uses_become_calls_of_the_component"]
+  SN["snippet = Function"]
+  PF["ParsedFile (language svelte)"]
+  RES["resolve_typescript_import_indexed<br/>bras typescript | ... | svelte"]
+  KIT["SvelteKitApps : $lib + kit.alias de l'app du fichier<br/>test: test_resolve_sveltekit_imports_indexed"]
+  FW["$app, $env, $service-worker, ./$types<br/>NON resolus<br/>test: test_sveltekit_framework_modules_stay_unresolved"]
+  CAND["candidats facon Vite : exact, .ts/.tsx/.js/.jsx/.mts/.mjs,<br/>source .ts d'un .js ESM, index"]
+  G["graphe : IMPORTS, CALLS"]
+  F --> SG --> INJ --> TSX --> PF
+  INJ --> RST
+  SG --> COMP --> PF
+  SG --> MK --> PF
+  SG --> SN --> PF
+  PF --> RES
+  RES --> KIT --> CAND --> G
+  RES --> FW

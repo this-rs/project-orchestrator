@@ -523,6 +523,13 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("note", "list_rfcs", "list_rfcs"),
     ("note", "advance_rfc", "advance_rfc"),
     ("note", "get_rfc_status", "get_rfc_status"),
+    ("note", "epistemic_standing", "epistemic_standing"),
+    ("note", "epistemic_journal", "epistemic_journal"),
+    ("note", "epistemic_retract", "epistemic_retract"),
+    ("note", "epistemic_restore", "epistemic_restore"),
+    ("note", "epistemic_contradict", "epistemic_contradict"),
+    ("note", "epistemic_resolve", "epistemic_resolve"),
+    ("note", "epistemic_deduce", "epistemic_deduce"),
 
     // Workspace
     ("workspace", "list", "list_workspaces"),
@@ -3179,6 +3186,55 @@ impl ToolHandler {
             }
 
             // --- Lifecycle (3) ---
+            // --- Epistemic layer: standing, revision, contradiction, deduction ---
+            "epistemic_standing" => {
+                let id = extract_id(args, "claim_id")?;
+                Ok(Some(
+                    http.get(&format!("/api/epistemic/{}/standing", id)).await?,
+                ))
+            }
+            "epistemic_journal" => {
+                let id = extract_id(args, "claim_id")?;
+                Ok(Some(
+                    http.get(&format!("/api/epistemic/{}/journal", id)).await?,
+                ))
+            }
+            "epistemic_retract" | "epistemic_restore" => {
+                let id = extract_id(args, "claim_id")?;
+                let cause = extract_string(args, "cause")?;
+                let verb = if name == "epistemic_retract" {
+                    "retract"
+                } else {
+                    "restore"
+                };
+                let body = json!({"cause": cause});
+                Ok(Some(
+                    http.post(&format!("/api/epistemic/{}/{}", id, verb), &body)
+                        .await?,
+                ))
+            }
+            "epistemic_contradict" | "epistemic_resolve" => {
+                let a = extract_id(args, "claim_id")?;
+                let b = extract_id(args, "other_id")?;
+                let cause = extract_string(args, "cause")?;
+                let path = if name == "epistemic_contradict" {
+                    "/api/epistemic/contradictions"
+                } else {
+                    "/api/epistemic/contradictions/resolve"
+                };
+                let body = json!({"a": a, "b": b, "cause": cause});
+                Ok(Some(http.post(path, &body).await?))
+            }
+            "epistemic_deduce" => {
+                let body = json!({
+                    "statement": extract_string(args, "statement")?,
+                    "rule": extract_string(args, "rule")?,
+                    "rule_version": args.get("rule_version").and_then(|v| v.as_u64()).unwrap_or(1),
+                    "premises": args.get("premises").cloned().unwrap_or_else(|| json!([])),
+                });
+                Ok(Some(http.post("/api/epistemic/deductions", &body).await?))
+            }
+
             "confirm_note" => {
                 let note_id = extract_id(args, "note_id")?;
                 let result = http
