@@ -300,7 +300,7 @@ impl<'a> TreeBuilder<'a> {
     fn next(&mut self) -> Result<Event<'a>, YamlError> {
         loop {
             match self.parser.next_event() {
-                Some(Ok((Event::Comment(..), _))) => continue,
+                Some(Ok((Event::Comment { .. }, _))) => continue,
                 Some(Ok((event, _))) => return Ok(event),
                 Some(Err(e)) => return Err(YamlError::Shape(e.to_string())),
                 None => return Err(YamlError::Shape("unexpected end of YAML".into())),
@@ -313,9 +313,9 @@ impl<'a> TreeBuilder<'a> {
         let mut documents = 0;
         loop {
             match self.next()? {
-                Event::StreamStart | Event::DocumentEnd => {}
-                Event::StreamEnd => return Ok(value),
-                Event::DocumentStart(..) => {
+                Event::StreamStart { .. } | Event::DocumentEnd { .. } => {}
+                Event::StreamEnd { .. } => return Ok(value),
+                Event::DocumentStart { .. } => {
                     documents += 1;
                     if documents > 1 {
                         return Err(YamlError::Shape(
@@ -336,34 +336,46 @@ impl<'a> TreeBuilder<'a> {
 
     fn node(&mut self, event: Event<'a>) -> Result<Value, YamlError> {
         match event {
-            Event::Scalar(text, style, anchor, tag) => {
+            Event::Scalar {
+                value: text,
+                style,
+                anchor_id,
+                tag,
+                ..
+            } => {
                 let value = resolve_scalar(&text, style, tag.as_deref());
-                self.remember(anchor, &value);
+                self.remember(anchor_id, &value);
                 Ok(value)
             }
-            Event::Alias(id) => self
+            Event::Alias { anchor_id, .. } => self
                 .anchors
-                .get(&id)
+                .get(&anchor_id)
                 .cloned()
                 .ok_or_else(|| YamlError::Shape("alias to an unknown anchor".into())),
-            Event::SequenceStart(_, anchor, _) => {
+            Event::SequenceStart { anchor_id, .. } => {
                 let mut items = Vec::new();
                 loop {
                     match self.next()? {
-                        Event::SequenceEnd => break,
+                        Event::SequenceEnd { .. } => break,
                         event => items.push(self.node(event)?),
                     }
                 }
                 let value = Value::Sequence(items);
-                self.remember(anchor, &value);
+                self.remember(anchor_id, &value);
                 Ok(value)
             }
-            Event::MappingStart(_, anchor, _) => {
+            Event::MappingStart { anchor_id, .. } => {
                 let mut map = Mapping::new();
                 loop {
                     let key = match self.next()? {
-                        Event::MappingEnd => break,
-                        Event::Scalar(text, style, key_anchor, tag) => {
+                        Event::MappingEnd { .. } => break,
+                        Event::Scalar {
+                            value: text,
+                            style,
+                            anchor_id: key_anchor,
+                            tag,
+                            ..
+                        } => {
                             let value = resolve_scalar(&text, style, tag.as_deref());
                             self.remember(key_anchor, &value);
                             text.into_owned()
@@ -390,7 +402,7 @@ impl<'a> TreeBuilder<'a> {
                     map.insert(key, value);
                 }
                 let value = Value::Mapping(map);
-                self.remember(anchor, &value);
+                self.remember(anchor_id, &value);
                 Ok(value)
             }
             _ => Err(YamlError::Shape("unexpected YAML event".into())),
@@ -402,10 +414,10 @@ impl<'a> TreeBuilder<'a> {
 /// it kept as strings: integers with a leading zero, `_` separators).
 fn resolve_scalar(text: &str, style: ScalarStyle, tag: Option<&Tag>) -> Value {
     let core = tag.and_then(Tag::core_suffix);
-    if core == Some("str") || (tag.is_none() && !matches!(style, ScalarStyle::Plain)) {
+    if core == Some("str") || (tag.is_none() && !matches!(style, ScalarStyle::Plain { .. })) {
         return Value::String(text.to_owned());
     }
-    if tag.is_some() && core.is_none() && !matches!(style, ScalarStyle::Plain) {
+    if tag.is_some() && core.is_none() && !matches!(style, ScalarStyle::Plain { .. }) {
         // A custom tag on a quoted scalar: still a string.
         return Value::String(text.to_owned());
     }
