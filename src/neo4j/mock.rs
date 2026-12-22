@@ -153,6 +153,8 @@ pub struct MockGraphStore {
     pub consult_runs: RwLock<HashMap<Uuid, MockConsultRun>>,
     /// Ids of the reasoning trees `persist_reasoning_tree` wrote.
     pub persisted_trees: RwLock<std::collections::HashSet<Uuid>>,
+    /// `(Note|Decision)-[:PRODUCED_DURING]->(ProtocolRun)`: run → entity → when.
+    pub produced_during: RwLock<HashMap<Uuid, HashMap<Uuid, chrono::DateTime<chrono::Utc>>>>,
     /// Revision state, and when each journal entry was recorded (same order).
     pub epistemic_beliefs: RwLock<(
         crate::epistemic::BeliefNetwork,
@@ -333,6 +335,8 @@ pub struct MockGraphStore {
     /// `(Project)-[:HAS_DECISION]->(Decision)`: decisions recorded with no task but a
     /// project (`create_decision_global` with a project).
     pub project_decisions: RwLock<HashMap<Uuid, Vec<Uuid>>>,
+    /// `(new)-[:SUPERSEDES]->(old)`, one per pair.
+    pub decision_supersedes: RwLock<HashMap<Uuid, std::collections::HashSet<Uuid>>>,
     pub task_dependencies: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub plan_constraints: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub project_plans: RwLock<HashMap<Uuid, Vec<Uuid>>>,
@@ -646,6 +650,7 @@ impl MockGraphStore {
             deduction_producers: RwLock::new(HashMap::new()),
             consult_runs: RwLock::new(HashMap::new()),
             persisted_trees: RwLock::new(std::collections::HashSet::new()),
+            produced_during: RwLock::new(HashMap::new()),
             epistemic_beliefs: RwLock::new(Default::default()),
             discussed_calls: RwLock::new(Vec::new()),
             document_links: RwLock::new(HashMap::new()),
@@ -719,6 +724,7 @@ impl MockGraphStore {
             task_steps: RwLock::new(HashMap::new()),
             task_decisions: RwLock::new(HashMap::new()),
             project_decisions: RwLock::new(HashMap::new()),
+            decision_supersedes: RwLock::new(HashMap::new()),
             task_dependencies: RwLock::new(HashMap::new()),
             plan_constraints: RwLock::new(HashMap::new()),
             project_plans: RwLock::new(HashMap::new()),
@@ -1127,6 +1133,11 @@ impl MockGraphStore {
 // ============================================================================
 // Helper: paginate a Vec
 // ============================================================================
+/// `ORDER BY d.decided_at DESC, d.id DESC`.
+fn latest_first(decisions: &mut [&DecisionNode]) {
+    decisions.sort_by_key(|d| std::cmp::Reverse((d.decided_at, d.id)));
+}
+
 fn paginate<T: Clone>(items: &[T], limit: usize, offset: usize) -> Vec<T> {
     items.iter().skip(offset).take(limit).cloned().collect()
 }
@@ -11101,7 +11112,8 @@ impl DecisionStore for MockGraphStore {
                 None => true,
             })
             .collect();
-        items.sort_by(|a, b| b.decision.decided_at.cmp(&a.decision.decided_at));
+        // ORDER BY d.decided_at DESC, d.id DESC
+        items.sort_by_key(|i| std::cmp::Reverse((i.decision.decided_at, i.decision.id)));
         let total = items.len();
         let page = items.into_iter().skip(offset).take(limit).collect();
         Ok((page, total))
@@ -11187,6 +11199,11 @@ impl DecisionStore for MockGraphStore {
         for ids in pd.values_mut() {
             ids.retain(|id| *id != decision_id);
         }
+        let mut supersedes = self.decision_supersedes.write().await;
+        supersedes.remove(&decision_id);
+        for olds in supersedes.values_mut() {
+            olds.remove(&decision_id);
+        }
         Ok(())
     }
 
@@ -11245,6 +11262,8 @@ impl DecisionStore for MockGraphStore {
                 }
             }
         }
+        // ORDER BY d.decided_at DESC, d.id DESC
+        result.sort_by_key(|(d, t)| (std::cmp::Reverse((d.decided_at, d.id)), *t));
         Ok(result)
     }
 
@@ -11341,11 +11360,17 @@ impl DecisionStore for MockGraphStore {
 
     async fn supersede_decision(&self, new_decision_id: Uuid, old_decision_id: Uuid) -> Result<()> {
         // As in Neo4j (`MATCH (new) MATCH (old) SET old.status`): nothing is
-        // written unless both decisions exist. The SUPERSEDES edge is not kept.
+        // written unless both decisions exist.
         let mut decisions = self.decisions.write().await;
         if decisions.contains_key(&new_decision_id) {
             if let Some(old) = decisions.get_mut(&old_decision_id) {
                 old.status = DecisionStatus::Superseded;
+                self.decision_supersedes
+                    .write()
+                    .await
+                    .entry(new_decision_id)
+                    .or_default()
+                    .insert(old_decision_id);
             }
         }
         Ok(())
@@ -11353,11 +11378,55 @@ impl DecisionStore for MockGraphStore {
 
     async fn get_decision_timeline(
         &self,
-        _task_id: Option<Uuid>,
-        _from: Option<&str>,
-        _to: Option<&str>,
+        task_id: Option<Uuid>,
+        from: Option<&str>,
+        to: Option<&str>,
     ) -> Result<Vec<DecisionTimelineEntry>> {
-        Ok(vec![])
+        let from = from.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let to = to.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let decisions = self.decisions.read().await;
+        let task_decisions = self.task_decisions.read().await;
+        let supersedes = self.decision_supersedes.read().await;
+        let mut kept: Vec<&DecisionNode> = decisions
+            .values()
+            .filter(|d| {
+                task_id.is_none_or(|t| task_decisions.get(&t).is_some_and(|ds| ds.contains(&d.id)))
+                    && from.is_none_or(|f| d.decided_at >= f)
+                    && to.is_none_or(|t| d.decided_at <= t)
+            })
+            .collect();
+        latest_first(&mut kept);
+        let entry = |d: &DecisionNode| {
+            // By depth: what it supersedes, then what those superseded.
+            let mut chain: Vec<Uuid> = Vec::new();
+            let mut level = vec![d.id];
+            while !level.is_empty() {
+                let olds: std::collections::HashSet<Uuid> = level
+                    .iter()
+                    .filter_map(|id| supersedes.get(id))
+                    .flatten()
+                    .copied()
+                    .filter(|old| *old != d.id && !chain.contains(old))
+                    .collect();
+                let mut next: Vec<&DecisionNode> =
+                    olds.iter().filter_map(|id| decisions.get(id)).collect();
+                latest_first(&mut next);
+                level = next.iter().map(|old| old.id).collect();
+                chain.extend(&level);
+            }
+            let mut newer: Vec<&DecisionNode> = supersedes
+                .iter()
+                .filter(|(_, olds)| olds.contains(&d.id))
+                .filter_map(|(new, _)| decisions.get(new))
+                .collect();
+            latest_first(&mut newer);
+            DecisionTimelineEntry {
+                decision: d.clone(),
+                supersedes_chain: chain,
+                superseded_by: newer.first().map(|n| n.id),
+            }
+        };
+        Ok(kept.into_iter().map(entry).collect())
     }
 }
 
@@ -11512,12 +11581,18 @@ impl CommitStore for MockGraphStore {
     }
 
     async fn link_commit_to_task(&self, commit_hash: &str, task_id: Uuid) -> Result<()> {
-        self.task_commits
-            .write()
-            .await
-            .entry(task_id)
-            .or_default()
-            .push(commit_hash.to_string());
+        // As the two `MATCH` and the `MERGE` of Neo4j: an unknown end links nothing, a second
+        // link of the same pair changes nothing.
+        if !self.commits.read().await.contains_key(commit_hash)
+            || !self.tasks.read().await.contains_key(&task_id)
+        {
+            return Ok(());
+        }
+        let mut links = self.task_commits.write().await;
+        let hashes = links.entry(task_id).or_default();
+        if !hashes.iter().any(|h| h == commit_hash) {
+            hashes.push(commit_hash.to_string());
+        }
         Ok(())
     }
 
@@ -11535,10 +11610,13 @@ impl CommitStore for MockGraphStore {
         let tc = self.task_commits.read().await;
         let commits = self.commits.read().await;
         let hashes = tc.get(&task_id).cloned().unwrap_or_default();
-        Ok(hashes
+        let mut of_the_task: Vec<CommitNode> = hashes
             .iter()
             .filter_map(|h| commits.get(h).cloned())
-            .collect())
+            .collect();
+        // ORDER BY c.timestamp DESC, c.hash DESC
+        of_the_task.sort_by(|a, b| (b.timestamp, &b.hash).cmp(&(a.timestamp, &a.hash)));
+        Ok(of_the_task)
     }
 
     async fn get_plan_commits(&self, plan_id: Uuid) -> Result<Vec<CommitNode>> {
@@ -19884,20 +19962,61 @@ impl ProtocolRunStore for MockGraphStore {
     }
     async fn create_produced_during(
         &self,
-        _entity_type: &str,
-        _entity_id: Uuid,
-        _run_id: Uuid,
+        entity_type: &str,
+        entity_id: Uuid,
+        run_id: Uuid,
     ) -> anyhow::Result<bool> {
         // Succeeds, unless the test asked this write to fail (`fail_reads`).
         self.log_read("create_produced_during")?;
+        let known = match entity_type {
+            "note" | "Note" => self.notes.read().await.contains_key(&entity_id),
+            "decision" | "Decision" => self.decisions.read().await.contains_key(&entity_id),
+            other => anyhow::bail!("PRODUCED_DURING only supports Note and Decision, got: {other}"),
+        };
+        if !known || !self.protocol_runs.read().await.contains_key(&run_id) {
+            return Ok(false);
+        }
+        self.produced_during
+            .write()
+            .await
+            .entry(run_id)
+            .or_default()
+            .entry(entity_id)
+            .or_insert_with(chrono::Utc::now);
         Ok(true)
     }
     async fn get_run_outcomes(
         &self,
-        _run_id: Uuid,
+        run_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::protocol::ProducedArtefact>> {
-        // Mock: return empty
-        Ok(Vec::new())
+        let produced = self.produced_during.read().await;
+        let notes = self.notes.read().await;
+        let decisions = self.decisions.read().await;
+        let mut artefacts: Vec<_> = produced
+            .get(&run_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, produced_at)| {
+                let (entity_type, text) = match (notes.get(id), decisions.get(id)) {
+                    (Some(n), _) => ("note", &n.content),
+                    (None, Some(d)) => ("decision", &d.description),
+                    (None, None) => return None,
+                };
+                let end = crate::utils::floor_char_boundary(text, 200);
+                Some(crate::neo4j::protocol::ProducedArtefact {
+                    entity_type: entity_type.to_string(),
+                    entity_id: *id,
+                    produced_at: *produced_at,
+                    summary: if end < text.len() {
+                        format!("{}...", &text[..end])
+                    } else {
+                        text.clone()
+                    },
+                })
+            })
+            .collect();
+        artefacts.sort_by_key(|a| (a.produced_at, a.entity_id));
+        Ok(artefacts)
     }
     async fn find_active_run_for_project(&self, _project_id: Uuid) -> anyhow::Result<Option<Uuid>> {
         // Mock: no active run
@@ -20339,9 +20458,32 @@ impl PlanRunStore for MockGraphStore {
                 ae.id
             );
         }
-        // Like the Cypher `MATCH ... SET`: updating a node that is absent is a no-op.
+        // Like the Cypher `MATCH ... SET`: updating a node that is absent is a no-op, what was
+        // decided at launch stays, and an outcome the caller does not give erases nothing.
         if let Some(slot) = self.agent_executions.write().await.get_mut(&ae.id) {
-            *slot = ae.clone();
+            let (known, ae) = (slot.clone(), ae.clone());
+            *slot = crate::neo4j::agent_execution::AgentExecutionNode {
+                cost_usd: ae.cost_usd,
+                duration_secs: ae.duration_secs,
+                status: ae.status,
+                tools_used: ae.tools_used,
+                files_modified: ae.files_modified,
+                commits: ae.commits,
+                completed_at: ae.completed_at.or(known.completed_at),
+                vector_json: ae.vector_json.or(known.vector_json),
+                report_json: ae.report_json.or(known.report_json),
+                model: ae.model.or(known.model),
+                fallback_reason: ae.fallback_reason.or(known.fallback_reason),
+                tokens_in: ae.tokens_in.or(known.tokens_in),
+                tokens_out: ae.tokens_out.or(known.tokens_out),
+                tokens_cache_read: ae.tokens_cache_read.or(known.tokens_cache_read),
+                tokens_cache_write: ae.tokens_cache_write.or(known.tokens_cache_write),
+                cost_basis: ae.cost_basis.or(known.cost_basis),
+                num_turns: ae.num_turns.or(known.num_turns),
+                verification_json: ae.verification_json.or(known.verification_json),
+                verification_passed: ae.verification_passed.or(known.verification_passed),
+                ..known
+            };
         }
         Ok(())
     }
@@ -20357,7 +20499,7 @@ impl PlanRunStore for MockGraphStore {
             .filter(|ae| ae.run_id == run_id)
             .cloned()
             .collect();
-        v.sort_by_key(|ae| ae.started_at);
+        v.sort_by_key(|ae| (ae.started_at, ae.id));
         Ok(v)
     }
     async fn list_running_agent_executions(
@@ -20371,7 +20513,7 @@ impl PlanRunStore for MockGraphStore {
             .filter(|ae| ae.status == crate::neo4j::agent_execution::AgentExecutionStatus::Running)
             .cloned()
             .collect();
-        v.sort_by_key(|ae| ae.started_at);
+        v.sort_by_key(|ae| (ae.started_at, ae.id));
         Ok(v)
     }
     async fn record_agent_execution_verification(

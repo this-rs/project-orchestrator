@@ -317,7 +317,10 @@ pub fn generate_from_notes(notes: &[Note]) -> Vec<EpisodeData> {
 
             // Use note content truncated as the gate failure/success message
             let message = if note.content.len() > 200 {
-                format!("{}...", &note.content[..197])
+                format!(
+                    "{}...",
+                    &note.content[..crate::utils::floor_char_boundary(&note.content, 197)]
+                )
             } else {
                 note.content.clone()
             };
@@ -449,6 +452,16 @@ mod tests {
             session: None,
             embedding: None,
         }
+    }
+
+    #[test]
+    fn the_message_of_a_note_is_cut_between_two_characters() {
+        let note = Note::new(None, NoteType::Gotcha, "é".repeat(150), "test".to_string());
+        let episodes = generate_from_notes(&[note]);
+        assert_eq!(
+            episodes[0].gate_results[0].failure_message,
+            Some(format!("{}...", "é".repeat(98)))
+        );
     }
 
     #[test]

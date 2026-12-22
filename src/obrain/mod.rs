@@ -9,38 +9,33 @@
 //! and which FAILS THE BUILD if a hand-written `impl` leaves out a method of
 //! its trait (an omitted method would silently inherit the contract's default).
 //!
-//! Ported so far: [`ProjectStore`](crate::neo4j::traits::ProjectStore)
-//! (`project.rs`), the core of [`PlanStore`](crate::neo4j::traits::PlanStore)
-//! (`plan.rs`: no tasks, steps or day plan yet; its constraints and its links
-//! to projects are written in `constraint.rs`),
-//! (`project.rs`), [`PlanStore`](crate::neo4j::traits::PlanStore) (`plan.rs`;
-//! tasks, dependencies, waves and day plan in `task.rs`, steps in `step.rs`;
-//! no constraints yet),
-//! [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
-//! [`ReleaseStore`](crate::neo4j::traits::ReleaseStore) (`release.rs`, all 41
-//! methods; what releases and milestones link to tasks, plans and commits, and the
-//! filtered lists of plans and tasks, are in `liens.rs`),
-//! [`ProtocolStore`](crate::neo4j::traits::ProtocolStore) (`protocol.rs`, all 11
-//! methods) and [`ProtocolRunStore`](crate::neo4j::traits::ProtocolRunStore)
-//! (`protocolrun.rs`, 16 of its 18; the two that name notes and decisions are
-//! refused by name),
-//! [`WorkspaceStore`](crate::neo4j::traits::WorkspaceStore)
-//! (`workspace.rs`, 44 of its 45 methods; the coupling matrix is refused by name), the note
-//! node of [`NoteStore`](crate::neo4j::traits::NoteStore) (`note.rs`; what is not
-//! ported is refused by name there) with its epistemic layer (`epistemique.rs`: sources,
-//! observations, deductions, their revision, the consultations and the reasoning trees),
-//! and the node part of
-//! [`FederationStore`](crate::neo4j::traits::FederationStore)
-//! (`federation.rs`: the five relation writes and the two backfills are refused by name),
-//! and the decision node of [`DecisionStore`](crate::neo4j::traits::DecisionStore)
-//! (`decision.rs`: the node, its direct project and its supersession are ported;
-//! the task-bound creation, the AFFECTS edges and the embeddings are refused by name).
-//! (`federation.rs`: the five relation writes and the two backfills are refused by name),
-//! [`SkillStore`](crate::neo4j::traits::SkillStore) (`skill.rs`: skills, their note
-//! members, activation and the published-skill registry; `create_used_skill_relation` is
-//! refused by name, and some calls that reach a Decision are refused in context) and
-//! [`SharingStore`](crate::neo4j::traits::SharingStore) (`sharing.rs`: policy, note
-//! consent, events, tombstones; the decision consent is refused by name).
+//! Ported so far; each file says what it still refuses, and why:
+//! - [`ProjectStore`](crate::neo4j::traits::ProjectStore) (`project.rs`) and
+//!   [`WorkspaceStore`](crate::neo4j::traits::WorkspaceStore) (`workspace.rs`);
+//! - [`PlanStore`](crate::neo4j::traits::PlanStore) (`plan.rs`; constraints and links to
+//!   projects in `constraint.rs`, tasks, dependencies, waves and day plan in `task.rs`, steps
+//!   in `step.rs`) and [`ReleaseStore`](crate::neo4j::traits::ReleaseStore) (`release.rs`;
+//!   what releases and milestones link to, and the lists over several plans, in `liens.rs`);
+//! - what the work on a task leaves: [`DecisionStore`](crate::neo4j::traits::DecisionStore)
+//!   (`decision.rs`), [`CommitStore`](crate::neo4j::traits::CommitStore) (`commit.rs`),
+//!   [`PlanRunStore`](crate::neo4j::traits::PlanRunStore) (`planrun.rs`: runs, executions of
+//!   agents, plan triggers, ingress);
+//! - [`ProtocolStore`](crate::neo4j::traits::ProtocolStore) (`protocol.rs`) and
+//!   [`ProtocolRunStore`](crate::neo4j::traits::ProtocolRunStore) (`protocolrun.rs`);
+//! - [`NoteStore`](crate::neo4j::traits::NoteStore) (`note.rs`) with its epistemic layer
+//!   (`epistemique.rs`: sources, observations, deductions, their revision, the consultations
+//!   and the reasoning trees);
+//! - [`SkillStore`](crate::neo4j::traits::SkillStore) (`skill.rs`),
+//!   [`PersonaStore`](crate::neo4j::traits::PersonaStore) (`persona.rs`) and
+//!   [`SharingStore`](crate::neo4j::traits::SharingStore) (`sharing.rs`);
+//! - [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
+//!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`), and in part
+//!   [`ChatStore`](crate::neo4j::traits::ChatStore) (`chat.rs`),
+//!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`),
+//!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`) and
+//!   [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs`);
+//! - of [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs`), almost nothing: the code
+//!   graph is not ported.
 //!
 //! # How obrain is used
 //!
@@ -343,15 +338,13 @@ pub fn refusees_plan() -> &'static [&'static str] {
     })
 }
 
-/// The methods of `ProtocolRunStore` refused by name (the runs' links to notes,
-/// decisions and reasoning trees).
+/// The methods of `ProtocolRunStore` refused on every call: none (`protocolrun.rs`).
 pub fn refusees_protocolrun() -> &'static [&'static str] {
     protocolrun::REFUSEES
 }
 
 /// The methods of `PlanRunStore` refused on every call, as
-/// `PlanRunStore::<method>` (`planrun.rs`): the agent executions (they need a
-/// `Task`) and the statistics of the code graph.
+/// `PlanRunStore::<method>` (`planrun.rs`): the statistics of the code graph.
 pub fn refusees_planrun() -> &'static [&'static str] {
     planrun::REFUSEES
 }
@@ -398,30 +391,39 @@ pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[
     "WorkspaceStore::compute_coupling_matrix",
 ];
 
+/// Every method written by hand that refuses on every call: the list of each domain, and
+/// [`REFUS_ECRITS_A_LA_MAIN`].
+pub fn refusees_ecrites() -> impl Iterator<Item = &'static str> {
+    [
+        REFUS_ECRITS_A_LA_MAIN,
+        refusees_note(),
+        refusees_commit(),
+        refusees_release(),
+        refusees_chat(),
+        refusees_decision(),
+        refusees_skill(),
+        refusees_sharing(),
+        refusees_plan(),
+        refusees_protocolrun(),
+        refusees_planrun(),
+        refusees_persona(),
+        refusees_featuregraph(),
+        refusees_code(),
+        refusees_analytics(),
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+}
+
 /// The methods that really serve something: the ported methods of the domains,
 /// without the hand-written refusals and without `GraphStore`'s own manifest.
 pub fn methodes_qui_servent() -> Vec<&'static str> {
+    let refusees: std::collections::HashSet<&str> = refusees_ecrites().collect();
     PORTEES
         .iter()
         .copied()
-        .filter(|m| {
-            !REFUS_ECRITS_A_LA_MAIN.contains(m)
-                && !release::REFUSEES.contains(m)
-                && !note::REFUSEES.contains(m)
-                && !commit::REFUSEES.contains(m)
-                && !chat::REFUSEES.contains(m)
-                && !decision::REFUSEES.contains(m)
-                && !plan::REFUSEES.contains(m)
-                && !protocolrun::REFUSEES.contains(m)
-                && !planrun::REFUSEES.contains(m)
-                && !persona::REFUSEES.contains(m)
-                && !featuregraph::REFUSEES.contains(m)
-                && !skill::REFUSEES.contains(m)
-                && !sharing::REFUSEES.contains(m)
-                && !code::REFUSEES.contains(m)
-                && !analytics::REFUSEES.contains(m)
-                && !m.starts_with("GraphStore::")
-        })
+        .filter(|m| !refusees.contains(m) && !m.starts_with("GraphStore::"))
         .collect()
 }
 
@@ -567,9 +569,10 @@ pub struct RapportOuverture {
     /// deleted, whatever they held (`project.rs`, "Atomicity").
     pub brouillons_supprimes: usize,
     /// Deletions that had started and not finished (a `Workspace`, an `Environment`,
-    /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release` or a milestone
-    /// carrying the `_suppression` marker, `workspace.rs`, `release.rs`, `persona.rs`,
-    /// `featuregraph.rs`, `liens.rs`): finished at open, the node and what it held.
+    /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release`, a milestone or a
+    /// `ProtocolRun` carrying the `_suppression` marker, `workspace.rs`, `release.rs`,
+    /// `persona.rs`, `featuregraph.rs`, `liens.rs`, `protocolrun.rs`): finished at open, the
+    /// node and what it held.
     pub suppressions_achevees: usize,
     /// Projects whose path trio (`root_path`, `declared_path`,
     /// `canonical_path`) was torn by an interrupted update: recomputed from
@@ -1131,8 +1134,8 @@ impl ObrainGraphStore {
         let runs = protocolrun::IndexRuns::reconstruire(&db, &protocoles, &mut rapport);
 
         let contraintes = constraint::IndexContraintes::reconstruire(&db, &plans, &mut rapport);
-        let taches =
-            task::IndexTaches::reconstruire(&db, &plans, &mut rapport).with_context(contexte)?;
+        let taches = task::IndexTaches::reconstruire(&db, &projets, &plans, &mut rapport)
+            .with_context(contexte)?;
         let auth = auth::IndexAuth::reconstruire(&db, &mut rapport);
         let (releases, rapport_releases) =
             release::IndexReleases::reconstruire(&db).with_context(contexte)?;
@@ -1146,8 +1149,9 @@ impl ObrainGraphStore {
         let notes =
             note::IndexNotes::reconstruire(&db, &projets, &mut rapport).with_context(contexte)?;
         let chat = chat::IndexChat::reconstruire(&db, &mut rapport).with_context(contexte)?;
-        let decisions = decision::IndexDecisions::reconstruire(&db, &projets, &mut rapport)
-            .with_context(contexte)?;
+        let decisions =
+            decision::IndexDecisions::reconstruire(&db, &projets, &taches, &mut rapport)
+                .with_context(contexte)?;
         // After the notes: a skill's memberships resolve against the note index.
         let skills =
             skill::IndexSkills::reconstruire(&db, &notes, &mut rapport).with_context(contexte)?;

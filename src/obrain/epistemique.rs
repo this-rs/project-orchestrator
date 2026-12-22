@@ -2097,15 +2097,24 @@ fn rattachee_a_un_exclu(
             .filter(|n| porte(db, *n, &[label]))
             .collect())
     };
-    let mut projets = sources(decision, APPARTIENT, "Project")?;
+    // Each node that names a project, with the property that does: a plan written here says its
+    // project in `project_id`, one of a migrated base by the edge.
+    let nomme = |projet: NodeId| (projet, "id");
+    let mut nommants: Vec<(NodeId, &str)> = sources(decision, APPARTIENT, "Project")?
+        .into_iter()
+        .map(nomme)
+        .collect();
     for tache in sources(decision, ECLAIRE, "Task")? {
         for plan in sources(tache, A_TACHE, "Plan")? {
-            projets.extend(sources(plan, A_LE_PLAN, "Project")?);
+            if propriete(db, plan, "project_id")?.is_some_and(|v| v.as_str() != Some("")) {
+                nommants.push((plan, "project_id"));
+            }
+            nommants.extend(sources(plan, A_LE_PLAN, "Project")?.into_iter().map(nomme));
         }
     }
     let mut sans_id = None;
-    for projet in projets {
-        let brut = propriete(db, projet, "id")?;
+    for (noeud, cle) in nommants {
+        let brut = propriete(db, noeud, cle)?;
         match brut
             .as_ref()
             .and_then(Value::as_str)
@@ -2113,13 +2122,13 @@ fn rattachee_a_un_exclu(
         {
             Some(Ok(u)) if exclus.contains(&u) => return Ok(true),
             Some(Ok(_)) => {}
-            _ => sans_id = Some(projet),
+            _ => sans_id = Some((noeud, cle)),
         }
     }
-    if let Some(projet) = sans_id {
+    if let Some((noeud, cle)) = sans_id {
         bail!(
-            "décision {id} : elle est rattachée au projet du nœud {projet:?}, dont l'id est \
-             illisible ; le consentement ne peut pas être vérifié"
+            "décision {id} : elle est rattachée au projet que nomme le nœud {noeud:?} (`{cle}`), \
+             dont l'id est illisible ; le consentement ne peut pas être vérifié"
         );
     }
     Ok(false)

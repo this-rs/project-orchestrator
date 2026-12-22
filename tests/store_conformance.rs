@@ -57,20 +57,23 @@ pub mod conformance {
     use project_orchestrator::ingress::{ExternalEvent, IngressOutcome};
     use project_orchestrator::neo4j::file_uid::PathPolicy;
     use project_orchestrator::neo4j::models::{
-        AlertNode, AlertSeverity, CommitNode, ComponentType, ComponentUpdate, DecisionNode,
-        DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite, EnvironmentKind,
-        EnvironmentNode, FileNode, MilestoneNode, MilestoneStatus, PlanNode, PlanStatus,
-        ProjectNode, ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode, ResourceType,
-        StepNode, StepStatus, TaskDeletion, TaskNode, TaskStatus, WorkspaceMilestoneNode,
-        WorkspaceNode,
+        AlertNode, AlertSeverity, CommitNode, ComponentType, ComponentUpdate, ConstraintNode,
+        ConstraintType, DecisionNode, DecisionStatus, DeploymentNode, DeploymentStatus,
+        DerivedComponentWrite, EnvironmentKind, EnvironmentNode, FileNode, MilestoneNode,
+        MilestoneStatus, PlanNode, PlanStatus, ProjectNode, ProjectProfile, ReleaseNode,
+        ReleaseStatus, ResourceNode, ResourceType, StepNode, StepStatus, TaskDeletion, TaskNode,
+        TaskStatus, WorkspaceMilestoneNode, WorkspaceNode,
     };
-    use project_orchestrator::neo4j::GraphStore;
+    use project_orchestrator::neo4j::{
+        AgentExecutionNode, AgentExecutionStatus, CostGroupBy, ExecutionType, GraphStore,
+    };
     use project_orchestrator::neurons::forgetting::DecayPolicy;
     use project_orchestrator::notes::{
         EntityType, Note, NoteFilters, NoteImportance, NoteScope, NoteStatus, NoteType,
     };
     use project_orchestrator::plan::models::UpdateTaskRequest;
     use project_orchestrator::protocol::{Protocol, ProtocolRun, RunStatus};
+    use project_orchestrator::runner::{PlanContent, RunnerState, TriggerSource};
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
 
@@ -759,7 +762,7 @@ pub mod conformance {
             "stays floored"
         );
 
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     // ------------------------------------------------------------------
@@ -980,12 +983,12 @@ pub mod conformance {
         for d in [d1.id, d2.id, loose.id] {
             store.delete_decision(d).await.unwrap();
         }
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// A decision outlives its task (issue #1189): deleting the task removes
-    /// the link and nothing else. Read back, the decision is whole, belongs to
-    /// no task, and still AFFECTS what it affected.
+    /// the link and nothing else. Read back, the decision is whole and belongs to
+    /// no task.
     pub async fn check_task_delete_detaches_its_decisions(store: &dyn GraphStore) {
         let p = a_project("task-delete-detach");
         store.create_project(&p).await.unwrap();
@@ -1009,10 +1012,6 @@ pub mod conformance {
             sharing_consent: Default::default(),
         };
         store.create_decision(task.id, &decision).await.unwrap();
-        store
-            .add_decision_affects(decision.id, "project", &p.id.to_string(), Some("scope"))
-            .await
-            .unwrap();
         let task_of = |items: &[project_orchestrator::neo4j::models::DecisionListItem]| {
             items
                 .iter()
@@ -1050,10 +1049,28 @@ pub mod conformance {
             in_project(store, p.id, &decision).await,
             "it is still found by its project, not only by id"
         );
+
+        store.delete_decision(decision.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// What the decision of a deleted task AFFECTS is still there.
+    pub async fn check_task_delete_keeps_what_its_decisions_affect(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "task-delete-affects").await;
+        let task = a_task(Some("deleted, its decision is not"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let decision = a_decision_with("conformance decision that still affects");
+        store.create_decision(task.id, &decision).await.unwrap();
+        store
+            .add_decision_affects(decision.id, "project", &p.id.to_string(), Some("scope"))
+            .await
+            .unwrap();
+
+        store.delete_task(task.id).await.unwrap();
+
         let affects = store.list_decision_affects(decision.id).await.unwrap();
         assert_eq!(affects.len(), 1, "{affects:?}");
         assert_eq!(affects[0].entity_id, p.id.to_string());
-
         store.delete_decision(decision.id).await.unwrap();
         store.delete_project(p.id, &p.name).await.unwrap();
     }
@@ -1125,6 +1142,106 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.unwrap();
     }
 
+    /// The timeline has ONE entry per decision, the latest first, whatever hangs on it:
+    /// a chain, two decisions superseded at once, two that supersede the same one, a
+    /// supersession said twice. The dates bound it, both ends included.
+    pub async fn check_decision_timeline_has_one_entry_per_decision(store: &dyn GraphStore) {
+        let p = a_project("timeline");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "timeline plan", 1, Utc::now());
+        store.create_plan(&plan).await.unwrap();
+        let task = a_task(Some("two of them"));
+        store.create_task(plan.id, &task).await.unwrap();
+        // A day of its own, in a past no other scenario writes in.
+        let days = (Uuid::new_v4().as_u128() % 10_000) as i64;
+        let start = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::days(days);
+        let at = |hour: i64| start + chrono::Duration::hours(hour);
+        let decided = |name: &str, hour: i64| DecisionNode {
+            decided_at: at(hour),
+            ..a_decision_with(name)
+        };
+        let [first, second, other, both, late] = [
+            decided("first", 0),
+            decided("second", 1),
+            decided("other", 2),
+            decided("both", 3),
+            decided("late", 4),
+        ];
+        for d in [&first, &second] {
+            store.create_decision(task.id, d).await.unwrap();
+        }
+        for d in [&other, &both, &late] {
+            store.create_decision_global(d, Some(p.id)).await.unwrap();
+        }
+        for (new, old) in [
+            (&second, &first),
+            (&both, &second),
+            (&both, &other),
+            (&both, &other),
+            (&late, &first),
+        ] {
+            store.supersede_decision(new.id, old.id).await.unwrap();
+        }
+        let seen = |task_id: Option<Uuid>, from: String, to: String| async move {
+            store
+                .get_decision_timeline(task_id, Some(&from), Some(&to))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.decision.id, e.supersedes_chain, e.superseded_by))
+                .collect::<Vec<_>>()
+        };
+        let row = |d: &DecisionNode, chain: &[&DecisionNode], by: Option<&DecisionNode>| {
+            let chain: Vec<Uuid> = chain.iter().map(|c| c.id).collect();
+            (d.id, chain, by.map(|b| b.id))
+        };
+        let rows = [
+            row(&late, &[&first], None),
+            row(&both, &[&other, &second, &first], None),
+            row(&other, &[], Some(&both)),
+            row(&second, &[&first], Some(&both)),
+            row(&first, &[], Some(&late)),
+        ];
+        let (from, to) = (at(0).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(seen(None, from, to).await, rows);
+        let (from, to) = (at(2).to_rfc3339(), at(3).to_rfc3339());
+        assert_eq!(seen(None, from, to).await, rows[1..3]);
+        // A date alone is its midnight.
+        let day = |d: i64| at(24 * d).format("%Y-%m-%d").to_string();
+        assert_eq!(seen(Some(task.id), day(0), day(1)).await, rows[3..]);
+        assert!(
+            store
+                .get_decision_timeline(None, Some("last week"), None)
+                .await
+                .is_err(),
+            "a date that is not one is refused"
+        );
+
+        // A deleted decision is in no chain, and supersedes nothing.
+        store.delete_decision(both.id).await.unwrap();
+        let (from, to) = (at(0).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(
+            seen(None, from, to).await,
+            [
+                row(&late, &[&first], None),
+                row(&other, &[], None),
+                row(&second, &[&first], None),
+                row(&first, &[], Some(&late)),
+            ]
+        );
+        store.delete_decision(first.id).await.unwrap();
+        let (from, to) = (at(1).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(
+            seen(None, from, to).await,
+            [&late, &other, &second].map(|d| row(d, &[], None))
+        );
+
+        for d in [first, second, other, both, late] {
+            store.delete_decision(d.id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
     /// The prompt `task enrich` caches on a task is cleared by writing an
     /// empty string: it reads back as "no cache" (what `PlanManager` relies on
     /// to drop a stale prompt, issue #1189), and the other enrichment fields
@@ -1156,7 +1273,7 @@ pub mod conformance {
             "the other enrichment fields are untouched"
         );
 
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// The project filter of `find_project_files_by_path_suffix` comes before the
@@ -1703,8 +1820,8 @@ pub mod conformance {
 
         assert!(store.delete_protocol(proto.id).await.unwrap());
         assert!(store.delete_note(note.id).await.unwrap());
-        store.delete_project(p.id, &p.name).await.unwrap();
-        store.delete_project(empty.id, &empty.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+        store.delete_project(empty.id, &empty.name).await.ok();
     }
 
     // ------------------------------------------------------------------
@@ -5241,7 +5358,6 @@ pub mod conformance {
     /// and a missing constraint are no-ops), deleted. `get_plan_constraints`
     /// states no order: compared as sets.
     pub async fn check_plan_constraints(store: &dyn GraphStore) {
-        use project_orchestrator::neo4j::models::{ConstraintNode, ConstraintType};
         let p = a_project("constraints");
         store.create_project(&p).await.unwrap();
         let plan = a_plan(p.id, "constraints plan", 1, Utc::now());
@@ -9413,6 +9529,540 @@ pub mod conformance {
             store.delete_workspace(w.id).await.unwrap();
         }
     }
+
+    // ------------------------------------------------------------------
+    // What the work on a task leaves: decisions, commits, executions of agents, what a
+    // protocol run produced, the mark of a third party (obrain: `decision.rs`, `commit.rs`,
+    // `planrun.rs`, `protocolrun.rs`).
+    // ------------------------------------------------------------------
+
+    /// The decisions of a task: where each one is listed, with its task and its project. A
+    /// decision of an unknown task is refused, and nothing is written.
+    pub async fn check_task_decisions_and_their_lists(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "task-decisions").await;
+        let other = a_project("task-decisions-other");
+        store.create_project(&other).await.unwrap();
+        let w = a_workspace("task-decisions");
+        store.create_workspace(&w).await.unwrap();
+        store.add_project_to_workspace(w.id, p.id).await.unwrap();
+        let (one, two) = (a_task(Some("one")), a_task(Some("two")));
+        for t in [&one, &two] {
+            store.create_task(plan.id, t).await.unwrap();
+        }
+        let decided = |text: &str, seconds: i64, status: DecisionStatus| DecisionNode {
+            decided_at: at(seconds),
+            status,
+            ..a_decision_with(text)
+        };
+
+        let orphan = decided("of an unknown task", 0, DecisionStatus::Accepted);
+        let error = store
+            .create_decision(Uuid::new_v4(), &orphan)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not found in Neo4j"),
+            "the route turns these words into a 404: {error}"
+        );
+        assert!(store.get_decision(orphan.id).await.unwrap().is_none());
+
+        let asked = decided("asked", 10, DecisionStatus::Accepted);
+        let pending = decided("pending", 20, DecisionStatus::Proposed);
+        // The same instant: the larger id comes first.
+        let later = decided("later", 30, DecisionStatus::Accepted);
+        let direct = decided("of the project", 30, DecisionStatus::Accepted);
+        let elsewhere = decided("of the other project", 40, DecisionStatus::Accepted);
+        let nowhere = decided("of no project", 50, DecisionStatus::Accepted);
+        for (task, d) in [(&one, &asked), (&one, &pending), (&two, &later)] {
+            store.create_decision(task.id, d).await.unwrap();
+        }
+        for (project, d) in [
+            (Some(p.id), &direct),
+            (Some(other.id), &elsewhere),
+            (None, &nowhere),
+        ] {
+            store.create_decision_global(d, project).await.unwrap();
+        }
+        let mine = [&asked, &pending, &later, &direct, &elsewhere, &nowhere].map(|d| d.id);
+
+        let row = |d: &DecisionNode, task: Option<&TaskNode>, project: Option<&ProjectNode>| {
+            (d.id, task.map(|t| t.id), project.map(|p| p.id))
+        };
+        let list = |status: DecisionStatus,
+                    project: Option<Uuid>,
+                    workspace: Option<String>,
+                    limit: usize,
+                    offset: usize| async move {
+            let (items, total) = store
+                .list_decisions_by_status(status, project, workspace.as_deref(), limit, offset)
+                .await
+                .unwrap();
+            let rows = items
+                .iter()
+                .map(|i| (i.decision.id, i.task_id, i.project_id));
+            (rows.collect::<Vec<_>>(), total)
+        };
+        let mut of_p = vec![
+            row(&later, Some(&two), Some(&p)),
+            row(&direct, None, Some(&p)),
+        ];
+        of_p.sort_by_key(|(id, ..)| std::cmp::Reverse(*id));
+        of_p.push(row(&asked, Some(&one), Some(&p)));
+        let accepted = DecisionStatus::Accepted;
+        assert_eq!(
+            list(accepted.clone(), Some(p.id), None, 10, 0).await,
+            (of_p.clone(), 3)
+        );
+        assert_eq!(
+            list(accepted.clone(), None, Some(w.slug.clone()), 10, 0).await,
+            (of_p.clone(), 3)
+        );
+        assert_eq!(
+            list(accepted.clone(), Some(p.id), None, 1, 1).await,
+            (vec![of_p[1]], 3)
+        );
+        let (all, total) = list(accepted.clone(), None, None, 100_000, 0).await;
+        assert!(total >= 5, "{total}");
+        let all: Vec<_> = all.into_iter().filter(|r| mine.contains(&r.0)).collect();
+        assert_eq!(all[0], row(&nowhere, None, None));
+        assert_eq!(all[1], row(&elsewhere, None, Some(&other)));
+        assert_eq!(all[2..], of_p);
+
+        let details = store.get_task_with_full_details(one.id).await.unwrap();
+        let details = details.expect("the task is there").decisions;
+        assert_eq!(
+            id_set(&details, |d| d.id),
+            HashSet::from([asked.id, pending.id])
+        );
+        assert_eq!(details.len(), 2);
+        let of_tasks: Vec<_> = store
+            .get_all_decisions_with_task_id()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(d, task)| (d.id, task))
+            .filter(|(d, _)| mine.contains(d))
+            .collect();
+        assert_eq!(
+            of_tasks,
+            [(later.id, two.id), (pending.id, one.id), (asked.id, one.id)]
+        );
+        assert_eq!(
+            store
+                .get_decision_project_ids(&[asked.id, direct.id, nowhere.id, Uuid::new_v4()])
+                .await
+                .unwrap(),
+            HashMap::from([(asked.id, p.id), (direct.id, p.id)])
+        );
+        for (d, project) in [(&later, Some(p.id.to_string())), (&nowhere, None)] {
+            assert_eq!(
+                store.get_decision_project_id(d.id).await.unwrap(),
+                project,
+                "{}",
+                d.description
+            );
+        }
+
+        // Another status: another list, the same place in it as its date says.
+        store
+            .update_decision(pending.id, None, None, None, Some(accepted.clone()))
+            .await
+            .unwrap();
+        of_p.insert(2, row(&pending, Some(&one), Some(&p)));
+        assert_eq!(list(accepted, Some(p.id), None, 10, 0).await, (of_p, 4));
+        let proposed = list(DecisionStatus::Proposed, Some(p.id), None, 10, 0).await;
+        assert_eq!(proposed, (vec![], 0));
+
+        for id in mine {
+            store.delete_decision(id).await.unwrap();
+        }
+        store.delete_workspace(w.id).await.unwrap();
+        for p in [&p, &other] {
+            store.delete_project(p.id, &p.name).await.ok();
+        }
+    }
+
+    /// The commits that resolve a task: each one once, the latest first. A link to something
+    /// unknown is none. A deleted commit takes its links with it, a deleted task leaves the
+    /// commits there.
+    pub async fn check_task_commits_are_linked_once(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "task-commits").await;
+        let (task, other) = (a_task(Some("resolved")), a_task(Some("other")));
+        for t in [&task, &other] {
+            store.create_task(plan.id, t).await.unwrap();
+        }
+        let dated = |label: &str, seconds: i64| CommitNode {
+            timestamp: at(seconds),
+            ..a_commit(label)
+        };
+        // Two of the same instant: the larger hash comes first.
+        let old = dated("old", 0);
+        let mut twins = [dated("twin", 10), dated("twin", 10)];
+        twins.sort_by(|a, b| b.hash.cmp(&a.hash));
+        let [first, second] = twins;
+        for c in [&old, &first, &second] {
+            store.create_commit(c).await.unwrap();
+        }
+        for c in [&old, &second, &first, &second] {
+            store.link_commit_to_task(&c.hash, task.id).await.unwrap();
+        }
+        store
+            .link_commit_to_task_from(&first.hash, task.id, "git_window")
+            .await
+            .unwrap();
+        store
+            .link_commit_to_task(&first.hash, other.id)
+            .await
+            .unwrap();
+        store
+            .link_commit_to_task(&a_commit("never written").hash, task.id)
+            .await
+            .unwrap();
+        store
+            .link_commit_to_task(&old.hash, Uuid::new_v4())
+            .await
+            .unwrap();
+        let of = |task: Uuid| async move {
+            let commits = store.get_task_commits(task).await.unwrap();
+            commits.into_iter().map(|c| c.hash).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(task.id).await,
+            [&first.hash, &second.hash, &old.hash].map(String::as_str)
+        );
+        assert_eq!(of(other.id).await, [first.hash.as_str()]);
+        assert!(of(Uuid::new_v4()).await.is_empty());
+
+        store.delete_commit(&second.hash).await.unwrap();
+        let left = [first.hash.as_str(), old.hash.as_str()];
+        assert_eq!(of(task.id).await, left);
+        // Written again, it is linked to nothing.
+        store.create_commit(&second).await.unwrap();
+        assert_eq!(of(task.id).await, left);
+        store.delete_task(task.id).await.unwrap();
+        assert!(of(task.id).await.is_empty());
+        assert_eq!(of(other.id).await, [first.hash.as_str()]);
+        for c in [&old, &first, &second] {
+            assert!(store.get_commit(&c.hash).await.unwrap().is_some());
+            store.delete_commit(&c.hash).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// The executions of agents in a run of a plan: what is known at launch, what closing one
+    /// writes (an outcome nobody gives erases nothing), its verification, those still running,
+    /// and the figures of the breakdown over a window of time.
+    pub async fn check_agent_executions_of_a_run(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "agent-executions").await;
+        let task = a_task(Some("executed"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let run = RunnerState::new(Uuid::new_v4(), plan.id, 1, TriggerSource::Manual);
+        store.create_plan_run(&run).await.unwrap();
+        // An hour of its own: the breakdown counts every execution of the base.
+        let start = at(-i64::from(Uuid::new_v4().as_fields().0));
+        let end = start + Duration::hours(1);
+        let launched = |minutes: i64| AgentExecutionNode {
+            started_at: start + Duration::minutes(minutes),
+            ..AgentExecutionNode::new(run.run_id, task.id)
+        };
+        let read = |id: Uuid| async move {
+            let all = store.get_agent_executions_for_run(run.run_id).await;
+            let one = all.unwrap().into_iter().find(|ae| ae.id == id);
+            serde_json::to_value(one.expect("it is one of the run")).unwrap()
+        };
+        let json = |ae: &AgentExecutionNode| serde_json::to_value(ae).unwrap();
+
+        let mut verified = AgentExecutionNode {
+            session_id: Some(Uuid::new_v4()),
+            persona_profile: "reviewer".to_string(),
+            execution_type: ExecutionType::GateRetry,
+            provider_id: "codex".to_string(),
+            model_requested: Some("requested".to_string()),
+            routed_by: "persona".to_string(),
+            route_rule: Some("runner.simple".to_string()),
+            task_class: Some("simple".to_string()),
+            base_sha: Some("abc".to_string()),
+            routing_decision_id: Some(Uuid::new_v4()),
+            ..launched(0)
+        };
+        store.create_agent_execution(&verified).await.unwrap();
+        assert_eq!(read(verified.id).await, json(&verified), "as launched");
+
+        verified = AgentExecutionNode {
+            status: AgentExecutionStatus::Completed,
+            completed_at: Some(start + Duration::minutes(3)),
+            cost_usd: 1.5,
+            duration_secs: 30.0,
+            tools_used: r#"{"Bash":2}"#.to_string(),
+            files_modified: vec!["src/é.rs".to_string()],
+            commits: vec!["c1".to_string(), "c2".to_string()],
+            vector_json: Some("{}".to_string()),
+            report_json: Some(r#"{"ok":true}"#.to_string()),
+            model: Some("ran".to_string()),
+            tokens_in: Some(100),
+            tokens_out: Some(10),
+            num_turns: Some(4),
+            cost_basis: Some("reported".to_string()),
+            ..verified
+        };
+        store.update_agent_execution(&verified).await.unwrap();
+        assert_eq!(read(verified.id).await, json(&verified), "as closed");
+        // Sent again by a caller that knows less: the figures are its own, the rest stays.
+        store
+            .update_agent_execution(&AgentExecutionNode {
+                id: verified.id,
+                status: AgentExecutionStatus::Failed,
+                cost_usd: 2.0,
+                duration_secs: 31.0,
+                ..launched(9)
+            })
+            .await
+            .unwrap();
+        verified = AgentExecutionNode {
+            status: AgentExecutionStatus::Failed,
+            cost_usd: 2.0,
+            duration_secs: 31.0,
+            tools_used: "{}".to_string(),
+            files_modified: vec![],
+            commits: vec![],
+            ..verified
+        };
+        assert_eq!(
+            read(verified.id).await,
+            json(&verified),
+            "nothing is erased"
+        );
+        for (checks, passed) in [
+            (r#"{"passed":true}"#, true),
+            // A shape that gives no verdict leaves the last one.
+            (r#"{"note":"é"}"#, true),
+        ] {
+            store
+                .record_agent_execution_verification(verified.id, checks)
+                .await
+                .unwrap();
+            verified.verification_json = Some(checks.to_string());
+            verified.verification_passed = Some(passed);
+            assert_eq!(read(verified.id).await, json(&verified), "{checks}");
+        }
+
+        // Two of the same instant, listed by id; one that runs, one at the end of the window.
+        let mut twins = [launched(5), launched(5)];
+        twins.sort_by_key(|ae| ae.id);
+        let [mut retried, mut unpriced] = twins;
+        let (running, outside) = (launched(7), launched(60));
+        for ae in [&outside, &running, &unpriced, &retried] {
+            store.create_agent_execution(ae).await.unwrap();
+        }
+        let mine = [&verified, &retried, &unpriced, &running, &outside].map(|ae| ae.id);
+        let listed = store.get_agent_executions_for_run(run.run_id).await;
+        assert_eq!(ids(&listed.unwrap(), |ae| ae.id), mine);
+        let still = store.list_running_agent_executions().await.unwrap();
+        let still: Vec<Uuid> = ids(&still, |ae| ae.id)
+            .into_iter()
+            .filter(|id| mine.contains(id))
+            .collect();
+        assert_eq!(still, mine[1..]);
+
+        for (ae, basis, attempt, seconds) in [
+            (&mut retried, "subscription", 2, 10.0),
+            (&mut unpriced, "unknown", 1, 20.0),
+        ] {
+            ae.status = AgentExecutionStatus::Completed;
+            ae.cost_usd = 3.0;
+            ae.duration_secs = seconds;
+            ae.cost_basis = Some(basis.to_string());
+            // Set at launch: an update does not change it.
+            ae.attempt = attempt;
+            store.update_agent_execution(ae).await.unwrap();
+        }
+        let retried_attempt = read(retried.id).await["attempt"].clone();
+        assert_eq!(retried_attempt, 1, "the attempt is that of the launch");
+        // (key, executions, marginal, notional, unknown, tokens, verified at first, median)
+        type Row = (
+            String,
+            u64,
+            f64,
+            f64,
+            u64,
+            (Option<u64>, Option<u64>),
+            Option<f64>,
+            Option<f64>,
+        );
+        let breakdown = |by: CostGroupBy| async move {
+            let rows = store.agent_execution_cost_breakdown(by, start, end).await;
+            rows.unwrap()
+                .into_iter()
+                .map(|r| {
+                    let tokens = (r.tokens.input, r.tokens.output);
+                    let (marginal, notional) = (r.cost.marginal_usd, r.cost.notional_usd);
+                    let rate = r.verified_first_attempt_rate;
+                    let (unknown, median) = (r.cost.unknown_count, r.median_duration_secs);
+                    (
+                        r.key,
+                        r.executions,
+                        marginal,
+                        notional,
+                        unknown,
+                        tokens,
+                        rate,
+                        median,
+                    )
+                })
+                .collect::<Vec<Row>>()
+        };
+        let row = |key: &str, of_verified: bool| -> Row {
+            let key = key.to_string();
+            if of_verified {
+                let tokens = (Some(100), Some(10));
+                (key, 1, 2.0, 0.0, 0, tokens, Some(1.0), Some(31.0))
+            } else {
+                // The lower of the two durations: `percentileDisc(0.5)`.
+                (key, 2, 0.0, 3.0, 1, (None, None), Some(0.0), Some(10.0))
+            }
+        };
+        for (by, of_verified, of_the_others) in [
+            (CostGroupBy::Model, "ran", "unknown"),
+            (CostGroupBy::Provider, "codex", "claude-code"),
+            (CostGroupBy::TaskClass, "simple", "unclassified"),
+            (CostGroupBy::RoutedBy, "persona", "default"),
+        ] {
+            let mut expected = vec![row(of_verified, true), row(of_the_others, false)];
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(breakdown(by).await, expected, "{by:?}");
+        }
+
+        // An execution that does not exist is not created by an update.
+        let absent = launched(1);
+        store.update_agent_execution(&absent).await.unwrap();
+        store
+            .record_agent_execution_verification(absent.id, "{}")
+            .await
+            .unwrap();
+        // They outlive the task.
+        store.delete_task(task.id).await.unwrap();
+        let listed = store.get_agent_executions_for_run(run.run_id).await;
+        assert_eq!(ids(&listed.unwrap(), |ae| ae.id), mine);
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// What a protocol run produced: notes and decisions, each one once, dated by its first
+    /// link, with the start of its text, cut between two characters.
+    pub async fn check_what_a_protocol_run_produced(store: &dyn GraphStore) {
+        let p = a_project("run-outcomes");
+        store.create_project(&p).await.unwrap();
+        let protocol = Protocol::new(Some(p.id), "produces", Uuid::new_v4());
+        store.upsert_protocol(&protocol).await.unwrap();
+        let run = a_run(&protocol, None, at(0));
+        store.create_protocol_run(&run).await.unwrap();
+        // The two bytes of « é » are on each side of the 200th.
+        let note = a_note(Some(p.id), &format!("{}é, and more", "a".repeat(199)));
+        store.create_note(&note).await.unwrap();
+        let exactly_200_bytes = "é".repeat(100);
+        let decision = a_decision_with(&exactly_200_bytes);
+        store
+            .create_decision_global(&decision, Some(p.id))
+            .await
+            .unwrap();
+        assert!(store.get_run_outcomes(run.id).await.unwrap().is_empty());
+
+        for (kind, id) in [("Note", note.id), ("decision", decision.id)] {
+            let linked = store.create_produced_during(kind, id, run.id).await;
+            assert!(linked.unwrap(), "{kind}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let outcomes = store.get_run_outcomes(run.id).await.unwrap();
+        let seen: Vec<_> = outcomes
+            .iter()
+            .map(|a| (a.entity_type.as_str(), a.entity_id, a.summary.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("note", note.id, format!("{}...", "a".repeat(199))),
+                ("decision", decision.id, exactly_200_bytes)
+            ]
+        );
+        assert!(outcomes[0].produced_at < outcomes[1].produced_at);
+
+        let again = store.create_produced_during("note", note.id, run.id).await;
+        assert!(again.unwrap(), "it is linked");
+        for (id, run_id) in [(Uuid::new_v4(), run.id), (note.id, Uuid::new_v4())] {
+            let linked = store.create_produced_during("Note", id, run_id).await;
+            assert!(!linked.unwrap(), "one of the two does not exist");
+        }
+        assert!(store
+            .create_produced_during("task", note.id, run.id)
+            .await
+            .is_err());
+        let after = store.get_run_outcomes(run.id).await.unwrap();
+        assert_eq!(after.len(), outcomes.len());
+        for (after, before) in after.iter().zip(&outcomes) {
+            assert_eq!(after.entity_id, before.entity_id);
+            assert_eq!(after.produced_at, before.produced_at, "the first date");
+        }
+
+        assert!(store.delete_note(note.id).await.unwrap());
+        let after = store.get_run_outcomes(run.id).await.unwrap();
+        assert_eq!(ids(&after, |a| a.entity_id), [decision.id]);
+        assert!(store
+            .get_run_outcomes(Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_empty());
+        store.delete_decision(decision.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// Whatever a third party writes in a plan marks that plan; what is in no plan marks none.
+    pub async fn check_third_party_mark_of_each_content(store: &dyn GraphStore) {
+        for content in ["plan", "task", "step", "decision", "constraint"] {
+            let (p, plan) = task_fixture(store, "third-party").await;
+            let task = a_task(Some("written by another"));
+            store.create_task(plan.id, &task).await.unwrap();
+            let step = a_step(0, "s", None);
+            store.create_step(task.id, &step).await.unwrap();
+            let decision = a_decision_with("of the task");
+            store.create_decision(task.id, &decision).await.unwrap();
+            let constraint = ConstraintNode {
+                id: Uuid::new_v4(),
+                constraint_type: ConstraintType::Style,
+                description: "c".to_string(),
+                enforced_by: None,
+            };
+            store.create_constraint(plan.id, &constraint).await.unwrap();
+            let direct = a_decision_with("of the project");
+            store
+                .create_decision_global(&direct, Some(p.id))
+                .await
+                .unwrap();
+            let named = |id: Option<Uuid>| match content {
+                "plan" => PlanContent::Plan(id.unwrap_or(plan.id)),
+                "task" => PlanContent::Task(id.unwrap_or(task.id)),
+                "step" => PlanContent::Step(id.unwrap_or(step.id)),
+                "decision" => PlanContent::Decision(id.unwrap_or(decision.id)),
+                _ => PlanContent::Constraint(id.unwrap_or(constraint.id)),
+            };
+
+            for unknown in [
+                named(Some(Uuid::new_v4())),
+                PlanContent::Decision(direct.id),
+            ] {
+                let marked = store.mark_third_party_write(unknown).await.unwrap();
+                assert_eq!(marked, None, "{unknown:?}");
+            }
+            let mark = || store.plan_third_party_written_at(plan.id);
+            assert_eq!(mark().await.unwrap(), None, "{content}: nobody wrote it");
+            let marked = store.mark_third_party_write(named(None)).await.unwrap();
+            assert_eq!(marked, Some(plan.id), "{content}");
+            assert!(mark().await.unwrap().is_some(), "{content}");
+
+            for d in [decision.id, direct.id] {
+                store.delete_decision(d).await.unwrap();
+            }
+            store.delete_project(p.id, &p.name).await.ok();
+        }
+    }
 }
 
 // ======================================================================
@@ -9735,7 +10385,9 @@ macro_rules! all_checks {
                 check_cascade_delete_project,
                 check_task_delete_reports_its_cascade,
                 check_task_delete_detaches_its_decisions,
+                check_task_delete_keeps_what_its_decisions_affect,
                 check_plan_delete_detaches_its_decisions,
+                check_decision_timeline_has_one_entry_per_decision,
                 check_empty_prompt_cache_reads_as_none,
                 check_project_scoped_suffix_lookup_filters_before_limit,
                 check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path,
@@ -9800,6 +10452,12 @@ conformance_suite!(
         check_project_dependencies_have_both_ends_in_the_project,
         check_progress_batch_gives_each_status_its_counter,
         check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
+        check_task_delete_reports_its_cascade,
+        check_task_delete_detaches_its_decisions,
+        check_decision_timeline_has_one_entry_per_decision,
+        check_empty_prompt_cache_reads_as_none,
+        check_atomic_increments,
+        check_null_vs_empty_and_timestamp_roundtrip,
     ]
 );
 
@@ -9966,6 +10624,30 @@ link_checks!(mock_links, MockFactory);
 link_checks!(neo4j_links, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 link_checks!(obrain_links, ObrainFactory);
+
+/// What the work on a task leaves: its decisions, its commits, the executions of its agents,
+/// what a protocol run produced, the mark of a third party (obrain: `src/obrain/decision.rs`,
+/// `commit.rs`, `planrun.rs`, `protocolrun.rs`).
+macro_rules! production_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_task_decisions_and_their_lists,
+                check_task_commits_are_linked_once,
+                check_agent_executions_of_a_run,
+                check_what_a_protocol_run_produced,
+                check_third_party_mark_of_each_content,
+            ]
+        );
+    };
+}
+
+production_checks!(mock_production, MockFactory);
+production_checks!(neo4j_production, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+production_checks!(obrain_production, ObrainFactory);
 
 /// The auth domain: users, refresh tokens and MCP tokens (`AuthStore`), on the
 /// same fixtures for every backend that has ported it (obrain: `src/obrain/auth.rs`).

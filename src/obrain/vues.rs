@@ -7,16 +7,15 @@
 //! REFUSES, by name, the one shape of base (a migrated one) where it could not be exact.
 //! None answers an empty value in place of a refusal.
 //!
-//! - **`get_project_decisions_for_graph`**: the decisions attached DIRECTLY to the
-//!   project (`HAS_DECISION`), each with its `AFFECTS` relations. `AFFECTS` is refused on
-//!   this backend (`DecisionStore::add_decision_affects`, its targets are code entities), so
-//!   no decision this backend wrote has one: the relations are an exact empty list. A
-//!   decision of THIS project that carries an `AFFECTS` edge, or an `INFORMED_BY` edge (the
-//!   task chain of the reference's path, which this backend does not resolve to a project),
-//!   refuses the call; a decision of ANOTHER project carrying either does not (the reference
-//!   filters by project). A decision this backend quarantined at open, that a `HAS_DECISION`
-//!   edge still attaches to the project, refuses by name: Neo4j serves it, dropping it in
-//!   silence would be a loss. Order: `(decided_at, id)` (Neo4j states none). As the
+//! - **`get_project_decisions_for_graph`**: the decisions of the project, those it holds
+//!   (`HAS_DECISION`) and those of the tasks of its plans (`INFORMED_BY`), each once, with
+//!   its `AFFECTS` relations. `AFFECTS` is refused on this backend
+//!   (`DecisionStore::add_decision_affects`, its targets are code entities), so no decision
+//!   this backend wrote has one: the relations are an exact empty list. A decision of THIS
+//!   project that carries an `AFFECTS` edge refuses the call; a decision of ANOTHER project
+//!   does not (the reference filters by project). A decision this backend quarantined at
+//!   open, and still attached to the project, refuses by name: Neo4j serves it, dropping it
+//!   in silence would be a loss. Order: `(decided_at, id)` (Neo4j states none). As the
 //!   reference, `embedding`, `embedding_model` and `scar_intensity` are not returned;
 //!   `chosen_option` is `None` for none (the reference returns `Some("")`, an artefact of
 //!   its column read, and `get_decision` returns `None`).
@@ -116,7 +115,8 @@ impl ObrainGraphStore {
     ) -> Result<Vec<(DecisionNode, Vec<AffectsRelation>)>> {
         const M: &str = "AnalyticsStore::get_project_decisions_for_graph";
         self.lire(move |db, etat| {
-            if let Some(raisons) = etat.decisions.quarantaine_du_projet(project_id) {
+            let raisons = etat.decisions.quarantaine_du_projet(etat, project_id);
+            if !raisons.is_empty() {
                 return refus_contextuel(
                     M,
                     format!(
@@ -125,19 +125,8 @@ impl ObrainGraphStore {
                     ),
                 );
             }
-            let decisions = etat.decisions.du_projet(project_id);
+            let decisions = etat.decisions.du_projet(etat, project_id);
             for (d, noeud) in &decisions {
-                if !aretes_de_type(db, *noeud, Direction::Incoming, "INFORMED_BY").is_empty() {
-                    return refus_contextuel(
-                        M,
-                        format!(
-                            "la décision {} porte une arête INFORMED_BY (chaîne par les \
-                             tâches du chemin de la référence) : son projet n'est pas résolu \
-                             par ce backend",
-                            d.id
-                        ),
-                    );
-                }
                 if !aretes_de_type(db, *noeud, Direction::Outgoing, "AFFECTS").is_empty() {
                     return refus_contextuel(
                         M,

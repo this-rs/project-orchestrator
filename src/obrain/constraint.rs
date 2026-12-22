@@ -205,6 +205,11 @@ fn en_quarantaine(db: &ObrainDB, label: &str, id: Uuid) -> bool {
         .any(|n| id_du_noeud(db, n, label) == Some(id))
 }
 
+/// Whether a project of this id is on disk and not served ([`en_quarantaine`]).
+pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
+    en_quarantaine(db, LABEL_PROJET, id)
+}
+
 /// Opening: finishes every unlink interrupted after its marker (module doc).
 /// Runs BEFORE the plan index is rebuilt, so the plans decode finished.
 pub(super) fn achever_les_deliaisons(db: &ObrainDB, rapport: &mut RapportOuverture) {
@@ -288,6 +293,18 @@ impl IndexContraintes {
             .collect();
         v.sort_by_key(|c| c.id);
         v
+    }
+
+    /// The plan of a constraint: `None` when there is no such constraint, `Err` when its id is
+    /// that of a quarantined node.
+    pub(super) fn plan_de(&self, id: Uuid) -> Result<Option<Uuid>> {
+        if self.reserves.contains(&id) {
+            bail!(
+                "la contrainte {id} est en quarantaine (nœud illisible à l'ouverture) : son plan \
+                 ne peut pas être lu"
+            );
+        }
+        Ok(self.par_id.get(&id).and_then(|e| e.plan))
     }
 
     /// The quarantined constraints of a plan, with their reasons:

@@ -207,6 +207,19 @@ pub(super) fn flottant(get: Lecteur, cle: &str, quoi: &str) -> Result<Option<f64
     }
 }
 
+/// A list of strings; absent is the empty list, anything else than strings an error.
+pub(super) fn textes(get: Lecteur, cle: &str, quoi: &str) -> Result<Vec<String>> {
+    let Some(v) = get(cle) else {
+        return Ok(Vec::new());
+    };
+    let lus = v.as_list().map(|l| {
+        let texte = |e: &Value| e.as_str().map(str::to_string);
+        l.iter().map(texte).collect::<Option<Vec<String>>>()
+    });
+    lus.flatten()
+        .ok_or_else(|| anyhow!("{quoi} : `{cle}` n'est pas une liste de textes ({v:?})"))
+}
+
 /// A JSON property: absent or empty is `None`, a value that does not parse is an
 /// error (never a silent `None`).
 pub(super) fn json_facultatif<T: serde::de::DeserializeOwned>(

@@ -2,20 +2,20 @@
 //! `TOUCHES` links to the files they changed, and the `CO_CHANGED` /
 //! `CO_CHANGED_TRANSITIVE` edges between files.
 //!
-//! # What serves (6 of the 22 methods)
+//! # What serves (9 of the 22 methods)
 //!
-//! The commits themselves (`create_commit`, `get_commit`, `delete_commit`), the
-//! plan link (`link_commit_to_plan`, `get_plan_commits` — a plan is ported in
-//! `plan.rs`), and `update_project_co_change_timestamp` (a property of the
-//! project, ported in `project.rs`).
+//! The commits themselves (`create_commit`, `get_commit`, `delete_commit`), their
+//! links with a plan (`link_commit_to_plan`, `get_plan_commits`) and with a task
+//! (`link_commit_to_task`, `link_commit_to_task_from`, `get_task_commits`), and
+//! `update_project_co_change_timestamp` (a property of the project, ported in
+//! `project.rs`).
 //!
-//! # What is refused by name ([`REFUSEES`], 16 methods)
+//! # What is refused by name ([`REFUSEES`], 13 methods)
 //!
 //! - `find_dependent_files`, `find_impacted_files`, `find_callers`: they read the
 //!   code graph (`IMPORTS`, `CALLS`, `Function`), which the code domain owns and
 //!   has not ported. A port that answered `vec![]` would be a false success.
-//! - `link_task_to_files`, `link_commit_to_task`, `link_commit_to_task_from`,
-//!   `get_task_commits`: they link or read a `Task`, a domain not ported.
+//! - `link_task_to_files`: it links a task to `File` nodes, a domain not ported.
 //! - `ping_freshness_for_files`: it writes `freshness_pinged_at` on the `Note`
 //!   nodes linked to files; the note domain (`note.rs`) resolves its links only
 //!   to `Project` and `Note`, so a `Note → File` link is "unresolved" there, and
@@ -91,8 +91,9 @@
 //!   second node of a hash quarantines the hash too, and `get_commit`,
 //!   `create_commit`, `delete_commit` and `link_commit_to_plan` of a reserved
 //!   hash refuse with its name — never "absent", never a duplicate node, never
-//!   a deletion that leaves the quarantined node behind; `get_plan_commits`
-//!   omits it. `create_commit` is a MERGE on `hash` as Neo4j's is,
+//!   a deletion that leaves the quarantined node behind. The commits of a plan or
+//!   of a task that a quarantined one is linked to refuse too: the list would be
+//!   partial. `create_commit` is a MERGE on `hash` as Neo4j's is,
 //!   so a commit registered twice is rewritten, never refused and never
 //!   duplicated (`tests/store_conformance.rs::check_commit_upsert_on_hash`).
 //! - **Pair counting — obrain corrects a Neo4j defect.** Neo4j's query pairs
@@ -142,15 +143,18 @@
 //! old ones (each value whole). The commit still reads, and the next
 //! registration of the same history rewrites it.
 //!
-//! `RESULTED_IN`, `TOUCHES`, `CO_CHANGED` and `CO_CHANGED_TRANSITIVE` are engine
-//! edges; they have no marker, so an interruption can leave a subset of them (as
-//! in `note.rs`): the next call re-runs. The deletion of a commit has one,
+//! `RESULTED_IN`, `RESOLVED_BY`, `TOUCHES`, `CO_CHANGED` and
+//! `CO_CHANGED_TRANSITIVE` are engine edges; they have no marker, so an
+//! interruption can leave a subset of them (as in `note.rs`): the next call
+//! re-runs. `RESOLVED_BY` carries who linked the commit (`source`), written after
+//! the edge: cut between the two, the link is there and does not say, as the links
+//! drawn before that property existed. The deletion of a commit has one,
 //! `_suppression`, set first: opening finishes it, with every edge of the commit.
 //!
 //! Every read is served from the in-memory index — never from the engine
 //! directly, which shows a write before it is durable — decoded from the base at
 //! open and published after each durable write. The index holds the commits, the
-//! `plan → commits` and `commit → TOUCHES` maps, a `path → File` map (see the
+//! `plan → commits`, `task → commits` and `commit → TOUCHES` maps, a `path → File` map (see the
 //! coupling above), and the two co-change maps keyed by `(project_id, path_a,
 //! path_b)`.
 
@@ -178,6 +182,7 @@ const TOUCHE: &str = "TOUCHES";
 const CO_CHANGE: &str = "CO_CHANGED";
 const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
 const RESULTAT: &str = "RESULTED_IN";
+pub(super) const RESOUT: &str = "RESOLVED_BY";
 const BROUILLON: &str = "_brouillon";
 
 /// The methods of `CommitStore` refused on every call, as `CommitStore::<method>`.
@@ -186,9 +191,6 @@ pub const REFUSEES: &[&str] = &[
     "CommitStore::find_impacted_files",
     "CommitStore::find_callers",
     "CommitStore::link_task_to_files",
-    "CommitStore::link_commit_to_task",
-    "CommitStore::link_commit_to_task_from",
-    "CommitStore::get_task_commits",
     "CommitStore::ping_freshness_for_files",
     // The TOUCHES / CO_CHANGED machinery: no production code writes `File`.
     "CommitStore::create_commit_touches",
@@ -317,6 +319,11 @@ pub(super) struct IndexCommits {
     par_noeud: HashMap<NodeId, String>,
     /// `RESULTED_IN`: plan node → the hashes of its commits.
     resultats: HashMap<NodeId, HashSet<String>>,
+    /// `RESOLVED_BY`: task node → the hashes of its commits → the edges (one, unless the
+    /// base was written elsewhere).
+    resolutions: HashMap<NodeId, HashMap<String, Vec<EdgeId>>>,
+    /// The plan and task nodes linked to a commit in quarantine, with why.
+    incomplets: HashMap<NodeId, Vec<String>>,
     /// `TOUCHES`: commit hash → file path → the edge.
     touches: HashMap<String, HashMap<String, Touche>>,
     /// The hashes of the `Commit` nodes quarantined at open (unreadable, or a
@@ -349,6 +356,32 @@ impl IndexCommits {
 
     pub(super) fn commit(&self, hash: &str) -> Option<&CommitNode> {
         self.par_hash.get(hash).map(|e| &e.commit)
+    }
+
+    /// These commits, the latest first: those of the plan or of the task at `source`. `Err`
+    /// when it is linked to one that opening quarantined.
+    fn servis<'a>(
+        &self,
+        source: NodeId,
+        hashes: impl Iterator<Item = &'a String>,
+    ) -> Result<Vec<CommitNode>> {
+        if let Some(raisons) = self.incomplets.get(&source) {
+            return Err(anyhow!(
+                "commit(s) en quarantaine, non lu(s) à l'ouverture ({}) ; la liste serait \
+                 partielle, elle est refusée",
+                raisons.join(" ; ")
+            ));
+        }
+        let mut commits: Vec<CommitNode> = hashes.filter_map(|h| self.commit(h).cloned()).collect();
+        commits.sort_by(|a, b| (b.timestamp, b.hash.as_str()).cmp(&(a.timestamp, a.hash.as_str())));
+        Ok(commits)
+    }
+
+    /// A deleted task or plan is gone, with its links.
+    pub(super) fn oublier_source(&mut self, noeud: NodeId) {
+        self.resultats.remove(&noeud);
+        self.resolutions.remove(&noeud);
+        self.incomplets.remove(&noeud);
     }
 
     /// Rebuild the index from the persisted nodes and edges at open.
@@ -402,15 +435,19 @@ impl IndexCommits {
                 continue;
             }
             for (source, arete) in store.edges_from(noeud, Direction::Incoming) {
-                if db
-                    .get_edge(arete)
-                    .is_some_and(|e| e.edge_type.as_str() == RESULTAT)
-                {
-                    index
-                        .resultats
+                let hash = commit.hash.clone();
+                match db.get_edge(arete).map(|e| e.edge_type.to_string()) {
+                    Some(t) if t == RESULTAT => {
+                        index.resultats.entry(source).or_default().insert(hash);
+                    }
+                    Some(t) if t == RESOUT => index
+                        .resolutions
                         .entry(source)
                         .or_default()
-                        .insert(commit.hash.clone());
+                        .entry(hash)
+                        .or_default()
+                        .push(arete),
+                    _ => {}
                 }
             }
             index.par_noeud.insert(noeud, commit.hash.clone());
@@ -428,6 +465,28 @@ impl IndexCommits {
             }
             for hashes in index.resultats.values_mut() {
                 hashes.remove(hash);
+            }
+            for hashes in index.resolutions.values_mut() {
+                hashes.remove(hash);
+            }
+        }
+        // What is linked to a node that is not served would miss it.
+        for noeud in store.nodes_by_label(LABEL) {
+            if index.par_noeud.contains_key(&noeud) {
+                continue;
+            }
+            for (source, arete) in store.edges_from(noeud, Direction::Incoming) {
+                let lien = db
+                    .get_edge(arete)
+                    .map(|e| e.edge_type.to_string())
+                    .filter(|t| t == RESULTAT || t == RESOUT);
+                if let Some(t) = lien {
+                    index
+                        .incomplets
+                        .entry(source)
+                        .or_default()
+                        .push(format!("{t} vers le nœud Commit {noeud:?}"));
+                }
             }
         }
 
@@ -727,10 +786,8 @@ impl CommitStore for ObrainGraphStore {
     }
 
     async fn link_commit_to_task(&self, commit_hash: &str, task_id: Uuid) -> Result<()> {
-        refus(
-            "CommitStore::link_commit_to_task",
-            "lie un commit à une tâche (RESOLVED_BY) : le domaine Task n'est pas porté",
-        )
+        self.link_commit_to_task_from(commit_hash, task_id, "declared")
+            .await
     }
 
     async fn link_commit_to_task_from(
@@ -739,10 +796,44 @@ impl CommitStore for ObrainGraphStore {
         task_id: Uuid,
         source: &str,
     ) -> Result<()> {
-        refus(
-            "CommitStore::link_commit_to_task_from",
-            "lie un commit à une tâche avec provenance (RESOLVED_BY) : le domaine Task n'est pas porté",
+        let (hash, source) = (commit_hash.to_string(), source.to_string());
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let (tache, commit, mut aretes) = {
+                    let etat = w.index()?;
+                    // Neo4j's `MATCH`: an absent end links nothing.
+                    let Some(t) = etat.taches.tache(task_id)?.map(|e| e.noeud) else {
+                        return Ok(());
+                    };
+                    let Some(c) = etat.commits.noeud_de(&hash)? else {
+                        return Ok(());
+                    };
+                    let liens = etat.commits.resolutions.get(&t);
+                    (t, c, liens.and_then(|m| m.get(&hash)).cloned())
+                };
+                task::ecritures(w, |w| {
+                    if aretes.is_none() {
+                        w.etape()?;
+                        aretes = Some(vec![w.db.create_edge(tache, commit, RESOUT)]);
+                    }
+                    for arete in aretes.iter().flatten() {
+                        w.etape()?;
+                        w.poser_arete(*arete, "source", Value::from(source.clone()));
+                    }
+                    Ok(())
+                })?;
+                w.rendre_durable()?;
+                w.index_mut()?
+                    .commits
+                    .resolutions
+                    .entry(tache)
+                    .or_default()
+                    .insert(hash, aretes.unwrap_or_default());
+                Ok(())
+            },
         )
+        .await
     }
 
     async fn link_commit_to_plan(&self, commit_hash: &str, plan_id: Uuid) -> Result<()> {
@@ -787,32 +878,23 @@ impl CommitStore for ObrainGraphStore {
     }
 
     async fn get_task_commits(&self, task_id: Uuid) -> Result<Vec<CommitNode>> {
-        refus(
-            "CommitStore::get_task_commits",
-            "lit les commits d'une tâche (RESOLVED_BY) : le domaine Task n'est pas porté",
-        )
+        self.lire(|_, etat| {
+            let Some(noeud) = etat.taches.tache(task_id)?.map(|e| e.noeud) else {
+                return Ok(Vec::new());
+            };
+            let siens = etat.commits.resolutions.get(&noeud);
+            etat.commits
+                .servis(noeud, siens.into_iter().flat_map(|m| m.keys()))
+        })
     }
 
     async fn get_plan_commits(&self, plan_id: Uuid) -> Result<Vec<CommitNode>> {
         self.lire(|_, etat| {
-            let Some(plan_noeud) = etat.plans.noeud_de(plan_id) else {
+            let Some(noeud) = etat.plans.noeud_de(plan_id) else {
                 return Ok(Vec::new());
             };
-            let mut commits: Vec<CommitNode> = etat
-                .commits
-                .resultats
-                .get(&plan_noeud)
-                .into_iter()
-                .flatten()
-                .filter_map(|hash| etat.commits.par_hash.get(hash))
-                .map(|e| e.commit.clone())
-                .collect();
-            commits.sort_by(|a, b| {
-                b.timestamp
-                    .cmp(&a.timestamp)
-                    .then_with(|| b.hash.cmp(&a.hash))
-            });
-            Ok(commits)
+            let siens = etat.commits.resultats.get(&noeud);
+            etat.commits.servis(noeud, siens.into_iter().flatten())
         })
     }
 
@@ -847,6 +929,9 @@ impl CommitStore for ObrainGraphStore {
                 idx.par_noeud.remove(&noeud);
                 idx.touches.remove(&hash);
                 for hashes in idx.resultats.values_mut() {
+                    hashes.remove(&hash);
+                }
+                for hashes in idx.resolutions.values_mut() {
                     hashes.remove(&hash);
                 }
                 etat.liens.oublier(&Lie::Commit(hash));

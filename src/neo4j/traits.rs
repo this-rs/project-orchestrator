@@ -1444,7 +1444,8 @@ pub trait DecisionStore: Send + Sync {
     /// Mark a decision as superseded by a newer decision
     async fn supersede_decision(&self, new_decision_id: Uuid, old_decision_id: Uuid) -> Result<()>;
 
-    /// Get a timeline of decisions, optionally filtered by task and date range
+    /// One entry per decision, the latest first, optionally filtered by task and by
+    /// date (both ends included)
     async fn get_decision_timeline(
         &self,
         task_id: Option<Uuid>,

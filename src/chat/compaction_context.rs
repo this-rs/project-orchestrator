@@ -630,7 +630,10 @@ impl CompactionContext {
 
         // Final safety truncation
         if out.len() > MAX_MARKDOWN_CHARS {
-            out.truncate(MAX_MARKDOWN_CHARS - 20);
+            out.truncate(crate::utils::floor_char_boundary(
+                &out,
+                MAX_MARKDOWN_CHARS - 20,
+            ));
             out.push_str("\n</system-reminder>");
         }
 
@@ -754,7 +757,10 @@ impl CompactionContext {
 
         // Truncate to budget
         if out.len() > MAX_CUSTOM_INSTRUCTIONS_CHARS {
-            out.truncate(MAX_CUSTOM_INSTRUCTIONS_CHARS - 3);
+            out.truncate(crate::utils::floor_char_boundary(
+                &out,
+                MAX_CUSTOM_INSTRUCTIONS_CHARS - 3,
+            ));
             out.push_str("...");
         }
 
@@ -1177,6 +1183,27 @@ mod tests {
             MAX_MARKDOWN_CHARS
         );
         assert!(md.ends_with("</system-reminder>"));
+    }
+
+    /// Accented text over the budget, shifted by one byte: one of the two shifts puts the
+    /// cut inside an `é`, where `String::truncate` panics.
+    #[test]
+    fn an_accented_context_is_cut_between_two_characters() {
+        for shift in ["", "a"] {
+            let accented = format!("{shift}{}", "é".repeat(MAX_MARKDOWN_CHARS));
+            let ctx = CompactionContext {
+                task_title: Some(accented.clone()),
+                notes: vec![NoteSummary {
+                    note_type: "gotcha".to_string(),
+                    importance: "high".to_string(),
+                    content: accented,
+                }],
+                ..Default::default()
+            };
+            assert!(ctx.to_markdown().len() <= MAX_MARKDOWN_CHARS);
+            let instructions = ctx.to_custom_instructions(None);
+            assert!(instructions.len() <= MAX_CUSTOM_INSTRUCTIONS_CHARS);
+        }
     }
 
     #[test]

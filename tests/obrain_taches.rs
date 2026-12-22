@@ -395,27 +395,17 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
             ],
         );
         db.create_edge(p, t, "HAS_TASK");
-        // A decision informing a task: a domain whose task side is not ported.
-        // A READABLE decision: its `id` must parse as a uuid, or the decision
-        // index quarantines it and this test counts two quarantines instead of
-        // the one it is about (the unreadable task).
-        // A READABLE decision: `id` must parse as a uuid, and `description` and
-        // `rationale` are decoded as required. Anything less and the decision
-        // index quarantines it, so this test counts two quarantines instead of
-        // the one it is about (the unreadable task).
-        let decision_id = Uuid::new_v4().to_string();
-        let d = db.create_node_with_props(
-            &["Decision"],
+        // A file a task modifies: the code domain is not ported.
+        let f = db.create_node_with_props(
+            &["File"],
             vec![
-                ("id", Value::from(decision_id.clone())),
-                ("description", Value::from("conformance decision")),
-                (
-                    "rationale",
-                    Value::from("the task side of INFORMED_BY is not ported"),
-                ),
+                ("path", Value::from("a.rs")),
+                ("language", Value::from("rust")),
+                ("hash", Value::from("h")),
+                ("last_parsed", Value::from(Utc::now().to_rfc3339())),
             ],
         );
-        db.create_edge(trouver("Task", cible), d, "INFORMED_BY");
+        db.create_edge(trouver("Task", cible), f, "MODIFIES");
     })
     .await;
     let store = open(&base).await;
