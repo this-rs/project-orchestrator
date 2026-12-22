@@ -1459,6 +1459,7 @@ impl Neo4jClient {
                     "InProgress" | "in_progress" => c.in_progress += 1,
                     "Blocked" | "blocked" => c.blocked += 1,
                     "Failed" | "failed" => c.failed += 1,
+                    "Interrupted" | "interrupted" => c.interrupted += 1,
                     _ => c.pending += 1,
                 }
             }
