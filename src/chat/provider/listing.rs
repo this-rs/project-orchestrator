@@ -234,6 +234,9 @@ impl RoutingSummary {
 /// The listing.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderListing {
+    /// This server understands conversation effort. The supported levels are
+    /// separate, model-specific evidence and may not be known yet.
+    pub conversation_effort: bool,
     /// Identifier of the default instance, or `null`.
     pub default_provider: Option<String>,
     /// The instances, the built-in one first.
@@ -301,6 +304,7 @@ pub fn assemble(
         p.is_default = default.as_deref() == Some(p.id.as_str());
     }
     ProviderListing {
+        conversation_effort: true,
         default_provider: default,
         providers,
         routing: None,
@@ -317,6 +321,13 @@ mod tests {
 
     fn caps() -> Capabilities {
         Capabilities::none()
+    }
+
+    #[test]
+    fn conversation_effort_is_discoverable_before_any_model_has_spoken() {
+        let listing = assemble(Vec::new(), None, false, &[]);
+        let body = serde_json::to_value(listing).unwrap();
+        assert_eq!(body["conversation_effort"], true);
     }
 
     #[test]

@@ -2649,14 +2649,23 @@ impl ManagerTurnServices {
             info!(session_id, "stalled turn: the automatic effort goes up");
             self.save_held_effort(session_id, control).await;
         }
-        if let (Some(uuid), Some(seq)) = (uuid, outcome.result_seq) {
-            let write = self.graph.record_turn_effort(uuid, seq, &turn);
-            match tokio::time::timeout(self.step_budget, write).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    warn!(session_id, %error, "the effort of the turn was not recorded")
-                }
-                Err(_) => warn!(session_id, "the effort of the turn was recorded too late"),
+        if let (Some(uuid), Some((seq, mut committed))) = (uuid, outcome.result_write.clone()) {
+            let graph = Arc::clone(&self.graph);
+            // The event writer may still be running past its own budget. Queue
+            // the measurement behind its commit, never behind the next turn.
+            let write =
+                super::post_stream::spawn_write(session_id.to_owned(), "turn_effort", async move {
+                    committed
+                        .wait_for(|stored| *stored)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("result was not stored"))?;
+                    graph.record_turn_effort(uuid, seq, &turn).await
+                });
+            if tokio::time::timeout(self.step_budget, write).await.is_err() {
+                warn!(
+                    session_id,
+                    "a late effort measurement will finish off the turn path"
+                );
             }
         }
     }
@@ -2780,8 +2789,21 @@ impl super::agent_runtime::TurnServices for ManagerTurnServices {
         }
         control.learn().await;
         let order = control.next_turn(&crate::refs::turn::visible_text(shown), from_person);
+        if let Some(router) = self.turn_routing.get(session_id) {
+            router.bind_effort(control);
+        }
         self.save_held_effort(session_id, control).await;
         order
+    }
+
+    fn effort_can_move(&self, session_id: &str) -> bool {
+        self.turn_routing
+            .get(session_id)
+            .is_some_and(|router| router.can_route_model())
+    }
+
+    fn effort_after_switch(&self, model: &str) -> Option<super::effort::EffortOrder> {
+        self.session.effort.as_ref()?.for_model(model)
     }
 
     fn effort_answered(
@@ -14606,7 +14628,7 @@ impl ChatManager {
             };
             let refused = match (&supported, choice) {
                 (Some(levels), EffortChoice::Level(level)) => !levels.contains(&level),
-                (Some(levels), EffortChoice::Auto) => levels.is_empty(),
+                (Some(levels), EffortChoice::Auto) => !super::effort::supports_auto(levels),
                 (None, _) => false,
             };
             if refused {
@@ -45317,6 +45339,53 @@ mod held_context_tests {
         let session = crate::test_helpers::test_chat_session(Some("held"));
         graph.create_chat_session(&session).await.unwrap();
         (manager, session.id.to_string())
+    }
+
+    #[tokio::test]
+    async fn the_effort_of_a_late_result_is_written_once_after_the_event_lands() {
+        let (manager, sid) = world().await;
+        let mut s = services(&manager, manager.agent_turn_state(&sid, false).await);
+        s.step_budget = Duration::from_millis(10);
+        let id = Uuid::parse_str(&sid).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let outcome = TurnOutcome {
+            result_write: Some((7, rx)),
+            ..answered()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            s.settle_effort(&sid, Some(id), &outcome, false),
+        )
+        .await
+        .unwrap();
+        assert!(s.graph.turn_effort_stalls().await.unwrap().is_empty());
+        s.graph
+            .store_chat_events(
+                id,
+                vec![crate::neo4j::models::ChatEventRecord {
+                    id: Uuid::new_v4(),
+                    session_id: id,
+                    seq: 7,
+                    event_type: "result".into(),
+                    data: "{}".into(),
+                    created_at: chrono::Utc::now(),
+                }],
+            )
+            .await
+            .unwrap();
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rows = s.graph.turn_effort_stalls().await.unwrap();
+                if let Some(row) = rows.first() {
+                    assert_eq!(row.turns, 1);
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn prepared(s: &ManagerTurnServices, sid: &str, text: &str) -> String {

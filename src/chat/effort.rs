@@ -89,8 +89,11 @@ impl EffortChoice {
     }
 
     /// The `effort` of a request body: absent or `null` is no choice.
-    pub fn from_body(value: Option<&Value>) -> Result<Option<Self>, SessionEffortError> {
-        match value {
+    pub fn from_body(body: &Value) -> Result<Option<Self>, SessionEffortError> {
+        let fields = body
+            .as_object()
+            .ok_or_else(|| SessionEffortError::invalid("expected an object"))?;
+        match fields.get("effort") {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Self::of_request(Some(text)),
             Some(other) => Err(SessionEffortError::invalid(&other.to_string())),
@@ -231,19 +234,35 @@ fn segment_effort(signature: &TaskSignature) -> (EffortLevel, EffortReason) {
     (level.max(CONVERSATION_FLOOR), reason)
 }
 
-/// `wanted` as a model that takes `supported` can run it: the highest level it has that is
-/// not above, else its lowest. `None`: the model has no effort. Unknown support changes
-/// nothing: the engine's answer says what it did.
-fn clamp(wanted: EffortLevel, supported: Option<&[EffortLevel]>) -> Option<EffortLevel> {
+/// Auto is never allowed to *request* low, even as a fallback on a sparse
+/// catalogue. A manual low remains valid. Unknown support defers to the engine.
+fn clamp(
+    wanted: EffortLevel,
+    supported: Option<&[EffortLevel]>,
+    source: EffortSource,
+) -> Option<EffortLevel> {
+    let auto = source == EffortSource::Auto;
+    let wanted = if auto {
+        wanted.max(CONVERSATION_FLOOR)
+    } else {
+        wanted
+    };
     let Some(supported) = supported else {
         return Some(wanted);
     };
-    supported
+    let eligible = supported
         .iter()
-        .filter(|level| **level <= wanted)
-        .max()
-        .or_else(|| supported.iter().min())
         .copied()
+        .filter(|level| !auto || *level >= CONVERSATION_FLOOR);
+    eligible
+        .clone()
+        .filter(|level| *level <= wanted)
+        .max()
+        .or_else(|| eligible.min())
+}
+
+pub(crate) fn supports_auto(levels: &[EffortLevel]) -> bool {
+    clamp(CONVERSATION_FLOOR, Some(levels), EffortSource::Auto).is_some()
 }
 
 /// One step above `level`, `None` at the top. With an unknown model, never above `high`:
@@ -298,6 +317,9 @@ pub enum EffortOrder {
 pub enum EffortAnswer {
     /// The level read back from the engine; `None` when it could not be read.
     Applied(Option<EffortLevel>),
+    /// The provider explicitly acknowledged a reset (requested: null).
+    /// A missing requested field in an older notice is not a reset.
+    Restored(Option<EffortLevel>),
     /// The engine or the model takes none.
     NotSupported,
     /// The order did not reach the engine.
@@ -319,11 +341,17 @@ impl EffortAnswer {
             return None;
         };
         match kind.as_str() {
-            "reasoning_effort_applied" => Some(Self::Applied(
-                data.get("applied")
+            "reasoning_effort_applied" => {
+                let level = data
+                    .get("applied")
                     .and_then(Value::as_str)
-                    .and_then(EffortLevel::parse),
-            )),
+                    .and_then(EffortLevel::parse);
+                Some(if data.get("requested").is_some_and(Value::is_null) {
+                    Self::Restored(level)
+                } else {
+                    Self::Applied(level)
+                })
+            }
             "reasoning_effort_ignored" => Some(Self::NotSupported),
             _ => None,
         }
@@ -561,11 +589,23 @@ impl EffortControl {
         };
         state.asked = Some(asked);
         let model = state.model.clone();
+        drop(state);
+        self.order_for(asked, model)
+    }
+
+    /// The same turn may be routed or retried on another model. Keep the
+    /// original choice and segment, but use the destination's catalogue.
+    pub(crate) fn for_model(&self, model: &str) -> Option<EffortOrder> {
+        let asked = locked(&self.state).asked?;
+        self.order_for(asked, model.to_owned())
+    }
+
+    fn order_for(&self, asked: Asked, model: String) -> Option<EffortOrder> {
         let Some(wanted) = asked.wanted else {
             return Some(EffortOrder::Set { level: None, model });
         };
         let supported = self.catalog.supported(&self.provider_id, &model);
-        Some(match clamp(wanted, supported.as_deref()) {
+        Some(match clamp(wanted, supported.as_deref(), asked.source) {
             Some(level) => EffortOrder::Set {
                 level: Some(level),
                 model,
@@ -586,16 +626,18 @@ impl EffortControl {
         let mut state = locked(&self.state);
         let mut asked = state.asked?;
         let applied = match answer {
-            EffortAnswer::Applied(level) => level,
+            // With a non-null choice, the reset only removed an old model's
+            // sticky override. Its acknowledgement says nothing about the choice.
+            EffortAnswer::Restored(_) if asked.wanted.is_some() => return None,
+            EffortAnswer::Applied(level) | EffortAnswer::Restored(level) => level,
             EffortAnswer::NotSupported | EffortAnswer::Failed => None,
         };
         let differs = asked.wanted.is_some() && applied != asked.wanted;
         if answer == EffortAnswer::NotSupported || (differs && applied.is_some()) {
             asked.reason = Some(EffortReason::NotSupported);
-        } else if differs {
-            // Asked, not confirmed: nothing says why.
-            asked.reason = None;
         }
+        // No readback is not a refusal. Auto still knows why it asked for this
+        // level; the applied field remains null, never a guess.
         let changed = state.applied != applied;
         state.applied = applied;
         let saying = Some((applied, asked));
@@ -623,8 +665,8 @@ impl EffortControl {
         let Some(held) = state.held.as_mut().filter(|held| !held.raised) else {
             return false;
         };
-        let Some(higher) =
-            clamp(held.level, supported).and_then(|level| one_step_up(level, supported))
+        let Some(higher) = clamp(held.level, supported, EffortSource::Auto)
+            .and_then(|level| one_step_up(level, supported))
         else {
             return false;
         };
@@ -679,7 +721,9 @@ impl EffortControl {
 impl State {
     /// The effort of the segment this turn belongs to.
     fn auto(&mut self, text: &str, from_person: bool) -> (EffortLevel, EffortReason) {
-        if from_person || self.held.is_none() {
+        // A reminder may arrive immediately after Auto was enabled. It must not
+        // seed a segment (or consume its single escalation) before a person speaks.
+        if from_person {
             let signature =
                 TaskSignature::from_chat_request(text, false, None, ContextHints::default());
             // No harness label: moving the same work to another engine opens no segment.

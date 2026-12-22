@@ -194,6 +194,31 @@ async fn the_effort_of_the_opening_is_given_before_the_turn_and_confirmed_by_the
     assert_eq!((rows[0].effort.as_str(), rows[0].turns), ("high", 2));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_store_does_not_drop_the_confirmed_effort_or_hold_the_turn() {
+    let w = world(Some("high"), "go", None).await;
+    let handle = w.manager.agent_runtime.get(&w.sid).await.unwrap();
+    let blocked = w.graph.chat_sessions.write().await;
+    let changed = ChatEvent::EffortChanged {
+        effort: Some(High),
+        requested: Some(High),
+        source: crate::chat::effort::EffortSource::User,
+        reason: None,
+    };
+    let budget = crate::chat::session_record::RECORD_WRITE_BUDGET;
+    tokio::time::timeout(budget + Duration::from_secs(1), handle.emit(changed))
+        .await
+        .expect("a blocked record write cannot hold the turn");
+    drop(blocked);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while w.node().await.effort_applied.as_deref() != Some("high") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a late confirmation must still reach a reloaded session");
+}
+
 #[tokio::test]
 async fn an_invalid_effort_refuses_the_opening() {
     let (manager, graph, _) = agent_manager();
@@ -220,6 +245,13 @@ async fn a_change_waits_for_the_next_turn_and_null_takes_it_back() {
     assert_eq!(w.node().await.effort, None);
     w.send("next").await;
     assert_eq!(w.efforts(), vec![Some(Low), Some(High), None]);
+    w.fake.state.push(AgentEvent::ProviderNotice {
+        kind: "reasoning_effort_applied".into(),
+        data: serde_json::json!({"provider":"native", "requested":null, "applied":null}),
+    });
+    let reset = w.effort_changed().await;
+    assert_eq!(reset["source"], "default");
+    assert_eq!(reset["reason"], serde_json::Value::Null);
 }
 
 #[tokio::test]
@@ -420,6 +452,56 @@ async fn another_model_of_the_same_engine_clamps_the_choice_again() {
     w.manager.set_session_model(&w.sid, "small").await.unwrap();
     w.send("next").await;
     assert_eq!(w.efforts(), vec![Some(High), Some(Low)]);
+}
+
+#[tokio::test]
+async fn auto_is_refused_when_the_only_level_is_below_the_floor() {
+    let w = world(None, "go", Some(&[Low])).await;
+    w.choose(Some(EffortChoice::Level(Low))).await;
+    let err = w
+        .manager
+        .set_session_effort(&w.sid, Some(EffortChoice::Auto))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast::<SessionEffortError>().unwrap(),
+        SessionEffortError::NotSupported {
+            level: "auto".into(),
+            supported: vec![Low],
+        }
+    );
+    assert_eq!(w.node().await.effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn moving_to_a_model_without_effort_withdraws_the_previous_sticky_value() {
+    let mut w = world(Some("high"), "go", Some(&EffortLevel::ALL)).await;
+    w.fake.state.push(applied(Some(High)));
+    w.end_turn().await;
+    w.manager
+        .effort_catalog
+        .keep("claude-code", &[model("plain", &[])]);
+    w.manager.set_session_model(&w.sid, "plain").await.unwrap();
+    w.send("next").await;
+    assert_eq!(w.efforts(), vec![Some(High), None]);
+    assert_eq!(w.node().await.effort.as_deref(), Some("high"));
+    let refusal = w.effort_changed().await;
+    assert_eq!(refusal["requested"], "high");
+    assert_eq!(refusal["effort"], serde_json::Value::Null);
+    assert_eq!(refusal["reason"], "not_supported");
+    // The native adapter later acknowledges the technical withdrawal. This
+    // must not erase the refusal, nor be mistaken for the user choosing null.
+    w.fake.state.push(AgentEvent::ProviderNotice {
+        kind: "reasoning_effort_applied".into(),
+        data: serde_json::json!({"provider":"native", "requested":null, "applied":null}),
+    });
+    w.end_turn().await;
+    assert_eq!(
+        w.stored_changes().await,
+        2,
+        "one confirmation then one refusal"
+    );
+    assert_eq!(w.node().await.effort_applied, None);
 }
 
 /// The rows of the turns that stalled.

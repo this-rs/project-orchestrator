@@ -61,7 +61,7 @@ fn said(event: Option<ChatEvent>) -> Value {
 
 #[test]
 fn a_choice_is_read_from_the_wire_and_anything_else_is_invalid() {
-    let read = |body: Value| EffortChoice::from_body(body.get("effort"));
+    let read = |body: Value| EffortChoice::from_body(&body);
     assert_eq!(read(json!({})), Ok(None));
     assert_eq!(read(json!({"effort": null})), Ok(None));
     assert_eq!(
@@ -238,6 +238,41 @@ fn auto_is_decided_when_a_segment_starts_never_below_medium() {
     // Clamped to the model as any level.
     let small = control(Some("auto"), Some(&[Low, Medium]));
     assert_eq!(level_of(small.next_turn(&complex(), true)), Some(Medium));
+}
+
+#[test]
+fn auto_never_selects_low_even_on_a_sparse_catalogue() {
+    let sparse = control(Some("auto"), Some(&[Low, High, Max]));
+    assert_eq!(level_of(sparse.next_turn("thanks", true)), Some(High));
+    assert!(sparse.stalled());
+    assert_eq!(level_of(sparse.next_turn("reminder", false)), Some(Max));
+    let low_only = control(Some("auto"), Some(&[Low]));
+    assert_eq!(
+        low_only.next_turn("hi", true),
+        Some(EffortOrder::NotSupported)
+    );
+    assert!(!low_only.stalled());
+    let manual = control(Some("low"), Some(&[Low]));
+    assert_eq!(level_of(manual.next_turn("hi", true)), Some(Low));
+}
+
+#[test]
+fn auto_explains_its_request_even_when_the_engine_has_no_readback() {
+    let control = control(Some("auto"), None);
+    control.next_turn("thanks", true);
+    let event = said(control.answered(EffortAnswer::Applied(None)));
+    assert_eq!(event["requested"], "medium");
+    assert_eq!(event["effort"], Value::Null);
+    assert_eq!(event["reason"], "segment_simple");
+}
+
+#[test]
+fn a_machine_reminder_cannot_seed_the_first_segment() {
+    let effort = control(Some("auto"), None);
+    assert_eq!(level_of(effort.next_turn(&complex(), false)), Some(Medium));
+    assert_eq!(effort.to_save(), None);
+    assert!(!effort.stalled());
+    assert_eq!(level_of(effort.next_turn(&complex(), true)), Some(High));
 }
 
 #[test]

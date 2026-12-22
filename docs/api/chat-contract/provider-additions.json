@@ -215,6 +215,7 @@
       },
       "response": {
         "default_provider": "string | null",
+        "conversation_effort": "boolean : le serveur accepte le choix d'effort par conversation ; ne dit rien des niveaux d'un modele (supported_efforts)",
         "providers": [
           {
             "id": "string",

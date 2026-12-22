@@ -1825,7 +1825,7 @@ pub async fn set_session_effort(
             "only a signed-in user can change the reasoning effort of a conversation".to_string(),
         ));
     }
-    let choice = EffortChoice::from_body(body.get("effort")).map_err(AppError::Effort)?;
+    let choice = EffortChoice::from_body(&body).map_err(AppError::Effort)?;
     let chat_manager = state
         .chat_manager
         .as_ref()
@@ -5337,6 +5337,17 @@ mod tests {
         assert_eq!(body["code"], "effort_not_supported");
         assert_eq!(body["supported"], json!(["low", "medium"]));
         assert_eq!(body["retryable"], false);
+
+        for malformed in [json!([]), json!(42), json!("high"), json!(null)] {
+            let (status, body) = put_effort(&app, node.id, malformed).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "invalid_effort");
+        }
+        let (_, read) = call_json(&app, auth_get(&format!("/api/chat/sessions/{}", node.id))).await;
+        assert_eq!(
+            read["effort"], "medium",
+            "invalid bodies cannot clear the choice"
+        );
 
         for bad in [json!("minimal"), json!(2)] {
             let (status, body) = put_effort(&app, node.id, json!({"effort": bad})).await;
