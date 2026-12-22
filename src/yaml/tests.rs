@@ -176,12 +176,17 @@ fn numbers_read_as_before() {
     assert_eq!(config("server:\n  port: +80\n").unwrap().server.port, 80);
     assert!(config("server:\n  port: 010\n").is_err(), "no legacy octal");
     assert!(config("server:\n  port: 80.0\n").is_err());
-    // Changed: serde_yaml refused a quoted number and `_` separators for a
-    // number field; both read now.
+    // As serde_yaml did, and unlike serde-saphyr 2: a quoted scalar is a string,
+    // so a number field refuses it (serde-saphyr 3.0). `!!int` says otherwise.
+    assert!(config("server:\n  port: \"9090\"\n").is_err());
     assert_eq!(
-        config("server:\n  port: \"9090\"\n").unwrap().server.port,
+        config("server:\n  port: !!int \"9090\"\n")
+            .unwrap()
+            .server
+            .port,
         9090
     );
+    // Changed: serde_yaml refused `_` separators for a number field; they read.
     assert_eq!(
         config("server:\n  port: 9_090\n").unwrap().server.port,
         9090
@@ -200,12 +205,9 @@ fn booleans_are_yaml_1_2_as_before() {
         config("setup_completed: on\n").is_err(),
         "on is not a boolean"
     );
-    // Changed: a quoted "false" was an error under serde_yaml.
-    assert!(
-        !config("setup_completed: \"false\"\n")
-            .unwrap()
-            .setup_completed
-    );
+    // As serde_yaml did, and unlike serde-saphyr 2: a quoted "false" is a
+    // string, not a boolean (serde-saphyr 3.0).
+    assert!(config("setup_completed: \"false\"\n").is_err());
 }
 
 #[test]
