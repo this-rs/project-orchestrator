@@ -1115,6 +1115,87 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.unwrap();
     }
 
+    /// The timeline has ONE entry per decision, the latest first, whatever hangs on it:
+    /// a chain, two decisions superseded at once, two that supersede the same one, a
+    /// supersession said twice. The dates bound it, both ends included.
+    pub async fn check_decision_timeline_has_one_entry_per_decision(store: &dyn GraphStore) {
+        let p = a_project("timeline");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "timeline plan", 1, Utc::now());
+        store.create_plan(&plan).await.unwrap();
+        let task = a_task(Some("two of them"));
+        store.create_task(plan.id, &task).await.unwrap();
+        // A day of its own, in a past no other scenario writes in.
+        let days = (Uuid::new_v4().as_u128() % 10_000) as i64;
+        let start = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::days(days);
+        let at = |hour: i64| start + chrono::Duration::hours(hour);
+        let decided = |name: &str, hour: i64| DecisionNode {
+            decided_at: at(hour),
+            ..a_decision_with(name)
+        };
+        let [first, second, other, both, late] = [
+            decided("first", 0),
+            decided("second", 1),
+            decided("other", 2),
+            decided("both", 3),
+            decided("late", 4),
+        ];
+        for d in [&first, &second] {
+            store.create_decision(task.id, d).await.unwrap();
+        }
+        for d in [&other, &both, &late] {
+            store.create_decision_global(d, Some(p.id)).await.unwrap();
+        }
+        for (new, old) in [
+            (&second, &first),
+            (&both, &second),
+            (&both, &other),
+            (&both, &other),
+            (&late, &first),
+        ] {
+            store.supersede_decision(new.id, old.id).await.unwrap();
+        }
+        let seen = |task_id: Option<Uuid>, from: String, to: String| async move {
+            store
+                .get_decision_timeline(task_id, Some(&from), Some(&to))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.decision.id, e.supersedes_chain, e.superseded_by))
+                .collect::<Vec<_>>()
+        };
+        let row = |d: &DecisionNode, chain: &[&DecisionNode], by: Option<&DecisionNode>| {
+            let chain: Vec<Uuid> = chain.iter().map(|c| c.id).collect();
+            (d.id, chain, by.map(|b| b.id))
+        };
+        let rows = [
+            row(&late, &[&first], None),
+            row(&both, &[&other, &second, &first], None),
+            row(&other, &[], Some(&both)),
+            row(&second, &[&first], Some(&both)),
+            row(&first, &[], Some(&late)),
+        ];
+        let (from, to) = (at(0).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(seen(None, from, to).await, rows);
+        let (from, to) = (at(2).to_rfc3339(), at(3).to_rfc3339());
+        assert_eq!(seen(None, from, to).await, rows[1..3]);
+        // A date alone is its midnight.
+        let day = |d: i64| at(24 * d).format("%Y-%m-%d").to_string();
+        assert_eq!(seen(Some(task.id), day(0), day(1)).await, rows[3..]);
+        assert!(
+            store
+                .get_decision_timeline(None, Some("last week"), None)
+                .await
+                .is_err(),
+            "a date that is not one is refused"
+        );
+
+        for d in [first, second, other, both, late] {
+            store.delete_decision(d.id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.unwrap();
+    }
+
     /// The prompt `task enrich` caches on a task is cleared by writing an
     /// empty string: it reads back as "no cache" (what `PlanManager` relies on
     /// to drop a stale prompt, issue #1189), and the other enrichment fields
@@ -3892,6 +3973,7 @@ macro_rules! all_checks {
                 check_task_delete_reports_its_cascade,
                 check_task_delete_detaches_its_decisions,
                 check_plan_delete_detaches_its_decisions,
+                check_decision_timeline_has_one_entry_per_decision,
                 check_empty_prompt_cache_reads_as_none,
                 check_project_scoped_suffix_lookup_filters_before_limit,
                 check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path,

@@ -328,6 +328,8 @@ pub struct MockGraphStore {
     /// `(Project)-[:HAS_DECISION]->(Decision)`: decisions recorded with no task but a
     /// project (`create_decision_global` with a project).
     pub project_decisions: RwLock<HashMap<Uuid, Vec<Uuid>>>,
+    /// `(new)-[:SUPERSEDES]->(old)`, one per pair.
+    pub decision_supersedes: RwLock<HashMap<Uuid, std::collections::HashSet<Uuid>>>,
     pub task_dependencies: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub plan_constraints: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub project_plans: RwLock<HashMap<Uuid, Vec<Uuid>>>,
@@ -709,6 +711,7 @@ impl MockGraphStore {
             task_steps: RwLock::new(HashMap::new()),
             task_decisions: RwLock::new(HashMap::new()),
             project_decisions: RwLock::new(HashMap::new()),
+            decision_supersedes: RwLock::new(HashMap::new()),
             task_dependencies: RwLock::new(HashMap::new()),
             plan_constraints: RwLock::new(HashMap::new()),
             project_plans: RwLock::new(HashMap::new()),
@@ -1051,6 +1054,11 @@ impl MockGraphStore {
 // ============================================================================
 // Helper: paginate a Vec
 // ============================================================================
+/// `ORDER BY d.decided_at DESC, d.id DESC`.
+fn latest_first(decisions: &mut [&DecisionNode]) {
+    decisions.sort_by_key(|d| std::cmp::Reverse((d.decided_at, d.id)));
+}
+
 fn paginate<T: Clone>(items: &[T], limit: usize, offset: usize) -> Vec<T> {
     items.iter().skip(offset).take(limit).cloned().collect()
 }
@@ -11120,6 +11128,11 @@ impl DecisionStore for MockGraphStore {
         for ids in pd.values_mut() {
             ids.retain(|id| *id != decision_id);
         }
+        let mut supersedes = self.decision_supersedes.write().await;
+        supersedes.remove(&decision_id);
+        for olds in supersedes.values_mut() {
+            olds.remove(&decision_id);
+        }
         Ok(())
     }
 
@@ -11274,11 +11287,17 @@ impl DecisionStore for MockGraphStore {
 
     async fn supersede_decision(&self, new_decision_id: Uuid, old_decision_id: Uuid) -> Result<()> {
         // As in Neo4j (`MATCH (new) MATCH (old) SET old.status`): nothing is
-        // written unless both decisions exist. The SUPERSEDES edge is not kept.
+        // written unless both decisions exist.
         let mut decisions = self.decisions.write().await;
         if decisions.contains_key(&new_decision_id) {
             if let Some(old) = decisions.get_mut(&old_decision_id) {
                 old.status = DecisionStatus::Superseded;
+                self.decision_supersedes
+                    .write()
+                    .await
+                    .entry(new_decision_id)
+                    .or_default()
+                    .insert(old_decision_id);
             }
         }
         Ok(())
@@ -11286,11 +11305,55 @@ impl DecisionStore for MockGraphStore {
 
     async fn get_decision_timeline(
         &self,
-        _task_id: Option<Uuid>,
-        _from: Option<&str>,
-        _to: Option<&str>,
+        task_id: Option<Uuid>,
+        from: Option<&str>,
+        to: Option<&str>,
     ) -> Result<Vec<DecisionTimelineEntry>> {
-        Ok(vec![])
+        let from = from.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let to = to.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let decisions = self.decisions.read().await;
+        let task_decisions = self.task_decisions.read().await;
+        let supersedes = self.decision_supersedes.read().await;
+        let mut kept: Vec<&DecisionNode> = decisions
+            .values()
+            .filter(|d| {
+                task_id.is_none_or(|t| task_decisions.get(&t).is_some_and(|ds| ds.contains(&d.id)))
+                    && from.is_none_or(|f| d.decided_at >= f)
+                    && to.is_none_or(|t| d.decided_at <= t)
+            })
+            .collect();
+        latest_first(&mut kept);
+        let entry = |d: &DecisionNode| {
+            // By depth: what it supersedes, then what those superseded.
+            let mut chain: Vec<Uuid> = Vec::new();
+            let mut level = vec![d.id];
+            while !level.is_empty() {
+                let olds: std::collections::HashSet<Uuid> = level
+                    .iter()
+                    .filter_map(|id| supersedes.get(id))
+                    .flatten()
+                    .copied()
+                    .filter(|old| *old != d.id && !chain.contains(old))
+                    .collect();
+                let mut next: Vec<&DecisionNode> =
+                    olds.iter().filter_map(|id| decisions.get(id)).collect();
+                latest_first(&mut next);
+                level = next.iter().map(|old| old.id).collect();
+                chain.extend(&level);
+            }
+            let mut newer: Vec<&DecisionNode> = supersedes
+                .iter()
+                .filter(|(_, olds)| olds.contains(&d.id))
+                .filter_map(|(new, _)| decisions.get(new))
+                .collect();
+            latest_first(&mut newer);
+            DecisionTimelineEntry {
+                decision: d.clone(),
+                supersedes_chain: chain,
+                superseded_by: newer.first().map(|n| n.id),
+            }
+        };
+        Ok(kept.into_iter().map(entry).collect())
     }
 }
 
