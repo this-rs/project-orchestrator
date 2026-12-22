@@ -13249,21 +13249,48 @@ impl NoteStore for MockGraphStore {
 }
 
 impl MockGraphStore {
-    /// Ids of the notes that can no longer be reached: a known note whose
-    /// status is outside [`crate::notes::LIVE_NOTE_STATUSES`]. An id that is not
-    /// a note is never in this set (the Cypher only judges `:Note` ends).
+    /// Ids of the notes that no longer keep their links: a known note whose
+    /// status is outside [`crate::notes::LINK_KEEPING_NOTE_STATUSES`] (obsolete
+    /// or archived; a stale note keeps them). An id that is not a note is
+    /// never in this set (the Cypher only judges `:Note` ends).
     async fn inactive_note_ids(&self) -> std::collections::HashSet<Uuid> {
         self.notes
             .read()
             .await
             .values()
-            .filter(|n| !crate::notes::is_live_status(n.status))
+            .filter(|n| !crate::notes::keeps_links(n.status))
             .map(|n| n.id)
             .collect()
     }
 
+    /// Archive one pair: ONE archive per pair, and it never gets poorer. An
+    /// archive the pair already has is merged — the highest weight and the
+    /// highest reinforcement count of the two are kept — while the reason is
+    /// the one of this archiving. The same rule as `ARCHIVE_SYNAPSE_TAIL`.
+    fn merge_archive(
+        forgotten: &mut HashMap<(Uuid, Uuid), f64>,
+        forgotten_meta: &mut HashMap<(Uuid, Uuid), MockForgottenMeta>,
+        key: (Uuid, Uuid),
+        weight: f64,
+        reason: &str,
+        reinforcements: u32,
+    ) {
+        let kept = forgotten.get(&key).map_or(weight, |old| old.max(weight));
+        forgotten.insert(key, kept);
+        let kept_reinforcements = forgotten_meta
+            .get(&key)
+            .map_or(reinforcements, |old| old.reinforcements.max(reinforcements));
+        forgotten_meta.insert(
+            key,
+            MockForgottenMeta {
+                reason: reason.to_string(),
+                reinforcements: kept_reinforcements,
+            },
+        );
+    }
+
     /// The unordered pairs `(a, b, weight)` joined by a synapse with an end
-    /// that is no longer live, restricted to the pairs with an end in
+    /// that no longer keeps its links, restricted to the pairs with an end in
     /// `project_id` when given. Sorted, so a caller is deterministic.
     async fn inactive_synapse_pairs(&self, project_id: Option<Uuid>) -> Vec<(Uuid, Uuid, f64)> {
         let inactive = self.inactive_note_ids().await;
@@ -13894,8 +13921,9 @@ impl AnalyticsStore for MockGraphStore {
                 let key = ordered(*owner, *other);
                 let source = sources.get(&key).map(|s| s.as_str()).unwrap_or("cosine");
                 let reinforcements = meta.get(&key).map(|m| m.reinforcements).unwrap_or(0);
-                // The floor only holds between two live notes, and never lifts
-                // a weight (`DecayPolicy::decayed_in_pass`).
+                // An edge with a dead end is frozen until it is archived;
+                // otherwise decay, then the protection floor
+                // (`DecayPolicy::decayed_in_pass`).
                 let both_alive = !inactive.contains(owner) && !inactive.contains(other);
                 *weight = policy.decayed_in_pass(
                     *weight,
@@ -13976,15 +14004,13 @@ impl AnalyticsStore for MockGraphStore {
                 neighbors.retain(|(x, _)| *x != a);
             }
             let key = ordered(a, b);
-            // `insert` REPLACES the archive the pair already had: one archive
-            // per pair, never two.
-            forgotten.insert(key, weight);
-            forgotten_meta.insert(
+            Self::merge_archive(
+                &mut forgotten,
+                &mut forgotten_meta,
                 key,
-                MockForgottenMeta {
-                    reason: reason.to_string(),
-                    reinforcements: meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
-                },
+                weight,
+                reason,
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
             );
             report.archived += 1;
             if reason == FORGOTTEN_ENDPOINT_INACTIVE {
@@ -14043,13 +14069,13 @@ impl AnalyticsStore for MockGraphStore {
                 }
             }
             let key = if a < b { (a, b) } else { (b, a) };
-            forgotten.insert(key, weight);
-            forgotten_meta.insert(
+            Self::merge_archive(
+                &mut forgotten,
+                &mut forgotten_meta,
                 key,
-                MockForgottenMeta {
-                    reason: FORGOTTEN_ENDPOINT_INACTIVE.to_string(),
-                    reinforcements: meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
-                },
+                weight,
+                FORGOTTEN_ENDPOINT_INACTIVE,
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
             );
         }
         Ok(archived)

@@ -21,16 +21,17 @@ const SCAR_DECAY_PER_PASS: f64 = 0.02 * 0.05;
 
 /// Cypher predicate: `var` is a note that can no longer be reached.
 ///
-/// Only a `:Note` with a KNOWN status outside [`crate::notes::LIVE_NOTE_STATUSES`]
-/// (bound as `$live`). A `:Decision` end is not judged by a note's status, and a
+/// Only a `:Note` with a KNOWN status outside
+/// [`crate::notes::LINK_KEEPING_NOTE_STATUSES`] (bound as `$live`): `obsolete` or
+/// `archived`. A `stale` note keeps its edges. A `:Decision` end is not judged by a note's status, and a
 /// note with no status at all is left alone: unknown is not a reason to archive.
 pub(crate) fn inactive_note(var: &str) -> String {
     format!("({var}:Note AND {var}.status IS NOT NULL AND NOT {var}.status IN $live)")
 }
 
-/// [`crate::notes::LIVE_NOTE_STATUSES`], as the `$live` parameter.
+/// [`crate::notes::LINK_KEEPING_NOTE_STATUSES`], as the `$live` parameter.
 fn live_note_statuses() -> Vec<String> {
-    crate::notes::LIVE_NOTE_STATUSES
+    crate::notes::LINK_KEEPING_NOTE_STATUSES
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -41,19 +42,33 @@ fn live_note_statuses() -> Vec<String> {
 /// copied, plus `forgotten_at` and `forgotten_reason = $reason` — and the
 /// `SYNAPSE` goes. Never destroyed.
 ///
-/// The archive of the pair is REPLACED, not doubled: a pair archived, recreated
-/// by the backfill (`create_synapses` does not look at the archive) and archived
-/// again used to stack a second `:FORGOTTEN` edge.
+/// ONE archive per pair and direction, and it never gets POORER. A pair
+/// archived, recreated by the backfill (`create_synapses` does not look at the
+/// archive) and archived again used to stack a second `:FORGOTTEN` edge; simply
+/// replacing the first would let a fresh cosine edge (0.78, never reinforced)
+/// overwrite the history of the pair (0.9, five reinforcements). The archives
+/// are MERGED instead: the highest weight and the highest reinforcement count
+/// of the two are kept, the date and the reason are those of this archiving,
+/// and `first_forgotten_at` keeps the date the pair was first archived.
 pub(crate) const ARCHIVE_SYNAPSE_TAIL: &str = r#"
             WITH a, b, s
             LIMIT $cap
             OPTIONAL MATCH (a)-[old:FORGOTTEN]->(b)
-            WITH a, b, s, collect(old) AS stale
+            WITH a, b, s, collect(old) AS stale,
+                 max(old.weight) AS old_weight,
+                 max(old.reinforcement_count) AS old_rc,
+                 min(coalesce(old.first_forgotten_at, old.forgotten_at)) AS first_at
             FOREACH (x IN stale | DELETE x)
             CREATE (a)-[f:FORGOTTEN]->(b)
             SET f += properties(s),
+                f.weight = CASE WHEN old_weight IS NOT NULL AND old_weight > s.weight
+                                THEN old_weight ELSE s.weight END,
+                f.reinforcement_count =
+                    CASE WHEN old_rc IS NOT NULL AND old_rc > coalesce(s.reinforcement_count, 0)
+                         THEN old_rc ELSE s.reinforcement_count END,
                 f.forgotten_at = datetime(),
-                f.forgotten_reason = $reason
+                f.forgotten_reason = $reason,
+                f.first_forgotten_at = coalesce(first_at, datetime())
             DELETE s
             RETURN count(f) AS archived
 "#;
@@ -3609,7 +3624,8 @@ impl Neo4jClient {
             MATCH (a)-[s:SYNAPSE]->(b)
             WHERE true {guard}
             WITH s,
-                 // The protection floor only holds between two LIVE notes.
+                 // An edge with a dead end is FROZEN: it waits for step 2 at the
+                 // weight it had when its note stopped being reachable.
                  NOT ({inactive_a} OR {inactive_b}) AS alive,
                  coalesce(s.reinforcement_count, 0) AS rc,
                  CASE WHEN s.source = 'coactivation' THEN $half_life_coactivation
@@ -3629,12 +3645,14 @@ impl Neo4jClient {
             WITH s, rc, alive,
                  s.weight * (2 ^ (-(toFloat(elapsed)) / (h * 86400.0))) AS raw
             WITH s, rc,
-                 // `DecayPolicy::decayed_in_pass`: the floor stops a fall, it
-                 // never lifts — min(weight before, floor). A floor above the
-                 // stored weight (`legacy(_, 0.1)`: 0.75) used to RAISE it.
-                 CASE WHEN alive AND rc >= $protected_after AND raw < $protection_floor
-                      THEN CASE WHEN s.weight < $protection_floor
-                                THEN s.weight ELSE $protection_floor END
+                 // `DecayPolicy::decayed_in_pass`: frozen with a dead end;
+                 // otherwise a proven edge is HELD AT the floor (raised when it
+                 // is under it), and any other edge decays. The stamp moves in
+                 // every case, so a frozen edge whose note comes back is not
+                 // charged for the time it spent frozen.
+                 CASE WHEN NOT alive THEN s.weight
+                      WHEN rc >= $protected_after AND raw < $protection_floor
+                      THEN $protection_floor
                       ELSE raw END AS w
             SET s.weight = w, s.decayed_at = datetime()
             RETURN count(s) AS decayed,
@@ -3674,8 +3692,9 @@ impl Neo4jClient {
         let cap = policy.archive_cap(report.decayed);
 
         // ---- 2. Archive the edges that lead nowhere ----------------------
-        // An end that is no longer a live note (archived, obsolete, stale):
-        // nothing can travel the edge, and no status change ever cleaned it.
+        // An end that is a note somebody invalidated (obsolete, archived — a
+        // `stale` note keeps its edges): nothing can travel the edge, and no
+        // status change ever cleaned it. Step 1 left its weight untouched.
         // NO protection, age or degree condition here — a thrice-reinforced
         // edge towards an archived note was kept at the floor for ever
         // (measured 16/12/2026: 29 % of 552 410 edges). Archived, never
@@ -4842,18 +4861,41 @@ mod dead_end_archive_tests {
             .expect("creates the new one");
         assert!(stale < delete && delete < create, "{tail}");
         assert!(tail.contains("f += properties(s)"), "keeps every property");
+        // ...and the merge never impoverishes: what the old archive had is read
+        // BEFORE it is deleted, and the richer of the two is written AFTER the
+        // copy of the edge's own properties.
+        let read_weight = tail
+            .find("max(old.weight) AS old_weight")
+            .expect("old weight");
+        let read_rc = tail
+            .find("max(old.reinforcement_count) AS old_rc")
+            .expect("old counter");
+        assert!(read_weight < delete && read_rc < delete, "{tail}");
+        let copy = tail.find("f += properties(s)").unwrap();
+        let keep_weight = tail
+            .find("THEN old_weight ELSE s.weight END")
+            .expect("the highest weight");
+        let keep_rc = tail
+            .find("THEN old_rc ELSE s.reinforcement_count END")
+            .expect("the highest counter");
+        assert!(copy < keep_weight && copy < keep_rc, "{tail}");
+        assert!(tail.contains("f.first_forgotten_at = coalesce(first_at, datetime())"));
         assert!(tail.contains("f.forgotten_reason = $reason"));
         assert!(tail.contains("LIMIT $cap"), "bounded");
     }
 
-    /// The predicate of a dead end: a note with a KNOWN status that is not
-    /// live. A decision, or a note without status, is never judged.
+    /// The predicate of a dead end: a note with a KNOWN status that does not
+    /// keep its links. A decision, or a note without status, is never judged;
+    /// a `stale` note keeps its edges.
     #[test]
     fn the_dead_end_predicate_only_judges_a_note_with_a_known_status() {
         assert_eq!(
             inactive_note("b"),
             "(b:Note AND b.status IS NOT NULL AND NOT b.status IN $live)"
         );
-        assert_eq!(crate::notes::LIVE_NOTE_STATUSES, ["active", "needs_review"]);
+        assert_eq!(
+            crate::notes::LINK_KEEPING_NOTE_STATUSES,
+            ["active", "needs_review", "stale"]
+        );
     }
 }

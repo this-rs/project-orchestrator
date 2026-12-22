@@ -621,21 +621,28 @@ async fn test_data_migrations_repair_an_upgraded_install() {
         0.5
     );
 
-    // Edges that lead nowhere: an end that is no longer a live note. The pass
-    // archives them whatever their reinforcement count (the floor used to keep
-    // them for ever), the catch-up clears the stock, and an older archive of
-    // the pair is REPLACED, not doubled.
+    // Edges that lead nowhere: an end that is a note somebody invalidated
+    // (obsolete, archived). The pass archives them whatever their reinforcement
+    // count (the floor used to keep them for ever) and WITHOUT decaying them
+    // first; the catch-up clears the stock; and an older archive of the pair is
+    // MERGED — one archive per direction, keeping the richer weight and counter.
     let x = Uuid::new_v4();
     cleanup.later(DELETE_SCOPE, x.to_string());
     raw.run(
         query(
-            "CREATE (a:Note {id: randomUUID(), project_id: $p, status: 'active'})
-             CREATE (b:Note {id: randomUUID(), project_id: $p, status: 'archived'})
+            // `decayed_at` a month back: an edge the pass did decay would have
+            // lost nearly all of its 0.6 (half-life ~2 days).
+            "CREATE (a:Note {id: randomUUID(), project_id: $p, status: 'active', name: 'a'})
+             CREATE (b:Note {id: randomUUID(), project_id: $p, status: 'archived', name: 'b'})
              CREATE (a)-[:SYNAPSE {weight: 0.6, source: 'coactivation', reinforcement_count: 5,
-                     created_at: datetime(), last_reinforced_at: datetime()}]->(b)
+                     created_at: datetime(), last_reinforced_at: datetime(),
+                     decayed_at: datetime() - duration({days: 30})}]->(b)
              CREATE (b)-[:SYNAPSE {weight: 0.6, source: 'coactivation', reinforcement_count: 5,
-                     created_at: datetime(), last_reinforced_at: datetime()}]->(a)
-             CREATE (a)-[:FORGOTTEN {weight: 0.01, forgotten_reason: 'decay'}]->(b)",
+                     created_at: datetime(), last_reinforced_at: datetime(),
+                     decayed_at: datetime() - duration({days: 30})}]->(a)
+             CREATE (a)-[:FORGOTTEN {weight: 0.95, reinforcement_count: 9,
+                     forgotten_reason: 'decay',
+                     forgotten_at: datetime() - duration({days: 90})}]->(b)",
         )
         .param("p", x.to_string()),
     )
@@ -646,11 +653,38 @@ async fn test_data_migrations_repair_an_upgraded_install() {
         (2, 2),
         "two directed edges towards an archived note, both protected"
     );
+    // Writing needs a project: refused by name, and nothing moves.
+    let refused =
+        project_orchestrator::neurons::forgetting::archive_inactive_synapses(&client, None, false)
+            .await
+            .expect_err("a write without a project is refused");
+    assert!(
+        refused.to_string().starts_with(
+            project_orchestrator::neurons::forgetting::ARCHIVE_INACTIVE_REQUIRES_PROJECT
+        ),
+        "{refused}"
+    );
+    assert_eq!(
+        client.count_inactive_synapses(Some(x)).await.unwrap(),
+        (2, 2),
+        "the refusal wrote nothing"
+    );
     let dead_end_pass = client.decay_project_synapses(x, &policy()).await.unwrap();
     assert_eq!(
         (dead_end_pass.archived, dead_end_pass.archived_inactive),
         (1, 1),
         "the pass archives a dead end despite its 5 reinforcements, within its cap: {dead_end_pass:?}"
+    );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p})-[s:SYNAPSE]->() WHERE s.weight = 0.6
+             RETURN count(s) AS c",
+            &x.to_string()
+        )
+        .await,
+        1,
+        "the dead end the cap left is FROZEN: a month of decay did not touch its 0.6"
     );
     assert_eq!(
         client.archive_inactive_synapses(Some(x)).await.unwrap(),
@@ -674,26 +708,118 @@ async fn test_data_migrations_repair_an_upgraded_install() {
     assert_eq!(
         count(
             &raw,
-            "MATCH (:Note {project_id: $p})-[f:FORGOTTEN]->()
-             WHERE f.forgotten_reason = 'endpoint_inactive' AND f.reinforcement_count = 5
-               AND f.weight > 0.5
-             RETURN count(f) AS c",
-            &x.to_string()
-        )
-        .await,
-        2,
-        "one archive per direction, counters and weight kept"
-    );
-    assert_eq!(
-        count(
-            &raw,
             "MATCH (:Note {project_id: $p})-[f:FORGOTTEN]->() RETURN count(f) AS c",
             &x.to_string()
         )
         .await,
         2,
-        "the older archive of the pair was replaced, not doubled"
+        "one archive per direction: the older archive of the pair was merged, not doubled"
     );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p})-[f:FORGOTTEN]->()
+             WHERE f.forgotten_reason = 'endpoint_inactive' AND f.forgotten_at IS NOT NULL
+               AND f.first_forgotten_at IS NOT NULL
+             RETURN count(f) AS c",
+            &x.to_string()
+        )
+        .await,
+        2,
+        "the reason and the dates are those of this archiving"
+    );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p, name: 'b'})-[f:FORGOTTEN]->()
+             WHERE f.weight = 0.6 AND f.reinforcement_count = 5
+             RETURN count(f) AS c",
+            &x.to_string()
+        )
+        .await,
+        1,
+        "no older archive in that direction: the edge's own weight and counter, undecayed"
+    );
+    assert_eq!(
+        count(
+            &raw,
+            "MATCH (:Note {project_id: $p, name: 'a'})-[f:FORGOTTEN]->()
+             WHERE f.weight = 0.95 AND f.reinforcement_count = 9
+               AND f.first_forgotten_at < datetime() - duration({days: 60})
+               AND f.forgotten_at > datetime() - duration({days: 1})
+             RETURN count(f) AS c",
+            &x.to_string()
+        )
+        .await,
+        1,
+        "the richer archive (0.95, 9 reinforcements) was NOT overwritten by the edge (0.6, 5), \
+         and the date of the first archiving is kept"
+    );
+
+    // `stale` keeps its edges (only obsolete / archived lose them), and a
+    // proven edge between two notes that keep their links is HELD AT the floor:
+    // raised to 0.15 when under it — never to the 0.75 `legacy(_, 0.1)` used to
+    // have as its floor — and not raised when it is above.
+    let y = Uuid::new_v4();
+    cleanup.later(DELETE_SCOPE, y.to_string());
+    raw.run(
+        query(
+            "CREATE (c:Note {id: randomUUID(), project_id: $p, status: 'active'})
+             CREATE (d:Note {id: randomUUID(), project_id: $p, status: 'stale'})
+             CREATE (e:Note {id: randomUUID(), project_id: $p, status: 'needs_review'})
+             CREATE (c)-[:SYNAPSE {weight: 0.6, source: 'coactivation', reinforcement_count: 0,
+                     created_at: datetime(), last_reinforced_at: datetime(),
+                     decayed_at: datetime(), tag: 'stale'}]->(d)
+             CREATE (c)-[:SYNAPSE {weight: 0.3, source: 'coactivation', reinforcement_count: 3,
+                     created_at: datetime(), last_reinforced_at: datetime(),
+                     decayed_at: datetime(), tag: 'above'}]->(e)
+             CREATE (e)-[:SYNAPSE {weight: 0.05, source: 'coactivation', reinforcement_count: 3,
+                     created_at: datetime(), last_reinforced_at: datetime(),
+                     decayed_at: datetime(), tag: 'under'}]->(c)",
+        )
+        .param("p", y.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client.count_inactive_synapses(Some(y)).await.unwrap(),
+        (0, 0),
+        "a stale end is not a dead end"
+    );
+    let legacy = project_orchestrator::neurons::forgetting::DecayPolicy::legacy(0.01, 0.1);
+    let kept = client.decay_project_synapses(y, &legacy).await.unwrap();
+    assert_eq!(kept.archived_inactive, 0, "{kept:?}");
+    for (tag, predicate, why) in [
+        (
+            "stale",
+            "true",
+            "the edge towards a stale note is still a SYNAPSE",
+        ),
+        (
+            "above",
+            "s.weight <= 0.3 AND s.weight >= 0.15",
+            "a proven edge at 0.3 is not raised by a legacy pass",
+        ),
+        (
+            "under",
+            "s.weight > 0.1499 AND s.weight < 0.1501",
+            "a proven edge at 0.05 is raised to the floor, 0.15, no higher",
+        ),
+    ] {
+        assert_eq!(
+            count(
+                &raw,
+                &format!(
+                    "MATCH (:Note {{project_id: $p}})-[s:SYNAPSE {{tag: '{tag}'}}]->()
+                     WHERE {predicate} RETURN count(s) AS c"
+                ),
+                &y.to_string()
+            )
+            .await,
+            1,
+            "{why}"
+        );
+    }
 
     // ------------------------------------------------------------------
     // 5b. Dormant project (no sync nor chat for weeks): its knowledge is

@@ -1213,7 +1213,7 @@ fn admin_tool() -> ToolDefinition {
                 },
                 "path": {"type": "string", "description": "Directory path (sync_directory/start_watch)"},
                 "dry_run": {"type": "boolean", "description": "Report only, write nothing (purge_auto_observed/archive_inactive_synapses, default true)"},
-                "project_id": {"type": "string", "description": "Project UUID (sync_directory/start_watch/update_staleness_scores/update_energy_scores/update_fabric_scores/bootstrap_knowledge_fabric/detect_skills/audit_gaps/persist_health_report/detect_stagnation/deep_maintenance/learning_metrics/seed_prompt_fragments/analyze_runner_feedback)"},
+                "project_id": {"type": "string", "description": "Project UUID (sync_directory/start_watch/update_staleness_scores/update_energy_scores/update_fabric_scores/bootstrap_knowledge_fabric/detect_skills/audit_gaps/persist_health_report/detect_stagnation/deep_maintenance/learning_metrics/seed_prompt_fragments/analyze_runner_feedback/purge_auto_observed/archive_inactive_synapses — archive_inactive_synapses requires it when dry_run=false)"},
                 "query": {"type": "string", "description": "Search query (search_neurons)"},
                 "note_ids": {"type": "array", "items": {"type": "string"}, "description": "Note UUIDs to co-activate (reinforce_neurons, min 2)"},
                 "energy_boost": {"type": "number", "description": "Energy boost amount 0-1 (reinforce_neurons, default 0.2)"},

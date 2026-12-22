@@ -2655,8 +2655,8 @@ pub trait AnalyticsStore: Send + Sync {
         self.decay_synapses(policy).await
     }
 
-    /// The `SYNAPSE` edges with an end that is no longer a live note
-    /// ([`crate::notes::LIVE_NOTE_STATUSES`]): `(edges, of which reinforced
+    /// The `SYNAPSE` edges with an end that no longer keeps its links
+    /// ([`crate::notes::LINK_KEEPING_NOTE_STATUSES`]): `(edges, of which reinforced
     /// `protected_after` times)`. Read-only. `project_id` restricts to the
     /// edges with an end in that project; `None` is the whole instance.
     async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)>;
