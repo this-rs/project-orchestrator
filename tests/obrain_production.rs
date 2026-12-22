@@ -156,6 +156,7 @@ struct World {
     worked: TaskNode,
     free: TaskNode,
     step: StepNode,
+    constraint: ConstraintNode,
     asked: DecisionNode,
     /// Held by the first project; it superseded `replaced`.
     direct: DecisionNode,
@@ -225,6 +226,12 @@ impl World {
                 execution_context: None,
                 persona: None,
             },
+            constraint: ConstraintNode {
+                id: Uuid::new_v4(),
+                constraint_type: ConstraintType::Style,
+                description: "c".into(),
+                enforced_by: None,
+            },
             asked: a_decision("asked", 10),
             direct: a_decision("direct", 20),
             replaced: a_decision("replaced", 1),
@@ -261,6 +268,9 @@ impl World {
             s.create_task(self.plan.id, task).await.unwrap();
         }
         s.create_step(self.worked.id, &self.step).await.unwrap();
+        s.create_constraint(self.plan.id, &self.constraint)
+            .await
+            .unwrap();
         s.create_decision(self.worked.id, &self.asked)
             .await
             .unwrap();
@@ -303,6 +313,8 @@ impl World {
         // The date of a link is the time of the write: two worlds differ in it.
         produced.sort();
         json!({
+            "plan": s.get_plan(self.plan.id).await.unwrap(),
+            "constraint": s.get_constraint(self.constraint.id).await.unwrap(),
             "worked": s.get_task_with_full_details(self.worked.id).await.unwrap(),
             "free": s.get_task_with_full_details(self.free.id).await.unwrap(),
             "of the project": accepted(self.project.id).await.unwrap(),
@@ -369,6 +381,8 @@ enum Act {
     Consent,
     Mark,
     DeleteTask,
+    DeletePlan,
+    DeleteConstraint,
     DeleteDecision,
     DeleteCommit,
     DeleteNote,
@@ -403,6 +417,8 @@ impl Act {
                 Ok(())
             }
             Self::DeleteTask => s.delete_task(w.worked.id).await.map(|_| ()),
+            Self::DeletePlan => s.delete_plan(w.plan.id).await,
+            Self::DeleteConstraint => s.delete_constraint(w.constraint.id).await,
             Self::DeleteDecision => s.delete_decision(w.asked.id).await,
             Self::DeleteCommit => s.delete_commit(&w.commit.hash).await,
             Self::DeleteNote => s.delete_note(w.note.id).await.map(|_| ()),
@@ -432,6 +448,12 @@ async fn a_write_cut_at_any_engine_write_is_wholly_done_or_not_done() {
         // The marker; the decision left to the two projects; the step, marked, detached and
         // deleted; the plan, the decision, the commit; the task.
         (Act::DeleteTask, 10, 1),
+        // Its marker, those of its two tasks; the decision left to the two projects; the step,
+        // as above; the task and its three edges, the other and its one; the constraint, marked,
+        // detached and deleted; the two projects; the plan.
+        (Act::DeletePlan, 20, 1),
+        // The marker; the plan; the constraint.
+        (Act::DeleteConstraint, 3, 1),
         // The marker; the task, the run; the decision.
         (Act::DeleteDecision, 4, 1),
         // The marker; the task; the commit.
@@ -797,6 +819,51 @@ async fn an_end_that_could_not_be_read_refuses_the_lists_it_is_in() {
     );
 }
 
+/// What hangs on a plan and could not be read, or is of a domain that is not ported, would be left
+/// hanging from nothing: the plan is not deleted, and neither is anything it holds.
+#[tokio::test]
+async fn a_plan_is_not_deleted_without_all_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new();
+    let id = |id: Uuid| ("id", id.to_string());
+    for (label, key, property, word) in [
+        (
+            "Constraint",
+            id(world.constraint.id),
+            "description",
+            "contraintes",
+        ),
+        ("Step", id(world.step.id), "description", "partie"),
+        ("Task", id(world.free.id), "description", "partie"),
+        ("Decision", id(world.asked.id), "description", "quarantaine"),
+    ] {
+        let base = dir.path().join(label);
+        let store = damaged(&base, &world, label, key, (property, None)).await;
+        refused(store.delete_plan(world.plan.id).await, word);
+        assert!(store.get_plan(world.plan.id).await.unwrap().is_some());
+        assert!(store.get_task(world.worked.id).await.unwrap().is_some());
+        assert_eq!(store.noeuds_de_label_pour_test("Constraint"), 1, "{label}");
+    }
+    let id = id(world.plan.id);
+    let base = dir.path().join("Plan");
+    let store = damaged(&base, &world, "Plan", id, ("title", None)).await;
+    refused(store.delete_plan(world.plan.id).await, "quarantaine");
+
+    // An edge that no ported domain draws, on the plan, then on one of its tasks.
+    for from in [("Plan", world.plan.id), ("Task", world.free.id)] {
+        let base = dir.path().join(format!("foreign-{}", from.0));
+        let store = open(&base).await;
+        world.write(&store).await;
+        let to = ("Skill", world.skill.id);
+        assert!(store.creer_arete_brute_pour_test(from, to, "REQUIRES"));
+        store.close().await.unwrap();
+        let store = open(&base).await;
+        refused(store.delete_plan(world.plan.id).await, "REQUIRES");
+        assert!(store.get_plan(world.plan.id).await.unwrap().is_some());
+        assert!(store.get_task(world.worked.id).await.unwrap().is_some());
+    }
+}
+
 /// Neo4j writes nothing for these, and does not say so.
 #[tokio::test]
 async fn an_execution_of_nothing_is_refused() {
@@ -819,13 +886,18 @@ async fn an_execution_of_nothing_is_refused() {
     assert_eq!(executions.unwrap().len(), 1);
 }
 
-/// A deletion of a task that a kill cut is finished at open, its decision left to the projects of
-/// the plan, even when the plan itself does not read. When one of the projects does not, the task
-/// is kept and named, its decision still refuses the lists; once the project reads again, opening
-/// finishes the deletion.
+/// The deletion of a task, or of its plan, that a kill cut is finished at open, its decision left
+/// to the projects of the plan, even when the plan itself does not read. When one of the projects
+/// does not, what was to go is kept and named, the decision still refuses the lists; once the
+/// project reads again, opening finishes the deletion.
 #[tokio::test]
 async fn a_cut_deletion_leaves_the_decision_to_its_projects_or_waits() {
-    for (label, property, waits) in [("Plan", "title", false), ("Project", "name", true)] {
+    for (act, label, property, waits) in [
+        (Act::DeleteTask, "Plan", "title", false),
+        (Act::DeleteTask, "Project", "name", true),
+        (Act::DeletePlan, "Plan", "title", false),
+        (Act::DeletePlan, "Project", "name", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
         let world = World::new();
@@ -833,7 +905,7 @@ async fn a_cut_deletion_leaves_the_decision_to_its_projects_or_waits() {
         world.write(&store).await;
         // Cut after the marker.
         store.interrompre_au_prochain(Interruption::AvantEtape(2));
-        assert!(store.delete_task(world.worked.id).await.is_err());
+        assert!(act.run(&store, &world).await.is_err());
         drop(store);
         let id = match label {
             "Plan" => world.plan.id.to_string(),
@@ -867,6 +939,10 @@ async fn a_cut_deletion_leaves_the_decision_to_its_projects_or_waits() {
         }
         let store = open(&base).await;
         assert!(store.get_task(world.worked.id).await.unwrap().is_none());
+        if matches!(act, Act::DeletePlan) {
+            assert!(store.get_plan(world.plan.id).await.unwrap().is_none());
+            assert!(store.get_task(world.free.id).await.unwrap().is_none());
+        }
         let items = accepted(&store, None).await.unwrap();
         let asked = items.iter().find(|i| i.decision.id == world.asked.id);
         assert_eq!(asked.expect("the decision is there").task_id, None);
@@ -879,7 +955,7 @@ async fn a_cut_deletion_leaves_the_decision_to_its_projects_or_waits() {
             edges.filter(|e| &*e.edge_type == "HAS_DECISION").count()
         })
         .await;
-        assert_eq!(held, 2, "{label}: both projects hold it");
+        assert_eq!(held, 2, "{act:?}, {label}: both projects hold it");
     }
 }
 
