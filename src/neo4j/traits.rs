@@ -1649,7 +1649,7 @@ pub trait ReleaseStore: Send + Sync {
     // Project stats
     // ========================================================================
 
-    /// Get project progress stats
+    /// Get project progress stats (total, completed, in_progress, pending)
     async fn get_project_progress(&self, project_id: Uuid) -> Result<(u32, u32, u32, u32)>;
 
     /// Get all task dependencies for a project (across all plans)
