@@ -1604,7 +1604,27 @@ impl Neo4jClient {
         // Le même filtre aux deux échelles ; ce qui change est le périmètre, et le fait que
         // l'échelle globale exige une ESCALADE mesurée (des ancres dans plusieurs projets)
         // ou une naissance globale.
-        let cypher = match project {
+        //
+        // La requête ne CLASSE pas : elle remonte les éligibles avec leur mesure, et
+        // `rank_foundation` les ordonne. Le `LIMIT $bound` n'est qu'une borne de sûreté
+        // (`FOUNDATION_CANDIDATE_BOUND`), posée AVANT le comptage des liens pour que ce
+        // comptage ne parcoure jamais plus de `$bound` notes. Le filtre de poids est dans
+        // le WHERE du motif SYNAPSE, sur l'arête : seuls les voisins d'un lien fort sont
+        // agrégés, au lieu de tous les voisins de toutes les notes éligibles.
+        const STRONG_LINKS: &str = r#"
+                WITH n, anchors,
+                     CASE n.importance WHEN 'critical' THEN 0 ELSE 1 END AS tier
+                ORDER BY tier, coalesce(n.energy, 0.0) DESC, n.id
+                LIMIT $bound
+                OPTIONAL MATCH (n)-[s:SYNAPSE]-(m:Note)
+                WHERE s.weight >= $min_weight
+                  AND m.status IN ['active', 'needs_review']
+                  AND m.id <> n.id
+                WITH n, anchors, count(DISTINCT m) AS strong_links
+                RETURN n.id AS id, n.importance AS importance, anchors, strong_links,
+                       coalesce(n.energy, 0.0) AS energy
+                "#;
+        let eligible = match project {
             Some(_) => {
                 r#"
                 MATCH (n:Note {project_id: $project})
@@ -1614,11 +1634,6 @@ impl Neo4jClient {
                 OPTIONAL MATCH (n)-[:LINKED_TO]->(f:File)
                 WITH n, count(DISTINCT f) AS anchors
                 WHERE anchors > 0
-                OPTIONAL MATCH (n)-[s:SYNAPSE]-()
-                WITH n, anchors, count(DISTINCT s) AS synapses
-                RETURN n.id AS id, anchors, synapses, coalesce(n.energy, 0.0) AS energy
-                ORDER BY synapses DESC, energy DESC, n.id
-                LIMIT $limit
                 "#
             }
             None => {
@@ -1631,21 +1646,19 @@ impl Neo4jClient {
                 WITH n, collect(DISTINCT f.project_id) AS projs, count(DISTINCT f) AS anchors
                 WITH n, anchors, [p IN projs WHERE p IS NOT NULL] AS ps
                 WHERE (size(ps) >= 2) OR (n.project_id IS NULL AND anchors > 0)
-                OPTIONAL MATCH (n)-[s:SYNAPSE]-()
-                WITH n, anchors, count(DISTINCT s) AS synapses
-                RETURN n.id AS id, anchors, synapses, coalesce(n.energy, 0.0) AS energy
-                ORDER BY synapses DESC, energy DESC, n.id
-                LIMIT $limit
                 "#
             }
         };
+        let cypher = format!("{eligible}{STRONG_LINKS}");
+        let bound = crate::graph::rules::FOUNDATION_CANDIDATE_BOUND;
 
         let mut rows = self
             .graph
             .execute(
-                query(cypher)
+                query(&cypher)
                     .param("project", project.map(|p| p.to_string()))
-                    .param("limit", limit as i64),
+                    .param("bound", bound as i64)
+                    .param("min_weight", crate::graph::rules::STRONG_LINK_MIN_WEIGHT),
             )
             .await?;
         let mut out = Vec::new();
@@ -1654,26 +1667,29 @@ impl Neo4jClient {
             let Ok(note) = Uuid::parse_str(&id) else {
                 continue;
             };
+            let importance: String = row.get("importance").unwrap_or_default();
             let anchors: i64 = row.get("anchors").unwrap_or(0);
-            let synapses: i64 = row.get("synapses").unwrap_or(0);
+            let strong_links: i64 = row.get("strong_links").unwrap_or(0);
             let energy: f64 = row.get("energy").unwrap_or(0.0);
-            out.push(crate::graph::rules::FoundationCandidate {
+            out.push(crate::graph::rules::FoundationCandidate::measured(
                 note,
-                score: crate::graph::rules::rank_score(synapses, anchors, energy),
+                importance == "critical",
+                strong_links,
                 anchors,
-                synapses,
                 energy,
-            });
+            ));
         }
-        // Re-rank in Rust: the score is the single definition of « what comes first », and
-        // it must be the same one the tests exercise.
-        out.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.note.cmp(&b.note))
-        });
-        Ok(out)
+        if out.len() >= bound {
+            // « la part lue est dite » : au-delà de la borne, des éligibles n'ont pas été
+            // scorés. Le classement reste déterministe, mais il n'est plus exhaustif.
+            tracing::warn!(
+                bound,
+                scope = ?project,
+                "ranked_foundation: the safety bound was reached, some eligible notes were not scored"
+            );
+        }
+        // Le score, le tri et la troncature : une seule définition, celle des tests.
+        Ok(crate::graph::rules::rank_foundation(out, limit))
     }
 
     /// See [`crate::neo4j::GraphStore::list_session_episodes`]. A payload that no longer

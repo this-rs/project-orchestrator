@@ -236,13 +236,45 @@ impl KnowledgeScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoundationCandidate {
     pub note: Uuid,
-    /// Degré de co-activation : le seul signal d'usage qui existe aujourd'hui.
+    /// Historiquement le degré brut de co-activation. Ce degré n'est plus compté (voir
+    /// [`rank_score`]) : le champ est conservé pour les lecteurs existants et vaut
+    /// désormais la même chose que [`Self::strong_links`].
     pub synapses: i64,
     /// Nombre de fichiers du projet qui ancrent la note.
     pub anchors: i64,
     pub energy: f64,
     /// Le score déterministe qui a servi à classer.
     pub score: f64,
+    /// Les LIENS FORTS : voisins distincts, de statut vivant (`active` / `needs_review`),
+    /// reliés par une SYNAPSE de poids >= [`STRONG_LINK_MIN_WEIGHT`]. Non plafonné ici :
+    /// le plafond ([`STRONG_LINKS_CAP`]) est appliqué par le score.
+    #[serde(default)]
+    pub strong_links: i64,
+    /// La note est d'importance `critical` (sinon `high` : les deux seules éligibles).
+    #[serde(default)]
+    pub critical: bool,
+}
+
+impl FoundationCandidate {
+    /// Un candidat à partir de sa mesure : le score est calculé ICI, par [`rank_score`],
+    /// pour que le vrai store et le mock ne puissent pas en avoir deux définitions.
+    pub fn measured(
+        note: Uuid,
+        critical: bool,
+        strong_links: i64,
+        anchors: i64,
+        energy: f64,
+    ) -> Self {
+        Self {
+            note,
+            synapses: strong_links,
+            anchors,
+            energy,
+            score: rank_score(critical, strong_links, anchors, energy),
+            strong_links,
+            critical,
+        }
+    }
 }
 
 /// What the self knows, and how much of it was read.
@@ -314,29 +346,105 @@ pub const SESSION_CO_ACTIVATION: Rule = Rule {
     target_label: "Note",
 };
 
+/// Poids minimal d'une SYNAPSE pour compter comme LIEN FORT.
+///
+/// Un lien né d'une similarité ou d'une co-occurrence unique reste faible ; 0,5 demande
+/// qu'il ait été renforcé. Sur la base mesurée le 16/12/2026 le poids MOYEN était 0,22 :
+/// le seuil écarte donc la masse des liens gonflés. Valeur choisie, PAS calibrée sur une
+/// distribution mesurée des poids — à réviser quand cette distribution sera connue.
+pub const STRONG_LINK_MIN_WEIGHT: f64 = 0.5;
+
+/// Plafond des liens forts comptés par le score.
+///
+/// Au-delà, « plus connectée » ne veut plus dire « plus utile » : 20 liens forts valent
+/// 40 points, un de moins que la prime d'une note `critical`. Non calibré non plus.
+pub const STRONG_LINKS_CAP: i64 = 20;
+
+/// Plafond des ancres comptées par le score : une note liée à 1 741 fichiers est souvent
+/// une note de structure, pas une leçon.
+pub const FOUNDATION_ANCHORS_CAP: i64 = 10;
+
+/// Prime d'une note `critical` sur une note `high`.
+///
+/// Un point de plus que le maximum des liens forts (2 × [`STRONG_LINKS_CAP`] = 40) : à
+/// ancres et énergie égales, une note `critical` passe devant une note `high`, quel que
+/// soit le nombre de liens de celle-ci. À 40, les deux étaient à égalité et l'identifiant
+/// décidait. La prime ne rend PAS l'importance absolue : une note `high` très ancrée et
+/// très liée (jusqu'à 40 + 10 + 10 = 60) peut encore passer devant une note `critical`
+/// isolée (41 + 1 + 8 = 50).
+pub const FOUNDATION_CRITICAL_BONUS: f64 = 41.0;
+
+/// Borne de sûreté de la lecture des éligibles, AVANT le score.
+///
+/// La requête ne classe plus : elle remonte les éligibles et le score les ordonne en Rust.
+/// Cette borne empêche seulement une lecture illimitée ; elle coupe sur
+/// `critical d'abord, énergie décroissante, identifiant`, et l'atteindre est journalisé.
+/// Une fondation compte 6 à 8 notes : 500 éligibles laissent une marge de deux ordres de
+/// grandeur. Non calibré sur une base mesurée.
+pub const FOUNDATION_CANDIDATE_BOUND: usize = 500;
+
 /// Le classement d'une note dans une fondation. Une seule définition, pure.
 ///
-/// `2·synapses + anchors(plafonné à 50) + 10·énergie`.
+/// `41·(critical) + 2·min(liens_forts, 20) + min(ancres, 10) + 10·énergie`.
 ///
-/// - les **synapses** pèsent double : c'est le seul signal d'usage qui existe aujourd'hui
-///   (`activation_count` est à 0 partout — mesuré sur 28 870 notes) ;
-/// - les **ancres** sont plafonnées : une note liée à 1 741 fichiers écraserait tout le
-///   reste, et « ancrée partout » n'est pas « plus vraie » — c'est souvent une note de
-///   structure, pas une leçon ;
+/// - l'**importance** passe devant : c'est la seule chose qu'une personne a DITE de la
+///   note ;
+/// - les **liens forts** ([`STRONG_LINK_MIN_WEIGHT`], voisins distincts et vivants) sont
+///   plafonnés à [`STRONG_LINKS_CAP`] : ils pèsent au plus 40 points ;
+/// - les **ancres** sont plafonnées à [`FOUNDATION_ANCHORS_CAP`] ;
 /// - l'**énergie** vaut 10 points au maximum : elle départage, elle ne domine pas.
-pub fn rank_score(synapses: i64, anchors: i64, energy: f64) -> f64 {
-    2.0 * synapses as f64 + anchors.clamp(0, 50) as f64 + 10.0 * energy
+///
+/// POURQUOI LE DEGRÉ BRUT A ÉTÉ ABANDONNÉ. L'ancienne formule était
+/// `2·synapses + min(ancres, 50) + 10·énergie`, sur `count(DISTINCT s)` de
+/// `(n)-[s:SYNAPSE]-()` : non orienté (les liens existent dans les deux sens, donc compte
+/// doublé), sans filtre de poids ni de statut du voisin, et précédé d'un
+/// `ORDER BY synapses DESC LIMIT` dans le Cypher qui choisissait les notes AVANT le score.
+/// Sur une base réelle où les SYNAPSE avaient gonflé (mesuré le 16/12/2026 : 552 410 liens
+/// pour 2 201 notes actives, poids moyen 0,22, 29 % vers des notes archivées ou obsolètes),
+/// une note `high` à 300 liens faibles valait 2·300 + 1 + 8 = 609 et une note `critical` à
+/// 2 liens forts valait 2·2 + 1 + 10 = 15 : la sélection suivait la connectivité, pas
+/// l'utilité.
+///
+/// À ancres et énergie égales, une note `critical` sans lien fort (41) passe devant une
+/// note `high` à 20 liens forts ou plus (40) : voir [`FOUNDATION_CRITICAL_BONUS`].
+pub fn rank_score(critical: bool, strong_links: i64, anchors: i64, energy: f64) -> f64 {
+    let importance = if critical {
+        FOUNDATION_CRITICAL_BONUS
+    } else {
+        0.0
+    };
+    importance
+        + 2.0 * strong_links.clamp(0, STRONG_LINKS_CAP) as f64
+        + anchors.clamp(0, FOUNDATION_ANCHORS_CAP) as f64
+        + 10.0 * energy
+}
+
+/// Ordonne des candidats et garde les `limit` premiers. LA définition du tri : score
+/// décroissant, puis identifiant — partagée par le vrai store et par le mock, pour que
+/// « ce qui vient en premier » ne soit écrit qu'une fois.
+pub fn rank_foundation(
+    mut candidates: Vec<FoundationCandidate>,
+    limit: usize,
+) -> Vec<FoundationCandidate> {
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.note.cmp(&b.note))
+    });
+    candidates.truncate(limit);
+    candidates
 }
 
 /// `(:Agent)-[:KNOWS {scope:'project'}]->(:Note)` — la fondation d'UN projet.
 ///
 /// Ce qu'une personne qui travaille sur ce projet doit avoir sous la main : ses notes
-/// actives, importantes, fraîches, ancrées dans du code du projet, classées par résonance.
+/// actives, importantes, fraîches, ancrées dans du code du projet, classées par [`rank_score`].
 pub const AGENT_KNOWS_PROJECT: Rule = Rule {
     name: "agent-knows-project",
     justification: "Une note active, importante, fraîche et ancrée dans le code d'un \
                     projet est le socle de CE projet : elle devient une connaissance \
-                    d'échelle projet, classée par résonance mesurée.",
+                    d'échelle projet, classée par importance puis liens forts mesurés.",
     edge: "KNOWS",
     target_label: "Note",
 };
@@ -540,7 +648,16 @@ pub async fn run_with(
     }
 }
 
-/// La fondation d'échelle PROJET : pour chaque projet, ses notes les plus résonnées.
+/// L'importance d'un candidat, telle que la mesure d'une arête la dit.
+fn importance_word(critical: bool) -> &'static str {
+    if critical {
+        "critical"
+    } else {
+        "high"
+    }
+}
+
+/// La fondation d'échelle PROJET : pour chaque projet, ses notes les mieux classées.
 async fn run_agent_knows_project(graph: &dyn GraphStore) -> anyhow::Result<RuleOutcome> {
     let self_id = graph.agent_identity_namespace().await?;
     graph.ensure_agent(self_id, None).await?;
@@ -576,8 +693,12 @@ async fn run_agent_knows_project(graph: &dyn GraphStore) -> anyhow::Result<RuleO
             let provenance = AccountableProvenance::scored(
                 AGENT_KNOWS_PROJECT.name,
                 format!(
-                    "projet {}, {} synapse(s), {} ancre(s), énergie {:.2}",
-                    project.slug, c.synapses, c.anchors, c.energy
+                    "projet {}, {}, {} lien(s) fort(s), {} ancre(s), énergie {:.2}",
+                    project.slug,
+                    importance_word(c.critical),
+                    c.strong_links,
+                    c.anchors,
+                    c.energy
                 ),
                 c.score,
             )?;
@@ -644,8 +765,11 @@ async fn run_agent_knows_global(graph: &dyn GraphStore) -> anyhow::Result<RuleOu
         let provenance = AccountableProvenance::scored(
             AGENT_KNOWS_GLOBAL.name,
             format!(
-                "{} synapse(s), {} ancre(s) dans plusieurs projets, énergie {:.2}",
-                c.synapses, c.anchors, c.energy
+                "{}, {} lien(s) fort(s), {} ancre(s) dans plusieurs projets, énergie {:.2}",
+                importance_word(c.critical),
+                c.strong_links,
+                c.anchors,
+                c.energy
             ),
             c.score,
         )?;
@@ -1265,23 +1389,237 @@ mod tests {
         }
     }
 
-    /// Le départage du rang : un note sans synapse ni ancre vaut ce que vaut son énergie.
+    /// La formule, terme par terme : prime d'importance, liens forts doublés et plafonnés,
+    /// ancres plafonnées, énergie qui départage.
     #[test]
-    fn the_rank_score_weighs_synapses_double_and_caps_anchors() {
-        assert_eq!(rank_score(0, 0, 0.0), 0.0);
-        assert_eq!(rank_score(1, 0, 0.0), 2.0, "a synapse counts double");
-        assert_eq!(rank_score(0, 10, 0.0), 10.0);
-        assert_eq!(rank_score(0, 50, 0.0), 50.0);
+    fn the_rank_score_puts_importance_first_and_caps_links_and_anchors() {
+        assert_eq!(rank_score(false, 0, 0, 0.0), 0.0);
+        assert_eq!(rank_score(true, 0, 0, 0.0), 41.0, "critical is worth 41");
         assert_eq!(
-            rank_score(0, 5_000, 0.0),
-            50.0,
+            rank_score(false, 1, 0, 0.0),
+            2.0,
+            "a strong link counts double"
+        );
+        assert_eq!(rank_score(false, 20, 0, 0.0), 40.0);
+        assert_eq!(rank_score(false, 0, 10, 0.0), 10.0);
+        assert_eq!(
+            rank_score(false, 0, 5_000, 0.0),
+            10.0,
             "anchors are capped: « anchored everywhere » is not « truer »"
         );
         assert_eq!(
-            rank_score(0, 0, 1.0),
+            rank_score(false, 0, 0, 1.0),
             10.0,
             "energy breaks ties, it does not rule"
         );
+        assert_eq!(
+            rank_score(false, -3, -3, 0.0),
+            0.0,
+            "a negative count is zero"
+        );
+    }
+
+    /// Le plafond : 20 liens forts et 5 000 valent la même chose. C'est ce qui empêche une
+    /// note de gagner par sa seule connectivité.
+    #[test]
+    fn twenty_strong_links_and_five_thousand_are_worth_the_same() {
+        assert_eq!(
+            rank_score(false, STRONG_LINKS_CAP, 3, 0.9),
+            rank_score(false, 5_000, 3, 0.9)
+        );
+        assert_eq!(
+            rank_score(true, STRONG_LINKS_CAP, 3, 0.9),
+            rank_score(true, 5_000, 3, 0.9)
+        );
+    }
+
+    /// L'importance passe devant la connectivité. Valeurs qui tranchent sans ambiguïté, à
+    /// ancres (1) et énergie (1,0) égales :
+    /// - `critical` SANS lien = 41 + 0 + 1 + 10 = 52 ;
+    /// - `high` à 20 liens forts ou plus = 0 + 40 + 1 + 10 = 51 → la critical passe devant,
+    ///   même face à 5 000 liens (prime 41 = 2 × plafond 20 + 1) ;
+    /// - la prime n'est pas absolue : une `high` très ancrée (10 ancres, 20 liens, énergie
+    ///   1,0 = 60) passe devant une `critical` isolée (1 ancre, énergie 0,8 = 50).
+    #[test]
+    fn a_critical_note_outranks_a_connected_high_one() {
+        let critical_alone = rank_score(true, 0, 1, 1.0);
+        assert_eq!(critical_alone, 52.0);
+        assert!(
+            critical_alone > rank_score(false, 20, 1, 1.0),
+            "no tie at the cap: importance decides, not the id"
+        );
+        assert!(critical_alone > rank_score(false, 5_000, 1, 1.0));
+        assert!(
+            rank_score(false, 20, 10, 1.0) > rank_score(true, 0, 1, 0.8),
+            "the bonus is not absolute: anchors and links still count"
+        );
+    }
+
+    /// LA définition du tri : score décroissant, identifiant croissant à égalité, puis la
+    /// troncature — après le score, jamais avant.
+    #[test]
+    fn the_ranking_orders_by_score_then_id_and_truncates_last() {
+        let low = Uuid::from_u128(1);
+        let high = Uuid::from_u128(2);
+        let best = Uuid::from_u128(3);
+        let ranked = rank_foundation(
+            vec![
+                FoundationCandidate::measured(high, false, 20, 1, 1.0),
+                FoundationCandidate::measured(best, true, 1, 1, 1.0),
+                FoundationCandidate::measured(low, true, 0, 1, 1.0),
+            ],
+            2,
+        );
+        let ids: Vec<Uuid> = ranked.iter().map(|c| c.note).collect();
+        assert_eq!(
+            ids,
+            vec![best, low],
+            "54, then 52: the high note at 51 is truncated"
+        );
+        assert_eq!(ranked[0].synapses, ranked[0].strong_links);
+    }
+
+    /// LA régression : sur une base aux liens gonflés, la sélection suivait la connectivité.
+    ///
+    /// A : `critical`, énergie 1,0, 2 liens de poids 0,9 vers des notes actives.
+    /// B : `high`, énergie 0,8, 300 liens de poids 0,2, dont un tiers vers des notes archivées.
+    /// Avec l'ancienne formule (`2·degré brut + ancres + 10·énergie`) B valait 609 et A 15.
+    /// Avec la nouvelle A vaut 41 + 4 + 1 + 10 = 56 et B 0 + 0 + 1 + 8 = 9.
+    #[tokio::test]
+    async fn a_critical_note_with_two_strong_links_outranks_three_hundred_weak_ones() {
+        use crate::notes::models::EntityType;
+        use crate::notes::{NoteImportance, NoteStatus};
+
+        let graph = MockGraphStore::new();
+        let project = crate::test_helpers::test_project_named("alpha");
+        graph.create_project(&project).await.unwrap();
+
+        let neighbour = |text: &str, status: NoteStatus| {
+            let mut n = a_note(text);
+            n.project_id = Some(project.id);
+            n.status = status;
+            // Medium : un voisin n'est pas lui-même candidat à la fondation.
+            n.importance = NoteImportance::Medium;
+            n
+        };
+
+        let mut a = a_note("A — critical, two strong links");
+        a.project_id = Some(project.id);
+        a.status = NoteStatus::Active;
+        a.importance = NoteImportance::Critical;
+        a.energy = 1.0;
+        graph.create_note(&a).await.unwrap();
+
+        let mut b = a_note("B — high, three hundred weak links");
+        b.project_id = Some(project.id);
+        b.status = NoteStatus::Active;
+        b.importance = NoteImportance::High;
+        b.energy = 0.8;
+        graph.create_note(&b).await.unwrap();
+
+        for (note, path) in [(&a, "/alpha/src/a.rs"), (&b, "/alpha/src/b.rs")] {
+            graph
+                .link_note_to_entity(note.id, &EntityType::File, path, None, None)
+                .await
+                .unwrap();
+        }
+
+        let mut strong = Vec::new();
+        for i in 0..2 {
+            let n = neighbour(&format!("strong {i}"), NoteStatus::Active);
+            graph.create_note(&n).await.unwrap();
+            strong.push((n.id, 0.9));
+        }
+        graph.create_synapses(a.id, &strong).await.unwrap();
+
+        let mut weak = Vec::new();
+        for i in 0..300 {
+            let status = if i % 3 == 0 {
+                NoteStatus::Archived
+            } else {
+                NoteStatus::Active
+            };
+            let n = neighbour(&format!("weak {i}"), status);
+            graph.create_note(&n).await.unwrap();
+            weak.push((n.id, 0.2));
+        }
+        graph.create_synapses(b.id, &weak).await.unwrap();
+
+        let first = graph.ranked_foundation(Some(project.id), 1).await.unwrap();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(
+            first[0].note, a.id,
+            "the critical note with two strong links comes first: {first:?}"
+        );
+        assert_eq!(first[0].strong_links, 2);
+        assert_eq!(first[0].anchors, 1);
+        assert_eq!(first[0].score, 56.0);
+
+        let both = graph.ranked_foundation(Some(project.id), 6).await.unwrap();
+        let of_b = both.iter().find(|c| c.note == b.id).expect("B is eligible");
+        assert_eq!(
+            of_b.strong_links, 0,
+            "three hundred links of weight 0.2 are not strong links"
+        );
+        assert_eq!(of_b.score, 9.0);
+    }
+
+    /// Un lien fort vers une note ARCHIVÉE ne compte pas, et deux arêtes vers le même voisin
+    /// comptent pour un : ce sont des voisins distincts et vivants qu'on compte.
+    #[tokio::test]
+    async fn a_strong_link_counts_only_towards_a_living_distinct_neighbour() {
+        use crate::notes::{NoteImportance, NoteStatus};
+
+        let graph = MockGraphStore::new();
+        let project = crate::test_helpers::test_project_named("alpha");
+        graph.create_project(&project).await.unwrap();
+
+        let mut subject = a_note("subject");
+        subject.project_id = Some(project.id);
+        subject.status = NoteStatus::Active;
+        subject.importance = NoteImportance::High;
+        graph.create_note(&subject).await.unwrap();
+
+        let mut links = Vec::new();
+        for (text, status, weight) in [
+            ("alive", NoteStatus::Active, 0.9),
+            ("to review", NoteStatus::NeedsReview, STRONG_LINK_MIN_WEIGHT),
+            ("archived", NoteStatus::Archived, 0.9),
+            ("just under", NoteStatus::Active, 0.49),
+        ] {
+            let mut n = a_note(text);
+            n.project_id = Some(project.id);
+            n.status = status;
+            graph.create_note(&n).await.unwrap();
+            links.push((n.id, weight));
+        }
+        graph.create_synapses(subject.id, &links).await.unwrap();
+        // Le même voisin une seconde fois : un upsert, pas un second lien.
+        graph
+            .create_synapses(subject.id, &links[..1])
+            .await
+            .unwrap();
+
+        let ranked = graph.ranked_foundation(Some(project.id), 6).await.unwrap();
+        let hit = ranked.iter().find(|c| c.note == subject.id).unwrap();
+        assert_eq!(hit.strong_links, 2, "{hit:?}");
+    }
+
+    /// Sous le plancher d'énergie, une note n'est pas candidate — comme dans le vrai store.
+    #[tokio::test]
+    async fn a_note_below_the_energy_floor_is_not_a_candidate() {
+        let graph = MockGraphStore::new();
+        let project = crate::test_helpers::test_project_named("alpha");
+        graph.create_project(&project).await.unwrap();
+        let mut tired = a_note("tired");
+        tired.project_id = Some(project.id);
+        tired.status = crate::notes::NoteStatus::Active;
+        tired.importance = crate::notes::NoteImportance::Critical;
+        tired.energy = 0.79;
+        graph.create_note(&tired).await.unwrap();
+
+        let ranked = graph.ranked_foundation(Some(project.id), 6).await.unwrap();
+        assert!(ranked.is_empty(), "{ranked:?}");
     }
 
     #[test]

@@ -14242,22 +14242,32 @@ impl AnalyticsStore for MockGraphStore {
     async fn list_notes_needing_synapses(
         &self,
         limit: usize,
-        _offset: usize,
+        offset: usize,
         project_id: Option<Uuid>,
     ) -> Result<(Vec<crate::notes::Note>, usize)> {
         let notes = self.notes.read().await;
         let embeddings = self.note_embeddings.read().await;
         let synapses = self.note_synapses.read().await;
 
-        let needing: Vec<crate::notes::Note> = notes
+        // Same contract as the Neo4j query (`neo4j/note.rs`): embedding, no
+        // outgoing synapse, status active/needs_review, ordered by
+        // (created_at, id), then SKIP/LIMIT. The offset matters: a note with no
+        // eligible neighbour STAYS in this list, and `backfill_synapses` walks
+        // past it with the offset — ignoring it made that loop endless.
+        let mut needing: Vec<crate::notes::Note> = notes
             .values()
-            .filter(|n| embeddings.contains_key(&n.id) && !synapses.contains_key(&n.id))
+            .filter(|n| {
+                embeddings.contains_key(&n.id)
+                    && synapses.get(&n.id).is_none_or(|out| out.is_empty())
+            })
+            .filter(|n| matches!(n.status, NoteStatus::Active | NoteStatus::NeedsReview))
             .filter(|n| project_id.is_none_or(|pid| n.project_id == Some(pid)))
             .cloned()
             .collect();
+        needing.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
         let total = needing.len();
-        let batch: Vec<crate::notes::Note> = needing.into_iter().take(limit).collect();
+        let batch: Vec<crate::notes::Note> = needing.into_iter().skip(offset).take(limit).collect();
         Ok((batch, total))
     }
 
@@ -14785,39 +14795,90 @@ impl AnalyticsStore for MockGraphStore {
         project: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<crate::graph::rules::FoundationCandidate>> {
-        // The mock has no Cypher: it ranks the notes it holds. « Global » means « born
-        // global » here — it cannot measure a multi-project escalation, and pretending
-        // otherwise would make a test believe a rule the real store computes differently.
+        // The mock has no Cypher: it ranks the notes it holds, with the SAME definition as
+        // the real store (status, importance, energy floor, strong links, score, order).
+        // Two differences, both stated: « global » means « born global » here — it cannot
+        // measure a multi-project escalation — and a note with no file anchor stays
+        // eligible, because most tests of the rules build no `File` at all. The anchors it
+        // does hold are counted in the score.
+        use crate::graph::rules::{
+            rank_foundation, FoundationCandidate, FOUNDATION_CANDIDATE_BOUND,
+            STRONG_LINK_MIN_WEIGHT,
+        };
+        use crate::notes::{NoteImportance, NoteStatus};
         let notes = self.notes.read().await;
-        let mut out: Vec<crate::graph::rules::FoundationCandidate> = notes
+        let synapses = self.note_synapses.read().await;
+        let anchors = self.note_anchors.read().await;
+        let mut eligible: Vec<&crate::notes::Note> = notes
             .values()
             .filter(|n| {
-                n.status == crate::notes::NoteStatus::Active
+                n.status == NoteStatus::Active
                     && matches!(
                         n.importance,
-                        crate::notes::NoteImportance::Critical | crate::notes::NoteImportance::High
+                        NoteImportance::Critical | NoteImportance::High
                     )
+                    && n.energy >= 0.8
                     && match project {
                         Some(p) => n.project_id == Some(p),
                         None => n.project_id.is_none(),
                     }
             })
-            .map(|n| crate::graph::rules::FoundationCandidate {
-                note: n.id,
-                synapses: 0,
-                anchors: 0,
-                energy: 1.0,
-                score: crate::graph::rules::rank_score(0, 0, 1.0),
+            .collect();
+        // The safety bound of the real query, on the same key: critical first, then
+        // energy, then the id.
+        eligible.sort_by(|a, b| {
+            let tier = |n: &crate::notes::Note| n.importance != NoteImportance::Critical;
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| {
+                    b.energy
+                        .partial_cmp(&a.energy)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        eligible.truncate(FOUNDATION_CANDIDATE_BOUND);
+        let out: Vec<FoundationCandidate> = eligible
+            .into_iter()
+            .map(|n| {
+                let strong: std::collections::HashSet<Uuid> = synapses
+                    .get(&n.id)
+                    .map(|edges| {
+                        edges
+                            .iter()
+                            .filter(|(m, w)| {
+                                *w >= STRONG_LINK_MIN_WEIGHT
+                                    && *m != n.id
+                                    && notes.get(m).is_some_and(|m| {
+                                        matches!(
+                                            m.status,
+                                            NoteStatus::Active | NoteStatus::NeedsReview
+                                        )
+                                    })
+                            })
+                            .map(|(m, _)| *m)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let files: std::collections::HashSet<&str> = anchors
+                    .get(&n.id)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|a| a.entity_type == EntityType::File)
+                            .map(|a| a.entity_id.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                FoundationCandidate::measured(
+                    n.id,
+                    n.importance == NoteImportance::Critical,
+                    strong.len() as i64,
+                    files.len() as i64,
+                    n.energy,
+                )
             })
             .collect();
-        out.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.note.cmp(&b.note))
-        });
-        out.truncate(limit);
-        Ok(out)
+        Ok(rank_foundation(out, limit))
     }
 
     async fn schema_catalog(&self) -> Result<crate::graph::schema::SchemaCatalog> {
