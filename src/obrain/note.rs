@@ -122,20 +122,6 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::get_propagated_notes",
     "NoteStore::get_workspace_notes_for_project",
     "NoteStore::update_staleness_scores",
-    "NoteStore::create_epistemic_source",
-    "NoteStore::create_ingestion",
-    "NoteStore::create_observation",
-    "NoteStore::create_deduction",
-    "NoteStore::set_retracted",
-    "NoteStore::set_contradiction",
-    "NoteStore::epistemic_standing",
-    "NoteStore::revision_journal",
-    "NoteStore::create_consult_run",
-    "NoteStore::update_consult_run",
-    "NoteStore::get_consult_trace",
-    "NoteStore::scope_entities",
-    "NoteStore::personas_for_entities",
-    "NoteStore::record_persona_outcome",
 ];
 
 /// Entity types whose domain this backend ports: the only ones it can link.
@@ -1919,120 +1905,77 @@ impl NoteStore for ObrainGraphStore {
     }
 
     // ------------------------------------------------------------------
-    // Epistemic nodes (sources, ingestions, observations, deductions, their
-    // standing and their revision journal): not ported. They came with
-    // `main` (#1450) while this backend was built; each is refused by name,
-    // never answered with an empty journal or a default standing.
+    // The epistemic layer and the consultations: written in `epistemique.rs`.
     // ------------------------------------------------------------------
 
-    async fn create_epistemic_source(&self, _source: &Source) -> Result<()> {
-        refus(
-            "NoteStore::create_epistemic_source",
-            "domaine épistémique non porté",
-        )
+    async fn create_epistemic_source(&self, source: &Source) -> Result<()> {
+        self.epistemique_source(source).await
     }
 
-    async fn create_ingestion(&self, _ingestion: &Ingestion) -> Result<()> {
-        refus(
-            "NoteStore::create_ingestion",
-            "domaine épistémique non porté",
-        )
+    async fn create_ingestion(&self, ingestion: &Ingestion) -> Result<()> {
+        self.epistemique_ingestion(ingestion).await
     }
 
-    async fn create_observation(&self, _observation: &Observation) -> Result<()> {
-        refus(
-            "NoteStore::create_observation",
-            "domaine épistémique non porté",
-        )
+    async fn create_observation(&self, observation: &Observation) -> Result<()> {
+        self.epistemique_observation(observation).await
     }
 
-    async fn create_deduction(&self, _deduction: &Deduction) -> Result<()> {
-        refus(
-            "NoteStore::create_deduction",
-            "domaine épistémique non porté",
-        )
+    async fn create_deduction(&self, deduction: &Deduction) -> Result<()> {
+        self.epistemique_deduction(deduction).await
     }
 
-    async fn set_retracted(&self, _id: Uuid, _retracted: bool, _cause: &str) -> Result<Vec<Uuid>> {
-        refus("NoteStore::set_retracted", "domaine épistémique non porté")
+    async fn set_retracted(&self, id: Uuid, retracted: bool, cause: &str) -> Result<Vec<Uuid>> {
+        self.epistemique_retirer(id, retracted, cause).await
     }
 
     async fn set_contradiction(
         &self,
-        _a: Uuid,
-        _b: Uuid,
-        _open: bool,
-        _cause: &str,
+        a: Uuid,
+        b: Uuid,
+        open: bool,
+        cause: &str,
     ) -> Result<Vec<Uuid>> {
-        refus(
-            "NoteStore::set_contradiction",
-            "domaine épistémique non porté",
-        )
+        self.epistemique_contredire(a, b, open, cause).await
     }
 
-    async fn epistemic_standing(&self, _id: Uuid) -> Result<Standing> {
-        refus(
-            "NoteStore::epistemic_standing",
-            "domaine épistémique non porté",
-        )
+    async fn epistemic_standing(&self, id: Uuid) -> Result<Standing> {
+        self.epistemique_statut(id)
     }
 
-    async fn revision_journal(&self, _id: Uuid) -> Result<Vec<RevisionRecord>> {
-        refus(
-            "NoteStore::revision_journal",
-            "domaine épistémique non porté",
-        )
+    async fn revision_journal(&self, id: Uuid) -> Result<Vec<RevisionRecord>> {
+        self.epistemique_journal(id)
     }
 
-    async fn create_consult_run(&self, _run: &ConsultRun) -> Result<()> {
-        refus(
-            "NoteStore::create_consult_run",
-            "domaine épistémique non porté",
-        )
+    async fn create_consult_run(&self, run: &ConsultRun) -> Result<()> {
+        self.consultation_creer(run).await
     }
 
-    async fn update_consult_run(
-        &self,
-        _id: Uuid,
-        _update: &ConsultRunUpdate,
-    ) -> Result<ConsultRun> {
-        refus(
-            "NoteStore::update_consult_run",
-            "domaine épistémique non porté",
-        )
+    async fn update_consult_run(&self, id: Uuid, update: &ConsultRunUpdate) -> Result<ConsultRun> {
+        self.consultation_modifier(id, update).await
     }
 
-    async fn get_consult_trace(&self, _id: Uuid) -> Result<Option<ConsultTrace>> {
-        refus(
-            "NoteStore::get_consult_trace",
-            "domaine épistémique non porté",
-        )
+    async fn get_consult_trace(&self, id: Uuid) -> Result<Option<ConsultTrace>> {
+        self.consultation_trace(id)
     }
 
     async fn scope_entities(
         &self,
-        _scope: &ConsultScope,
-        _excluded_projects: &[Uuid],
+        scope: &ConsultScope,
+        excluded_projects: &[Uuid],
     ) -> Result<ScopeEntities> {
-        refus("NoteStore::scope_entities", "domaine épistémique non porté")
+        self.entites_du_perimetre(scope, excluded_projects).await
     }
 
-    async fn personas_for_entities(&self, _ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
-        refus(
-            "NoteStore::personas_for_entities",
-            "domaine épistémique non porté",
-        )
+    async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
+        self.personas_des_entites(ids).await
     }
 
     async fn record_persona_outcome(
         &self,
-        _persona_id: Uuid,
-        _outcome: ConsultOutcome,
+        persona_id: Uuid,
+        outcome: ConsultOutcome,
     ) -> Result<(f64, f64)> {
-        refus(
-            "NoteStore::record_persona_outcome",
-            "domaine épistémique non porté",
-        )
+        self.persona_bilan(persona_id, outcome).await
     }
 }
 

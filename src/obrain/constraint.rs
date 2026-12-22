@@ -109,7 +109,7 @@ const BROUILLON: &str = "_brouillon";
 /// The marker of an unlink in progress, on the `Plan` node.
 const DELIAISON: &str = "_deliaison";
 const CONTRAINT_PAR: &str = "CONSTRAINED_BY";
-const A_LE_PLAN: &str = "HAS_PLAN";
+pub(super) const A_LE_PLAN: &str = "HAS_PLAN";
 
 /// The Neo4j reading of a stored type: lowercased, an unknown value is `Other`.
 fn type_depuis(s: &str) -> ConstraintType {

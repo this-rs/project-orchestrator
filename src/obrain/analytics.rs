@@ -421,7 +421,7 @@ fn decoder_maj(brut: &str) -> Result<Vec<(String, Value)>> {
 
 /// Rewrites a node's properties atomically in effect: the whole new state on the
 /// node first, the properties, the marker removed last. Inside [`ecritures`].
-fn poser_par_marqueur(
+pub(super) fn poser_par_marqueur(
     w: &mut Ecriture<'_>,
     noeud: NodeId,
     champs: Vec<(&'static str, Value)>,
@@ -441,7 +441,7 @@ fn poser_par_marqueur(
 /// Opening: finishes every update cut after its marker. A marker that does not
 /// read is left in place and its node stays unreadable (`lire_*` refuse a node that
 /// still carries one).
-fn achever_les_mises_a_jour(db: &ObrainDB, label: &str) -> usize {
+pub(super) fn achever_les_mises_a_jour(db: &ObrainDB, label: &str) -> usize {
     let mut achevees = 0;
     for noeud in db.store().nodes_by_label(label) {
         let Some(n) = db.get_node(noeud) else {
@@ -467,7 +467,7 @@ fn achever_les_mises_a_jour(db: &ObrainDB, label: &str) -> usize {
 }
 
 /// A node still carrying an unreadable marker is not served.
-fn sans_marqueur<T>(
+pub(super) fn sans_marqueur<T>(
     get: Lecteur,
     quoi: &str,
     lire: impl FnOnce(Lecteur) -> Result<T>,

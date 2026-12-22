@@ -99,6 +99,8 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::analytics::{achever_les_mises_a_jour, poser_par_marqueur, sans_marqueur};
+use super::task::ecritures;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{featuregraph, note, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
@@ -403,6 +405,11 @@ pub(super) struct IndexPersonas {
 }
 
 impl IndexPersonas {
+    /// The node of a persona this backend serves.
+    pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
+        self.par_id.get(&id).map(|e| e.noeud)
+    }
+
     /// A note was deleted (DETACH): the personas lost their `USES` edge to it.
     pub(super) fn oublier_note(&mut self, note: Uuid) {
         for e in self.par_id.values_mut() {
@@ -426,6 +433,8 @@ impl IndexPersonas {
         graphes: &featuregraph::IndexGraphes,
         rapport: &mut RapportOuverture,
     ) -> Self {
+        // An outcome cut after its marker is finished before anything is read.
+        rapport.mises_a_jour_achevees += achever_les_mises_a_jour(db, LABEL);
         let store = db.store();
         let mut index = Self::default();
         let mut noeuds: HashMap<NodeId, Uuid> = HashMap::new();
@@ -461,7 +470,7 @@ impl IndexPersonas {
                 }
                 continue;
             }
-            let persona = match lire_persona(&get) {
+            let persona = match sans_marqueur(&get, "persona", lire_persona) {
                 Ok(p) => p,
                 Err(e) => {
                     if let Some(id) =
@@ -574,10 +583,31 @@ pub(super) fn ecrire_proprietes_de_persona(
         w.etape()?;
         w.poser(e.noeud, cle, valeur);
     }
-    let entree = w.apres_ecriture(EntreePersona::decoder(w.db, e.noeud, Some(&e)))?;
+    publier_persona(w, id, &e)?;
+    Ok(true)
+}
+
+/// The same as ONE change, under the update marker of `analytics.rs`: a cut leaves the persona as
+/// it was, or, once the marker is there, as opening finishes it.
+pub(super) fn changer_une_persona(
+    w: &mut Ecriture<'_>,
+    id: Uuid,
+    proprietes: Vec<(&'static str, Value)>,
+) -> Result<bool> {
+    let Some(e) = ObrainGraphStore::entree_persona(w, id)? else {
+        return Ok(false);
+    };
+    ecritures(w, |w| poser_par_marqueur(w, e.noeud, proprietes))?;
+    publier_persona(w, id, &e)?;
+    Ok(true)
+}
+
+/// Decodes back a persona just written, makes the write durable, publishes it.
+fn publier_persona(w: &mut Ecriture<'_>, id: Uuid, avant: &EntreePersona) -> Result<()> {
+    let entree = w.apres_ecriture(EntreePersona::decoder(w.db, avant.noeud, Some(avant)))?;
     w.rendre_durable()?;
     w.index_mut()?.personas.par_id.insert(id, entree);
-    Ok(true)
+    Ok(())
 }
 
 impl ObrainGraphStore {

@@ -7141,9 +7141,255 @@ pub mod conformance {
         store.delete_project(q.id, &q.name).await.ok();
     }
 
+    /// The life of a claim. Nothing is written without what it stands on. A contradiction or a
+    /// withdrawal is told to every deduction that rests on it, directly or not, and undoing it
+    /// gives them back. The journal of a node keeps each change, oldest first, with the other
+    /// side of a contradiction. Writing a node again changes none of that.
+    pub async fn check_claim_is_written_revised_and_restored(store: &dyn GraphStore) {
+        use project_orchestrator::epistemic::Change;
+
+        let source = Source {
+            id: Uuid::new_v4(),
+            kind: SourceKind::Page,
+            url: Some("https://example.org/seuil".to_string()),
+            sha256: "00".to_string(),
+            retrieved_at: at(0),
+            motivated_by: None,
+        };
+        let ingestion = Ingestion::new(&source, "conformance", at(1));
+        let read = |statement: &str| {
+            Observation::new(&ingestion, statement, EpistemicStatus::Relu, a_frame()).unwrap()
+        };
+        let (old, new) = (read("le seuil est 3"), read("le seuil est 5"));
+
+        assert!(
+            store.create_ingestion(&ingestion).await.is_err(),
+            "an ingestion without its source is refused"
+        );
+        store.create_epistemic_source(&source).await.unwrap();
+        assert!(
+            store.create_observation(&old).await.is_err(),
+            "an observation without its ingestion is refused"
+        );
+        store.create_ingestion(&ingestion).await.unwrap();
+        let mut stray = read("d'une autre source");
+        stray.source_id = Uuid::new_v4();
+        assert!(
+            store.create_observation(&stray).await.is_err(),
+            "an ingestion does not carry the observation of another source"
+        );
+        store.create_observation(&old).await.unwrap();
+        store.create_observation(&new).await.unwrap();
+
+        let concluded = |statement: &str, premises: Vec<Uuid>| {
+            Deduction::new(statement, "compare", 1, premises).unwrap()
+        };
+        let unfounded = concluded("sans appui", vec![old.id, Uuid::new_v4()]);
+        assert!(
+            store.create_deduction(&unfounded).await.is_err(),
+            "one absent premise refuses the whole deduction"
+        );
+        for id in [stray.id, unfounded.id] {
+            assert!(
+                store.epistemic_standing(id).await.is_err(),
+                "what was refused was not written"
+            );
+        }
+        let reached = concluded("atteint à 3", vec![old.id]);
+        let alert = concluded("alerte à 3", vec![reached.id]);
+        let apart = concluded("atteint à 5", vec![new.id]);
+        for d in [&reached, &alert, &apart] {
+            store.create_deduction(d).await.unwrap();
+        }
+
+        let expect = |standings: [(Uuid, Standing); 5], when: &'static str| async move {
+            for (i, (id, expected)) in standings.into_iter().enumerate() {
+                assert_eq!(
+                    store.epistemic_standing(id).await.unwrap(),
+                    expected,
+                    "{when}, node {i}"
+                );
+            }
+        };
+        let each = |s: [Standing; 5]| {
+            let [a, b, c, d, e] = s;
+            [
+                (old.id, a),
+                (new.id, b),
+                (reached.id, c),
+                (alert.id, d),
+                (apart.id, e),
+            ]
+        };
+        use Standing::{Retracted as R, ToRevalidate as T, Valid as V};
+        expect(each([V, V, V, V, V]), "written").await;
+
+        let sorted_ids = |mut v: Vec<Uuid>| {
+            v.sort();
+            v
+        };
+        let hit = store
+            .set_contradiction(old.id, new.id, true, "nouvelle mesure")
+            .await
+            .unwrap();
+        assert_eq!(
+            sorted_ids(hit),
+            sorted_ids(vec![reached.id, alert.id, apart.id]),
+            "what rests on either side"
+        );
+        expect(each([T, T, T, T, T]), "contested").await;
+        // A retried write is not a revision.
+        store.create_observation(&old).await.unwrap();
+        store.create_deduction(&alert).await.unwrap();
+        expect(each([T, T, T, T, T]), "written again while contested").await;
+        store
+            .set_contradiction(old.id, new.id, false, "tranché")
+            .await
+            .unwrap();
+        expect(each([V, V, V, V, V]), "settled").await;
+
+        let hit = store
+            .set_retracted(old.id, true, "page retirée")
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(hit), sorted_ids(vec![reached.id, alert.id]));
+        expect(each([R, V, T, T, V]), "withdrawn").await;
+        store.create_observation(&old).await.unwrap();
+        expect(each([R, V, T, T, V]), "written again while withdrawn").await;
+        let hit = store
+            .set_retracted(reached.id, true, "règle retirée")
+            .await
+            .unwrap();
+        assert_eq!(hit, vec![alert.id]);
+        store
+            .set_retracted(old.id, false, "page revenue")
+            .await
+            .unwrap();
+        expect(
+            each([V, V, R, T, V]),
+            "the premise is back, the deduction is not",
+        )
+        .await;
+        store
+            .set_retracted(reached.id, false, "règle revenue")
+            .await
+            .unwrap();
+        expect(each([V, V, V, V, V]), "restored").await;
+
+        assert!(store
+            .set_retracted(Uuid::new_v4(), true, "x")
+            .await
+            .is_err());
+        assert!(store
+            .set_contradiction(old.id, old.id, true, "x")
+            .await
+            .is_err());
+        assert!(store
+            .set_contradiction(old.id, Uuid::new_v4(), true, "x")
+            .await
+            .is_err());
+        assert!(store.epistemic_standing(Uuid::new_v4()).await.is_err());
+
+        // The in-memory store also journals the birth of a node; a base does not.
+        let revisions = |node: Uuid| async move {
+            let journal = store.revision_journal(node).await.unwrap();
+            assert!(journal.iter().all(|e| e.node == node));
+            assert!(journal.windows(2).all(|w| w[0].at <= w[1].at));
+            journal
+                .into_iter()
+                .filter(|e| e.change != Change::Added)
+                .map(|e| (e.change, e.cause))
+                .collect::<Vec<_>>()
+        };
+        let told = |change: Change, cause: &str| (change, cause.to_string());
+        assert_eq!(
+            revisions(old.id).await,
+            vec![
+                told(
+                    Change::ContradictionOpened { with: new.id },
+                    "nouvelle mesure"
+                ),
+                told(Change::ContradictionResolved { with: new.id }, "tranché"),
+                told(Change::Retracted, "page retirée"),
+                told(Change::Restored, "page revenue"),
+            ],
+            "every change once, none for what was refused"
+        );
+        assert_eq!(
+            revisions(new.id).await,
+            vec![
+                told(
+                    Change::ContradictionOpened { with: old.id },
+                    "nouvelle mesure"
+                ),
+                told(Change::ContradictionResolved { with: old.id }, "tranché"),
+            ],
+            "the other side tells it from its own"
+        );
+        assert!(revisions(Uuid::new_v4()).await.is_empty());
+    }
+
+    /// The reasoning tree of a protocol run is the last one persisted for it.
+    pub async fn check_reasoning_tree_of_a_run(store: &dyn GraphStore) {
+        let p = a_project("run-tree");
+        store.create_project(&p).await.unwrap();
+        let proto = Protocol::new(Some(p.id), "run tree protocol", Uuid::new_v4());
+        store.upsert_protocol(&proto).await.unwrap();
+        let run = a_run(&proto, None, at(0));
+        store.create_protocol_run(&run).await.unwrap();
+        let tree = |request: &str| {
+            project_orchestrator::reasoning::ReasoningTree::new(request, Some(p.id))
+        };
+
+        assert_eq!(store.get_run_reasoning_tree_id(run.id).await.unwrap(), None);
+        let first = tree("premier");
+        assert_eq!(
+            store
+                .persist_reasoning_tree(&first, Some("ProtocolRun"), Some(run.id))
+                .await
+                .unwrap(),
+            first.id
+        );
+        // A tree of nothing, or of a note, is not the run's.
+        store
+            .persist_reasoning_tree(&tree("de rien"), None, None)
+            .await
+            .unwrap();
+        store
+            .persist_reasoning_tree(&tree("d'une note"), Some("Note"), Some(Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_run_reasoning_tree_id(run.id).await.unwrap(),
+            Some(first.id)
+        );
+        // Neo4j dates a tree to the millisecond.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let last = tree("dernier");
+        store
+            .persist_reasoning_tree(&last, Some("run"), Some(run.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_run_reasoning_tree_id(run.id).await.unwrap(),
+            Some(last.id)
+        );
+        assert_eq!(
+            store
+                .get_run_reasoning_tree_id(Uuid::new_v4())
+                .await
+                .unwrap(),
+            None
+        );
+
+        store.delete_protocol(proto.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
     // The block below is main's, word for word but for two imports this module already has (its
     // fixtures `a_workspace` and `a_persona` are not the `a_ws` and `a_persona_of` of the domains
-    // above): a change there merges without a conflict.
+    // above) and for the cleanup of the projects, tolerated as everywhere in this file: a backend
+    // may refuse the cascade by name. A change there merges without a conflict elsewhere.
     // ------------------------------------------------------------------
     // Epistemic: consultations (RFC 2026-12 « agents d'espace », §3.4).
     // Nodes of the epistemic layer and ConsultRun have no delete in the
@@ -7454,10 +7700,7 @@ pub mod conformance {
             orphaned.run.motivated_by, parent.id,
             "the run keeps its own record"
         );
-        store
-            .delete_project(project.id, &project.name)
-            .await
-            .unwrap();
+        store.delete_project(project.id, &project.name).await.ok();
     }
 
     /// A spend that is not a finite number is refused before anything is
@@ -7503,10 +7746,7 @@ pub mod conformance {
         );
 
         store.delete_chat_session(parent.id).await.unwrap();
-        store
-            .delete_project(project.id, &project.name)
-            .await
-            .unwrap();
+        store.delete_project(project.id, &project.name).await.ok();
     }
 
     /// A graph node cited by a voice becomes an observation whose source is
@@ -7563,10 +7803,7 @@ pub mod conformance {
         store.delete_note(note.id).await.unwrap();
         store.delete_chat_session(parent.id).await.unwrap();
         store.delete_chat_session(voice.id).await.unwrap();
-        store
-            .delete_project(project.id, &project.name)
-            .await
-            .unwrap();
+        store.delete_project(project.id, &project.name).await.ok();
     }
 
     /// A deduction names the voice that produced it (`PRODUCED_BY`), the trace
@@ -7647,10 +7884,7 @@ pub mod conformance {
         store.delete_chat_session(second.id).await.unwrap();
         store.delete_chat_session(parent.id).await.unwrap();
         store.delete_chat_session(voice.id).await.unwrap();
-        store
-            .delete_project(project.id, &project.name)
-            .await
-            .unwrap();
+        store.delete_project(project.id, &project.name).await.ok();
     }
 
     /// Two projects in one workspace, a persona on each, files, a function,
@@ -10100,6 +10334,43 @@ memoire_checks!(mock_memoire, MockFactory);
 memoire_checks!(neo4j_memoire, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 memoire_checks!(obrain_memoire, ObrainFactory);
+
+/// The epistemic layer (`NoteStore`, and the reasoning trees of `ProtocolRunStore`). What a
+/// consultation adds to it is in `all_checks!`, written with the storage of #1465.
+macro_rules! epistemic_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_claim_is_written_revised_and_restored,
+                check_reasoning_tree_of_a_run,
+            ]
+        );
+    };
+}
+
+epistemic_checks!(mock_epistemic, MockFactory);
+epistemic_checks!(neo4j_epistemic, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+epistemic_checks!(obrain_epistemic, ObrainFactory);
+
+// The consultations on obrain: the checks of `all_checks!` whose every write it serves. The
+// three `check_scope_entities_*` and `check_personas_for_entities` start by writing files,
+// functions and the edges to them, which it refuses; `tests/obrain_epistemique.rs` holds the same
+// expectations on a base where those edges are already there.
+#[cfg(feature = "obrain-backend")]
+conformance_suite!(
+    obrain_consultation,
+    ObrainFactory,
+    [
+        check_consult_run_lifecycle,
+        check_consult_run_refuses_non_finite_spend,
+        check_observation_sourced_from_a_graph_node,
+        check_deduction_provenance_produced_by,
+        check_record_persona_outcome,
+    ]
+);
 
 analytics_checks!(mock_analytics, MockFactory);
 analytics_checks!(neo4j_analytics, Neo4jFactory);

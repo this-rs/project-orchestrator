@@ -695,6 +695,11 @@ impl IndexChat {
         v
     }
 
+    /// The node of a session this backend serves.
+    pub(super) fn noeud_de_session(&self, id: Uuid) -> Option<NodeId> {
+        self.sessions.get(&id).map(|e| e.noeud)
+    }
+
     /// The node of the episode whose `id` is `episode` (the episode's own id, not its
     /// session's), for the `LIVED` edge of `agent.rs`. `None`: no such episode is held.
     pub(super) fn noeud_d_episode(&self, episode: Uuid) -> Option<NodeId> {

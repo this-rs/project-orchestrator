@@ -133,8 +133,8 @@ use crate::neo4j::traits::DecisionStore;
 
 const LABEL: &str = "Decision";
 const BROUILLON: &str = "_brouillon";
-const APPARTIENT: &str = "HAS_DECISION";
-const ECLAIRE: &str = "INFORMED_BY";
+pub(super) const APPARTIENT: &str = "HAS_DECISION";
+pub(super) const ECLAIRE: &str = "INFORMED_BY";
 const SUCCEDE: &str = "SUPERSEDES";
 const BLOC_EMBEDDING: &str = "_po_decision_embedding_v1";
 
@@ -400,6 +400,30 @@ impl IndexDecisions {
 
     fn publier(&mut self, e: EntreeDecision) {
         self.inscrire(e);
+    }
+
+    /// The projects that hold a decision, as the indexes serve them: directly (`HAS_DECISION`),
+    /// and through the plan of each of its tasks (`INFORMED_BY`, `HAS_TASK`, `HAS_PLAN`), as
+    /// Neo4j's `decision_projects`. What is in quarantine is missing from it: this GRANTS a
+    /// scope, it is never what excludes from one (`epistemique.rs`). Empty for a decision this
+    /// backend does not hold.
+    pub(super) fn projets_rattaches(&self, etat: &Etat, id: Uuid) -> BTreeSet<Uuid> {
+        let Some(e) = self.par_id.get(&id) else {
+            return BTreeSet::new();
+        };
+        let mut projets = e.projets.clone();
+        for (tache, noeud) in &e.taches {
+            // Nor does a task replaced since the open grant its projects (`visible_dans`).
+            let Ok(Some(t)) = etat.taches.tache(*tache) else {
+                continue;
+            };
+            if t.noeud == *noeud {
+                if let Some(plan) = etat.plans.par_id.get(&t.plan) {
+                    projets.extend(plan.lies.iter().copied());
+                }
+            }
+        }
+        projets
     }
 
     /// The decisions attached DIRECTLY to a project (`HAS_DECISION`), with their node,

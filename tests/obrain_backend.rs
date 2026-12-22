@@ -2554,25 +2554,16 @@ mod with_the_feature {
     async fn the_run_methods_that_name_other_domains_refuse_by_name() {
         let store = temporary(Durabilite::Wal).await;
         let id = Uuid::new_v4();
-        let tree = project_orchestrator::reasoning::ReasoningTree::new("why", None);
         // What each refused method ACTUALLY answers, by calling it.
         let answered = [
             not_ported(store.get_run_outcomes(id).await),
             not_ported(store.create_produced_during("note", id, id).await),
-            not_ported(store.get_run_reasoning_tree_id(id).await),
-            not_ported(
-                store
-                    .persist_reasoning_tree(&tree, Some("protocol_run"), Some(id))
-                    .await,
-            ),
         ];
         assert_eq!(
             answered,
             [
                 NonPorte("ProtocolRunStore::get_run_outcomes"),
                 NonPorte("ProtocolRunStore::create_produced_during"),
-                NonPorte("ProtocolRunStore::get_run_reasoning_tree_id"),
-                NonPorte("ProtocolRunStore::persist_reasoning_tree"),
             ]
         );
         // The registry the accounting reads names exactly the refusals the calls

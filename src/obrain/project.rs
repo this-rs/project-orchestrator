@@ -731,6 +731,7 @@ const LABELS_PAR_DOMAINE: &[(&str, &[&str])] = &[
     ),
     ("notes", &["Note"]),
     ("agents", &["Agent"]),
+    ("épistémique", super::epistemique::LABELS),
     (
         "chat",
         &[
