@@ -402,6 +402,31 @@ impl IndexDecisions {
         self.inscrire(e);
     }
 
+    /// Every project a decision is attached to: directly (`HAS_DECISION`), and through the
+    /// plan of each of its tasks (`INFORMED_BY`, `HAS_TASK`, `HAS_PLAN`), as Neo4j's
+    /// `decision_projects`. `false`: a task of it is on disk and could not be read, so its
+    /// projects may be missing. Empty for a decision this backend does not hold.
+    pub(super) fn projets_rattaches(&self, etat: &Etat, id: Uuid) -> (BTreeSet<Uuid>, bool) {
+        let Some(e) = self.par_id.get(&id) else {
+            return (BTreeSet::new(), true);
+        };
+        let mut projets = e.projets.clone();
+        let mut complets = true;
+        for (tache, noeud) in &e.taches {
+            match etat.taches.tache(*tache) {
+                Err(_) => complets = false,
+                // A task replaced since the open does not grant its projects (`visible_dans`).
+                Ok(Some(t)) if t.noeud == *noeud => {
+                    if let Some(plan) = etat.plans.par_id.get(&t.plan) {
+                        projets.extend(plan.lies.iter().copied());
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        (projets, complets)
+    }
+
     /// The decisions attached DIRECTLY to a project (`HAS_DECISION`), with their node,
     /// in `(decided_at, id)` order (a total order: Neo4j states none). For the graph
     /// read of `agent.rs`.

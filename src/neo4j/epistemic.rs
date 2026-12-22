@@ -85,13 +85,13 @@ fn parse_sorted_uuids(raw: Vec<String>) -> Result<Vec<Uuid>> {
     Ok(ids)
 }
 
-fn flag_str(flag: ObservationFlag) -> &'static str {
+pub(crate) fn flag_str(flag: ObservationFlag) -> &'static str {
     match flag {
         ObservationFlag::ContainsDirective => "contains_directive",
     }
 }
 
-fn kind_str(kind: &SourceKind) -> &'static str {
+pub(crate) fn kind_str(kind: &SourceKind) -> &'static str {
     match kind {
         SourceKind::Page => "page",
         SourceKind::Summary => "summary",
@@ -101,7 +101,7 @@ fn kind_str(kind: &SourceKind) -> &'static str {
 }
 
 /// The cited node of a `graph_node` source, `(None, None)` for any other kind.
-fn graph_node_of(kind: &SourceKind) -> (Option<String>, Option<String>) {
+pub(crate) fn graph_node_of(kind: &SourceKind) -> (Option<String>, Option<String>) {
     match kind {
         SourceKind::GraphNode {
             entity_type,
@@ -111,7 +111,7 @@ fn graph_node_of(kind: &SourceKind) -> (Option<String>, Option<String>) {
     }
 }
 
-fn status_str(status: EpistemicStatus) -> &'static str {
+pub(crate) fn status_str(status: EpistemicStatus) -> &'static str {
     match status {
         EpistemicStatus::Relu => "relu",
         EpistemicStatus::Mesure => "mesure",

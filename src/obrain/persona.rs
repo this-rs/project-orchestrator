@@ -403,6 +403,11 @@ pub(super) struct IndexPersonas {
 }
 
 impl IndexPersonas {
+    /// The node of a persona this backend serves.
+    pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
+        self.par_id.get(&id).map(|e| e.noeud)
+    }
+
     /// A note was deleted (DETACH): the personas lost their `USES` edge to it.
     pub(super) fn oublier_note(&mut self, note: Uuid) {
         for e in self.par_id.values_mut() {

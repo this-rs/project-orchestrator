@@ -1,20 +1,20 @@
 //! `ProtocolRunStore` on obrain: runs of a protocol and their runtime states
 //! (lot O-PROTOCOL). The protocols themselves are in `protocol.rs`.
 //!
-//! PORTED here, with the Neo4j semantics of `src/neo4j/protocol.rs` (14 of the 18
+//! PORTED here, with the Neo4j semantics of `src/neo4j/protocol.rs` (16 of the 18
 //! methods): `create_protocol_run` (with the one-running-root-run guard),
 //! `get_protocol_run`, `update_protocol_run` (compare-and-swap on `version`),
 //! `list_protocol_runs`, `list_all_protocol_runs`, `list_child_runs`,
 //! `count_child_runs`, `get_run_tree`, `delete_protocol_run`,
-//! `find_active_run_for_project`, `list_completed_runs_for_project`, and the
-//! three runtime-state methods.
+//! `find_active_run_for_project`, `list_completed_runs_for_project`, the
+//! three runtime-state methods, and the persisted reasoning trees
+//! (`persist_reasoning_tree`, `get_run_reasoning_tree_id`, written in
+//! `epistemique.rs`).
 //!
 //! REFUSED by name (`NonPorte`, see [`REFUSEES`]), never answered empty:
 //! - `create_produced_during`, `get_run_outcomes`: they link and read Notes AND
 //!   Decisions to a run (`PRODUCED_DURING`); the decision domain is not ported, so
-//!   half of what they name does not exist here;
-//! - `persist_reasoning_tree`, `get_run_reasoning_tree_id`: the persisted
-//!   reasoning trees (`REASONING_FOR`) belong to a domain not ported.
+//!   half of what they name does not exist here.
 //!
 //! # Layout
 //!
@@ -114,8 +114,6 @@ const PROFONDEUR_ARBRE: usize = 5;
 pub const REFUSEES: &[&str] = &[
     "ProtocolRunStore::create_produced_during",
     "ProtocolRunStore::get_run_outcomes",
-    "ProtocolRunStore::persist_reasoning_tree",
-    "ProtocolRunStore::get_run_reasoning_tree_id",
 ];
 
 /// Refuses a method that obrain does not port, by name.
@@ -450,6 +448,11 @@ impl IndexRuns {
             index.etats_hors_index.push((noeud, run));
         }
         index
+    }
+
+    /// The node of a run this backend serves.
+    pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
+        self.runs.get(&id).map(|f| f.noeud)
     }
 
     /// A run node not served may be a running root run of this protocol.
@@ -893,11 +896,12 @@ impl ProtocolRunStore for ObrainGraphStore {
         linked_entity_type: Option<&str>,
         linked_entity_id: Option<Uuid>,
     ) -> Result<Uuid> {
-        refus("ProtocolRunStore::persist_reasoning_tree")
+        self.arbre_persister(tree, linked_entity_type, linked_entity_id)
+            .await
     }
 
     async fn get_run_reasoning_tree_id(&self, run_id: Uuid) -> Result<Option<Uuid>> {
-        refus("ProtocolRunStore::get_run_reasoning_tree_id")
+        self.arbre_du_run(run_id)
     }
 
     async fn list_completed_runs_for_project(
@@ -1209,19 +1213,15 @@ mod tests {
             e.downcast_ref::<NonPorte>(),
             Some(&NonPorte("ProtocolRunStore::create_produced_during"))
         );
-        let e = store.get_run_reasoning_tree_id(r.id).await.unwrap_err();
-        assert_eq!(
-            e.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("ProtocolRunStore::get_run_reasoning_tree_id"))
-        );
+        assert_eq!(store.get_run_reasoning_tree_id(r.id).await.unwrap(), None);
         let arbre = crate::reasoning::ReasoningTree::new("pourquoi", None);
-        let e = store
-            .persist_reasoning_tree(&arbre, Some("protocol_run"), Some(r.id))
+        store
+            .persist_reasoning_tree(&arbre, Some("ProtocolRun"), Some(r.id))
             .await
-            .unwrap_err();
+            .unwrap();
         assert_eq!(
-            e.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("ProtocolRunStore::persist_reasoning_tree"))
+            store.get_run_reasoning_tree_id(r.id).await.unwrap(),
+            Some(arbre.id)
         );
     }
 

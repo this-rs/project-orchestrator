@@ -22,12 +22,14 @@
 //! refusals (tasks, plans, commits) are listed in `release::REFUSEES`,
 //! [`ProtocolStore`](crate::neo4j::traits::ProtocolStore) (`protocol.rs`, all 11
 //! methods) and [`ProtocolRunStore`](crate::neo4j::traits::ProtocolRunStore)
-//! (`protocolrun.rs`, 14 of its 18; the four that name notes, decisions or
-//! reasoning trees are refused by name),
+//! (`protocolrun.rs`, 16 of its 18; the two that name notes and decisions are
+//! refused by name),
 //! [`WorkspaceStore`](crate::neo4j::traits::WorkspaceStore)
 //! (`workspace.rs`, 35 of its 45 methods; the rest are refused by name), the note
-//! node of [`NoteStore`](crate::neo4j::traits::NoteStore) (`note.rs`: 13 of its 41
-//! methods; the others are refused by name there), and the node part of
+//! node of [`NoteStore`](crate::neo4j::traits::NoteStore) (`note.rs`; what is not
+//! ported is refused by name there) with its epistemic layer (`epistemique.rs`: sources,
+//! observations, deductions, their revision, the consultations and the reasoning trees),
+//! and the node part of
 //! [`FederationStore`](crate::neo4j::traits::FederationStore)
 //! (`federation.rs`: the five relation writes and the two backfills are refused by name),
 //! and the decision node of [`DecisionStore`](crate::neo4j::traits::DecisionStore)
@@ -113,6 +115,7 @@ mod code;
 mod commit;
 mod constraint;
 mod decision;
+mod epistemique;
 mod featuregraph;
 mod federation;
 mod memoire;
@@ -183,7 +186,8 @@ pub fn methodes_portees() -> &'static [&'static str] {
 }
 
 /// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
-/// (`note.rs`). Three more note methods refuse only in some cases.
+/// (`note.rs`). Five more note methods refuse only in some cases, two of them on a base that
+/// holds no code (`epistemique.rs`).
 pub fn refusees_note() -> &'static [&'static str] {
     note::REFUSEES
 }
@@ -703,6 +707,8 @@ struct Etat {
     analyse: analytics::IndexAnalyse,
     agents: agent::IndexAgents,
     ombres: shadow::IndexOmbres,
+
+    epistemique: epistemique::IndexEpistemique,
 }
 
 /// What a write closure is given: the engine, the indexes, and the durability
@@ -1183,7 +1189,7 @@ impl ObrainGraphStore {
         let recherche =
             search::IndexRecherche::reconstruire(&db, &mut rapport).with_context(contexte)?;
 
-        let etat = Etat {
+        let mut etat = Etat {
             projets,
             plans,
             protocoles,
@@ -1215,7 +1221,12 @@ impl ObrainGraphStore {
             analyse,
             agents,
             ombres,
+
+            epistemique: epistemique::IndexEpistemique::default(),
         };
+        // Last: its edges reach sessions, personas, projects, workspaces and runs, and are
+        // resolved against the indexes above.
+        etat.epistemique = epistemique::IndexEpistemique::reconstruire(&db, &etat, &mut rapport);
         let store = Self {
             interne: Arc::new(Interne {
                 db,
