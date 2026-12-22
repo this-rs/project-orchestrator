@@ -13528,28 +13528,19 @@ impl NoteStore for MockGraphStore {
     }
 
     async fn update_staleness_scores(&self) -> Result<usize> {
-        let mut notes = self.notes.write().await;
-        let mut count = 0;
         let now = Utc::now();
-        for n in notes.values_mut() {
-            if n.status == NoteStatus::Active {
-                if let Some(confirmed_at) = n.last_confirmed_at {
-                    let days = (now - confirmed_at).num_days() as f64;
-                    let base_days = n.base_decay_days();
-                    let decay = n.importance.decay_factor();
-                    let raw_staleness = (days * decay / base_days).clamp(0.0, 1.0);
-
-                    // Freshness discount: recent commit touches reduce staleness
-                    let freshness_discount = if let Some(pinged_at) = n.freshness_pinged_at {
-                        let days_since_ping = (now - pinged_at).num_days() as f64;
-                        (-days_since_ping / 30.0_f64).exp() * 0.5
-                    } else {
-                        0.0
-                    };
-
-                    n.staleness_score = (raw_staleness - freshness_discount).clamp(0.0, 1.0);
-                    count += 1;
+        let mut count = 0;
+        for n in self.notes.write().await.values_mut() {
+            if n.status != NoteStatus::Active || n.note_type == crate::notes::NoteType::Assertion {
+                continue;
+            }
+            let staleness = n.staleness_at(now);
+            if (n.staleness_score - staleness).abs() > 0.01 {
+                n.staleness_score = staleness;
+                if staleness > 0.8 {
+                    n.status = NoteStatus::Stale;
                 }
+                count += 1;
             }
         }
         Ok(count)
