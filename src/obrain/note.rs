@@ -71,7 +71,7 @@ use uuid::Uuid;
 
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{project, synapse, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::epistemic::model::{
     ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
 };
@@ -709,6 +709,13 @@ impl IndexNotes {
                 let Some(e) = db.get_edge(arete) else {
                     continue;
                 };
+                // A synapse whose creation was cut inside the engine (`synapse.rs`,
+                // "Atomicity"): this scan reads every out-edge of the note, so it finds it.
+                if synapse::creation_coupee(&e) {
+                    db.delete_edge(arete);
+                    rapport.brouillons_supprimes += 1;
+                    continue;
+                }
                 if &*e.edge_type != LIEN {
                     continue;
                 }

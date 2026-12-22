@@ -53,6 +53,7 @@ use std::sync::Arc;
 pub mod conformance {
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
+    use project_orchestrator::graph::rules::AccountableProvenance;
     use project_orchestrator::ingress::{ExternalEvent, IngressOutcome};
     use project_orchestrator::neo4j::file_uid::PathPolicy;
     use project_orchestrator::neo4j::models::{
@@ -64,12 +65,13 @@ pub mod conformance {
         WorkspaceNode,
     };
     use project_orchestrator::neo4j::GraphStore;
+    use project_orchestrator::neurons::forgetting::DecayPolicy;
     use project_orchestrator::notes::{
         EntityType, Note, NoteFilters, NoteImportance, NoteScope, NoteStatus, NoteType,
     };
     use project_orchestrator::plan::models::UpdateTaskRequest;
     use project_orchestrator::protocol::{Protocol, ProtocolRun, RunStatus};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
 
     // ------------------------------------------------------------------
@@ -6617,6 +6619,241 @@ pub mod conformance {
         }
         store.delete_project(p.id, &p.name).await.ok();
     }
+    /// The neighbours of a note, by id, with their weight.
+    async fn neighbours(store: &dyn GraphStore, id: Uuid) -> HashMap<Uuid, f64> {
+        store.get_synapses(id).await.unwrap().into_iter().collect()
+    }
+    async fn set_status(store: &dyn GraphStore, id: Uuid, status: NoteStatus) {
+        let updated = store.update_note(id, None, None, Some(status), None, None);
+        assert!(updated.await.unwrap().is_some());
+    }
+    /// The degree ceiling of a co-activation (`notes::coactivation::plan_pairs`, one rule for
+    /// every store): a note that has `max_degree` outgoing synapses gets no NEW one, from
+    /// `reinforce_synapses` nor from `coactivate_session`. The edge it already has is still
+    /// reinforced, two notes with room are wired in the same call, and the answer counts the
+    /// directed edges really written. An archived edge is not revived on a full note, and keeps
+    /// its archive: once there is room it comes back at the weight it had.
+    pub async fn check_neural_degree_ceiling(store: &dyn GraphStore) {
+        let ceiling = DecayPolicy::default().max_degree;
+        let p = a_project("neural-ceiling");
+        store.create_project(&p).await.unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..ceiling + 3 {
+            ids.push(a_note_of(store, p.id, 1.0).await.id);
+        }
+        let (full, x, y) = (ids[0], ids[1], ids[2]);
+        let around: Vec<(Uuid, f64)> = ids[3..].iter().map(|id| (*id, 0.6)).collect();
+        let known = around[0].0;
+        store.create_synapses(full, &around).await.unwrap();
+        assert_eq!(neighbours(store, full).await.len(), ceiling);
+
+        // (full, x) and (full, y) are refused, (full, known) is reinforced both ways, and
+        // (x, y), (x, known), (y, known) are created both ways.
+        let set = [full, x, y, known];
+        assert_eq!(store.reinforce_synapses(&set, 0.1).await.unwrap(), 8);
+        let of_full = neighbours(store, full).await;
+        assert_eq!(of_full.len(), ceiling, "no new edge on a full note");
+        assert!(!of_full.contains_key(&x) && !of_full.contains_key(&y));
+        assert!(close_to(of_full[&known], 0.7), "{}", of_full[&known]);
+        let of_x = neighbours(store, x).await;
+        assert_eq!(of_x.len(), 2);
+        assert!(close_to(of_x[&y], 0.5) && close_to(of_x[&known], 0.5));
+
+        // The same ceiling for a session: (full, x) refused, (full, known) and (x, known) +0.2.
+        let prov = AccountableProvenance::new("co_activation", "3 notes read together").unwrap();
+        let written = store
+            .coactivate_session(p.id, &[full, x, known], Uuid::new_v4(), &prov)
+            .await
+            .unwrap();
+        assert_eq!(written, 4);
+        let of_full = neighbours(store, full).await;
+        assert_eq!(of_full.len(), ceiling);
+        assert!(close_to(of_full[&known], 0.9), "{}", of_full[&known]);
+        assert!(close_to(neighbours(store, x).await[&known], 0.7));
+
+        // An archived pair. `gone` leaves (its edges are archived), `x` takes its place.
+        let gone = around[1].0;
+        set_status(store, gone, NoteStatus::Archived).await;
+        assert_eq!(
+            store.archive_inactive_synapses(Some(p.id)).await.unwrap(),
+            2
+        );
+        store.create_synapses(full, &[(x, 0.3)]).await.unwrap();
+        assert_eq!(neighbours(store, full).await.len(), ceiling);
+        // `gone` comes back: `full` is full again, so the pair is refused...
+        set_status(store, gone, NoteStatus::Active).await;
+        assert_eq!(
+            store.reinforce_synapses(&[full, gone], 0.1).await.unwrap(),
+            0
+        );
+        assert!(neighbours(store, gone).await.is_empty());
+        // ...and its archive was left alone: with room, it revives at 0.6, not at 0.5.
+        set_status(store, x, NoteStatus::Obsolete).await;
+        assert!(store.archive_inactive_synapses(Some(p.id)).await.unwrap() >= 2);
+        assert_eq!(
+            store.reinforce_synapses(&[full, gone], 0.1).await.unwrap(),
+            2
+        );
+        let of_gone = neighbours(store, gone).await;
+        assert!(close_to(of_gone[&full], 0.6), "{}", of_gone[&full]);
+
+        for id in ids {
+            store.delete_note(id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+    /// The LAST free slot of a note goes to the first pair that asks for it, in the order of the
+    /// set and not of the ids; the next one is refused in the same call, and again in a later one.
+    /// A pair is decided once, however often its notes are repeated in the set. The same for
+    /// `reinforce_synapses` and for `coactivate_session`.
+    pub async fn check_neural_last_free_slot(store: &dyn GraphStore) {
+        async fn wire(store: &dyn GraphStore, p: Uuid, set: &[Uuid], by_a_session: bool) -> usize {
+            if !by_a_session {
+                return store.reinforce_synapses(set, 0.1).await.unwrap();
+            }
+            let prov = AccountableProvenance::new("co_activation", "notes read together").unwrap();
+            let wired = store.coactivate_session(p, set, Uuid::new_v4(), &prov);
+            wired.await.unwrap()
+        }
+        let ceiling = DecayPolicy::default().max_degree;
+        let p = a_project("neural-slot");
+        store.create_project(&p).await.unwrap();
+        let mut ids = Vec::new();
+        for by_a_session in [false, true] {
+            let mut n = Vec::new();
+            for _ in 0..ceiling + 2 {
+                n.push(a_note_of(store, p.id, 1.0).await.id);
+            }
+            ids.extend(n.iter().copied());
+            let hub = n[0];
+            let (low, high) = (n[1].min(n[2]), n[1].max(n[2]));
+            let around: Vec<(Uuid, f64)> = n[3..].iter().map(|id| (*id, 0.6)).collect();
+            store.create_synapses(hub, &around).await.unwrap();
+            assert_eq!(neighbours(store, hub).await.len(), ceiling - 1);
+
+            // Once with the higher id first, once with the lower.
+            let (first, second) = if by_a_session {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            let set = [hub, first, first, second];
+            // (hub, first) and (first, second), both ways.
+            assert_eq!(wire(store, p.id, &set, by_a_session).await, 4);
+            let of_hub = neighbours(store, hub).await;
+            assert_eq!(of_hub.len(), ceiling);
+            assert!(!of_hub.contains_key(&second));
+            assert!(close_to(of_hub[&first], 0.5), "{}", of_hub[&first]);
+            let of_second = neighbours(store, second).await;
+            assert_eq!(of_second.len(), 1);
+            assert!(close_to(of_second[&first], 0.5), "{}", of_second[&first]);
+
+            let refused = wire(store, p.id, &[second, hub], by_a_session).await;
+            assert_eq!(refused, 0);
+            assert_eq!(neighbours(store, hub).await.len(), ceiling);
+        }
+        for id in ids {
+            store.delete_note(id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+    /// The edges that lead nowhere: an end is an `obsolete` or `archived` note (a `stale` one
+    /// keeps its links). The count is directed, read-only, scoped to the edges with an end in the
+    /// project given, and says how many were reinforced `protected_after` times. The archive
+    /// moves exactly those, a second call finds nothing, and a note that comes back gets its edge
+    /// back at the weight it had.
+    pub async fn check_neural_dead_ends(store: &dyn GraphStore) {
+        let (p, q) = (a_project("neural-dead"), a_project("neural-other"));
+        store.create_project(&p).await.unwrap();
+        store.create_project(&q).await.unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            ids.push(a_note_of(store, p.id, 1.0).await.id);
+        }
+        let (a, b, c, d, e) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        let far = a_note_of(store, q.id, 1.0).await.id;
+        store
+            .create_synapses(a, &[(b, 0.8), (c, 0.6), (d, 0.4), (e, 0.3)])
+            .await
+            .unwrap();
+        store.create_synapses(b, &[(c, 0.5)]).await.unwrap();
+        for _ in 0..DecayPolicy::default().protected_after {
+            store.reinforce_synapses(&[a, b], 0.05).await.unwrap();
+        }
+        assert_eq!(
+            store.count_inactive_synapses(Some(p.id)).await.unwrap(),
+            (0, 0)
+        );
+
+        set_status(store, b, NoteStatus::Archived).await;
+        set_status(store, d, NoteStatus::Stale).await;
+        set_status(store, e, NoteStatus::Obsolete).await;
+        // a-b (proven) and b-c by `b`, a-e by `e`: both directions. a-d keeps its links.
+        assert_eq!(
+            store.count_inactive_synapses(Some(p.id)).await.unwrap(),
+            (6, 2)
+        );
+        for elsewhere in [q.id, Uuid::new_v4()] {
+            assert_eq!(
+                store
+                    .count_inactive_synapses(Some(elsewhere))
+                    .await
+                    .unwrap(),
+                (0, 0)
+            );
+            assert_eq!(
+                store
+                    .archive_inactive_synapses(Some(elsewhere))
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(
+            neighbours(store, a).await.len(),
+            4,
+            "counting wrote nothing"
+        );
+
+        assert_eq!(
+            store.archive_inactive_synapses(Some(p.id)).await.unwrap(),
+            6
+        );
+        assert_eq!(
+            store.count_inactive_synapses(Some(p.id)).await.unwrap(),
+            (0, 0)
+        );
+        assert_eq!(
+            store.archive_inactive_synapses(Some(p.id)).await.unwrap(),
+            0
+        );
+        let of_a = neighbours(store, a).await;
+        assert_eq!(of_a.len(), 2, "{of_a:?}");
+        assert!(close_to(of_a[&c], 0.6) && close_to(of_a[&d], 0.4));
+        assert!(neighbours(store, b).await.is_empty());
+
+        // An edge towards another project belongs to the stock of both.
+        store.create_synapses(far, &[(e, 0.4)]).await.unwrap();
+        for project in [p.id, q.id] {
+            assert_eq!(
+                store.count_inactive_synapses(Some(project)).await.unwrap(),
+                (2, 0)
+            );
+        }
+
+        // `b` comes back: a reinforcement revives a-b at 0.8 + 3 × 0.05.
+        set_status(store, b, NoteStatus::Active).await;
+        assert_eq!(store.reinforce_synapses(&[a, b], 0.1).await.unwrap(), 2);
+        let of_b = neighbours(store, b).await;
+        assert_eq!(of_b.len(), 1);
+        assert!(close_to(of_b[&a], 0.95), "{}", of_b[&a]);
+
+        for id in ids.into_iter().chain([far]) {
+            store.delete_note(id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+        store.delete_project(q.id, &q.name).await.ok();
+    }
     /// The energy and the scars of a note: a boost adds to the stored energy (capped at 1.0),
     /// the reactivation counter counts the notes it found, a scar is added and capped and
     /// healed, and healing an unknown node answers `false`.
@@ -9827,7 +10064,13 @@ macro_rules! neural_checks {
         conformance_suite!(
             $backend,
             $factory,
-            [check_neural_synapses, check_neural_energy_and_scars]
+            [
+                check_neural_synapses,
+                check_neural_degree_ceiling,
+                check_neural_last_free_slot,
+                check_neural_dead_ends,
+                check_neural_energy_and_scars
+            ]
         );
     };
 }

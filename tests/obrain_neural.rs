@@ -19,6 +19,7 @@ use obrain_core::graph::Direction;
 use project_orchestrator::graph::rules::AccountableProvenance;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
+use project_orchestrator::neurons::forgetting::DecayPolicy;
 use project_orchestrator::notes::{EntityType, Note, NoteType};
 use project_orchestrator::obrain::{
     methodes_qui_servent, refusees_analytics, Creation, Interruption, NonPorte, ObrainGraphStore,
@@ -82,6 +83,17 @@ fn aretes_brutes(db: &obrain_engine::ObrainDB, type_: &str) -> Vec<Brute> {
     }
     v.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     v
+}
+
+/// The node of the note `id`.
+fn note_brute(db: &obrain_engine::ObrainDB, id: Uuid) -> obrain_common::types::NodeId {
+    let id = id.to_string();
+    let du_bon_id = |n: &obrain_common::types::NodeId| {
+        db.get_node(*n)
+            .is_some_and(|x| x.get_property("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+    };
+    let mut notes = db.store().nodes_by_label("Note").into_iter();
+    notes.find(du_bon_id).expect("la note est dans la base")
 }
 
 fn poids(b: &Brute) -> f64 {
@@ -457,8 +469,8 @@ async fn parallel_edges_refuse_a_write_that_must_choose() {
 }
 
 /// `coactivate_session`: scoped to the given project, a fixed +0.2, two edges per pair, and
-/// the rule, measure, date and session recorded on each; `decayed_at` only on the first
-/// direction (as the Cypher's two `SET`s).
+/// the rule, measure, date and session recorded on each; `decayed_at` on BOTH directions, or the
+/// next forgetting pass would charge one of them for the time before the session.
 #[tokio::test]
 async fn coactivation_records_its_provenance_on_each_edge() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,12 +511,7 @@ async fn coactivation_records_its_provenance_on_each_edge() {
 
     let b = base_brute(&base, |db| aretes_brutes(db, "SYNAPSE")).await;
     assert_eq!(b.len(), 2);
-    let (premier, second) = if b[0].0 == a[0].id.to_string() {
-        (&b[0], &b[1])
-    } else {
-        (&b[1], &b[0])
-    };
-    for e in [premier, second] {
+    for e in &b {
         assert_eq!(e.2["rule"].as_str(), Some("co_activation"));
         assert_eq!(e.2["measure"].as_str(), Some("3 notes read together"));
         assert_eq!(
@@ -513,9 +520,326 @@ async fn coactivation_records_its_provenance_on_each_edge() {
         );
         assert!(e.2.contains_key("at") && e.2.contains_key("last_reinforced_at"));
         assert_eq!(e.2["reinforcement_count"].as_int64(), Some(2));
+        assert_eq!(e.2["decayed_at"], e.2["last_reinforced_at"]);
     }
-    assert!(premier.2.contains_key("decayed_at"));
-    assert!(!second.2.contains_key("decayed_at"));
+}
+
+/// A note at the degree ceiling: the pair it is refused writes nothing at all, and its archive is
+/// still there. The direction that already exists is reinforced, the one it misses is not created.
+/// A complete pair never reads its archive, so two parallel ones are left alone; a revival takes
+/// the same two as ONE archive, the strongest, and both go.
+#[tokio::test]
+async fn a_full_note_keeps_its_archives_and_gets_no_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let plafond = DecayPolicy::default().max_degree;
+    let n: Vec<Uuid>;
+    {
+        let store = open(&base).await;
+        let p = projet_actif(&store).await;
+        n = des_notes(&store, Some(p.id), plafond + 5)
+            .await
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        store.close().await.unwrap();
+    }
+    // `plein` → `plafond` notes, of which `demi`. From the others: `demi` → `plein` is missing,
+    // `complete` ↔ `plein` is whole and has two archives, `oubliee` → `plein` is one archive.
+    let (plein, oubliee, x, y, z) = (n[0], n[1], n[2], n[3], n[4]);
+    let (demi, complete) = (n[5], n[6]);
+    let voisins = n[5..].to_vec();
+    base_brute(&base, move |db| {
+        let vers = |de: Uuid, vers: Uuid, type_: &str, poids: f64| {
+            db.create_edge_with_props(
+                note_brute(db, de),
+                note_brute(db, vers),
+                type_,
+                [("weight", Value::from(poids))],
+            );
+        };
+        for v in voisins {
+            vers(plein, v, "SYNAPSE", 0.6);
+        }
+        vers(complete, plein, "SYNAPSE", 0.6);
+        for poids in [0.9, 0.8] {
+            vers(complete, plein, "FORGOTTEN", poids);
+            vers(x, y, "FORGOTTEN", poids);
+        }
+        vers(oubliee, plein, "FORGOTTEN", 0.7);
+    })
+    .await;
+
+    let store = open(&base).await;
+    assert_eq!(
+        store
+            .reinforce_synapses(&[plein, oubliee], 0.1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.reinforce_synapses(&[demi, plein], 0.1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .reinforce_synapses(&[plein, complete], 0.1)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(store.reinforce_synapses(&[x, y], 0.1).await.unwrap(), 2);
+    // Two notes with room, in a set with the full one.
+    assert_eq!(
+        store
+            .reinforce_synapses(&[plein, oubliee, z], 0.1)
+            .await
+            .unwrap(),
+        2
+    );
+    store.close().await.unwrap();
+
+    let (synapses, oublis) = base_brute(&base, |db| {
+        (aretes_brutes(db, "SYNAPSE"), aretes_brutes(db, "FORGOTTEN"))
+    })
+    .await;
+    let poids = |v: &[Brute], de: Uuid, vers: Uuid| -> Vec<f64> {
+        v.iter()
+            .filter(|b| b.0 == de.to_string() && b.1 == vers.to_string())
+            .map(|b| b.2["weight"].as_float64().unwrap())
+            .collect()
+    };
+    let sortantes = synapses.iter().filter(|b| b.0 == plein.to_string());
+    assert_eq!(sortantes.count(), plafond);
+    assert!(proche(poids(&synapses, plein, demi)[0], 0.7));
+    assert!(poids(&synapses, demi, plein).is_empty());
+    assert!(proche(poids(&synapses, plein, complete)[0], 0.7));
+    assert!(proche(poids(&synapses, complete, plein)[0], 0.7));
+    assert_eq!(poids(&synapses, oubliee, z), [0.5]);
+    assert_eq!(poids(&oublis, oubliee, plein), [0.7], "the archive stays");
+    assert_eq!(poids(&oublis, complete, plein).len(), 2, "never read");
+    for (de, vers) in [(x, y), (y, x)] {
+        assert_eq!(poids(&synapses, de, vers), [0.9], "the strongest archive");
+        assert!(poids(&oublis, de, vers).is_empty());
+    }
+}
+
+/// A pair that has ONE of its two directions, with room at both ends: that one is reinforced, the
+/// other is created, at the weight of its archive if it has one and at the 0.5 of a new edge
+/// otherwise. No writer leaves such a pair but a pass that archived one direction.
+#[tokio::test]
+async fn a_pair_with_one_direction_gets_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let n: Vec<Uuid>;
+    {
+        let store = open(&base).await;
+        let p = projet_actif(&store).await;
+        n = des_notes(&store, Some(p.id), 4)
+            .await
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        store.close().await.unwrap();
+    }
+    let (a, b, c, d) = (n[0], n[1], n[2], n[3]);
+    base_brute(&base, move |db| {
+        for (de, vers, type_, w) in [
+            (a, b, "SYNAPSE", 0.6),
+            (c, d, "SYNAPSE", 0.6),
+            (d, c, "FORGOTTEN", 0.8),
+        ] {
+            let poids = [("weight", Value::from(w))];
+            db.create_edge_with_props(note_brute(db, de), note_brute(db, vers), type_, poids);
+        }
+    })
+    .await;
+    let store = open(&base).await;
+    assert_eq!(store.reinforce_synapses(&[b, a], 0.1).await.unwrap(), 2);
+    assert_eq!(store.reinforce_synapses(&[c, d], 0.1).await.unwrap(), 2);
+    store.close().await.unwrap();
+    let (synapses, oublis) = base_brute(&base, |db| {
+        (aretes_brutes(db, "SYNAPSE"), aretes_brutes(db, "FORGOTTEN"))
+    })
+    .await;
+    assert!(oublis.is_empty(), "{oublis:?}");
+    assert_eq!(synapses.len(), 4, "{synapses:?}");
+    for (de, vers, w) in [(a, b, 0.7), (b, a, 0.5), (c, d, 0.7), (d, c, 0.8)] {
+        let (de, vers) = (de.to_string(), vers.to_string());
+        let lue = synapses.iter().find(|s| s.0 == de && s.1 == vers).unwrap();
+        assert!(proche(poids(lue), w), "{lue:?}");
+    }
+}
+
+/// The degrees are read, the pairs decided and the edges written under ONE hold of the writer
+/// lock: of eight callers that want the last free slot of a note at the same time, one gets it.
+/// Neo4j reads and writes in separate statements and can overshoot there (`plan_synapse_pairs`).
+/// Probabilistic: it shows that none did, not that none could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_callers_never_exceed_the_degree_ceiling() {
+    const APPELANTS: usize = 8;
+    let store = std::sync::Arc::new(ObrainGraphStore::open_temporary().unwrap());
+    let p = projet_actif(&store).await;
+    let plafond = DecayPolicy::default().max_degree;
+    for _ in 0..4 {
+        let n = des_notes(&store, Some(p.id), plafond + APPELANTS).await;
+        let hub = n[0].id;
+        let autour: Vec<(Uuid, f64)> = n[1..plafond].iter().map(|x| (x.id, 0.6)).collect();
+        store.create_synapses(hub, &autour).await.unwrap();
+        let appels: Vec<_> = n[plafond..]
+            .iter()
+            .map(|x| {
+                let (store, paire) = (store.clone(), [hub, x.id]);
+                tokio::spawn(async move { store.reinforce_synapses(&paire, 0.1).await.unwrap() })
+            })
+            .collect();
+        let mut ecrites = Vec::new();
+        for appel in appels {
+            ecrites.push(appel.await.unwrap());
+        }
+        ecrites.sort_unstable();
+        assert_eq!(ecrites, [0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(store.get_synapses(hub).await.unwrap().len(), plafond);
+    }
+}
+
+/// The engine journals an edge, then each of its properties, the weight first: a process killed
+/// inside a creation leaves a synapse with NO property, or one with its weight and not the rest.
+/// The first says nothing and was never acknowledged: opening deletes it, whether it leaves a note
+/// or a decision. Kept, it would make every read that meets it refuse, and with them the
+/// forgetting pass of the whole base. The second reads as it is.
+#[tokio::test]
+async fn a_synapse_cut_inside_its_creation_is_deleted_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let (p, n);
+    {
+        let store = open(&base).await;
+        p = projet_actif(&store).await;
+        n = des_notes(&store, Some(p.id), 4).await;
+        store.close().await.unwrap();
+    }
+    let d = une_decision(&base).await;
+    let (a, b, c, e) = (n[0].id, n[1].id, n[2].id, n[3].id);
+    base_brute(&base, move |db| {
+        let decision = db.store().nodes_by_label("Decision")[0];
+        db.create_edge(note_brute(db, a), note_brute(db, b), "SYNAPSE");
+        db.create_edge(decision, note_brute(db, a), "SYNAPSE");
+        let poids = [("weight", Value::from(0.4))];
+        db.create_edge_with_props(note_brute(db, c), note_brute(db, e), "SYNAPSE", poids);
+    })
+    .await;
+
+    let store = open(&base).await;
+    let r = store.rapport_d_ouverture().clone();
+    assert_eq!((r.brouillons_supprimes, r.en_quarantaine), (2, vec![]));
+    assert!(store.get_synapses(a).await.unwrap().is_empty());
+    assert!(store.get_cross_entity_synapses(d).await.unwrap().is_empty());
+    assert_eq!(store.get_synapses(c).await.unwrap(), [(e, 0.4)]);
+    assert_eq!(store.get_all_synapse_weights(None).await.unwrap(), [0.4]);
+    let graphe = store.get_synapse_graph(p.id, 0.0).await.unwrap();
+    assert_eq!(graphe.len(), 1, "{graphe:?}");
+    let passe = store.decay_synapses(&DecayPolicy::default()).await.unwrap();
+    assert_eq!((passe.decayed, passe.archived), (1, 0), "{passe:?}");
+    // The write that was cut, made again: both directions.
+    assert_eq!(store.create_synapses(a, &[(b, 0.5)]).await.unwrap(), 2);
+    let croisees = store.create_cross_entity_synapses(d, &[(a, 0.6)]).await;
+    assert_eq!(croisees.unwrap(), 2);
+    assert_eq!(store.reinforce_synapses(&[c, e], 0.1).await.unwrap(), 2);
+    store.close().await.unwrap();
+
+    let store = open(&base).await;
+    assert_eq!(store.rapport_d_ouverture().brouillons_supprimes, 0);
+    store.close().await.unwrap();
+    let synapses = base_brute(&base, |db| aretes_brutes(db, "SYNAPSE")).await;
+    let mut attendu: Vec<(String, String, f64)> = [
+        (a, b, 0.5),
+        (b, a, 0.5),
+        (d, a, 0.6),
+        (a, d, 0.6),
+        (c, e, 0.5),
+        (e, c, 0.5),
+    ]
+    .into_iter()
+    .map(|(de, vers, w)| (de.to_string(), vers.to_string(), w))
+    .collect();
+    attendu.sort_by(|x, y| (&x.0, &x.1).cmp(&(&y.0, &y.1)));
+    let lu: Vec<(String, String, f64)> = synapses
+        .iter()
+        .map(|s| (s.0.clone(), s.1.clone(), poids(s)))
+        .collect();
+    assert_eq!(lu.len(), attendu.len(), "{lu:?}");
+    for (x, y) in lu.iter().zip(&attendu) {
+        assert!((&x.0, &x.1) == (&y.0, &y.1) && proche(x.2, y.2), "{lu:?}");
+    }
+}
+
+/// What a forgetting pass cut before it deletes the old archives, or inside the new one, leaves on
+/// a pair: a revival takes the direction's strongest weight, falls back on the other direction
+/// when none of its archives has one, then on the 0.5 of a new edge; every archive goes. As
+/// `coalesce(f1.weight, f2.weight, 0.5)`, each `f` standing for all the archives of its direction.
+#[tokio::test]
+async fn a_revival_takes_all_the_archives_a_cut_left() {
+    /// The weights of the archives of a direction; `None` is one cut before its weight.
+    type Archives = &'static [Option<f64>];
+    // (the archives a → b, those of b → a, the weight the pair comes back at).
+    let cas: [(Archives, Archives, f64); 6] = [
+        (&[Some(0.3), Some(0.7), None], &[Some(0.9)], 0.7),
+        (&[None, Some(0.7), Some(0.3)], &[], 0.7),
+        (&[None], &[Some(0.6), Some(0.8)], 0.8),
+        (&[], &[None, Some(0.4)], 0.4),
+        (&[None], &[None], 0.5),
+        (&[Some(0.001), None, Some(0.0001)], &[], 0.02),
+    ];
+    for par_une_session in [false, true] {
+        for (i, (aller, retour, attendu)) in cas.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let (p, a, b);
+            {
+                let store = open(&base).await;
+                p = projet_actif(&store).await;
+                let n = des_notes(&store, Some(p.id), 2).await;
+                (a, b) = (n[0].id, n[1].id);
+                store.close().await.unwrap();
+            }
+            base_brute(&base, move |db| {
+                let (na, nb) = (note_brute(db, a), note_brute(db, b));
+                for (de, vers, archives) in [(na, nb, aller), (nb, na, retour)] {
+                    for poids in archives {
+                        let e = db.create_edge(de, vers, "FORGOTTEN");
+                        db.set_edge_property(e, "created_at", Value::from("2026-01-01T00:00:00Z"));
+                        if let Some(w) = poids {
+                            db.set_edge_property(e, "weight", Value::from(*w));
+                        }
+                    }
+                }
+            })
+            .await;
+            let store = open(&base).await;
+            let ecrites = if par_une_session {
+                let prov = AccountableProvenance::new("r", "m").unwrap();
+                store
+                    .coactivate_session(p.id, &[a, b], Uuid::new_v4(), &prov)
+                    .await
+            } else {
+                store.reinforce_synapses(&[a, b], 0.1).await
+            };
+            assert_eq!(ecrites.unwrap(), 2, "cas {i}");
+            store.close().await.unwrap();
+            let (synapses, oublis) = base_brute(&base, |db| {
+                (aretes_brutes(db, "SYNAPSE"), aretes_brutes(db, "FORGOTTEN"))
+            })
+            .await;
+            assert_eq!(synapses.len(), 2, "cas {i}");
+            assert!(
+                synapses.iter().all(|s| proche(poids(s), attendu)),
+                "cas {i} : {synapses:?}"
+            );
+            assert!(oublis.is_empty(), "cas {i} : {oublis:?}");
+        }
+    }
 }
 
 /// `weaken_node_synapses`: every edge of the node (both directions, a decision too) loses

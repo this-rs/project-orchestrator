@@ -18,6 +18,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use obrain_common::types::{Timestamp, Value, ZonedDatetime};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
+use project_orchestrator::graph::rules::AccountableProvenance;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::neurons::forgetting::DecayPolicy;
@@ -27,7 +28,7 @@ use project_orchestrator::neurons::synaptic_shadow::{
 };
 use project_orchestrator::notes::{EntityType, MemoryHorizon, Note, NoteStatus, NoteType};
 use project_orchestrator::obrain::{
-    Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    Creation, Durabilite, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::Protocol;
 use uuid::Uuid;
@@ -1177,9 +1178,10 @@ async fn the_archive_never_takes_a_note_below_the_minimum_degree() {
 
 /// An edge is archived only when ALL the conditions hold: below the threshold, never proven by use,
 /// untouched for `forget_after_days` (`coalesce(last_reinforced_at, created_at)`; no date at all
-/// leaves it alone), and the pair's own `FORGOTTEN` edge is replaced, not doubled.
+/// leaves it alone), and the pair's own `FORGOTTEN` edge is merged, not doubled: it had 0.9, so the
+/// archive keeps 0.9 and not the 0.003 the edge had left.
 #[tokio::test]
-async fn the_archive_needs_every_condition_and_replaces_a_forgotten_edge_of_the_pair() {
+async fn the_archive_needs_every_condition_and_merges_a_forgotten_edge_of_the_pair() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let n = un_anneau(&base).await;
@@ -1249,24 +1251,83 @@ async fn the_archive_needs_every_condition_and_replaces_a_forgotten_edge_of_the_
         "no date: left alone"
     );
     let f = arete_brute(&base, n[2], n[3], "FORGOTTEN").await;
-    assert_eq!(f.len(), 1, "replaced, not doubled");
+    assert_eq!(f.len(), 1, "merged, not doubled");
     assert_eq!(f[0]["forgotten_reason"].as_str(), Some("decay"));
-    assert!(proche(nombre(&f[0], "weight"), 0.003));
+    assert!(proche(nombre(&f[0], "weight"), 0.9), "never poorer");
 }
 
-/// Two `FORGOTTEN` edges on a pair about to be archived: the pass does not guess which to replace;
-/// it refuses and writes nothing.
+/// SEVERAL `FORGOTTEN` edges on a direction about to be archived (Neo4j used to stack them, and a
+/// cut can leave two) end as ONE, as `ARCHIVE_SYNAPSE_TAIL` writes it: the highest weight and the
+/// highest counter, whichever archive holds them, the properties of the synapse for the rest, and
+/// the first date of all. The next pass does not stop on them.
 #[tokio::test]
-async fn two_forgotten_edges_on_an_archived_pair_refuse_the_pass() {
+async fn several_forgotten_edges_of_a_direction_are_merged_into_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let n = un_anneau(&base).await;
+    let n2 = n.clone();
+    let jour = |j: i64| Utc.timestamp_opt(1_760_000_000 + j * 86_400, 0).unwrap();
+    base_brute(&base, move |db| {
+        let (a, b) = (noeud(db, "Note", n2[0]), noeud(db, "Note", n2[1]));
+        // The three stored forms of a date, and an archive that has none.
+        for props in [
+            vec![
+                ("weight", Value::from(0.9)),
+                ("reinforcement_count", Value::from(1_i64)),
+                ("forgotten_at", instant(jour(5))),
+                ("rule", Value::from("an old rule")),
+            ],
+            vec![
+                ("weight", Value::from(0.4)),
+                ("reinforcement_count", Value::from(5_i64)),
+                ("first_forgotten_at", zoned(jour(2))),
+                ("forgotten_at", instant(jour(9))),
+            ],
+            vec![("weight", Value::from(0.2))],
+        ] {
+            db.create_edge_with_props(a, b, "FORGOTTEN", props);
+        }
+    })
+    .await;
+    let store = open(&base).await;
+    let r = store
+        .decay_synapses(&politique(10.0, 5.0, 1, 0.25))
+        .await
+        .unwrap();
+    assert_eq!((r.archived, r.archived_inactive), (3, 0), "{r:?}");
+    store.close().await.unwrap();
+    assert!(arete_brute(&base, n[0], n[1], "SYNAPSE").await.is_empty());
+    let f = arete_brute(&base, n[0], n[1], "FORGOTTEN").await;
+    assert_eq!(f.len(), 1, "{f:?}");
+    let f = &f[0];
+    assert!(proche(nombre(f, "weight"), 0.9));
+    assert_eq!(f["reinforcement_count"].as_int64(), Some(5));
+    assert_eq!(f["forgotten_reason"].as_str(), Some("decay"));
+    assert_eq!(f["source"].as_str(), Some("cosine"), "of the synapse");
+    assert!(!f.contains_key("rule"), "not of an old archive");
+    let date = |cle: &str| f[cle].as_str().unwrap().parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(date("first_forgotten_at"), jour(2));
+    assert!(date("forgotten_at") > Utc::now() - Duration::minutes(5));
+    // A direction archived for the first time: the first date is this one.
+    let g = arete_brute(&base, n[1], n[2], "FORGOTTEN").await;
+    assert_eq!(g[0]["first_forgotten_at"], g[0]["forgotten_at"]);
+    assert!(!g[0].contains_key("reinforcement_count"));
+}
+
+/// An old archive whose date does not read stops the pass before any write.
+#[tokio::test]
+async fn an_unreadable_date_on_an_old_archive_refuses_the_pass() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let n = un_anneau(&base).await;
     let n2 = n.clone();
     base_brute(&base, move |db| {
         let (a, b) = (noeud(db, "Note", n2[0]), noeud(db, "Note", n2[1]));
-        for _ in 0..2 {
-            db.create_edge_with_props(a, b, "FORGOTTEN", vec![("weight", Value::from(0.9))]);
-        }
+        let props = vec![
+            ("weight", Value::from(0.9)),
+            ("forgotten_at", Value::from("hier")),
+        ];
+        db.create_edge_with_props(a, b, "FORGOTTEN", props);
     })
     .await;
     let store = open(&base).await;
@@ -1274,20 +1335,232 @@ async fn two_forgotten_edges_on_an_archived_pair_refuse_the_pass() {
         .decay_synapses(&politique(10.0, 5.0, 1, 0.25))
         .await
         .unwrap_err();
-    assert!(format!("{e:#}").contains("FORGOTTEN"), "{e:#}");
+    assert!(format!("{e:#}").contains("forgotten_at"), "{e:#}");
     store.close().await.unwrap();
     assert_eq!(arete_brute(&base, n[0], n[1], "SYNAPSE").await.len(), 1);
-    assert!(proche(
-        nombre(
-            &arete_brute(&base, n[0], n[1], "SYNAPSE").await[0],
-            "weight"
-        ),
-        0.001
-    ));
     assert!(
         !arete_brute(&base, n[1], n[0], "SYNAPSE").await[0].contains_key("decayed_at"),
         "nothing written"
     );
+}
+
+/// A ring whose note 1 is archived: its four directed edges are dead ends. `0 → 1` is what a dead
+/// end must not be spared for: reinforced five times and heavy; `1 → 0` was touched yesterday.
+async fn un_anneau_avec_une_note_morte(base: &Path) -> Vec<Uuid> {
+    let n = un_anneau(base).await;
+    let n2 = n.clone();
+    base_brute(base, move |db| {
+        let hier = instant(Utc::now() - Duration::days(1));
+        let ancien = instant(Utc::now() - Duration::days(400));
+        let prouvee = vec![
+            ("weight", Value::from(0.9)),
+            ("reinforcement_count", Value::from(5_i64)),
+            ("source", Value::from("coactivation")),
+            ("decayed_at", ancien),
+        ];
+        regler(db, n2[0], n2[1], "SYNAPSE", prouvee);
+        let recente = vec![("weight", Value::from(0.8)), ("last_reinforced_at", hier)];
+        regler(db, n2[1], n2[0], "SYNAPSE", recente);
+    })
+    .await;
+    let store = open(base).await;
+    let morte = store.update_note(n[1], None, None, Some(NoteStatus::Archived), None, None);
+    assert!(morte.await.unwrap().is_some());
+    store.close().await.unwrap();
+    n
+}
+
+/// Step 2. The edges of an archived note go, whatever their weight, their age, their reinforcement
+/// count and the degree of their ends, with the weight they had: the pass did not decay them. They
+/// are taken before the faded ones, on the same cap.
+#[tokio::test]
+async fn a_dead_end_is_archived_whatever_it_is_worth_at_the_weight_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let n = un_anneau_avec_une_note_morte(&base).await;
+    let store = open(&base).await;
+    // 12 edges, a cap of 5, `min_degree` 9: no edge can go by decay, and the four dead ends do.
+    let r = store
+        .decay_synapses(&politique(10.0, 5.0, 9, 0.4))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.decayed, r.archived, r.archived_inactive, r.capped),
+        (12, 4, 4, false),
+        "{r:?}"
+    );
+    assert_eq!(r.protected, 1, "still counted in the pass that archives it");
+    store.close().await.unwrap();
+    for (x, y, poids) in [(0, 1, 0.9), (1, 0, 0.8), (1, 2, 0.002), (2, 1, 0.01)] {
+        assert!(arete_brute(&base, n[x], n[y], "SYNAPSE").await.is_empty());
+        let f = arete_brute(&base, n[x], n[y], "FORGOTTEN").await;
+        assert_eq!(f.len(), 1, "{x}->{y}");
+        assert!(proche(nombre(&f[0], "weight"), poids), "{x}->{y} {f:?}");
+        assert_eq!(f[0]["forgotten_reason"].as_str(), Some("endpoint_inactive"));
+        assert!(f[0].contains_key("first_forgotten_at"));
+    }
+    let f = arete_brute(&base, n[0], n[1], "FORGOTTEN").await;
+    assert_eq!(f[0]["reinforcement_count"].as_int64(), Some(5));
+
+    // The next pass, with a floor the others pass: what is left goes by decay, under its reason.
+    let store = open(&base).await;
+    let r = store
+        .decay_synapses(&politique(10.0, 5.0, 0, 0.4))
+        .await
+        .unwrap();
+    assert_eq!((r.decayed, r.archived_inactive), (8, 0), "{r:?}");
+    assert_eq!((r.archived, r.capped), (4, true), "{r:?}");
+    store.close().await.unwrap();
+    let f = arete_brute(&base, n[2], n[3], "FORGOTTEN").await;
+    assert_eq!(f[0]["forgotten_reason"].as_str(), Some("decay"));
+}
+
+/// The cap is one for the two steps. Under it the weakest dead ends go first and nothing goes by
+/// decay; a dead end that waits keeps its weight (it is FROZEN, whatever the time elapsed) and is
+/// stamped, so that its note, if it comes back, is not charged for the wait.
+#[tokio::test]
+async fn a_dead_end_over_the_cap_waits_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let n = un_anneau_avec_une_note_morte(&base).await;
+    let store = open(&base).await;
+    // A cap of ceil(12 × 0.2) = 3 for 4 dead ends: 0.002, 0.01 and 0.8 go, 0.9 waits.
+    let r = store
+        .decay_synapses(&politique(10.0, 5.0, 0, 0.2))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.archived, r.archived_inactive, r.capped),
+        (3, 3, true),
+        "{r:?}"
+    );
+    store.close().await.unwrap();
+    let attend = arete_brute(&base, n[0], n[1], "SYNAPSE").await;
+    assert_eq!(attend.len(), 1);
+    // 400 days at a half-life of 10 would leave nothing of it.
+    assert!(proche(nombre(&attend[0], "weight"), 0.9), "{attend:?}");
+    let tampon = attend[0]["decayed_at"].as_str().unwrap();
+    let tampon = tampon.parse::<DateTime<Utc>>().unwrap();
+    assert!(tampon > Utc::now() - Duration::minutes(5), "{tampon}");
+    assert_eq!(arete_brute(&base, n[2], n[3], "SYNAPSE").await.len(), 1);
+
+    // The note comes back before the next pass: the edge lives again, at the weight it had.
+    let store = open(&base).await;
+    store.confirm_note(n[1], "t").await.unwrap().unwrap();
+    let r = store
+        .decay_synapses(&politique(10.0, 5.0, 9, 0.2))
+        .await
+        .unwrap();
+    assert_eq!(r.archived, 0, "{r:?}");
+    let s0 = store.get_synapses(n[0]).await.unwrap();
+    assert!(s0.iter().any(|s| s.0 == n[1] && proche(s.1, 0.9)), "{s0:?}");
+    store.close().await.unwrap();
+}
+
+/// Who is a dead end: a note whose status is `obsolete` or `archived`. A `stale` one keeps its
+/// links, and a decision is not judged: its status is not one of a note. The count and the archive
+/// of the stock follow the same rule as the pass.
+#[tokio::test]
+async fn only_an_invalidated_note_is_a_dead_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let (n, projet): (Vec<Uuid>, Uuid);
+    {
+        let store = open(&base).await;
+        projet = projet_actif(&store).await.id;
+        let notes = des_notes(&store, Some(projet), 5).await;
+        n = notes.into_iter().map(|x| x.id).collect();
+        for (i, statut) in [
+            (1, NoteStatus::NeedsReview),
+            (2, NoteStatus::Stale),
+            (3, NoteStatus::Obsolete),
+            (4, NoteStatus::Archived),
+        ] {
+            let change = store.update_note(n[i], None, None, Some(statut), None, None);
+            assert!(change.await.unwrap().is_some());
+        }
+        let voisins: Vec<(Uuid, f64)> = (1..5).map(|i| (n[i], 0.5)).collect();
+        store.create_synapses(n[0], &voisins).await.unwrap();
+        store.close().await.unwrap();
+    }
+    let (decision, centre) = (Uuid::new_v4(), n[0]);
+    base_brute(&base, move |db| {
+        let d = db.create_node_with_props(
+            &["Decision"],
+            vec![
+                ("id", Value::from(decision.to_string())),
+                ("description", Value::from("d")),
+                ("rationale", Value::from("r")),
+                ("status", Value::from("accepted")),
+                ("decided_at", Value::from("2026-01-01T00:00:00Z")),
+            ],
+        );
+        let c = noeud(db, "Note", centre);
+        for (de, vers) in [(c, d), (d, c)] {
+            db.create_edge_with_props(de, vers, "SYNAPSE", vec![("weight", Value::from(0.5))]);
+        }
+    })
+    .await;
+
+    let store = open(&base).await;
+    assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+    // Two notes, both directions.
+    for portee in [None, Some(projet)] {
+        assert_eq!(store.count_inactive_synapses(portee).await.unwrap(), (4, 0));
+    }
+    let r = store
+        .decay_synapses(&politique(10.0, 5.0, 9, 1.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.decayed, r.archived, r.archived_inactive),
+        (10, 4, 4),
+        "{r:?}"
+    );
+    assert_eq!(store.count_inactive_synapses(None).await.unwrap(), (0, 0));
+    let croisees = store.get_cross_entity_synapses(n[0]).await.unwrap();
+    assert!(croisees.iter().any(|c| c.0 == decision), "{croisees:?}");
+    store.close().await.unwrap();
+    for (i, type_) in [
+        (1, "SYNAPSE"),
+        (2, "SYNAPSE"),
+        (3, "FORGOTTEN"),
+        (4, "FORGOTTEN"),
+    ] {
+        assert_eq!(arete_brute(&base, n[0], n[i], type_).await.len(), 1);
+    }
+}
+
+/// The dead ends of a dormant project: the pass leaves them (its knowledge is frozen), the explicit
+/// archive of the stock does not. It keeps the weight as it is and stamps no `decayed_at`: it is
+/// not a decay.
+#[tokio::test]
+async fn the_stock_is_archived_even_in_a_dormant_project_and_nothing_decays() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let (a, b, projet);
+    {
+        let store = open(&base).await;
+        let p = projet_dormant(&store).await;
+        projet = p.id;
+        let n = des_notes(&store, Some(p.id), 2).await;
+        (a, b) = (n[0].id, n[1].id);
+        store.create_synapses(a, &[(b, 0.4)]).await.unwrap();
+        let change = store.update_note(b, None, None, Some(NoteStatus::Obsolete), None, None);
+        assert!(change.await.unwrap().is_some());
+        let r = store.decay_synapses(&Default::default()).await.unwrap();
+        assert_eq!((r.decayed, r.archived), (0, 0), "{r:?}");
+        assert_eq!(
+            store.archive_inactive_synapses(Some(projet)).await.unwrap(),
+            2
+        );
+        store.close().await.unwrap();
+    }
+    let f = arete_brute(&base, a, b, "FORGOTTEN").await;
+    assert_eq!(f.len(), 1);
+    assert!(proche(nombre(&f[0], "weight"), 0.4));
+    assert_eq!(f[0]["forgotten_reason"].as_str(), Some("endpoint_inactive"));
+    assert!(!f[0].contains_key("decayed_at"));
 }
 
 /// The archive round trip with the sub-lot A2: `reinforce_synapses` revives a pair the pass
@@ -1552,6 +1825,293 @@ async fn a_forgetting_pass_cut_at_every_write_never_loses_an_edge() {
             .decay_synapses(&politique(10.0, 5.0, 1, 0.25))
             .await
             .unwrap();
+    }
+    panic!("the cut never ran out of writes: raise the bound");
+}
+
+/// Two parallel synapses in one direction (a migrated base can hold them, no writer here makes
+/// them) with one old archive: both go, both are counted, and the direction ends with ONE archive,
+/// the properties of the stronger synapse and the highest of the three weights and counters. The
+/// old archive is deleted ONCE: twice would be refused by the engine and leave the base
+/// indeterminate. The same when the cap of a pass splits the two. The pair revives from there.
+#[tokio::test]
+async fn parallel_synapses_of_a_direction_end_in_one_archive() {
+    // The operator's call, one pass, passes whose cap takes two edges at a time.
+    for (fraction, passes_attendues) in [(None, 0), (Some(1.0), 1), (Some(0.1), 3)] {
+        for par_une_session in [false, true] {
+            let cas = format!("fraction={fraction:?} session={par_une_session}");
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let n = un_anneau_avec_une_note_morte(&base).await;
+            let n2 = n.clone();
+            base_brute(&base, move |db| {
+                // The weaker synapse is the one reinforced most.
+                let compte = vec![("reinforcement_count", Value::from(4_i64))];
+                regler(db, n2[1], n2[2], "SYNAPSE", compte);
+                let (a, b) = (noeud(db, "Note", n2[1]), noeud(db, "Note", n2[2]));
+                for (type_, poids, compte) in [("SYNAPSE", 0.5, 3_i64), ("FORGOTTEN", 0.7, 2)] {
+                    let props = vec![
+                        ("weight", Value::from(poids)),
+                        ("reinforcement_count", Value::from(compte)),
+                        ("source", Value::from("coactivation")),
+                    ];
+                    db.create_edge_with_props(a, b, type_, props);
+                }
+            })
+            .await;
+            let store = open(&base).await;
+            let (mut archivees, mut passes) = (0, 0);
+            if let Some(f) = fraction {
+                while store.count_inactive_synapses(None).await.unwrap().0 > 0 {
+                    let p = politique(10.0, 5.0, 9, f);
+                    let r = store.decay_synapses(&p).await.unwrap();
+                    assert_eq!(r.archived, r.archived_inactive, "{cas} {r:?}");
+                    archivees += r.archived;
+                    passes += 1;
+                }
+            } else {
+                archivees = store.archive_inactive_synapses(None).await.unwrap();
+            }
+            assert_eq!((archivees, passes), (5, passes_attendues), "{cas}");
+            assert_eq!(store.count_inactive_synapses(None).await.unwrap(), (0, 0));
+            store.close().await.unwrap();
+            let f = arete_brute(&base, n[1], n[2], "FORGOTTEN").await;
+            assert_eq!(f.len(), 1, "{cas} {f:?}");
+            assert!(proche(nombre(&f[0], "weight"), 0.7), "{cas} {f:?}");
+            assert_eq!(f[0]["reinforcement_count"].as_int64(), Some(4), "{cas}");
+            assert_eq!(f[0]["source"].as_str(), Some("coactivation"), "{cas}");
+
+            let store = open(&base).await;
+            let paire = [n[1], n[2]];
+            let ecrites = if par_une_session {
+                let note = store.get_note(n[1]).await.unwrap().unwrap();
+                let prov = AccountableProvenance::new("r", "m").unwrap();
+                store
+                    .coactivate_session(note.project_id.unwrap(), &paire, Uuid::new_v4(), &prov)
+                    .await
+            } else {
+                store.reinforce_synapses(&paire, 0.1).await
+            };
+            assert_eq!(ecrites.unwrap(), 2, "{cas}");
+            let revives = store.get_synapses(n[1]).await.unwrap();
+            assert_eq!(revives.len(), 1, "{cas} {revives:?}");
+            assert!(revives[0].0 == n[2] && proche(revives[0].1, 0.7), "{cas}");
+        }
+    }
+}
+
+/// The archive deletes its edges in the engine, then waits for its fsync. A count asked for in
+/// between answers for a whole state: the edges still there, or gone once the write is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_count_of_dead_ends_never_sees_half_an_archive() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    un_anneau_avec_une_note_morte(&base).await;
+    let lente = Durabilite::LenteAPourTest(1_500);
+    let ouverture = move || ObrainGraphStore::open_avec(base, Creation::Permise, lente);
+    let store = tokio::task::spawn_blocking(ouverture).await.unwrap();
+    let store = std::sync::Arc::new(store.unwrap());
+    assert_eq!(store.count_inactive_synapses(None).await.unwrap().0, 4);
+    let archive = tokio::spawn({
+        let store = store.clone();
+        async move { store.archive_inactive_synapses(None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!archive.is_finished(), "the archive must be in its fsync");
+    let debut = Instant::now();
+    let compte = store.count_inactive_synapses(None).await.unwrap().0;
+    let attente = debut.elapsed();
+    assert!(
+        compte == 4 || (compte == 0 && attente > Duration::from_millis(300)),
+        "{compte} after {attente:?}"
+    );
+    assert_eq!(archive.await.unwrap().unwrap(), 4);
+    assert_eq!(store.count_inactive_synapses(None).await.unwrap(), (0, 0));
+}
+
+/// The archive of a dead end cut at every engine write, on a direction that already has an archive.
+/// Whatever the cut leaves (the merged archive beside the old one, or beside the synapse), the
+/// edge is still somewhere, and the next call ends with ONE archive at the highest weight.
+#[tokio::test]
+async fn an_archive_of_dead_ends_cut_at_every_write_ends_with_one_archive() {
+    for k in 1..=60 {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let n = un_anneau_avec_une_note_morte(&base).await;
+        let n2 = n.clone();
+        base_brute(&base, move |db| {
+            let (a, b) = (noeud(db, "Note", n2[1]), noeud(db, "Note", n2[2]));
+            let props = vec![
+                ("weight", Value::from(0.7)),
+                ("reinforcement_count", Value::from(2_i64)),
+            ];
+            db.create_edge_with_props(a, b, "FORGOTTEN", props);
+        })
+        .await;
+        let store = open(&base).await;
+        store.interrompre_au_prochain(Interruption::AvantEtape(k));
+        let fini = store.archive_inactive_synapses(None).await.is_ok();
+        drop(store);
+        let store = open(&base).await;
+        assert!(
+            store.rapport_d_ouverture().en_quarantaine.is_empty(),
+            "k={k}"
+        );
+        store.close().await.unwrap();
+        for (x, y) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+            let tenues = arete_brute(&base, n[x], n[y], "SYNAPSE").await.len()
+                + arete_brute(&base, n[x], n[y], "FORGOTTEN").await.len();
+            assert!(tenues >= 1, "k={k}: l'arête {x}->{y} a été perdue");
+        }
+        let store = open(&base).await;
+        store.archive_inactive_synapses(None).await.unwrap();
+        assert_eq!(store.count_inactive_synapses(None).await.unwrap(), (0, 0));
+        store.close().await.unwrap();
+        for (x, y, poids) in [(0, 1, 0.9), (1, 0, 0.8), (1, 2, 0.7), (2, 1, 0.01)] {
+            assert!(arete_brute(&base, n[x], n[y], "SYNAPSE").await.is_empty());
+            let f = arete_brute(&base, n[x], n[y], "FORGOTTEN").await;
+            assert_eq!(f.len(), 1, "k={k} {x}->{y}: {f:?}");
+            assert!(proche(nombre(&f[0], "weight"), poids), "k={k} {x}->{y}");
+        }
+        let f = arete_brute(&base, n[1], n[2], "FORGOTTEN").await;
+        assert_eq!(f[0]["reinforcement_count"].as_int64(), Some(2), "k={k}");
+        if fini {
+            // Four archives to create, one old one and four synapses to delete.
+            assert_eq!(k, 10, "la coupure a atteint {} points", k - 1);
+            return;
+        }
+    }
+    panic!("the cut never ran out of writes: raise the bound");
+}
+
+/// The engine journals an archive one property at a time: a process killed inside that write leaves
+/// a `FORGOTTEN` edge with some of them, next to the synapse it was to replace, and to the older
+/// archive when the direction has one. Whatever the prefix, the base opens clean and the next call
+/// ends with ONE whole archive: the highest weight and counter, the first date.
+#[tokio::test]
+async fn an_archive_cut_inside_its_writing_is_replaced_by_a_whole_one() {
+    let premier = Utc.timestamp_opt(1_760_000_000, 0).unwrap();
+    let preparer = |base: std::path::PathBuf, ancienne: bool| async move {
+        let n = un_anneau_avec_une_note_morte(&base).await;
+        let (de, vers) = (n[1], n[2]);
+        if ancienne {
+            base_brute(&base, move |db| {
+                let (a, b) = (noeud(db, "Note", de), noeud(db, "Note", vers));
+                let props = vec![
+                    ("weight", Value::from(0.7)),
+                    ("reinforcement_count", Value::from(2_i64)),
+                    ("first_forgotten_at", instant(premier)),
+                ];
+                db.create_edge_with_props(a, b, "FORGOTTEN", props);
+            })
+            .await;
+        }
+        (de, vers)
+    };
+    for (ancienne, poids, compte) in [(true, 0.7, Some(2)), (false, 0.002, None)] {
+        // What a call that is not cut writes, in the order it gives it to the engine: by name.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let (de, vers) = preparer(base.clone(), ancienne).await;
+        let store = open(&base).await;
+        store.archive_inactive_synapses(None).await.unwrap();
+        store.close().await.unwrap();
+        let entiere = arete_brute(&base, de, vers, "FORGOTTEN").await.remove(0);
+        let mut entiere: Vec<(String, Value)> = entiere.into_iter().collect();
+        entiere.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(entiere.last().unwrap().0, "weight");
+
+        for k in 0..entiere.len() {
+            let cas = format!("ancienne={ancienne} k={k}");
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let (de, vers) = preparer(base.clone(), ancienne).await;
+            let debut = entiere[..k].to_vec();
+            base_brute(&base, move |db| {
+                let (a, b) = (noeud(db, "Note", de), noeud(db, "Note", vers));
+                let e = db.create_edge(a, b, "FORGOTTEN");
+                for (cle, v) in debut {
+                    db.set_edge_property(e, &cle, v);
+                }
+            })
+            .await;
+            let store = open(&base).await;
+            let r = store.rapport_d_ouverture().clone();
+            assert!(r.en_quarantaine.is_empty(), "{cas}: {r:?}");
+            assert_eq!(store.count_inactive_synapses(None).await.unwrap().0, 4);
+            assert_eq!(store.archive_inactive_synapses(None).await.unwrap(), 4);
+            store.close().await.unwrap();
+            assert!(arete_brute(&base, de, vers, "SYNAPSE").await.is_empty());
+            let f = arete_brute(&base, de, vers, "FORGOTTEN").await;
+            assert_eq!(f.len(), 1, "{cas}: {f:?}");
+            assert_eq!(f[0].len(), entiere.len(), "{cas}: {f:?}");
+            assert!(proche(nombre(&f[0], "weight"), poids), "{cas}: {f:?}");
+            let lu = f[0].get("reinforcement_count").and_then(Value::as_int64);
+            assert_eq!(lu, compte, "{cas}");
+            // The first date anything on disk still says: the old archive's, the one the cut had
+            // time to write, or the one of this call.
+            let date = |v: &Value| v.as_str().unwrap().parse::<DateTime<Utc>>().unwrap();
+            let coupee = entiere[..k].iter().find(|x| x.0 == "first_forgotten_at");
+            let attendue = match (ancienne, coupee) {
+                (true, _) => premier,
+                (false, Some(x)) => date(&x.1),
+                (false, None) => date(&f[0]["forgotten_at"]),
+            };
+            assert_eq!(date(&f[0]["first_forgotten_at"]), attendue, "{cas}");
+        }
+    }
+}
+
+/// Between a pass that was cut and the next one, the notes are still read together: whatever the
+/// cut left, two archives in one direction included, every pair is reinforced or revived.
+#[tokio::test]
+async fn a_pair_is_revived_whatever_a_cut_pass_left() {
+    let mut doubles = 0;
+    for k in 1..=60 {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let n = un_anneau(&base).await;
+        let n2 = n.clone();
+        base_brute(&base, move |db| {
+            for i in 0..6 {
+                let (x, y) = (noeud(db, "Note", n2[i]), noeud(db, "Note", n2[(i + 1) % 6]));
+                for (de, vers) in [(x, y), (y, x)] {
+                    let props = vec![("weight", Value::from(0.6))];
+                    db.create_edge_with_props(de, vers, "FORGOTTEN", props);
+                }
+            }
+        })
+        .await;
+        let store = open(&base).await;
+        store.interrompre_au_prochain(Interruption::AvantEtape(k));
+        let fini = store
+            .decay_synapses(&politique(10.0, 5.0, 0, 1.0))
+            .await
+            .is_ok();
+        drop(store);
+        for i in 0..6 {
+            for (x, y) in [(n[i], n[(i + 1) % 6]), (n[(i + 1) % 6], n[i])] {
+                doubles += usize::from(arete_brute(&base, x, y, "FORGOTTEN").await.len() > 1);
+            }
+        }
+        let store = open(&base).await;
+        for i in 0..6 {
+            let paire = [n[i], n[(i + 1) % 6]];
+            let r = store.reinforce_synapses(&paire, 0.1).await;
+            assert_eq!(r.unwrap_or_else(|e| panic!("k={k} i={i}: {e:#}")), 2);
+        }
+        store.close().await.unwrap();
+        for i in 0..6 {
+            for (x, y) in [(n[i], n[(i + 1) % 6]), (n[(i + 1) % 6], n[i])] {
+                let vivantes = arete_brute(&base, x, y, "SYNAPSE").await;
+                assert_eq!(vivantes.len(), 1, "k={k} i={i}");
+            }
+        }
+        if fini {
+            assert!(doubles > 0, "no cut left two archives in one direction");
+            return;
+        }
     }
     panic!("the cut never ran out of writes: raise the bound");
 }

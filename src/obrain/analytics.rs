@@ -1,9 +1,9 @@
 //! `AnalyticsStore` on obrain, in four sub-lots: A1 ("profiles, rules, routing, settings"),
 //! A2 delegated to `synapse.rs` ("the neural layer of the notes": synapses, energy, scars,
 //! the deep-maintenance clock), the memory-and-maintenance lot (`memoire.rs`), and the
-//! "agents and views" lot (`agent.rs`, `vues.rs`, 15 methods that delegate there): 79 of the
+//! "agents and views" lot (`agent.rs`, `vues.rs`, 15 methods that delegate there): 81 of the
 //! 147 methods serve, `run_data_migrations` answers its documented "no migration", and the
-//! 67 others are refused by name in this very `impl` ([`REFUSEES`]). Nothing here answers an
+//! 65 others are refused by name in this very `impl` ([`REFUSEES`]). Nothing here answers an
 //! empty or default value in place of a
 //! refusal. The classification of the 145 methods into sub-lots is in
 //! `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` : sous-lots").
@@ -32,9 +32,15 @@
 //! `protocolrun.rs` (the whole new state on the node first, then the properties,
 //! the marker removed last; opening finishes a cut update from it and counts it in
 //! `RapportOuverture::mises_a_jour_achevees`). The `WORKS_ON` edge carries two
-//! properties updated together: an update CREATES the new edge (frequency and
-//! date in one record) then deletes the old one; a cut leaves two edges, and
-//! opening keeps the one with the highest frequency and deletes the other.
+//! properties updated together: an update CREATES the new edge then deletes the old
+//! one; a cut between the two leaves two edges, and opening keeps the one with the
+//! highest frequency and deletes the other. The engine journals that new edge, then
+//! its `frequency`, then its `last_active`: a process killed inside the creation
+//! leaves an edge without its date. Opening deletes it, and counts it in
+//! `RapportOuverture::brouillons_supprimes`, when it says no more than what that
+//! call was writing: one visit more than the relation it was to replace, one when
+//! there was none. A higher count comes from somewhere else, and is quarantined
+//! like any edge that does not read.
 //!
 //! # Differences with the Neo4j adapter, all named
 //!
@@ -636,6 +642,9 @@ impl IndexAnalyse {
         let mut reservees = Vec::new();
         for f in self.utilisateurs.values() {
             let mut par_projet: HashMap<Uuid, Vec<Relation>> = HashMap::new();
+            // The edges a creation cut inside the engine may have left (module doc): judged
+            // once the others of the user are known.
+            let mut sans_date: Vec<(Uuid, EdgeId, Option<i64>)> = Vec::new();
             for (cible, arete) in store.edges_from(f.noeud, Direction::Outgoing) {
                 let Some(e) = db.get_edge(arete) else {
                     continue;
@@ -663,6 +672,12 @@ impl IndexAnalyse {
                         .filter(|v| !matches!(v, Value::Null))
                         .cloned()
                 };
+                if e.properties.iter().all(|(c, _)| c.as_str() == "frequency") {
+                    if let Ok(n) = entier(&get, "frequency", "arête WORKS_ON") {
+                        sans_date.push((projet, arete, n));
+                        continue;
+                    }
+                }
                 // Neo4j reads a missing frequency as 1; an unreadable date is a quarantine.
                 let lue = (|| -> Result<Relation> {
                     Ok(Relation {
@@ -684,6 +699,21 @@ impl IndexAnalyse {
                         reservees.push((f.valeur.user_id.clone(), Some(projet)));
                     }
                 }
+            }
+            for (projet, arete, frequence) in sans_date {
+                let relations = par_projet.get(&projet).into_iter().flatten();
+                let acquise = relations.map(|r| r.frequence).max().unwrap_or(0);
+                let au_plus = acquise.saturating_add(1);
+                if frequence.is_none_or(|n| u64::try_from(n).is_ok_and(|n| n <= au_plus)) {
+                    db.delete_edge(arete);
+                    rapport.brouillons_supprimes += 1;
+                    continue;
+                }
+                rapport.en_quarantaine.push(format!(
+                    "arête WORKS_ON {arete:?} de {} : sans propriété `last_active`",
+                    f.valeur.user_id
+                ));
+                reservees.push((f.valeur.user_id.clone(), Some(projet)));
             }
             for (projet, mut rels) in par_projet {
                 rels.sort_by(|a, b| {
@@ -953,7 +983,7 @@ impl ObrainGraphStore {
                     .as_ref()
                     .map_or(1, |r| r.frequence.saturating_add(1));
                 let valeur = i64::try_from(frequence).unwrap_or(i64::MAX);
-                // The new edge, frequency and date in ONE record, then the old one goes.
+                // The new edge, its date LAST (module doc), then the old one goes.
                 let arete = ecritures(w, |w| {
                     w.etape()?;
                     // hors-poser: an edge with a small integer and a date under 256 bytes: never out of the WAL
@@ -1204,8 +1234,6 @@ pub(super) const REFUSEES: &[&str] = &[
     "AnalyticsStore::schema_catalog",
     "AnalyticsStore::causal_walk",
     "AnalyticsStore::typed_path",
-    "AnalyticsStore::count_inactive_synapses",
-    "AnalyticsStore::archive_inactive_synapses",
 ];
 
 #[async_trait]
@@ -1808,12 +1836,11 @@ impl AnalyticsStore for ObrainGraphStore {
     ) -> Result<crate::neurons::forgetting::PassReport> {
         self.synapses_oublier(policy, Some(_project_id)).await
     }
-    // REFUSED: the dead-end archive of main (#1479) is not ported to `memoire.rs` yet.
     async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::count_inactive_synapses").into())
+        self.synapses_mortes_compter(project_id).await
     }
     async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::archive_inactive_synapses").into())
+        self.synapses_mortes_archiver(project_id).await
     }
     async fn weaken_node_synapses(
         &self,
@@ -2230,7 +2257,7 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
-        assert_eq!(REFUSEES.len(), 67);
+        assert_eq!(REFUSEES.len(), 65);
     }
 
     /// The reserved keys of `trigger::cle_reservee` never collide on a value that
