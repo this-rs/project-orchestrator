@@ -576,6 +576,19 @@ pub struct LinkedRfcInfo {
     pub title: String,
 }
 
+impl LinkedRfcInfo {
+    /// Its title is the first line of the note that is not blank, without the marks of a heading,
+    /// 100 characters at most.
+    pub(crate) fn of_note(id: Uuid, content: &str) -> Self {
+        let first = content.lines().find(|l| !l.trim().is_empty());
+        let first = first.unwrap_or("RFC").trim_start_matches('#').trim();
+        Self {
+            id,
+            title: first.chars().take(100).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LinkedSessionInfo {
     #[serde(default)]
