@@ -3506,6 +3506,53 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.unwrap();
     }
 
+    /// The dependencies of a project are those with both ends in it: inside one of its plans as
+    /// well as from one plan to another. One with an end in another project is left out.
+    pub async fn check_project_dependencies_have_both_ends_in_the_project(store: &dyn GraphStore) {
+        let p = a_project("project-dependencies");
+        let elsewhere = a_project("project-dependencies-outside");
+        store.create_project(&p).await.unwrap();
+        store.create_project(&elsewhere).await.unwrap();
+        let one = a_plan(p.id, "one", 1, at(0));
+        let two = a_plan(p.id, "two", 1, at(1));
+        let outside = a_plan(elsewhere.id, "outside", 1, at(2));
+        for plan in [&one, &two, &outside] {
+            store.create_plan(plan).await.unwrap();
+        }
+        let first = a_task(Some("first of the plan"));
+        let second = a_task(Some("second of the same plan"));
+        let third = a_task(Some("of the other plan"));
+        let foreign = a_task(Some("of the other project"));
+        for (plan, task) in [(&one, &first), (&one, &second), (&two, &third)] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        store.create_task(outside.id, &foreign).await.unwrap();
+        for (task, on) in [
+            (&second, &first),
+            (&third, &second),
+            (&third, &foreign),
+            (&foreign, &first),
+        ] {
+            store.add_task_dependency(task.id, on.id).await.unwrap();
+        }
+
+        let edges = store.get_project_task_dependencies(p.id).await.unwrap();
+        let mut expected = vec![(second.id, first.id), (third.id, second.id)];
+        expected.sort();
+        assert_eq!(edges, expected, "in the order of the ids");
+        assert!(store
+            .get_project_task_dependencies(Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_empty());
+
+        store.delete_project(p.id, &p.name).await.unwrap();
+        store
+            .delete_project(elsewhere.id, &elsewhere.name)
+            .await
+            .unwrap();
+    }
+
     /// The counters of many entities at once give each status its own: interrupted work is not
     /// pending. An unknown id counts nothing.
     pub async fn check_progress_batch_gives_each_status_its_counter(store: &dyn GraphStore) {
@@ -3870,6 +3917,7 @@ macro_rules! all_checks {
                 check_record_persona_outcome,
                 check_milestone_counts_a_task_reached_twice_once,
                 check_project_progress_counts_the_pending_tasks,
+                check_project_dependencies_have_both_ends_in_the_project,
                 check_progress_batch_gives_each_status_its_counter,
                 check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
             ]
