@@ -93,6 +93,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::conversations::Cible;
 use super::project::IndexProjets;
 use super::task::SuppressionDeTaches;
 #[cfg(any(test, feature = "mock-store"))]
@@ -756,6 +757,7 @@ impl PlanStore for ObrainGraphStore {
                 etat.contraintes.oublier_plan(plan_id);
                 etat.plans.par_id.remove(&plan_id);
                 etat.liens.oublier(&liens::Lie::Plan(plan_id));
+                etat.conversations.oublier(Cible::Plan(plan_id));
                 etat.commits.oublier_source(noeud);
                 etat.executions.oublier_plan(plan_id);
                 Ok(())

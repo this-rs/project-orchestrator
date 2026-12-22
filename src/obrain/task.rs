@@ -122,6 +122,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
 use super::{
     commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
@@ -1017,6 +1018,8 @@ impl IndexTaches {
                         if liens::ETIQUETTES_DES_PORTEURS.contains(&etiquette(source).as_str()) => {
                     }
                     _ if EXECUTE == (t.as_str(), etiquette(source).as_str()) => {}
+                    // Read by `conversations.rs`, from the session's side.
+                    conversations::ASSOCIE if etiquette(source) == "ChatSession" => {}
                     _ => etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source))),
                 }
             }
@@ -1235,6 +1238,7 @@ impl SuppressionDeTaches {
         for (id, noeud, etapes) in &self.taches {
             etat.taches.retirer_tache(*id);
             etat.liens.oublier(&Lie::Tache(*id));
+            etat.conversations.oublier(Cible::Tache(*id));
             etat.commits.oublier_source(*noeud);
             steps_deleted += etapes.len();
         }

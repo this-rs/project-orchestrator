@@ -95,7 +95,7 @@ pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
 
 /// The edges of one type leaving (`Outgoing`) or entering (`Incoming`) a node, with the
 /// node at the other end.
-fn aretes_de_type(
+pub(super) fn aretes_de_type(
     db: &ObrainDB,
     noeud: NodeId,
     sens: Direction,

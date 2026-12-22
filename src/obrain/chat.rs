@@ -20,7 +20,8 @@
 //!   `create_spawned_by_relation` fills the run metadata on it (or creates it).
 //!   The tree / root / children reads use the `spawned_by` JSON (the canonical
 //!   source, as the mock and the Neo4j fallback agree); the edge is kept for
-//!   `get_run_sessions`.
+//!   `get_run_sessions` and for the rows of `get_session_link_rows`.
+//! - What links a session to a task, a plan or a run: `conversations.rs`.
 //!
 //! Edges NOT written, each a named divergence:
 //!
@@ -66,7 +67,9 @@
 //!   - the other session updates write their properties one by one; each is valid
 //!     alone;
 //! - `delete_chat_session` also deletes the session's `ChatEvent`s (Neo4j leaves
-//!   them orphaned: its `DETACH DELETE` takes the session and its episode only);
+//!   them orphaned: its `DETACH DELETE` takes the session and its episode only).
+//!   The marker `_suppression` goes on the session first: a deletion cut after it
+//!   is finished at open, with what the session held;
 //! - `create_spawned_by_relation` for a child whose `SPAWNED_BY` edge points to
 //!   ANOTHER parent is refused (Neo4j's `MERGE` would add a second lineage edge;
 //!   the index holds one parent per session);
@@ -90,7 +93,8 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
+use super::{conversations, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::chat::anchor::{
     self, Anchor, AnchorActor, AnchorError, AnchorEvent, AnchorEventKind, AnchorOp, AnchorPage,
     AnchorRole, AnchorSet, AnchorSetChange, AnchorState, AnchorTargetType,
@@ -122,28 +126,16 @@ const ARETE_SPAWNED: &str = "SPAWNED_BY";
 /// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
 /// refusal from a port.
 pub const REFUSEES: &[&str] = &[
-    // Read or write a `Plan`, `Task` or `PlanRun`: the plan domain is not ported.
-    "ChatStore::link_session_to_run",
-    "ChatStore::get_session_link_rows",
-    "ChatStore::get_plans_task_graph",
     // Migrations (never run at startup); they sweep or re-derive state.
     "ChatStore::backfill_project_anchors",
     "ChatStore::backfill_spawned_by_edges",
     "ChatStore::revert_inferred_anchors",
     "ChatStore::backfill_discussed",
-    // DISCUSSED: the target domains (File/Function/Struct/Trait/Enum/Plan/Task/
-    // Decision) are not ported, so a relation could not be written without a
-    // phantom target.
+    // DISCUSSED: most of its targets are code entities, whose domain is not ported:
+    // a relation could not be written without a phantom target.
     "ChatStore::add_discussed",
     "ChatStore::get_session_entities",
     "ChatStore::get_discussed_co_changers",
-    // Linking: reads/writes AgentExecution, Task and Plan, not ported.
-    "ChatStore::create_associated_with",
-    "ChatStore::get_session_links",
-    "ChatStore::get_sessions_for_plan",
-    "ChatStore::get_sessions_for_task",
-    "ChatStore::get_session_links_batch",
-    "ChatStore::get_task_plan_id",
     // Embedding search: obrain does not journal vector values (see module doc).
     "ChatStore::search_episodes_by_embedding",
 ];
@@ -560,6 +552,14 @@ fn lire_lieu(get: &dyn Fn(&str) -> Option<Value>) -> Result<ExecutionPlaceEvent>
 // Entries and index
 // ============================================================================
 
+/// An edge from a session to what `conversations.rs` reads, as met at open.
+pub(super) struct AreteDeSession {
+    /// `None`: a session that could not be read.
+    pub(super) session: Option<Uuid>,
+    pub(super) vers: NodeId,
+    pub(super) arete: EdgeId,
+}
+
 /// The `SPAWNED_BY` edge of a session to its parent, with the metadata the edge
 /// carries (absent for a bare edge written by `create_chat_session`).
 #[derive(Clone)]
@@ -651,16 +651,21 @@ pub(super) struct IndexChat {
     frontieres_illisibles: HashMap<String, Vec<NodeId>>,
     racine_agent: Option<Uuid>,
     noeud_racine_agent: Option<NodeId>,
+    /// Met at open; `conversations.rs` takes them.
+    pub(super) aretes: Vec<AreteDeSession>,
 }
+
+/// The edges of a session that are read at open.
+const ARETES_LUES: [&str; 3] = [ARETE_SPAWNED, conversations::ASSOCIE, conversations::DU_RUN];
 
 /// Une arête peut-elle être écartée AVANT d'hydrater son enregistrement ?
 ///
-/// Seul un type CONNU et différent de `SPAWNED_BY` est écarté. Un type
+/// Seul un type CONNU et absent de [`ARETES_LUES`] est écarté. Un type
 /// indéterminé (`None`) doit retomber sur le chemin historique (`get_edge` +
 /// contrôle de type) : un lien que `get_edge` rendrait encore ne peut donc
 /// jamais être perdu. L'ancien `None => continue` écartait ce cas.
 fn ecarte_avant_hydratation(type_connu: Option<&str>) -> bool {
-    type_connu.is_some_and(|t| t != ARETE_SPAWNED)
+    type_connu.is_some_and(|t| !ARETES_LUES.contains(&t))
 }
 
 impl IndexChat {
@@ -693,6 +698,24 @@ impl IndexChat {
             .collect();
         v.sort();
         v
+    }
+
+    /// The session `id` and its node; `None` when the base holds none of this id. `Err` when it
+    /// holds one that opening quarantined.
+    pub(super) fn session(&self, id: Uuid) -> Result<Option<(&ChatSessionNode, NodeId)>> {
+        if self.reserves.contains(&id) {
+            bail!(
+                "la session {id} est en quarantaine (nœud illisible à l'ouverture) : le backend \
+                 obrain ne répond pas pour elle"
+            );
+        }
+        Ok(self.sessions.get(&id).map(|e| (&e.session, e.noeud)))
+    }
+
+    /// What the `SPAWNED_BY` edge of a session says: its parent, the run, the task.
+    pub(super) fn origine(&self, id: Uuid) -> Option<(Uuid, Option<Uuid>, Option<Uuid>)> {
+        let parent = self.sessions.get(&id)?.parent.as_ref()?;
+        Some((parent.parent_id, parent.run_id, parent.task_id))
     }
 
     /// The node of a session this backend serves.
@@ -841,9 +864,11 @@ impl IndexChat {
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
         let store = db.store();
         let mut index = Self::default();
-        let mut vus: Vec<(NodeId, Uuid)> = Vec::new();
+        let mut vus: Vec<(NodeId, Option<Uuid>)> = Vec::new();
+        // The deletions to finish: what these sessions held goes as it is met.
+        let mut supprimees: HashMap<Uuid, NodeId> = HashMap::new();
 
-        // Sessions, then their SPAWNED_BY edges.
+        // Sessions, then their edges.
         for noeud in store.nodes_by_label(SESSION) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
@@ -859,6 +884,13 @@ impl IndexChat {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
+            let id = || get("id").and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()));
+            if get(SUPPRESSION).is_some() {
+                if let Some(id) = id() {
+                    supprimees.insert(id, noeud);
+                    continue;
+                }
+            }
             match EntreeSession::decoder(db, noeud, None) {
                 Ok(e) => {
                     let id = e.session.id;
@@ -866,17 +898,15 @@ impl IndexChat {
                         rapport
                             .en_quarantaine
                             .push(format!("nœud ChatSession {noeud:?} : id déjà pris"));
+                        vus.push((noeud, None));
                         continue;
                     }
                     index.inscrire_session(e);
-                    vus.push((noeud, id));
+                    vus.push((noeud, Some(id)));
                 }
                 Err(e) => {
-                    if let Some(id) =
-                        get("id").and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
-                    {
-                        index.reserves.insert(id);
-                    }
+                    index.reserves.extend(id());
+                    vus.push((noeud, None));
                     rapport
                         .en_quarantaine
                         .push(format!("nœud ChatSession {noeud:?} : {e}"));
@@ -885,14 +915,14 @@ impl IndexChat {
             }
         }
 
-        // The SPAWNED_BY edges, re-linked after every session is indexed.
+        // Their edges, SPAWNED_BY re-linked after every session is indexed.
         let mut liens: Vec<(Uuid, Parentage)> = Vec::new();
-        for (noeud, id) in &vus {
-            for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
+        for (noeud, session) in vus {
+            for (cible, arete) in store.edges_from(noeud, Direction::Outgoing) {
                 // Type-only pre-filter before hydrating the edge record: the
-                // walk enumerates millions of event edges, but only SPAWNED_BY
-                // is consumed. Only a KNOWN type different from SPAWNED_BY is
-                // skipped here. An indeterminate type, or the expected one,
+                // walk enumerates millions of event edges, and only the types of
+                // `ARETES_LUES` are consumed. Only a KNOWN type out of them is
+                // skipped here. An indeterminate type, or an expected one,
                 // falls through to the historical path (`get_edge` + the type
                 // check below), so no lien can be lost.
                 if ecarte_avant_hydratation(store.edge_type(arete).as_deref()) {
@@ -901,9 +931,16 @@ impl IndexChat {
                 let Some(e) = db.get_edge(arete) else {
                     continue;
                 };
-                if &*e.edge_type != ARETE_SPAWNED {
-                    continue;
+                if [conversations::ASSOCIE, conversations::DU_RUN].contains(&&*e.edge_type) {
+                    index.aretes.push(AreteDeSession {
+                        session,
+                        vers: cible,
+                        arete,
+                    });
                 }
+                let (Some(id), ARETE_SPAWNED) = (session, &*e.edge_type) else {
+                    continue;
+                };
                 let Some(cible_id) = db.get_node(cible).and_then(|n| {
                     n.get_property("id")
                         .and_then(|v| v.as_str().map(str::to_string))
@@ -922,7 +959,7 @@ impl IndexChat {
                         .filter(|s| !s.is_empty())
                 };
                 liens.push((
-                    *id,
+                    id,
                     Parentage {
                         arete,
                         parent_id,
@@ -955,6 +992,9 @@ impl IndexChat {
                     .cloned()
             };
             match lire_evenement(&get) {
+                Ok(ev) if supprimees.contains_key(&ev.session_id) => {
+                    supprimer_a_l_ouverture(db, noeud);
+                }
                 Ok(ev) => evenements.push((
                     ev.session_id,
                     EntreeEvenement {
@@ -1029,6 +1069,10 @@ impl IndexChat {
                 ));
                 continue;
             };
+            if supprimees.contains_key(&sid) {
+                supprimer_a_l_ouverture(db, noeud);
+                continue;
+            }
             match serde_json::from_str::<Episode>(&payload) {
                 Ok(episode) => {
                     // The project is the payload's, not the `project_id` copy: a
@@ -1066,6 +1110,9 @@ impl IndexChat {
                     .cloned()
             };
             match lire_ancre(&get) {
+                Ok(a) if supprimees.contains_key(&a.session_id) => {
+                    supprimer_a_l_ouverture(db, noeud);
+                }
                 Ok(a) => ancres.push(EntreeAncre { noeud, ancre: a }),
                 Err(e) => {
                     rapport
@@ -1106,6 +1153,9 @@ impl IndexChat {
                     .cloned()
             };
             match lire_evenement_ancre(&get) {
+                Ok(ev) if supprimees.contains_key(&ev.session_id) => {
+                    supprimer_a_l_ouverture(db, noeud);
+                }
                 Ok(ev) => evt_ancres.push(EntreeEvenementAncre {
                     noeud,
                     evenement: ev,
@@ -1272,6 +1322,12 @@ impl IndexChat {
             index.racine_agent = Some(ns);
             index.noeud_racine_agent = Some(noeud);
             break;
+        }
+
+        // Last: until then, the marker says that something is left to delete.
+        rapport.suppressions_achevees += supprimees.len();
+        for noeud in supprimees.into_values() {
+            supprimer_a_l_ouverture(db, noeud);
         }
 
         Ok(index)
@@ -2415,74 +2471,45 @@ impl ChatStore for ObrainGraphStore {
                     return Ok(false);
                 };
                 let noeud = entree.noeud;
-                // Anchors + their journal, the episode, the events, then the session.
-                let ancres: Vec<(Uuid, NodeId, (String, String))> = {
+                let (ancres, restes, enfants) = {
                     let etat = w.index()?;
-                    etat.chat
-                        .ancres_par_session
+                    let idx = &etat.chat;
+                    let siennes = idx.ancres_par_session.get(&id).into_iter().flatten();
+                    let siennes = siennes.filter_map(|aid| idx.ancres.get(aid));
+                    let (mut ancres, mut restes) = (Vec::new(), Vec::new());
+                    for e in siennes {
+                        let cible = e.ancre.target_type.as_str().to_string();
+                        ancres.push((e.ancre.id, (cible, e.ancre.target_id.clone())));
+                        restes.push(e.noeud);
+                    }
+                    let journal = idx.evenements_ancre.get(&id).into_iter().flatten();
+                    restes.extend(journal.map(|e| e.noeud));
+                    restes.extend(idx.episodes.get(&id).map(|e| e.noeud));
+                    let evenements = idx.evenements.get(&id).into_iter().flatten();
+                    restes.extend(evenements.map(|e| e.noeud));
+                    let enfants: Vec<Uuid> = idx
+                        .enfants_de
                         .get(&id)
                         .into_iter()
                         .flatten()
-                        .filter_map(|aid| {
-                            etat.chat.ancres.get(aid).map(|e| {
-                                (
-                                    *aid,
-                                    e.noeud,
-                                    (
-                                        e.ancre.target_type.as_str().to_string(),
-                                        e.ancre.target_id.clone(),
-                                    ),
-                                )
-                            })
-                        })
-                        .collect()
+                        .copied()
+                        .collect();
+                    (ancres, restes, enfants)
                 };
-                for (_, a, _) in &ancres {
-                    detacher(w, *a)?;
-                }
-                let evt_ancres: Vec<NodeId> = {
-                    let etat = w.index()?;
-                    etat.chat
-                        .evenements_ancre
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .map(|e| e.noeud)
-                        .collect()
-                };
-                for a in evt_ancres {
-                    detacher(w, a)?;
-                }
-                let ep = w.index()?.chat.episodes.get(&id).map(|e| e.noeud);
-                if let Some(ep) = ep {
-                    detacher(w, ep)?;
-                }
-                let evenements: Vec<NodeId> = {
-                    let etat = w.index()?;
-                    etat.chat
-                        .evenements
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .map(|e| e.noeud)
-                        .collect()
-                };
-                for ev in evenements {
-                    detacher(w, ev)?;
-                }
-                // The children lose their SPAWNED_BY edge with it (DETACH DELETE).
-                let enfants: Vec<Uuid> = w
-                    .index()?
-                    .chat
-                    .enfants_de
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                detacher(w, noeud)?;
+                w.verifier_vivants(&[noeud], &format!("suppression de la session {id}"))?;
+                // The marker, what the session holds, then the session. Its links go with it,
+                // and the SPAWNED_BY edge of its children (DETACH DELETE).
+                ecritures(w, |w| {
+                    w.etape()?;
+                    w.poser(noeud, SUPPRESSION, Value::from(true));
+                    for reste in restes {
+                        detacher(w, reste)?;
+                    }
+                    detacher(w, noeud)
+                })?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
+                etat.conversations.oublier_session(id);
                 let idx = &mut etat.chat;
                 for eid in enfants {
                     if let Some(mut e) = idx.desinscrire_session(eid) {
@@ -2493,7 +2520,7 @@ impl ChatStore for ObrainGraphStore {
                 idx.desinscrire_session(id);
                 idx.ancres_par_session.remove(&id);
                 // Only THIS session's anchors leave the target pages, by their key.
-                for (aid, _, cible) in ancres {
+                for (aid, cible) in ancres {
                     idx.ancres.remove(&aid);
                     if let Some(s) = idx.ancres_par_cible.get_mut(&cible) {
                         s.remove(&aid);
@@ -3482,35 +3509,64 @@ impl ChatStore for ObrainGraphStore {
     }
 
     // ------------------------------------------------------------------
-    // Refused by name
+    // What links a session to the work (`conversations.rs`)
     // ------------------------------------------------------------------
 
     async fn link_session_to_run(
         &self,
-        _session_id: &str,
-        _run_id: Uuid,
-        _plan_id: Option<Uuid>,
-        _task_id: Option<Uuid>,
+        session_id: &str,
+        run_id: Uuid,
+        plan_id: Option<Uuid>,
+        task_id: Option<Uuid>,
     ) -> Result<bool> {
-        refus(
-            "ChatStore::link_session_to_run",
-            "le domaine PlanRun n'est pas porté",
-        )
+        self.lier_au_run(session_id, run_id, plan_id, task_id).await
     }
 
-    async fn get_session_link_rows(&self, _session_ids: &[Uuid]) -> Result<Vec<SessionLinkRow>> {
-        refus(
-            "ChatStore::get_session_link_rows",
-            "lit PlanRun, Task et Plan : domaines non portés",
-        )
+    async fn create_associated_with(
+        &self,
+        session_id: Uuid,
+        entity_type: &str,
+        entity_id: Uuid,
+        source: &str,
+    ) -> Result<bool> {
+        self.associer(session_id, entity_type, entity_id, source)
+            .await
     }
 
-    async fn get_plans_task_graph(&self, _plan_ids: &[Uuid]) -> Result<PlansTaskGraph> {
-        refus(
-            "ChatStore::get_plans_task_graph",
-            "lit Task et Plan : domaines non portés",
-        )
+    async fn get_session_links(&self, session_id: Uuid) -> Result<LinkedSessionInfo> {
+        self.liens_de_session(session_id)
     }
+
+    async fn get_session_links_batch(
+        &self,
+        session_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, LinkedSessionInfo>> {
+        self.liens_des_sessions(session_ids)
+    }
+
+    async fn get_session_link_rows(&self, session_ids: &[Uuid]) -> Result<Vec<SessionLinkRow>> {
+        self.lignes_de_liens(session_ids)
+    }
+
+    async fn get_sessions_for_plan(&self, plan_id: Uuid) -> Result<Vec<SessionWithLinks>> {
+        self.sessions_du_plan(plan_id)
+    }
+
+    async fn get_sessions_for_task(&self, task_id: Uuid) -> Result<Vec<SessionWithLinks>> {
+        self.sessions_de_la_tache(task_id)
+    }
+
+    async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>> {
+        self.plan_de_la_tache(task_id)
+    }
+
+    async fn get_plans_task_graph(&self, plan_ids: &[Uuid]) -> Result<PlansTaskGraph> {
+        self.graphe_des_plans(plan_ids)
+    }
+
+    // ------------------------------------------------------------------
+    // Refused by name
+    // ------------------------------------------------------------------
 
     async fn backfill_project_anchors(&self) -> Result<crate::chat::anchor::BackfillReport> {
         refus(
@@ -3576,57 +3632,6 @@ impl ChatStore for ObrainGraphStore {
         refus(
             "ChatStore::backfill_discussed",
             "migration non portée (jamais exécutée au démarrage)",
-        )
-    }
-
-    async fn create_associated_with(
-        &self,
-        _session_id: Uuid,
-        _entity_type: &str,
-        _entity_id: Uuid,
-        _source: &str,
-    ) -> Result<bool> {
-        refus(
-            "ChatStore::create_associated_with",
-            "lie Plan ou Task : domaines non portés",
-        )
-    }
-
-    async fn get_session_links(&self, _session_id: Uuid) -> Result<LinkedSessionInfo> {
-        refus(
-            "ChatStore::get_session_links",
-            "lit AgentExecution, Task et Plan : domaines non portés",
-        )
-    }
-
-    async fn get_sessions_for_plan(&self, _plan_id: Uuid) -> Result<Vec<SessionWithLinks>> {
-        refus(
-            "ChatStore::get_sessions_for_plan",
-            "lit AgentExecution, Task et Plan : domaines non portés",
-        )
-    }
-
-    async fn get_sessions_for_task(&self, _task_id: Uuid) -> Result<Vec<SessionWithLinks>> {
-        refus(
-            "ChatStore::get_sessions_for_task",
-            "lit AgentExecution et Task : domaines non portés",
-        )
-    }
-
-    async fn get_session_links_batch(
-        &self,
-        _session_ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, LinkedSessionInfo>> {
-        refus(
-            "ChatStore::get_session_links_batch",
-            "lit AgentExecution, Task et Plan : domaines non portés",
-        )
-    }
-
-    async fn get_task_plan_id(&self, _task_id: Uuid) -> Result<Option<Uuid>> {
-        refus(
-            "ChatStore::get_task_plan_id",
-            "lit Task et Plan : domaines non portés",
         )
     }
 

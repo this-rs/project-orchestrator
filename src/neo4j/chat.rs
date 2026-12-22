@@ -3152,16 +3152,7 @@ impl Neo4jClient {
                             r.get("content").and_then(|v| v.as_str()),
                         ) {
                             if let Ok(id) = id_str.parse::<Uuid>() {
-                                let title = content
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or("RFC")
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .chars()
-                                    .take(100)
-                                    .collect::<String>();
-                                info.linked_rfcs.push(LinkedRfcInfo { id, title });
+                                info.linked_rfcs.push(LinkedRfcInfo::of_note(id, content));
                             }
                         }
                     }
@@ -3368,16 +3359,7 @@ impl Neo4jClient {
                             r.get("content").and_then(|v| v.as_str()),
                         ) {
                             if let Ok(id) = id_str.parse::<Uuid>() {
-                                let title = content
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or("RFC")
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .chars()
-                                    .take(100)
-                                    .collect::<String>();
-                                info.linked_rfcs.push(LinkedRfcInfo { id, title });
+                                info.linked_rfcs.push(LinkedRfcInfo::of_note(id, content));
                             }
                         }
                     }

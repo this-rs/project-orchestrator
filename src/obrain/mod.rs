@@ -30,7 +30,8 @@
 //!   [`SharingStore`](crate::neo4j::traits::SharingStore) (`sharing.rs`);
 //! - [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
 //!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`), and in part
-//!   [`ChatStore`](crate::neo4j::traits::ChatStore) (`chat.rs`),
+//!   [`ChatStore`](crate::neo4j::traits::ChatStore) (`chat.rs`; what links a session to the
+//!   tasks, the plans and the runs in `conversations.rs`),
 //!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`),
 //!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`) and
 //!   [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs`);
@@ -111,6 +112,7 @@ mod chat;
 mod code;
 mod commit;
 mod constraint;
+mod conversations;
 mod decision;
 mod epistemique;
 mod featuregraph;
@@ -569,10 +571,10 @@ pub struct RapportOuverture {
     /// deleted, whatever they held (`project.rs`, "Atomicity").
     pub brouillons_supprimes: usize,
     /// Deletions that had started and not finished (a `Workspace`, an `Environment`,
-    /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release`, a milestone or a
-    /// `ProtocolRun` carrying the `_suppression` marker, `workspace.rs`, `release.rs`,
-    /// `persona.rs`, `featuregraph.rs`, `liens.rs`, `protocolrun.rs`): finished at open, the
-    /// node and what it held.
+    /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release`, a milestone, a
+    /// `ChatSession` or a `ProtocolRun` carrying the `_suppression` marker, `workspace.rs`,
+    /// `release.rs`, `persona.rs`, `featuregraph.rs`, `liens.rs`, `chat.rs`,
+    /// `protocolrun.rs`): finished at open, the node and what it held.
     pub suppressions_achevees: usize,
     /// Projects whose path trio (`root_path`, `declared_path`,
     /// `canonical_path`) was torn by an interrupted update: recomputed from
@@ -580,7 +582,7 @@ pub struct RapportOuverture {
     pub chemins_repares: usize,
     /// Updates cut after their update marker (`_maj`), of a `ProtocolRun`, of the nodes
     /// of `analytics.rs` or of a `Persona`: finished from the marker (`protocolrun.rs`,
-    /// "Atomicity").
+    /// "Atomicity"). So are the links of a session (`conversations.rs`).
     pub mises_a_jour_achevees: usize,
     /// `Project` nodes this backend cannot address (no readable `id`/`name`/
     /// `slug`/`created_at`, or an id or slug already taken): left untouched,
@@ -704,6 +706,7 @@ struct Etat {
     epistemique: epistemique::IndexEpistemique,
 
     liens: liens::IndexLiens,
+    conversations: conversations::IndexConversations,
 }
 
 /// What a write closure is given: the engine, the indexes, and the durability
@@ -1149,6 +1152,7 @@ impl ObrainGraphStore {
             .with_context(contexte)?;
         let notes =
             note::IndexNotes::reconstruire(&db, &projets, &mut rapport).with_context(contexte)?;
+        conversations::achever_les_liens(&db, &mut rapport);
         let chat = chat::IndexChat::reconstruire(&db, &mut rapport).with_context(contexte)?;
         let decisions =
             decision::IndexDecisions::reconstruire(&db, &projets, &taches, &mut rapport)
@@ -1224,12 +1228,16 @@ impl ObrainGraphStore {
             epistemique: epistemique::IndexEpistemique::default(),
 
             liens: liens::IndexLiens::default(),
+            conversations: conversations::IndexConversations::default(),
         };
         // Last: its edges reach sessions, personas, projects, workspaces and runs, and are
         // resolved against the indexes above. So do those of the releases and milestones,
-        // against the tasks, the plans and the commits.
+        // against the tasks, the plans and the commits, and those of the sessions, against the
+        // tasks, the plans and the runs.
         etat.epistemique = epistemique::IndexEpistemique::reconstruire(&db, &etat, &mut rapport);
         etat.liens = liens::IndexLiens::reconstruire(&db, &etat);
+        let aretes = std::mem::take(&mut etat.chat.aretes);
+        etat.conversations = conversations::IndexConversations::reconstruire(&db, &etat, aretes);
         let store = Self {
             interne: Arc::new(Interne {
                 db,

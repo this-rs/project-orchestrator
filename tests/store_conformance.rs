@@ -59,10 +59,11 @@ pub mod conformance {
     use project_orchestrator::neo4j::models::{
         AlertNode, AlertSeverity, CommitNode, ComponentType, ComponentUpdate, ConstraintNode,
         ConstraintType, DecisionNode, DecisionStatus, DeploymentNode, DeploymentStatus,
-        DerivedComponentWrite, EnvironmentKind, EnvironmentNode, FileNode, MilestoneNode,
-        MilestoneStatus, PlanNode, PlanStatus, ProjectNode, ProjectProfile, ReleaseNode,
-        ReleaseStatus, ResourceNode, ResourceType, StepNode, StepStatus, TaskDeletion, TaskNode,
-        TaskStatus, WorkspaceMilestoneNode, WorkspaceNode,
+        DerivedComponentWrite, EnvironmentKind, EnvironmentNode, FileNode, LinkedSessionInfo,
+        MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
+        ReleaseNode, ReleaseStatus, ResourceNode, ResourceType, SessionLinkKind, SessionLinkRow,
+        SessionWithLinks, StepNode, StepStatus, TaskDeletion, TaskNode, TaskStatus,
+        WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::{
         AgentExecutionNode, AgentExecutionStatus, CostGroupBy, ExecutionType, GraphStore,
@@ -10091,6 +10092,313 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.ok();
     }
 
+    fn a_dated_session(age: i64) -> ChatSessionNode {
+        ChatSessionNode {
+            created_at: at(age),
+            ..a_chat_session()
+        }
+    }
+
+    /// The tasks and the plans that a session is linked to, each with where the link comes from:
+    /// sorted, for the reference states no order.
+    fn sourced(links: &LinkedSessionInfo) -> [Vec<(Uuid, &str)>; 2] {
+        let tasks = links.linked_tasks.iter();
+        let plans = links.linked_plans.iter();
+        let mut both = [
+            tasks.map(|t| (t.id, t.source.as_str())).collect::<Vec<_>>(),
+            plans.map(|p| (p.id, p.source.as_str())).collect(),
+        ];
+        both.iter_mut().for_each(|v| v.sort_unstable());
+        both
+    }
+
+    /// The links between a session and the work, read from both ends. The runner links a session
+    /// to the tasks it executed there; an association, to a task or to a plan. Each link counts
+    /// once per source: a task that is linked in both ways comes twice.
+    pub async fn check_session_links(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "session-links").await;
+        let direct = a_plan(p.id, "linked directly", 0, at(1));
+        store.create_plan(&direct).await.unwrap();
+        let (executed, chosen) = (a_task(Some("executed")), a_task(None));
+        for task in [&executed, &chosen] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        let [older, session, alone] = [1, 2, 3].map(a_dated_session);
+        for s in [&older, &session, &alone] {
+            store.create_chat_session(s).await.unwrap();
+        }
+        let run = RunnerState::new(Uuid::new_v4(), plan.id, 1, TriggerSource::Manual);
+        store.create_plan_run(&run).await.unwrap();
+        // The second attempt of the session is the same link; an execution with no session is none.
+        for s in [Some(older.id), Some(session.id), Some(session.id), None] {
+            let execution = AgentExecutionNode {
+                session_id: s,
+                ..AgentExecutionNode::new(run.run_id, executed.id)
+            };
+            store.create_agent_execution(&execution).await.unwrap();
+        }
+        let associate = |kind: &'static str, id: Uuid, source: &'static str| {
+            store.create_associated_with(session.id, kind, id, source)
+        };
+        for source in ["auto", "said later"] {
+            assert!(associate("Task", executed.id, source).await.unwrap());
+        }
+        assert!(associate("Task", chosen.id, "chat").await.unwrap());
+        assert!(associate("Plan", direct.id, "manual").await.unwrap());
+        for (kind, id) in [("Plan", Uuid::new_v4()), ("Task", direct.id)] {
+            assert!(!associate(kind, id, "manual").await.unwrap(), "no {kind}");
+        }
+        assert!(associate("Milestone", direct.id, "manual").await.is_err());
+        let unknown = Uuid::new_v4();
+        let of_nobody = store.create_associated_with(unknown, "Plan", direct.id, "manual");
+        assert!(!of_nobody.await.unwrap(), "no such session");
+
+        // From the session. The plan of an associated task is said to come from the runner.
+        let links = store.get_session_links(session.id).await.unwrap();
+        let sort = |mut v: Vec<(Uuid, &'static str)>| {
+            v.sort_unstable();
+            v
+        };
+        let expected = [
+            sort(vec![
+                (executed.id, "runner"),
+                (executed.id, "auto"),
+                (chosen.id, "chat"),
+            ]),
+            sort(vec![
+                (plan.id, "runner"),
+                (plan.id, "runner"),
+                (direct.id, "manual"),
+            ]),
+        ];
+        assert_eq!(sourced(&links), expected);
+        assert!(links.linked_rfcs.is_empty());
+        let title = |id: Uuid| {
+            let mut of = links.linked_tasks.iter().filter(move |t| t.id == id);
+            of.next().map(|t| t.title.as_str())
+        };
+        assert_eq!(title(executed.id), Some("executed"));
+        assert_eq!(title(chosen.id), Some(""), "kept without a title");
+        assert!(links
+            .linked_plans
+            .iter()
+            .any(|l| l.id == direct.id && l.title == direct.title));
+
+        // Many sessions: the same answer, an entry for one with no link, none for an unknown one.
+        let ids = [session.id, alone.id, unknown];
+        let many = store.get_session_links_batch(&ids).await.unwrap();
+        assert_eq!(many.len(), 2);
+        assert_eq!(sourced(&many[&session.id]), expected);
+        assert_eq!(sourced(&many[&alone.id]), [vec![], vec![]]);
+        assert!(store.get_session_links_batch(&[]).await.unwrap().is_empty());
+        let none = store.get_session_links(unknown).await.unwrap();
+        assert_eq!(sourced(&none), [vec![], vec![]]);
+
+        // From the task, from the plan: the last created session first.
+        let read = |found: Vec<SessionWithLinks>| {
+            let ids: Vec<Uuid> = found.iter().map(|s| s.session.id).collect();
+            let mut sources: Vec<String> = found.into_iter().map(|s| s.source).collect();
+            sources.sort();
+            (ids, sources)
+        };
+        let of_task = |id: Uuid| async move { store.get_sessions_for_task(id).await.unwrap() };
+        let of_plan = |id: Uuid| async move { store.get_sessions_for_plan(id).await.unwrap() };
+        let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let (s, o) = (session.id, older.id);
+        assert_eq!(
+            read(of_task(executed.id).await),
+            (vec![s, s, o], words(&["auto", "runner", "runner"]))
+        );
+        assert_eq!(read(of_task(chosen.id).await), (vec![s], words(&["chat"])));
+        assert_eq!(
+            read(of_plan(plan.id).await),
+            (
+                vec![s, s, s, o],
+                words(&["auto", "chat", "runner", "runner"])
+            )
+        );
+        let found = of_plan(direct.id).await;
+        assert_eq!(found[0].session.title, session.title, "the session itself");
+        assert_eq!(read(found), (vec![s], words(&["manual"])));
+        assert!(of_task(unknown).await.is_empty());
+        assert!(of_plan(unknown).await.is_empty());
+        let plan_of = store.get_task_plan_id(chosen.id).await.unwrap();
+        assert_eq!(plan_of, Some(plan.id));
+        assert_eq!(store.get_task_plan_id(unknown).await.unwrap(), None);
+
+        // What goes takes its links with it.
+        store.delete_task(chosen.id).await.unwrap();
+        store.delete_plan(direct.id).await.unwrap();
+        let links = store.get_session_links(session.id).await.unwrap();
+        let expected = [
+            sort(vec![(executed.id, "runner"), (executed.id, "auto")]),
+            vec![(plan.id, "runner"), (plan.id, "runner")],
+        ];
+        assert_eq!(sourced(&links), expected);
+        store.delete_chat_session(session.id).await.unwrap();
+        assert_eq!(
+            read(of_task(executed.id).await),
+            (vec![o], words(&["runner"]))
+        );
+
+        for id in [older.id, alone.id] {
+            store.delete_chat_session(id).await.unwrap();
+        }
+        task_cleanup(store, &p, &plan).await;
+    }
+
+    /// One row per stored link, with the plan it resolves to. A run link says the plan it was
+    /// given, else that of the run; a session started by another one, the plan of the run it was
+    /// started for, else those of the runs of its parent, else those its parent is associated
+    /// with.
+    pub async fn check_session_link_rows(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "session-rows").await;
+        let other = a_plan(p.id, "the other plan", 0, at(1));
+        store.create_plan(&other).await.unwrap();
+        let task = a_task(Some("linked"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let [run, other_run] = [plan.id, other.id]
+            .map(|plan| RunnerState::new(Uuid::new_v4(), plan, 1, TriggerSource::Manual));
+        for run in [&run, &other_run] {
+            store.create_plan_run(run).await.unwrap();
+        }
+        let sessions = [0, 1, 2, 3, 4, 5].map(a_dated_session);
+        for s in &sessions {
+            store.create_chat_session(s).await.unwrap();
+        }
+        let [ran, linked, named, heir, pupil, orphan] = sessions.each_ref().map(|s| s.id);
+
+        let link = |session: Uuid, run: Uuid, plan: Option<Uuid>, task: Option<Uuid>| async move {
+            let session = session.to_string();
+            let linked = store.link_session_to_run(&session, run, plan, task);
+            linked.await.unwrap()
+        };
+        assert!(link(ran, run.run_id, None, None).await);
+        // The last call wins.
+        assert!(link(ran, other_run.run_id, None, Some(task.id)).await);
+        assert!(link(ran, other_run.run_id, Some(plan.id), None).await);
+        assert!(!link(ran, Uuid::new_v4(), None, None).await, "no such run");
+        let nobody = Uuid::new_v4();
+        assert!(
+            !link(nobody, run.run_id, None, None).await,
+            "no such session"
+        );
+        let unread = store.link_session_to_run("not an id", run.run_id, None, None);
+        assert!(!unread.await.unwrap());
+        for (kind, id) in [("Task", task.id), ("Plan", other.id)] {
+            let linked = store.create_associated_with(linked, kind, id, "auto");
+            assert!(linked.await.unwrap(), "{kind}");
+        }
+        for (child, parent, run) in [
+            (named, linked, Some(run.run_id)),
+            (heir, ran, None),
+            (pupil, linked, None),
+            (orphan, heir, None),
+        ] {
+            let task = run.map(|_| task.id);
+            let (child, parent) = (child.to_string(), parent.to_string());
+            store
+                .create_spawned_by_relation(&child, &parent, "delegate", run, task)
+                .await
+                .unwrap();
+        }
+
+        let row = |session_id, kind, run_id, task_id, plans: [Option<Uuid>; 2]| SessionLinkRow {
+            session_id,
+            kind,
+            run_id,
+            task_id,
+            plan_id: plans[0],
+            thread_plan_id: plans[1],
+        };
+        use SessionLinkKind::*;
+        let (mine, others) = (Some(plan.id), Some(other.id));
+        let expected = [
+            row(ran, RunRelation, Some(run.run_id), None, [mine, mine]),
+            row(ran, RunRelation, Some(other_run.run_id), None, [mine, mine]),
+            row(linked, TaskAssociation, None, Some(task.id), [None, mine]),
+            row(linked, PlanAssociation, None, None, [others, others]),
+            row(
+                named,
+                SpawnedByRelation,
+                Some(run.run_id),
+                Some(task.id),
+                [mine, mine],
+            ),
+            // Those of its parent's runs, not what the links of its parent say.
+            row(heir, SpawnedByRelation, None, None, [mine, mine]),
+            row(heir, SpawnedByRelation, None, None, [others, others]),
+            row(pupil, SpawnedByRelation, None, None, [others, others]),
+            row(orphan, SpawnedByRelation, None, None, [None, None]),
+        ];
+        let sorted = |rows: &[SessionLinkRow]| {
+            let mut rows: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
+            rows.sort();
+            rows
+        };
+        let mut asked: Vec<Uuid> = sessions.iter().map(|s| s.id).collect();
+        asked.push(nobody);
+        let rows = store.get_session_link_rows(&asked).await.unwrap();
+        assert_eq!(sorted(&rows), sorted(&expected));
+        let one = store.get_session_link_rows(&[linked]).await.unwrap();
+        assert_eq!(sorted(&one), sorted(&expected[2..4]));
+        assert!(store.get_session_link_rows(&[]).await.unwrap().is_empty());
+
+        // Without its parent, a session was started by nobody.
+        store.delete_chat_session(ran).await.unwrap();
+        let rows = store.get_session_link_rows(&[ran, heir]).await.unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        for s in &sessions[1..] {
+            store.delete_chat_session(s.id).await.unwrap();
+        }
+        store.delete_plan(other.id).await.unwrap();
+        task_cleanup(store, &p, &plan).await;
+    }
+
+    /// The tasks of several plans come in one order, that of a plan's tasks; of their
+    /// dependencies, those that stay inside a plan.
+    pub async fn check_plans_task_graph(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "plans-graph").await;
+        let [other, unasked] = [1, 2].map(|age| a_plan(p.id, "other", 0, at(age)));
+        for plan in [&other, &unasked] {
+            store.create_plan(plan).await.unwrap();
+        }
+        let of_priority = |priority: Option<i32>| TaskNode {
+            priority,
+            ..a_task(Some("t"))
+        };
+        let [last, first, middle, elsewhere] = [None, Some(9), Some(5), Some(7)].map(of_priority);
+        for (plan, task) in [
+            (&plan, &last),
+            (&plan, &first),
+            (&other, &middle),
+            (&unasked, &elsewhere),
+        ] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        for (from, to) in [(&first, &last), (&middle, &last), (&middle, &elsewhere)] {
+            store.add_task_dependency(from.id, to.id).await.unwrap();
+        }
+        let asked = [plan.id, other.id, Uuid::new_v4()];
+        let graph = store.get_plans_task_graph(&asked).await.unwrap();
+        let tasks: Vec<(Uuid, Uuid)> = graph.tasks.iter().map(|(p, t)| (*p, t.id)).collect();
+        assert_eq!(
+            tasks,
+            [
+                (plan.id, first.id),
+                (other.id, middle.id),
+                (plan.id, last.id)
+            ]
+        );
+        assert_eq!(graph.edges, [(first.id, last.id)]);
+        let none = store.get_plans_task_graph(&[]).await.unwrap();
+        assert!(none.tasks.is_empty() && none.edges.is_empty());
+        for plan in [&other, &unasked] {
+            store.delete_plan(plan.id).await.unwrap();
+        }
+        task_cleanup(store, &p, &plan).await;
+    }
+
     /// Whatever a third party writes in a plan marks that plan; what is in no plan marks none.
     pub async fn check_third_party_mark_of_each_content(store: &dyn GraphStore) {
         for content in ["plan", "task", "step", "decision", "constraint"] {
@@ -10321,6 +10629,16 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
         "check_cascade_delete_project",
         "files upserted with a project_id are not counted under it (count_project_files 0 before the delete); \
          delete_project neither removes the File nodes by path nor archives the project's notes (status archived, project_id None)",
+    ),
+    mock(
+        "check_session_links",
+        "create_associated_with writes nothing and always answers true, get_session_links returns what a test has seeded, and \
+         get_sessions_for_plan / get_sessions_for_task answer nothing (Neo4j: the associations and the executions of the runner)",
+    ),
+    mock(
+        "check_session_link_rows",
+        "link_session_to_run links a run that does not exist, keeps the first plan and task it was given and never reads those of \
+         the run (Neo4j: an unknown run links nothing, the last call wins, the plan of the run is the default)",
     ),
     mock(
         "check_plan_project_lists",
@@ -10728,6 +11046,27 @@ production_checks!(mock_production, MockFactory);
 production_checks!(neo4j_production, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 production_checks!(obrain_production, ObrainFactory);
+
+/// What links a chat session to the tasks, the plans and the runs (obrain:
+/// `src/obrain/conversations.rs`).
+macro_rules! session_link_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_session_links,
+                check_session_link_rows,
+                check_plans_task_graph,
+            ]
+        );
+    };
+}
+
+session_link_checks!(mock_session_links, MockFactory);
+session_link_checks!(neo4j_session_links, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+session_link_checks!(obrain_session_links, ObrainFactory);
 
 /// The auth domain: users, refresh tokens and MCP tokens (`AuthStore`), on the
 /// same fixtures for every backend that has ported it (obrain: `src/obrain/auth.rs`).

@@ -69,6 +69,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::vues::aretes_de_type;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{project, synapse, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
@@ -543,6 +544,29 @@ impl IndexNotes {
     /// The node of a note this backend holds (for the persona domain's `USES` edges).
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
         self.par_id.get(&id).map(|e| e.noeud)
+    }
+
+    /// The RFCs linked to this node. Read from its edges: this index resolves the links to the
+    /// projects and the notes only ([`entite_portee`]). `Err` when a note linked to it is one that
+    /// could not be read: it may be an RFC.
+    pub(super) fn rfcs_de(&self, db: &ObrainDB, noeud: NodeId) -> Result<Vec<&Note>> {
+        let mut rfcs = Vec::new();
+        for (source, _) in aretes_de_type(db, noeud, Direction::Incoming, LIEN) {
+            let id = db.get_node(source).and_then(|n| {
+                let id = n.get_property("id")?;
+                id.as_str()?.parse::<Uuid>().ok()
+            });
+            let Some(e) = id.and_then(|id| self.par_id.get(&id)) else {
+                bail!(
+                    "une note liée ({source:?}) n'a pas pu être lue à l'ouverture (quarantaine) : \
+                     les RFC liées seraient partielles, elles sont refusées"
+                );
+            };
+            if e.note.note_type == NoteType::Rfc {
+                rfcs.push(&e.note);
+            }
+        }
+        Ok(rfcs)
     }
 
     /// The note this backend holds under `id`, and its node (none for an unknown id).

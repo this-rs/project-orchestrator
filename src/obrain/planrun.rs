@@ -35,7 +35,8 @@
 //! links are PROPERTIES, as in `plan.rs`: `plan_id` (Neo4j: `RUNS`, `TRIGGERS`),
 //! `run_id` and `task_id` of an execution (`PART_OF`, `EXECUTES`: Neo4j writes the
 //! edges and these properties), `trigger_id` (`FIRED_BY`), `plan_run_id`
-//! (`STARTED`). An execution outlives its task, as in Neo4j. The third-party mark is
+//! (`STARTED`). An execution outlives its task, as in Neo4j; a task created again under the
+//! same id would find it again, where Neo4j has lost the edge. The third-party mark is
 //! the `third_party_written_at` property of the `Plan` node, as in Neo4j.
 //!
 //! # Divergences
@@ -639,6 +640,9 @@ enum Marque {
 pub(super) struct IndexExecutions {
     runs: HashMap<Uuid, Fiche<RunnerState>>,
     executions_d_agent: HashMap<Uuid, Fiche<AgentExecutionNode>>,
+    /// The tasks executed in each session, and the converse (`conversations.rs`).
+    taches_de_session: HashMap<Uuid, BTreeSet<Uuid>>,
+    sessions_de_tache: HashMap<Uuid, BTreeSet<Uuid>>,
     declencheurs: HashMap<Uuid, Fiche<Trigger>>,
     tirs: HashMap<Uuid, Fiche<TriggerFiring>>,
     signaux: HashMap<(Uuid, String), Fiche<Signal>>,
@@ -672,6 +676,41 @@ impl IndexExecutions {
     /// Neo4j.
     pub(super) fn oublier_plan(&mut self, plan: Uuid) {
         self.marques.remove(&plan);
+    }
+
+    /// The plan of a run, and its node; `None` when there is no such run, `Err` when its id is
+    /// that of a quarantined node.
+    pub(super) fn run(&self, id: Uuid) -> Result<Option<(Uuid, NodeId)>> {
+        let quoi = format!("l'id d'exécution {id}");
+        self.garde_reserve(RUN, &[&id.to_string()], &quoi)?;
+        Ok(self.runs.get(&id).map(|f| (f.valeur.plan_id, f.noeud)))
+    }
+
+    pub(super) fn noeuds_des_runs(&self) -> impl Iterator<Item = (NodeId, Uuid)> + '_ {
+        self.runs.iter().map(|(id, f)| (f.noeud, *id))
+    }
+
+    fn inscrire_execution(&mut self, fiche: Fiche<AgentExecutionNode>) {
+        let (tache, session) = (fiche.valeur.task_id, fiche.valeur.session_id);
+        if let Some(session) = session {
+            let siennes = self.taches_de_session.entry(session).or_default();
+            siennes.insert(tache);
+            let siennes = self.sessions_de_tache.entry(tache).or_default();
+            siennes.insert(session);
+        }
+        self.executions_d_agent.insert(fiche.valeur.id, fiche);
+    }
+
+    /// The tasks executed in this session, those that no longer exist included.
+    pub(super) fn taches_de_la_session(&self, session: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+        let siennes = self.taches_de_session.get(&session);
+        siennes.into_iter().flatten().copied()
+    }
+
+    /// The sessions that executed this task, those that no longer exist included.
+    pub(super) fn sessions_de_la_tache(&self, tache: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+        let siennes = self.sessions_de_tache.get(&tache);
+        siennes.into_iter().flatten().copied()
     }
 
     /// The executions that `garde` keeps, the first started first.
@@ -719,12 +758,15 @@ impl IndexExecutions {
             rapport,
             |r| r.run_id,
         );
-        index.executions_d_agent = indexer(
+        let executions = indexer(
             charger(db, EXECUTION, rapport, &mut index.reserves, &lire_execution),
             EXECUTION,
             rapport,
             |ae| ae.id,
         );
+        for fiche in executions.into_values() {
+            index.inscrire_execution(fiche);
+        }
         index.declencheurs = indexer(
             charger(
                 db,
@@ -1585,8 +1627,7 @@ impl PlanRunStore for ObrainGraphStore {
                 }
                 let proprietes = proprietes_creation_execution(&ae);
                 let fiche = creer(w, EXECUTION, proprietes, &lire_execution)?;
-                let mut etat = w.index_mut()?;
-                etat.executions.executions_d_agent.insert(ae.id, fiche);
+                w.index_mut()?.executions.inscrire_execution(fiche);
                 Ok(())
             },
         )

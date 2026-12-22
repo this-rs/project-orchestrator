@@ -17126,15 +17126,20 @@ impl ChatStore for MockGraphStore {
         let deps = self.task_dependencies.read().await;
         let mut graph = PlansTaskGraph::default();
         for pid in plan_ids {
-            for tid in plan_tasks.get(pid).into_iter().flatten() {
+            let of_plan: Vec<Uuid> = plan_tasks.get(pid).cloned().unwrap_or_default();
+            for tid in &of_plan {
                 if let Some(t) = tasks.get(tid) {
                     graph.tasks.push((*pid, t.clone()));
                 }
-                for d in deps.get(tid).into_iter().flatten() {
-                    graph.edges.push((*tid, *d));
-                }
+                let siblings = deps.get(tid).into_iter().flatten();
+                let siblings = siblings.filter(|d| of_plan.contains(d));
+                graph.edges.extend(siblings.map(|d| (*tid, *d)));
             }
         }
+        graph.tasks.sort_by(|(_, a), (_, b)| {
+            let key = |t: &TaskNode| (-i64::from(t.priority.unwrap_or(0)), t.created_at, t.id);
+            key(a).cmp(&key(b))
+        });
         Ok(graph)
     }
 
