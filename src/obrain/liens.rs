@@ -392,9 +392,10 @@ pub(super) fn supprimer_porteur(
     })
 }
 
-/// What goes with its links under the marker, a workspace and its children aside
-/// (`workspace.rs`).
-pub(super) const SUPPRIMES_AVEC_LEURS_LIENS: &[&str] = &["Plan", "Commit", "Release", "Milestone"];
+/// What goes with its links under the marker, and with nothing else: a workspace takes its
+/// children (`workspace.rs`), a plan its tasks and its constraints (`plan.rs`).
+pub(super) const SUPPRIMES_AVEC_LEURS_LIENS: &[&str] =
+    &["Constraint", "Commit", "Release", "Milestone"];
 
 /// At open, before anything is read: finishes the deletions that carry the marker, among the
 /// nodes of these labels. Answers how many.

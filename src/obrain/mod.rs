@@ -1124,7 +1124,8 @@ impl ObrainGraphStore {
         let (projets, mut rapport) =
             project::IndexProjets::reconstruire(&db).with_context(contexte)?;
         rapport.suppressions_achevees +=
-            liens::achever_les_suppressions(&db, liens::SUPPRIMES_AVEC_LEURS_LIENS);
+            liens::achever_les_suppressions(&db, liens::SUPPRIMES_AVEC_LEURS_LIENS)
+                + plan::achever_les_suppressions(&db, &projets);
         constraint::achever_les_deliaisons(&db, &mut rapport);
         let (plans, brouillons, quarantaine) =
             plan::IndexPlans::reconstruire(&db, &projets).with_context(contexte)?;

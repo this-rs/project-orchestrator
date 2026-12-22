@@ -98,7 +98,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{plan, project, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{plan, project, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{ConstraintNode, ConstraintType};
 
 const LABEL: &str = "Constraint";
@@ -108,7 +108,7 @@ const LABEL_PROJET: &str = "Project";
 const BROUILLON: &str = "_brouillon";
 /// The marker of an unlink in progress, on the `Plan` node.
 const DELIAISON: &str = "_deliaison";
-const CONTRAINT_PAR: &str = "CONSTRAINED_BY";
+pub(super) const CONTRAINT_PAR: &str = "CONSTRAINED_BY";
 pub(super) const A_LE_PLAN: &str = "HAS_PLAN";
 
 /// The Neo4j reading of a stored type: lowercased, an unknown value is `Other`.
@@ -305,6 +305,27 @@ impl IndexContraintes {
             );
         }
         Ok(self.par_id.get(&id).and_then(|e| e.plan))
+    }
+
+    /// The nodes of the constraints of a plan; `Err` when one of them could not be read: the
+    /// deletion of the plan would leave it hanging from nothing.
+    pub(super) fn noeuds_du_plan(&self, plan: Uuid) -> Result<Vec<NodeId>> {
+        if let Some(raisons) = self.quarantaine_du_plan(plan) {
+            bail!(
+                "le plan {plan} a des contraintes que l'ouverture n'a pas pu lire ({}) : elles \
+                 n'en seraient plus rattachées à rien",
+                raisons.join(" ; ")
+            );
+        }
+        let siennes = self.par_id.values().filter(|e| e.plan == Some(plan));
+        let mut noeuds: Vec<NodeId> = siennes.map(|e| e.noeud).collect();
+        noeuds.sort_unstable();
+        Ok(noeuds)
+    }
+
+    /// A deleted plan is gone, with its constraints.
+    pub(super) fn oublier_plan(&mut self, plan: Uuid) {
+        self.par_id.retain(|_, e| e.plan != Some(plan));
     }
 
     /// The quarantined constraints of a plan, with their reasons:
@@ -537,21 +558,13 @@ impl ObrainGraphStore {
                 let Some(noeud) = w.index()?.contraintes.par_id.get(&id).map(|e| e.noeud) else {
                     return Ok(());
                 };
-                // DETACH DELETE: the edges first, then the node.
-                for a in toutes_les_aretes(w.db, noeud) {
-                    w.db.delete_edge(a);
+                // DETACH DELETE, under the marker: cut before the node goes, opening finishes.
+                w.verifier_vivants(&[noeud], &format!("suppression de la contrainte {id}"))?;
+                task::ecritures(w, |w| {
                     w.etape()?;
-                }
-                if !w.db.delete_node(noeud) {
-                    w.interne
-                        .indetermine
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    bail!(
-                        "obrain a refusé la suppression du nœud {noeud:?} (contrainte {id}) APRÈS \
-                         la suppression de ses arêtes : base indéterminée, redémarrer"
-                    );
-                }
-                w.etape()?;
+                    w.poser(noeud, task::SUPPRESSION, Value::from(true));
+                    task::detacher(w, noeud)
+                })?;
                 w.rendre_durable()?;
                 w.index_mut()?.contraintes.par_id.remove(&id);
                 Ok(())
@@ -1309,28 +1322,22 @@ mod tests {
         );
     }
 
-    /// The cascade of `delete_plan` to its constraints is not ported: a plan that
-    /// holds one is refused by name (its outgoing `CONSTRAINED_BY`), left whole;
-    /// once its constraints are deleted, it goes.
+    /// A plan takes its constraints with it, and leaves those of the others.
     #[tokio::test]
-    async fn supprimer_un_plan_qui_a_une_contrainte_est_refuse_par_son_nom() {
+    async fn supprimer_un_plan_emporte_ses_contraintes() {
         let store = ObrainGraphStore::open_temporary().unwrap();
         let (p, autre) = (un_plan(None), un_plan(None));
         store.create_plan(&p).await.unwrap();
         store.create_plan(&autre).await.unwrap();
-        let c = contrainte("c");
-        store.create_constraint(p.id, &c).await.unwrap();
-        let err = store.delete_plan(p.id).await.unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("PlanStore::delete_plan (cascade)"))
-        );
-        assert!(store.get_plan(p.id).await.unwrap().is_some());
-        assert_eq!(store.get_plan_constraints(p.id).await.unwrap().len(), 1);
-        // A plan with no constraint goes, whatever the others hold.
-        store.delete_plan(autre.id).await.unwrap();
-        store.delete_constraint(c.id).await.unwrap();
+        let (sienne, gardee) = (contrainte("sienne"), contrainte("gardée"));
+        store.create_constraint(p.id, &sienne).await.unwrap();
+        store.create_constraint(autre.id, &gardee).await.unwrap();
         store.delete_plan(p.id).await.unwrap();
         assert!(store.get_plan(p.id).await.unwrap().is_none());
+        assert!(store.get_constraint(sienne.id).await.unwrap().is_none());
+        let restantes = store.get_plan_constraints(autre.id).await.unwrap();
+        assert_eq!(restantes.len(), 1);
+        // The id is free again: nothing of the deleted constraint is left.
+        store.create_constraint(autre.id, &sienne).await.unwrap();
     }
 }

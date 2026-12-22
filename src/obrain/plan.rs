@@ -4,22 +4,17 @@
 //! - `create_plan`, `get_plan`, `list_active_plans`, `list_project_plans`,
 //!   `count_project_plans`, `list_plans_for_project`;
 //! - `update_plan`, `update_plan_status`;
-//! - `delete_plan`, for a plan that holds nothing else (see below).
+//! - `delete_plan`, with the tasks, steps and constraints of the plan (see below).
 //!
 //! PORTED in `constraint.rs` (this `impl` calls it): the constraints of a plan,
 //! and the HAS_PLAN links of a plan to its projects (`link_plan_to_project`,
 //! `unlink_plan_from_project`, `list_plan_project_slugs`).
 //!
-//! REFUSED by name (`NonPorte`): everything that touches tasks, steps, the day
-//! plan, dependencies, the graphs and waves, and the enrichment. They are
-//! refused, not answered empty.
 //! Tasks, dependencies, graphs, waves and the day plan are served by `task.rs`,
 //! steps by `step.rs`: the methods here delegate to them.
 //!
-//! REFUSED by name (`NonPorte`): constraints, the HAS_PLAN links that a plan can
-//! have with SEVERAL projects (`link_plan_to_project`, `unlink_plan_from_project`,
-//! `list_plan_project_slugs`), and the four task methods of `task::REFUS` (with
-//! their cause). They are refused, not answered empty.
+//! REFUSED by name (`NonPorte`), not answered empty: the four task methods of
+//! `task::REFUS`, with their cause.
 //!
 //! # Layout
 //!
@@ -51,13 +46,13 @@
 //!
 //! - `create_plan` with a `project_id` whose project does not exist is REFUSED.
 //!   Neo4j's `MATCH` on the project silently creates a plan with no link.
-//! - `delete_plan` deletes only a plan with no OUTGOING edge but those to the
-//!   milestones it targets (`liens.rs`), which go with it: the Neo4j cascade
-//!   follows `HAS_TASK` and `CONSTRAINED_BY` from the plan (tasks, their steps and
-//!   decisions, constraints), and that cascade is not ported. A plan that has such
-//!   an edge (a constraint written by `create_constraint`, or a migrated base) is
-//!   refused by name; once its constraints are deleted, it goes. The check
-//!   is the plan's edges; the nodes of other domains do not count.
+//! - `delete_plan` takes the tasks of the plan, their steps and its constraints, and leaves
+//!   the decisions of the tasks to the projects of the plan, as Neo4j. It refuses, and
+//!   deletes nothing, when one of these could not be read at open, or when the plan, a task
+//!   or a step has an edge of a domain that is not ported: Neo4j deletes them all the same.
+//!   The marker `_suppression` goes on the plan first; from there, opening finishes the
+//!   whole deletion ([`achever_les_suppressions`]). The runs and the triggers of the plan
+//!   stay, as in Neo4j.
 //! - A plan whose `created_at` does not parse, or that lacks `title`,
 //!   `description`, `created_by`, `status` or `priority`, is quarantined at open
 //!   (as projects are). Neo4j fails the read of such a node, except for an
@@ -88,7 +83,7 @@
 //! of them). Reads come from the in-memory index, which a write publishes only
 //! once durable.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -99,9 +94,10 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::project::IndexProjets;
+use super::task::SuppressionDeTaches;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{constraint, liens, task, Ecriture, NonPorte, ObrainGraphStore};
+use super::{commit, constraint, decision, liens, task, Ecriture, NonPorte, ObrainGraphStore};
 use crate::neo4j::client::pascal_to_snake_case;
 use crate::neo4j::models::*;
 use crate::neo4j::plan::plan_status_values;
@@ -301,6 +297,67 @@ pub(super) fn projets_sur_disque(
     appartenances
 }
 
+/// At open, once the projects are read: finishes the deletion of each plan that carries the
+/// marker, with what hangs on it. Answers how many. A plan whose project does not read stays when
+/// decisions hang on its tasks: [`IndexPlans::reconstruire`] quarantines it.
+pub(super) fn achever_les_suppressions(db: &ObrainDB, projets: &IndexProjets) -> usize {
+    let store = db.store();
+    let vers = |de: NodeId, type_: &str, etiquette: &str| -> Vec<NodeId> {
+        let aretes = store.edges_from(de, Direction::Outgoing).into_iter();
+        let bonne = |(cible, a): &(NodeId, EdgeId)| {
+            db.get_edge(*a).is_some_and(|e| &*e.edge_type == type_)
+                && db
+                    .get_node_labels(*cible)
+                    .is_some_and(|l| l.iter().any(|l| &**l == etiquette))
+        };
+        aretes.filter(bonne).map(|(cible, _)| cible).collect()
+    };
+    let mut achevees = 0;
+    for plan in store.nodes_by_label(LABEL) {
+        if !marque(db, plan) {
+            continue;
+        }
+        let taches = vers(plan, task::A_TACHE, "Task");
+        let decisions = taches
+            .iter()
+            .flat_map(|t| vers(*t, decision::ECLAIRE, "Decision"));
+        let decisions: BTreeSet<NodeId> = decisions.collect();
+        if !decisions.is_empty() {
+            let siens = projets_sur_disque(db, projets, plan);
+            let Ok(siens) = projets_existants(db, projets, &siens) else {
+                continue;
+            };
+            let siens: Vec<NodeId> = siens.into_iter().map(|(_, noeud)| noeud).collect();
+            for d in decisions {
+                for projet in decision::projets_a_rattacher(db, d, &siens) {
+                    db.create_edge(projet, d, decision::APPARTIENT);
+                }
+            }
+        }
+        for tache in taches {
+            for etape in vers(tache, task::A_ETAPE, "Step") {
+                task::supprimer_a_l_ouverture(db, etape);
+            }
+            task::supprimer_a_l_ouverture(db, tache);
+        }
+        for contrainte in vers(plan, constraint::CONTRAINT_PAR, "Constraint") {
+            task::supprimer_a_l_ouverture(db, contrainte);
+        }
+        task::supprimer_a_l_ouverture(db, plan);
+        achevees += 1;
+    }
+    achevees
+}
+
+/// Whether the node carries the marker of a deletion under way.
+fn marque(db: &ObrainDB, noeud: NodeId) -> bool {
+    let n = db.get_node(noeud);
+    n.is_some_and(|n| {
+        n.get_property(task::SUPPRESSION)
+            .is_some_and(|v| !matches!(v, Value::Null))
+    })
+}
+
 /// The projects of this set that exist, with their node. `Err` when one of them is on disk and
 /// could not be read: what is to be left to it would be lost.
 pub(super) fn projets_existants(
@@ -383,7 +440,19 @@ impl IndexPlans {
                 brouillons += 1;
                 continue;
             }
-            let (plan, statut) = match lire_plan(&get) {
+            // Left by `achever_les_suppressions`: it says why.
+            let a_supprimer = || {
+                anyhow!(
+                    "suppression commencée ; les décisions de ses tâches sont à laisser à son \
+                     projet, illisible à l'ouverture (quarantaine)"
+                )
+            };
+            let lu = if marque(db, noeud) {
+                Err(a_supprimer())
+            } else {
+                lire_plan(&get)
+            };
+            let (plan, statut) = match lu {
                 Ok(lu) => lu,
                 Err(e) => {
                     let raison = format!("nœud Plan {noeud:?} : {e}");
@@ -631,44 +700,64 @@ impl PlanStore for ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let Some(noeud) = w.index()?.plans.par_id.get(&plan_id).map(|e| e.noeud) else {
-                    return Ok(());
+                const METHODE: &str = "PlanStore::delete_plan (cascade)";
+                let (noeud, taches, contraintes) = {
+                    let etat = w.index()?;
+                    let Some(noeud) = etat.plans.plan(plan_id)?.map(|e| e.noeud) else {
+                        return Ok(());
+                    };
+                    let ids = etat.taches.ids_du_plan(plan_id)?.collect();
+                    let taches = SuppressionDeTaches::preparer(w.db, &etat, ids, METHODE)?;
+                    let contraintes = etat.contraintes.noeuds_du_plan(plan_id)?;
+                    // Neo4j's cascade follows two types of edges, and `DETACH DELETE` drops the
+                    // others. One of another type is of a domain this backend does not know, and
+                    // a task or a constraint that the index does not hold would be left behind.
+                    let prises: HashSet<NodeId> =
+                        taches.noeuds().chain(contraintes.iter().copied()).collect();
+                    let hors = |(cible, a): (NodeId, EdgeId)| {
+                        let type_ = w.db.get_edge(a)?.edge_type.to_string();
+                        let connue = match type_.as_str() {
+                            task::A_TACHE | constraint::CONTRAINT_PAR => prises.contains(&cible),
+                            liens::VISE | commit::RESULTAT => true,
+                            _ => false,
+                        };
+                        (!connue).then_some(type_)
+                    };
+                    let sortantes = w.db.store().edges_from(noeud, Direction::Outgoing);
+                    let hors: BTreeSet<String> = sortantes.into_iter().filter_map(hors).collect();
+                    if !hors.is_empty() {
+                        let hors: Vec<String> = hors.into_iter().collect();
+                        return Err(anyhow::Error::new(NonPorte(METHODE)).context(format!(
+                            "le plan {plan_id} porte des arêtes ({}) vers ce que ce backend ne \
+                             sert pas : la suppression en cascade ne peut pas l'atteindre ici",
+                            hors.join(", ")
+                        )));
+                    }
+                    (noeud, taches, contraintes)
                 };
-                // The Neo4j cascade starts from the plan's OUTGOING edges
-                // (`HAS_TASK`, `CONSTRAINED_BY`): what it would reach hangs there,
-                // and that cascade is not ported. The incoming `HAS_PLAN` and the
-                // milestones it targets are only detached, as `DETACH DELETE`.
-                let sortantes = w.db.store().edges_from(noeud, Direction::Outgoing);
-                let hors_jalon = |(_, arete): &(NodeId, EdgeId)| {
-                    let arete = w.db.get_edge(*arete);
-                    arete.is_none_or(|e| &*e.edge_type != liens::VISE)
-                };
-                let sortantes = sortantes.iter().filter(|a| hors_jalon(a)).count();
-                if sortantes > 0 {
-                    return Err(
-                        anyhow::Error::new(NonPorte("PlanStore::delete_plan (cascade)")).context(
-                            format!(
-                                "le plan {plan_id} a {sortantes} arête(s) sortante(s) \
-                                 (CONSTRAINED_BY : ses contraintes ; HAS_TASK : les tâches d'une \
-                                 base migrée) que la suppression en cascade devrait atteindre. \
-                                 Elle n'est pas portée : supprimer d'abord ses contraintes"
-                            ),
-                        ),
-                    );
-                }
-                // The edges go one engine record at a time, then the node: the marker first,
-                // so that opening finishes a cut deletion instead of finding a plan that lost
-                // its project or its milestone.
                 w.verifier_vivants(&[noeud], &format!("suppression du plan {plan_id}"))?;
+                // The marker of the plan first: from there, opening finishes the whole deletion
+                // ([`achever_les_suppressions`]). What it holds is marked in turn before losing an
+                // edge: once its edge from the plan is gone, only its own marker says it is to go.
                 task::ecritures(w, |w| {
                     w.etape()?;
                     w.poser(noeud, task::SUPPRESSION, Value::from(true));
+                    taches.ecrire(w)?;
+                    for contrainte in &contraintes {
+                        w.etape()?;
+                        w.poser(*contrainte, task::SUPPRESSION, Value::from(true));
+                        task::detacher(w, *contrainte)?;
+                    }
                     task::detacher(w, noeud)
                 })?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
+                taches.oublier(&mut etat);
+                etat.contraintes.oublier_plan(plan_id);
                 etat.plans.par_id.remove(&plan_id);
                 etat.liens.oublier(&liens::Lie::Plan(plan_id));
+                etat.commits.oublier_source(noeud);
+                etat.executions.oublier_plan(plan_id);
                 Ok(())
             },
         )

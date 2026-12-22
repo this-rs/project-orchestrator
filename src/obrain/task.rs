@@ -124,7 +124,8 @@ use uuid::Uuid;
 
 use super::liens::{self, Lie};
 use super::{
-    commit, decision, plan, project, step, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture,
+    commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
+    RapportOuverture,
 };
 use crate::neo4j::models::*;
 use crate::neo4j::plan::{compute_waves_from_graph, WaveComputationResult};
@@ -1147,6 +1148,105 @@ pub(super) fn creer_sous_brouillon(
     Ok(noeud)
 }
 
+/// The deletion of some tasks: each goes with its steps, and leaves its decisions to the projects
+/// of its plan.
+pub(super) struct SuppressionDeTaches {
+    ids: HashSet<Uuid>,
+    /// Each task that exists, and its steps.
+    taches: Vec<(Uuid, NodeId, Vec<NodeId>)>,
+    decisions: decision::Detachement,
+}
+
+impl SuppressionDeTaches {
+    /// Reads what is to go. `Err`, and nothing is written, when a part of it could not be read at
+    /// open or hangs on a domain that is not ported (`methode` names the refusal).
+    pub(super) fn preparer(
+        db: &ObrainDB,
+        etat: &Etat,
+        ids: HashSet<Uuid>,
+        methode: &'static str,
+    ) -> Result<Self> {
+        let idx = &etat.taches;
+        let mut taches = Vec::new();
+        let mut hors: Vec<String> = Vec::new();
+        for id in &ids {
+            let Some(e) = idx.tache(*id)? else {
+                continue;
+            };
+            idx.complet(*id)?;
+            let etapes = idx.par_tache.get(id).into_iter().flatten();
+            let etapes: Vec<&EntreeEtape> = etapes.filter_map(|s| idx.etapes.get(s)).collect();
+            let etrangeres = etapes.iter().flat_map(|s| &s.etrangeres);
+            let etrangeres = e.etrangeres.iter().chain(etrangeres);
+            hors.extend(etrangeres.map(|a| format!("tâche {id} : {a}")));
+            taches.push((*id, e.noeud, etapes.iter().map(|s| s.noeud).collect()));
+        }
+        if !hors.is_empty() {
+            return Err(anyhow::Error::new(NonPorte(methode)).context(format!(
+                "des tâches ou leurs étapes portent des arêtes de domaines non portés ({}) : la \
+                 suppression en cascade ne peut pas les atteindre ici",
+                hors.join(", ")
+            )));
+        }
+        taches.sort_by_key(|(id, _, _)| *id);
+        let decisions = etat.decisions.detachement(db, etat, &ids)?;
+        Ok(Self {
+            ids,
+            taches,
+            decisions,
+        })
+    }
+
+    /// The nodes of these tasks.
+    pub(super) fn noeuds(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.taches.iter().map(|(_, noeud, _)| *noeud)
+    }
+
+    /// Call inside [`ecritures`]. The decisions are left to their projects before any edge goes
+    /// (module doc).
+    pub(super) fn ecrire(&self, w: &mut Ecriture<'_>) -> Result<()> {
+        let marquer = |w: &mut Ecriture<'_>, noeud: NodeId| -> Result<()> {
+            w.etape()?;
+            w.poser(noeud, SUPPRESSION, Value::from(true));
+            Ok(())
+        };
+        for (_, noeud, _) in &self.taches {
+            marquer(w, *noeud)?;
+        }
+        self.decisions.ecrire(w)?;
+        for (_, noeud, etapes) in &self.taches {
+            // Each step is marked too BEFORE any edge goes: a step whose HAS_STEP is already
+            // gone is then still recognised at open as a deletion to finish, never an orphan
+            // to quarantine.
+            for etape in etapes {
+                marquer(w, *etape)?;
+            }
+            for etape in etapes {
+                detacher(w, *etape)?;
+            }
+            detacher(w, *noeud)?;
+        }
+        Ok(())
+    }
+
+    /// Takes them out of the indexes, once the deletion is durable.
+    pub(super) fn oublier(self, etat: &mut Etat) -> TaskDeletion {
+        let mut steps_deleted = 0;
+        for (id, noeud, etapes) in &self.taches {
+            etat.taches.retirer_tache(*id);
+            etat.liens.oublier(&Lie::Tache(*id));
+            etat.commits.oublier_source(*noeud);
+            steps_deleted += etapes.len();
+        }
+        etat.decisions.oublier_taches(&self.ids, &self.decisions);
+        TaskDeletion {
+            steps_deleted,
+            deleted_decision_ids: Vec::new(),
+            detached_decision_ids: self.decisions.ids(),
+        }
+    }
+}
+
 /// DETACH DELETE of a node: its edges, then the node. Call inside [`ecritures`].
 pub(super) fn detacher(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<()> {
     let aretes: Vec<EdgeId> =
@@ -1487,68 +1587,17 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let (noeud, etapes, decisions) = {
+                let suppression = {
                     let etat = w.index()?;
-                    let idx = &etat.taches;
-                    let Some(e) = idx.tache(task_id)? else {
-                        return Ok(TaskDeletion::default());
-                    };
-                    idx.complet(task_id)?;
-                    let etapes: Vec<&EntreeEtape> = idx
-                        .par_tache
-                        .get(&task_id)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|s| idx.etapes.get(s))
-                        .collect();
-                    let hors: Vec<String> = e
-                        .etrangeres
-                        .iter()
-                        .cloned()
-                        .chain(etapes.iter().flat_map(|s| s.etrangeres.iter().cloned()))
-                        .collect();
-                    if !hors.is_empty() {
-                        return Err(anyhow::Error::new(NonPorte(
-                            "PlanStore::delete_task (cascade)",
-                        ))
-                        .context(format!(
-                            "la tâche {task_id} ou ses étapes portent des arêtes de domaines non \
-                             portés ({}) : la suppression en cascade ne peut pas les atteindre ici",
-                            hors.join(", ")
-                        )));
-                    }
-                    let decisions = etat.decisions.detachement(w.db, &etat, task_id)?;
-                    let etapes: Vec<NodeId> = etapes.iter().map(|s| s.noeud).collect();
-                    (e.noeud, etapes, decisions)
+                    let methode = "PlanStore::delete_task (cascade)";
+                    SuppressionDeTaches::preparer(w.db, &etat, HashSet::from([task_id]), methode)?
                 };
-                ecritures(w, |w| {
-                    w.etape()?;
-                    w.poser(noeud, SUPPRESSION, Value::from(true));
-                    // Before any edge goes: see the module doc.
-                    decisions.ecrire(w)?;
-                    // Each step is marked too BEFORE any edge goes: a step whose
-                    // HAS_STEP is already gone is then still recognised at open as a
-                    // deletion to finish, never an orphan to quarantine.
-                    for s in &etapes {
-                        w.etape()?;
-                        w.poser(*s, SUPPRESSION, Value::from(true));
-                    }
-                    for s in &etapes {
-                        detacher(w, *s)?;
-                    }
-                    detacher(w, noeud)
-                })?;
+                if suppression.taches.is_empty() {
+                    return Ok(TaskDeletion::default());
+                }
+                ecritures(w, |w| suppression.ecrire(w))?;
                 w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.taches.retirer_tache(task_id);
-                etat.liens.oublier(&Lie::Tache(task_id));
-                etat.commits.oublier_source(noeud);
-                etat.decisions.oublier_tache(task_id, &decisions);
-                Ok(TaskDeletion {
-                    steps_deleted: etapes.len(),
-                    deleted_decision_ids: Vec::new(),
-                    detached_decision_ids: decisions.ids,
-                })
+                Ok(suppression.oublier(&mut *w.index_mut()?))
             },
         )
         .await
