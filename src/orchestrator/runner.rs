@@ -6005,7 +6005,7 @@ mod tests {
     /// any other failure stays the warning it always was.
     #[cfg(feature = "obrain-backend")]
     #[test]
-    fn a_cleanup_refused_by_name_is_logged_as_an_error() {
+    fn a_cleanup_refused_by_obrain_is_logged_as_an_error() {
         #[derive(Clone, Default)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
