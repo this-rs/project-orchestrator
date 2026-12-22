@@ -1963,11 +1963,11 @@ impl NoteStore for ObrainGraphStore {
         scope: &ConsultScope,
         excluded_projects: &[Uuid],
     ) -> Result<ScopeEntities> {
-        self.entites_du_perimetre(scope, excluded_projects)
+        self.entites_du_perimetre(scope, excluded_projects).await
     }
 
     async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
-        self.personas_des_entites(ids)
+        self.personas_des_entites(ids).await
     }
 
     async fn record_persona_outcome(

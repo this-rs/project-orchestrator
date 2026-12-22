@@ -13,8 +13,8 @@ use obrain_common::types::{NodeId, Timestamp, Value, ZonedDatetime};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use project_orchestrator::epistemic::model::{
-    CitedNode, ConsultBudget, ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope,
-    ConsultStatus, ConsultTrace, ScopeEntities, VoiceSpend,
+    persona_after_outcome, CitedNode, ConsultBudget, ConsultOutcome, ConsultRun, ConsultRunUpdate,
+    ConsultScope, ConsultStatus, ConsultTrace, ScopeEntities, VoiceSpend,
 };
 use project_orchestrator::epistemic::{
     Change, Deduction, EpistemicStatus, Ingestion, Observation, Source, SourceKind, Standing,
@@ -25,8 +25,8 @@ use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::models::NoteType;
 use project_orchestrator::notes::Note;
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_note, refusees_protocolrun, Creation, Interruption, NonPorte,
-    ObrainGraphStore, RapportOuverture, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
+    methodes_qui_servent, refusees_note, refusees_protocolrun, Creation, Durabilite, Interruption,
+    NonPorte, ObrainGraphStore, RapportOuverture, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolRun};
 use project_orchestrator::reasoning::ReasoningTree;
@@ -1411,36 +1411,225 @@ async fn without_code_in_the_base_only_what_goes_through_it_refuses() {
     );
 }
 
-/// A decision whose task cannot be read: served while nothing is excluded, refused as soon as a
-/// consent has to be checked, since one of its projects may be the excluded one.
+/// What is in quarantine grants nothing, and still attaches: the project B, the plan or the task
+/// that ties a decision to B can be unreadable, excluding B leaves that decision out all the same,
+/// attached through its task or directly. A project whose very id does not read could be the
+/// excluded one: refused, and only when there is a consent to check.
 #[tokio::test]
-async fn consent_is_not_guessed_when_a_task_is_unreadable() {
+async fn an_excluded_project_excludes_from_quarantine_too() {
+    for (label, property) in [
+        ("Project", "name"),
+        ("Plan", "title"),
+        ("Task", "status"),
+        ("Project", "id"),
+    ] {
+        let case = format!("{label}.{property}");
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let s = scopes(&base).await;
+        let [n_file, n_function, n_none] = s.notes_a;
+        let [d_file, both] = s.decisions_a;
+        let (a, b, shared) = (s.a, s.b, s.shared);
+        with_engine(&base, move |db| {
+            // `shared` is A's directly too, so that a quarantined task or plan does not take it
+            // out of the scope; `both` is A's and B's, directly.
+            let project_b = node_of(db, "Project", b);
+            for (project, decision) in [(node_of(db, "Project", a), shared), (project_b, both)] {
+                db.create_edge(project, node_of(db, "Decision", decision), "HAS_DECISION");
+            }
+            let broken = match label {
+                "Project" => vec![project_b],
+                _ => db.store().nodes_by_label(label),
+            };
+            for n in broken {
+                db.set_node_property(n, property, Value::from(7i64));
+            }
+        })
+        .await;
+        let store = open(&base).await;
+        let quarantined = store.rapport_d_ouverture().en_quarantaine.len();
+        assert!(quarantined >= 1, "{case}");
+        let project = ConsultScope::Project(s.a);
+        assert_eq!(
+            store.scope_entities(&project, &[]).await.unwrap(),
+            found(
+                [n_file, n_function, n_none, s.straddling_note],
+                [d_file, both, s.shared, s.straddling_decision]
+            ),
+            "{case}"
+        );
+        for scope in [project, ConsultScope::Persona(s.persona_a)] {
+            let whole = store.scope_entities(&scope, &[s.b]).await;
+            if property == "id" {
+                refused(
+                    whole.unwrap_err(),
+                    "le consentement ne peut pas être vérifié",
+                );
+                continue;
+            }
+            let notes = match scope {
+                ConsultScope::Project(_) => vec![n_file, n_function, n_none],
+                _ => vec![n_file, n_function],
+            };
+            let whole = whole.unwrap();
+            assert_eq!(whole.decisions, [d_file], "{case} {scope:?}");
+            assert_eq!(whole.notes.len(), notes.len(), "{case} {scope:?}");
+            assert!(notes.iter().all(|n| whole.notes.contains(n)), "{case}");
+        }
+    }
+}
+
+/// A deletion takes the edges of an entity away, waits for its fsync, then lets the index forget
+/// it. An entity that straddles the excluded project is out before and after: it is never seen in
+/// between, still indexed and without the edge that excludes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scope_never_sees_half_a_deletion() {
+    use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let s = scopes(&base).await;
-    let base_store = open(&base).await;
+    let slow = Durabilite::LenteAPourTest(1_500);
+    let opening = move || ObrainGraphStore::open_avec(base, Creation::Permise, slow);
+    let store = tokio::task::spawn_blocking(opening).await.unwrap().unwrap();
+    let store = std::sync::Arc::new(store);
+    let [n_file, n_function, n_none] = s.notes_a;
+    let expected = found([n_file, n_function, n_none], s.decisions_a);
     let project = ConsultScope::Project(s.a);
-    let whole = base_store.scope_entities(&project, &[]).await.unwrap();
-    close(base_store).await;
-    // The shared decision is A's directly too, and its task no longer reads.
-    let (a, shared) = (s.a, s.shared);
-    with_engine(&base, move |db| {
-        db.create_edge(
-            node_of(db, "Project", a),
-            node_of(db, "Decision", shared),
-            "HAS_DECISION",
-        );
-        for t in db.store().nodes_by_label("Task") {
-            db.set_node_property(t, "status", Value::from(7i64));
+    for note in [true, false] {
+        let deletion = tokio::spawn({
+            let store = store.clone();
+            async move {
+                if note {
+                    assert!(store.delete_note(s.straddling_note).await.unwrap());
+                } else {
+                    store.delete_decision(s.straddling_decision).await.unwrap();
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!deletion.is_finished(), "it must be in its fsync");
+        let seen = store.scope_entities(&project, &[s.b]).await.unwrap();
+        assert_eq!(seen, expected, "note={note}");
+        deletion.await.unwrap();
+        let after = store.scope_entities(&project, &[s.b]).await.unwrap();
+        assert_eq!(after, expected, "note={note}");
+    }
+}
+
+// ============================================================================
+// The outcome of a persona
+// ============================================================================
+
+/// One outcome is ONE change: cut before any of its engine writes, the persona is as it was or as
+/// the outcome leaves it, never an energy that moved without its activation. Sent again after
+/// that, it is a second outcome, with its own activation.
+#[tokio::test]
+async fn an_outcome_cut_anywhere_is_whole_or_absent() {
+    let outcome = ConsultOutcome::Success;
+    let read = |p: PersonaNode| {
+        let stamped = p.last_activated.is_some() && p.last_activated == p.updated_at;
+        (p.energy, p.success_rate, p.activation_count, stamped)
+    };
+    for k in 1..=12 {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let persona = a_persona(None, "p");
+        let store = open(&base).await;
+        store.create_persona(&persona).await.unwrap();
+        let before = read(store.get_persona(persona.id).await.unwrap().unwrap());
+        let once = persona_after_outcome(before.0, before.1, outcome);
+        store.interrompre_au_prochain(Interruption::AvantEtape(k));
+        if let Ok(done) = store.record_persona_outcome(persona.id, outcome).await {
+            assert_eq!(done, once);
+            // The marker, the five properties, the marker removed.
+            assert_eq!(k, 8, "engine writes");
+            return;
         }
+        drop(store);
+        let store = open(&base).await;
+        let report = store.rapport_d_ouverture().clone();
+        assert!(report.en_quarantaine.is_empty(), "k={k}: {report:?}");
+        let found = read(store.get_persona(persona.id).await.unwrap().unwrap());
+        let whole = (once.0, once.1, before.2 + 1, true);
+        assert_eq!(found, if k == 1 { before } else { whole }, "k={k}");
+        assert_eq!(report.mises_a_jour_achevees, usize::from(k > 1), "k={k}");
+
+        let again = store.record_persona_outcome(persona.id, outcome).await;
+        assert_eq!(
+            again.unwrap(),
+            persona_after_outcome(found.0, found.1, outcome),
+            "k={k}"
+        );
+        let last = read(store.get_persona(persona.id).await.unwrap().unwrap());
+        assert_eq!(last.2, found.2 + 1, "k={k}");
+    }
+    panic!("the cut never ran out of writes: raise the bound");
+}
+
+/// A migrated persona without `success_rate`: it reads 0.0, as Neo4j's decoder reads it, and its
+/// first outcome starts from 0.5, as Neo4j's statement does. A rate that is not a number refuses,
+/// and moves nothing.
+#[tokio::test]
+async fn the_first_outcome_of_a_persona_without_a_rate_starts_from_a_half() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let personas = [a_persona(None, "sans taux"), a_persona(None, "illisible")];
+    let store = open(&base).await;
+    for p in &personas {
+        store.create_persona(p).await.unwrap();
+    }
+    close(store).await;
+    let [without, unreadable] = [personas[0].id, personas[1].id];
+    with_engine(&base, move |db| {
+        db.remove_node_property(node_of(db, "Persona", without), "success_rate");
+        for p in [without, unreadable] {
+            db.set_node_property(node_of(db, "Persona", p), "energy", Value::from(0.5));
+        }
+        let broken = node_of(db, "Persona", unreadable);
+        db.set_node_property(broken, "success_rate", Value::from("beaucoup"));
     })
     .await;
     let store = open(&base).await;
-    assert_eq!(store.scope_entities(&project, &[]).await.unwrap(), whole);
+    let read = store.get_persona(without).await.unwrap().unwrap();
+    assert_eq!((read.energy, read.success_rate), (0.5, 0.0));
+    let (energy, rate) = store
+        .record_persona_outcome(without, ConsultOutcome::Success)
+        .await
+        .unwrap();
+    assert!((energy - 0.6).abs() < 1e-9 && (rate - 0.6).abs() < 1e-9);
     refused(
-        store.scope_entities(&project, &[s.b]).await.unwrap_err(),
-        "le consentement ne peut pas être vérifié",
+        store
+            .record_persona_outcome(unreadable, ConsultOutcome::Success)
+            .await
+            .unwrap_err(),
+        "success_rate",
     );
+    let read = store.get_persona(unreadable).await.unwrap().unwrap();
+    assert_eq!((read.energy, read.activation_count), (0.5, 0));
+}
+
+/// An update marker that does not read says the persona is half changed, and not into what: it is
+/// in quarantine, never served as it stands.
+#[tokio::test]
+async fn a_persona_with_an_unreadable_marker_is_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let whole = a_persona(None, "à moitié changée");
+    let persona = whole.id;
+    let store = open(&base).await;
+    store.create_persona(&whole).await.unwrap();
+    close(store).await;
+    with_engine(&base, move |db| {
+        let n = node_of(db, "Persona", persona);
+        db.set_node_property(n, "_maj", Value::from("{ coupé"));
+    })
+    .await;
+    let store = open(&base).await;
+    let report = store.rapport_d_ouverture().clone();
+    assert_eq!(report.en_quarantaine.len(), 1, "{report:?}");
+    assert_eq!(report.mises_a_jour_achevees, 0);
+    let outcome = store.record_persona_outcome(persona, ConsultOutcome::Success);
+    assert!(outcome.await.is_err());
 }
 
 /// The registry says what the methods do.

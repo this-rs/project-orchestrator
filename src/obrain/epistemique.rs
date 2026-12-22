@@ -13,9 +13,10 @@
 //! :Note)`. An absent option is an absent property.
 //!
 //! What a read answers is held in [`IndexEpistemique`], rebuilt at open and published once a
-//! write is durable: a read never sees half of a write. (The scopes also read the edges between
-//! an entity, the code and a persona, in the engine: nothing in this backend writes them.) Three
-//! rules follow from it.
+//! write is durable: a read never sees half of a write. The scopes and the ranking of the
+//! personas also walk, in the engine, the edges between an entity, the code and a persona. A
+//! deletion takes those edges away before its fsync, and the index forgets the entity after it:
+//! these two reads wait for the writer and see ONE state (`lire_instantane`). Three rules follow.
 //! - The far end of an edge to ANOTHER domain (a session, a persona, a project, a workspace, a
 //!   protocol run) is held as its id and its engine node ([`Lien`]), and counts only while that
 //!   domain still serves this id on this node. Deleting a session or a persona takes its edges
@@ -45,7 +46,9 @@
 //! same id again) rewrites properties one by one and draws the missing edges: a cut leaves some
 //! of the new values, and the retry ends on the same state. `update_consult_run` writes the
 //! status LAST: a run is never final without the digest and the spend it was closed with, and a
-//! cut update can be sent again.
+//! cut update can be sent again. `record_persona_outcome` moves two metrics from what they were,
+//! so sending it again adds up: its five properties are one change, under the update marker of
+//! `analytics.rs`, which opening finishes (`persona.rs`).
 //!
 //! # Differences with the Neo4j adapter, all named
 //!
@@ -65,8 +68,12 @@
 //!   project or of a workspace is served on every base.
 //! - **`scope_entities` leaves out what is quarantined** (a note or a decision unreadable at
 //!   open), with a warning that gives the count, as the lists do: an allowed set that is short
-//!   allows less. A decision of the scope with an unreadable task refuses when some project is
-//!   excluded: its projects are not all known, and consent cannot be checked.
+//!   allows less. What GRANTS a decision to a scope is read on the indexes, what EXCLUDES it on
+//!   the base itself: a project, a plan or a task in quarantine grants nothing, and attaches the
+//!   decision all the same. Only a project whose id does not read refuses, when some project is
+//!   excluded: it could be that one.
+//! - **`record_persona_outcome` refuses a `success_rate` that is not a number** (Neo4j would
+//!   remove it). An absent one counts as 0.5, as in Neo4j, though a persona without it reads 0.0.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -77,9 +84,11 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::persona::ecrire_proprietes_de_persona;
-use super::synapse::{aretes_de, entre, id_du_noeud, supprimer_arete};
-use super::task::{ecritures, poser, BROUILLON};
+use super::constraint::A_LE_PLAN;
+use super::decision::{APPARTIENT, ECLAIRE};
+use super::persona::changer_une_persona;
+use super::synapse::{aretes_de, entre, id_du_noeud, nombre_du_noeud, propriete, supprimer_arete};
+use super::task::{ecritures, poser, A_TACHE, BROUILLON};
 use super::trigger::{
     booleen, borne, charger, cle_reservee, date_facultative, date_requise, entier, facultative,
     indexer, instant, json_facultatif, refus_reserve, relire, requise, texte, uuid_facultatif,
@@ -1787,16 +1796,19 @@ impl ObrainGraphStore {
 
     // ---- scopes and personas -----------------------------------------------
 
-    pub(super) fn entites_du_perimetre(
+    /// ONE snapshot (module doc): a note that straddles an excluded project, read while it is
+    /// being deleted, would still be a candidate and would have lost the edge that excludes it.
+    pub(super) async fn entites_du_perimetre(
         &self,
         scope: &ConsultScope,
         exclus: &[Uuid],
     ) -> Result<ScopeEntities> {
         const M: &str = "NoteStore::scope_entities";
+        let scope = *scope;
         let exclus: BTreeSet<Uuid> = exclus.iter().copied().collect();
-        self.lire(|db, etat| {
+        self.lire_instantane(move |db, etat| {
             let candidates = match scope {
-                ConsultScope::Persona(id) => match Voisin::Persona.trouver(db, etat, *id)? {
+                ConsultScope::Persona(id) => match Voisin::Persona.trouver(db, etat, id)? {
                     Some(persona) => {
                         refus_sans_code(db, M)?;
                         connues_de(db, etat, persona)?
@@ -1804,10 +1816,10 @@ impl ObrainGraphStore {
                     None => Candidates::default(),
                 },
                 // Neo4j reads a project's notes on their `project_id`, held project or not.
-                ConsultScope::Project(id) => des_projets(etat, BTreeSet::from([*id]), &exclus),
-                ConsultScope::Workspace(id) => match Voisin::Espace.trouver(db, etat, *id)? {
+                ConsultScope::Project(id) => des_projets(etat, BTreeSet::from([id]), &exclus),
+                ConsultScope::Workspace(id) => match Voisin::Espace.trouver(db, etat, id)? {
                     Some(_) => {
-                        let projets = etat.espaces.projets_de_l_espace(*id).unwrap_or_default();
+                        let projets = etat.espaces.projets_de_l_espace(id).unwrap_or_default();
                         des_projets(etat, projets, &exclus)
                     }
                     None => Candidates::default(),
@@ -1833,27 +1845,20 @@ impl ObrainGraphStore {
                 }
             }
             for (id, noeud) in candidates.decisions {
-                let (siens, complets) = etat.decisions.projets_rattaches(etat, id);
-                if !siens.is_disjoint(&exclus)
-                    || lie_a_un_exclu(db, noeud, AFFECTE, &exclus)?
+                if !lie_a_un_exclu(db, noeud, AFFECTE, &exclus)?
+                    && !rattachee_a_un_exclu(db, id, noeud, &exclus)?
                 {
-                    continue;
+                    trouvees.decisions.push(id);
                 }
-                if !complets && !exclus.is_empty() {
-                    bail!(
-                        "décision {id} : une de ses tâches est illisible (quarantaine), ses projets \
-                         ne sont pas tous connus ; le consentement ne peut pas être vérifié"
-                    );
-                }
-                trouvees.decisions.push(id);
             }
             Ok(trouvees)
         })
+        .await
     }
 
-    pub(super) fn personas_des_entites(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
+    pub(super) async fn personas_des_entites(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
         let ids: BTreeSet<Uuid> = ids.iter().copied().collect();
-        self.lire(move |db, etat| {
+        self.lire_instantane(move |db, etat| {
             let mut entites: Vec<(NodeId, &str)> = Vec::new();
             for id in ids {
                 if etat.notes.est_reservee(id) || etat.decisions.est_reservee(id) {
@@ -1884,6 +1889,7 @@ impl ObrainGraphStore {
             rang.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             Ok(rang)
         })
+        .await
     }
 
     /// The single writer makes the read of the two metrics and their rewrite one step: two
@@ -1896,19 +1902,16 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                if Voisin::Persona
-                    .trouver(w.db, &*w.index()?, persona_id)?
-                    .is_none()
-                {
-                    bail!("persona {persona_id} inconnue");
-                }
-                let Some(e) = Self::entree_persona(w, persona_id)? else {
+                let noeud = Voisin::Persona.trouver(w.db, &*w.index()?, persona_id)?;
+                let (Some(noeud), Some(e)) = (noeud, Self::entree_persona(w, persona_id)?) else {
                     bail!("persona {persona_id} inconnue");
                 };
+                // `NaN` is "no value" for the shared rule, which then starts from 0.5.
+                let reussite = nombre_du_noeud(w.db, noeud, "success_rate")?.unwrap_or(f64::NAN);
                 let (energie, reussite) =
-                    persona_after_outcome(e.persona.energy, e.persona.success_rate, outcome);
+                    persona_after_outcome(e.persona.energy, reussite, outcome);
                 let maintenant = instant(Utc::now());
-                ecrire_proprietes_de_persona(
+                changer_une_persona(
                     w,
                     persona_id,
                     vec![
@@ -2066,12 +2069,60 @@ fn des_projets(etat: &Etat, mut projets: BTreeSet<Uuid>, exclus: &BTreeSet<Uuid>
         c.notes.extend(etat.notes.du_projet(*p));
     }
     for (d, noeud) in etat.decisions.toutes_avec_noeud() {
-        let (siens, _) = etat.decisions.projets_rattaches(etat, d.id);
+        let siens = etat.decisions.projets_rattaches(etat, d.id);
         if !siens.is_disjoint(&projets) {
             c.decisions.insert(d.id, noeud);
         }
     }
     c
+}
+
+/// Whether a decision is attached to an excluded project: directly, or through the plan of one of
+/// its tasks, as Neo4j's `decision_projects`. Walked on the base, quarantine included: what this
+/// backend does not serve still attaches it (module doc).
+fn rattachee_a_un_exclu(
+    db: &ObrainDB,
+    id: Uuid,
+    decision: NodeId,
+    exclus: &BTreeSet<Uuid>,
+) -> Result<bool> {
+    if exclus.is_empty() {
+        return Ok(false);
+    }
+    let sources = |noeud: NodeId, type_: &str, label: &str| -> Result<Vec<NodeId>> {
+        let aretes = aretes_de(db, noeud, Direction::Incoming, type_)?;
+        Ok(aretes
+            .into_iter()
+            .map(|a| a.de)
+            .filter(|n| porte(db, *n, &[label]))
+            .collect())
+    };
+    let mut projets = sources(decision, APPARTIENT, "Project")?;
+    for tache in sources(decision, ECLAIRE, "Task")? {
+        for plan in sources(tache, A_TACHE, "Plan")? {
+            projets.extend(sources(plan, A_LE_PLAN, "Project")?);
+        }
+    }
+    let mut sans_id = None;
+    for projet in projets {
+        let brut = propriete(db, projet, "id")?;
+        match brut
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::parse::<Uuid>)
+        {
+            Some(Ok(u)) if exclus.contains(&u) => return Ok(true),
+            Some(Ok(_)) => {}
+            _ => sans_id = Some(projet),
+        }
+    }
+    if let Some(projet) = sans_id {
+        bail!(
+            "décision {id} : elle est rattachée au projet du nœud {projet:?}, dont l'id est \
+             illisible ; le consentement ne peut pas être vérifié"
+        );
+    }
+    Ok(false)
 }
 
 /// Whether a file or a function an entity is linked to belongs to an excluded project.
