@@ -37,9 +37,10 @@
 //! highest frequency and deletes the other. The engine journals that new edge, then
 //! its `frequency`, then its `last_active`: a process killed inside the creation
 //! leaves an edge without its date. Opening deletes it, and counts it in
-//! `RapportOuverture::brouillons_supprimes`, when the edge it was to replace is
-//! still there or when it says no more than a first visit; alone with a higher
-//! count, it is quarantined like any edge that does not read.
+//! `RapportOuverture::brouillons_supprimes`, when it says no more than what that
+//! call was writing: one visit more than the relation it was to replace, one when
+//! there was none. A higher count comes from somewhere else, and is quarantined
+//! like any edge that does not read.
 //!
 //! # Differences with the Neo4j adapter, all named
 //!
@@ -700,7 +701,10 @@ impl IndexAnalyse {
                 }
             }
             for (projet, arete, frequence) in sans_date {
-                if par_projet.contains_key(&projet) || frequence.is_none_or(|n| n <= 1) {
+                let relations = par_projet.get(&projet).into_iter().flatten();
+                let acquise = relations.map(|r| r.frequence).max().unwrap_or(0);
+                let au_plus = acquise.saturating_add(1);
+                if frequence.is_none_or(|n| u64::try_from(n).is_ok_and(|n| n <= au_plus)) {
                     db.delete_edge(arete);
                     rapport.brouillons_supprimes += 1;
                     continue;
