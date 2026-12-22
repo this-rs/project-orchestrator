@@ -1,8 +1,8 @@
-//! What a note is linked to, on obrain (`src/obrain/note/ancres.rs`), and what the graph of a plan
-//! shows of its tasks (`src/obrain/enrichissement.rs`). What only this backend does: a link, the
-//! deletion of an end of it, or a pass over the notes, cut at any of its engine writes, is once
-//! reopened whole or absent; what could not be read at open refuses by name instead of leaving a
-//! hole in an answer.
+//! What a note is linked to, on obrain (`src/obrain/note/ancres.rs`), what the graph of a plan shows
+//! of its tasks (`src/obrain/enrichissement.rs`), and the context of a task, which asks for its notes.
+//! What only this backend does: a link, the deletion of an end of it, or a pass over the notes, cut
+//! at any of its engine writes, is once reopened whole or absent; what could not be read at open
+//! refuses by name instead of leaving a hole in an answer.
 //!
 //! The behaviour shared with Neo4j is in `tests/store_conformance.rs` (`note_link_checks!`).
 #![cfg(feature = "obrain-backend")]
@@ -10,18 +10,23 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use common::linked_entities::{LinkedEntities, KINDS};
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
+use project_orchestrator::meilisearch::mock::MockSearchStore;
+use project_orchestrator::meilisearch::traits::SearchStore;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
-use project_orchestrator::notes::{EntityType, Note, NoteStatus, NoteType};
+use project_orchestrator::notes::{EntityType, Note, NoteManager, NoteStatus, NoteType};
 use project_orchestrator::obrain::{
     Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
+use project_orchestrator::orchestrator::ContextBuilder;
+use project_orchestrator::plan::{AgentContext, PlanManager};
 use project_orchestrator::protocol::{ProtocolTransition, RuntimeState};
 use project_orchestrator::runner::{RunnerState, TriggerSource};
 use uuid::Uuid;
@@ -734,6 +739,63 @@ async fn a_note_written_by_an_agent_is_given_to_it() {
         assert_eq!((authored(own.id), authored(foreign.id)), (1, 0));
     })
     .await;
+}
+
+/// What the agent that takes this task is given.
+async fn context_of(s: &Arc<ObrainGraphStore>, e: &LinkedEntities) -> anyhow::Result<AgentContext> {
+    let graph: Arc<dyn GraphStore> = s.clone();
+    let search: Arc<dyn SearchStore> = Arc::new(MockSearchStore::new());
+    let plans = Arc::new(PlanManager::new(graph.clone(), search.clone()));
+    let notes = Arc::new(NoteManager::new(graph.clone(), search.clone()));
+    let builder = ContextBuilder::new(graph, search, plans, notes);
+    builder.build_context(e.task.id, e.plan.id).await
+}
+
+/// The context of a task is read whole: its steps, what its plan requires, its decisions, the notes
+/// of the task and of the plan, each of them once. A task linked to a file, which only a base
+/// written elsewhere has, refuses: the files are of the code, that is not ported.
+#[tokio::test]
+async fn the_context_of_a_task_is_read_on_this_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let s = Arc::new(open(&base).await);
+    let w = World::new();
+    w.write(&s).await;
+    let decision = DecisionNode {
+        id: Uuid::new_v4(),
+        ..w.e.decision.clone()
+    };
+    s.create_decision(w.e.task.id, &decision).await.unwrap();
+    let of_plan = a_note(Some(w.e.project.id), "of the plan only");
+    s.create_note(&of_plan).await.unwrap();
+    w.link(&s, &of_plan, &EntityType::Plan).await.unwrap();
+
+    let given = context_of(&s, &w.e).await.unwrap();
+    assert_eq!(given.task.id, w.e.task.id);
+    let steps: Vec<Uuid> = given.steps.iter().map(|x| x.id).collect();
+    assert_eq!(steps, [w.e.step.id]);
+    let constraints: Vec<Uuid> = given.constraints.iter().map(|x| x.id).collect();
+    assert_eq!(constraints, [w.e.constraint.id]);
+    let decisions: Vec<Uuid> = given.decisions.iter().map(|x| x.id).collect();
+    assert_eq!(decisions, [decision.id]);
+    let mut notes: Vec<Uuid> = given.notes.iter().map(|x| x.id).collect();
+    let mut expected: Vec<Uuid> = w.notes.iter().chain([&of_plan]).map(|n| n.id).collect();
+    notes.sort();
+    expected.sort();
+    assert_eq!(notes, expected);
+
+    s.close().await.unwrap();
+    drop(s);
+    let task = w.e.id(&EntityType::Task);
+    on_the_engine(&base, move |db| {
+        let file = db.create_node(&["File"]);
+        db.set_node_property(file, "path", Value::from("/src/lib.rs"));
+        db.create_edge(node_of(db, "Task", "id", &task), file, "MODIFIES");
+    })
+    .await;
+    let s = Arc::new(open(&base).await);
+    let refusal = not_ported(context_of(&s, &w.e).await);
+    assert_eq!(refusal, NonPorte("PlanStore::get_task_with_full_details"));
 }
 
 /// What could not be read of the sessions started for a task is named; files discussed, which only
