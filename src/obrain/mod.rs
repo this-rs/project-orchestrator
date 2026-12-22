@@ -17,15 +17,15 @@
 //! tasks, dependencies, waves and day plan in `task.rs`, steps in `step.rs`;
 //! no constraints yet),
 //! [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
-//! [`ReleaseStore`](crate::neo4j::traits::ReleaseStore)
-//! for releases, environments, deployments and milestones (`release.rs`), whose
-//! refusals (tasks, plans, commits) are listed in `release::REFUSEES`,
+//! [`ReleaseStore`](crate::neo4j::traits::ReleaseStore) (`release.rs`, all 41
+//! methods; what releases and milestones link to tasks, plans and commits, and the
+//! filtered lists of plans and tasks, are in `liens.rs`),
 //! [`ProtocolStore`](crate::neo4j::traits::ProtocolStore) (`protocol.rs`, all 11
 //! methods) and [`ProtocolRunStore`](crate::neo4j::traits::ProtocolRunStore)
 //! (`protocolrun.rs`, 16 of its 18; the two that name notes and decisions are
 //! refused by name),
 //! [`WorkspaceStore`](crate::neo4j::traits::WorkspaceStore)
-//! (`workspace.rs`, 35 of its 45 methods; the rest are refused by name), the note
+//! (`workspace.rs`, 44 of its 45 methods; the coupling matrix is refused by name), the note
 //! node of [`NoteStore`](crate::neo4j::traits::NoteStore) (`note.rs`; what is not
 //! ported is refused by name there) with its epistemic layer (`epistemique.rs`: sources,
 //! observations, deductions, their revision, the consultations and the reasoning trees),
@@ -120,6 +120,7 @@ mod decision;
 mod epistemique;
 mod featuregraph;
 mod federation;
+mod liens;
 mod memoire;
 #[cfg(any(test, feature = "mock-store"))]
 mod mesure;
@@ -202,8 +203,7 @@ pub fn refusees_commit() -> &'static [&'static str] {
 }
 
 /// The methods of `ReleaseStore` refused on every call, as
-/// `ReleaseStore::<method>` (`release.rs`): they read or link a `Task`, a
-/// `Plan`, a `Commit` or a `Step`, domains not yet ported.
+/// `ReleaseStore::<method>` (`release.rs`): none is left.
 pub fn refusees_release() -> &'static [&'static str] {
     release::REFUSEES
 }
@@ -385,29 +385,16 @@ pub fn refusees_analytics() -> &'static [&'static str] {
     analytics::REFUSEES
 }
 
-/// The hand-written methods that REFUSE: `GraphStore::get_progress_batch` (its
-/// contract default loops over getters of other domains), the five
-/// `FederationStore` methods whose relation writes and backfills are not ported
-/// (`federation.rs`), and the ten `WorkspaceStore` methods whose domains (plan,
-/// cross-workspace listing) are not ported. They are in [`methodes_portees`]
-/// because they are written, not because they work.
+/// The hand-written methods that REFUSE: the five `FederationStore` methods whose relation
+/// writes and backfills are not ported (`federation.rs`), and the coupling matrix of a
+/// workspace, which reads its files. They are in [`methodes_portees`] because they are
+/// written, not because they work.
 pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[
-    "GraphStore::get_progress_batch",
     "FederationStore::create_mcp_similar_to",
     "FederationStore::create_mcp_co_activated",
     "FederationStore::create_mcp_often_follows",
     "FederationStore::backfill_co_activated_with",
     "FederationStore::backfill_often_follows",
-    // WorkspaceStore: the domains they read (plan, cross-workspace listing) are not ported.
-    "WorkspaceStore::list_all_workspace_milestones_filtered",
-    "WorkspaceStore::count_all_workspace_milestones",
-    "WorkspaceStore::add_task_to_workspace_milestone",
-    "WorkspaceStore::remove_task_from_workspace_milestone",
-    "WorkspaceStore::link_plan_to_workspace_milestone",
-    "WorkspaceStore::unlink_plan_from_workspace_milestone",
-    "WorkspaceStore::get_workspace_milestone_progress",
-    "WorkspaceStore::get_workspace_milestone_tasks",
-    "WorkspaceStore::get_workspace_milestone_steps",
     "WorkspaceStore::compute_coupling_matrix",
 ];
 
@@ -580,9 +567,9 @@ pub struct RapportOuverture {
     /// deleted, whatever they held (`project.rs`, "Atomicity").
     pub brouillons_supprimes: usize,
     /// Deletions that had started and not finished (a `Workspace`, an `Environment`,
-    /// a `Persona` or a `FeatureGraph` carrying the `_suppression` marker,
-    /// `workspace.rs`, `release.rs`, `persona.rs`, `featuregraph.rs`): finished at
-    /// open, the node and what it held.
+    /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release` or a milestone
+    /// carrying the `_suppression` marker, `workspace.rs`, `release.rs`, `persona.rs`,
+    /// `featuregraph.rs`, `liens.rs`): finished at open, the node and what it held.
     pub suppressions_achevees: usize,
     /// Projects whose path trio (`root_path`, `declared_path`,
     /// `canonical_path`) was torn by an interrupted update: recomputed from
@@ -712,6 +699,8 @@ struct Etat {
     ombres: shadow::IndexOmbres,
 
     epistemique: epistemique::IndexEpistemique,
+
+    liens: liens::IndexLiens,
 }
 
 /// What a write closure is given: the engine, the indexes, and the durability
@@ -1131,6 +1120,8 @@ impl ObrainGraphStore {
         };
         let (projets, mut rapport) =
             project::IndexProjets::reconstruire(&db).with_context(contexte)?;
+        rapport.suppressions_achevees +=
+            liens::achever_les_suppressions(&db, liens::SUPPRIMES_AVEC_LEURS_LIENS);
         constraint::achever_les_deliaisons(&db, &mut rapport);
         let (plans, brouillons, quarantaine) =
             plan::IndexPlans::reconstruire(&db, &projets).with_context(contexte)?;
@@ -1226,10 +1217,14 @@ impl ObrainGraphStore {
             ombres,
 
             epistemique: epistemique::IndexEpistemique::default(),
+
+            liens: liens::IndexLiens::default(),
         };
         // Last: its edges reach sessions, personas, projects, workspaces and runs, and are
-        // resolved against the indexes above.
+        // resolved against the indexes above. So do those of the releases and milestones,
+        // against the tasks, the plans and the commits.
         etat.epistemique = epistemique::IndexEpistemique::reconstruire(&db, &etat, &mut rapport);
+        etat.liens = liens::IndexLiens::reconstruire(&db, &etat);
         let store = Self {
             interne: Arc::new(Interne {
                 db,
@@ -1442,15 +1437,12 @@ impl GraphStore for ObrainGraphStore {
         StoreCapabilities::default()
     }
 
-    /// Written by hand and refusing: the contract's default loops over the task
-    /// getters of other domains, so it would refuse anyway — but by the name of
-    /// whichever getter it reached first, and only for a non-empty `ids`.
     async fn get_progress_batch(
         &self,
-        _kind: ProgressKind,
-        _ids: &[Uuid],
+        kind: ProgressKind,
+        ids: &[Uuid],
     ) -> Result<HashMap<Uuid, TaskCounts>> {
-        Err(NonPorte("GraphStore::get_progress_batch").into())
+        self.progres_par_lot(kind, ids)
     }
 }
 

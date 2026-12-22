@@ -98,8 +98,7 @@ mod with_the_feature {
     use chrono::Utc;
     use obrain_common::types::Value;
     use project_orchestrator::neo4j::models::{
-        CommitNode, FileChangedInfo, FileNode, PlanNode, PlanStatus, ProgressKind, ProjectNode,
-        ProjectProfile,
+        CommitNode, FileChangedInfo, FileNode, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
     };
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
@@ -2331,15 +2330,15 @@ mod with_the_feature {
 
     /// One method per kind of signature and per corner of the contract: first
     /// and last trait of `GraphStore`, a method the contract defaults to a
-    /// silent `Ok`, the search store, and the default of `GraphStore` itself.
+    /// silent `Ok`, and the search store.
     #[tokio::test]
     async fn what_is_not_ported_refuses_by_name_and_never_answers_empty() {
         let store = temporary(Durabilite::Wal).await;
         let id = Uuid::new_v4();
 
         assert_eq!(
-            not_ported(store.get_workspace_milestone_progress(id).await),
-            NonPorte("WorkspaceStore::get_workspace_milestone_progress")
+            not_ported(store.compute_coupling_matrix(id).await),
+            NonPorte("WorkspaceStore::compute_coupling_matrix")
         );
         assert_eq!(
             not_ported(store.analyze_task_impact(id).await),
@@ -2353,27 +2352,15 @@ mod with_the_feature {
             not_ported(store.propagate_structural_links(id).await),
             NonPorte("NoteStore::propagate_structural_links")
         );
-        // The default of `GraphStore` answers `Ok({})` for an empty `ids` — the
-        // silent empty result this backend must never give. It is written by
-        // hand and refuses, with an empty list as with any other.
-        assert_eq!(
-            not_ported(store.get_progress_batch(ProgressKind::Project, &[]).await),
-            NonPorte("GraphStore::get_progress_batch")
-        );
-        assert_eq!(
-            not_ported(store.get_progress_batch(ProgressKind::Project, &[id]).await),
-            NonPorte("GraphStore::get_progress_batch")
-        );
-
         // The message is the stated one.
         let msg = store
-            .get_workspace_milestone_progress(Uuid::new_v4())
+            .compute_coupling_matrix(Uuid::new_v4())
             .await
             .unwrap_err()
             .to_string();
         assert_eq!(
             msg,
-            "non porté sur le backend obrain : WorkspaceStore::get_workspace_milestone_progress"
+            "non porté sur le backend obrain : WorkspaceStore::compute_coupling_matrix"
         );
     }
 

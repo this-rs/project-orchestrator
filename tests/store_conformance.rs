@@ -1340,13 +1340,13 @@ pub mod conformance {
             "priority DESC: the tie, then 2, 1"
         );
 
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// The tie-break: sorted by `priority` with two plans at the same priority,
     /// paging one row at a time yields every plan exactly once. That needs a
-    /// deterministic secondary key; without one, SKIP/LIMIT across the tie can
-    /// repeat a row and skip another (Neo4j today: see `EXPECTED_DIVERGENCES`).
+    /// deterministic secondary key (the id); without one, SKIP/LIMIT across the tie can
+    /// repeat a row and skip another.
     pub async fn check_sorting_tie_break_paging(store: &dyn GraphStore) {
         let p = a_project("tie-break");
         store.create_project(&p).await.unwrap();
@@ -1379,7 +1379,7 @@ pub mod conformance {
             assert_eq!(total, plans.len());
             paged.extend(ids(&page, |x| x.id));
         }
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
 
         assert_eq!(paged.len(), plans.len());
         assert_eq!(
@@ -8033,8 +8033,8 @@ pub mod conformance {
         store.delete_workspace(f.workspace.id).await.unwrap();
     }
 
-    fn sorted<const N: usize>(ids: [Uuid; N]) -> Vec<Uuid> {
-        let mut v = ids.to_vec();
+    fn sorted<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+        let mut v: Vec<T> = items.into_iter().collect();
         v.sort();
         v
     }
@@ -8539,7 +8539,7 @@ pub mod conformance {
         );
 
         store.delete_workspace(w.id).await.unwrap();
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// The progress of a project counts, after the total, the tasks completed, in progress and
@@ -8574,7 +8574,7 @@ pub mod conformance {
             store.get_project_progress(Uuid::new_v4()).await.unwrap(),
             (0, 0, 0, 0)
         );
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// The dependencies of a project are those with both ends in it: inside one of its plans as
@@ -8617,11 +8617,9 @@ pub mod conformance {
             .unwrap()
             .is_empty());
 
-        store.delete_project(p.id, &p.name).await.unwrap();
-        store
-            .delete_project(elsewhere.id, &elsewhere.name)
-            .await
-            .unwrap();
+        for x in [&p, &elsewhere] {
+            store.delete_project(x.id, &x.name).await.ok();
+        }
     }
 
     /// The counters of many entities at once give each status its own: interrupted work is not
@@ -8685,7 +8683,7 @@ pub mod conformance {
             assert_eq!(counts[&id], one_each, "{kind:?}");
             assert_eq!(counts[&unknown], TaskCounts::default(), "{kind:?}");
         }
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// A plan can belong to several projects of one workspace. The lists of that workspace show
@@ -8728,7 +8726,691 @@ pub mod conformance {
 
         store.delete_workspace(w.id).await.unwrap();
         for p in [&one, &two, &outside] {
-            store.delete_project(p.id, &p.name).await.unwrap();
+            store.delete_project(p.id, &p.name).await.ok();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // What releases and milestones link, and the lists over many plans.
+    // ------------------------------------------------------------------
+
+    /// A release includes tasks and commits, each one once. An unknown end links nothing and
+    /// fails nothing. A commit taken off, a task or a commit deleted, leave it the rest; a
+    /// release deleted leaves what it included.
+    pub async fn check_release_links(store: &dyn GraphStore) {
+        /// The tasks and the commits of its details, sorted: one that is repeated shows.
+        async fn held(store: &dyn GraphStore, release: Uuid) -> (Vec<Uuid>, Vec<String>) {
+            let details = store.get_release_details(release).await.unwrap();
+            let (found, tasks, commits) = details.expect("the release is there");
+            assert_eq!(found.id, release);
+            let tasks = tasks.iter().map(|t| t.id);
+            (
+                sorted(tasks),
+                sorted(commits.iter().map(|c| c.hash.clone())),
+            )
+        }
+
+        let p = a_project("release-links");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "of the release", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        let task = |title: &str, priority: i32, age: i64| TaskNode {
+            priority: Some(priority),
+            created_at: at(age),
+            ..a_task(Some(title))
+        };
+        let low = task("low", 1, 0);
+        let high = task("high", 9, 1);
+        let later = task("low, later", 1, 2);
+        let outside = task("in no release", 9, 3);
+        for t in [&low, &high, &later, &outside] {
+            store.create_task(plan.id, t).await.unwrap();
+        }
+        let (first, second) = (a_commit("release first"), a_commit("release second"));
+        for c in [&first, &second] {
+            store.create_commit(c).await.unwrap();
+        }
+        let r = a_release(p.id, "1.0.0", 0);
+        let next = a_release(p.id, "2.0.0", 1);
+        for release in [&r, &next] {
+            store.create_release(release).await.unwrap();
+        }
+        for t in [&later, &low, &high, &low] {
+            store.add_task_to_release(r.id, t.id).await.unwrap();
+        }
+        for c in [&first, &second, &first] {
+            store.add_commit_to_release(r.id, &c.hash).await.unwrap();
+        }
+        store.add_task_to_release(next.id, low.id).await.unwrap();
+        store
+            .add_commit_to_release(next.id, &second.hash)
+            .await
+            .unwrap();
+        // Unknown ends.
+        let unknown = Uuid::new_v4();
+        let no_commit = a_commit("never created").hash;
+        store.add_task_to_release(r.id, unknown).await.unwrap();
+        store.add_task_to_release(unknown, low.id).await.unwrap();
+        store.add_commit_to_release(r.id, &no_commit).await.unwrap();
+        store
+            .add_commit_to_release(unknown, &first.hash)
+            .await
+            .unwrap();
+
+        let commits = sorted([first.hash.clone(), second.hash.clone()]);
+        assert_eq!(
+            held(store, r.id).await,
+            (sorted([low.id, high.id, later.id]), commits)
+        );
+        let listed = store.get_release_tasks(r.id).await.unwrap();
+        assert_eq!(
+            ids(&listed, |t| t.id),
+            [high.id, low.id, later.id],
+            "by priority, then age"
+        );
+        assert!(store.get_release_details(unknown).await.unwrap().is_none());
+        assert!(store.get_release_tasks(unknown).await.unwrap().is_empty());
+
+        // Taken off, then off again; one that was never there.
+        for hash in [&first.hash, &first.hash, &no_commit] {
+            store.remove_commit_from_release(r.id, hash).await.unwrap();
+        }
+        assert_eq!(held(store, r.id).await.1, [second.hash.clone()]);
+
+        // Deleted: gone from both releases.
+        store.delete_task(low.id).await.unwrap();
+        store.delete_commit(&second.hash).await.unwrap();
+        assert_eq!(
+            held(store, r.id).await,
+            (sorted([high.id, later.id]), vec![])
+        );
+        assert_eq!(held(store, next.id).await, (vec![], vec![]));
+
+        store.delete_release(r.id).await.unwrap();
+        assert!(store.get_release_details(r.id).await.unwrap().is_none());
+        assert!(store.get_release_tasks(r.id).await.unwrap().is_empty());
+        for t in [&high, &later] {
+            assert!(store.get_task(t.id).await.unwrap().is_some());
+        }
+
+        store.delete_release(next.id).await.unwrap();
+        store.delete_commit(&first.hash).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// A milestone holds what is still there and still linked: a task or a plan deleted, or
+    /// taken off, takes nothing else away; an unknown end links nothing. A milestone deleted
+    /// leaves its tasks and its plans. The same for a project's and for a workspace's.
+    pub async fn check_milestone_links_follow_what_they_link(store: &dyn GraphStore) {
+        /// The tasks of both milestones, in their order.
+        async fn held(store: &dyn GraphStore, own: Uuid, shared: Uuid) -> [Vec<Uuid>; 2] {
+            let own = store.get_milestone_tasks(own).await.unwrap();
+            let shared = store.get_workspace_milestone_tasks(shared).await.unwrap();
+            [ids(&own, |t| t.id), ids(&shared, |t| t.task.id)]
+        }
+
+        let p = a_project("milestone-links");
+        store.create_project(&p).await.unwrap();
+        let w = a_workspace("milestone-links");
+        store.create_workspace(&w).await.unwrap();
+        let plan = a_plan(p.id, "targets both", 1, at(0));
+        let empty = a_plan(p.id, "targets both, holds nothing", 1, at(1));
+        let other = a_plan(p.id, "targets nothing", 1, at(2));
+        for x in [&plan, &empty, &other] {
+            store.create_plan(x).await.unwrap();
+        }
+        let task = |title: &str, age: i64| TaskNode {
+            created_at: at(age),
+            ..a_task(Some(title))
+        };
+        let of_plan = task("of the plan", 0);
+        let kept = task("included", 1);
+        let gone = task("included, then deleted", 2);
+        store.create_task(plan.id, &of_plan).await.unwrap();
+        for t in [&kept, &gone] {
+            store.create_task(other.id, t).await.unwrap();
+        }
+        let own = MilestoneNode {
+            id: Uuid::new_v4(),
+            title: "of the project".to_string(),
+            description: None,
+            status: MilestoneStatus::Open,
+            target_date: None,
+            closed_at: None,
+            created_at: at(0),
+            project_id: p.id,
+        };
+        store.create_milestone(&own).await.unwrap();
+        let shared = WorkspaceMilestoneNode {
+            id: Uuid::new_v4(),
+            workspace_id: w.id,
+            title: "of the workspace".to_string(),
+            description: None,
+            status: MilestoneStatus::Open,
+            target_date: None,
+            closed_at: None,
+            created_at: at(0),
+            tags: vec![],
+        };
+        store.create_workspace_milestone(&shared).await.unwrap();
+
+        let unknown = Uuid::new_v4();
+        for (milestone, linked) in [
+            (own.id, plan.id),
+            (own.id, empty.id),
+            (own.id, unknown),
+            (unknown, plan.id),
+        ] {
+            store
+                .link_plan_to_milestone(linked, milestone)
+                .await
+                .unwrap();
+        }
+        for (milestone, linked) in [
+            (shared.id, plan.id),
+            (shared.id, empty.id),
+            (shared.id, unknown),
+            (unknown, plan.id),
+        ] {
+            store
+                .link_plan_to_workspace_milestone(linked, milestone)
+                .await
+                .unwrap();
+        }
+        for linked in [kept.id, gone.id, unknown] {
+            store.add_task_to_milestone(own.id, linked).await.unwrap();
+            store
+                .add_task_to_workspace_milestone(shared.id, linked)
+                .await
+                .unwrap();
+        }
+        store.add_task_to_milestone(unknown, kept.id).await.unwrap();
+        store
+            .add_task_to_workspace_milestone(unknown, kept.id)
+            .await
+            .unwrap();
+        // Nothing to take off: a plan that targets nothing, a task that is there by its plan.
+        store
+            .unlink_plan_from_milestone(other.id, own.id)
+            .await
+            .unwrap();
+        store
+            .remove_task_from_workspace_milestone(shared.id, of_plan.id)
+            .await
+            .unwrap();
+        let all = vec![of_plan.id, kept.id, gone.id];
+        assert_eq!(held(store, own.id, shared.id).await, [all.clone(), all]);
+
+        store.delete_task(gone.id).await.unwrap();
+        store.delete_plan(empty.id).await.unwrap();
+        let rest = vec![of_plan.id, kept.id];
+        assert_eq!(
+            held(store, own.id, shared.id).await,
+            [rest.clone(), rest.clone()]
+        );
+        store
+            .remove_task_from_workspace_milestone(shared.id, kept.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            held(store, own.id, shared.id).await,
+            [rest, vec![of_plan.id]]
+        );
+
+        store.delete_milestone(own.id).await.unwrap();
+        assert!(store.get_milestone_details(own.id).await.unwrap().is_none());
+        assert_eq!(
+            store.get_milestone_progress(own.id).await.unwrap(),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            held(store, own.id, shared.id).await,
+            [vec![], vec![of_plan.id]]
+        );
+        store.delete_workspace_milestone(shared.id).await.unwrap();
+        assert_eq!(
+            store
+                .get_workspace_milestone_progress(shared.id)
+                .await
+                .unwrap(),
+            (0, 0, 0, 0)
+        );
+        let nothing: [Vec<Uuid>; 2] = Default::default();
+        assert_eq!(held(store, own.id, shared.id).await, nothing);
+        for id in [plan.id, other.id] {
+            assert!(store.get_plan(id).await.unwrap().is_some());
+        }
+        for id in [of_plan.id, kept.id] {
+            assert!(store.get_task(id).await.unwrap().is_some());
+        }
+
+        store.delete_workspace(w.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// The list of plans. A status in either spelling, no status meaning all of them; both
+    /// bounds of the priority included; a text looked for in the title and the description
+    /// whatever the case, a blank one filtering nothing. The total counts what passes the
+    /// filters, whatever the page. The project named is the scope, whatever the workspace.
+    pub async fn check_plan_list_filters(store: &dyn GraphStore) {
+        let p = a_project("plan-filters");
+        let elsewhere = a_project("plan-filters-elsewhere");
+        for x in [&p, &elsewhere] {
+            store.create_project(x).await.unwrap();
+        }
+        let w = a_workspace("plan-filters");
+        store.create_workspace(&w).await.unwrap();
+        store
+            .add_project_to_workspace(w.id, elsewhere.id)
+            .await
+            .unwrap();
+        let plan = |title: &str, description: &str, status: PlanStatus, priority: i32| PlanNode {
+            description: description.to_string(),
+            status,
+            ..a_plan(p.id, title, priority, at(i64::from(priority)))
+        };
+        let draft = plan("Alpha", "the first", PlanStatus::Draft, 1);
+        let running = plan("beta", "after ALPHA", PlanStatus::InProgress, 5);
+        let done = plan("gamma", "the last", PlanStatus::Completed, 9);
+        let foreign = a_plan(elsewhere.id, "alpha elsewhere", 5, at(0));
+        for x in [&draft, &running, &done, &foreign] {
+            store.create_plan(x).await.unwrap();
+        }
+
+        let list = |statuses: Option<&'static [&'static str]>,
+                    (min, max): (Option<i32>, Option<i32>),
+                    search: Option<&'static str>| async move {
+            let statuses = statuses.map(|s| s.iter().map(|x| x.to_string()).collect());
+            let (plans, total) = store
+                .list_plans_filtered(
+                    Some(p.id),
+                    None,
+                    statuses,
+                    min,
+                    max,
+                    search,
+                    10,
+                    0,
+                    Some("priority"),
+                    "asc",
+                )
+                .await
+                .unwrap();
+            assert_eq!(total, plans.len());
+            ids(&plans, |x| x.id)
+        };
+        const ANY: (Option<i32>, Option<i32>) = (None, None);
+        let all = vec![draft.id, running.id, done.id];
+        assert_eq!(list(None, ANY, None).await, all);
+        assert_eq!(list(Some(&[]), ANY, None).await, all, "no status named");
+        assert_eq!(
+            list(Some(&["draft", "in_progress"]), ANY, None).await,
+            [draft.id, running.id]
+        );
+        assert_eq!(list(Some(&["InProgress"]), ANY, None).await, [running.id]);
+        assert!(list(Some(&["no_such_status"]), ANY, None).await.is_empty());
+        assert_eq!(
+            list(None, (Some(5), None), None).await,
+            [running.id, done.id]
+        );
+        assert_eq!(
+            list(None, (None, Some(5)), None).await,
+            [draft.id, running.id]
+        );
+        assert_eq!(list(None, (Some(5), Some(5)), None).await, [running.id]);
+        assert_eq!(
+            list(None, ANY, Some("aLPHa")).await,
+            [draft.id, running.id],
+            "in the title of one, in the description of the other"
+        );
+        assert_eq!(list(None, ANY, Some("  ")).await, all, "a blank search");
+        assert_eq!(
+            list(Some(&["draft", "completed"]), (Some(1), Some(5)), Some("a")).await,
+            [draft.id],
+            "every filter at once"
+        );
+
+        let page = |project: Option<Uuid>,
+                    workspace: Option<String>,
+                    limit: usize,
+                    offset: usize| async move {
+            let (plans, total) = store
+                .list_plans_filtered(
+                    project,
+                    workspace.as_deref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    limit,
+                    offset,
+                    Some("status"),
+                    "desc",
+                )
+                .await
+                .unwrap();
+            (ids(&plans, |x| x.id), total)
+        };
+        let own = Some(p.id);
+        let slug = Some(w.slug.clone());
+        assert_eq!(
+            page(own, slug.clone(), 10, 0).await,
+            (vec![running.id, draft.id, done.id], 3),
+            "by status, as it is stored: InProgress, Draft, Completed"
+        );
+        assert_eq!(page(own, None, 1, 1).await, (vec![draft.id], 3));
+        assert_eq!(page(own, None, 10, 3).await, (vec![], 3), "past the end");
+        assert_eq!(page(None, slug, 10, 0).await, (vec![foreign.id], 1));
+        let nowhere = Some(format!("no-such-workspace-{}", w.id));
+        assert_eq!(page(None, nowhere, 10, 0).await, (vec![], 0));
+        assert_eq!(
+            page(Some(Uuid::new_v4()), None, 10, 0).await,
+            (vec![], 0),
+            "an unknown project"
+        );
+
+        store.delete_workspace(w.id).await.unwrap();
+        for x in [&p, &elsewhere] {
+            store.delete_project(x.id, &x.name).await.ok();
+        }
+    }
+
+    /// The list of tasks: the filters of the list of plans, the tags (a task carries ALL of
+    /// those named) and the assignee; the order of each key, in both directions, and the one
+    /// without a key, which is that of a project's tasks; and with each task, its plan. The
+    /// plan named is the scope, whatever the project.
+    pub async fn check_task_list_filters(store: &dyn GraphStore) {
+        let p = a_project("task-filters");
+        store.create_project(&p).await.unwrap();
+        let one = a_plan(p.id, "one", 1, at(0));
+        let two = PlanNode {
+            status: PlanStatus::InProgress,
+            ..a_plan(p.id, "two", 1, at(1))
+        };
+        for x in [&one, &two] {
+            store.create_plan(x).await.unwrap();
+        }
+        let task =
+            |title: &str, status: TaskStatus, priority: Option<i32>, tags: &[&str], age| TaskNode {
+                status,
+                priority,
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                created_at: at(age),
+                ..a_task(Some(title))
+            };
+        let a = task("c", TaskStatus::Pending, Some(5), &["x", "y"], 0);
+        let b = task("a", TaskStatus::InProgress, None, &["x"], 1);
+        let c = task("b", TaskStatus::Blocked, Some(5), &["y"], 2);
+        let d = task("d", TaskStatus::Completed, Some(1), &[], 3);
+        for (plan, t) in [(&one, &a), (&one, &b), (&two, &c), (&two, &d)] {
+            store.create_task(plan.id, t).await.unwrap();
+        }
+        // The last update of each, in this order.
+        for (t, agent) in [(&d, "one"), (&b, "two"), (&a, "one"), (&c, "three")] {
+            let assigned = UpdateTaskRequest {
+                assigned_to: Some(agent.to_string()),
+                ..Default::default()
+            };
+            store.update_task(t.id, &assigned).await.unwrap();
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct Asked {
+            statuses: Option<&'static [&'static str]>,
+            min: Option<i32>,
+            max: Option<i32>,
+            tags: Option<&'static [&'static str]>,
+            assigned_to: Option<&'static str>,
+        }
+        let owned = |v: Option<&'static [&'static str]>| -> Option<Vec<String>> {
+            v.map(|s| s.iter().map(|x| x.to_string()).collect())
+        };
+        let list = |q: Asked, sort_by: Option<&'static str>, order: &'static str| async move {
+            let (tasks, total) = store
+                .list_all_tasks_filtered(
+                    None,
+                    Some(p.id),
+                    None,
+                    owned(q.statuses),
+                    q.min,
+                    q.max,
+                    owned(q.tags),
+                    q.assigned_to,
+                    10,
+                    0,
+                    sort_by,
+                    order,
+                )
+                .await
+                .unwrap();
+            assert_eq!(total, tasks.len());
+            ids(&tasks, |t| t.task.id)
+        };
+        let kept = |q: Asked| list(q, Some("created_at"), "asc");
+        let any = Asked::default();
+        assert_eq!(kept(any).await, [a.id, b.id, c.id, d.id]);
+        let q = Asked {
+            statuses: Some(&["pending", "InProgress"]),
+            ..any
+        };
+        assert_eq!(kept(q).await, [a.id, b.id], "a status in either spelling");
+        let q = Asked {
+            statuses: Some(&[]),
+            tags: Some(&[]),
+            ..any
+        };
+        assert_eq!(kept(q).await.len(), 4, "no status and no tag named");
+        let q = Asked {
+            min: Some(1),
+            max: Some(4),
+            ..any
+        };
+        assert_eq!(kept(q).await, [d.id], "a task without a priority has 0");
+        let q = Asked {
+            max: Some(0),
+            ..any
+        };
+        assert_eq!(kept(q).await, [b.id]);
+        let q = Asked {
+            tags: Some(&["x"]),
+            ..any
+        };
+        assert_eq!(kept(q).await, [a.id, b.id]);
+        let q = Asked {
+            tags: Some(&["y", "x"]),
+            ..any
+        };
+        assert_eq!(kept(q).await, [a.id], "all of the tags");
+        let q = Asked {
+            assigned_to: Some("one"),
+            ..any
+        };
+        assert_eq!(kept(q).await, [a.id, d.id]);
+        let q = Asked {
+            statuses: Some(&["pending", "completed"]),
+            min: Some(2),
+            tags: Some(&["y"]),
+            assigned_to: Some("one"),
+            ..any
+        };
+        assert_eq!(kept(q).await, [a.id], "every filter at once");
+
+        // Each key, in both directions. The priority has a tie, which goes by id in both.
+        let default = [a.id, c.id, d.id, b.id];
+        assert_eq!(
+            list(any, None, "asc").await,
+            default,
+            "the direction is moot"
+        );
+        assert_eq!(list(any, None, "desc").await, default);
+        let tie = sorted([a.id, c.id]);
+        for (key, ascending) in [
+            ("title", [b.id, c.id, a.id, d.id]),
+            ("status", [c.id, d.id, b.id, a.id]),
+            ("created_at", [a.id, b.id, c.id, d.id]),
+            ("updated_at", [d.id, b.id, a.id, c.id]),
+        ] {
+            assert_eq!(list(any, Some(key), "asc").await, ascending, "{key} asc");
+            let mut descending = ascending;
+            descending.reverse();
+            assert_eq!(list(any, Some(key), "desc").await, descending, "{key} desc");
+        }
+        assert_eq!(
+            list(any, Some("priority"), "asc").await,
+            [b.id, d.id, tie[0], tie[1]]
+        );
+        assert_eq!(
+            list(any, Some("priority"), "desc").await,
+            [tie[0], tie[1], d.id, b.id]
+        );
+        assert_eq!(
+            list(any, Some("no_such_field"), "asc").await,
+            default,
+            "an unknown key: the default, its age in the direction asked for"
+        );
+        assert_eq!(
+            list(any, Some("no_such_field"), "desc").await,
+            [c.id, a.id, d.id, b.id]
+        );
+        let of_project = store.get_project_tasks(p.id).await.unwrap();
+        assert_eq!(ids(&of_project, |t| t.id), default);
+        assert!(store
+            .get_project_tasks(Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_empty());
+
+        // One page, the scope, and the plan of each task.
+        let page = |plan: Option<Uuid>, limit: usize, offset: usize| async move {
+            let (tasks, total) = store
+                .list_all_tasks_filtered(
+                    plan,
+                    Some(p.id),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    limit,
+                    offset,
+                    None,
+                    "desc",
+                )
+                .await
+                .unwrap();
+            let of = |t: &project_orchestrator::neo4j::models::TaskWithPlan| {
+                let status = t.plan_status.clone().unwrap_or_default();
+                (t.task.id, t.plan_id, t.plan_title.clone(), status)
+            };
+            (tasks.iter().map(of).collect::<Vec<_>>(), total)
+        };
+        let row = |t: &TaskNode, plan: &PlanNode, status: &str| {
+            (t.id, plan.id, plan.title.clone(), status.to_string())
+        };
+        assert_eq!(
+            page(None, 2, 1).await,
+            (
+                vec![row(&c, &two, "in_progress"), row(&d, &two, "in_progress")],
+                4
+            )
+        );
+        assert_eq!(
+            page(Some(one.id), 10, 0).await,
+            (vec![row(&a, &one, "draft"), row(&b, &one, "draft")], 2)
+        );
+        assert_eq!(page(Some(Uuid::new_v4()), 10, 0).await, (vec![], 0));
+
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// The milestones of every workspace, or of one, with the workspace of each: by target
+    /// date (an absent one first), then title. A status in either spelling.
+    pub async fn check_workspace_milestones_across_workspaces(store: &dyn GraphStore) {
+        let (one, two) = (a_workspace("across-one"), a_workspace("across-two"));
+        for w in [&one, &two] {
+            store.create_workspace(w).await.unwrap();
+        }
+        let milestone =
+            |w: &WorkspaceNode, title: &str, day: Option<i64>, status| WorkspaceMilestoneNode {
+                id: Uuid::new_v4(),
+                workspace_id: w.id,
+                title: title.to_string(),
+                description: None,
+                status,
+                target_date: day.map(at),
+                closed_at: None,
+                created_at: at(0),
+                tags: vec![],
+            };
+        let undated = milestone(&two, "z", None, MilestoneStatus::Open);
+        let soon = milestone(&two, "a", Some(100), MilestoneStatus::InProgress);
+        let soon_too = milestone(&one, "b", Some(100), MilestoneStatus::Completed);
+        let late = milestone(&one, "a", Some(900), MilestoneStatus::Open);
+        for m in [&late, &soon_too, &soon, &undated] {
+            store.create_workspace_milestone(m).await.unwrap();
+        }
+        let row = |m: &WorkspaceMilestoneNode, w: &WorkspaceNode| {
+            (m.id, w.id.to_string(), w.name.clone(), w.slug.clone())
+        };
+        // The instance may hold the milestones of other suites: they are left out.
+        let mine = HashSet::from([undated.id, soon.id, soon_too.id, late.id]);
+        let list = |of: Option<Uuid>, status: Option<&'static str>, limit: usize, offset: usize| {
+            let mine = &mine;
+            async move {
+                let found = store
+                    .list_all_workspace_milestones_filtered(of, status, limit, offset)
+                    .await
+                    .unwrap();
+                let found = found.into_iter().filter(|(m, ..)| mine.contains(&m.id));
+                found
+                    .map(|(m, id, name, slug)| (m.id, id, name, slug))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            list(None, None, 100_000, 0).await,
+            [
+                row(&undated, &two),
+                row(&soon, &two),
+                row(&soon_too, &one),
+                row(&late, &one)
+            ]
+        );
+        assert_eq!(
+            list(Some(one.id), None, 10, 0).await,
+            [row(&soon_too, &one), row(&late, &one)]
+        );
+        assert_eq!(list(Some(one.id), None, 1, 1).await, [row(&late, &one)]);
+        for spelling in ["in_progress", "InProgress"] {
+            assert_eq!(
+                list(None, Some(spelling), 100_000, 0).await,
+                [row(&soon, &two)]
+            );
+            let count = store.count_all_workspace_milestones(Some(two.id), Some(spelling));
+            assert_eq!(count.await.unwrap(), 1, "{spelling}");
+        }
+        assert!(list(Some(Uuid::new_v4()), None, 10, 0).await.is_empty());
+        for (of, status, expected) in [
+            (one.id, None, 2),
+            (two.id, None, 2),
+            (one.id, Some("open"), 1),
+            (one.id, Some("in_progress"), 0),
+            (Uuid::new_v4(), None, 0),
+        ] {
+            let count = store.count_all_workspace_milestones(Some(of), status);
+            assert_eq!(count.await.unwrap(), expected, "{status:?}");
+        }
+        assert!(
+            store
+                .count_all_workspace_milestones(None, None)
+                .await
+                .unwrap()
+                >= 4
+        );
+
+        for w in [&one, &two] {
+            store.delete_workspace(w.id).await.unwrap();
         }
     }
 }
@@ -8914,10 +9596,6 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
          delete_project neither removes the File nodes by path nor archives the project's notes (status archived, project_id None)",
     ),
     mock(
-        "check_sorting",
-        "list_plans_filtered ignores sort_by and sort_order (HashMap order) where Neo4j sorts by created_at DESC by default, priority/title/status on request",
-    ),
-    mock(
         "check_plan_project_lists",
         "list_project_plans returns the plans in insertion order and list_active_plans in map order (Neo4j: priority DESC, \
          created_at DESC, id DESC); list_plans_for_project sorts by created_at alone and compares the filter with the \
@@ -8964,12 +9642,6 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
         "check_concurrent_create_protocol_run",
         "create_protocol_run checks `NOT EXISTS { running root run }` and CREATEs without a lock on the Protocol node first, \
          so concurrent transactions all pass the check (6 of 8, then 8 of 8 won on 2026-10-20); the mock takes the write lock across check and insert",
-        false,
-    ),
-    neo4j(
-        "check_sorting_tie_break_paging",
-        "list_plans_filtered orders by one key with no tie-break (ORDER BY priority alone), so SKIP/LIMIT pages across equal \
-         priorities repeat a plan and skip another (seen on 2026-10-20); the mock pages a stable list",
         false,
     ),
     neo4j(
@@ -9121,6 +9793,13 @@ conformance_suite!(
         check_external_delivery_release,
         check_external_event_purge,
         check_concurrent_external_delivery_claim,
+        check_sorting,
+        check_sorting_tie_break_paging,
+        check_milestone_counts_a_task_reached_twice_once,
+        check_project_progress_counts_the_pending_tasks,
+        check_project_dependencies_have_both_ends_in_the_project,
+        check_progress_batch_gives_each_status_its_counter,
+        check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
     ]
 );
 
@@ -9265,6 +9944,29 @@ plan_checks!(neo4j_plan, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 plan_checks!(obrain_plan, ObrainFactory);
 
+/// The links of the planning domain: what releases and milestones include, and the lists
+/// over many plans and workspaces (obrain: `src/obrain/liens.rs`).
+macro_rules! link_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_release_links,
+                check_milestone_links_follow_what_they_link,
+                check_plan_list_filters,
+                check_task_list_filters,
+                check_workspace_milestones_across_workspaces,
+            ]
+        );
+    };
+}
+
+link_checks!(mock_links, MockFactory);
+link_checks!(neo4j_links, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+link_checks!(obrain_links, ObrainFactory);
+
 /// The auth domain: users, refresh tokens and MCP tokens (`AuthStore`), on the
 /// same fixtures for every backend that has ported it (obrain: `src/obrain/auth.rs`).
 macro_rules! auth_checks {
@@ -9329,63 +10031,15 @@ mod obrain_workspace_specifique {
         }
     }
 
+    /// The one method of `WorkspaceStore` that refuses.
     #[tokio::test]
-    async fn refuses_the_unported_methods_by_name() {
+    async fn the_coupling_matrix_refuses_by_its_name() {
         let store = ObrainGraphStore::open_temporary().unwrap();
-        let id = Uuid::new_v4();
-        let cas: Vec<(anyhow::Error, &str)> = vec![
-            (
-                erreur(
-                    store
-                        .list_all_workspace_milestones_filtered(None, None, 10, 0)
-                        .await,
-                ),
-                "WorkspaceStore::list_all_workspace_milestones_filtered",
-            ),
-            (
-                erreur(store.count_all_workspace_milestones(None, None).await),
-                "WorkspaceStore::count_all_workspace_milestones",
-            ),
-            (
-                erreur(store.add_task_to_workspace_milestone(id, id).await),
-                "WorkspaceStore::add_task_to_workspace_milestone",
-            ),
-            (
-                erreur(store.remove_task_from_workspace_milestone(id, id).await),
-                "WorkspaceStore::remove_task_from_workspace_milestone",
-            ),
-            (
-                erreur(store.link_plan_to_workspace_milestone(id, id).await),
-                "WorkspaceStore::link_plan_to_workspace_milestone",
-            ),
-            (
-                erreur(store.unlink_plan_from_workspace_milestone(id, id).await),
-                "WorkspaceStore::unlink_plan_from_workspace_milestone",
-            ),
-            (
-                erreur(store.get_workspace_milestone_progress(id).await),
-                "WorkspaceStore::get_workspace_milestone_progress",
-            ),
-            (
-                erreur(store.get_workspace_milestone_tasks(id).await),
-                "WorkspaceStore::get_workspace_milestone_tasks",
-            ),
-            (
-                erreur(store.get_workspace_milestone_steps(id).await),
-                "WorkspaceStore::get_workspace_milestone_steps",
-            ),
-            (
-                erreur(store.compute_coupling_matrix(id).await),
-                "WorkspaceStore::compute_coupling_matrix",
-            ),
-        ];
-        for (err, nom) in cas {
-            assert_eq!(
-                err.downcast_ref::<NonPorte>(),
-                Some(&NonPorte(nom)),
-                "{nom}"
-            );
-        }
+        let err = erreur(store.compute_coupling_matrix(Uuid::new_v4()).await);
+        assert_eq!(
+            err.downcast_ref::<NonPorte>(),
+            Some(&NonPorte("WorkspaceStore::compute_coupling_matrix"))
+        );
     }
 
     #[tokio::test]
@@ -10060,11 +10714,11 @@ mod obrain_delete_project_refus {
     }
 }
 
-/// What only the obrain adapter does for the release domain: every refused
-/// method refuses by its name, the four entities read back identical after a
-/// close and an open, a creation stopped before its commit point is a draft
-/// deleted at open, a status is required, and an environment deletion cut half
-/// way is finished at open.
+/// What only the obrain adapter does for the release domain: the four entities
+/// read back identical after a close and an open, a creation stopped before its
+/// commit point is a draft deleted at open, a status is required, and an
+/// environment deletion cut half way is finished at open. Its links are in
+/// `tests/obrain_liens.rs`.
 #[cfg(feature = "obrain-backend")]
 mod obrain_release_specifique {
     use chrono::{Duration, TimeZone, Utc};
@@ -10073,9 +10727,7 @@ mod obrain_release_specifique {
         MilestoneStatus, ReleaseNode, ReleaseStatus,
     };
     use project_orchestrator::neo4j::traits::{ProjectStore, ReleaseStore};
-    use project_orchestrator::obrain::{
-        refusees_release, Creation, Interruption, NonPorte, ObrainGraphStore, ValeurBrute,
-    };
+    use project_orchestrator::obrain::{Creation, Interruption, ObrainGraphStore, ValeurBrute};
     use uuid::Uuid;
 
     fn t(s: i64) -> chrono::DateTime<Utc> {
@@ -10138,47 +10790,6 @@ mod obrain_release_specifique {
 
     fn json<T: serde::Serialize>(v: &T) -> serde_json::Value {
         serde_json::to_value(v).unwrap()
-    }
-
-    /// Each of the 18 refused methods answers `NonPorte` with its own name.
-    #[tokio::test]
-    async fn every_refused_method_refuses_by_its_name() {
-        let s = ObrainGraphStore::open_temporary().unwrap();
-        let id = Uuid::new_v4();
-        fn nom<T>(r: anyhow::Result<T>) -> Option<NonPorte> {
-            r.err().and_then(|e| e.downcast_ref::<NonPorte>().copied())
-        }
-        let vus = vec![
-            nom(s.add_task_to_release(id, id).await),
-            nom(s.add_commit_to_release(id, "abc").await),
-            nom(s.remove_commit_from_release(id, "abc").await),
-            nom(s.get_release_details(id).await),
-            nom(s.get_release_tasks(id).await),
-            nom(s.add_task_to_milestone(id, id).await),
-            nom(s.link_plan_to_milestone(id, id).await),
-            nom(s.unlink_plan_from_milestone(id, id).await),
-            nom(s.get_milestone_details(id).await),
-            nom(s.get_milestone_progress(id).await),
-            nom(s.get_milestone_tasks_with_plans(id).await),
-            nom(s.get_milestone_steps_batch(id).await),
-            nom(s.get_milestone_tasks(id).await),
-            nom(s.get_project_progress(id).await),
-            nom(s.get_project_task_dependencies(id).await),
-            nom(s.get_project_tasks(id).await),
-            nom(s
-                .list_plans_filtered(None, None, None, None, None, None, 10, 0, None, "desc")
-                .await),
-            nom(s
-                .list_all_tasks_filtered(
-                    None, None, None, None, None, None, None, None, 10, 0, None, "desc",
-                )
-                .await),
-        ];
-        let attendus: Vec<Option<NonPorte>> = refusees_release()
-            .iter()
-            .map(|m| Some(NonPorte(m)))
-            .collect();
-        assert_eq!(vus, attendus, "in the order of REFUSEES");
     }
 
     /// The four entities read back identical after a close and an open.

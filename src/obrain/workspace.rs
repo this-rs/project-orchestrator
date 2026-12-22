@@ -81,24 +81,24 @@
 //! nothing written). The children are those the index holds AND those the
 //! workspace's `HAS_*` edges reach (a quarantined child included), the same set
 //! the repair at open reaches. The workspace is then marked `_suppression` — the commit
-//! point —, its children are deleted, the workspace LAST. A restart that finds
-//! the marker deletes what the workspace's `HAS_*` edges still reach, then the
-//! workspace (`RapportOuverture::suppressions_achevees`): a cut never leaves a
+//! point —, its children are marked, then deleted, the workspace LAST. A restart that
+//! finds the marker deletes what the workspace's `HAS_*` edges still reach, the
+//! workspace, then the marked children that had lost their edge to it, the engine
+//! deleting the edges of a node before the node
+//! (`RapportOuverture::suppressions_achevees`): a cut never leaves a
 //! workspace with part of its children, as Neo4j's `DETACH DELETE` never does. A
 //! failure after the marker makes the store indeterminate until that restart.
 //! (The marker idea comes from the unfinished `obrain/workspace-wip`, 6384ebcf,
 //! which used a separate marker node.)
 //!
+//! What a milestone links (tasks, plans) and what is read through it is in
+//! `liens.rs`, which its methods call; `delete_workspace_milestone` marks the
+//! milestone too.
+//!
 //! # Refused by name (not ported)
 //!
-//! - `list_all_workspace_milestones_filtered`, `count_all_workspace_milestones`:
-//!   a cross-workspace listing ordered over every milestone would need a global
-//!   ordered index that does not exist yet (no obrain issue: a PO index).
-//! - the nine milestone↔task / milestone↔plan methods and the milestone
-//!   progress, tasks and steps: they read or write `Task`, `Plan`, `Step`, which
-//!   the plan domain (not ported) owns.
 //! - `compute_coupling_matrix`: it aggregates over the file, skill, note and
-//!   project domains, none of them ported.
+//!   project domains, and no file is written on obrain.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -109,8 +109,9 @@ use obrain_common::types::{EdgeId, NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::liens::{self, Lie, Porteur};
 use super::project::{self, IndexProjets};
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::{
     ComponentDependency, ComponentNode, ComponentType, ComponentUpdate, CouplingMatrix,
@@ -175,6 +176,39 @@ pub(super) struct IndexEspaces {
 }
 
 impl IndexEspaces {
+    pub(super) fn noeud_de_jalon(&self, id: Uuid) -> Option<NodeId> {
+        self.jalons.get(&id).map(|f| f.noeud)
+    }
+
+    /// Every milestone, for `liens.rs`.
+    pub(super) fn porteurs(&self) -> impl Iterator<Item = (NodeId, Porteur)> + '_ {
+        let jalons = self.jalons.iter();
+        jalons.map(|(id, f)| (f.noeud, Porteur::JalonEspace(*id)))
+    }
+
+    /// The milestones of every workspace, or of one, with their workspace; `statut` in
+    /// either spelling.
+    fn jalons_filtres(
+        &self,
+        espace: Option<Uuid>,
+        statut: Option<&str>,
+    ) -> Vec<(&WorkspaceNode, &WorkspaceMilestoneNode)> {
+        let variantes = statut.map(status_variants);
+        let espaces = self.espaces.values().map(|f| &f.valeur);
+        espaces
+            .filter(|w| espace.is_none_or(|id| w.id == id))
+            .flat_map(|w| {
+                let ids = self.jalons_de.get(&w.id).into_iter().flatten();
+                ids.filter_map(move |j| Some((w, &self.jalons.get(j)?.valeur)))
+            })
+            .filter(|(_, m)| {
+                variantes
+                    .as_ref()
+                    .is_none_or(|v| v.contains(&m.status.to_string()))
+            })
+            .collect()
+    }
+
     /// The projects of the workspace `slug` (none for an unknown slug): what the
     /// protocol domain resolves a run's scope through.
     pub(super) fn projets_du_slug(&self, slug: &str) -> std::collections::HashSet<Uuid> {
@@ -210,6 +244,7 @@ impl IndexEspaces {
         // A deletion that had started (module doc): its workspace still carries the
         // marker. The children its edges reach, then the workspace, are deleted now,
         // before anything is read.
+        let mut espace_supprime = false;
         for noeud in db.store().nodes_by_label(ESPACE) {
             let marque = db.get_node(noeud).is_some_and(|n| {
                 n.get_property(SUPPRESSION)
@@ -225,6 +260,13 @@ impl IndexEspaces {
             }
             db.delete_node(noeud);
             rapport.suppressions_achevees += 1;
+            espace_supprime = true;
+        }
+        // Then what carries the marker and no edge from a workspace any more: a child of the
+        // one above, part of the same deletion, or a milestone deleted on its own.
+        let restes = liens::achever_les_suppressions(db, &[JALON, RESSOURCE, COMPOSANT]);
+        if !espace_supprime {
+            rapport.suppressions_achevees += restes;
         }
         // Engine node → domain id, for every node the index accepts (projects too:
         // the edges of a project are read through this map).
@@ -927,17 +969,27 @@ impl WorkspaceStore for ObrainGraphStore {
                 noeuds.push(noeud);
                 let quoi = format!("suppression du workspace {id}");
                 w.verifier_vivants(&noeuds, &quoi)?;
-                w.poser(noeud, SUPPRESSION, Value::from(true));
-                w.etape()?;
                 // Past the marker, a failure leaves a deletion the next open finishes:
                 // the index no longer says what the base holds (indeterminate).
-                let r = w.supprimer_noeuds(&noeuds, &quoi);
-                w.apres_ecriture(r)?;
+                task::ecritures(w, |w| {
+                    w.poser(noeud, SUPPRESSION, Value::from(true));
+                    w.etape()?;
+                    // The engine deletes the edges of a node, then the node: a child may
+                    // lose its edge to the workspace first. Marked, it is still recognised
+                    // at open.
+                    for enfant in noeuds.iter().filter(|n| **n != noeud) {
+                        w.poser(*enfant, SUPPRESSION, Value::from(true));
+                    }
+                    w.supprimer_noeuds(&noeuds, &quoi)
+                })?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 for (cid, _, genre) in &supprimes {
                     match *genre {
-                        "jalon" => etat.espaces.oublier_jalon(*cid),
+                        "jalon" => {
+                            etat.espaces.oublier_jalon(*cid);
+                            etat.liens.oublier_porteur(Porteur::JalonEspace(*cid));
+                        }
                         "ressource" => etat.espaces.oublier_ressource(*cid),
                         _ => etat.espaces.oublier_composant(*cid),
                     }
@@ -1193,28 +1245,27 @@ impl WorkspaceStore for ObrainGraphStore {
 
     async fn list_all_workspace_milestones_filtered(
         &self,
-        _workspace_id: Option<Uuid>,
-        _status: Option<&str>,
-        _limit: usize,
-        _offset: usize,
+        workspace_id: Option<Uuid>,
+        status: Option<&str>,
+        limit: usize,
+        offset: usize,
     ) -> Result<Vec<(WorkspaceMilestoneNode, String, String, String)>> {
-        non_porte(
-            "WorkspaceStore::list_all_workspace_milestones_filtered",
-            "la liste de tous les jalons, triée sur l'ensemble, demande un index ordonné global \
-             qui n'existe pas encore",
-        )
+        self.lire(|_, etat| {
+            let mut refs = etat.espaces.jalons_filtres(workspace_id, status);
+            refs.sort_by_cached_key(|(_, m)| cle_jalon(m));
+            let page = refs.into_iter().skip(offset).take(limit);
+            Ok(page
+                .map(|(w, m)| (m.clone(), w.id.to_string(), w.name.clone(), w.slug.clone()))
+                .collect())
+        })
     }
 
     async fn count_all_workspace_milestones(
         &self,
-        _workspace_id: Option<Uuid>,
-        _status: Option<&str>,
+        workspace_id: Option<Uuid>,
+        status: Option<&str>,
     ) -> Result<usize> {
-        non_porte(
-            "WorkspaceStore::count_all_workspace_milestones",
-            "le décompte de tous les jalons filtrés demande un compteur global par statut qui \
-             n'existe pas encore",
-        )
+        self.lire(|_, etat| Ok(etat.espaces.jalons_filtres(workspace_id, status).len()))
     }
 
     async fn update_workspace_milestone(
@@ -1271,9 +1322,12 @@ impl WorkspaceStore for ObrainGraphStore {
                 let Some(noeud) = trouve else {
                     return Ok(());
                 };
-                w.supprimer_noeuds(&[noeud], &format!("suppression du jalon {id}"))?;
+                let porteur = Porteur::JalonEspace(id);
+                liens::supprimer_porteur(w, porteur, noeud)?;
                 w.rendre_durable()?;
-                w.index_mut()?.espaces.oublier_jalon(id);
+                let mut etat = w.index_mut()?;
+                etat.espaces.oublier_jalon(id);
+                etat.liens.oublier_porteur(porteur);
                 Ok(())
             },
         )
@@ -1282,76 +1336,56 @@ impl WorkspaceStore for ObrainGraphStore {
 
     async fn add_task_to_workspace_milestone(
         &self,
-        _milestone_id: Uuid,
-        _task_id: Uuid,
+        milestone_id: Uuid,
+        task_id: Uuid,
     ) -> Result<()> {
-        non_porte(
-            "WorkspaceStore::add_task_to_workspace_milestone",
-            "lie un Task, que le domaine plan (non porté) possède",
-        )
+        self.lien_poser(Porteur::JalonEspace(milestone_id), Lie::Tache(task_id))
+            .await
     }
 
     async fn remove_task_from_workspace_milestone(
         &self,
-        _milestone_id: Uuid,
-        _task_id: Uuid,
+        milestone_id: Uuid,
+        task_id: Uuid,
     ) -> Result<()> {
-        non_porte(
-            "WorkspaceStore::remove_task_from_workspace_milestone",
-            "délie un Task, que le domaine plan (non porté) possède",
-        )
+        self.lien_retirer(Porteur::JalonEspace(milestone_id), Lie::Tache(task_id))
+            .await
     }
 
     async fn link_plan_to_workspace_milestone(
         &self,
-        _plan_id: Uuid,
-        _milestone_id: Uuid,
+        plan_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<()> {
-        non_porte(
-            "WorkspaceStore::link_plan_to_workspace_milestone",
-            "lie un Plan, que le domaine plan (non porté) possède",
-        )
+        self.lien_poser(Porteur::JalonEspace(milestone_id), Lie::Plan(plan_id))
+            .await
     }
 
     async fn unlink_plan_from_workspace_milestone(
         &self,
-        _plan_id: Uuid,
-        _milestone_id: Uuid,
+        plan_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<()> {
-        non_porte(
-            "WorkspaceStore::unlink_plan_from_workspace_milestone",
-            "délie un Plan, que le domaine plan (non porté) possède",
-        )
+        self.lien_retirer(Porteur::JalonEspace(milestone_id), Lie::Plan(plan_id))
+            .await
     }
 
     async fn get_workspace_milestone_progress(
         &self,
-        _milestone_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<(u32, u32, u32, u32)> {
-        non_porte(
-            "WorkspaceStore::get_workspace_milestone_progress",
-            "le progrès lit les Task des plans liés, que le domaine plan (non porté) possède",
-        )
+        self.porteur_progres(Porteur::JalonEspace(milestone_id))
     }
 
-    async fn get_workspace_milestone_tasks(
-        &self,
-        _milestone_id: Uuid,
-    ) -> Result<Vec<TaskWithPlan>> {
-        non_porte(
-            "WorkspaceStore::get_workspace_milestone_tasks",
-            "lit les Task et Plan liés, que le domaine plan (non porté) possède",
-        )
+    async fn get_workspace_milestone_tasks(&self, milestone_id: Uuid) -> Result<Vec<TaskWithPlan>> {
+        self.porteur_taches_et_plans(Porteur::JalonEspace(milestone_id))
     }
 
     async fn get_workspace_milestone_steps(
         &self,
-        _milestone_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<std::collections::HashMap<Uuid, Vec<StepNode>>> {
-        non_porte(
-            "WorkspaceStore::get_workspace_milestone_steps",
-            "lit les Step des Task liés, que le domaine plan (non porté) possède",
-        )
+        self.porteur_etapes(Porteur::JalonEspace(milestone_id))
     }
 
     // ----- resources --------------------------------------------------------
