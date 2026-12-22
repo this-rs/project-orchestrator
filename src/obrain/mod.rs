@@ -103,7 +103,9 @@
 //!   previous state until the write is durable (create, update, delete alike).
 //!
 //! Reads are served inline (obrain reads are mmap and hash lookups); writes run
-//! on the blocking pool.
+//! on the blocking pool. A few rare reads do wait for the writer, by choice
+//! (`ObrainGraphStore::lire_instantane`): they walk the edges in the engine, which a
+//! write changes BEFORE its fsync, and somebody acts on what they answer.
 
 #[cfg(test)]
 mod admission_oracle;
@@ -1335,7 +1337,10 @@ impl ObrainGraphStore {
     /// serve a state that is neither before nor after it. Under the lock that failure is
     /// already published (`indetermine` is set before the writer unlocks), so the refusal
     /// is the same one every other operation gives, by name.
-    #[cfg(test)]
+    ///
+    /// It is for the rare reads that walk the engine and on which somebody acts, where half of
+    /// a write would be a wrong answer. The frequent ones stay under [`Self::lire`]: nobody
+    /// reads behind an fsync (module doc, "Locks").
     async fn lire_instantane<R, F>(&self, f: F) -> Result<R>
     where
         R: Send + 'static,
@@ -1344,11 +1349,14 @@ impl ObrainGraphStore {
         self.garde()?;
         let interne = self.interne.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(tx) = interne.debut_attente_ecrivain.lock().unwrap().take() {
+            #[cfg(test)]
+            {
                 // The reader is engaged: it is past `garde`, inside the snapshot read,
                 // and about to contend for the writer lock. A test can wait on THIS
                 // instead of inferring contention from a timeout.
-                let _ = tx.send(());
+                if let Some(tx) = interne.debut_attente_ecrivain.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
             }
             let _ecrivain = interne
                 .ecrivain
