@@ -85,6 +85,16 @@ pub struct MockSynapseMeta {
     pub reinforcements: u32,
 }
 
+/// What the archive keeps beside the weight (the properties the real
+/// `:FORGOTTEN` edge copies from the `SYNAPSE` it replaces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockForgottenMeta {
+    /// `forgotten_reason`: `decay` or `endpoint_inactive`.
+    pub reason: String,
+    /// `reinforcement_count` of the edge when it was archived.
+    pub reinforcements: u32,
+}
+
 /// `(project, session, provenance)` of a `SYNAPSE` the mock welded.
 pub type SynapseWeld = (Uuid, Uuid, crate::graph::rules::Provenance);
 
@@ -383,6 +393,11 @@ pub struct MockGraphStore {
     /// Archived edges (the `:FORGOTTEN` relation of the real store): the pair and
     /// the weight it had. A reinforcement revives it AT THAT WEIGHT, never 0.5.
     pub forgotten_synapses: RwLock<HashMap<(Uuid, Uuid), f64>>,
+    /// Why each archived pair was archived, and the reinforcement count it
+    /// had. Written by every archive; one entry per pair, REPLACED when the
+    /// pair is archived again (the real store keeps one `:FORGOTTEN` edge per
+    /// direction).
+    pub forgotten_meta: RwLock<HashMap<(Uuid, Uuid), MockForgottenMeta>>,
     /// When the last forgetting pass ran: the decay is proportional to the
     /// ELAPSED TIME, so two passes in a row decay almost nothing the second time.
     pub synapses_decayed_at: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
@@ -656,6 +671,7 @@ impl MockGraphStore {
             note_synapses: RwLock::new(HashMap::new()),
             synapse_meta: RwLock::new(HashMap::new()),
             forgotten_synapses: RwLock::new(HashMap::new()),
+            forgotten_meta: RwLock::new(HashMap::new()),
             // The store has been decayed one legacy interval ago: a single
             // pass in a test therefore moves the weights, and a second pass
             // right after moves nothing (the property the model exists for).
@@ -13232,6 +13248,92 @@ impl NoteStore for MockGraphStore {
     }
 }
 
+impl MockGraphStore {
+    /// Ids of the notes that no longer keep their links: a known note whose
+    /// status is outside [`crate::notes::LINK_KEEPING_NOTE_STATUSES`] (obsolete
+    /// or archived; a stale note keeps them). An id that is not a note is
+    /// never in this set (the Cypher only judges `:Note` ends).
+    async fn inactive_note_ids(&self) -> std::collections::HashSet<Uuid> {
+        self.notes
+            .read()
+            .await
+            .values()
+            .filter(|n| !crate::notes::keeps_links(n.status))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Archive one pair: ONE archive per pair, and it never gets poorer. An
+    /// archive the pair already has is merged — the highest weight and the
+    /// highest reinforcement count of the two are kept — while the reason is
+    /// the one of this archiving. The same rule as `ARCHIVE_SYNAPSE_TAIL`.
+    fn merge_archive(
+        forgotten: &mut HashMap<(Uuid, Uuid), f64>,
+        forgotten_meta: &mut HashMap<(Uuid, Uuid), MockForgottenMeta>,
+        key: (Uuid, Uuid),
+        weight: f64,
+        reason: &str,
+        reinforcements: u32,
+    ) {
+        let kept = forgotten.get(&key).map_or(weight, |old| old.max(weight));
+        forgotten.insert(key, kept);
+        let kept_reinforcements = forgotten_meta
+            .get(&key)
+            .map_or(reinforcements, |old| old.reinforcements.max(reinforcements));
+        forgotten_meta.insert(
+            key,
+            MockForgottenMeta {
+                reason: reason.to_string(),
+                reinforcements: kept_reinforcements,
+            },
+        );
+    }
+
+    /// The unordered pairs `(a, b, weight)` joined by a synapse with an end
+    /// that no longer keeps its links, restricted to the pairs with an end in
+    /// `project_id` when given. Sorted, so a caller is deterministic.
+    async fn inactive_synapse_pairs(&self, project_id: Option<Uuid>) -> Vec<(Uuid, Uuid, f64)> {
+        let inactive = self.inactive_note_ids().await;
+        let in_scope: Option<std::collections::HashSet<Uuid>> = match project_id {
+            None => None,
+            Some(pid) => Some(
+                self.notes
+                    .read()
+                    .await
+                    .values()
+                    .filter(|n| n.project_id == Some(pid))
+                    .map(|n| n.id)
+                    .collect(),
+            ),
+        };
+        let synapses = self.note_synapses.read().await;
+        let mut seen = std::collections::HashSet::new();
+        let mut pairs = Vec::new();
+        for (owner, neighbors) in synapses.iter() {
+            for (other, weight) in neighbors {
+                if !inactive.contains(owner) && !inactive.contains(other) {
+                    continue;
+                }
+                if let Some(scope) = &in_scope {
+                    if !scope.contains(owner) && !scope.contains(other) {
+                        continue;
+                    }
+                }
+                let key = if owner < other {
+                    (*owner, *other)
+                } else {
+                    (*other, *owner)
+                };
+                if seen.insert(key) {
+                    pairs.push((key.0, key.1, *weight));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+        pairs
+    }
+}
+
 #[async_trait]
 impl AnalyticsStore for MockGraphStore {
     // ========================================================================
@@ -13805,6 +13907,9 @@ impl AnalyticsStore for MockGraphStore {
         };
 
         let mut report = PassReport::default();
+        // Read before the synapse locks: the notes that can no longer be
+        // reached. An id that is not a note (a decision) is not judged.
+        let inactive = self.inactive_note_ids().await;
         let mut synapses = self.note_synapses.write().await;
         let sources = self.synapse_sources.read().await;
         let meta = self.synapse_meta.read().await;
@@ -13816,8 +13921,17 @@ impl AnalyticsStore for MockGraphStore {
                 let key = ordered(*owner, *other);
                 let source = sources.get(&key).map(|s| s.as_str()).unwrap_or("cosine");
                 let reinforcements = meta.get(&key).map(|m| m.reinforcements).unwrap_or(0);
-                *weight =
-                    policy.decayed_protected(*weight, elapsed_secs as f64, source, reinforcements);
+                // An edge with a dead end is frozen until it is archived;
+                // otherwise decay, then the protection floor
+                // (`DecayPolicy::decayed_in_pass`).
+                let both_alive = !inactive.contains(owner) && !inactive.contains(other);
+                *weight = policy.decayed_in_pass(
+                    *weight,
+                    elapsed_secs as f64,
+                    source,
+                    reinforcements,
+                    both_alive,
+                );
                 report.decayed += 1;
                 if *weight < policy.dormancy_threshold {
                     report.dormant += 1;
@@ -13828,12 +13942,29 @@ impl AnalyticsStore for MockGraphStore {
             }
         }
 
-        // ---- 2. Archive, never destroy --------------------------------
+        // One cap for the whole pass, shared by the two archive steps.
         let cap = policy.archive_cap(report.decayed);
         // One entry per unordered pair: the adjacency list holds both
         // directions, and an edge is archived once, not twice.
-        let mut candidates: Vec<(Uuid, Uuid, f64)> = Vec::new();
         let mut seen: std::collections::HashSet<(Uuid, Uuid)> = std::collections::HashSet::new();
+
+        // ---- 2. Archive the edges that lead nowhere --------------------
+        // An end that is no longer a live note: no protection, age or degree
+        // condition, the same rule as the Cypher.
+        let mut dead_ends: Vec<(Uuid, Uuid, f64)> = Vec::new();
+        for (owner, neighbors) in synapses.iter() {
+            for (other, weight) in neighbors {
+                if !inactive.contains(owner) && !inactive.contains(other) {
+                    continue;
+                }
+                if seen.insert(ordered(*owner, *other)) {
+                    dead_ends.push((*owner, *other, *weight));
+                }
+            }
+        }
+
+        // ---- 3. Archive, never destroy --------------------------------
+        let mut candidates: Vec<(Uuid, Uuid, f64)> = Vec::new();
         for (owner, neighbors) in synapses.iter() {
             for (other, weight) in neighbors {
                 let key = ordered(*owner, *other);
@@ -13855,25 +13986,44 @@ impl AnalyticsStore for MockGraphStore {
                 candidates.push((*owner, *other, *weight));
             }
         }
-        drop(meta);
         drop(sources);
 
+        use crate::neurons::forgetting::{FORGOTTEN_BY_DECAY, FORGOTTEN_ENDPOINT_INACTIVE};
         let mut forgotten = self.forgotten_synapses.write().await;
-        for (a, b, weight) in candidates.into_iter().take(cap) {
+        let mut forgotten_meta = self.forgotten_meta.write().await;
+        let dead_ends = dead_ends
+            .into_iter()
+            .map(|e| (e, FORGOTTEN_ENDPOINT_INACTIVE));
+        let candidates = candidates.into_iter().map(|e| (e, FORGOTTEN_BY_DECAY));
+        // The dead ends first, the faded edges with what is left of the cap.
+        for ((a, b, weight), reason) in dead_ends.chain(candidates).take(cap) {
             if let Some(neighbors) = synapses.get_mut(&a) {
                 neighbors.retain(|(x, _)| *x != b);
             }
             if let Some(neighbors) = synapses.get_mut(&b) {
                 neighbors.retain(|(x, _)| *x != a);
             }
-            forgotten.insert(ordered(a, b), weight);
+            let key = ordered(a, b);
+            Self::merge_archive(
+                &mut forgotten,
+                &mut forgotten_meta,
+                key,
+                weight,
+                reason,
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
+            );
             report.archived += 1;
+            if reason == FORGOTTEN_ENDPOINT_INACTIVE {
+                report.archived_inactive += 1;
+            }
         }
         report.capped = report.archived >= cap && report.archived > 0;
+        drop(meta);
+        drop(forgotten_meta);
         drop(forgotten);
         drop(synapses);
 
-        // ---- 3. Death scars heal, 20x slower than a synapse decays -----
+        // ---- 4. Death scars heal, 20x slower than a synapse decays -----
         let mut notes = self.notes.write().await;
         for note in notes.values_mut() {
             if note.scar_intensity > 0.0 {
@@ -13885,6 +14035,50 @@ impl AnalyticsStore for MockGraphStore {
         }
 
         Ok(report)
+    }
+
+    async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)> {
+        let protected_after = crate::neurons::forgetting::DecayPolicy::default().protected_after;
+        let pairs = self.inactive_synapse_pairs(project_id).await;
+        let meta = self.synapse_meta.read().await;
+        let protected = pairs
+            .iter()
+            .filter(|(a, b, _)| {
+                let key = if a < b { (*a, *b) } else { (*b, *a) };
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0) >= protected_after
+            })
+            .count();
+        // Both directions, as the real store counts directed edges.
+        Ok((pairs.len() * 2, protected * 2))
+    }
+
+    async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize> {
+        use crate::neurons::forgetting::FORGOTTEN_ENDPOINT_INACTIVE;
+        let pairs = self.inactive_synapse_pairs(project_id).await;
+        let mut synapses = self.note_synapses.write().await;
+        let meta = self.synapse_meta.read().await;
+        let mut forgotten = self.forgotten_synapses.write().await;
+        let mut forgotten_meta = self.forgotten_meta.write().await;
+        let mut archived = 0usize;
+        for (a, b, weight) in pairs {
+            for (from, to) in [(a, b), (b, a)] {
+                if let Some(neighbors) = synapses.get_mut(&from) {
+                    let before = neighbors.len();
+                    neighbors.retain(|(x, _)| *x != to);
+                    archived += before - neighbors.len();
+                }
+            }
+            let key = if a < b { (a, b) } else { (b, a) };
+            Self::merge_archive(
+                &mut forgotten,
+                &mut forgotten_meta,
+                key,
+                weight,
+                FORGOTTEN_ENDPOINT_INACTIVE,
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
+            );
+        }
+        Ok(archived)
     }
 
     async fn apply_scars(&self, node_ids: &[Uuid], increment: f64) -> Result<usize> {

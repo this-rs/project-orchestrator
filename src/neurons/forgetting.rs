@@ -46,6 +46,35 @@
 //! - **Bounded.** One pass never archives more than
 //!   [`DecayPolicy::max_archive_fraction`] of the edges it walked, and never
 //!   takes a node below [`DecayPolicy::min_degree`] edges.
+//! - **Only between notes that keep their links.** Measured on 16/12/2026 (one
+//!   production project: 552 410 `SYNAPSE` for 2 201 active notes, 29 % of them
+//!   pointing at an archived or obsolete note): no status change ever touched
+//!   an edge, and the protection floor kept a thrice-reinforced edge at 0.15
+//!   for ever, even towards a note nobody can reach. An edge with an end that
+//!   no longer keeps its links ([`crate::notes::LINK_KEEPING_NOTE_STATUSES`]:
+//!   the note is `obsolete` or `archived` — a `stale` note keeps them) is
+//!   therefore ARCHIVED by the pass ([`FORGOTTEN_ENDPOINT_INACTIVE`]) whatever
+//!   its weight, age, reinforcement count or the degree of its ends — archived,
+//!   never destroyed: the note can come back (`confirm_note`), and a
+//!   reinforcement then revives the edge at the weight it had.
+//! - **A dead-end edge is frozen.** Until the pass archives it (the cap can
+//!   make it wait several passes), its weight does not move: the archive holds
+//!   the weight the edge had when its note stopped being reachable, not what a
+//!   few more passes left of it.
+//! - **A proven edge never becomes dormant.** Between two notes that keep their
+//!   links, an edge reinforced [`DecayPolicy::protected_after`] times is HELD
+//!   AT the protection floor: stopped when it falls, raised when it is under
+//!   it. `legacy` used to put that floor at 7.5 × the caller's threshold (0.75
+//!   with the default of the admin action), so a "decay" pass pushed every
+//!   proven edge UP to 0.75: the floor of `legacy` is now capped at the default
+//!   one ([`DecayPolicy::legacy`]). "Never dormant" holds for the default policy
+//!   and for a `legacy` threshold at or under the floor; with a higher `legacy`
+//!   threshold a proven edge held at the floor is still COUNTED as dormant in
+//!   the report (the only reader of that threshold), and nothing else changes.
+//! - **One archive per direction, never poorer.** Archiving a pair that already
+//!   has a `:FORGOTTEN` edge (archived, recreated by the backfill, archived
+//!   again) merges the two instead of stacking a second one: the highest weight
+//!   and the highest reinforcement count are kept.
 //!
 //! The formula is not new: [`crate::neurons::synaptic_shadow::proportional_decay`]
 //! already applied it to `shadow_weight`, calibrated by `DAYS_TO_DORMANT`. This
@@ -62,6 +91,39 @@ use serde::{Deserialize, Serialize};
 /// 47.5 passes, 11.9 days), so switching models does not change how long a
 /// USED edge survives — only how gently the weak ones fade.
 pub const DAYS_TO_FORGET: f64 = 11.9;
+
+/// `forgotten_reason` of an edge archived because it faded (weak, unproven,
+/// untouched for [`DecayPolicy::forget_after_days`]).
+pub const FORGOTTEN_BY_DECAY: &str = "decay";
+
+/// `forgotten_reason` of an edge archived because one of its ends no longer
+/// keeps its links (the note is `obsolete` or `archived`; see
+/// [`crate::notes::LINK_KEEPING_NOTE_STATUSES`]).
+pub const FORGOTTEN_ENDPOINT_INACTIVE: &str = "endpoint_inactive";
+
+/// The stable code of the refusal of [`archive_inactive_synapses`] when asked
+/// to WRITE without a project. It opens the error message, on both entries.
+pub const ARCHIVE_INACTIVE_REQUIRES_PROJECT: &str = "archive_inactive_requires_project";
+
+/// The refusal itself: writing needs a project. `None` when the call is
+/// allowed (a dry run, or a write scoped to one project).
+pub fn archive_inactive_refusal(project_id: Option<uuid::Uuid>, dry_run: bool) -> Option<String> {
+    (!dry_run && project_id.is_none()).then(|| {
+        format!(
+            "{ARCHIVE_INACTIVE_REQUIRES_PROJECT}: dry_run=false needs a project_id — without \
+             one only the dry run (the instance-wide count) is allowed, so that one call \
+             cannot archive the edges of every project, the dormant ones included"
+        )
+    })
+}
+
+/// Edges one batch of the stock catch-up archives
+/// (`archive_inactive_synapses`): bounded, so the call is safe on a live
+/// instance.
+pub const INACTIVE_ARCHIVE_BATCH: usize = 5_000;
+
+/// Batches one catch-up call runs at most (5 000 × 400 = 2 000 000 edges).
+pub const INACTIVE_ARCHIVE_MAX_BATCHES: usize = 400;
 
 /// How the graph forgets.
 ///
@@ -158,7 +220,8 @@ impl DecayPolicy {
     }
 
     /// [`Self::decayed`], with the protection floor applied: an edge reinforced
-    /// enough never becomes dormant, whatever its age.
+    /// enough never becomes dormant, whatever its age. Both ends are taken to
+    /// keep their links; see [`Self::decayed_in_pass`].
     pub fn decayed_protected(
         &self,
         weight: f64,
@@ -166,8 +229,31 @@ impl DecayPolicy {
         source: &str,
         reinforcements: u32,
     ) -> f64 {
-        let w = self.decayed(weight, elapsed_secs, source);
-        self.protected(w, reinforcements)
+        self.decayed_in_pass(weight, elapsed_secs, source, reinforcements, true)
+    }
+
+    /// The weight one pass writes on an edge: what the Cypher of the store and
+    /// the in-memory store both compute.
+    ///
+    /// - `both_alive` false (an end is a note that no longer keeps its links):
+    ///   the edge is FROZEN. It is waiting to be archived, and the archive must
+    ///   hold the weight it had when the note stopped being reachable — the cap
+    ///   can make it wait several passes.
+    /// - otherwise [`Self::decayed`], then the protection floor
+    ///   ([`Self::protected`]): a proven edge is held AT the floor, raised when
+    ///   it is under it.
+    pub fn decayed_in_pass(
+        &self,
+        weight: f64,
+        elapsed_secs: f64,
+        source: &str,
+        reinforcements: u32,
+        both_alive: bool,
+    ) -> f64 {
+        if !both_alive {
+            return weight;
+        }
+        self.protected(self.decayed(weight, elapsed_secs, source), reinforcements)
     }
 
     /// Raise `weight` to the protection floor when the edge is proven.
@@ -208,7 +294,8 @@ impl DecayPolicy {
     /// `decay_amount` is the amount the old subtractive model removed per
     /// pass at weight 1.0; it becomes the calendar: the same edge forgets after
     /// the same number of days. `prune_threshold` becomes the forget threshold
-    /// (the only cut-off), and the dormancy threshold stays above it.
+    /// (the only cut-off), and the dormancy threshold stays above it. The
+    /// protection floor is the dormancy threshold, capped at the default floor.
     pub fn legacy(decay_amount: f64, prune_threshold: f64) -> Self {
         let mut policy = Self::default();
         let threshold = prune_threshold.clamp(0.001, 0.5);
@@ -221,7 +308,13 @@ impl DecayPolicy {
         policy.half_life_days = Self::half_life_days_for(days, threshold);
         policy.similarity_half_life_days = policy.half_life_days / 2.0;
         policy.dormancy_threshold = (threshold * 7.5).min(1.0);
-        policy.protection_floor = policy.dormancy_threshold;
+        // The floor follows the dormancy threshold but never exceeds the
+        // default one. Uncapped, `legacy(_, 0.1)` — the default of the admin
+        // action — put it at 0.75, and since a proven edge is HELD AT the
+        // floor, a "decay" pass raised every proven edge to 0.75.
+        policy.protection_floor = policy
+            .dormancy_threshold
+            .min(Self::default().protection_floor);
         policy
     }
 
@@ -244,8 +337,12 @@ pub struct PassReport {
     pub dormant: usize,
     /// Of those, the ones protected by their reinforcement count.
     pub protected: usize,
-    /// Edges moved to `:FORGOTTEN` (never destroyed).
+    /// Edges moved to `:FORGOTTEN` (never destroyed), whatever the reason.
     pub archived: usize,
+    /// Of those, the ones archived because an end is no longer a live note
+    /// ([`FORGOTTEN_ENDPOINT_INACTIVE`]).
+    #[serde(default)]
+    pub archived_inactive: usize,
     /// The archive cap was reached: the pass stopped early and the rest is
     /// left for the next one.
     pub capped: bool,
@@ -259,9 +356,57 @@ impl PassReport {
             dormant,
             protected,
             archived: 0,
+            archived_inactive: 0,
             capped: false,
         }
     }
+}
+
+/// The stock catch-up: report the `SYNAPSE` edges that lead nowhere (an end
+/// that no longer keeps its links) and — unless `dry_run` — archive them.
+///
+/// The forgetting pass now archives a capped share of them at each run; this is
+/// the operator's way to see the stock and clear it at once. One function for
+/// the HTTP route and the MCP action, so the two cannot drift. `dry_run` is the
+/// default everywhere: a question must not be answered with a write. Nothing is
+/// destroyed: each edge becomes a `:FORGOTTEN` archive
+/// ([`FORGOTTEN_ENDPOINT_INACTIVE`]) a reinforcement revives.
+///
+/// WRITING NEEDS A PROJECT. Without `project_id` only the dry run is accepted
+/// (the instance-wide count); `dry_run = false` without one is refused
+/// ([`ARCHIVE_INACTIVE_REQUIRES_PROJECT`]) before anything is read or written.
+pub async fn archive_inactive_synapses(
+    graph: &dyn crate::neo4j::traits::GraphStore,
+    project_id: Option<uuid::Uuid>,
+    dry_run: bool,
+) -> anyhow::Result<serde_json::Value> {
+    if let Some(refusal) = archive_inactive_refusal(project_id, dry_run) {
+        anyhow::bail!(refusal);
+    }
+    let (to_archive, protected) = graph.count_inactive_synapses(project_id).await?;
+
+    if dry_run {
+        return Ok(serde_json::json!({
+            "dry_run": true,
+            "project_id": project_id,
+            "to_archive": to_archive,
+            "protected": protected,
+            "archived": 0,
+            "hint": "POST the same body with dry_run=false to archive them as FORGOTTEN (never deleted)",
+        }));
+    }
+
+    let archived = graph.archive_inactive_synapses(project_id).await?;
+    let (remaining, _) = graph.count_inactive_synapses(project_id).await?;
+
+    Ok(serde_json::json!({
+        "dry_run": false,
+        "project_id": project_id,
+        "to_archive": to_archive,
+        "protected": protected,
+        "archived": archived,
+        "remaining": remaining,
+    }))
 }
 
 #[cfg(test)]
@@ -374,6 +519,48 @@ mod tests {
             Some(now() - chrono::Duration::days(365)),
             now()
         ));
+    }
+
+    /// The floor of `legacy` never exceeds the default one: with the default of
+    /// the admin action (`legacy(_, 0.1)`) it used to be 0.75, and a pass
+    /// raised every proven edge to 0.75.
+    #[test]
+    fn the_legacy_floor_never_exceeds_the_default_one() {
+        let default_floor = DecayPolicy::default().protection_floor;
+        for threshold in [0.0, 0.001, 0.01, 0.02, 0.1, 0.5, 9.0] {
+            let p = DecayPolicy::legacy(0.01, threshold);
+            assert!(
+                p.protection_floor <= default_floor,
+                "threshold {threshold}: floor {}",
+                p.protection_floor
+            );
+            assert!(p.protection_floor <= p.dormancy_threshold);
+        }
+        let legacy = DecayPolicy::legacy(0.01, 0.1);
+        for elapsed in [0.0, 3600.0, 30.0 * 86_400.0] {
+            let w = legacy.decayed_in_pass(0.3, elapsed, "coactivation", 3, true);
+            assert!(w <= 0.3, "elapsed {elapsed}: 0.3 became {w}");
+        }
+        // Under the floor, a proven edge is raised TO the floor, no higher.
+        let w = legacy.decayed_in_pass(0.05, 3600.0, "coactivation", 3, true);
+        assert!((w - default_floor).abs() < 1e-9, "w={w}");
+    }
+
+    /// An edge with a dead end is frozen: whatever the elapsed time, the
+    /// source or the reinforcement count, its weight does not move.
+    #[test]
+    fn an_edge_with_a_dead_end_is_frozen() {
+        let p = DecayPolicy::default();
+        let ancient = 10_000.0 * 86_400.0;
+        for (w, rc) in [
+            (0.9, 0),
+            (0.9, p.protected_after),
+            (0.05, p.protected_after),
+        ] {
+            for source in ["coactivation", "cosine"] {
+                assert_eq!(p.decayed_in_pass(w, ancient, source, rc, false), w);
+            }
+        }
     }
 
     /// An edge created recently is never archived, even if nothing reinforced
@@ -557,6 +744,427 @@ mod pass {
             (w - policy.protection_floor).abs() < 1e-9,
             "a proven edge sits on the floor, not under it: {w}"
         );
+    }
+
+    /// The admin action's default policy (`legacy(_, 0.1)`) had its floor at
+    /// 0.75: a "decay" pass pushed a thrice-reinforced edge at 0.3 UP to 0.75.
+    /// It decays or stays, never rises; and a proven edge under the floor is
+    /// raised to the default floor (0.15) at most.
+    #[tokio::test]
+    async fn a_legacy_pass_never_raises_a_proven_edge() {
+        let policy = DecayPolicy::legacy(0.01, 0.1);
+        let default_floor = DecayPolicy::default().protection_floor;
+
+        let store = Arc::new(MockGraphStore::new());
+        let (a, b) = pair(&store, 0.3).await;
+        age(&store, a, b, 1, 3).await;
+        store.decay_synapses(&policy).await.unwrap();
+        let w = weight(&store, a, b).await;
+        assert!(w <= 0.3, "a decay pass raised 0.3 to {w}");
+        assert!(
+            w >= default_floor,
+            "a proven edge fell under the floor: {w}"
+        );
+
+        let store = Arc::new(MockGraphStore::new());
+        let (a, b) = pair(&store, 0.05).await;
+        age(&store, a, b, 1, 3).await;
+        store.decay_synapses(&policy).await.unwrap();
+        let w = weight(&store, a, b).await;
+        assert!(
+            (w - default_floor).abs() < 1e-9,
+            "a proven edge under the floor is raised to 0.15, no higher: {w}"
+        );
+    }
+
+    /// Five active notes of one project; A↔B reinforced three times (so
+    /// protected); a few edges between the others.
+    async fn five_notes(store: &MockGraphStore) -> (Uuid, [Uuid; 5]) {
+        let project = Uuid::new_v4();
+        let mut ids = [Uuid::nil(); 5];
+        for (i, id) in ids.iter_mut().enumerate() {
+            let n = Note::new(
+                Some(project),
+                NoteType::Gotcha,
+                format!("n{i}"),
+                "test".into(),
+            );
+            *id = n.id;
+            store.create_note(&n).await.unwrap();
+        }
+        let [a, b, c, d, e] = ids;
+        for _ in 0..3 {
+            store.reinforce_synapses(&[a, b], 0.05).await.unwrap();
+        }
+        store
+            .create_synapses(a, &[(c, 0.8), (d, 0.8), (e, 0.8)])
+            .await
+            .unwrap();
+        store.create_synapses(c, &[(d, 0.8)]).await.unwrap();
+        // The in-memory store is born one interval old: no elapsed time here,
+        // so that only the rule under test moves a weight.
+        *store.synapses_decayed_at.write().await = None;
+        (project, ids)
+    }
+
+    async fn set_status(store: &MockGraphStore, id: Uuid, status: crate::notes::NoteStatus) {
+        store
+            .update_note(id, None, None, Some(status), None, None)
+            .await
+            .unwrap()
+            .expect("the note exists");
+    }
+
+    fn key(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+        if a < b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// The measured defect (16/12/2026: 29 % of 552 410 edges pointed at an
+    /// archived or obsolete note): no status change touched an edge, and three
+    /// reinforcements kept it at the floor for ever. An edge that leads nowhere
+    /// is archived by the pass — whatever its weight, age, reinforcements or
+    /// the degree of its ends — and never destroyed.
+    #[tokio::test]
+    async fn a_protected_edge_to_an_archived_note_is_archived_not_kept() {
+        let store = Arc::new(MockGraphStore::new());
+        let (_project, [a, b, c, d, e]) = five_notes(&store).await;
+        let before = weight(&store, a, b).await;
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+        let policy = DecayPolicy::default();
+
+        let report = store.decay_synapses(&policy).await.unwrap();
+
+        // No SYNAPSE A↔B any more, in either direction.
+        assert!(
+            store
+                .get_synapses(a)
+                .await
+                .unwrap()
+                .iter()
+                .all(|(id, _)| *id != b),
+            "A still reaches the archived note"
+        );
+        assert!(
+            store.get_synapses(b).await.unwrap().is_empty(),
+            "the archived note still has synapses"
+        );
+        assert_eq!(report.archived_inactive, 1, "{report:?}");
+        assert_eq!(report.archived, 1, "{report:?}");
+
+        // One archive for the pair, with its reason, weight and counter.
+        {
+            let forgotten = store.forgotten_synapses.read().await;
+            assert_eq!(forgotten.len(), 1, "one archive, not two");
+            assert_eq!(forgotten.get(&key(a, b)), Some(&before));
+            let meta = store.forgotten_meta.read().await;
+            let m = meta.get(&key(a, b)).expect("the archive says why");
+            assert_eq!(m.reason, FORGOTTEN_ENDPOINT_INACTIVE);
+            assert_eq!(m.reinforcements, 3, "the evidence is kept, not erased");
+        }
+
+        // The edges between live notes are untouched.
+        for (x, y) in [(a, c), (a, d), (a, e), (c, d)] {
+            assert_eq!(weight(&store, x, y).await, 0.8);
+            assert_eq!(weight(&store, y, x).await, 0.8);
+        }
+
+        // Idempotent: an archived edge is no longer a SYNAPSE.
+        let second = store.decay_synapses(&policy).await.unwrap();
+        assert_eq!((second.archived, second.archived_inactive), (0, 0));
+    }
+
+    /// Archived, not lost: the note comes back, a reinforcement finds the pair
+    /// and revives it AT THE WEIGHT IT HAD.
+    #[tokio::test]
+    async fn an_edge_archived_for_a_dead_end_revives_when_the_note_comes_back() {
+        let store = Arc::new(MockGraphStore::new());
+        let (_project, [a, b, ..]) = five_notes(&store).await;
+        let before = weight(&store, a, b).await;
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+        store.decay_synapses(&DecayPolicy::default()).await.unwrap();
+        assert!(store.get_synapses(b).await.unwrap().is_empty());
+
+        set_status(&store, b, crate::notes::NoteStatus::Active).await;
+        store.reinforce_synapses(&[a, b], 0.0).await.unwrap();
+
+        assert_eq!(weight(&store, a, b).await, before);
+        assert_eq!(weight(&store, b, a).await, before);
+        assert!(store.forgotten_synapses.read().await.is_empty());
+        // ...and the pass leaves it alone now that both ends are live.
+        let report = store.decay_synapses(&DecayPolicy::default()).await.unwrap();
+        assert_eq!(report.archived, 0);
+    }
+
+    /// Archived (0.9-ish, three reinforcements), recreated by the backfill —
+    /// which does not look at the archive — as a fresh, weaker, never
+    /// reinforced edge, then archived again: the pair has ONE archive, and it
+    /// keeps the RICHER weight and counter. An archive never gets poorer.
+    #[tokio::test]
+    async fn a_pair_archived_twice_has_one_archive() {
+        let store = Arc::new(MockGraphStore::new());
+        let (_project, [a, b, ..]) = five_notes(&store).await;
+        let policy = DecayPolicy::default();
+        let rich = weight(&store, a, b).await;
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+        store.decay_synapses(&policy).await.unwrap();
+        assert_eq!(
+            store.forgotten_synapses.read().await.get(&key(a, b)),
+            Some(&rich)
+        );
+
+        // The note comes back; the backfill recreates a poorer edge and the
+        // store forgets the pair was ever reinforced.
+        set_status(&store, b, crate::notes::NoteStatus::Active).await;
+        let poor = 0.3;
+        assert!(poor < rich, "the case under test: {poor} < {rich}");
+        store.create_synapses(a, &[(b, poor)]).await.unwrap();
+        store
+            .synapse_meta
+            .write()
+            .await
+            .get_mut(&key(a, b))
+            .expect("the pair has a meta")
+            .reinforcements = 0;
+        assert_eq!(
+            store.forgotten_synapses.read().await.len(),
+            1,
+            "the backfill left the first archive in place"
+        );
+        set_status(&store, b, crate::notes::NoteStatus::Obsolete).await;
+        let report = store.decay_synapses(&policy).await.unwrap();
+
+        assert_eq!(report.archived_inactive, 1);
+        assert!(store.get_synapses(b).await.unwrap().is_empty());
+        let forgotten = store.forgotten_synapses.read().await;
+        assert_eq!(forgotten.len(), 1, "merged, not doubled");
+        assert_eq!(
+            forgotten.get(&key(a, b)),
+            Some(&rich),
+            "the archive keeps the highest weight, not the latest"
+        );
+        let meta = store.forgotten_meta.read().await;
+        assert_eq!(meta.len(), 1);
+        assert_eq!(
+            meta[&key(a, b)].reinforcements,
+            3,
+            "the archive keeps the highest counter, not the latest"
+        );
+        assert_eq!(meta[&key(a, b)].reason, FORGOTTEN_ENDPOINT_INACTIVE);
+    }
+
+    /// ...and the merge goes both ways: a RICHER edge archived over a poorer
+    /// archive wins.
+    #[tokio::test]
+    async fn a_richer_edge_enriches_the_archive_of_its_pair() {
+        let store = Arc::new(MockGraphStore::new());
+        let (_project, [a, b, ..]) = five_notes(&store).await;
+        store
+            .forgotten_synapses
+            .write()
+            .await
+            .insert(key(a, b), 0.01);
+        let rich = weight(&store, a, b).await;
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+
+        store.decay_synapses(&DecayPolicy::default()).await.unwrap();
+
+        assert_eq!(
+            store.forgotten_synapses.read().await.get(&key(a, b)),
+            Some(&rich)
+        );
+        assert_eq!(
+            store.forgotten_meta.read().await[&key(a, b)].reinforcements,
+            3
+        );
+    }
+
+    /// A dead-end edge the cap left for the next pass keeps EXACTLY its weight
+    /// while it waits — a year goes by between the two passes — and is then
+    /// archived with that weight: the archive holds what the edge was worth
+    /// when its note stopped being reachable.
+    #[tokio::test]
+    async fn a_dead_end_edge_left_by_the_cap_is_frozen_until_it_is_archived() {
+        let store = Arc::new(MockGraphStore::new());
+        let (_project, [a, b, c, d, e]) = five_notes(&store).await;
+        // Two dead ends, A↔B (protected) and A↔E (never reinforced), and a cap
+        // of ONE edge per pass (5 pairs walked in both directions, 5 %).
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+        set_status(&store, e, crate::notes::NoteStatus::Obsolete).await;
+        let before = [(a, b, weight(&store, a, b).await), (a, e, 0.8)];
+        let policy = DecayPolicy::default();
+        let a_year_ago = || Some(Utc::now() - chrono::Duration::days(365));
+
+        *store.synapses_decayed_at.write().await = a_year_ago();
+        let first = store.decay_synapses(&policy).await.unwrap();
+        assert_eq!(
+            (first.archived_inactive, first.capped),
+            (1, true),
+            "the cap leaves one dead end for the next pass: {first:?}"
+        );
+
+        // The one that waits did not move, in either direction...
+        let mut left = Vec::new();
+        for (x, y, w) in before {
+            let still = store
+                .get_synapses(x)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == y);
+            if still {
+                assert_eq!(weight(&store, x, y).await, w, "frozen while it waits");
+                assert_eq!(weight(&store, y, x).await, w, "frozen while it waits");
+                left.push((x, y, w));
+            } else {
+                assert_eq!(
+                    store.forgotten_synapses.read().await.get(&key(x, y)),
+                    Some(&w),
+                    "archived at the weight it had"
+                );
+            }
+        }
+        assert_eq!(left.len(), 1);
+        // ...while a live edge did decay over that year (the pass is not idle).
+        assert!(weight(&store, c, d).await < 0.8, "a live edge decays");
+
+        // Another year, another pass: archived AT THAT WEIGHT.
+        *store.synapses_decayed_at.write().await = a_year_ago();
+        let second = store.decay_synapses(&policy).await.unwrap();
+        assert!(second.archived_inactive >= 1, "{second:?}");
+        let (x, y, w) = left[0];
+        assert_eq!(
+            store.forgotten_synapses.read().await.get(&key(x, y)),
+            Some(&w),
+            "the archive holds the weight the edge had when its note went away"
+        );
+    }
+
+    /// `stale` is set by the freshness score on a note nobody confirmed for a
+    /// while: it keeps its edges. Only an invalidated note (`obsolete`,
+    /// `archived`) loses them.
+    #[tokio::test]
+    async fn a_stale_note_keeps_its_edges_and_an_obsolete_one_loses_them() {
+        let store = Arc::new(MockGraphStore::new());
+        let (project, [a, b, c, _d, e]) = five_notes(&store).await;
+        set_status(&store, b, crate::notes::NoteStatus::Stale).await;
+        set_status(&store, c, crate::notes::NoteStatus::NeedsReview).await;
+        let w_ab = weight(&store, a, b).await;
+
+        let report = store.decay_synapses(&DecayPolicy::default()).await.unwrap();
+
+        assert_eq!(report.archived_inactive, 0, "{report:?}");
+        assert_eq!(
+            weight(&store, a, b).await,
+            w_ab,
+            "the stale note is reached"
+        );
+        assert_eq!(weight(&store, b, a).await, w_ab);
+        assert_eq!(weight(&store, a, c).await, 0.8);
+        assert!(store.forgotten_synapses.read().await.is_empty());
+        assert_eq!(
+            store.count_inactive_synapses(Some(project)).await.unwrap(),
+            (0, 0),
+            "the catch-up counts nothing either"
+        );
+
+        set_status(&store, e, crate::notes::NoteStatus::Obsolete).await;
+        let report = store.decay_synapses(&DecayPolicy::default()).await.unwrap();
+
+        assert_eq!(report.archived_inactive, 1, "{report:?}");
+        assert!(store.get_synapses(e).await.unwrap().is_empty());
+        assert!(
+            (weight(&store, a, b).await - w_ab).abs() < 1e-6,
+            "the stale note's edge is still there"
+        );
+    }
+
+    /// Writing needs a project: `dry_run = false` without `project_id` is
+    /// refused by name, and NOTHING is written — on a store full of dead ends.
+    #[tokio::test]
+    async fn the_catch_up_refuses_to_write_without_a_project() {
+        let store = Arc::new(MockGraphStore::new());
+        let (_project, [a, b, ..]) = five_notes(&store).await;
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+        let w_ab = weight(&store, a, b).await;
+
+        let refused = archive_inactive_synapses(store.as_ref(), None, false)
+            .await
+            .expect_err("a write without a project is refused");
+        assert!(
+            refused
+                .to_string()
+                .starts_with(ARCHIVE_INACTIVE_REQUIRES_PROJECT),
+            "{refused}"
+        );
+        assert_eq!(weight(&store, a, b).await, w_ab, "nothing was written");
+        assert!(store.forgotten_synapses.read().await.is_empty());
+
+        // The instance-wide DRY RUN stays allowed: it is the useful count.
+        let dry = archive_inactive_synapses(store.as_ref(), None, true)
+            .await
+            .unwrap();
+        assert_eq!(dry["to_archive"], 2, "{dry}");
+        assert_eq!(dry["archived"], 0);
+        assert!(store.forgotten_synapses.read().await.is_empty());
+
+        assert_eq!(archive_inactive_refusal(None, true), None);
+        assert_eq!(archive_inactive_refusal(Some(Uuid::new_v4()), false), None);
+        assert!(archive_inactive_refusal(None, false).is_some());
+    }
+
+    /// The stock catch-up: the dry run counts and writes nothing; the real run
+    /// archives everything; a second run finds nothing.
+    #[tokio::test]
+    async fn the_catch_up_counts_first_then_archives_then_finds_nothing() {
+        let store = Arc::new(MockGraphStore::new());
+        let (project, [a, b, c, d, _e]) = five_notes(&store).await;
+        // Two dead ends: B (A↔B, protected) and D (A↔D, C↔D, unproven).
+        set_status(&store, b, crate::notes::NoteStatus::Archived).await;
+        set_status(&store, d, crate::notes::NoteStatus::Obsolete).await;
+        let w_ab = weight(&store, a, b).await;
+
+        let dry = archive_inactive_synapses(store.as_ref(), Some(project), true)
+            .await
+            .unwrap();
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["to_archive"], 6, "three pairs, both directions: {dry}");
+        assert_eq!(dry["protected"], 2, "A↔B, both directions: {dry}");
+        assert_eq!(dry["archived"], 0);
+        assert_eq!(weight(&store, a, b).await, w_ab, "a dry run writes nothing");
+        assert!(store.forgotten_synapses.read().await.is_empty());
+
+        // Another project sees nothing of it.
+        let elsewhere = archive_inactive_synapses(store.as_ref(), Some(Uuid::new_v4()), true)
+            .await
+            .unwrap();
+        assert_eq!(elsewhere["to_archive"], 0);
+
+        let real = archive_inactive_synapses(store.as_ref(), Some(project), false)
+            .await
+            .unwrap();
+        assert_eq!(real["archived"], 6, "{real}");
+        assert_eq!(real["remaining"], 0, "{real}");
+        assert!(store.get_synapses(b).await.unwrap().is_empty());
+        assert!(store.get_synapses(d).await.unwrap().is_empty());
+        assert_eq!(weight(&store, a, c).await, 0.8, "live edges untouched");
+        {
+            let meta = store.forgotten_meta.read().await;
+            assert_eq!(meta.len(), 3);
+            assert!(meta
+                .values()
+                .all(|m| m.reason == FORGOTTEN_ENDPOINT_INACTIVE));
+            assert_eq!(meta[&key(a, b)].reinforcements, 3);
+        }
+
+        let again = archive_inactive_synapses(store.as_ref(), Some(project), false)
+            .await
+            .unwrap();
+        assert_eq!(again["to_archive"], 0);
+        assert_eq!(again["archived"], 0);
     }
 
     /// Forgetting is a sleep, not a loss: reinforcing an archived pair brings it

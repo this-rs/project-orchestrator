@@ -822,6 +822,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("admin", "heal_scars", "heal_scars"),
     ("admin", "consolidate_memory", "consolidate_memory"),
     ("admin", "purge_auto_observed", "purge_auto_observed"),
+    ("admin", "archive_inactive_synapses", "archive_inactive_synapses"),
     ("admin", "audit_gaps", "audit_gaps"),
     ("admin", "persist_health_report", "persist_health_report"),
     ("admin", "detect_stagnation", "detect_stagnation"),
@@ -3824,6 +3825,34 @@ impl ToolHandler {
             "consolidate_memory" => {
                 let result = http
                     .post("/api/notes/consolidate-memory", &json!({}))
+                    .await?;
+                Ok(Some(result))
+            }
+
+            "archive_inactive_synapses" => {
+                // `dry_run` defaults to true: asking the question must not be
+                // answered with a write.
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                // Writing needs a project: refused HERE, by name, before any
+                // request leaves (the route refuses it too, with a 400).
+                let has_project = args.get("project_id").is_some_and(|v| !v.is_null());
+                if !dry_run && !has_project {
+                    anyhow::bail!(crate::neurons::forgetting::archive_inactive_refusal(
+                        None, false
+                    )
+                    .unwrap_or_default());
+                }
+                let result = http
+                    .post(
+                        "/api/notes/neurons/archive-inactive",
+                        &json!({
+                            "project_id": args.get("project_id").cloned(),
+                            "dry_run": dry_run,
+                        }),
+                    )
                     .await?;
                 Ok(Some(result))
             }
@@ -10196,6 +10225,53 @@ mod tests {
             .unwrap();
         assert_eq!(result["method"], "POST");
         assert_eq!(result["path"], "/api/notes/update-staleness");
+    }
+
+    /// The catch-up of the dead-end synapses: a dry run by default; a WRITE needs a project and
+    /// is refused by name, before any request leaves, without one.
+    #[tokio::test]
+    async fn test_http_archive_inactive_synapses_writes_only_with_a_project() {
+        let (handler, _) = make_http_handler().await;
+        for args in [
+            json!({}),
+            json!({"dry_run": null}),
+            json!({"project_id": UUID1}),
+        ] {
+            let result = handler
+                .handle("archive_inactive_synapses", Some(args.clone()))
+                .await
+                .unwrap();
+            assert_eq!(result["path"], "/api/notes/neurons/archive-inactive");
+            assert_eq!(result["body"]["dry_run"], true, "{args}: {result}");
+        }
+
+        for args in [
+            json!({"dry_run": false}),
+            json!({"dry_run": false, "project_id": null}),
+            // The tool layer reads the string as the boolean: refused too.
+            json!({"dry_run": "false"}),
+        ] {
+            let refused = handler
+                .handle("archive_inactive_synapses", Some(args.clone()))
+                .await
+                .expect_err("a write without a project is refused");
+            assert!(
+                refused
+                    .to_string()
+                    .contains(crate::neurons::forgetting::ARCHIVE_INACTIVE_REQUIRES_PROJECT),
+                "{args}: {refused}"
+            );
+        }
+
+        let result = handler
+            .handle(
+                "archive_inactive_synapses",
+                Some(json!({"dry_run": false, "project_id": UUID1})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["body"]["dry_run"], false);
+        assert_eq!(result["body"]["project_id"], UUID1);
     }
 
     #[tokio::test]
