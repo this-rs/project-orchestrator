@@ -282,7 +282,7 @@ pub(super) struct IndexPlans {
 /// The projects a quarantined plan still belongs to: its raw `project_id` and
 /// its `HAS_PLAN` edges (the same membership a decoded plan has,
 /// [`Entree::appartient_a`]).
-fn projets_du_plan_quarantaine(
+pub(super) fn projets_sur_disque(
     db: &ObrainDB,
     projets: &IndexProjets,
     noeud: NodeId,
@@ -299,6 +299,26 @@ fn projets_du_plan_quarantaine(
         appartenances.insert(pid);
     }
     appartenances
+}
+
+/// The projects of this set that exist, with their node. `Err` when one of them is on disk and
+/// could not be read: what is to be left to it would be lost.
+pub(super) fn projets_existants(
+    db: &ObrainDB,
+    projets: &IndexProjets,
+    ids: &BTreeSet<Uuid>,
+) -> Result<Vec<(Uuid, NodeId)>> {
+    let mut existants = Vec::new();
+    for id in ids {
+        match projets.noeud_de(*id) {
+            Some(noeud) => existants.push((*id, noeud)),
+            None if constraint::projet_en_quarantaine(db, *id) => {
+                bail!("le projet {id} est illisible à l'ouverture (quarantaine)")
+            }
+            None => {}
+        }
+    }
+    Ok(existants)
 }
 
 impl IndexPlans {
@@ -399,7 +419,7 @@ impl IndexPlans {
         // `HAS_PLAN` edge): record it under each project, so `vue_pm` refuses by
         // name instead of silently dropping a plan Neo4j would serve.
         for (noeud, raison) in en_quarantaine {
-            for p in projets_du_plan_quarantaine(db, projets, noeud) {
+            for p in projets_sur_disque(db, projets, noeud) {
                 index
                     .quarantaine_par_projet
                     .entry(p)

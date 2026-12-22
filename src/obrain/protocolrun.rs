@@ -1,20 +1,16 @@
 //! `ProtocolRunStore` on obrain: runs of a protocol and their runtime states
 //! (lot O-PROTOCOL). The protocols themselves are in `protocol.rs`.
 //!
-//! PORTED here, with the Neo4j semantics of `src/neo4j/protocol.rs` (16 of the 18
+//! PORTED here, with the Neo4j semantics of `src/neo4j/protocol.rs` (the 18
 //! methods): `create_protocol_run` (with the one-running-root-run guard),
 //! `get_protocol_run`, `update_protocol_run` (compare-and-swap on `version`),
 //! `list_protocol_runs`, `list_all_protocol_runs`, `list_child_runs`,
 //! `count_child_runs`, `get_run_tree`, `delete_protocol_run`,
 //! `find_active_run_for_project`, `list_completed_runs_for_project`, the
-//! three runtime-state methods, and the persisted reasoning trees
+//! three runtime-state methods, what a run produced (`create_produced_during`,
+//! `get_run_outcomes`), and the persisted reasoning trees
 //! (`persist_reasoning_tree`, `get_run_reasoning_tree_id`, written in
 //! `epistemique.rs`).
-//!
-//! REFUSED by name (`NonPorte`, see [`REFUSEES`]), never answered empty:
-//! - `create_produced_during`, `get_run_outcomes`: they link and read Notes AND
-//!   Decisions to a run (`PRODUCED_DURING`); the decision domain is not ported, so
-//!   half of what they name does not exist here.
 //!
 //! # Layout
 //!
@@ -22,7 +18,10 @@
 //! the properties Neo4j writes. The links are PROPERTIES, as in `plan.rs`:
 //! `protocol_id` (Neo4j: `INSTANCE_OF`), `parent_run_id` (`CHILD_OF`), `plan_id`
 //! and `task_id` (`LINKED_TO_PLAN`, `LINKED_TO_TASK`), `run_id` and `generated_by`
-//! on a runtime state (`HAS_RUNTIME_STATE`, `GENERATED_BY`).
+//! on a runtime state (`HAS_RUNTIME_STATE`, `GENERATED_BY`). One link is an edge,
+//! as in Neo4j: `(:Note|:Decision)-[:PRODUCED_DURING {produced_at}]->(:ProtocolRun)`.
+//! It goes with either end; `get_run_outcomes` walks it on the base, between two
+//! writes.
 //!
 //! # Divergences
 //!
@@ -44,6 +43,10 @@
 //!   is lost when the parent is deleted: the two agree, except for a child created
 //!   before its parent, which Neo4j never attaches.
 //! - Dates are compared parsed, not as RFC 3339 strings.
+//! - `get_run_outcomes` refuses when the run produced a note or a decision that
+//!   opening quarantined (Neo4j serves it). An edge without its `produced_at` (cut
+//!   between the two writes) is dated by what it links: the creation of the note, the
+//!   date of the decision (Neo4j: the time of the read).
 //! - The runs are scanned in memory (no index by protocol or by parent): a run is
 //!   a few hundred bytes and `list_*` pages in the process, not in the engine.
 //!
@@ -51,8 +54,10 @@
 //!
 //! Creation follows the draft-marker protocol of `project.rs`. The root-run
 //! guard is checked under the writer lock, so of eight concurrent root creations
-//! exactly one wins (Neo4j's `WHERE NOT EXISTS` reads before it locks). A deletion
-//! removes the runtime states first and the run last.
+//! exactly one wins (Neo4j's `WHERE NOT EXISTS` reads before it locks). The deletion
+//! of a run puts the marker `_suppression` on it, then removes its runtime states, its
+//! edges (what it produced) and the node: cut after the marker, opening finishes it
+//! (`RapportOuverture::suppressions_achevees`).
 //!
 //! A multi-property update is not atomic in the engine: `update_protocol_run`
 //! writes each of its seven properties as its own engine write. It is made so
@@ -90,7 +95,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use obrain_common::types::{NodeId, Value};
+use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
@@ -99,30 +105,78 @@ use super::protocol::{
     facultative, json_attendu, non_signe, relire, requise, supprimer, supprimer_detache,
     texte_attendu, uuid_facultatif, uuid_requis, Fiche, Lecteur,
 };
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::protocol::ProducedArtefact;
 use crate::neo4j::traits::ProtocolRunStore;
 use crate::protocol::{ProtocolRun, RunStatus, RuntimeState, StateVisit};
 
 const RUN: &str = "ProtocolRun";
 const ETAT_RUNTIME: &str = "RuntimeState";
+/// The marker of a deletion under way.
+const SUPPRESSION: &str = task::SUPPRESSION;
 /// The depth of `get_run_tree` below its root (`CHILD_OF*1..5`).
 const PROFONDEUR_ARBRE: usize = 5;
 
-/// The methods of `ProtocolRunStore` refused on every call, as
-/// `ProtocolRunStore::<method>`: they read or link what other domains own.
-pub const REFUSEES: &[&str] = &[
-    "ProtocolRunStore::create_produced_during",
-    "ProtocolRunStore::get_run_outcomes",
-];
+/// The methods of `ProtocolRunStore` refused on every call: none.
+pub const REFUSEES: &[&str] = &[];
 
-/// Refuses a method that obrain does not port, by name.
-fn refus<T>(methode: &'static str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)))
-}
+/// What a note or a decision has to the run it was produced in.
+const PRODUIT_PENDANT: &str = "PRODUCED_DURING";
+/// How much of an artefact `get_run_outcomes` quotes, in bytes.
+const EXTRAIT: usize = 200;
 
 fn texte(s: impl Into<String>) -> Value {
     Value::from(s.into())
+}
+
+/// Finishes the deletions of runs that were cut: each marked run goes with its runtime states
+/// and its edges. How many there were.
+fn achever_les_suppressions(db: &ObrainDB) -> usize {
+    let store = db.store();
+    let texte_de = |noeud: NodeId, cle: &str| {
+        let n = db.get_node(noeud)?;
+        Some(n.get_property(cle)?.as_str()?.to_string())
+    };
+    let marque = |n: &NodeId| {
+        let n = db.get_node(*n);
+        n.is_some_and(|n| n.get_property(SUPPRESSION).is_some())
+    };
+    let marques: Vec<NodeId> = store
+        .nodes_by_label(RUN)
+        .into_iter()
+        .filter(marque)
+        .collect();
+    for noeud in &marques {
+        if let Some(id) = texte_de(*noeud, "id") {
+            for etat in store.nodes_by_label(ETAT_RUNTIME) {
+                if texte_de(etat, "run_id").as_ref() == Some(&id) {
+                    task::supprimer_a_l_ouverture(db, etat);
+                }
+            }
+        }
+        task::supprimer_a_l_ouverture(db, *noeud);
+    }
+    marques.len()
+}
+
+/// The `PRODUCED_DURING` edges of a node in this direction: the node at the other end, the
+/// edge, its date when it has one that reads.
+fn produits(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+) -> Vec<(NodeId, EdgeId, Option<DateTime<Utc>>)> {
+    let mut v = Vec::new();
+    for (autre, arete) in db.store().edges_from(noeud, sens) {
+        let Some(e) = db.get_edge(arete) else {
+            continue;
+        };
+        if &*e.edge_type == PRODUIT_PENDANT {
+            let date = |v: &Value| super::date_valeur(v, "produced_at").ok().flatten();
+            v.push((autre, arete, e.get_property("produced_at").and_then(date)));
+        }
+    }
+    v
 }
 
 fn proprietes_run(r: &ProtocolRun) -> Result<Vec<(&'static str, Value)>> {
@@ -372,6 +426,7 @@ impl IndexRuns {
         rapport: &mut RapportOuverture,
     ) -> Self {
         let mut index = Self::default();
+        rapport.suppressions_achevees += achever_les_suppressions(db);
         rapport.mises_a_jour_achevees += achever_les_mises_a_jour(db);
         for f in charger(db, RUN, rapport, &lire_run) {
             if !protocoles.protocoles.contains_key(&f.valeur.protocol_id) {
@@ -453,6 +508,19 @@ impl IndexRuns {
     /// The node of a run this backend serves.
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
         self.runs.get(&id).map(|f| f.noeud)
+    }
+
+    /// The node of a run, for a link: `None` when there is none, `Err` when the node of this id
+    /// was quarantined at open.
+    fn bout(&self, id: Uuid) -> Result<Option<NodeId>> {
+        let noeud = self.noeud_de(id);
+        if noeud.is_none() && self.quarantaine.contains_key(&Some(id)) {
+            bail!(
+                "le run {id} est en quarantaine (nœud illisible à l'ouverture) : le backend obrain \
+                 ne répond pas pour lui"
+            );
+        }
+        Ok(noeud)
     }
 
     /// A run node not served may be a running root run of this protocol.
@@ -813,21 +881,23 @@ impl ProtocolRunStore for ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let (noeud, etats, hors_index) = {
+                let (noeuds, etats, hors_index) = {
                     let etat = w.index()?;
                     let noeud = etat.runs.runs.get(&run_id).map(|f| f.noeud);
                     // The nodes of this id the index does not serve (quarantined at open,
-                    // a duplicate): Neo4j's `DETACH DELETE` reaches every node of the id.
+                    // a duplicate): Neo4j's `DETACH DELETE` reaches every node of the id. The
+                    // served one is the last: until its marker, the run is there.
                     let mut hors_index: Vec<NodeId> = etat
                         .runs
                         .quarantaine
                         .get(&Some(run_id))
                         .map(|v| v.iter().map(|q| q.noeud).collect())
                         .unwrap_or_default();
-                    if noeud.is_none() && hors_index.is_empty() {
+                    let noeuds: Vec<NodeId> = hors_index.iter().copied().chain(noeud).collect();
+                    if noeuds.is_empty() {
                         return Ok(false);
                     }
-                    hors_index.extend(etat.runs.etats_hors_index_des(&HashSet::from([run_id])));
+                    let etats_illisibles = etat.runs.etats_hors_index_des(&HashSet::from([run_id]));
                     let etats: Vec<(Uuid, NodeId)> = etat
                         .runs
                         .etats
@@ -835,18 +905,21 @@ impl ProtocolRunStore for ObrainGraphStore {
                         .filter(|(_, e)| e.valeur.run_id == run_id)
                         .map(|(id, e)| (*id, e.noeud))
                         .collect();
-                    (noeud, etats, hors_index)
+                    hors_index.extend(etats_illisibles);
+                    (noeuds, etats, hors_index)
                 };
-                // The runtime states first, the run last (module doc).
-                for (_, n) in &etats {
-                    supprimer_detache(w, *n)?;
-                }
-                for n in &hors_index {
-                    supprimer_detache(w, *n)?;
-                }
-                if let Some(n) = noeud {
-                    supprimer_detache(w, n)?;
-                }
+                task::ecritures(w, |w| {
+                    for n in &noeuds {
+                        w.etape()?;
+                        w.poser(*n, SUPPRESSION, Value::from(true));
+                    }
+                    // The runtime states first, the run last (module doc).
+                    let siens = etats.iter().map(|(_, n)| n).chain(&hors_index);
+                    for n in siens.filter(|n| !noeuds.contains(n)).chain(&noeuds) {
+                        supprimer_detache(w, *n)?;
+                    }
+                    Ok(())
+                })?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 etat.runs.retirer(
@@ -867,11 +940,110 @@ impl ProtocolRunStore for ObrainGraphStore {
         entity_id: Uuid,
         run_id: Uuid,
     ) -> Result<bool> {
-        refus("ProtocolRunStore::create_produced_during")
+        let note = match entity_type {
+            "note" | "Note" => true,
+            "decision" | "Decision" => false,
+            other => bail!("PRODUCED_DURING only supports Note and Decision, got: {other}"),
+        };
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let (entite, run) = {
+                    let etat = w.index()?;
+                    let (entite, reservee) = if note {
+                        (
+                            etat.notes.noeud_de(entity_id),
+                            etat.notes.est_reservee(entity_id),
+                        )
+                    } else {
+                        (
+                            etat.decisions.noeud_de(entity_id),
+                            etat.decisions.est_reservee(entity_id),
+                        )
+                    };
+                    if reservee {
+                        bail!(
+                            "l'entité {entity_id} est en quarantaine (nœud illisible ou en double \
+                             à l'ouverture) : elle n'est rattachée à rien"
+                        );
+                    }
+                    let (Some(entite), Some(run)) = (entite, etat.runs.bout(run_id)?) else {
+                        return Ok(false);
+                    };
+                    (entite, run)
+                };
+                // MERGE … ON CREATE: an edge that has its date is left alone.
+                let deja = produits(w.db, entite, Direction::Outgoing)
+                    .into_iter()
+                    .find(|(cible, _, _)| *cible == run);
+                if matches!(deja, Some((_, _, Some(_)))) {
+                    return Ok(true);
+                }
+                task::ecritures(w, |w| {
+                    let arete = match deja {
+                        Some((_, arete, _)) => arete,
+                        None => {
+                            w.etape()?;
+                            w.db.create_edge(entite, run, PRODUIT_PENDANT)
+                        }
+                    };
+                    w.etape()?;
+                    w.poser_arete(arete, "produced_at", texte(Utc::now().to_rfc3339()));
+                    Ok(())
+                })?;
+                w.rendre_durable()?;
+                Ok(true)
+            },
+        )
+        .await
     }
 
     async fn get_run_outcomes(&self, run_id: Uuid) -> Result<Vec<ProducedArtefact>> {
-        refus("ProtocolRunStore::get_run_outcomes")
+        self.lire_instantane(move |db, etat| {
+            let Some(run) = etat.runs.bout(run_id)? else {
+                return Ok(Vec::new());
+            };
+            let mut artefacts = Vec::new();
+            for (source, _, date) in produits(db, run, Direction::Incoming) {
+                let id = db.get_node(source).and_then(|n| {
+                    n.get_property("id")
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()))
+                });
+                let etiquettes = db.get_node_labels(source).unwrap_or_default();
+                let est = |label: &str| etiquettes.iter().any(|e| *e == *label);
+                let lu = if est("Note") {
+                    let note = id.and_then(|id| etat.notes.consulter(id));
+                    note.filter(|(_, noeud, _)| *noeud == source)
+                        .map(|(n, _, _)| ("note", n.id, n.created_at, n.content.as_str()))
+                } else if est("Decision") {
+                    let sienne = |id: &Uuid| etat.decisions.noeud_de(*id) == Some(source);
+                    let decision = id.filter(sienne).and_then(|id| etat.decisions.decision(id));
+                    decision.map(|d| ("decision", d.id, d.decided_at, d.description.as_str()))
+                } else {
+                    continue; // as the reference: only those two
+                };
+                let Some((entity_type, entity_id, defaut, contenu)) = lu else {
+                    bail!(
+                        "run {run_id} : il a produit le nœud {source:?}, illisible à l'ouverture \
+                         (quarantaine) ; la réponse serait partielle, elle est refusée"
+                    );
+                };
+                let fin = crate::utils::floor_char_boundary(contenu, EXTRAIT);
+                artefacts.push(ProducedArtefact {
+                    entity_type: entity_type.to_string(),
+                    entity_id,
+                    produced_at: date.unwrap_or(defaut),
+                    summary: if fin < contenu.len() {
+                        format!("{}...", &contenu[..fin])
+                    } else {
+                        contenu.to_string()
+                    },
+                });
+            }
+            artefacts.sort_by_key(|a| (a.produced_at, a.entity_id));
+            Ok(artefacts)
+        })
+        .await
     }
 
     async fn find_active_run_for_project(&self, project_id: Uuid) -> Result<Option<Uuid>> {
@@ -1200,19 +1372,9 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let e = store.get_run_outcomes(r.id).await.unwrap_err();
-        assert_eq!(
-            e.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("ProtocolRunStore::get_run_outcomes"))
-        );
-        let e = store
-            .create_produced_during("note", Uuid::new_v4(), r.id)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            e.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("ProtocolRunStore::create_produced_during"))
-        );
+        assert!(store.get_run_outcomes(r.id).await.unwrap().is_empty());
+        let absente = store.create_produced_during("note", Uuid::new_v4(), r.id);
+        assert!(!absente.await.unwrap(), "no such note: nothing is linked");
         assert_eq!(store.get_run_reasoning_tree_id(r.id).await.unwrap(), None);
         let arbre = crate::reasoning::ReasoningTree::new("pourquoi", None);
         store

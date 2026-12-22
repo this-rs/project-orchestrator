@@ -13,20 +13,21 @@
 //!   `rescope_skill`, toward a project this backend holds;
 //! - `(:Note)-[:MEMBER_OF]->(:Skill)`: the note members (the note domain is
 //!   ported, `note.rs`). `note_count` is recounted from the edges at every
-//!   membership write, as Neo4j's `size(...)` does.
+//!   membership write, as Neo4j's `size(...)` does;
+//! - `(:AgentExecution)-[:USED_SKILL {result, timestamp}]->(:Skill)`: how an
+//!   execution that used the skill ended, one edge per pair. No method of the
+//!   contract reads it; it keeps an archived skill from being purged. The edge is
+//!   drawn before its two properties: cut in between, sending it again writes them.
 //!
 //! # Refused by name
 //!
-//! - always: `create_used_skill_relation` (the `AgentExecution` domain is not
-//!   ported) — listed in [`REFUSEES`];
-//! - in some cases only (not listed in `REFUSEES`, they serve otherwise):
-//!   `add_skill_member` / `remove_skill_member` for a `"decision"` (the Decision
-//!   domain is not ported); `get_skill_members` and `activate_skill` for a skill
-//!   whose base holds a membership this backend does not resolve (a
-//!   `MEMBER_OF_SKILL` from a Decision, a `MEMBER_OF` from a note it does not
-//!   hold), and `get_skill_members` when a member note has links it does not
-//!   resolve (Neo4j would return them as anchors); `search_published_skills`
-//!   with a non-empty `tags` filter (see below).
+//! No method on every call. In some cases only:
+//! `add_skill_member` / `remove_skill_member` for a `"decision"` (that membership is
+//! not ported); `get_skill_members` and `activate_skill` for a skill whose base holds
+//! a membership this backend does not resolve (a `MEMBER_OF_SKILL` from a Decision, a
+//! `MEMBER_OF` from a note it does not hold), and `get_skill_members` when a member
+//! note has links it does not resolve (Neo4j would return them as anchors);
+//! `search_published_skills` with a non-empty `tags` filter (see below).
 //!
 //! # Differences with Neo4j, all on the strict side or named
 //!
@@ -99,7 +100,7 @@ use obrain_engine::ObrainDB;
 use regex::RegexBuilder;
 use uuid::Uuid;
 
-use super::{note, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{note, task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neo4j::models::DecisionNode;
 use crate::neo4j::traits::SkillStore;
@@ -119,9 +120,11 @@ const MEMBRE: &str = "MEMBER_OF";
 const MEMBRE_DECISION: &str = "MEMBER_OF_SKILL";
 const APPARTIENT: &str = "BELONGS_TO";
 
-/// The methods of `SkillStore` refused on EVERY call, by name. The conditional
-/// refusals (see the module doc) serve otherwise and are not listed.
-pub const REFUSEES: &[&str] = &["SkillStore::create_used_skill_relation"];
+const A_UTILISE: &str = "USED_SKILL";
+
+/// The methods of `SkillStore` refused on EVERY call, by name: none. The
+/// conditional refusals (see the module doc) serve otherwise and are not listed.
+pub const REFUSEES: &[&str] = &[];
 
 /// A refusal, by name, with the reason.
 fn refus<T>(methode: &'static str, raison: impl Into<String>) -> Result<T> {
@@ -1700,14 +1703,53 @@ impl SkillStore for ObrainGraphStore {
 
     async fn create_used_skill_relation(
         &self,
-        _agent_execution_id: Uuid,
-        _skill_id: Uuid,
-        _result: &str,
+        agent_execution_id: Uuid,
+        skill_id: Uuid,
+        result: &str,
     ) -> Result<()> {
-        refus(
-            "SkillStore::create_used_skill_relation",
-            "l'arête USED_SKILL part d'un AgentExecution : domaine non porté",
+        let issue = result.to_string();
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let (execution, skill) = {
+                    let etat = w.index()?;
+                    // Neo4j's two `MATCH`: an absent end links nothing.
+                    let execution = etat.executions.noeud_de_l_execution(agent_execution_id)?;
+                    let skill = etat.skills.par_id.get(&skill_id).map(|e| e.noeud);
+                    let (Some(execution), Some(skill)) = (execution, skill) else {
+                        return Ok(());
+                    };
+                    (execution, skill)
+                };
+                let deja: Vec<EdgeId> =
+                    w.db.store()
+                        .edges_from(execution, Direction::Outgoing)
+                        .into_iter()
+                        .filter(|(cible, a)| {
+                            let du_type = |a| w.db.get_edge(a).map(|e| &*e.edge_type == A_UTILISE);
+                            *cible == skill && du_type(*a) == Some(true)
+                        })
+                        .map(|(_, a)| a)
+                        .collect();
+                task::ecritures(w, |w| {
+                    let aretes = if deja.is_empty() {
+                        w.etape()?;
+                        vec![w.db.create_edge(execution, skill, A_UTILISE)]
+                    } else {
+                        deja
+                    };
+                    for arete in aretes {
+                        w.etape()?;
+                        w.poser_arete(arete, "result", Value::from(issue.clone()));
+                        w.etape()?;
+                        w.poser_arete(arete, "timestamp", Value::from(Utc::now().to_rfc3339()));
+                    }
+                    Ok(())
+                })?;
+                w.rendre_durable()
+            },
         )
+        .await
     }
 }
 

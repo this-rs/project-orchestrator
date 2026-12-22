@@ -4,40 +4,38 @@
 //! hooks are `TriggerStore`'s (`trigger.rs`, whose node helpers this file uses).
 //!
 //! PORTED here, with the Neo4j semantics of `src/neo4j/plan_run.rs`,
-//! `src/neo4j/trigger.rs` and `src/neo4j/ingress.rs` (23 of the 32 methods):
+//! `src/neo4j/agent_execution.rs`, `src/neo4j/trigger.rs` and
+//! `src/neo4j/ingress.rs` (29 of the 32 methods):
 //! - plan runs: `create_plan_run`, `update_plan_run`, `get_plan_run`,
 //!   `list_active_plan_runs`, `list_all_plan_runs`, `list_plan_runs`;
+//! - the executions of an agent in a run: `create_agent_execution`,
+//!   `update_agent_execution`, `record_agent_execution_verification`,
+//!   `get_agent_executions_for_run`, `list_running_agent_executions`,
+//!   `agent_execution_cost_breakdown`;
 //! - plan triggers: `create_trigger`, `get_trigger`, `list_triggers`,
 //!   `list_all_triggers`, `disable_trigger`, `enable_trigger_as`,
 //!   `delete_trigger`, `record_trigger_firing`, `reserve_trigger_signal`,
 //!   `list_trigger_firings`, and the plan's third-party mark
-//!   (`mark_third_party_write` for a `PlanContent::Plan`,
-//!   `plan_third_party_written_at`);
+//!   (`mark_third_party_write`, `plan_third_party_written_at`);
 //! - ingress: `record_external_event`, `list_external_events`,
 //!   `claim_external_delivery`, `release_external_delivery`,
 //!   `purge_external_events_before`.
 //!
 //! REFUSED by name (`NonPorte`, see [`REFUSEES`]), never answered empty:
-//! - the six `AgentExecution` methods: an execution is created only with its
-//!   `Task` (`MATCH (t:Task …)`, `EXECUTES`), a domain not ported; with no way to
-//!   create one, every read would be an empty answer;
-//! - `get_all_pagerank_values`, `get_community_risk_vectors`,
-//!   `get_all_risk_score_values`: they read the code graph (`File`, `Function`),
-//!   not ported.
-//!
-//! And ONE method refuses only in some cases: `mark_third_party_write` of a
-//! task, step, constraint or decision refuses by name (its own name, with the
-//! cause in the context): finding the plan of that content goes through those
-//! domains.
+//! `get_all_pagerank_values`, `get_community_risk_vectors`,
+//! `get_all_risk_score_values`. They read the code graph (`File`, `Function`), not
+//! ported.
 //!
 //! # Layout
 //!
-//! One node per entity, labelled `PlanRun`, `Trigger`, `TriggerFiring`,
-//! `TriggerSignal`, `ExternalEvent`, `ExternalDelivery`, with the properties
-//! Neo4j writes (a run keeps its whole state in `state_json`, and the flat
-//! fields beside it; a trigger's `config` and `author` are JSON strings). The
+//! One node per entity, labelled `PlanRun`, `AgentExecution`, `Trigger`,
+//! `TriggerFiring`, `TriggerSignal`, `ExternalEvent`, `ExternalDelivery`, with the
+//! properties Neo4j writes (a run keeps its whole state in `state_json`, and the
+//! flat fields beside it; a trigger's `config` and `author` are JSON strings). The
 //! links are PROPERTIES, as in `plan.rs`: `plan_id` (Neo4j: `RUNS`, `TRIGGERS`),
-//! `trigger_id` (`FIRED_BY`), `plan_run_id` (`STARTED`). The third-party mark is
+//! `run_id` and `task_id` of an execution (`PART_OF`, `EXECUTES`: Neo4j writes the
+//! edges and these properties), `trigger_id` (`FIRED_BY`), `plan_run_id`
+//! (`STARTED`). An execution outlives its task, as in Neo4j. The third-party mark is
 //! the `third_party_written_at` property of the `Plan` node, as in Neo4j.
 //!
 //! # Divergences
@@ -50,7 +48,10 @@
 //!   writes nothing, silently).
 //! - `update_plan_run` of a run that does not exist is REFUSED (« PlanRun not
 //!   found »); Neo4j's `MATCH … SET` is a silent no-op.
-//! - An id already taken (run, trigger, firing, external event) is refused;
+//! - `create_agent_execution` of a run or of a task that does not exist is REFUSED:
+//!   Neo4j's two `MATCH` write nothing, and do not say so. An update of an execution
+//!   that does not exist writes nothing, as in Neo4j.
+//! - An id already taken (run, execution, trigger, firing, external event) is refused;
 //!   Neo4j `CREATE`s a second node with the same id.
 //! - The keys of a quarantined node stay RESERVED and are refused by name: an
 //!   unreadable delivery is never claimed again (Neo4j's `MERGE` would match it
@@ -75,7 +76,9 @@
 //!
 //! # Atomicity
 //!
-//! A creation follows the draft-marker protocol of `project.rs`. Two writes touch
+//! A creation follows the draft-marker protocol of `project.rs`. The update that closes
+//! an execution writes its status LAST: cut before it, the execution is still running,
+//! with some of its counters, and the same update can be sent again. Two writes touch
 //! two nodes, and each is ordered so that what a crash leaves is repaired at open:
 //! - `record_trigger_firing` commits the firing, THEN raises the trigger's
 //!   `fire_count`. At open, a trigger whose `fire_count` is below the number of
@@ -89,7 +92,7 @@
 //! `(trigger, delivery key)`, one node per id — are checked under the writer lock:
 //! of N concurrent reservations of one key exactly one is `Reserved`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -101,12 +104,15 @@ use uuid::Uuid;
 use super::trigger::{
     analyser, booleen, borne, chaine, charger, cle_reservee, compte, creer, creer_noeud,
     date_facultative, date_requise, entier, facultative, flottant, indexer, instant,
-    json_facultatif, poser, reecrire, refus_reserve, relire, requise, supprimer, texte,
+    json_facultatif, poser, reecrire, refus_reserve, relire, requise, supprimer, texte, textes,
     uuid_facultatif, uuid_ou_vide, uuid_requis, Fiche, Lecteur,
 };
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task::liste, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::ingress::{ExternalEvent, IngressOutcome};
-use crate::neo4j::agent_execution::{AgentExecutionNode, CostBreakdownRow, CostGroupBy};
+use crate::neo4j::agent_execution::{
+    breakdown, in_breakdown_window, AgentExecutionNode, AgentExecutionStatus, CostBreakdownRow,
+    CostGroupBy, ExecutionType,
+};
 use crate::neo4j::traits::PlanRunStore;
 use crate::runner::{
     PlanContent, PlanRunStatus, RunnerState, SignalReservation, Trigger, TriggerAuthor,
@@ -114,6 +120,7 @@ use crate::runner::{
 };
 
 const RUN: &str = "PlanRun";
+const EXECUTION: &str = "AgentExecution";
 const DECLENCHEUR: &str = "Trigger";
 const TIR: &str = "TriggerFiring";
 const SIGNAL: &str = "TriggerSignal";
@@ -128,16 +135,8 @@ const RETENTION_SIGNAL_HEURES: i64 = 24;
 const PURGE_SIGNAUX: usize = 1000;
 
 /// The methods of `PlanRunStore` refused on every call, as
-/// `PlanRunStore::<method>`: the agent executions (they need a `Task`) and the
-/// statistics of the code graph. `mark_third_party_write` refuses only for a
-/// content other than a plan, and is not listed.
+/// `PlanRunStore::<method>`: the statistics of the code graph.
 pub const REFUSEES: &[&str] = &[
-    "PlanRunStore::create_agent_execution",
-    "PlanRunStore::update_agent_execution",
-    "PlanRunStore::get_agent_executions_for_run",
-    "PlanRunStore::record_agent_execution_verification",
-    "PlanRunStore::list_running_agent_executions",
-    "PlanRunStore::agent_execution_cost_breakdown",
     "PlanRunStore::get_all_pagerank_values",
     "PlanRunStore::get_community_risk_vectors",
     "PlanRunStore::get_all_risk_score_values",
@@ -148,8 +147,6 @@ fn refus<T>(methode: &'static str, cause: &str) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(cause.to_string()))
 }
 
-const CAUSE_TACHE: &str = "une exécution d'agent se crée avec sa tâche (EXECUTES) : le domaine \
-                           Task n'est pas porté, aucune exécution ne peut exister ici";
 const CAUSE_CODE: &str = "lit le graphe de code (File, Function), domaine non porté";
 
 // ============================================================================
@@ -283,6 +280,131 @@ fn ordre_runs(a: &RunnerState, b: &RunnerState) -> std::cmp::Ordering {
     b.started_at
         .cmp(&a.started_at)
         .then_with(|| b.run_id.cmp(&a.run_id))
+}
+
+// ============================================================================
+// Agent executions
+// ============================================================================
+
+/// What a creation and an update both write: the counters, and the outcome of the attempt
+/// where it is known (absent, a stored value stays).
+fn proprietes_communes_execution(ae: &AgentExecutionNode) -> Vec<(&'static str, Value)> {
+    let mut p = vec![
+        ("cost_usd", Value::from(ae.cost_usd)),
+        ("duration_secs", Value::from(ae.duration_secs)),
+        ("tools_used", texte(ae.tools_used.clone())),
+        ("files_modified", liste(&ae.files_modified)),
+        ("commits", liste(&ae.commits)),
+    ];
+    p.extend(textes_poses(ae.outcome_string_props()));
+    let entiers = ae.outcome_int_props().into_iter();
+    p.extend(entiers.map(|(cle, v)| (cle, Value::from(v))));
+    p
+}
+
+fn textes_poses(v: Vec<(&'static str, String)>) -> impl Iterator<Item = (&'static str, Value)> {
+    v.into_iter().map(|(cle, v)| (cle, texte(v)))
+}
+
+/// As Neo4j, a creation writes neither `completed_at` nor the reports: they come with the
+/// update that closes the execution.
+fn proprietes_creation_execution(ae: &AgentExecutionNode) -> Vec<(&'static str, Value)> {
+    let mut p = vec![
+        ("id", texte(ae.id.to_string())),
+        ("run_id", texte(ae.run_id.to_string())),
+        ("task_id", texte(ae.task_id.to_string())),
+        ("session_id", uuid_ou_vide(ae.session_id)),
+        ("started_at", instant(ae.started_at)),
+        ("status", texte(ae.status.to_string())),
+        ("persona_profile", texte(ae.persona_profile.clone())),
+        ("execution_type", texte(ae.execution_type.to_string())),
+        ("provider_id", texte(ae.provider_id.clone())),
+        ("routed_by", texte(ae.routed_by.clone())),
+        ("attempt", Value::from(i64::from(ae.attempt))),
+    ];
+    p.extend(textes_poses(ae.launch_string_props()));
+    p.extend(proprietes_communes_execution(ae));
+    p
+}
+
+fn lire_execution(get: Lecteur) -> Result<AgentExecutionNode> {
+    let id = uuid_requis(get, "id", "nœud AgentExecution")?;
+    let quoi = format!("exécution d'agent {id}");
+    let quoi = quoi.as_str();
+    let mot = |cle: &str| facultative(get, cle, quoi);
+    let brut = |cle: &str| chaine(get, cle, quoi);
+    let jetons = |cle: &str| -> Result<Option<u64>> {
+        entier(get, cle, quoi)?
+            .map(|n| borne(n, cle, quoi))
+            .transpose()
+    };
+    let petit = |cle: &str| -> Result<Option<u32>> {
+        entier(get, cle, quoi)?
+            .map(|n| borne(n, cle, quoi))
+            .transpose()
+    };
+    let statut = requise(get, "status", quoi)?;
+    // Neo4j reads an unknown status as `running`, an unknown type as `task_agent`: a
+    // finished execution would be recovered as a live one.
+    let status = AgentExecutionStatus::from_str_lossy(&statut);
+    if status.to_string() != statut {
+        bail!("{quoi} : `status` inconnu (« {statut} »)");
+    }
+    let execution_type = match mot("execution_type")? {
+        None => ExecutionType::default(),
+        Some(t) => match ExecutionType::from_str_lossy(&t) {
+            lu if lu.to_string() == t => lu,
+            _ => bail!("{quoi} : `execution_type` inconnu (« {t} »)"),
+        },
+    };
+    let defaut = AgentExecutionNode::default();
+    Ok(AgentExecutionNode {
+        id,
+        run_id: uuid_requis(get, "run_id", quoi)?,
+        task_id: uuid_requis(get, "task_id", quoi)?,
+        session_id: uuid_facultatif(get, "session_id", quoi)?,
+        started_at: date_requise(get, "started_at", quoi)?,
+        completed_at: date_facultative(get, "completed_at", quoi)?,
+        cost_usd: flottant(get, "cost_usd", quoi)?.unwrap_or(0.0),
+        duration_secs: flottant(get, "duration_secs", quoi)?.unwrap_or(0.0),
+        status,
+        tools_used: brut("tools_used")?.unwrap_or_default(),
+        files_modified: textes(get, "files_modified", quoi)?,
+        commits: textes(get, "commits", quoi)?,
+        persona_profile: brut("persona_profile")?.unwrap_or_default(),
+        vector_json: brut("vector_json")?,
+        report_json: brut("report_json")?,
+        execution_type,
+        // The properties an older node does not have read as their default.
+        provider_id: mot("provider_id")?.unwrap_or(defaut.provider_id),
+        model_requested: mot("model_requested")?,
+        model: mot("model")?,
+        model_alias: mot("model_alias")?,
+        routed_by: mot("routed_by")?.unwrap_or(defaut.routed_by),
+        route_rule: mot("route_rule")?,
+        fallback_reason: mot("fallback_reason")?,
+        shadow_model: mot("shadow_model")?,
+        shadow_provider: mot("shadow_provider")?,
+        task_class: mot("task_class")?,
+        attempt: petit("attempt")?
+            .filter(|n| *n > 0)
+            .unwrap_or(defaut.attempt),
+        base_sha: mot("base_sha")?,
+        tokens_in: jetons("tokens_in")?,
+        tokens_out: jetons("tokens_out")?,
+        tokens_cache_read: jetons("tokens_cache_read")?,
+        tokens_cache_write: jetons("tokens_cache_write")?,
+        cost_basis: mot("cost_basis")?,
+        num_turns: petit("num_turns")?,
+        verification_json: mot("verification_json")?,
+        verification_passed: booleen(get, "verification_passed", quoi)?,
+        routing_decision_id: uuid_facultatif(get, "routing_decision_id", quoi)?,
+    })
+}
+
+/// `ORDER BY started_at ASC, id ASC`.
+fn ordre_executions(a: &AgentExecutionNode, b: &AgentExecutionNode) -> std::cmp::Ordering {
+    (a.started_at, a.id).cmp(&(b.started_at, b.id))
 }
 
 // ============================================================================
@@ -516,6 +638,7 @@ enum Marque {
 #[derive(Default)]
 pub(super) struct IndexExecutions {
     runs: HashMap<Uuid, Fiche<RunnerState>>,
+    executions_d_agent: HashMap<Uuid, Fiche<AgentExecutionNode>>,
     declencheurs: HashMap<Uuid, Fiche<Trigger>>,
     tirs: HashMap<Uuid, Fiche<TriggerFiring>>,
     signaux: HashMap<(Uuid, String), Fiche<Signal>>,
@@ -535,6 +658,25 @@ impl IndexExecutions {
             return Err(refus_reserve(quoi));
         }
         Ok(())
+    }
+
+    /// The node of an execution; `None` when there is none, `Err` when its id is that of a
+    /// quarantined node.
+    pub(super) fn noeud_de_l_execution(&self, id: Uuid) -> Result<Option<NodeId>> {
+        let quoi = format!("l'id d'exécution d'agent {id}");
+        self.garde_reserve(EXECUTION, &[&id.to_string()], &quoi)?;
+        Ok(self.executions_d_agent.get(&id).map(|f| f.noeud))
+    }
+
+    /// The executions that `garde` keeps, the first started first.
+    fn executions_ou(
+        &self,
+        garde: impl Fn(&AgentExecutionNode) -> bool,
+    ) -> Vec<AgentExecutionNode> {
+        let toutes = self.executions_d_agent.values().map(|f| &f.valeur);
+        let mut v: Vec<&AgentExecutionNode> = toutes.filter(|ae| garde(ae)).collect();
+        v.sort_by(|a, b| ordre_executions(a, b));
+        v.into_iter().cloned().collect()
     }
 
     /// Rebuilds the index: drafts deleted, unreadable nodes quarantined, and the
@@ -570,6 +712,12 @@ impl IndexExecutions {
             RUN,
             rapport,
             |r| r.run_id,
+        );
+        index.executions_d_agent = indexer(
+            charger(db, EXECUTION, rapport, &mut index.reserves, &lire_execution),
+            EXECUTION,
+            rapport,
+            |ae| ae.id,
         );
         index.declencheurs = indexer(
             charger(
@@ -674,6 +822,54 @@ fn marque_du_plan(etat: &super::Etat, plan: Uuid) -> Result<Option<DateTime<Utc>
              lu comme absente"
         )),
         _ => Ok(None),
+    }
+}
+
+/// The plans this content is in: one, unless it is a decision of several tasks. Empty when
+/// there is no such content, or a decision of no task. `Err` when it is in quarantine: its plan
+/// has to be marked, and it cannot be found.
+fn plans_du_contenu(etat: &super::Etat, contenu: PlanContent) -> Result<BTreeSet<Uuid>> {
+    let de_la_tache =
+        |id: Uuid| -> Result<Option<Uuid>> { Ok(etat.taches.tache(id)?.map(|e| e.plan)) };
+    Ok(match contenu {
+        PlanContent::Plan(id) => BTreeSet::from([id]),
+        PlanContent::Task(id) => de_la_tache(id)?.into_iter().collect(),
+        PlanContent::Step(id) => match etat.taches.tache_de_l_etape(id)? {
+            Some(tache) => de_la_tache(tache)?.into_iter().collect(),
+            None => BTreeSet::new(),
+        },
+        PlanContent::Constraint(id) => etat.contraintes.plan_de(id)?.into_iter().collect(),
+        PlanContent::Decision(id) => {
+            let plans = etat.decisions.taches_de(id)?.into_iter().map(de_la_tache);
+            plans
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+    })
+}
+
+impl ObrainGraphStore {
+    /// Rewrites these properties of an execution. One that does not exist is left alone, as by
+    /// Neo4j's `MATCH … SET`.
+    async fn changer_une_execution(&self, id: Uuid, maj: Vec<(&'static str, Value)>) -> Result<()> {
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let Some(noeud) = w.index()?.executions.noeud_de_l_execution(id)? else {
+                    return Ok(());
+                };
+                let maj = maj.into_iter().map(|(cle, v)| (cle, Some(v))).collect();
+                let fiche = reecrire(w, noeud, maj, &lire_execution)?;
+                w.index_mut()?
+                    .executions
+                    .executions_d_agent
+                    .insert(id, fiche);
+                Ok(())
+            },
+        )
+        .await
     }
 }
 
@@ -909,33 +1105,27 @@ impl PlanRunStore for ObrainGraphStore {
     }
 
     async fn mark_third_party_write(&self, content: PlanContent) -> Result<Option<Uuid>> {
-        let plan_id = match content {
-            PlanContent::Plan(id) => id,
-            autre => {
-                return refus(
-                    "PlanRunStore::mark_third_party_write",
-                    &format!(
-                        "{autre:?} : trouver le plan de ce contenu passe par les tâches, étapes, \
-                         contraintes ou décisions, domaines non portés (seul PlanContent::Plan \
-                         est servi)"
-                    ),
-                );
-            }
-        };
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let Some(noeud) = w.index()?.plans.par_id.get(&plan_id).map(|e| e.noeud) else {
-                    return Ok(None);
+                let plans: Vec<(Uuid, NodeId)> = {
+                    let etat = w.index()?;
+                    let noeud = |id: Uuid| Some((id, etat.plans.par_id.get(&id)?.noeud));
+                    plans_du_contenu(&etat, content)?
+                        .into_iter()
+                        .filter_map(noeud)
+                        .collect()
                 };
                 let maintenant = Utc::now();
-                poser(w, noeud, vec![(MARQUE, Some(instant(maintenant)))])?;
+                for (_, noeud) in &plans {
+                    poser(w, *noeud, vec![(MARQUE, Some(instant(maintenant)))])?;
+                }
                 w.rendre_durable()?;
-                w.index_mut()?
-                    .executions
-                    .marques
-                    .insert(plan_id, Marque::Lue(noeud, maintenant));
-                Ok(Some(plan_id))
+                let marques = plans
+                    .iter()
+                    .map(|(id, noeud)| (*id, Marque::Lue(*noeud, maintenant)));
+                w.index_mut()?.executions.marques.extend(marques);
+                Ok(plans.first().map(|(id, _)| *id))
             },
         )
         .await
@@ -1361,15 +1551,56 @@ impl PlanRunStore for ObrainGraphStore {
     }
 
     async fn create_agent_execution(&self, ae: &AgentExecutionNode) -> Result<()> {
-        refus("PlanRunStore::create_agent_execution", CAUSE_TACHE)
+        let ae = ae.clone();
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                {
+                    let etat = w.index()?;
+                    if etat.executions.noeud_de_l_execution(ae.id)?.is_some() {
+                        bail!("une exécution d'agent d'id {} existe déjà", ae.id);
+                    }
+                    let quoi = format!("l'id d'exécution {}", ae.run_id);
+                    etat.executions
+                        .garde_reserve(RUN, &[&ae.run_id.to_string()], &quoi)?;
+                    let run = etat.executions.runs.contains_key(&ae.run_id);
+                    if !run || etat.taches.tache(ae.task_id)?.is_none() {
+                        bail!(
+                            "l'exécution d'agent {} ne peut pas être créée : {} n'existe pas \
+                             (Neo4j n'écrirait rien, sans le dire)",
+                            ae.id,
+                            if run {
+                                format!("sa tâche {}", ae.task_id)
+                            } else {
+                                format!("son exécution de plan {}", ae.run_id)
+                            }
+                        );
+                    }
+                }
+                let proprietes = proprietes_creation_execution(&ae);
+                let fiche = creer(w, EXECUTION, proprietes, &lire_execution)?;
+                let mut etat = w.index_mut()?;
+                etat.executions.executions_d_agent.insert(ae.id, fiche);
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn update_agent_execution(&self, ae: &AgentExecutionNode) -> Result<()> {
-        refus("PlanRunStore::update_agent_execution", CAUSE_TACHE)
+        let mut maj = proprietes_communes_execution(ae);
+        maj.extend(ae.completed_at.map(|d| ("completed_at", instant(d))));
+        maj.extend(ae.vector_json.clone().map(|v| ("vector_json", texte(v))));
+        maj.extend(ae.report_json.clone().map(|v| ("report_json", texte(v))));
+        let verifiee = ae.verification_passed;
+        maj.extend(verifiee.map(|v| ("verification_passed", Value::from(v))));
+        // Last: see the module doc.
+        maj.push(("status", texte(ae.status.to_string())));
+        self.changer_une_execution(ae.id, maj).await
     }
 
     async fn get_agent_executions_for_run(&self, run_id: Uuid) -> Result<Vec<AgentExecutionNode>> {
-        refus("PlanRunStore::get_agent_executions_for_run", CAUSE_TACHE)
+        self.lire(|_, etat| Ok(etat.executions.executions_ou(|ae| ae.run_id == run_id)))
     }
 
     async fn record_agent_execution_verification(
@@ -1377,14 +1608,15 @@ impl PlanRunStore for ObrainGraphStore {
         agent_execution_id: Uuid,
         verification_json: &str,
     ) -> Result<()> {
-        refus(
-            "PlanRunStore::record_agent_execution_verification",
-            CAUSE_TACHE,
-        )
+        let mut maj = vec![("verification_json", texte(verification_json))];
+        let verifiee = crate::runner::routing::verification_passed(Some(verification_json));
+        maj.extend(verifiee.map(|v| ("verification_passed", Value::from(v))));
+        self.changer_une_execution(agent_execution_id, maj).await
     }
 
     async fn list_running_agent_executions(&self) -> Result<Vec<AgentExecutionNode>> {
-        refus("PlanRunStore::list_running_agent_executions", CAUSE_TACHE)
+        let en_cours = |ae: &AgentExecutionNode| ae.status == AgentExecutionStatus::Running;
+        self.lire(|_, etat| Ok(etat.executions.executions_ou(en_cours)))
     }
 
     async fn agent_execution_cost_breakdown(
@@ -1393,7 +1625,10 @@ impl PlanRunStore for ObrainGraphStore {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<CostBreakdownRow>> {
-        refus("PlanRunStore::agent_execution_cost_breakdown", CAUSE_TACHE)
+        self.lire(|_, etat| {
+            let dedans = |ae: &AgentExecutionNode| in_breakdown_window(ae, from, to);
+            Ok(breakdown(&etat.executions.executions_ou(dedans), group_by))
+        })
     }
 
     async fn get_all_pagerank_values(&self, project_id: Uuid) -> Result<Vec<f64>> {
@@ -1589,13 +1824,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let e = store
-            .mark_third_party_write(PlanContent::Task(Uuid::new_v4()))
-            .await
-            .unwrap_err();
         assert_eq!(
-            e.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("PlanRunStore::mark_third_party_write"))
+            store
+                .mark_third_party_write(PlanContent::Task(Uuid::new_v4()))
+                .await
+                .unwrap(),
+            None,
+            "a task that does not exist is in no plan"
         );
         let off = store
             .disable_trigger(t.id, Some("no_author"))
@@ -1826,42 +2061,6 @@ mod tests {
         let store = ObrainGraphStore::open_temporary().unwrap();
         let id = Uuid::new_v4();
         let cas: Vec<(anyhow::Error, &str)> = vec![
-            (
-                store
-                    .create_agent_execution(&AgentExecutionNode::new(id, id))
-                    .await
-                    .unwrap_err(),
-                "PlanRunStore::create_agent_execution",
-            ),
-            (
-                store
-                    .update_agent_execution(&AgentExecutionNode::new(id, id))
-                    .await
-                    .unwrap_err(),
-                "PlanRunStore::update_agent_execution",
-            ),
-            (
-                store.get_agent_executions_for_run(id).await.unwrap_err(),
-                "PlanRunStore::get_agent_executions_for_run",
-            ),
-            (
-                store
-                    .record_agent_execution_verification(id, "{}")
-                    .await
-                    .unwrap_err(),
-                "PlanRunStore::record_agent_execution_verification",
-            ),
-            (
-                store.list_running_agent_executions().await.unwrap_err(),
-                "PlanRunStore::list_running_agent_executions",
-            ),
-            (
-                store
-                    .agent_execution_cost_breakdown(CostGroupBy::Model, a(0), a(1))
-                    .await
-                    .unwrap_err(),
-                "PlanRunStore::agent_execution_cost_breakdown",
-            ),
             (
                 store.get_all_pagerank_values(id).await.unwrap_err(),
                 "PlanRunStore::get_all_pagerank_values",

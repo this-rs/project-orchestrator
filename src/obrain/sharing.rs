@@ -11,7 +11,8 @@
 //!   (`project.rs` decodes it into `ProjectNode`; the write here re-publishes
 //!   the project);
 //! - the consent of a note is the property `sharing_consent` of the `Note` node
-//!   (`note.rs` decodes it; the write here re-publishes the note);
+//!   (`note.rs` decodes it; the write here re-publishes the note), that of a decision
+//!   the one of the `Decision` node (`decision.rs`);
 //! - an event is a `SharingEvent` node, a tombstone a `Tombstone` node keyed by
 //!   `content_hash` (Neo4j's `MERGE`).
 //!
@@ -19,7 +20,6 @@
 //!
 //! Listed in [`REFUSEES`]:
 //!
-//! - `update_decision_sharing_consent`: the Decision domain is not ported;
 //! - `list_sharing_events`: an event carries no link to its project, so the
 //!   events "of a project" cannot be told apart. Neo4j ignores `project_id` and
 //!   lists every project's events, and the history handler checks no owner:
@@ -31,10 +31,9 @@
 //! # Differences with Neo4j, all on the strict side or named
 //!
 //! - an event whose id is taken is refused (Neo4j `CREATE`s a second node);
-//! - timestamps are RFC 3339 strings, read back as written (Neo4j writes the
-//!   event `timestamp` as a `datetime` and reads it as a string, which fails and
-//!   falls back to "now"). An event without a readable `timestamp` or `id` is
-//!   quarantined at open;
+//! - timestamps are RFC 3339 strings, read back as written. An event without a
+//!   readable `timestamp` or `id` is quarantined at open (Neo4j reads such a
+//!   `timestamp` as "now");
 //! - an event `consent` / `privacy_mode` that is not one of the known values is
 //!   quarantined (Neo4j: the default, silently);
 //! - `count_notes_by_consent` refuses (an error, not `NonPorte`) when notes were
@@ -84,7 +83,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{note, project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{decision, note, project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::episodes::distill_models::{
     ConsentCounts, PrivacyMode, SharingConsent, SharingEvent, SharingPolicy,
 };
@@ -97,7 +96,6 @@ const BROUILLON: &str = "_brouillon";
 
 /// The methods of `SharingStore` refused on every call, by name.
 pub const REFUSEES: &[&str] = &[
-    "SharingStore::update_decision_sharing_consent",
     // An event carries no project: see the method.
     "SharingStore::list_sharing_events",
 ];
@@ -443,13 +441,22 @@ impl SharingStore for ObrainGraphStore {
 
     async fn update_decision_sharing_consent(
         &self,
-        _decision_id: Uuid,
-        _consent: &SharingConsent,
+        decision_id: Uuid,
+        consent: &SharingConsent,
     ) -> Result<()> {
-        Err(
-            anyhow::Error::new(NonPorte("SharingStore::update_decision_sharing_consent"))
-                .context("le consentement est une propriété du nœud Decision : domaine non porté"),
+        let valeur = consent.as_db_str();
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let p = vec![("sharing_consent", Value::from(valeur))];
+                if let Some(e) = decision::poser_proprietes_de_decision(w, decision_id, p)? {
+                    w.rendre_durable()?;
+                    w.index_mut()?.decisions.publier_entree(e);
+                }
+                Ok(())
+            },
         )
+        .await
     }
 
     async fn count_notes_by_consent(&self, project_id: Option<Uuid>) -> Result<ConsentCounts> {

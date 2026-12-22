@@ -1,22 +1,22 @@
-//! `DecisionStore` on obrain — the decision NODE, its direct project attachment,
-//! and its supersession. A PARTIAL port: each method is either written here or
-//! refused by name (`NonPorte`) with the reason in its context. Nothing is
-//! answered with an empty or default value in place of a refusal.
+//! `DecisionStore` on obrain — the decision NODE, the task or the project it is
+//! attached to, and its supersession. A PARTIAL port: each method is either
+//! written here or refused by name (`NonPorte`) with the reason in its context.
+//! Nothing is answered with an empty or default value in place of a refusal.
 //!
 //! PORTED here, with the Neo4j semantics of `src/neo4j/decision.rs`:
-//! - `create_decision_global`, `get_decision`, `update_decision`,
-//!   `delete_decision`;
-//! - `get_decision_project_id` and `get_decision_project_ids`, through the
-//!   direct `(:Project)-[:HAS_DECISION]->(:Decision)` edge only;
-//! - `supersede_decision`, the `SUPERSEDES` edge between two decisions.
-//! - embedding writes, raw reads, backfill selection and exact vector search
-//!   over the projects reached by direct or imported task links.
+//! - `create_decision` (a decision of a task), `create_decision_global`,
+//!   `get_decision`, `update_decision`, `delete_decision`;
+//! - `get_decision_project_id` and `get_decision_project_ids`: the project that
+//!   holds the decision (`HAS_DECISION`) or the plan of its task (`HAS_PLAN`), the
+//!   smallest id when there are several;
+//! - `supersede_decision`, the `SUPERSEDES` edge between two decisions;
+//! - the lists: `list_decisions_by_status`, `get_all_decisions_with_task_id`,
+//!   `get_decision_timeline`;
+//! - embedding writes, raw reads, backfill selection and exact vector search.
 //!
-//! REFUSED by name: everything that reads or writes a `Task` (the task-bound
-//! `create_decision`, the `INFORMED_BY` traversals of the project id, the
-//! timeline filter, the status list's task column, `get_decisions_for_entity`),
-//! the `AFFECTS` edges whose targets are code entities (`File`, `Function`,
-//! `Struct`, … — the code domain is not ported).
+//! REFUSED by name: `get_decisions_for_entity` and the `AFFECTS` edges, whose
+//! targets are code entities (`File`, `Function`, `Struct`, … — the code domain is
+//! not ported).
 //!
 //! # Layout
 //!
@@ -24,9 +24,20 @@
 //! in `create_decision_global`: `id`, `description`, `rationale`,
 //! `alternatives` (a list), `chosen_option` (the empty string for `None`),
 //! `decided_by`, `decided_at` (RFC 3339 string), `status` (the lowercase
-//! variant, as `DecisionStatus::to_string`), `sharing_consent`. The project of
-//! a decision is NOT a property (Neo4j stores none): it is the incoming
-//! `HAS_DECISION` edge from the `Project`, read at open into the index.
+//! variant, as `DecisionStatus::to_string`), `sharing_consent`. What a decision
+//! is attached to is NOT a property (Neo4j stores none): it is the incoming
+//! `HAS_DECISION` edge from a `Project` and the incoming `INFORMED_BY` edge from
+//! a `Task`, read at open into the index.
+//!
+//! # What opening could not read
+//!
+//! A decision in quarantine, or attached to a task in quarantine: the status list
+//! refuses when it would have to show it, as the lists of `liens.rs` do. Its status
+//! and its scope are compared as far as they can be read, down to the edges on disk
+//! for the projects of a quarantined task: another project's list still answers. The
+//! timeline and `get_all_decisions_with_task_id` leave it out and log it, as Neo4j
+//! does with a node that does not decode. A project reached through a task in
+//! quarantine is missing from the decision's projects: that GRANTS nothing.
 //!
 //! # Divergences, all on the strict side or named
 //!
@@ -34,24 +45,15 @@
 //!   second node with the same id);
 //! - `create_decision_global` with a `project_id` whose project this backend
 //!   does not hold is refused (Neo4j errors too, with its own message);
-//! - `get_decision_project_id` / `get_decision_project_ids` resolve only the
-//!   direct `HAS_DECISION` edge. Vector search also uses the task links already
-//!   present in imported data;
 //! - an embedding write saves the raw vector, model and timestamp as one
 //!   journaled value. Both formats of imported embeddings are read at open;
-//! - `decided_at` is stored as an RFC 3339 **string**; Neo4j stores a `datetime`
-//!   (`datetime($decided_at)`). A DIVERGENCE in favour of this backend: here the
-//!   instant written is the instant read back; `Neo4jClient::node_to_decision`
-//!   reads it with `get::<String>`, which a `datetime` does not convert to
-//!   (`vendor/neo4rs/src/convert.rs`, `TryFrom<BoltType> for String` accepts
-//!   only `BoltType::String`), so Neo4j falls back to `Utc::now()` — the time of
-//!   the READ. (A migration reading Neo4j through `node_to_decision` would lose
-//!   every date.) The string sorts chronologically only for the format written
-//!   here (`DateTime<Utc>::to_rfc3339`: always `+00:00`, a fraction of 0/3/6/9
-//!   digits, a 4-digit year); a mixed format (a `Z` suffix, another offset)
-//!   would be read without error and sorted wrong. No ported method sorts or
-//!   filters on `decided_at`; the future port of the timeline must sort on the
-//!   PARSED value (or normalise the writes);
+//! - `decided_at` is stored as an RFC 3339 **string**; Neo4j stores a `datetime`.
+//!   Both read back the instant that was written (the driver gives a `datetime`
+//!   asked for as a string in RFC 3339). Every order and every bound here compares
+//!   the PARSED value, never the string;
+//! - the dates that bound the timeline: RFC 3339, without an offset (UTC), or a
+//!   date alone (midnight). The other spellings of Cypher's `datetime()` are
+//!   refused;
 //! - `update_decision`, `delete_decision` and `supersede_decision` on an id that
 //!   is RESERVED (a node of that id is on disk but quarantined at open) refuse,
 //!   named, rather than answer `Ok` without touching it: Neo4j would act on
@@ -61,12 +63,9 @@
 //!   absent from the project index) reads as having no project: Neo4j, which
 //!   has no quarantine, would return that project's id. The decision itself is
 //!   still served; only its project is not, because it cannot be verified;
-//! - `supersede_decision` draws the `SUPERSEDES` edge ONCE, and only then sets
-//!   `created_at` on it (RFC 3339 string). Neo4j writes
-//!   `MERGE (new)-[:SUPERSEDES {created_at: datetime()}]->(old)`: the `MERGE`
-//!   pattern carries a fresh `datetime()`, so it never matches an earlier edge
-//!   and a repeated call draws a second one. Here a repeated call converges to
-//!   the single edge the `MERGE` intends (a retry after a crash must, too);
+//! - `supersede_decision` draws the `SUPERSEDES` edge once, and only then sets
+//!   `created_at` on it (RFC 3339 string); a retry after a crash between the two
+//!   writes it;
 //! - `ProjectStore::delete_project` refuses (`NonPorte`, cascade) as soon as the
 //!   base holds a decision, attached to that project or not: its check counts
 //!   every live node against the projects and plans it addresses, and the Neo4j
@@ -110,6 +109,7 @@
 //! with its remaining edges. The deletion is thus finished at open, never left
 //! as a decision stripped of some of its edges.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -121,10 +121,13 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::liens::Portee;
 use super::vecteur::{Embedding, VecteurStocke};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{project, synapse, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{
+    plan, project, synapse, task, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+};
 use crate::episodes::distill_models::SharingConsent;
 use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
@@ -142,15 +145,10 @@ const BLOC_EMBEDDING: &str = "_po_decision_embedding_v1";
 /// the accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can
 /// tell a refusal from a port.
 pub const REFUSEES: &[&str] = &[
-    // Reads or writes a `Task` (the `INFORMED_BY` edge): the task domain is not ported.
-    "DecisionStore::create_decision",
-    "DecisionStore::get_all_decisions_with_task_id",
-    "DecisionStore::get_decision_timeline",
-    "DecisionStore::list_decisions_by_status",
-    // Reads `Task.affected_files` (indirect path) and AFFECTS edges to code entities.
+    // Reads the files of the tasks, which are ported, and the AFFECTS edges, which are not.
     "DecisionStore::get_decisions_for_entity",
-    // AFFECTS edges: their targets (File/Function/Struct/… and Task) are not ported,
-    // so an edge could not be written without a phantom target, nor read back.
+    // AFFECTS edges: their targets are code entities (File, Function, Struct, …), not
+    // ported, so an edge could not be written without a phantom target, nor read back.
     "DecisionStore::get_decisions_affecting",
     "DecisionStore::add_decision_affects",
     "DecisionStore::remove_decision_affects",
@@ -162,8 +160,8 @@ fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(raison))
 }
 
-/// The properties `create_decision_global` writes, as Neo4j names them; the
-/// values are Neo4j's, except `decided_at`, a string here and a `datetime` there.
+/// The properties a creation writes, as Neo4j names them; the values are Neo4j's,
+/// except `decided_at`, a string here and a `datetime` there.
 fn proprietes_de_creation(d: &DecisionNode) -> Vec<(&'static str, Value)> {
     vec![
         ("id", Value::from(d.id.to_string())),
@@ -250,21 +248,135 @@ fn lire_decision(get: &dyn Fn(&str) -> Option<Value>) -> Result<DecisionNode> {
     })
 }
 
-/// One decision: where it lives in the base, what the base says about it
-/// (decoded once), with the direct and imported task attachments.
+/// What a decision is attached to: the projects that hold it (`HAS_DECISION`) and the
+/// tasks it informed (`INFORMED_BY`), as the indexes serve them.
+#[derive(Clone, Default)]
+struct Attaches {
+    projets: BTreeSet<Uuid>,
+    taches: BTreeSet<Uuid>,
+    /// Its links to a task that opening quarantined: which, and the projects of that task as
+    /// the edges on disk say.
+    illisibles: Vec<(String, BTreeSet<Uuid>)>,
+}
+
+impl Attaches {
+    /// Reads the incoming edges of the node, at open. A project that opening quarantined is
+    /// missing from it (module doc).
+    fn lire(
+        db: &ObrainDB,
+        projets: &project::IndexProjets,
+        taches: &HashMap<NodeId, Uuid>,
+        noeud: NodeId,
+    ) -> Self {
+        let mut a = Self::default();
+        for (source, arete) in db.store().edges_from(noeud, Direction::Incoming) {
+            let Some(e) = db.get_edge(arete) else {
+                continue;
+            };
+            match &*e.edge_type {
+                APPARTIENT => {
+                    let id = db.get_node(source).and_then(|n| {
+                        n.get_property("id")
+                            .and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
+                    });
+                    a.projets
+                        .extend(id.filter(|id| projets.noeud_de(*id) == Some(source)));
+                }
+                ECLAIRE => match taches.get(&source) {
+                    Some(id) => {
+                        a.taches.insert(*id);
+                    }
+                    None => a.illisibles.push((
+                        format!("{ECLAIRE} depuis {source:?}, que l'index des tâches ne tient pas"),
+                        Self::projets_sur_disque(db, projets, source),
+                    )),
+                },
+                _ => {}
+            }
+        }
+        a
+    }
+
+    /// The projects of a task the index does not hold: those of the plans that hold it.
+    fn projets_sur_disque(
+        db: &ObrainDB,
+        projets: &project::IndexProjets,
+        tache: NodeId,
+    ) -> BTreeSet<Uuid> {
+        let store = db.store();
+        store
+            .edges_from(tache, Direction::Incoming)
+            .into_iter()
+            .filter(|(_, a)| {
+                db.get_edge(*a)
+                    .is_some_and(|e| &*e.edge_type == task::A_TACHE)
+            })
+            .flat_map(|(plan, _)| plan::projets_sur_disque(db, projets, plan))
+            .collect()
+    }
+
+    /// The projects of the plan of a task.
+    fn projets_de_la_tache(etat: &Etat, tache: Uuid) -> BTreeSet<Uuid> {
+        let e = etat.taches.taches.get(&tache);
+        e.and_then(|e| etat.plans.par_id.get(&e.plan))
+            .map(|p| p.projets())
+            .unwrap_or_default()
+    }
+
+    /// Every project of the decision: those that hold it, those of the plans of its tasks
+    /// (Neo4j's `DECISION_PROJECT_PATH`).
+    fn tous_les_projets(&self, etat: &Etat) -> BTreeSet<Uuid> {
+        let mut projets = self.projets.clone();
+        for tache in &self.taches {
+            projets.extend(Self::projets_de_la_tache(etat, *tache));
+        }
+        projets
+    }
+
+    /// The projects a list could show it under: one, unless a link could not be read.
+    fn projets_possibles(&self, etat: &Etat) -> BTreeSet<Uuid> {
+        if self.illisibles.is_empty() {
+            return self.provenance(etat).1.into_iter().collect();
+        }
+        let des_illisibles = self.illisibles.iter().flat_map(|(_, projets)| projets);
+        let mut projets = self.tous_les_projets(etat);
+        projets.extend(des_illisibles);
+        projets
+    }
+
+    /// The task and the project a list shows: the task that recorded it with its plan's
+    /// project, else the project that holds it. A decision has one task; a base written
+    /// elsewhere may give it several, and the smallest id counts (Neo4j: any of them).
+    fn provenance(&self, etat: &Etat) -> (Option<Uuid>, Option<Uuid>) {
+        let tache = self.taches.first().copied();
+        let projet = tache
+            .and_then(|t| Self::projets_de_la_tache(etat, t).pop_first())
+            .or_else(|| self.projets.first().copied());
+        (tache, projet)
+    }
+}
+
+/// One decision: where it lives in the base, what the base says about it (decoded
+/// once), and what it is attached to.
 #[derive(Clone)]
 pub(super) struct EntreeDecision {
     noeud: NodeId,
     decision: DecisionNode,
-    projets: BTreeSet<Uuid>,
-    taches: Vec<(Uuid, NodeId)>,
+    /// The status as stored: what the list by status compares, as Neo4j. An archived
+    /// decision decodes as `Accepted`, and is not listed among the accepted ones.
+    statut: Option<String>,
+    attaches: Attaches,
     vecteur: VecteurStocke,
+}
+
+fn statut_brut(get: &dyn Fn(&str) -> Option<Value>) -> Option<String> {
+    get("status").and_then(|v| v.as_str().map(str::to_string))
 }
 
 impl EntreeDecision {
     fn depuis_lecteur(
         noeud: NodeId,
-        projet: Option<Uuid>,
+        attaches: Attaches,
         get: &dyn Fn(&str) -> Option<Value>,
     ) -> Result<Self> {
         let mut decision = lire_decision(get)?;
@@ -275,14 +387,14 @@ impl EntreeDecision {
         Ok(Self {
             noeud,
             decision,
-            projets: projet.into_iter().collect(),
-            taches: Vec::new(),
+            statut: statut_brut(get),
+            attaches,
             vecteur,
         })
     }
 
-    /// Decode the node (one hydration) into an entry with the given project.
-    fn decoder(db: &ObrainDB, noeud: NodeId, projet: Option<Uuid>) -> Result<Self> {
+    /// Decode the node (one hydration) into an entry with these attachments.
+    fn decoder(db: &ObrainDB, noeud: NodeId, attaches: Attaches) -> Result<Self> {
         let n = db
             .get_node(noeud)
             .ok_or_else(|| anyhow!("nœud Decision {noeud:?} indexé mais absent de la base"))?;
@@ -291,26 +403,16 @@ impl EntreeDecision {
                 .filter(|v| !matches!(v, Value::Null))
                 .cloned()
         };
-        Self::depuis_lecteur(noeud, projet, &get)
+        Self::depuis_lecteur(noeud, attaches, &get)
     }
+}
 
-    fn projet_direct(&self) -> Option<Uuid> {
-        self.projets.first().copied()
-    }
-
-    fn visible_dans(&self, etat: &Etat, projet: Uuid) -> bool {
-        self.projets.contains(&projet)
-            || self.taches.iter().any(|(id, noeud)| {
-                etat.taches.tache(*id).ok().flatten().is_some_and(|tache| {
-                    tache.noeud == *noeud
-                        && etat
-                            .plans
-                            .par_id
-                            .get(&tache.plan)
-                            .is_some_and(|plan| plan.lies.contains(&projet))
-                })
-            })
-    }
+/// A `Decision` node that opening could not read (or whose id is taken), with what can be
+/// said of it: enough for a list to know that it would miss it.
+struct Illisible {
+    raison: String,
+    statut: Option<String>,
+    attaches: Attaches,
 }
 
 /// The index of the decisions.
@@ -320,42 +422,15 @@ pub(super) struct IndexDecisions {
     /// Ids of nodes that are on disk but could not be read at open (quarantined):
     /// reserved, so a later creation refuses rather than overwrites what is there.
     reserves: HashSet<Uuid>,
-    /// The quarantined decisions of each project (the project of the incoming
-    /// `HAS_DECISION` edge), with their reason. `vue_decisions` refuses by name
-    /// rather than drop them in silence: Neo4j serves every decision it reaches.
-    quarantaine_par_projet: HashMap<Uuid, Vec<String>>,
+    quarantaine: Vec<Illisible>,
+    /// `SUPERSEDES`: a decision → those it supersedes.
+    remplacees: HashMap<Uuid, BTreeSet<Uuid>>,
 }
 
-/// Read the incoming links at open. An imported task link keeps the source
-/// node identity so a quarantined or replaced task cannot grant its scope.
-fn liens_du_noeud(
-    db: &ObrainDB,
-    projets: &project::IndexProjets,
-    noeud: NodeId,
-) -> (BTreeSet<Uuid>, Vec<(Uuid, NodeId)>) {
-    let mut directs = BTreeSet::new();
-    let mut taches = Vec::new();
-    for (source, arete) in db.store().edges_from(noeud, Direction::Incoming) {
-        let Some(e) = db.get_edge(arete) else {
-            continue;
-        };
-        if !matches!(&*e.edge_type, APPARTIENT | ECLAIRE) {
-            continue;
-        }
-        let id = db.get_node(source).and_then(|n| {
-            n.get_property("id")
-                .and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
-        });
-        let Some(id) = id else { continue };
-        match &*e.edge_type {
-            APPARTIENT if projets.noeud_de(id) == Some(source) => {
-                directs.insert(id);
-            }
-            ECLAIRE => taches.push((id, source)),
-            _ => {}
-        }
-    }
-    (directs, taches)
+/// `ORDER BY d.decided_at DESC, d.id DESC`.
+fn plus_recente(a: &EntreeDecision, b: &EntreeDecision) -> Ordering {
+    let cle = |e: &EntreeDecision| (e.decision.decided_at, e.decision.id);
+    cle(b).cmp(&cle(a))
 }
 
 impl IndexDecisions {
@@ -387,19 +462,16 @@ impl IndexDecisions {
     /// Publish an entry returned by [`poser_proprietes_de_decision`], AFTER the
     /// durability step of the write that made it.
     pub(super) fn publier_entree(&mut self, e: EntreeDecision) {
-        self.publier(e);
-    }
-
-    fn inscrire(&mut self, e: EntreeDecision) {
         self.par_id.insert(e.decision.id, e);
     }
 
-    fn desinscrire(&mut self, id: Uuid) -> Option<EntreeDecision> {
-        self.par_id.remove(&id)
-    }
-
-    fn publier(&mut self, e: EntreeDecision) {
-        self.inscrire(e);
+    /// A deleted decision is gone, with its links.
+    fn oublier(&mut self, id: Uuid) {
+        self.par_id.remove(&id);
+        self.remplacees.remove(&id);
+        for anciennes in self.remplacees.values_mut() {
+            anciennes.remove(&id);
+        }
     }
 
     /// The projects that hold a decision, as the indexes serve them: directly (`HAS_DECISION`),
@@ -408,62 +480,191 @@ impl IndexDecisions {
     /// scope, it is never what excludes from one (`epistemique.rs`). Empty for a decision this
     /// backend does not hold.
     pub(super) fn projets_rattaches(&self, etat: &Etat, id: Uuid) -> BTreeSet<Uuid> {
-        let Some(e) = self.par_id.get(&id) else {
-            return BTreeSet::new();
-        };
-        let mut projets = e.projets.clone();
-        for (tache, noeud) in &e.taches {
-            // Nor does a task replaced since the open grant its projects (`visible_dans`).
-            let Ok(Some(t)) = etat.taches.tache(*tache) else {
-                continue;
-            };
-            if t.noeud == *noeud {
-                if let Some(plan) = etat.plans.par_id.get(&t.plan) {
-                    projets.extend(plan.lies.iter().copied());
-                }
+        self.par_id
+            .get(&id)
+            .map(|e| e.attaches.tous_les_projets(etat))
+            .unwrap_or_default()
+    }
+
+    /// The decisions of a project, directly or through its tasks, with their node, in
+    /// `(decided_at, id)` order (a total order: Neo4j states none). For the project's graph.
+    pub(super) fn du_projet(&self, etat: &Etat, projet: Uuid) -> Vec<(DecisionNode, NodeId)> {
+        let dedans = |e: &&EntreeDecision| e.attaches.tous_les_projets(etat).contains(&projet);
+        let mut v: Vec<&EntreeDecision> = self.par_id.values().filter(dedans).collect();
+        v.sort_by(|a, b| plus_recente(b, a));
+        v.into_iter()
+            .map(|e| (e.decision.clone(), e.noeud))
+            .collect()
+    }
+
+    /// What [`Self::du_projet`] misses, and why: the quarantined decisions of `projet`, and
+    /// those that are in it only by a task that could not be read.
+    pub(super) fn quarantaine_du_projet(&self, etat: &Etat, projet: Uuid) -> Vec<&str> {
+        let dedans = |a: &Attaches| a.tous_les_projets(etat).contains(&projet);
+        let par_un_illisible = |a: &Attaches| a.illisibles.iter().any(|(_, p)| p.contains(&projet));
+        let mut raisons = Vec::new();
+        for q in &self.quarantaine {
+            if dedans(&q.attaches) || par_un_illisible(&q.attaches) {
+                raisons.push(q.raison.as_str());
             }
         }
-        projets
+        for e in self.par_id.values() {
+            if par_un_illisible(&e.attaches) && !dedans(&e.attaches) {
+                raisons.extend(e.attaches.illisibles.iter().map(|(r, _)| r.as_str()));
+            }
+        }
+        raisons
     }
 
-    /// The decisions attached DIRECTLY to a project (`HAS_DECISION`), with their node,
-    /// in `(decided_at, id)` order (a total order: Neo4j states none). For the graph
-    /// read of `agent.rs`.
-    pub(super) fn du_projet(&self, projet: Uuid) -> Vec<(DecisionNode, NodeId)> {
-        let mut v: Vec<(DecisionNode, NodeId)> = self
+    /// The decisions of a task, the first one first; `Err` when one of them could not be read.
+    pub(super) fn de_la_tache(&self, tache: Uuid) -> Result<Vec<DecisionNode>> {
+        let siennes = self.entrees_de_la_tache(tache)?;
+        Ok(siennes.into_iter().map(|e| e.decision.clone()).collect())
+    }
+
+    /// The tasks of a decision (none for one this backend does not hold); `Err` when it, or one
+    /// of them, could not be read.
+    pub(super) fn taches_de(&self, id: Uuid) -> Result<Vec<Uuid>> {
+        let lien_illisible = self
             .par_id
-            .values()
-            .filter(|e| e.projet_direct() == Some(projet))
-            .map(|e| (e.decision.clone(), e.noeud))
+            .get(&id)
+            .is_some_and(|e| !e.attaches.illisibles.is_empty());
+        if lien_illisible || self.reserves.contains(&id) {
+            bail!(
+                "la décision {id}, ou une de ses tâches, est en quarantaine (illisible à \
+                 l'ouverture) : ses tâches ne peuvent pas être lues"
+            );
+        }
+        let e = self.par_id.get(&id);
+        Ok(e.map(|e| e.attaches.taches.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
+    /// What deleting `tache` does to its decisions.
+    pub(super) fn detachement(
+        &self,
+        db: &ObrainDB,
+        etat: &Etat,
+        tache: Uuid,
+    ) -> Result<Detachement> {
+        let siennes = self.entrees_de_la_tache(tache)?;
+        if siennes.is_empty() {
+            return Ok(Detachement::default());
+        }
+        let projets = Attaches::projets_de_la_tache(etat, tache);
+        let projets = plan::projets_existants(db, &etat.projets, &projets).with_context(|| {
+            format!("la tâche {tache} a des décisions, qui seraient à laisser à son projet")
+        })?;
+        let (projets, noeuds): (BTreeSet<Uuid>, Vec<NodeId>) = projets.into_iter().unzip();
+        let mut aretes = Vec::new();
+        for e in &siennes {
+            let manquants = projets_a_rattacher(db, e.noeud, &noeuds);
+            aretes.extend(manquants.into_iter().map(|p| (p, e.noeud)));
+        }
+        Ok(Detachement {
+            ids: siennes.iter().map(|e| e.decision.id).collect(),
+            aretes,
+            projets,
+        })
+    }
+
+    /// The task is gone, its decisions are not ([`Detachement`]).
+    pub(super) fn oublier_tache(&mut self, tache: Uuid, d: &Detachement) {
+        for id in &d.ids {
+            if let Some(e) = self.par_id.get_mut(id) {
+                e.attaches.taches.remove(&tache);
+                e.attaches.projets.extend(&d.projets);
+            }
+        }
+    }
+
+    fn entrees_de_la_tache(&self, tache: Uuid) -> Result<Vec<&EntreeDecision>> {
+        let raisons: Vec<&str> = self
+            .quarantaine
+            .iter()
+            .filter(|q| q.attaches.taches.contains(&tache))
+            .map(|q| q.raison.as_str())
             .collect();
-        v.sort_by(|a, b| {
-            a.0.decided_at
-                .cmp(&b.0.decided_at)
-                .then_with(|| a.0.id.cmp(&b.0.id))
+        if !raisons.is_empty() {
+            bail!(
+                "tâche {tache} : décision(s) en quarantaine, non lue(s) à l'ouverture ({}) ; la \
+                 réponse serait partielle, elle est refusée",
+                raisons.join(" ; ")
+            );
+        }
+        let siennes = |e: &&EntreeDecision| e.attaches.taches.contains(&tache);
+        let mut v: Vec<&EntreeDecision> = self.par_id.values().filter(siennes).collect();
+        v.sort_by(|a, b| plus_recente(b, a));
+        Ok(v)
+    }
+
+    /// A list that leaves out what opening could not read says so in the log, as Neo4j does
+    /// for a node that does not decode.
+    fn signaler_les_illisibles(&self, liste: &str) {
+        for q in &self.quarantaine {
+            tracing::warn!(raison = %q.raison, "{liste} : décision laissée de côté, illisible");
+        }
+    }
+
+    /// Names a node that opening could not read, and keeps what can be said of it.
+    fn ecarter(
+        &mut self,
+        raison: String,
+        statut: Option<String>,
+        attaches: Attaches,
+        rapport: &mut RapportOuverture,
+    ) {
+        rapport.en_quarantaine.push(raison.clone());
+        self.quarantaine.push(Illisible {
+            raison,
+            statut,
+            attaches,
         });
-        v
     }
 
-    /// The quarantined decisions attached to `projet`, with their reasons:
-    /// `vue_decisions` refuses by name when this is non-empty.
-    pub(super) fn quarantaine_du_projet(&self, projet: Uuid) -> Option<&Vec<String>> {
-        self.quarantaine_par_projet.get(&projet)
+    /// The latest first; one that opening could not read, last.
+    fn trier_par_date(&self, ids: &mut [Uuid]) {
+        let date = |id: &Uuid| self.par_id.get(id).map(|e| e.decision.decided_at);
+        ids.sort_by_key(|id| Reverse((date(id), *id)));
     }
 
+    /// What `id` supersedes, then what those superseded, and so on: the nearest first, then
+    /// the latest, each one once and never itself.
+    fn chaine_de(&self, id: Uuid) -> Vec<Uuid> {
+        let mut chaine: Vec<Uuid> = Vec::new();
+        let mut niveau = vec![id];
+        while !niveau.is_empty() {
+            let suivantes: BTreeSet<Uuid> = niveau
+                .iter()
+                .filter_map(|d| self.remplacees.get(d))
+                .flatten()
+                .copied()
+                .filter(|d| *d != id && !chaine.contains(d))
+                .collect();
+            niveau = suivantes.into_iter().collect();
+            self.trier_par_date(&mut niveau);
+            chaine.extend(&niveau);
+        }
+        chaine
+    }
+
+    /// Rebuilds the index at open. After the projects and the tasks: the other end of the
+    /// links is resolved against them.
     pub(super) fn reconstruire(
         db: &ObrainDB,
         projets: &project::IndexProjets,
+        taches: &task::IndexTaches,
         rapport: &mut RapportOuverture,
     ) -> Result<Self> {
         let store = db.store();
+        let taches: HashMap<NodeId, Uuid> =
+            taches.taches.iter().map(|(id, e)| (e.noeud, *id)).collect();
         let mut index = Self::default();
-        let mut vus: Vec<(NodeId, Uuid)> = Vec::new();
-        let mut en_quarantaine: Vec<(NodeId, String)> = Vec::new();
         for noeud in store.nodes_by_label(LABEL) {
             let Some(n) = db.get_node(noeud) else {
                 let raison = format!("nœud Decision {noeud:?} : illisible");
-                rapport.en_quarantaine.push(raison.clone());
-                en_quarantaine.push((noeud, raison));
+                let attaches = Attaches::lire(db, projets, &taches, noeud);
+                index.ecarter(raison, None, attaches, rapport);
                 continue;
             };
             let get = |cle: &str| {
@@ -483,17 +684,15 @@ impl IndexDecisions {
                 rapport.brouillons_supprimes += 1;
                 continue;
             }
-            let entree = match EntreeDecision::depuis_lecteur(noeud, None, &get) {
-                Ok(v) => v,
+            let attaches = Attaches::lire(db, projets, &taches, noeud);
+            let entree = match EntreeDecision::depuis_lecteur(noeud, attaches.clone(), &get) {
+                Ok(e) => e,
                 Err(e) => {
-                    if let Some(id) =
-                        get("id").and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
-                    {
-                        index.reserves.insert(id);
-                    }
+                    let id =
+                        get("id").and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()));
+                    index.reserves.extend(id);
                     let raison = format!("nœud Decision {noeud:?} : {e}");
-                    rapport.en_quarantaine.push(raison.clone());
-                    en_quarantaine.push((noeud, raison));
+                    index.ecarter(raison, statut_brut(&get), attaches, rapport);
                     continue;
                 }
             };
@@ -504,41 +703,74 @@ impl IndexDecisions {
                 // creation never lands next to the node left in quarantine.
                 index.reserves.insert(id);
                 let raison = format!("nœud Decision {noeud:?} : id {id} déjà pris");
-                rapport.en_quarantaine.push(raison.clone());
-                en_quarantaine.push((noeud, raison));
+                index.ecarter(raison, statut_brut(&get), attaches, rapport);
                 continue;
             }
-            index.inscrire(entree);
-            vus.push((noeud, id));
-        }
-
-        // The project: the incoming `HAS_DECISION` edge of every indexed decision.
-        // A decision attached to a project absent from the project index (a node
-        // with a non-canonical id, or one quarantined at open) reads as having no
-        // project: it cannot be verified. A DIVERGENCE, named in the module doc:
-        // Neo4j has no quarantine and would return that project's id.
-        for (noeud, id) in vus {
-            let (projets, taches) = liens_du_noeud(db, projets, noeud);
             synapse::supprimer_creations_coupees(db, noeud, rapport);
-            let entree = index.par_id.get_mut(&id).expect("décision indexée");
-            entree.projets = projets;
-            entree.taches = taches;
+            index.par_id.insert(id, entree);
         }
-        // A quarantined decision keeps its `HAS_DECISION` edge on disk: record it
-        // under that project, so `vue_decisions` refuses by name instead of
-        // silently dropping a decision Neo4j would serve.
-        for (noeud, raison) in en_quarantaine {
-            let (directs, _) = liens_du_noeud(db, projets, noeud);
-            if let Some(p) = directs.first().copied() {
-                index
-                    .quarantaine_par_projet
-                    .entry(p)
-                    .or_default()
-                    .push(raison);
+        let de_noeud: HashMap<NodeId, Uuid> =
+            index.par_id.iter().map(|(id, e)| (e.noeud, *id)).collect();
+        for (noeud, id) in &de_noeud {
+            for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
+                if !db.get_edge(arete).is_some_and(|e| &*e.edge_type == SUCCEDE) {
+                    continue;
+                }
+                // One that opening could not read keeps its place in the chain, by its id.
+                let ancienne = de_noeud.get(&cible).copied().or_else(|| {
+                    let n = db.get_node(cible)?;
+                    n.get_property("id")?.as_str()?.parse().ok()
+                });
+                index.remplacees.entry(*id).or_default().extend(ancienne);
             }
         }
         Ok(index)
     }
+}
+
+/// The decisions of a deleted task survive it, held by the projects of its plan, as in Neo4j.
+#[derive(Default)]
+pub(super) struct Detachement {
+    pub(super) ids: Vec<Uuid>,
+    /// The `HAS_DECISION` edges that are missing: (project, decision).
+    aretes: Vec<(NodeId, NodeId)>,
+    projets: BTreeSet<Uuid>,
+}
+
+impl Detachement {
+    /// Draws the missing edges. Call it before any edge of the task goes.
+    pub(super) fn ecrire(&self, w: &mut Ecriture<'_>) -> Result<()> {
+        for (projet, decision) in &self.aretes {
+            w.etape()?;
+            w.db.create_edge(*projet, *decision, APPARTIENT);
+        }
+        Ok(())
+    }
+}
+
+/// Among these projects, those that do not hold the decision.
+pub(super) fn projets_a_rattacher(
+    db: &ObrainDB,
+    decision: NodeId,
+    projets: &[NodeId],
+) -> Vec<NodeId> {
+    let store = db.store();
+    let tenants: Vec<NodeId> = store
+        .edges_from(decision, Direction::Incoming)
+        .into_iter()
+        .filter(|(_, a)| db.get_edge(*a).is_some_and(|e| &*e.edge_type == APPARTIENT))
+        .map(|(source, _)| source)
+        .collect();
+    let manque = |p: &NodeId| !tenants.contains(p);
+    projets.iter().copied().filter(manque).collect()
+}
+
+/// What a new decision is attached to.
+#[derive(Clone, Copy)]
+enum Attache {
+    Rien,
+    Projet(Uuid),
+    Tache(Uuid),
 }
 
 impl ObrainGraphStore {
@@ -561,12 +793,91 @@ impl ObrainGraphStore {
         Ok(())
     }
 
+    /// The two creations: the node, its properties and the edge that attaches it, under the
+    /// draft marker.
+    async fn creer_decision(&self, decision: &DecisionNode, attache: Attache) -> Result<()> {
+        let d = decision.clone();
+        self.ecrire(
+            move || d,
+            move |d, w: &mut Ecriture<'_>| {
+                let (source, attaches) = {
+                    let etat = w.index()?;
+                    if etat.decisions.par_id.contains_key(&d.id) {
+                        bail!("une décision d'id {} existe déjà", d.id);
+                    }
+                    if etat.decisions.reserves.contains(&d.id) {
+                        bail!(
+                            "l'id {} est réservé : un nœud Decision de cet id est sur disque, \
+                             illisible à l'ouverture (quarantaine). Il n'est ni repris ni écrasé",
+                            d.id
+                        );
+                    }
+                    let mut attaches = Attaches::default();
+                    let source = match attache {
+                        Attache::Rien => None,
+                        Attache::Projet(p) => {
+                            let Some(n) = etat.projets.noeud_de(p) else {
+                                bail!(
+                                    "création d'une décision rattachée au projet {p} : projet \
+                                     inconnu de ce backend ; rien n'est créé"
+                                );
+                            };
+                            attaches.projets.insert(p);
+                            Some((n, APPARTIENT))
+                        }
+                        Attache::Tache(t) => {
+                            let Some(e) = etat.taches.tache(t)? else {
+                                // The words of the reference: the route reads them (404).
+                                bail!("Failed to create decision: Task {t} not found in Neo4j");
+                            };
+                            attaches.taches.insert(t);
+                            Some((e.noeud, ECLAIRE))
+                        }
+                    };
+                    (source, attaches)
+                };
+                let noeud = w.db.create_node(&[LABEL]);
+                #[cfg(any(test, feature = "mock-store"))]
+                w.point(Interruption::ApresLeNoeud)?;
+                w.etape()?;
+                w.poser(noeud, BROUILLON, Value::from(true));
+                #[cfg(any(test, feature = "mock-store"))]
+                w.point(Interruption::ApresLeMarqueur)?;
+                for (_k, (cle, valeur)) in proprietes_de_creation(&d).into_iter().enumerate() {
+                    w.etape()?;
+                    w.poser(noeud, cle, valeur);
+                    #[cfg(any(test, feature = "mock-store"))]
+                    w.point(Interruption::ApresLaPropriete(_k + 1))?;
+                }
+                if let Some((source, type_arete)) = source {
+                    w.etape()?;
+                    let _ = w.db.create_edge(source, noeud, type_arete);
+                }
+                #[cfg(any(test, feature = "mock-store"))]
+                w.point(Interruption::AvantLeRetraitDuMarqueur)?;
+                w.etape()?;
+                w.db.remove_node_property(noeud, BROUILLON);
+                #[cfg(any(test, feature = "mock-store"))]
+                w.point(Interruption::ApresLeRetraitDuMarqueur)?;
+                let entree = EntreeDecision::decoder(w.db, noeud, attaches).and_then(|e| {
+                    if e.decision.id == d.id {
+                        Ok(e)
+                    } else {
+                        bail!("la décision relue n'a pas l'id écrit")
+                    }
+                });
+                let entree = w.apres_ecriture(entree)?;
+                w.rendre_durable()?;
+                w.index_mut()?.decisions.publier_entree(entree);
+                Ok(())
+            },
+        )
+        .await
+    }
+
     /// The decoded state of a decision, read back from the engine after a write.
     fn relire_decision(w: &Ecriture<'_>, e: &EntreeDecision) -> Result<EntreeDecision> {
-        let mut relue = w.apres_ecriture(EntreeDecision::decoder(w.db, e.noeud, None))?;
-        relue.projets.clone_from(&e.projets);
-        relue.taches.clone_from(&e.taches);
-        Ok(relue)
+        w.apres_ecriture(EntreeDecision::decoder(w.db, e.noeud, e.attaches.clone()))
     }
 }
 
@@ -594,11 +905,8 @@ pub(super) fn poser_proprietes_de_decision(
 /// of its refusal, so a refusal is findable by grepping the contract.
 #[async_trait]
 impl DecisionStore for ObrainGraphStore {
-    async fn create_decision(&self, _task_id: Uuid, _decision: &DecisionNode) -> Result<()> {
-        refus(
-            "DecisionStore::create_decision",
-            "écrit l'arête `(Task)-[:INFORMED_BY]->(Decision)` : domaine Task non porté",
-        )
+    async fn create_decision(&self, task_id: Uuid, decision: &DecisionNode) -> Result<()> {
+        self.creer_decision(decision, Attache::Tache(task_id)).await
     }
 
     async fn create_decision_global(
@@ -606,73 +914,8 @@ impl DecisionStore for ObrainGraphStore {
         decision: &DecisionNode,
         project_id: Option<Uuid>,
     ) -> Result<()> {
-        let d = decision.clone();
-        self.ecrire(
-            move || d,
-            move |d, w: &mut Ecriture<'_>| {
-                let (projet_noeud, proprietes) = {
-                    let etat = w.index()?;
-                    if etat.decisions.par_id.contains_key(&d.id) {
-                        bail!("une décision d'id {} existe déjà", d.id);
-                    }
-                    if etat.decisions.reserves.contains(&d.id) {
-                        bail!(
-                            "l'id {} est réservé : un nœud Decision de cet id est sur disque, \
-                             illisible à l'ouverture (quarantaine). Il n'est ni repris ni écrasé",
-                            d.id
-                        );
-                    }
-                    let projet = match project_id {
-                        Some(p) => {
-                            let n = etat.projets.noeud_de(p);
-                            if n.is_none() {
-                                bail!(
-                                    "création d'une décision rattachée au projet {p} : projet \
-                                     inconnu de ce backend ; rien n'est créé"
-                                );
-                            }
-                            n
-                        }
-                        None => None,
-                    };
-                    (projet, proprietes_de_creation(&d))
-                };
-                let noeud = w.db.create_node(&[LABEL]);
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLeNoeud)?;
-                w.etape()?;
-                w.poser(noeud, BROUILLON, Value::from(true));
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLeMarqueur)?;
-                for (_k, (cle, valeur)) in proprietes.into_iter().enumerate() {
-                    w.etape()?;
-                    w.poser(noeud, cle, valeur);
-                    #[cfg(any(test, feature = "mock-store"))]
-                    w.point(Interruption::ApresLaPropriete(_k + 1))?;
-                }
-                if let Some(projet) = projet_noeud {
-                    let _ = w.db.create_edge(projet, noeud, APPARTIENT);
-                }
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::AvantLeRetraitDuMarqueur)?;
-                w.etape()?;
-                w.db.remove_node_property(noeud, BROUILLON);
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLeRetraitDuMarqueur)?;
-                let entree = EntreeDecision::decoder(w.db, noeud, project_id).and_then(|e| {
-                    if e.decision.id == d.id {
-                        Ok(e)
-                    } else {
-                        bail!("la décision relue n'a pas l'id écrit")
-                    }
-                });
-                let entree = w.apres_ecriture(entree)?;
-                w.rendre_durable()?;
-                w.index_mut()?.decisions.publier(entree);
-                Ok(())
-            },
-        )
-        .await
+        let attache = project_id.map_or(Attache::Rien, Attache::Projet);
+        self.creer_decision(decision, attache).await
     }
 
     async fn get_decision(&self, decision_id: Uuid) -> Result<Option<DecisionNode>> {
@@ -686,27 +929,17 @@ impl DecisionStore for ObrainGraphStore {
     }
 
     async fn get_decision_project_id(&self, decision_id: Uuid) -> Result<Option<String>> {
-        self.lire(|_, etat| {
-            Ok(etat
-                .decisions
-                .par_id
-                .get(&decision_id)
-                .and_then(EntreeDecision::projet_direct)
-                .map(|p| p.to_string()))
-        })
+        let projets = self.get_decision_project_ids(&[decision_id]).await?;
+        Ok(projets.get(&decision_id).map(Uuid::to_string))
     }
 
     async fn get_decision_project_ids(&self, decision_ids: &[Uuid]) -> Result<HashMap<Uuid, Uuid>> {
         self.lire(|_, etat| {
-            let mut out = HashMap::new();
-            for id in decision_ids {
-                if let Some(e) = etat.decisions.par_id.get(id) {
-                    if let Some(p) = e.projet_direct() {
-                        out.insert(*id, p);
-                    }
-                }
-            }
-            Ok(out)
+            let projet = |id: &Uuid| {
+                let projets = etat.decisions.projets_rattaches(etat, *id);
+                Some((*id, *projets.first()?))
+            };
+            Ok(decision_ids.iter().filter_map(projet).collect())
         })
     }
 
@@ -754,7 +987,7 @@ impl DecisionStore for ObrainGraphStore {
                 }
                 let entree = Self::relire_decision(w, &ancienne)?;
                 w.rendre_durable()?;
-                w.index_mut()?.decisions.publier(entree);
+                w.index_mut()?.decisions.publier_entree(entree);
                 Ok(())
             },
         )
@@ -801,7 +1034,7 @@ impl DecisionStore for ObrainGraphStore {
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLaSuppression)?;
                 w.rendre_durable()?;
-                w.index_mut()?.decisions.desinscrire(decision_id);
+                w.index_mut()?.decisions.oublier(decision_id);
                 Ok(())
             },
         )
@@ -816,8 +1049,8 @@ impl DecisionStore for ObrainGraphStore {
     ) -> Result<Vec<DecisionNode>> {
         refus(
             "DecisionStore::get_decisions_for_entity",
-            "parcourt `Task.affected_files` (INFORMED_BY) et les arêtes AFFECTS vers des \
-             entités de code : domaines non portés",
+            "suit les arêtes AFFECTS vers des entités de code : domaine non porté ; les fichiers \
+             des tâches seuls donneraient une réponse partielle",
         )
     }
 
@@ -853,7 +1086,7 @@ impl DecisionStore for ObrainGraphStore {
                 w.rendre_durable()?;
                 entree.decision.embedding_model = Some(modele);
                 entree.vecteur = VecteurStocke::Present(embedding);
-                w.index_mut()?.decisions.publier(entree);
+                w.index_mut()?.decisions.publier_entree(entree);
                 Ok(())
             },
         )
@@ -873,10 +1106,16 @@ impl DecisionStore for ObrainGraphStore {
     }
 
     async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>> {
-        refus(
-            "DecisionStore::get_all_decisions_with_task_id",
-            "lit l'arête `(Task)-[:INFORMED_BY]->(Decision)` : domaine Task non porté",
-        )
+        self.lire(|_, etat| {
+            let idx = &etat.decisions;
+            idx.signaler_les_illisibles("get_all_decisions_with_task_id");
+            let mut decisions: Vec<&EntreeDecision> = idx.par_id.values().collect();
+            decisions.sort_by(|a, b| plus_recente(a, b));
+            Ok(decisions
+                .into_iter()
+                .flat_map(|e| e.attaches.taches.iter().map(|t| (e.decision.clone(), *t)))
+                .collect())
+        })
     }
 
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>> {
@@ -931,7 +1170,7 @@ impl DecisionStore for ObrainGraphStore {
                     .values()
                     .filter(|e| {
                         !etat.decisions.reserves.contains(&e.decision.id)
-                            && projet.is_none_or(|p| e.visible_dans(etat, p))
+                            && projet.is_none_or(|p| e.attaches.tous_les_projets(etat).contains(&p))
                     })
                     .filter_map(|e| match &e.vecteur {
                         VecteurStocke::Present(v) => v.score(&requete).map(|s| (&e.decision, s)),
@@ -960,8 +1199,8 @@ impl DecisionStore for ObrainGraphStore {
     ) -> Result<Vec<DecisionNode>> {
         refus(
             "DecisionStore::get_decisions_affecting",
-            "lit les arêtes AFFECTS vers des entités de code (File/Function/… et Task) : \
-             domaines non portés",
+            "lit les arêtes AFFECTS vers des entités de code (File, Function, …) : \
+             domaine non porté",
         )
     }
 
@@ -974,8 +1213,8 @@ impl DecisionStore for ObrainGraphStore {
     ) -> Result<()> {
         refus(
             "DecisionStore::add_decision_affects",
-            "écrit une arête AFFECTS vers une entité de code (File/Function/… et Task) : \
-             domaines non portés, l'arête ne pourrait pas être écrite sans cible fantôme",
+            "écrit une arête AFFECTS vers une entité de code (File, Function, …) : \
+             domaine non porté, l'arête ne pourrait pas être écrite sans cible fantôme",
         )
     }
 
@@ -987,16 +1226,16 @@ impl DecisionStore for ObrainGraphStore {
     ) -> Result<()> {
         refus(
             "DecisionStore::remove_decision_affects",
-            "retire une arête AFFECTS vers une entité de code (File/Function/… et Task) : \
-             domaines non portés",
+            "retire une arête AFFECTS vers une entité de code (File, Function, …) : \
+             domaine non porté",
         )
     }
 
     async fn list_decision_affects(&self, _decision_id: Uuid) -> Result<Vec<AffectsRelation>> {
         refus(
             "DecisionStore::list_decision_affects",
-            "lit les arêtes AFFECTS vers des entités de code (File/Function/… et Task) : \
-             domaines non portés",
+            "lit les arêtes AFFECTS vers des entités de code (File, Function, …) : \
+             domaine non porté",
         )
     }
 
@@ -1049,7 +1288,13 @@ impl DecisionStore for ObrainGraphStore {
                 }
                 let entree = Self::relire_decision(w, &ancienne)?;
                 w.rendre_durable()?;
-                w.index_mut()?.decisions.publier(entree);
+                let mut etat = w.index_mut()?;
+                etat.decisions.publier_entree(entree);
+                etat.decisions
+                    .remplacees
+                    .entry(new_decision_id)
+                    .or_default()
+                    .insert(old_decision_id);
                 Ok(())
             },
         )
@@ -1058,28 +1303,105 @@ impl DecisionStore for ObrainGraphStore {
 
     async fn get_decision_timeline(
         &self,
-        _task_id: Option<Uuid>,
-        _from: Option<&str>,
-        _to: Option<&str>,
+        task_id: Option<Uuid>,
+        from: Option<&str>,
+        to: Option<&str>,
     ) -> Result<Vec<DecisionTimelineEntry>> {
-        refus(
-            "DecisionStore::get_decision_timeline",
-            "filtre par tâche (`(Task)-[:INFORMED_BY]->(Decision)`) : domaine Task non porté",
-        )
+        let from = from.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let to = to.map(crate::utils::parse_cypher_datetime).transpose()?;
+        self.lire(|_, etat| {
+            if let Some(tache) = task_id {
+                etat.taches.tache(tache)?;
+            }
+            let idx = &etat.decisions;
+            idx.signaler_les_illisibles("get_decision_timeline");
+            let mut entrees: Vec<&EntreeDecision> = idx
+                .par_id
+                .values()
+                .filter(|e| {
+                    let date = e.decision.decided_at;
+                    task_id.is_none_or(|t| e.attaches.taches.contains(&t))
+                        && from.is_none_or(|f| date >= f)
+                        && to.is_none_or(|t| date <= t)
+                })
+                .collect();
+            entrees.sort_by(|a, b| plus_recente(a, b));
+            let mut remplacantes: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+            for (nouvelle, anciennes) in &idx.remplacees {
+                for ancienne in anciennes {
+                    remplacantes.entry(*ancienne).or_default().push(*nouvelle);
+                }
+            }
+            for nouvelles in remplacantes.values_mut() {
+                idx.trier_par_date(nouvelles);
+            }
+            let entree = |e: &EntreeDecision| DecisionTimelineEntry {
+                decision: e.decision.clone(),
+                supersedes_chain: idx.chaine_de(e.decision.id),
+                superseded_by: remplacantes.get(&e.decision.id).map(|n| n[0]),
+            };
+            Ok(entrees.into_iter().map(entree).collect())
+        })
     }
 
     async fn list_decisions_by_status(
         &self,
-        _status: DecisionStatus,
-        _project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
-        _limit: usize,
-        _offset: usize,
+        status: DecisionStatus,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        limit: usize,
+        offset: usize,
     ) -> Result<(Vec<DecisionListItem>, usize)> {
-        refus(
-            "DecisionStore::list_decisions_by_status",
-            "lit la tâche (INFORMED_BY) et le périmètre workspace (BELONGS_TO_WORKSPACE) : \
-             domaines non portés",
-        )
+        let portee = Portee::de(None, project_id, workspace_slug);
+        let statut = status.to_string();
+        self.lire(|db, etat| {
+            let projets = portee.projets(db, etat)?;
+            let dedans = |projet: Option<Uuid>| {
+                let tous = projets.as_ref();
+                tous.is_none_or(|tous| projet.is_some_and(|p| tous.contains(&p)))
+            };
+            let dans_la_portee = |a: &Attaches| {
+                let possibles = a.projets_possibles(etat);
+                projets.is_none() || possibles.into_iter().any(|p| dedans(Some(p)))
+            };
+            let idx = &etat.decisions;
+            let mut illisibles: Vec<&str> = Vec::new();
+            for q in &idx.quarantaine {
+                let du_statut = q.statut.as_ref().is_none_or(|s| *s == statut);
+                if du_statut && dans_la_portee(&q.attaches) {
+                    illisibles.push(&q.raison);
+                }
+            }
+            let mut lignes = Vec::new();
+            for e in idx.par_id.values() {
+                if e.statut.as_ref() != Some(&statut) {
+                    continue;
+                }
+                let raisons = &e.attaches.illisibles;
+                if !raisons.is_empty() && dans_la_portee(&e.attaches) {
+                    illisibles.extend(raisons.iter().map(|(raison, _)| raison.as_str()));
+                }
+                let (tache, projet) = e.attaches.provenance(etat);
+                if dedans(projet) {
+                    lignes.push((e, tache, projet));
+                }
+            }
+            if !illisibles.is_empty() {
+                bail!(
+                    "décision(s) que l'ouverture n'a pas pu lire en entier ({}) ; la liste \
+                     serait partielle, elle est refusée",
+                    illisibles.join(" ; ")
+                );
+            }
+            lignes.sort_by(|a, b| plus_recente(a.0, b.0));
+            let total = lignes.len();
+            let page = lignes.into_iter().skip(offset).take(limit);
+            let ligne = |(e, task_id, project_id): (&EntreeDecision, _, _)| DecisionListItem {
+                decision: e.decision.clone(),
+                task_id,
+                project_id,
+            };
+            Ok((page.map(ligne).collect(), total))
+        })
     }
 }

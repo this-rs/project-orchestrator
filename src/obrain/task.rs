@@ -16,15 +16,18 @@
 //! REFUSED by name ([`REFUS`], each with its cause): `assign_task` (the `Agent`
 //! node and its `WORKING_ON` edge), `analyze_task_impact` (`MODIFIES` and
 //! `IMPORTS` between `File` nodes: the code domain), `get_task_enrichment_counts`
-//! and `get_task_enrichment_data` (notes linked to a task, decisions, chat
-//! sessions spawned for it, files discussed: domains whose task side is not
-//! ported).
+//! and `get_task_enrichment_data` (notes linked to a task, chat sessions spawned
+//! for it, files discussed: domains whose task side is not ported).
 //!
 //! # Layout (the Neo4j one)
 //!
 //! - `(:Plan)-[:HAS_TASK]->(:Task)`, `(:Task)-[:HAS_STEP]->(:Step)`,
 //!   `(:Task)-[:DEPENDS_ON]->(:Task)` (any two tasks, of any plans),
 //!   `(:DayPlan {user_id, date, updated_at})-[:INCLUDES {order}]->(:Task)`.
+//! - What a task produced hangs on it by edges that other modules write and read:
+//!   its decisions (`INFORMED_BY`, `decision.rs`), its commits (`RESOLVED_BY`,
+//!   `commit.rs`), its executions (`EXECUTES`, `planrun.rs`), the releases and
+//!   milestones that include it (`INCLUDES_TASK`, `liens.rs`).
 //! - A task's properties are those `Neo4jClient::create_task` writes, with its
 //!   lossy conventions (`title` `""` for none, `priority` `0` for none — it then
 //!   reads back `Some(0)` —, `estimated_complexity`/`estimated_minutes` `0` for
@@ -75,8 +78,8 @@
 //!   or an edge the index could not read (`incomplets`), and a task or step
 //!   carrying an edge of an unported domain (`etrangeres`) for the reads and the
 //!   cascade that would reach it (`delete_task`, `delete_step`,
-//!   `get_task_with_full_details` for `INFORMED_BY`/`MODIFIES`). No ported domain
-//!   writes such an edge; only a migrated or foreign base can hold one.
+//!   `get_task_with_full_details` for `MODIFIES`). No ported domain writes such an
+//!   edge; only a migrated or foreign base can hold one.
 //!
 //! # Atomicity
 //!
@@ -94,6 +97,10 @@
 //!   opening finishes any deletion that carries it. Without it, a crash between
 //!   the parent edge and the node would leave an orphan that opening could only
 //!   quarantine;
+//! - the decisions of a deleted task survive it, held by the projects of its plan
+//!   (`HAS_DECISION`), as in Neo4j. Those edges are drawn after the marker and
+//!   BEFORE any edge goes: while the task still has its plan, opening can draw what
+//!   is missing; once an edge is gone, they are all there;
 //! - an `INCLUDES` edge is created with its `order`; one without (a crash between
 //!   the two records) is deleted at open (Neo4j's `get_day_plan` skips it anyway);
 //! - the other multi-writes (updates, status changes, `complete_pending_steps`,
@@ -116,7 +123,9 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::liens::{self, Lie};
-use super::{plan, step, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{
+    commit, decision, plan, project, step, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture,
+};
 use crate::neo4j::models::*;
 use crate::neo4j::plan::{compute_waves_from_graph, WaveComputationResult};
 use crate::neo4j::traits::{ChampTri, SensTri, TriTaches};
@@ -129,6 +138,9 @@ pub(super) const A_TACHE: &str = "HAS_TASK";
 pub(super) const A_ETAPE: &str = "HAS_STEP";
 const A_DEPEND: &str = "DEPENDS_ON";
 const A_INCLUT: &str = "INCLUDES";
+/// What a task produced, read by the modules that write it.
+const PRODUIT: [(&str, &str); 2] = [(decision::ECLAIRE, "Decision"), (commit::RESOUT, "Commit")];
+const EXECUTE: (&str, &str) = ("EXECUTES", "AgentExecution");
 /// The draft marker of a creation: present from its first record to its last.
 pub(super) const BROUILLON: &str = "_brouillon";
 /// The marker of a deletion: set first, the node goes last.
@@ -149,13 +161,12 @@ pub const REFUS: &[(&str, &str)] = &[
     ),
     (
         "PlanStore::get_task_enrichment_counts",
-        "compte les notes liées à la tâche (LINKED_TO) et ses décisions (HAS_DECISION) : côté \
-         tâche des domaines Note et Decision non porté",
+        "compte les notes liées à la tâche (LINKED_TO) : côté tâche du domaine Note non porté",
     ),
     (
         "PlanStore::get_task_enrichment_data",
         "lit les sessions de chat lancées pour la tâche (SPAWNED_BY {task_id}), les fichiers \
-         discutés (DISCUSSED→File), les notes et les décisions : côté tâche de ces domaines non porté",
+         discutés (DISCUSSED→File) et les notes : côté tâche de ces domaines non porté",
     ),
 ];
 
@@ -198,7 +209,7 @@ fn statut_depuis(s: &str) -> Option<TaskStatus> {
 }
 
 /// A list of strings, as Neo4j stores `tags`, `acceptance_criteria`, `affected_files`.
-fn liste(v: &[String]) -> Value {
+pub(super) fn liste(v: &[String]) -> Value {
     Value::List(
         v.iter()
             .map(|x| Value::from(x.clone()))
@@ -519,6 +530,18 @@ impl IndexTaches {
         Ok(self.taches.get(&id))
     }
 
+    /// The task of a step: `Err` when the step's id is reserved by a quarantined node, `Ok(None)`
+    /// when the base holds no such step.
+    pub(super) fn tache_de_l_etape(&self, id: Uuid) -> Result<Option<Uuid>> {
+        if self.reserves_etapes.contains(&id) {
+            bail!(
+                "l'étape {id} est en quarantaine (nœud illisible à l'ouverture) : le backend obrain \
+                 ne répond pas pour elle"
+            );
+        }
+        Ok(self.etapes.get(&id).map(|e| e.tache))
+    }
+
     /// `Err` when the base holds a part of `id` (plan or task) this index could not read.
     pub(super) fn complet(&self, id: Uuid) -> Result<()> {
         if let Some(raisons) = self.incomplets.get(&id) {
@@ -646,6 +669,7 @@ impl IndexTaches {
     /// their edges, paid at open only.
     pub(super) fn reconstruire(
         db: &ObrainDB,
+        projets: &project::IndexProjets,
         plans: &plan::IndexPlans,
         rapport: &mut RapportOuverture,
     ) -> Result<Self> {
@@ -682,16 +706,6 @@ impl IndexTaches {
                 rapport.brouillons_supprimes += 1;
                 continue;
             }
-            if get(SUPPRESSION).is_some() {
-                for (cible, a) in store.edges_from(noeud, Direction::Outgoing) {
-                    if type_de(a).as_deref() == Some(A_ETAPE) && etiquette(cible) == LABEL_ETAPE {
-                        supprimer_a_l_ouverture(db, cible);
-                    }
-                }
-                supprimer_a_l_ouverture(db, noeud);
-                rapport.brouillons_supprimes += 1;
-                continue;
-            }
             // The parent: exactly one HAS_TASK from a plan this backend holds.
             let parents: Vec<NodeId> = store
                 .edges_from(noeud, Direction::Incoming)
@@ -699,11 +713,54 @@ impl IndexTaches {
                 .filter(|(_, a)| type_de(*a).as_deref() == Some(A_TACHE))
                 .map(|(src, _)| src)
                 .collect();
+            let id_brut = get("id").and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()));
+            if get(SUPPRESSION).is_some() {
+                let sortantes = store.edges_from(noeud, Direction::Outgoing);
+                let vers = |voulu: &str| -> Vec<NodeId> {
+                    let du_type =
+                        |(_, a): &&(NodeId, EdgeId)| type_de(*a).as_deref() == Some(voulu);
+                    sortantes.iter().filter(du_type).map(|(n, _)| *n).collect()
+                };
+                let decisions = vers(decision::ECLAIRE);
+                if !decisions.is_empty() {
+                    // Still in its plan, the task may not have left its decisions to the
+                    // projects yet: they get them now, or it is not deleted. The plan itself
+                    // may not read: its projects are taken from the disk.
+                    let siens = parents.iter();
+                    let siens = siens
+                        .flat_map(|p| plan::projets_sur_disque(db, projets, *p))
+                        .collect();
+                    let siens = match plan::projets_existants(db, projets, &siens) {
+                        Ok(siens) => siens,
+                        Err(e) => {
+                            index.reserves_taches.extend(id_brut);
+                            rapport.en_quarantaine.push(format!(
+                                "nœud Task {noeud:?} : suppression commencée ; ses décisions \
+                                 sont à laisser à son projet, mais {e}"
+                            ));
+                            continue;
+                        }
+                    };
+                    let siens: Vec<NodeId> = siens.into_iter().map(|(_, n)| n).collect();
+                    for d in decisions {
+                        for projet in decision::projets_a_rattacher(db, d, &siens) {
+                            db.create_edge(projet, d, decision::APPARTIENT);
+                        }
+                    }
+                }
+                for etape in vers(A_ETAPE) {
+                    if etiquette(etape) == LABEL_ETAPE {
+                        supprimer_a_l_ouverture(db, etape);
+                    }
+                }
+                supprimer_a_l_ouverture(db, noeud);
+                rapport.brouillons_supprimes += 1;
+                continue;
+            }
             let plans_parents: Vec<Uuid> = parents
                 .iter()
                 .filter_map(|p| plan_de_noeud.get(p).copied())
                 .collect();
-            let id_brut = get("id").and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()));
             let decode = lire_tache(&get).and_then(|t| match parents.len() {
                 1 if plans_parents.len() == 1 => Ok(t),
                 0 => Err(anyhow!("tâche {} sans plan (aucune arête HAS_TASK)", t.id)),
@@ -935,6 +992,7 @@ impl IndexTaches {
                     A_ETAPE if etiquette(cible) == LABEL_ETAPE => {
                         // Indexed, or quarantined (and then already noted).
                     }
+                    _ if PRODUIT.contains(&(t.as_str(), etiquette(cible).as_str())) => {}
                     _ => etrangeres.push(format!("{t} (sortante vers {})", etiquette(cible))),
                 }
             }
@@ -957,6 +1015,7 @@ impl IndexTaches {
                     liens::INCLUT_TACHE
                         if liens::ETIQUETTES_DES_PORTEURS.contains(&etiquette(source).as_str()) => {
                     }
+                    _ if EXECUTE == (t.as_str(), etiquette(source).as_str()) => {}
                     _ => etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source))),
                 }
             }
@@ -1007,7 +1066,7 @@ impl IndexTaches {
 }
 
 /// At open: a node and its edges go (a draft, or a marked deletion to finish).
-fn supprimer_a_l_ouverture(db: &ObrainDB, noeud: NodeId) {
+pub(super) fn supprimer_a_l_ouverture(db: &ObrainDB, noeud: NodeId) {
     let store = db.store();
     for (_, a) in store.edges_from(noeud, Direction::Outgoing) {
         db.delete_edge(a);
@@ -1213,14 +1272,14 @@ impl ObrainGraphStore {
             let hors: Vec<&String> = e
                 .etrangeres
                 .iter()
-                .filter(|a| a.starts_with("INFORMED_BY ") || a.starts_with("MODIFIES "))
+                .filter(|a| a.starts_with("MODIFIES "))
                 .collect();
             if !hors.is_empty() {
                 return Err(
                     anyhow::Error::new(NonPorte("PlanStore::get_task_with_full_details")).context(
                         format!(
-                            "la tâche {task_id} porte des arêtes de domaines non portés ({}) : \
-                             ses décisions et ses fichiers ne peuvent pas être lus ici",
+                            "la tâche {task_id} porte des arêtes d'un domaine non porté ({}) : \
+                             ses fichiers ne peuvent pas être lus ici",
                             hors.iter()
                                 .map(|s| s.as_str())
                                 .collect::<Vec<_>>()
@@ -1240,10 +1299,10 @@ impl ObrainGraphStore {
             Ok(Some(TaskDetails {
                 task: e.tache.clone(),
                 steps: step::etapes_triees(idx, task_id),
-                // No ported domain can link a decision or a file to a task (see the
-                // module doc), and a foreign one refuses above: these are exact.
-                decisions: vec![],
+                decisions: etat.decisions.de_la_tache(task_id)?,
                 depends_on,
+                // No ported domain can link a file to a task (see the module doc), and a
+                // foreign one refuses above: this is exact.
                 modifies_files: vec![],
             }))
         })
@@ -1426,21 +1485,13 @@ impl ObrainGraphStore {
 
     pub(super) async fn tache_supprimer(&self, task_id: Uuid) -> Result<TaskDeletion> {
         self.ecrire(
-            || TaskDeletion {
-                steps_deleted: 0,
-                deleted_decision_ids: Vec::new(),
-                detached_decision_ids: Vec::new(),
-            },
-            move |_, w: &mut Ecriture<'_>| {
-                let (noeud, etapes) = {
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let (noeud, etapes, decisions) = {
                     let etat = w.index()?;
                     let idx = &etat.taches;
                     let Some(e) = idx.tache(task_id)? else {
-                        return Ok(TaskDeletion {
-                            steps_deleted: 0,
-                            deleted_decision_ids: Vec::new(),
-                            detached_decision_ids: Vec::new(),
-                        });
+                        return Ok(TaskDeletion::default());
                     };
                     idx.complet(task_id)?;
                     let etapes: Vec<&EntreeEtape> = idx
@@ -1462,18 +1513,19 @@ impl ObrainGraphStore {
                         ))
                         .context(format!(
                             "la tâche {task_id} ou ses étapes portent des arêtes de domaines non \
-                             portés ({}) : la suppression en cascade (décisions comprises) ne peut \
-                             pas les atteindre ici",
+                             portés ({}) : la suppression en cascade ne peut pas les atteindre ici",
                             hors.join(", ")
                         )));
                     }
-                    (e.noeud, etapes.iter().map(|s| s.noeud).collect::<Vec<_>>())
+                    let decisions = etat.decisions.detachement(w.db, &etat, task_id)?;
+                    let etapes: Vec<NodeId> = etapes.iter().map(|s| s.noeud).collect();
+                    (e.noeud, etapes, decisions)
                 };
-                // Reported before `etapes` is consumed by the loop below.
-                let nb_etapes = etapes.len();
                 ecritures(w, |w| {
                     w.etape()?;
                     w.poser(noeud, SUPPRESSION, Value::from(true));
+                    // Before any edge goes: see the module doc.
+                    decisions.ecrire(w)?;
                     // Each step is marked too BEFORE any edge goes: a step whose
                     // HAS_STEP is already gone is then still recognised at open as a
                     // deletion to finish, never an orphan to quarantine.
@@ -1481,8 +1533,8 @@ impl ObrainGraphStore {
                         w.etape()?;
                         w.poser(*s, SUPPRESSION, Value::from(true));
                     }
-                    for s in etapes {
-                        detacher(w, s)?;
+                    for s in &etapes {
+                        detacher(w, *s)?;
                     }
                     detacher(w, noeud)
                 })?;
@@ -1490,15 +1542,12 @@ impl ObrainGraphStore {
                 let mut etat = w.index_mut()?;
                 etat.taches.retirer_tache(task_id);
                 etat.liens.oublier(&Lie::Tache(task_id));
-                // Neo4j's `delete_task` also deletes the decisions behind
-                // `INFORMED_BY` and reports their ids. This portage refuses that
-                // case above (non-empty `hors`) instead of deleting them, so a
-                // success here means there was none: empty is the true report,
-                // never an invented one.
+                etat.commits.oublier_source(noeud);
+                etat.decisions.oublier_tache(task_id, &decisions);
                 Ok(TaskDeletion {
-                    steps_deleted: nb_etapes,
+                    steps_deleted: etapes.len(),
                     deleted_decision_ids: Vec::new(),
-                    detached_decision_ids: Vec::new(),
+                    detached_decision_ids: decisions.ids,
                 })
             },
         )

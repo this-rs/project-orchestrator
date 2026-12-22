@@ -23,7 +23,7 @@ pub(crate) fn floor_char_boundary(s: &str, index: usize) -> usize {
 /// The instant of a date given as text, as Cypher's `datetime()` reads it, for the
 /// stores that have no Cypher: RFC 3339; without an offset it is UTC; a date alone is
 /// midnight. The other spellings Cypher accepts (a week, an ordinal day…) are an error.
-#[cfg(any(test, feature = "mock-store"))]
+#[cfg(any(test, feature = "mock-store", feature = "obrain-backend"))]
 pub(crate) fn parse_cypher_datetime(text: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
     let text = text.trim();

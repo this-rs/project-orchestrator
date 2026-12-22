@@ -184,7 +184,7 @@ impl AgentExecutionNode {
     }
 
     /// Optional string properties decided when the attempt is launched.
-    fn launch_string_props(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn launch_string_props(&self) -> Vec<(&'static str, String)> {
         let decision = self.routing_decision_id.map(|id| id.to_string());
         [
             ("routing_decision_id", &decision),
@@ -202,7 +202,7 @@ impl AgentExecutionNode {
     }
 
     /// Optional string properties known once the attempt has run.
-    fn outcome_string_props(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn outcome_string_props(&self) -> Vec<(&'static str, String)> {
         [
             ("model", &self.model),
             ("fallback_reason", &self.fallback_reason),
@@ -215,7 +215,7 @@ impl AgentExecutionNode {
     }
 
     /// Optional integer properties known once the attempt has run.
-    fn outcome_int_props(&self) -> Vec<(&'static str, i64)> {
+    pub(crate) fn outcome_int_props(&self) -> Vec<(&'static str, i64)> {
         [
             ("tokens_in", self.tokens_in),
             ("tokens_out", self.tokens_out),
@@ -386,9 +386,9 @@ pub struct CostBreakdownRow {
     pub median_duration_secs: Option<f64>,
 }
 
-/// Whether an execution belongs to the breakdown of `[from, to)` (the mock's
-/// side of the Cypher `WHERE`).
-#[cfg(any(test, feature = "mock-store"))]
+/// Whether an execution belongs to the breakdown of `[from, to)` (the Cypher `WHERE`,
+/// for the stores that have no Cypher).
+#[cfg(any(test, feature = "mock-store", feature = "obrain-backend"))]
 pub fn in_breakdown_window(
     ae: &AgentExecutionNode,
     from: DateTime<Utc>,
@@ -398,9 +398,9 @@ pub fn in_breakdown_window(
 }
 
 /// The breakdown of `executions` by `group_by`, in memory: what the Cypher of
-/// [`Neo4jClient::agent_execution_cost_breakdown_impl`] computes, for the mock
-/// store and for the tests that pin the semantics. Sorted by key.
-#[cfg(any(test, feature = "mock-store"))]
+/// [`Neo4jClient::agent_execution_cost_breakdown_impl`] computes, for the stores
+/// that have no Cypher and for the tests that pin the semantics. Sorted by key.
+#[cfg(any(test, feature = "mock-store", feature = "obrain-backend"))]
 pub fn breakdown<'a>(
     executions: impl IntoIterator<Item = &'a AgentExecutionNode>,
     group_by: CostGroupBy,

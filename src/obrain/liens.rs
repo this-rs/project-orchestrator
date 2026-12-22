@@ -433,26 +433,34 @@ impl Portee {
         }
     }
 
-    /// The plans in scope, each one once, in no order. A plan of the scope that opening
-    /// quarantined refuses the list.
-    fn plans<'a>(&self, db: &ObrainDB, etat: &'a Etat) -> Result<Vec<&'a EntreePlan>> {
-        let projets: Vec<Uuid> = match self {
-            Self::Plan(id) => return Ok(etat.plans.plan(*id)?.into_iter().collect()),
-            Self::Projet(id) if etat.projets.contient(*id) => vec![*id],
+    /// The projects in scope; `None` when it is not a matter of projects (one plan, or
+    /// everything). A project that opening quarantined refuses the list.
+    pub(super) fn projets(&self, db: &ObrainDB, etat: &Etat) -> Result<Option<BTreeSet<Uuid>>> {
+        Ok(match self {
+            Self::Plan(_) | Self::Tout => None,
+            Self::Projet(id) if etat.projets.contient(*id) => Some(BTreeSet::from([*id])),
             Self::Projet(id) => {
                 if noeud_de_cet_id(db, "Project", *id) {
                     bail!(
                         "projet {id} : un nœud de cet id est sur disque, illisible à l'ouverture \
-                         (quarantaine) ; ses plans ne peuvent pas être lus"
+                         (quarantaine) ; ce qu'il contient ne peut pas être lu"
                     );
                 }
-                return Ok(Vec::new());
+                Some(BTreeSet::new())
             }
-            Self::Espace(slug) => etat.espaces.projets_du_slug(slug).into_iter().collect(),
-            Self::Tout => {
-                refuser_les_illisibles(etat.plans.quarantaine())?;
-                return Ok(etat.plans.par_id.values().collect());
-            }
+            Self::Espace(slug) => Some(etat.espaces.projets_du_slug(slug).into_iter().collect()),
+        })
+    }
+
+    /// The plans in scope, each one once, in no order. A plan of the scope that opening
+    /// quarantined refuses the list.
+    fn plans<'a>(&self, db: &ObrainDB, etat: &'a Etat) -> Result<Vec<&'a EntreePlan>> {
+        if let Self::Plan(id) = self {
+            return Ok(etat.plans.plan(*id)?.into_iter().collect());
+        }
+        let Some(projets) = self.projets(db, etat)? else {
+            refuser_les_illisibles(etat.plans.quarantaine())?;
+            return Ok(etat.plans.par_id.values().collect());
         };
         for projet in &projets {
             refuser_les_illisibles(
