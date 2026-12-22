@@ -2097,6 +2097,40 @@ pub mod conformance {
     // 14. Timestamps: the instant, its rank, and a deadline.
     // ------------------------------------------------------------------
 
+    /// What the graph of a plan says of each task: its notes and the decisions taken in it, as
+    /// well as its steps. A task with none counts zero, an unknown id has no entry.
+    pub async fn check_task_enrichment_counts_notes_and_decisions(store: &dyn GraphStore) {
+        let p = a_project("task-enrichment");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "counted", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        let (busy, bare) = (a_task(Some("busy")), a_task(Some("bare")));
+        for task in [&busy, &bare] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        for description in ["conformance: first of the task", "conformance: second"] {
+            let decision = a_decision_with(description);
+            store.create_decision(busy.id, &decision).await.unwrap();
+        }
+        let note = a_note(Some(p.id), "conformance: linked to the task");
+        store.create_note(&note).await.unwrap();
+        store
+            .link_note_to_entity(note.id, &EntityType::Task, &busy.id.to_string(), None, None)
+            .await
+            .unwrap();
+
+        let ids = [busy.id, bare.id, Uuid::new_v4()].map(|id| id.to_string());
+        let counts = store.get_task_enrichment_counts(&ids).await.unwrap();
+        let data = store.get_task_enrichment_data(&ids).await.unwrap();
+        assert!(store.delete_note(note.id).await.unwrap());
+        store.delete_project(p.id, &p.name).await.unwrap();
+
+        let read = |id: &String| counts.get(id).map(|c| (c.note_count, c.decision_count));
+        assert_eq!(ids.each_ref().map(read), [Some((1, 2)), Some((0, 0)), None]);
+        let whole = &data[&ids[0]].counts;
+        assert_eq!((whole.note_count, whole.decision_count), (1, 2));
+    }
+
     /// A run's `started_at` is written as RFC 3339 text: it must read back as the
     /// instant it was, to the nanosecond; three encodings of one second must rank
     /// chronologically, which is not what the characters of a text sort say; and a
@@ -3857,6 +3891,7 @@ macro_rules! all_checks {
                 check_vector_ranking_with_project_filter,
                 check_vector_project_filter_recall,
                 check_numeric_typing_preserved,
+                check_task_enrichment_counts_notes_and_decisions,
                 check_datetime_roundtrip_and_arithmetic,
                 check_ordering_is_deterministic_across_pages,
                 check_consult_run_lifecycle,
