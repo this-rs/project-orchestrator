@@ -1822,10 +1822,13 @@ pub async fn reinforce_neurons(
     State(state): State<OrchestratorState>,
     Json(body): Json<ReinforceNeuronsBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    if body.note_ids.len() < 2 {
+    // Counted on DISTINCT ids, and refused before any write: `[a, a]` used to
+    // pass the guard, boost `a` twice, then fail in the store on a set of one.
+    let distinct: std::collections::HashSet<Uuid> = body.note_ids.iter().copied().collect();
+    if distinct.len() < 2 {
         return Err(AppError::BadRequest(format!(
-            "note_ids must contain at least 2 UUIDs (got {})",
-            body.note_ids.len()
+            "note_ids must contain at least 2 distinct UUIDs (got {})",
+            distinct.len()
         )));
     }
 
@@ -3321,6 +3324,22 @@ mod tests {
         let app = test_app().await;
         let body = serde_json::json!({
             "note_ids": []
+        });
+        let resp = app
+            .oneshot(auth_post("/api/notes/neurons/reinforce", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The same id twice is ONE note: refused as a bad request before any write,
+    /// not a 500 from the store after the energy was already boosted.
+    #[tokio::test]
+    async fn test_reinforce_neurons_a_duplicate_is_one_note() {
+        let app = test_app().await;
+        let id1 = uuid::Uuid::new_v4();
+        let body = serde_json::json!({
+            "note_ids": [id1, id1]
         });
         let resp = app
             .oneshot(auth_post("/api/notes/neurons/reinforce", body))
