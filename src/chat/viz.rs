@@ -722,7 +722,10 @@ impl VizDataBuilder for KnowledgeCardVizBuilder {
 
         // Truncate content for fallback
         let content_preview = if self.content.len() > 200 {
-            format!("{}...", &self.content[..200])
+            format!(
+                "{}...",
+                &self.content[..crate::utils::floor_char_boundary(&self.content, 200)]
+            )
         } else {
             self.content.clone()
         };
@@ -1507,6 +1510,21 @@ mod tests {
         assert!(block.fallback_text.contains("GOTCHA"));
         assert!(block.fallback_text.contains("🟠"));
         assert!(block.fallback_text.contains("testing"));
+    }
+
+    #[test]
+    fn a_card_is_cut_between_two_characters() {
+        let card = KnowledgeCardVizBuilder {
+            entity_type: "note".to_string(),
+            entity_id: "abc-123".to_string(),
+            kind: "gotcha".to_string(),
+            content: format!("a{}", "é".repeat(150)),
+            importance: "high".to_string(),
+            tags: vec![],
+            linked_entities: vec![],
+        };
+        let expected = format!("\na{}...", "é".repeat(99));
+        assert!(card.build_fallback().ends_with(&expected));
     }
 
     #[test]

@@ -89,7 +89,10 @@ fn content_preview(content: &str) -> String {
     // Strip leading markdown headers
     let trimmed = first_line.trim_start_matches('#').trim();
     if trimmed.len() > 120 {
-        format!("{}…", &trimmed[..120])
+        format!(
+            "{}…",
+            &trimmed[..crate::utils::floor_char_boundary(trimmed, 120)]
+        )
     } else {
         trimmed.to_string()
     }
@@ -650,6 +653,12 @@ mod tests {
         assert_eq!(content_preview("# My Title"), "My Title");
         assert_eq!(content_preview("## Sub Title"), "Sub Title");
         assert_eq!(content_preview("### Deep Title"), "Deep Title");
+    }
+
+    #[test]
+    fn a_preview_is_cut_between_two_characters() {
+        let line = format!("a{}", "é".repeat(80));
+        assert_eq!(content_preview(&line), format!("a{}…", "é".repeat(59)));
     }
 
     #[test]

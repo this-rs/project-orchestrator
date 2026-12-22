@@ -24,6 +24,8 @@ pub mod graph_handlers;
 pub mod graph_sync;
 pub mod graph_types;
 pub mod handlers;
+#[cfg(test)]
+mod health_preview_tests;
 pub mod hook_handlers;
 pub mod ingress_handlers;
 #[cfg(test)]
