@@ -8897,12 +8897,21 @@ pub struct RoadmapResponse {
     pub dependency_graph: DependencyGraphResponse,
 }
 
-/// Get project roadmap
+/// Get project roadmap. `project` is its id, or its slug: what the MCP tool
+/// `project(get_roadmap)` sends.
 pub async fn get_project_roadmap(
     State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
+    Path(project): Path<String>,
 ) -> Result<Json<RoadmapResponse>, AppError> {
     let neo4j = state.orchestrator.neo4j();
+    let project_id = match Uuid::parse_str(&project) {
+        Ok(id) => id,
+        Err(_) => {
+            let found = neo4j.get_project_by_slug(&project).await?;
+            let missing = || AppError::NotFound(format!("Project '{project}' not found"));
+            found.ok_or_else(missing)?.id
+        }
+    };
 
     // Get milestones with their tasks and progress
     let milestone_nodes = neo4j.list_project_milestones(project_id).await?;

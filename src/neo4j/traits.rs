@@ -1652,7 +1652,8 @@ pub trait ReleaseStore: Send + Sync {
     /// Get project progress stats (total, completed, in_progress, pending)
     async fn get_project_progress(&self, project_id: Uuid) -> Result<(u32, u32, u32, u32)>;
 
-    /// Get all task dependencies for a project (across all plans)
+    /// The task dependencies with both ends in the project, inside a plan or between two of
+    /// them: `(task, the task it depends on)`, each one once, by id.
     async fn get_project_task_dependencies(&self, project_id: Uuid) -> Result<Vec<(Uuid, Uuid)>>;
 
     /// Get all tasks for a project (across all plans)
