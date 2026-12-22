@@ -67,6 +67,11 @@
 //! - **Unordered Cypher results are sorted** (`get_all_synapse_weights`,
 //!   `get_project_note_entity_links`, `get_synapse_graph`): by weight then ids, so two
 //!   reads agree. `get_synapse_graph` keeps Neo4j's `LIMIT 10000` after that order.
+//! - **The degree ceiling of main (#1482) is NOT applied yet.** The contract of
+//!   `reinforce_synapses` and `coactivate_session` now says that a pair creates an edge only
+//!   when both notes have fewer than `DecayPolicy::max_degree` outgoing synapses
+//!   (`crate::notes::coactivation::plan_pairs`). These two still create it whatever the
+//!   degree: a known gap with the contract, to close in the port that follows this sync.
 //! - **Not ported, refused by name** (`analytics.rs`): the forgetting passes
 //!   (`decay_synapses`, `decay_project_synapses`, which archive an edge as
 //!   `FORGOTTEN` under a cap and a degree floor, and for which the reference store

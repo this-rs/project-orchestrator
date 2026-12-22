@@ -54,6 +54,28 @@ pub fn is_current_knowledge_at(note: &Note, now: chrono::DateTime<chrono::Utc>) 
         && note.validity_at(now) == Validity::Current
 }
 
+/// The statuses under which a note KEEPS its `SYNAPSE` edges. An edge with an
+/// end outside this set leads nowhere, and the forgetting pass archives it
+/// (`neurons::forgetting`).
+///
+/// This is deliberately WIDER than « can be served to the agent »
+/// ([`is_current_knowledge`]: `active` / `needs_review`). `stale` is in: it is
+/// set automatically by the freshness score on a note nobody confirmed for a
+/// while, it says nothing about the note being wrong, and a confirmation brings
+/// it straight back — archiving its edges on a timer would strip a note of its
+/// history for having been left alone. Only a note somebody (or the code)
+/// INVALIDATED loses its edges: `obsolete` and `archived`.
+pub const LINK_KEEPING_NOTE_STATUSES: [&str; 3] = ["active", "needs_review", "stale"];
+
+/// Whether a note of this status keeps its `SYNAPSE` edges (see
+/// [`LINK_KEEPING_NOTE_STATUSES`]).
+pub fn keeps_links(status: NoteStatus) -> bool {
+    matches!(
+        status,
+        NoteStatus::Active | NoteStatus::NeedsReview | NoteStatus::Stale
+    )
+}
+
 /// `created_by` of the audit-trail notes skill evolution writes.
 pub const SKILL_EVOLUTION_AUTHOR: &str = "skill-evolution";
 

@@ -1032,6 +1032,98 @@ mod synapse_scope {
         cleanup(&e, &ids, None).await;
     }
 
+    /// The degree ceiling of `reinforce_synapses`, on the real Cypher: a note at
+    /// `max_degree` outgoing synapses gets no new edge (and no revival of an
+    /// archived one), while its existing edges are still reinforced and the
+    /// count stays exact.
+    #[tokio::test]
+    async fn reinforce_synapses_creates_nothing_for_a_note_at_the_degree_ceiling() {
+        let Some(e) = env().await else { return };
+        let max_degree =
+            project_orchestrator::neurons::forgetting::DecayPolicy::default().max_degree;
+        let p = Uuid::new_v4();
+        let hub = make(&e, p, NoteImportance::Medium, SharingConsent::NotSet).await;
+        let mut ids = vec![hub.id];
+        let mut neighbours = Vec::new();
+        for _ in 0..max_degree {
+            let n = make(&e, p, NoteImportance::Medium, SharingConsent::NotSet).await;
+            neighbours.push((n.id, 0.5));
+            ids.push(n.id);
+        }
+        e.client.create_synapses(hub.id, &neighbours).await.unwrap();
+        let known = neighbours[0].0;
+        let fresh = make(&e, p, NoteImportance::Medium, SharingConsent::NotSet).await;
+        let old = make(&e, p, NoteImportance::Medium, SharingConsent::NotSet).await;
+        ids.extend([fresh.id, old.id]);
+        e.raw
+            .run(
+                query(
+                    "MATCH (a:Note {id: $a}), (b:Note {id: $b}) \
+                     CREATE (a)-[:FORGOTTEN {weight: 0.3}]->(b)",
+                )
+                .param("a", hub.id.to_string())
+                .param("b", old.id.to_string()),
+            )
+            .await
+            .unwrap();
+
+        // hub↔known reinforced (2), fresh↔known created (2), hub↔fresh refused.
+        let n = e
+            .client
+            .reinforce_synapses(&[hub.id, fresh.id, known], 0.1)
+            .await
+            .unwrap();
+        assert_eq!(n, 4, "the count is what was written");
+        const OUT: &str = "MATCH (a:Note {id: $ids[0]})-[s:SYNAPSE]->() RETURN count(s) AS n";
+        assert_eq!(
+            count(&e, OUT, &[hub.id]).await,
+            max_degree as i64,
+            "no new edge"
+        );
+        assert_eq!(
+            count(
+                &e,
+                "MATCH (a:Note {id: $ids[0]})-[s:SYNAPSE]-(b:Note {id: $ids[1]}) \
+                 RETURN count(s) AS n",
+                &[hub.id, fresh.id],
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(
+                &e,
+                "MATCH (a:Note {id: $ids[0]})-[s:SYNAPSE]->(b:Note {id: $ids[1]}) \
+                 WHERE s.weight > 0.59 AND s.weight < 0.61 RETURN count(s) AS n",
+                &[hub.id, known],
+            )
+            .await,
+            1,
+            "the existing edge is reinforced"
+        );
+
+        // A revival is a creation: refused, and the archive stays.
+        let revived = e
+            .client
+            .reinforce_synapses(&[hub.id, old.id], 0.1)
+            .await
+            .unwrap();
+        assert_eq!(revived, 0);
+        assert_eq!(
+            count(
+                &e,
+                "MATCH (a:Note {id: $ids[0]})-[f:FORGOTTEN]->(b:Note {id: $ids[1]}) \
+                 RETURN count(f) AS n",
+                &[hub.id, old.id],
+            )
+            .await,
+            1,
+            "archived, never destroyed"
+        );
+        assert_eq!(count(&e, OUT, &[hub.id]).await, max_degree as i64);
+        cleanup(&e, &ids, None).await;
+    }
+
     #[tokio::test]
     async fn weaken_node_synapses_leaves_cross_project_synapses_alone() {
         let Some(e) = env().await else { return };

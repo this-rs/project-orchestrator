@@ -4126,7 +4126,20 @@ mod provider_switch {
             w.graph.synapses.read().await.len()
         );
 
-        crate::chat::activation_registry::record_notes(id, [Uuid::new_v4(), Uuid::new_v4()]);
+        // Real notes of the session's project: like the Cypher, the mock welds neither an id
+        // that is no note nor a note of another project.
+        let mut in_context = Vec::new();
+        for text in ["first note in context", "second note in context"] {
+            let note = crate::notes::Note::new(
+                Some(project.id),
+                crate::notes::NoteType::Guideline,
+                text.into(),
+                "test".into(),
+            );
+            w.graph.create_note(&note).await.unwrap();
+            in_context.push(note.id);
+        }
+        crate::chat::activation_registry::record_notes(id, in_context);
         w.manager.close_session(&sid).await.unwrap();
         for _ in 0..200 {
             if !w.graph.synapses.read().await.is_empty() {

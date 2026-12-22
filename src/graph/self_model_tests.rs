@@ -332,7 +332,19 @@ async fn a_session_welds_the_notes_it_had_in_context() {
     let graph = MockGraphStore::new();
     let project = Uuid::new_v4();
     let session = Uuid::new_v4();
-    let notes: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    // Real notes of the project: like the Cypher, the mock welds neither an id that is no
+    // note nor a note of another project.
+    let mut notes: Vec<Uuid> = Vec::new();
+    for _ in 0..3 {
+        let n = crate::notes::Note::new(
+            Some(project),
+            crate::notes::NoteType::Guideline,
+            "n".into(),
+            "t".into(),
+        );
+        graph.create_note(&n).await.unwrap();
+        notes.push(n.id);
+    }
 
     let outcome = run_with(
         &graph,

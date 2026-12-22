@@ -43,6 +43,11 @@
 //!
 //! ## Other differences with the Neo4j adapter
 //!
+//! - **The dead ends of main (#1479) are NOT handled yet.** Neo4j freezes, then archives with
+//!   `forgotten_reason = 'endpoint_inactive'`, an edge with an end that no longer keeps its
+//!   links (`crate::notes::LINK_KEEPING_NOTE_STATUSES`). This pass still decays such an edge as
+//!   any other, and `PassReport::archived_inactive` stays 0: a known gap, to close in the port
+//!   that follows this sync.
 //! - **A weight that is absent or not a number refuses the pass** (Neo4j writes a null weight,
 //!   i.e. removes it), as `synapse.rs`. Non-finite policy values refuse.
 //! - **A scan refuses when a note or a decision was quarantined at open.**
