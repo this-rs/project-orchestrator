@@ -1821,7 +1821,12 @@ mod tests {
             report
         }
 
+        // Le premier passage change lui-même une donnée que les règles lisent : la session
+        // soude ses notes (SYNAPSE), et la mesure de KNOWS compte les liens forts. « Les
+        // mêmes données » ne commence donc qu'une fois ce passage fait : on compare les deux
+        // passages suivants, qui partent du même graphe.
         let first = pass(&graph, &activation, &session_notes).await;
+        pass(&graph, &activation, &session_notes).await;
         let after_first = derived_edges(&graph).await;
         let second = pass(&graph, &activation, &session_notes).await;
         let after_second = derived_edges(&graph).await;
