@@ -55,6 +55,8 @@ pub mod registry_handlers;
 #[cfg(test)]
 mod retrieval_ledger_tests;
 pub mod rfc_handlers;
+#[cfg(test)]
+mod roadmap_tests;
 pub mod routes;
 pub mod routing_handlers;
 pub mod sharing_handlers;

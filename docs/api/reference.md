@@ -780,13 +780,13 @@ curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/projects/my-project/code/search?q=authentication&limit=10"
 ```
 
-### GET /api/projects/{project_id}/roadmap -- Protected
+### GET /api/projects/{project}/roadmap -- Protected
 
-Get aggregated roadmap view.
+Get aggregated roadmap view. `{project}` is the project's id or its slug.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
-  http://localhost:8080/api/projects/{project_id}/roadmap
+  http://localhost:8080/api/projects/my-project/roadmap
 ```
 
 **Response:**
@@ -798,9 +798,12 @@ curl -H "Authorization: Bearer <JWT>" \
     "total_tasks": 45,
     "completed_tasks": 12,
     "percentage": 26.7
-  }
+  },
+  "dependency_graph": { "nodes": [...], "edges": [{ "from": "...", "to": "..." }] }
 }
 ```
+
+`dependency_graph` holds every task of the project, and the dependencies with both ends in it.
 
 ---
 

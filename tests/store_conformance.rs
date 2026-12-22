@@ -8373,6 +8373,364 @@ pub mod conformance {
             .is_err());
         store.delete_persona(persona.id).await.unwrap();
     }
+
+    // ------------------------------------------------------------------
+    // Progress: what a milestone and a project count.
+    // ------------------------------------------------------------------
+
+    /// The tasks of a milestone are those it includes and those of the plans that target it. A
+    /// task reached both ways is ONE task: in the details, the progress, the lists and the
+    /// steps, for a milestone of a project and for one of a workspace. Linking twice changes
+    /// nothing, and a plan taken off the milestone leaves only what is included directly.
+    pub async fn check_milestone_counts_a_task_reached_twice_once(store: &dyn GraphStore) {
+        use project_orchestrator::neo4j::models::{
+            MilestoneNode, MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode,
+        };
+        let p = a_project("milestone-once");
+        store.create_project(&p).await.unwrap();
+        let targeting = a_plan(p.id, "targets the milestone", 1, at(0));
+        let other = a_plan(p.id, "targets nothing", 1, at(1));
+        store.create_plan(&targeting).await.unwrap();
+        store.create_plan(&other).await.unwrap();
+        let task = |title: &str, status: TaskStatus, age: i64| TaskNode {
+            status,
+            created_at: at(age),
+            ..a_task(Some(title))
+        };
+        // The first is reached twice; the last is in no milestone.
+        let both = task("included, and in the plan", TaskStatus::Completed, 0);
+        let waiting = task("in the plan", TaskStatus::Pending, 1);
+        let stuck = task("in the plan, blocked", TaskStatus::Blocked, 2);
+        let direct = task("included only", TaskStatus::InProgress, 3);
+        let outside = task("elsewhere", TaskStatus::Pending, 4);
+        for t in [&both, &waiting, &stuck] {
+            store.create_task(targeting.id, t).await.unwrap();
+        }
+        for t in [&direct, &outside] {
+            store.create_task(other.id, t).await.unwrap();
+        }
+        for order in 0..2 {
+            let step = StepNode {
+                id: Uuid::new_v4(),
+                order,
+                description: format!("conformance step {order}"),
+                status: StepStatus::Pending,
+                verification: None,
+                created_at: Utc::now(),
+                updated_at: None,
+                completed_at: None,
+                execution_context: None,
+                persona: None,
+            };
+            store.create_step(both.id, &step).await.unwrap();
+        }
+
+        let own = MilestoneNode {
+            id: Uuid::new_v4(),
+            title: "of the project".to_string(),
+            description: None,
+            status: MilestoneStatus::Open,
+            target_date: None,
+            closed_at: None,
+            created_at: at(0),
+            project_id: p.id,
+        };
+        store.create_milestone(&own).await.unwrap();
+        let w = a_workspace("milestone-once");
+        store.create_workspace(&w).await.unwrap();
+        let shared = WorkspaceMilestoneNode {
+            id: Uuid::new_v4(),
+            workspace_id: w.id,
+            title: "of the workspace".to_string(),
+            description: None,
+            status: MilestoneStatus::Open,
+            target_date: None,
+            closed_at: None,
+            created_at: at(0),
+            tags: vec![],
+        };
+        store.create_workspace_milestone(&shared).await.unwrap();
+        for t in [&both, &direct, &both] {
+            store.add_task_to_milestone(own.id, t.id).await.unwrap();
+            store
+                .add_task_to_workspace_milestone(shared.id, t.id)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            store
+                .link_plan_to_milestone(targeting.id, own.id)
+                .await
+                .unwrap();
+            store
+                .link_plan_to_workspace_milestone(targeting.id, shared.id)
+                .await
+                .unwrap();
+        }
+
+        // Every task has the same priority: the lists go by age.
+        let expected = [both.id, waiting.id, stuck.id, direct.id];
+        let plans_of = |tasks: &[TaskWithPlan]| -> Vec<(Uuid, Uuid)> {
+            tasks.iter().map(|t| (t.task.id, t.plan_id)).collect()
+        };
+        let with_plans = vec![
+            (both.id, targeting.id),
+            (waiting.id, targeting.id),
+            (stuck.id, targeting.id),
+            (direct.id, other.id),
+        ];
+        let (_, details) = store.get_milestone_details(own.id).await.unwrap().unwrap();
+        assert_eq!(details.len(), 4, "the details repeat a task");
+        assert_eq!(id_set(&details, |t| t.id), HashSet::from(expected));
+        assert_eq!(
+            store.get_milestone_progress(own.id).await.unwrap(),
+            (4, 1, 1, 1),
+            "project milestone: (total, completed, in progress, pending)"
+        );
+        let listed = store.get_milestone_tasks(own.id).await.unwrap();
+        assert_eq!(ids(&listed, |t| t.id), expected);
+        let listed = store.get_milestone_tasks_with_plans(own.id).await.unwrap();
+        assert_eq!(plans_of(&listed), with_plans);
+        let steps = store.get_milestone_steps_batch(own.id).await.unwrap();
+        assert_eq!(steps.len(), 1, "a task without steps is not a key");
+        let orders: Vec<u32> = steps[&both.id].iter().map(|s| s.order).collect();
+        assert_eq!(orders, [0, 1]);
+
+        assert_eq!(
+            store
+                .get_workspace_milestone_progress(shared.id)
+                .await
+                .unwrap(),
+            (4, 1, 1, 1),
+            "workspace milestone: (total, completed, in progress, pending)"
+        );
+        let listed = store
+            .get_workspace_milestone_tasks(shared.id)
+            .await
+            .unwrap();
+        assert_eq!(plans_of(&listed), with_plans);
+        let steps = store
+            .get_workspace_milestone_steps(shared.id)
+            .await
+            .unwrap();
+        assert_eq!(steps.len(), 1);
+        let orders: Vec<u32> = steps[&both.id].iter().map(|s| s.order).collect();
+        assert_eq!(orders, [0, 1], "a step is repeated");
+
+        // Off the milestone, the plan takes its tasks with it, but not the included one.
+        store
+            .unlink_plan_from_milestone(targeting.id, own.id)
+            .await
+            .unwrap();
+        store
+            .unlink_plan_from_workspace_milestone(targeting.id, shared.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_milestone_progress(own.id).await.unwrap(),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(
+            store
+                .get_workspace_milestone_progress(shared.id)
+                .await
+                .unwrap(),
+            (2, 1, 1, 0)
+        );
+
+        store.delete_workspace(w.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.unwrap();
+    }
+
+    /// The progress of a project counts, after the total, the tasks completed, in progress and
+    /// PENDING: a blocked task is in the total only, as for a milestone.
+    pub async fn check_project_progress_counts_the_pending_tasks(store: &dyn GraphStore) {
+        let p = a_project("project-progress");
+        store.create_project(&p).await.unwrap();
+        for (k, statuses) in [
+            vec![TaskStatus::Completed, TaskStatus::Pending],
+            vec![TaskStatus::InProgress, TaskStatus::Pending],
+            vec![TaskStatus::Blocked, TaskStatus::Pending],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let plan = a_plan(p.id, "progress plan", 1, at(k as i64));
+            store.create_plan(&plan).await.unwrap();
+            for status in statuses {
+                let task = TaskNode {
+                    status,
+                    ..a_task(Some("counted"))
+                };
+                store.create_task(plan.id, &task).await.unwrap();
+            }
+        }
+        assert_eq!(
+            store.get_project_progress(p.id).await.unwrap(),
+            (6, 1, 1, 3),
+            "(total, completed, in progress, pending)"
+        );
+        assert_eq!(
+            store.get_project_progress(Uuid::new_v4()).await.unwrap(),
+            (0, 0, 0, 0)
+        );
+        store.delete_project(p.id, &p.name).await.unwrap();
+    }
+
+    /// The dependencies of a project are those with both ends in it: inside one of its plans as
+    /// well as from one plan to another. One with an end in another project is left out.
+    pub async fn check_project_dependencies_have_both_ends_in_the_project(store: &dyn GraphStore) {
+        let p = a_project("project-dependencies");
+        let elsewhere = a_project("project-dependencies-outside");
+        store.create_project(&p).await.unwrap();
+        store.create_project(&elsewhere).await.unwrap();
+        let one = a_plan(p.id, "one", 1, at(0));
+        let two = a_plan(p.id, "two", 1, at(1));
+        let outside = a_plan(elsewhere.id, "outside", 1, at(2));
+        for plan in [&one, &two, &outside] {
+            store.create_plan(plan).await.unwrap();
+        }
+        let first = a_task(Some("first of the plan"));
+        let second = a_task(Some("second of the same plan"));
+        let third = a_task(Some("of the other plan"));
+        let foreign = a_task(Some("of the other project"));
+        for (plan, task) in [(&one, &first), (&one, &second), (&two, &third)] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        store.create_task(outside.id, &foreign).await.unwrap();
+        for (task, on) in [
+            (&second, &first),
+            (&third, &second),
+            (&third, &foreign),
+            (&foreign, &first),
+        ] {
+            store.add_task_dependency(task.id, on.id).await.unwrap();
+        }
+
+        let edges = store.get_project_task_dependencies(p.id).await.unwrap();
+        let mut expected = vec![(second.id, first.id), (third.id, second.id)];
+        expected.sort();
+        assert_eq!(edges, expected, "in the order of the ids");
+        assert!(store
+            .get_project_task_dependencies(Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_empty());
+
+        store.delete_project(p.id, &p.name).await.unwrap();
+        store
+            .delete_project(elsewhere.id, &elsewhere.name)
+            .await
+            .unwrap();
+    }
+
+    /// The counters of many entities at once give each status its own: interrupted work is not
+    /// pending. An unknown id counts nothing.
+    pub async fn check_progress_batch_gives_each_status_its_counter(store: &dyn GraphStore) {
+        use project_orchestrator::neo4j::models::{
+            MilestoneNode, MilestoneStatus, ProgressKind, TaskCounts,
+        };
+        let p = a_project("progress-batch");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "one task per status", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        for status in [
+            TaskStatus::Completed,
+            TaskStatus::InProgress,
+            TaskStatus::Blocked,
+            TaskStatus::Pending,
+            TaskStatus::Failed,
+            TaskStatus::Interrupted,
+        ] {
+            let task = TaskNode {
+                status,
+                ..a_task(Some("counted"))
+            };
+            store.create_task(plan.id, &task).await.unwrap();
+        }
+        let milestone = MilestoneNode {
+            id: Uuid::new_v4(),
+            title: "of the batch".to_string(),
+            description: None,
+            status: MilestoneStatus::Open,
+            target_date: None,
+            closed_at: None,
+            created_at: at(0),
+            project_id: p.id,
+        };
+        store.create_milestone(&milestone).await.unwrap();
+        store
+            .link_plan_to_milestone(plan.id, milestone.id)
+            .await
+            .unwrap();
+        let one_each = TaskCounts {
+            total: 6,
+            completed: 1,
+            in_progress: 1,
+            blocked: 1,
+            pending: 1,
+            failed: 1,
+            interrupted: 1,
+        };
+        let unknown = Uuid::new_v4();
+        for (kind, id) in [
+            (ProgressKind::Plan, plan.id),
+            (ProgressKind::Project, p.id),
+            (ProgressKind::Milestone, milestone.id),
+        ] {
+            let counts = store
+                .get_progress_batch(kind, &[id, unknown])
+                .await
+                .unwrap();
+            assert_eq!(counts[&id], one_each, "{kind:?}");
+            assert_eq!(counts[&unknown], TaskCounts::default(), "{kind:?}");
+        }
+        store.delete_project(p.id, &p.name).await.unwrap();
+    }
+
+    /// A plan can belong to several projects of one workspace. The lists of that workspace show
+    /// the plan, and its tasks, once; and nothing of a project outside it.
+    pub async fn check_a_workspace_lists_a_shared_plan_and_its_tasks_once(store: &dyn GraphStore) {
+        let w = a_workspace("shared-plan");
+        store.create_workspace(&w).await.unwrap();
+        let (one, two) = (a_project("shared-one"), a_project("shared-two"));
+        let outside = a_project("shared-outside");
+        for p in [&one, &two, &outside] {
+            store.create_project(p).await.unwrap();
+        }
+        for p in [&one, &two] {
+            store.add_project_to_workspace(w.id, p.id).await.unwrap();
+        }
+        let shared = a_plan(one.id, "in both projects", 1, at(0));
+        store.create_plan(&shared).await.unwrap();
+        store.link_plan_to_project(shared.id, one.id).await.unwrap();
+        store.link_plan_to_project(shared.id, two.id).await.unwrap();
+        let foreign = a_plan(outside.id, "outside the workspace", 1, at(1));
+        store.create_plan(&foreign).await.unwrap();
+        let task = a_task(Some("of the shared plan"));
+        store.create_task(shared.id, &task).await.unwrap();
+        let elsewhere = a_task(Some("of the plan outside"));
+        store.create_task(foreign.id, &elsewhere).await.unwrap();
+
+        let slug = Some(w.slug.as_str());
+        let (plans, total) = store
+            .list_plans_filtered(None, slug, None, None, None, None, 10, 0, None, "desc")
+            .await
+            .unwrap();
+        assert_eq!((ids(&plans, |p| p.id), total), (vec![shared.id], 1));
+        let (tasks, total) = store
+            .list_all_tasks_filtered(
+                None, None, slug, None, None, None, None, None, 10, 0, None, "desc",
+            )
+            .await
+            .unwrap();
+        assert_eq!((ids(&tasks, |t| t.task.id), total), (vec![task.id], 1));
+
+        store.delete_workspace(w.id).await.unwrap();
+        for p in [&one, &two, &outside] {
+            store.delete_project(p.id, &p.name).await.unwrap();
+        }
+    }
 }
 
 // ======================================================================
@@ -8729,6 +9087,11 @@ macro_rules! all_checks {
                 check_scope_entities_workspace_consent_exclusion,
                 check_personas_for_entities,
                 check_record_persona_outcome,
+                check_milestone_counts_a_task_reached_twice_once,
+                check_project_progress_counts_the_pending_tasks,
+                check_project_dependencies_have_both_ends_in_the_project,
+                check_progress_batch_gives_each_status_its_counter,
+                check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
             ]
         );
     };

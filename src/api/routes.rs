@@ -819,9 +819,9 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/projects/{project_id}/milestones",
             get(handlers::list_milestones).post(handlers::create_milestone),
         )
-        // Roadmap (aggregated view)
+        // Roadmap (aggregated view), by id or by slug
         .route(
-            "/api/projects/{project_id}/roadmap",
+            "/api/projects/{project}/roadmap",
             get(handlers::get_project_roadmap),
         )
         // ================================================================

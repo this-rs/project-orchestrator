@@ -598,7 +598,7 @@ impl Neo4jClient {
         })
     }
 
-    /// Get project progress stats
+    /// Get project progress stats (total, completed, in_progress, pending)
     pub async fn get_project_progress(&self, project_id: Uuid) -> Result<(u32, u32, u32, u32)> {
         // Count tasks across all plans for this project
         let q = query(
@@ -607,7 +607,7 @@ impl Neo4jClient {
             RETURN count(t) AS total,
                    sum(CASE WHEN t.status = 'Completed' THEN 1 ELSE 0 END) AS completed,
                    sum(CASE WHEN t.status = 'InProgress' THEN 1 ELSE 0 END) AS in_progress,
-                   sum(CASE WHEN t.status = 'Blocked' THEN 1 ELSE 0 END) AS blocked
+                   sum(CASE WHEN t.status = 'Pending' THEN 1 ELSE 0 END) AS pending
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -617,27 +617,33 @@ impl Neo4jClient {
             let total: i64 = row.get("total")?;
             let completed: i64 = row.get("completed")?;
             let in_progress: i64 = row.get("in_progress")?;
-            let blocked: i64 = row.get("blocked")?;
+            let pending: i64 = row.get("pending")?;
             Ok((
                 total as u32,
                 completed as u32,
                 in_progress as u32,
-                blocked as u32,
+                pending as u32,
             ))
         } else {
             Ok((0, 0, 0, 0))
         }
     }
 
-    /// Get project task dependencies (all cross-plan deps)
+    /// The dependencies with both ends in the project, inside a plan or between two of them,
+    /// each one once.
+    ///
+    /// Two `MATCH`, not one: a relationship is used once per pattern, so a single one that
+    /// goes through `HAS_PLAN` on both sides never matches two tasks of the SAME plan.
     pub async fn get_project_task_dependencies(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(Uuid, Uuid)>> {
         let q = query(
             r#"
-            MATCH (project:Project {id: $project_id})-[:HAS_PLAN]->(p:Plan)-[:HAS_TASK]->(t:Task)-[:DEPENDS_ON]->(dep:Task)<-[:HAS_TASK]-(p2:Plan)<-[:HAS_PLAN]-(project)
-            RETURN t.id AS from_id, dep.id AS to_id
+            MATCH (project:Project {id: $project_id})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)-[:DEPENDS_ON]->(dep:Task)
+            MATCH (project)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(dep)
+            RETURN DISTINCT t.id AS from_id, dep.id AS to_id
+            ORDER BY from_id, to_id
             "#,
         )
         .param("project_id", project_id.to_string());
