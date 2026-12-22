@@ -14504,13 +14504,26 @@ impl AnalyticsStore for MockGraphStore {
         session: Uuid,
         provenance: &crate::graph::rules::AccountableProvenance,
     ) -> Result<usize> {
+        // Same candidates as the Cypher (`MATCH` both notes,
+        // `a.project_id = $project AND b.project_id = $project`): a note that
+        // does not exist, a global note or a note of another project is in no
+        // pair.
+        let of_project: std::collections::HashSet<Uuid> = {
+            let known = self.notes.read().await;
+            notes
+                .iter()
+                .filter(|id| known.get(id).and_then(|n| n.project_id) == Some(project))
+                .copied()
+                .collect()
+        };
         // Same ceiling as `reinforce_synapses`, and the same edges: the real
         // store welds the very `SYNAPSE` the reinforcement reads.
         let mut pairs: Vec<(Uuid, Uuid)> = Vec::new();
         for i in 0..notes.len() {
             for j in (i + 1)..notes.len() {
-                if notes[i] != notes[j] {
-                    pairs.push((notes[i], notes[j]));
+                let (a, b) = (notes[i], notes[j]);
+                if a != b && of_project.contains(&a) && of_project.contains(&b) {
+                    pairs.push((a, b));
                 }
             }
         }

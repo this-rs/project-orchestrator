@@ -3183,9 +3183,16 @@ impl Neo4jClient {
     /// a candidate only when both notes pass it AND share that project, which
     /// is the guard the write queries repeat.
     ///
-    /// Returns the plan and the degrees after it. The read and the write are
-    /// two statements: two concurrent callers can each be granted the last
-    /// free slot of a note, so the write queries check the ceiling again.
+    /// Returns the plan and the degrees after it.
+    ///
+    /// Concurrency, a known and BOUNDED overshoot: the plan (these reads) and
+    /// the write are separate statements, with no lock between them. `k`
+    /// callers that plan from the same snapshot are each granted up to a full
+    /// set of new edges for one note (`MAX_COACTIVATION_SET − 1` = 23), not
+    /// only its last free slot, so a note can end at most `23 × (k − 1)` edges
+    /// above `max_degree`. The write queries check the ceiling again, which
+    /// stops a caller that arrives after the note is full; it does not make
+    /// the plan and the write atomic. Not corrected here.
     async fn plan_synapse_pairs(
         &self,
         note_ids: &[Uuid],

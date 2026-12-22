@@ -431,7 +431,7 @@ async fn reinforce_project_files(
     file_paths: &HashSet<String>,
 ) -> (u64, usize) {
     let total_files = file_paths.len();
-    let mut all_note_ids: Vec<Uuid> = Vec::new();
+    let mut all_notes: Vec<crate::notes::Note> = Vec::new();
     let mut boost_count = 0u64;
 
     for file_path in file_paths {
@@ -456,8 +456,8 @@ async fn reinforce_project_files(
                     } else {
                         boost_count += 1;
                     }
-                    all_note_ids.push(note.id);
                 }
+                all_notes.extend(notes);
             }
             Err(e) => {
                 tracing::debug!(
@@ -469,13 +469,12 @@ async fn reinforce_project_files(
     }
 
     // Hebbian synapse reinforcement
-    // Duplicates merged in the order received (the notes of a file come sorted
-    // by importance), then cut to `MAX_COACTIVATION_SET`: a commit that touches
-    // many files used to wire the union of all their notes.
+    // The union of the files' notes, duplicates merged, RANKED, then cut to
+    // `MAX_COACTIVATION_SET`: a commit that touches many files used to wire
+    // the union of all their notes. `file_paths` is a `HashSet`, so the order
+    // the notes arrive in is arbitrary: the rank, not that order, chooses.
     let mut synapse_count = 0usize;
-    let mut seen = HashSet::new();
-    all_note_ids.retain(|id| seen.insert(*id));
-    let all_note_ids = crate::notes::coactivation::coactivation_set(all_note_ids);
+    let all_note_ids = crate::notes::coactivation::coactivation_set(&all_notes);
     if all_note_ids.len() >= 2 {
         match graph_store
             .reinforce_synapses(&all_note_ids, config.commit_synapse_boost)

@@ -113,8 +113,9 @@ pub struct ReasonFeedbackResponse {
     pub neurons_boosted: u64,
     /// Number of synapses reinforced.
     pub synapses_reinforced: usize,
-    /// Notes whose pairs were reinforced: the followed notes, cut to
-    /// `MAX_COACTIVATION_SET`. Lower than the notes sent when the set was cut.
+    /// Notes whose pairs were reinforced: the distinct followed notes, in the
+    /// order sent, cut to `MAX_COACTIVATION_SET`. Lower than the notes sent
+    /// when the set was cut or held duplicates.
     pub notes_wired: usize,
     /// Energy boost applied.
     pub energy_boost: f64,
@@ -268,8 +269,9 @@ pub async fn reason_feedback(
 
     let mut neurons_boosted = 0u64;
     let mut synapses_reinforced = 0usize;
-    // The client chooses the set: it is cut like every other co-activation.
-    let wired = crate::notes::coactivation::coactivation_set(followed_notes.clone());
+    // The client chooses the set and its order: duplicates merged, then cut
+    // like every other co-activation.
+    let wired = crate::notes::coactivation::coactivation_ids(&followed_notes);
     let mut notes_wired = 0usize;
     let mut scars_applied = 0usize;
 

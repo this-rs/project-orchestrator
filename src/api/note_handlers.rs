@@ -1855,9 +1855,10 @@ pub async fn reinforce_neurons(
         neurons_boosted += 1;
     }
 
-    // The client chooses the set: it is cut like every other co-activation
-    // (the energy boost above still reaches every note sent).
-    let wired = crate::notes::coactivation::coactivation_set(body.note_ids.clone());
+    // The client chooses the set and its order: duplicates merged, then cut
+    // like every other co-activation (the energy boost above still reaches
+    // every note sent).
+    let wired = crate::notes::coactivation::coactivation_ids(&body.note_ids);
     let synapses_reinforced = neo4j
         .reinforce_synapses(&wired, synapse_boost)
         .await

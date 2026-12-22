@@ -1007,8 +1007,12 @@ async fn run_session_co_activation(
         notes.len()
     );
     let provenance = AccountableProvenance::new(name, measure.clone())?;
+    // The production source is the activation registry, already bounded to
+    // `MAX_NOTES` distinct notes; the rule takes any measurement, so the bound
+    // is repeated here (a no-op for the registry).
+    let wired = crate::notes::coactivation::coactivation_ids(notes);
     let written = graph
-        .coactivate_session(project, notes, session, &provenance)
+        .coactivate_session(project, &wired, session, &provenance)
         .await?;
 
     Ok(RuleOutcome {
