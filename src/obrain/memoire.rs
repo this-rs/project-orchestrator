@@ -123,6 +123,7 @@
 //! write an `AFFECTS` edge (the decision domain refuses it, its targets are not ported), so a base
 //! created here holds no `AFFECTS` at all — but the count above cannot see them either way.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -211,17 +212,17 @@ struct Anciennes(HashMap<NodeId, HashMap<NodeId, Vec<Arete>>>);
 
 impl Anciennes {
     fn prendre(&mut self, db: &ObrainDB, synapse: &Arete) -> Result<Vec<Arete>> {
-        if !self.0.contains_key(&synapse.de) {
-            let mut par_cible: HashMap<NodeId, Vec<Arete>> = HashMap::new();
-            for a in aretes_de(db, synapse.de, Direction::Outgoing, OUBLIE)? {
-                par_cible.entry(a.vers).or_default().push(a);
+        let par_cible = match self.0.entry(synapse.de) {
+            Entry::Occupied(lues) => lues.into_mut(),
+            Entry::Vacant(a_lire) => {
+                let mut par_cible: HashMap<NodeId, Vec<Arete>> = HashMap::new();
+                for a in aretes_de(db, synapse.de, Direction::Outgoing, OUBLIE)? {
+                    par_cible.entry(a.vers).or_default().push(a);
+                }
+                a_lire.insert(par_cible)
             }
-            self.0.insert(synapse.de, par_cible);
-        }
-        let par_cible = self.0.get_mut(&synapse.de);
-        Ok(par_cible
-            .and_then(|m| m.remove(&synapse.vers))
-            .unwrap_or_default())
+        };
+        Ok(par_cible.remove(&synapse.vers).unwrap_or_default())
     }
 }
 
