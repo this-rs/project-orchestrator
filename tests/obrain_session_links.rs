@@ -680,16 +680,20 @@ async fn an_entity_created_again_does_not_find_its_old_links() {
     }
     store.delete_chat_session(session).await.unwrap();
     store.create_chat_session(&world.session).await.unwrap();
+    let rows = store.get_session_link_rows(&[session]).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    let again = store.create_associated_with(session, "Task", world.worked.id, "again");
+    assert!(again.await.unwrap());
     for reopened in [false, true] {
         if reopened {
             store.close().await.unwrap();
             store = open(&base).await;
         }
         let rows = store.get_session_link_rows(&[session]).await.unwrap();
-        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
         let found = store.get_sessions_for_task(world.worked.id).await.unwrap();
         // Its execution still says which session it ran in.
         let sources: Vec<&str> = found.iter().map(|s| s.source.as_str()).collect();
-        assert_eq!(sources, ["runner"]);
+        assert_eq!(sources, ["again", "runner"]);
     }
 }
