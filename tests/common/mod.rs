@@ -6,5 +6,6 @@
 use project_orchestrator::neo4j::traits::*;
 
 pub mod harness;
+pub mod linked_entities;
 pub mod metamorphic;
 pub mod throwaway;

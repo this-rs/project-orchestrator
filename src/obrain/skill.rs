@@ -100,7 +100,7 @@ use obrain_engine::ObrainDB;
 use regex::RegexBuilder;
 use uuid::Uuid;
 
-use super::{note, task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{liens, note, task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neo4j::models::DecisionNode;
 use crate::neo4j::traits::SkillStore;
@@ -616,6 +616,10 @@ pub(super) struct IndexSkills {
 }
 
 impl IndexSkills {
+    pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
+        self.par_id.get(&id).map(|e| e.noeud)
+    }
+
     fn inscrire(&mut self, e: EntreeSkill) {
         let id = e.skill.id;
         for n in e.notes.keys() {
@@ -810,32 +814,6 @@ fn aretes_entrantes(
             (&*e.edge_type == type_ && porte).then_some((e.src, a))
         })
         .collect()
-}
-
-/// DETACH DELETE of a node: its edges first, then the node.
-fn detacher(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<()> {
-    let aretes: Vec<EdgeId> =
-        w.db.store()
-            .edges_from(noeud, Direction::Outgoing)
-            .into_iter()
-            .chain(w.db.store().edges_from(noeud, Direction::Incoming))
-            .map(|(_, a)| a)
-            .collect();
-    for a in aretes {
-        w.etape()?;
-        w.db.delete_edge(a);
-    }
-    w.etape()?;
-    if !w.db.delete_node(noeud) {
-        w.interne
-            .indetermine
-            .store(true, std::sync::atomic::Ordering::Release);
-        bail!(
-            "obrain a refusé la suppression du nœud {noeud:?} APRÈS la suppression de ses \
-             arêtes : base indéterminée, redémarrer"
-        );
-    }
-    Ok(())
 }
 
 /// The skill entry of `id`, cloned (a write works on a copy and publishes it).
@@ -1064,7 +1042,7 @@ impl SkillStore for ObrainGraphStore {
                     }
                     return Ok(false);
                 };
-                detacher(w, e.noeud)?;
+                liens::supprimer_avec_ses_liens(w, format!("le skill {id}"), e.noeud)?;
                 w.rendre_durable()?;
                 w.index_mut()?.skills.desinscrire(id);
                 Ok(true)
@@ -1367,7 +1345,7 @@ impl SkillStore for ObrainGraphStore {
                     if reference || par_protocole.contains(&id.to_string()) {
                         continue;
                     }
-                    detacher(w, noeud)?;
+                    liens::supprimer_avec_ses_liens(w, format!("le skill {id}"), noeud)?;
                     supprimes.push(id);
                 }
                 w.rendre_durable()?;

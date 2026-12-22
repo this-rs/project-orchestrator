@@ -295,6 +295,10 @@ impl IndexContraintes {
         v
     }
 
+    pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
+        self.par_id.get(&id).map(|e| e.noeud)
+    }
+
     /// The plan of a constraint: `None` when there is no such constraint, `Err` when its id is
     /// that of a quarantined node.
     pub(super) fn plan_de(&self, id: Uuid) -> Result<Option<Uuid>> {

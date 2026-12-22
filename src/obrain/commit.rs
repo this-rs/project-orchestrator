@@ -17,9 +17,9 @@
 //!   has not ported. A port that answered `vec![]` would be a false success.
 //! - `link_task_to_files`: it links a task to `File` nodes, a domain not ported.
 //! - `ping_freshness_for_files`: it writes `freshness_pinged_at` on the `Note`
-//!   nodes linked to files; the note domain (`note.rs`) resolves its links only
-//!   to `Project` and `Note`, so a `Note → File` link is "unresolved" there, and
-//!   pinging such a note would be a write the note domain cannot read back.
+//!   nodes linked to files; the note domain links a note to every ported entity but
+//!   to no code (`note/ancres.rs`), so a `Note → File` link is "unresolved" there,
+//!   and no note could be found from a file.
 //! - The `TOUCHES` / `CO_CHANGED` machinery — `create_commit_touches`,
 //!   `get_commit_files`, `get_file_history`, `compute_co_changed`,
 //!   `get_co_change_graph`, `get_file_co_changers`,

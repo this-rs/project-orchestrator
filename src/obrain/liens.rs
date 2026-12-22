@@ -43,7 +43,7 @@
 //!
 //! # Deletions
 //!
-//! A holder goes with its links ([`supprimer_porteur`]): the engine deletes edges and node in
+//! A holder goes with its links ([`supprimer_avec_ses_liens`]): the engine deletes edges and node in
 //! as many records, so the marker `_suppression` is set first, and opening finishes a deletion
 //! that carries it ([`achever_les_suppressions`]). A task, a plan or a commit that goes takes
 //! its links with it the same way; its own module deletes the edges, then calls
@@ -371,15 +371,14 @@ fn progres(taches: &[&EntreeTache]) -> (u32, u32, u32, u32) {
 // Deleting a holder
 // ============================================================================
 
-/// Deletes the node of a release or a milestone and its edges. With edges, the marker goes
-/// first: a deletion cut between two of them is finished at open, it never leaves a holder
-/// with part of its links.
-pub(super) fn supprimer_porteur(
+/// Deletes a node and its edges. With edges, the marker goes first: a deletion cut between two
+/// of them is finished at open, it never leaves the node with part of its links.
+pub(super) fn supprimer_avec_ses_liens(
     w: &mut Ecriture<'_>,
-    porteur: Porteur,
+    quoi: impl fmt::Display,
     noeud: NodeId,
 ) -> Result<()> {
-    let quoi = format!("suppression : {porteur}");
+    let quoi = format!("suppression : {quoi}");
     let store = w.db.store();
     if store.out_degree(noeud) == 0 && store.in_degree(noeud) == 0 {
         return w.supprimer_noeuds(&[noeud], &quoi);
@@ -393,9 +392,17 @@ pub(super) fn supprimer_porteur(
 }
 
 /// What goes with its links under the marker, and with nothing else: a workspace takes its
-/// children (`workspace.rs`), a plan its tasks and its constraints (`plan.rs`).
-pub(super) const SUPPRIMES_AVEC_LEURS_LIENS: &[&str] =
-    &["Constraint", "Commit", "Release", "Milestone"];
+/// children (`workspace.rs`), a plan its tasks and its constraints (`plan.rs`), a protocol its
+/// states, its transitions and its runs (`protocol.rs`).
+pub(super) const SUPPRIMES_AVEC_LEURS_LIENS: &[&str] = &[
+    "Constraint",
+    "Commit",
+    "Release",
+    "Milestone",
+    "Skill",
+    "ProtocolState",
+    "ProtocolTransition",
+];
 
 /// At open, before anything is read: finishes the deletions that carry the marker, among the
 /// nodes of these labels. Answers how many.

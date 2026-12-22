@@ -114,7 +114,7 @@ const UTILISATEUR: &str = "UserProfile";
 const BRAS: &str = "RoutingArm";
 const DECISION: &str = "RoutingDecision";
 const TRAVAILLE_SUR: &str = "WORKS_ON";
-const MAJ: &str = "_maj";
+pub(super) const MAJ: &str = "_maj";
 
 // ============================================================================
 // Encoding and decoding
@@ -442,28 +442,24 @@ pub(super) fn poser_par_marqueur(
 /// read is left in place and its node stays unreadable (`lire_*` refuse a node that
 /// still carries one).
 pub(super) fn achever_les_mises_a_jour(db: &ObrainDB, label: &str) -> usize {
-    let mut achevees = 0;
-    for noeud in db.store().nodes_by_label(label) {
-        let Some(n) = db.get_node(noeud) else {
-            continue;
-        };
-        let Some(brut) = n
-            .get_property(MAJ)
-            .and_then(|v| v.as_str().map(str::to_string))
-        else {
-            continue;
-        };
-        let Ok(valeurs) = decoder_maj(&brut) else {
-            continue;
-        };
-        for (cle, v) in valeurs {
-            // hors-poser: recovery at open, outside a write closure (no `Ecriture`); open flushes after
-            db.set_node_property(noeud, &cle, v);
-        }
-        db.remove_node_property(noeud, MAJ);
-        achevees += 1;
+    let noeuds = db.store().nodes_by_label(label).into_iter();
+    noeuds.filter(|n| achever_la_mise_a_jour(db, *n)).count()
+}
+
+/// [`achever_les_mises_a_jour`] for one node: whether it had one to finish.
+pub(super) fn achever_la_mise_a_jour(db: &ObrainDB, noeud: NodeId) -> bool {
+    let brut = db
+        .get_node(noeud)
+        .and_then(|n| n.get_property(MAJ)?.as_str().map(str::to_string));
+    let Some(Ok(valeurs)) = brut.map(|brut| decoder_maj(&brut)) else {
+        return false;
+    };
+    for (cle, v) in valeurs {
+        // hors-poser: recovery at open, outside a write closure (no `Ecriture`); open flushes after
+        db.set_node_property(noeud, &cle, v);
     }
-    achevees
+    db.remove_node_property(noeud, MAJ);
+    true
 }
 
 /// A node still carrying an unreadable marker is not served.

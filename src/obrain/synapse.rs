@@ -1274,22 +1274,16 @@ impl ObrainGraphStore {
         self.lire(move |db, etat| {
             refus_si_notes_en_quarantaine(etat, "get_project_note_entity_links")?;
             let mut v: Vec<(String, String, String)> = Vec::new();
-            for (note, entite) in etat.notes.liens_du_projet(projet)? {
+            for (note, cible, entite) in etat.notes.liens_du_projet(etat, projet)? {
                 // `COALESCE(e.path, e.id, ...)`: the target's `path` property when it has
-                // one, else its id. The type is `unknown`: a `Project` or a `Note` is none of
-                // the code entities (File, Function, Struct, Trait, Enum) the Cypher names.
-                let cible = entite
-                    .parse::<Uuid>()
-                    .ok()
-                    .and_then(|u| etat.notes.noeud_de(u).or_else(|| etat.projets.noeud_de(u)));
-                let id = match cible {
-                    Some(n) => match propriete(db, n, "path")? {
-                        Some(p) => p
-                            .as_str()
-                            .map(str::to_string)
-                            .ok_or_else(|| anyhow!("nœud {n:?} : `path` n'est pas une chaîne"))?,
-                        None => entite,
-                    },
+                // one, else its id (the hash of a commit, for which Neo4j gives its internal
+                // number). The type is `unknown`: none of these is one of the code entities
+                // (File, Function, Struct, Trait, Enum) the Cypher names.
+                let id = match propriete(db, cible, "path")? {
+                    Some(p) => p
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow!("nœud {cible:?} : `path` n'est pas une chaîne"))?,
                     None => entite,
                 };
                 // Neo4j drops a row with an empty id or entity id.

@@ -26,10 +26,9 @@
 //!   domain is a sibling, not a dependency, of the episode write, and an episode is worth
 //!   more than the edge that names it. The `LIVED` edge is drawn by `link_agent_lived`
 //!   (its caller) and by `backfill_agents`, which rebuilds it from the episodes.
-//! - **`create_note` still refuses a note whose author is `agent:<uuid>`** (`note.rs`
-//!   documents it): Neo4j stamps the `Agent` node and its `AUTHORED` edge in the same write.
-//!   That refusal is kept; `link_agent_authored` / `backfill_agents` draw the edge for the
-//!   notes the base holds (a migrated base).
+//! - **`create_note` gives a note written by `agent:<uuid>` to its author** (`note.rs`), after
+//!   the note and as Neo4j does: an author that cannot be stamped is logged, never a reason to
+//!   refuse the note. A crash between the two leaves the edge to `backfill_agents`.
 //! - **Deleting a note, a session or an episode takes the agent edges with it.**
 //!   `delete_note` and `delete_chat_session` are `DETACH DELETE`s (every edge in both
 //!   directions, `tests/obrain_agents.rs` proves it). Deleting a persona, a skill or a

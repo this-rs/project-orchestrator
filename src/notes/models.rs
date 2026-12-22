@@ -1205,6 +1205,20 @@ impl Note {
             NoteType::Rfc => 365.0,          // Long-lived like patterns/guidelines
         }
     }
+
+    /// How stale this note is at `now`, from 0 to 1: the whole days since it was confirmed,
+    /// against the decay of its type and the factor of its importance, less what a recent commit
+    /// on a linked file takes off. The arithmetic of `update_staleness_scores` in Cypher.
+    pub fn staleness_at(&self, now: DateTime<Utc>) -> f64 {
+        let days_since = |date: DateTime<Utc>| (now - date).num_days() as f64;
+        let confirmed = self.last_confirmed_at.unwrap_or(self.created_at);
+        let faded = 1.0 - (-days_since(confirmed) / self.base_decay_days()).exp();
+        let pinged = self.freshness_pinged_at.map(days_since);
+        let freshness = pinged
+            .filter(|days| *days >= 0.0)
+            .map_or(0.0, |days| (-days / 30.0).exp() * 0.5);
+        (faded * self.importance.decay_factor() - freshness).clamp(0.0, 1.0)
+    }
 }
 
 // ============================================================================

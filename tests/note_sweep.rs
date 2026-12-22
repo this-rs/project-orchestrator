@@ -347,6 +347,67 @@ async fn confirming_signs_for_a_person_and_for_nobody_else() {
     );
 }
 
+/// The age of a note is the number of days since it was confirmed: a month does not start it over.
+/// (`duration.between(a, b).days` is what is LEFT of the days once the months are taken out: 100
+/// days ago reads 8, 9 or 10.) The same for the days since a commit pinged it.
+#[tokio::test]
+async fn a_note_ages_by_every_day_since_its_confirmation() {
+    let Some(Env { client, raw }) = env().await else {
+        return;
+    };
+    let store: &dyn GraphStore = &client;
+    let confirmed = |note_type: NoteType, days: i64| {
+        let content = format!("{note_type}, confirmed {days} days ago");
+        let mut note = Note::new(None, note_type, content, "alice".to_string());
+        note.last_confirmed_at = Some(chrono::Utc::now() - chrono::Duration::days(days));
+        note
+    };
+    let today = confirmed(NoteType::Tip, 0);
+    let tip = confirmed(NoteType::Tip, 100);
+    let pinged = confirmed(NoteType::Tip, 100);
+    let context = confirmed(NoteType::Context, 100);
+    let assertion = confirmed(NoteType::Assertion, 100);
+    let all = [&today, &tip, &pinged, &context, &assertion];
+    for note in all {
+        store.create_note(note).await.unwrap();
+    }
+    raw.run(
+        query("MATCH (n:Note {id: $id}) SET n.freshness_pinged_at = datetime() - duration({days: 40})")
+            .param("id", pinged.id.to_string()),
+    )
+    .await
+    .unwrap();
+
+    store.update_staleness_scores().await.unwrap();
+    let mut seen = Vec::new();
+    for note in all {
+        seen.push(read(store, note.id).await);
+        store.delete_note(note.id).await.unwrap();
+    }
+
+    // A tip fades over 90 days, a context over 30; a ping takes off half, and fades over 30.
+    let faded = |days: f64, over: f64| 1.0 - (-days / over).exp();
+    let expected = [
+        (0.0, NoteStatus::Active),
+        (faded(100.0, 90.0), NoteStatus::Active),
+        (
+            faded(100.0, 90.0) - 0.5 * (-40.0f64 / 30.0).exp(),
+            NoteStatus::Active,
+        ),
+        (faded(100.0, 30.0), NoteStatus::Stale),
+        (0.0, NoteStatus::Active),
+    ];
+    for (note, (score, status)) in seen.iter().zip(expected) {
+        assert!(
+            (note.staleness_score - score).abs() < 0.02,
+            "{}: {} instead of {score}",
+            note.content,
+            note.staleness_score
+        );
+        assert_eq!(note.status, status, "{}", note.content);
+    }
+}
+
 /// Mark a note as superseded by another, the way `note(supersede)` does.
 async fn raw_supersede(client: &Neo4jClient, id: Uuid) {
     let replacement = Note::new(

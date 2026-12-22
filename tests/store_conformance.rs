@@ -51,6 +51,7 @@ use std::sync::Arc;
 /// The backend-agnostic checks. Each one is `async fn check_x(store: &dyn GraphStore)`,
 /// panics on the first violated expectation, and cleans up after itself.
 pub mod conformance {
+    use crate::common::linked_entities::{LinkedEntities, KINDS};
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
     use project_orchestrator::graph::rules::AccountableProvenance;
@@ -2301,6 +2302,40 @@ pub mod conformance {
     // ------------------------------------------------------------------
     // 14. Timestamps: the instant, its rank, and a deadline.
     // ------------------------------------------------------------------
+
+    /// What the graph of a plan says of each task: its notes and the decisions taken in it, as
+    /// well as its steps. A task with none counts zero, an unknown id has no entry.
+    pub async fn check_task_enrichment_counts_notes_and_decisions(store: &dyn GraphStore) {
+        let p = a_project("task-enrichment");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "counted", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        let (busy, bare) = (a_task(Some("busy")), a_task(Some("bare")));
+        for task in [&busy, &bare] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        for description in ["conformance: first of the task", "conformance: second"] {
+            let decision = a_decision_with(description);
+            store.create_decision(busy.id, &decision).await.unwrap();
+        }
+        let note = a_note(Some(p.id), "conformance: linked to the task");
+        store.create_note(&note).await.unwrap();
+        store
+            .link_note_to_entity(note.id, &EntityType::Task, &busy.id.to_string(), None, None)
+            .await
+            .unwrap();
+
+        let ids = [busy.id, bare.id, Uuid::new_v4()].map(|id| id.to_string());
+        let counts = store.get_task_enrichment_counts(&ids).await.unwrap();
+        let data = store.get_task_enrichment_data(&ids).await.unwrap();
+        assert!(store.delete_note(note.id).await.unwrap());
+        store.delete_project(p.id, &p.name).await.ok();
+
+        let read = |id: &String| counts.get(id).map(|c| (c.note_count, c.decision_count));
+        assert_eq!(ids.each_ref().map(read), [Some((1, 2)), Some((0, 0)), None]);
+        let whole = &data[&ids[0]].counts;
+        assert_eq!((whole.note_count, whole.decision_count), (1, 2));
+    }
 
     /// A run's `started_at` is written as RFC 3339 text: it must read back as the
     /// instant it was, to the nanosecond; three encodings of one second must rank
@@ -10448,6 +10483,459 @@ pub mod conformance {
             store.delete_project(p.id, &p.name).await.ok();
         }
     }
+
+    // ------------------------------------------------------------------
+    // What a note is linked to, and what comes back from it.
+    // ------------------------------------------------------------------
+
+    /// The kinds of the entities this note is linked to, sorted.
+    async fn linked_kinds(store: &dyn GraphStore, note: Uuid) -> Vec<String> {
+        let anchors = store.get_note_anchors(note).await.unwrap();
+        sorted(anchors.iter().map(|a| a.entity_type.to_string()))
+    }
+
+    /// A note links to an entity of every kind, once however many times it is asked, with the
+    /// hashes of the last call. An entity that does not exist links nothing. The link goes with
+    /// the entity, and the same identifier created again does not bring it back.
+    pub async fn check_a_note_links_to_every_kind_of_entity(store: &dyn GraphStore) {
+        let e = LinkedEntities::new("note-links-all");
+        e.create(store).await;
+        let note = a_note(Some(e.project.id), "linked to everything");
+        store.create_note(&note).await.unwrap();
+        let mut linked = vec![];
+        for kind in &KINDS {
+            let id = e.id(kind);
+            let absent = match kind {
+                EntityType::Commit => "0".repeat(40),
+                _ => Uuid::new_v4().to_string(),
+            };
+            store
+                .link_note_to_entity(note.id, kind, &absent, None, None)
+                .await
+                .unwrap();
+            for signature in ["first", "last"] {
+                store
+                    .link_note_to_entity(note.id, kind, &id, Some(signature), Some("body"))
+                    .await
+                    .unwrap();
+            }
+            let notes = store.get_notes_for_entity(kind, &id).await.unwrap();
+            assert_eq!(ids(&notes, |n| n.id), vec![note.id], "{kind}");
+            let of_absent = store.get_notes_for_entity(kind, &absent).await.unwrap();
+            assert!(of_absent.is_empty(), "{kind}");
+            linked.push((kind.to_string(), id));
+        }
+        let anchors = store.get_note_anchors(note.id).await.unwrap();
+        for a in &anchors {
+            let hashes = (a.signature_hash.as_deref(), a.body_hash.as_deref());
+            assert_eq!(hashes, (Some("last"), Some("body")), "{}", a.entity_type);
+        }
+        let seen = anchors.into_iter();
+        let seen = sorted(seen.map(|a| (a.entity_type.to_string(), a.entity_id)));
+        assert_eq!(seen, sorted(linked));
+
+        // Unlinking leaves the entity, and the other links.
+        let of_skill = e.id(&EntityType::Skill);
+        for _ in 0..2 {
+            store
+                .unlink_note_from_entity(note.id, &EntityType::Skill, &of_skill)
+                .await
+                .unwrap();
+        }
+        assert!(store.get_skill(e.skill.id).await.unwrap().is_some());
+        let mut left = sorted(KINDS.iter().map(|k| k.to_string()));
+        left.retain(|k| k != "skill");
+        assert_eq!(linked_kinds(store, note.id).await, left);
+
+        for kind in &KINDS {
+            e.delete_one(store, kind).await.unwrap();
+            left.retain(|k| *k != kind.to_string());
+            assert_eq!(linked_kinds(store, note.id).await, left, "without {kind}");
+            let links = store.get_project_note_entity_links(e.project.id).await;
+            assert_eq!(links.unwrap().len(), left.len(), "without {kind}");
+        }
+        for kind in KINDS.iter().rev() {
+            e.create_one(store, kind).await;
+            let again = store.get_notes_for_entity(kind, &e.id(kind)).await.unwrap();
+            assert!(again.is_empty(), "{kind} is another one");
+        }
+        assert!(linked_kinds(store, note.id).await.is_empty());
+        for kind in &KINDS {
+            e.delete_one(store, kind).await.unwrap();
+        }
+        store.delete_note(note.id).await.unwrap();
+        store
+            .delete_project(e.project.id, &e.project.name)
+            .await
+            .ok();
+    }
+
+    /// The notes that reach a task through the graph are the active ones linked to it, of the
+    /// project asked for or of none, scored by importance, energy and scars, the best first. Those
+    /// under the score asked for are left out.
+    pub async fn check_notes_propagated_to_a_task(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "propagated").await;
+        let other = a_project("propagated-other");
+        store.create_project(&other).await.unwrap();
+        let task = a_task(Some("with notes"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let target = (EntityType::Task, task.id.to_string());
+
+        // importance x 1.25 x (1 - scars / 2) x (0.4 + 0.6 x energy)
+        let rows = [
+            (
+                "critical",
+                Some(p.id),
+                NoteImportance::Critical,
+                1.0,
+                0.0,
+                Some(1.25),
+            ),
+            ("global", None, NoteImportance::High, 1.0, 0.0, Some(1.0)),
+            (
+                "scarred",
+                Some(p.id),
+                NoteImportance::High,
+                1.0,
+                0.5,
+                Some(0.75),
+            ),
+            (
+                "low",
+                Some(p.id),
+                NoteImportance::Low,
+                1.0,
+                0.0,
+                Some(0.375),
+            ),
+            (
+                "tired",
+                Some(p.id),
+                NoteImportance::Medium,
+                0.0,
+                0.0,
+                Some(0.25),
+            ),
+            (
+                "foreign",
+                Some(other.id),
+                NoteImportance::Critical,
+                0.9,
+                0.0,
+                None,
+            ),
+        ];
+        let mut notes = vec![];
+        for (content, project, importance, energy, scar_intensity, score) in rows {
+            let mut note = a_note(project, content);
+            note.importance = importance;
+            note.energy = energy;
+            note.scar_intensity = scar_intensity;
+            store.create_note(&note).await.unwrap();
+            notes.push((note, score));
+        }
+        let mut review = a_note(Some(p.id), "to be reviewed");
+        review.status = NoteStatus::NeedsReview;
+        store.create_note(&review).await.unwrap();
+        for id in notes.iter().map(|(n, _)| n.id).chain([review.id]) {
+            store
+                .link_note_to_entity(id, &target.0, &target.1, None, None)
+                .await
+                .unwrap();
+        }
+
+        let reach = |min: f64, project: Option<Uuid>| {
+            store.get_propagated_notes(&target.0, &target.1, 2, min, None, project, false)
+        };
+        // The score of the last one is the least asked for: it is there.
+        let of_project = reach(0.25, Some(p.id)).await.unwrap();
+        let expected: Vec<(Uuid, f64)> = notes
+            .iter()
+            .filter_map(|(n, score)| score.map(|s| (n.id, s)))
+            .collect();
+        let seen: Vec<Uuid> = of_project.iter().map(|x| x.note.id).collect();
+        assert_eq!(seen, expected.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        for (x, (id, score)) in of_project.iter().zip(&expected) {
+            assert!(
+                (x.relevance_score - score).abs() < 1e-9,
+                "{}",
+                x.note.content
+            );
+            assert_eq!(x.source_entity, target.1);
+            assert_eq!(x.propagation_path, [id.to_string(), target.1.clone()]);
+            assert_eq!(x.distance, 0);
+            assert!(x.relation_path.is_empty());
+            assert_eq!(x.path_rel_weight, Some(1.0));
+            assert_eq!(x.path_pagerank, Some(0.05));
+            assert_eq!(x.scar_intensity, x.note.scar_intensity);
+        }
+        let better = reach(0.5, Some(p.id)).await.unwrap();
+        assert_eq!(better.len(), 3, "critical, global, scarred");
+        let unscoped = reach(0.2, None).await.unwrap();
+        assert_eq!(unscoped.len(), 6, "the one of the other project too");
+        // The name of what has one.
+        let project = (EntityType::Project, p.id.to_string());
+        store
+            .link_note_to_entity(notes[0].0.id, &project.0, &project.1, None, None)
+            .await
+            .unwrap();
+        let of_named = store
+            .get_propagated_notes(&project.0, &project.1, 2, 0.2, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(of_named[0].source_entity, p.name);
+        let nowhere = Uuid::new_v4().to_string();
+        let of_absent = store.get_propagated_notes(&target.0, &nowhere, 2, 0.0, None, None, false);
+        assert!(of_absent.await.unwrap().is_empty());
+        // Twenty of them, no more; those of one score by identifier, the greatest first.
+        let mut same = vec![];
+        for _ in 0..18 {
+            let note = a_note(Some(p.id), "as good as the others");
+            store.create_note(&note).await.unwrap();
+            store
+                .link_note_to_entity(note.id, &target.0, &target.1, None, None)
+                .await
+                .unwrap();
+            same.push(note.id);
+        }
+        same.sort_by(|a, b| b.cmp(a));
+        let cut = reach(0.5, Some(p.id)).await.unwrap();
+        let seen: Vec<Uuid> = cut.iter().map(|x| x.note.id).collect();
+        assert_eq!(
+            seen[..3],
+            expected[..3].iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        assert_eq!(seen[3..], same[..17]);
+
+        let all = notes.iter().map(|(n, _)| n.id).chain([review.id]);
+        for id in all.chain(same) {
+            store.delete_note(id).await.unwrap();
+        }
+        for x in [&p, &other] {
+            store.delete_project(x.id, &x.name).await.ok();
+        }
+    }
+
+    /// The notes of a workspace come to each of its projects, the most important first, then the
+    /// last written; a note put away does not, and a project outside has none. A project of two
+    /// workspaces has the notes of both, in that same order. Asked for by its own name, the
+    /// workspace answers the same.
+    pub async fn check_notes_of_a_workspace_reach_its_projects(store: &dyn GraphStore) {
+        let w = a_workspace("notes-of-workspace");
+        // Before the other by its name, and after it by what its note is worth.
+        let mut second = a_workspace("second-workspace");
+        second.name = format!("0 {}", second.name);
+        let (inside, outside) = (a_project("inside"), a_project("outside"));
+        for p in [&inside, &outside] {
+            store.create_project(p).await.unwrap();
+        }
+        for workspace in [&w, &second] {
+            store.create_workspace(workspace).await.unwrap();
+            store
+                .add_project_to_workspace(workspace.id, inside.id)
+                .await
+                .unwrap();
+        }
+        let mut notes = vec![];
+        for (workspace, importance, status, age) in [
+            (&w, NoteImportance::Low, NoteStatus::Active, 2),
+            (&w, NoteImportance::Medium, NoteStatus::NeedsReview, 3),
+            (&w, NoteImportance::Critical, NoteStatus::Archived, 1),
+            (&w, NoteImportance::Low, NoteStatus::Active, 0),
+            (&second, NoteImportance::Low, NoteStatus::Active, 4),
+        ] {
+            let mut note = a_note(None, "of the workspace");
+            (note.importance, note.status) = (importance, status);
+            note.created_at -= chrono::Duration::minutes(age);
+            store.create_note(&note).await.unwrap();
+            let id = workspace.id.to_string();
+            store
+                .link_note_to_entity(note.id, &EntityType::Workspace, &id, None, None)
+                .await
+                .unwrap();
+            notes.push(note.id);
+        }
+        let seen = store
+            .get_workspace_notes_for_project(inside.id, 0.8)
+            .await
+            .unwrap();
+        // By the word: "medium" comes after "low".
+        let in_order: Vec<Uuid> = seen.iter().map(|x| x.note.id).collect();
+        assert_eq!(in_order, [notes[1], notes[3], notes[0], notes[4]]);
+        let own = store
+            .get_notes_for_entity(&EntityType::Workspace, &w.id.to_string())
+            .await
+            .unwrap();
+        let own: Vec<Uuid> = own.iter().map(|n| n.id).collect();
+        assert_eq!(own, in_order[..3]);
+        for (x, workspace) in seen.iter().zip([&w, &w, &w, &second]) {
+            let name = format!("workspace:{}", workspace.name);
+            assert_eq!((x.relevance_score, x.distance), (0.8, 1));
+            assert_eq!(x.source_entity, name);
+            assert_eq!(x.propagation_path, [name]);
+            assert_eq!(x.relation_path.len(), 1);
+            assert_eq!(x.relation_path[0].rel_type, "BELONGS_TO");
+            assert_eq!(x.path_rel_weight, Some(1.0));
+        }
+        for p in [outside.id, Uuid::new_v4()] {
+            let none = store.get_workspace_notes_for_project(p, 0.8).await.unwrap();
+            assert!(none.is_empty());
+        }
+        for id in notes {
+            store.delete_note(id).await.unwrap();
+        }
+        for workspace in [&w, &second] {
+            store.delete_workspace(workspace.id).await.unwrap();
+        }
+        for p in [&inside, &outside] {
+            store.delete_project(p.id, &p.name).await.ok();
+        }
+    }
+
+    /// The notes of a project that are linked to nothing are linked to the project, once. The note of
+    /// what is deleted is one of them.
+    pub async fn check_orphan_notes_are_anchored_to_their_project(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "orphan-notes").await;
+        let (one, two) = (a_note(Some(p.id), "one"), a_note(Some(p.id), "two"));
+        let (held, global) = (a_note(Some(p.id), "held"), a_note(None, "global"));
+        for note in [&one, &two, &held, &global] {
+            store.create_note(note).await.unwrap();
+        }
+        store
+            .link_note_to_entity(held.id, &EntityType::Plan, &plan.id.to_string(), None, None)
+            .await
+            .unwrap();
+        for expected in [2, 0] {
+            let anchored = store.anchor_orphan_notes_to_project(p.id).await.unwrap();
+            assert_eq!(anchored, expected);
+        }
+        assert_eq!(linked_kinds(store, one.id).await, ["project"]);
+        assert_eq!(linked_kinds(store, two.id).await, ["project"]);
+        assert_eq!(linked_kinds(store, held.id).await, ["plan"]);
+        assert!(linked_kinds(store, global.id).await.is_empty());
+        let nowhere = store.anchor_orphan_notes_to_project(Uuid::new_v4()).await;
+        assert_eq!(nowhere.unwrap(), 0);
+        store.delete_plan(plan.id).await.unwrap();
+        let left_alone = store.anchor_orphan_notes_to_project(p.id).await.unwrap();
+        assert_eq!(left_alone, 1);
+        assert_eq!(linked_kinds(store, held.id).await, ["project"]);
+        for note in [&one, &two, &held, &global] {
+            store.delete_note(note.id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
+    /// The notes of a workspace are those of its projects, in a list as among those to review;
+    /// the project asked for wins over the workspace, and an unknown workspace has none.
+    pub async fn check_notes_are_listed_by_workspace(store: &dyn GraphStore) {
+        let w = a_workspace("notes-by-workspace");
+        store.create_workspace(&w).await.unwrap();
+        let (inside, outside) = (a_project("listed"), a_project("not-listed"));
+        for p in [&inside, &outside] {
+            store.create_project(p).await.unwrap();
+        }
+        store
+            .add_project_to_workspace(w.id, inside.id)
+            .await
+            .unwrap();
+        let mut notes = vec![];
+        for project in [Some(inside.id), Some(outside.id), None] {
+            let mut note = a_note(project, "to be listed");
+            note.status = NoteStatus::NeedsReview;
+            store.create_note(&note).await.unwrap();
+            notes.push(note.id);
+        }
+        let all = NoteFilters::default();
+        for (project, slug, expected) in [
+            (None, w.slug.as_str(), vec![notes[0]]),
+            (Some(outside.id), w.slug.as_str(), vec![notes[1]]),
+            (None, "no-such-workspace", vec![]),
+        ] {
+            let (listed, total) = store.list_notes(project, Some(slug), &all).await.unwrap();
+            assert_eq!(ids(&listed, |n| n.id), expected, "{slug}");
+            assert_eq!(total, expected.len(), "{slug}");
+            let reviewed = store
+                .get_notes_needing_review(project, Some(slug))
+                .await
+                .unwrap();
+            assert_eq!(ids(&reviewed, |n| n.id), expected, "{slug}");
+        }
+        for id in notes {
+            store.delete_note(id).await.unwrap();
+        }
+        store.delete_workspace(w.id).await.unwrap();
+        for p in [&inside, &outside] {
+            store.delete_project(p.id, &p.name).await.ok();
+        }
+    }
+
+    /// What the graph of a plan shows of a task: its steps in order with their status, the
+    /// sessions started for it and how many each started in turn. An unknown identifier has an
+    /// empty entry.
+    pub async fn check_task_enrichment_details(store: &dyn GraphStore) {
+        let (p, plan) = task_fixture(store, "enriched").await;
+        let task = a_task(Some("shown"));
+        store.create_task(plan.id, &task).await.unwrap();
+        for (order, status, verification) in [
+            (1, StepStatus::InProgress, None),
+            (0, StepStatus::Completed, Some("by a test")),
+        ] {
+            let step = StepNode {
+                status,
+                ..a_step(order, &format!("step {order}"), verification)
+            };
+            store.create_step(task.id, &step).await.unwrap();
+        }
+        let sessions = [0, 1, 2].map(a_dated_session);
+        for session in &sessions {
+            store.create_chat_session(session).await.unwrap();
+        }
+        let [parent, started, child] = sessions.each_ref().map(|s| s.id.to_string());
+        for (from, to, task) in [(&started, &parent, Some(task.id)), (&child, &started, None)] {
+            store
+                .create_spawned_by_relation(from, to, "delegate", None, task)
+                .await
+                .unwrap();
+        }
+
+        let asked = [task.id.to_string(), Uuid::new_v4().to_string()];
+        let data = store.get_task_enrichment_data(&asked).await.unwrap();
+        for session in sessions.iter().rev() {
+            store.delete_chat_session(session.id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+
+        let shown = &data[&asked[0]];
+        assert_eq!(
+            (shown.counts.step_count, shown.counts.completed_step_count),
+            (2, 1)
+        );
+        let steps: Vec<_> = shown
+            .steps
+            .iter()
+            .map(|s| {
+                let verification = s.verification.as_deref().filter(|v| !v.is_empty());
+                (s.order, &*s.description, &*s.status, verification)
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (0, "step 0", "Completed", Some("by a test")),
+                (1, "step 1", "InProgress", None),
+            ]
+        );
+        let seen: Vec<_> = shown
+            .sessions
+            .iter()
+            .map(|s| (&s.session_id, s.child_count))
+            .collect();
+        assert_eq!(seen, [(&started, 1)]);
+        assert!(shown.discussed_files.is_empty());
+        let unknown = &data[&asked[1]];
+        assert!(unknown.steps.is_empty() && unknown.sessions.is_empty());
+        assert_eq!(unknown.counts.step_count, 0);
+    }
 }
 
 // ======================================================================
@@ -10639,6 +11127,30 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
         "check_session_link_rows",
         "link_session_to_run links a run that does not exist, keeps the first plan and task it was given and never reads those of \
          the run (Neo4j: an unknown run links nothing, the last call wins, the plan of the run is the default)",
+    ),
+    mock(
+        "check_a_note_links_to_every_kind_of_entity",
+        "link_note_to_entity links to an entity that does not exist, adds an anchor at every call, and the anchor outlives the \
+         entity (Neo4j: MATCH then MERGE, and DETACH DELETE)",
+    ),
+    mock(
+        "check_notes_propagated_to_a_task",
+        "get_propagated_notes scores without the page rank nor the scars, and names no path (Neo4j: importance x 1.25 x (1 - scars / 2) \
+         x (0.4 + 0.6 x energy), the note then the entity)",
+    ),
+    mock(
+        "check_notes_of_a_workspace_reach_its_projects",
+        "get_workspace_notes_for_project gives the archived notes too, in the order of a map, and names the workspace by its slug \
+         (Neo4j: active or to be reviewed, the most important first, by its name)",
+    ),
+    mock(
+        "check_orphan_notes_are_anchored_to_their_project",
+        "anchor_orphan_notes_to_project links nothing and answers 0 (Neo4j: every note of the project that is linked to nothing)",
+    ),
+    mock(
+        "check_task_enrichment_details",
+        "get_task_enrichment_data gives the steps in the order they were created, and the sessions a test has seeded (Neo4j: by \
+         order then id, and the sessions whose SPAWNED_BY edge names the task)",
     ),
     mock(
         "check_plan_project_lists",
@@ -11067,6 +11579,31 @@ session_link_checks!(mock_session_links, MockFactory);
 session_link_checks!(neo4j_session_links, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 session_link_checks!(obrain_session_links, ObrainFactory);
+
+/// What a note is linked to and what comes back from it, and what the graph of a plan shows of its
+/// tasks (obrain: `src/obrain/note/ancres.rs`, `src/obrain/enrichissement.rs`).
+macro_rules! note_link_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_note_links_to_every_kind_of_entity,
+                check_notes_propagated_to_a_task,
+                check_notes_of_a_workspace_reach_its_projects,
+                check_orphan_notes_are_anchored_to_their_project,
+                check_notes_are_listed_by_workspace,
+                check_task_enrichment_counts_notes_and_decisions,
+                check_task_enrichment_details,
+            ]
+        );
+    };
+}
+
+note_link_checks!(mock_note_links, MockFactory);
+note_link_checks!(neo4j_note_links, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+note_link_checks!(obrain_note_links, ObrainFactory);
 
 /// The auth domain: users, refresh tokens and MCP tokens (`AuthStore`), on the
 /// same fixtures for every backend that has ported it (obrain: `src/obrain/auth.rs`).

@@ -33,7 +33,7 @@ use super::{Ecriture, NonPorte, ObrainGraphStore};
 use crate::neo4j::models::{StepNode, StepStatus};
 use crate::plan::models::UpdateStepRequest;
 
-fn nom_statut(s: &StepStatus) -> &'static str {
+pub(super) fn nom_statut(s: &StepStatus) -> &'static str {
     match s {
         StepStatus::Pending => "Pending",
         StepStatus::InProgress => "InProgress",

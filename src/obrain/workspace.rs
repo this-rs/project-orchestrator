@@ -129,7 +129,7 @@ const BROUILLON: &str = "_brouillon";
 /// with the workspace. Opening finishes a deletion that carries it.
 const SUPPRESSION: &str = "_suppression";
 
-const APPARTIENT: &str = "BELONGS_TO_WORKSPACE";
+pub(super) const APPARTIENT: &str = "BELONGS_TO_WORKSPACE";
 const A_JALON: &str = "HAS_WORKSPACE_MILESTONE";
 const A_RESSOURCE: &str = "HAS_RESOURCE";
 const A_COMPOSANT: &str = "HAS_COMPONENT";
@@ -180,6 +180,14 @@ impl IndexEspaces {
         self.jalons.get(&id).map(|f| f.noeud)
     }
 
+    pub(super) fn noeud_de_ressource(&self, id: Uuid) -> Option<NodeId> {
+        self.ressources.get(&id).map(|f| f.noeud)
+    }
+
+    pub(super) fn noeud_de_composant(&self, id: Uuid) -> Option<NodeId> {
+        self.composants.get(&id).map(|f| f.noeud)
+    }
+
     /// Every milestone, for `liens.rs`.
     pub(super) fn porteurs(&self) -> impl Iterator<Item = (NodeId, Porteur)> + '_ {
         let jalons = self.jalons.iter();
@@ -222,6 +230,18 @@ impl IndexEspaces {
     /// The node of a workspace this backend serves.
     pub(super) fn noeud_d_espace(&self, id: Uuid) -> Option<NodeId> {
         self.espaces.get(&id).map(|f| f.noeud)
+    }
+
+    /// Whether this node is a workspace this backend serves.
+    pub(super) fn sert(&self, noeud: NodeId) -> bool {
+        self.espaces.values().any(|f| f.noeud == noeud)
+    }
+
+    /// The workspaces a project belongs to: their node, their name.
+    pub(super) fn espaces_du_projet(&self, projet: Uuid) -> impl Iterator<Item = (NodeId, &str)> {
+        let ids = self.espaces_de.get(&projet).into_iter().flatten();
+        ids.filter_map(|id| self.espaces.get(id))
+            .map(|f| (f.noeud, f.valeur.name.as_str()))
     }
 
     /// The projects linked to the workspace `id` (`BELONGS_TO_WORKSPACE`), or `None` when
@@ -1323,7 +1343,7 @@ impl WorkspaceStore for ObrainGraphStore {
                     return Ok(());
                 };
                 let porteur = Porteur::JalonEspace(id);
-                liens::supprimer_porteur(w, porteur, noeud)?;
+                liens::supprimer_avec_ses_liens(w, porteur, noeud)?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 etat.espaces.oublier_jalon(id);
@@ -1534,7 +1554,7 @@ impl WorkspaceStore for ObrainGraphStore {
                 let Some(noeud) = trouve else {
                     return Ok(());
                 };
-                w.supprimer_noeuds(&[noeud], &format!("suppression du ressource {id}"))?;
+                liens::supprimer_avec_ses_liens(w, format!("la ressource {id}"), noeud)?;
                 w.rendre_durable()?;
                 w.index_mut()?.espaces.oublier_ressource(id);
                 Ok(())
@@ -1842,7 +1862,7 @@ impl WorkspaceStore for ObrainGraphStore {
                     return Ok(());
                 };
                 // DETACH DELETE: the component's dependencies and mappings go with it.
-                w.supprimer_noeuds(&[noeud], &format!("suppression du composant {id}"))?;
+                liens::supprimer_avec_ses_liens(w, format!("le composant {id}"), noeud)?;
                 w.rendre_durable()?;
                 w.index_mut()?.espaces.oublier_composant(id);
                 Ok(())

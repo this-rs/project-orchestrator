@@ -1533,6 +1533,24 @@ impl Neo4jClient {
     const DEFAULT_PROPAGATION_RELATIONS: &'static [&'static str] =
         &["CONTAINS", "IMPORTS", "CALLS"];
 
+    /// The relations a propagation follows: those asked for that are allowed, else the default.
+    pub(crate) fn propagation_relations(requested: Option<&[String]>) -> Vec<&'static str> {
+        let allowed = |r: &String| {
+            let upper = r.to_uppercase();
+            let mut relations = Self::ALLOWED_PROPAGATION_RELATIONS.iter();
+            relations.find(|allowed| **allowed == upper).copied()
+        };
+        let followed: Vec<_> = requested
+            .into_iter()
+            .flatten()
+            .filter_map(allowed)
+            .collect();
+        if followed.is_empty() {
+            return Self::DEFAULT_PROPAGATION_RELATIONS.to_vec();
+        }
+        followed
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn get_propagated_notes(
         &self,
@@ -1592,26 +1610,7 @@ impl Neo4jClient {
         // Build the relation traversal pattern from the whitelist.
         // If relation_types is None, use the default (CONTAINS|IMPORTS|CALLS).
         // Only whitelisted relations are allowed to prevent Cypher injection.
-        let rel_pattern = match relation_types {
-            Some(types) => {
-                let filtered: Vec<&str> = types
-                    .iter()
-                    .filter_map(|r| {
-                        let upper = r.to_uppercase();
-                        Self::ALLOWED_PROPAGATION_RELATIONS
-                            .iter()
-                            .find(|&&allowed| allowed == upper)
-                            .copied()
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    Self::DEFAULT_PROPAGATION_RELATIONS.join("|")
-                } else {
-                    filtered.join("|")
-                }
-            }
-            None => Self::DEFAULT_PROPAGATION_RELATIONS.join("|"),
-        };
+        let rel_pattern = Self::propagation_relations(relation_types).join("|");
 
         // Build the target match clause. For relative file paths, use ENDS WITH
         // to match against the suffix of the absolute path stored in Neo4j.
@@ -2159,6 +2158,10 @@ impl Neo4jClient {
     /// that decays as `exp(-days_since_ping / 30)` (time constant 30 days, i.e.
     /// a half-life of ~20.8 days). This means actively-maintained
     /// code keeps its linked notes fresher.
+    ///
+    /// Days are counted with `duration.inDays`. The `days` of a `duration.between` are what is
+    /// left once the months are taken out: read that way, an age starts over every month and no
+    /// note ever becomes stale.
     pub async fn update_staleness_scores(&self) -> Result<usize> {
         self.capabilities()
             .require("Neo4j", Capability::DatetimeArithmetic)?;
@@ -2169,7 +2172,7 @@ impl Neo4jClient {
             MATCH (n:Note)
             WHERE n.status = 'active' AND n.note_type <> 'assertion'
             WITH n,
-                 duration.between(
+                 duration.inDays(
                      datetime(n.last_confirmed_at),
                      datetime()
                  ).days AS days_since_confirmed,
@@ -2191,7 +2194,7 @@ impl Neo4jClient {
                  END AS decay_factor,
                  CASE
                      WHEN n.freshness_pinged_at IS NOT NULL
-                     THEN duration.between(datetime(n.freshness_pinged_at), datetime()).days
+                     THEN duration.inDays(datetime(n.freshness_pinged_at), datetime()).days
                      ELSE -1
                  END AS days_since_ping
             WITH n, days_since_confirmed, base_decay_days, decay_factor,
@@ -4909,5 +4912,25 @@ mod dead_end_archive_tests {
             crate::notes::LINK_KEEPING_NOTE_STATUSES,
             ["active", "needs_review", "stale"]
         );
+    }
+}
+
+#[cfg(test)]
+mod propagation_relations_tests {
+    use super::*;
+
+    /// They are written into the Cypher text: only those of the list are, whatever is asked for.
+    #[test]
+    fn a_propagation_follows_the_relations_of_the_list_and_no_other() {
+        let asked = |relations: &[&str]| {
+            let relations: Vec<String> = relations.iter().map(|r| r.to_string()).collect();
+            Neo4jClient::propagation_relations(Some(&relations))
+        };
+        let default = ["CONTAINS", "IMPORTS", "CALLS"];
+        assert_eq!(Neo4jClient::propagation_relations(None), default);
+        assert_eq!(asked(&[]), default);
+        assert_eq!(asked(&["CALLS]-() DETACH DELETE n //"]), default);
+        let mixed = ["affects", "unknown", "Calls"];
+        assert_eq!(asked(&mixed), ["AFFECTS", "CALLS"]);
     }
 }

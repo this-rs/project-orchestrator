@@ -10277,9 +10277,13 @@ impl PlanStore for MockGraphStore {
         let tasks = self.tasks.read().await;
         let steps_store = self.steps.read().await;
         let task_steps_map = self.task_steps.read().await;
+        let anchors = self.note_anchors.read().await;
+        let task_decisions = self.task_decisions.read().await;
         for tid in task_ids {
             if let Ok(uuid) = tid.parse::<Uuid>() {
                 if tasks.contains_key(&uuid) {
+                    let on_task =
+                        |a: &NoteAnchor| a.entity_type == EntityType::Task && a.entity_id == *tid;
                     let step_ids = task_steps_map.get(&uuid).cloned().unwrap_or_default();
                     let step_count = step_ids.len();
                     let completed_step_count = step_ids
@@ -10296,8 +10300,11 @@ impl PlanStore for MockGraphStore {
                         TaskEnrichmentCounts {
                             step_count,
                             completed_step_count,
-                            note_count: 0,
-                            decision_count: 0,
+                            note_count: anchors
+                                .values()
+                                .filter(|of_note| of_note.iter().any(on_task))
+                                .count(),
+                            decision_count: task_decisions.get(&uuid).map_or(0, Vec::len),
                         },
                     );
                 }
@@ -13710,28 +13717,19 @@ impl NoteStore for MockGraphStore {
     }
 
     async fn update_staleness_scores(&self) -> Result<usize> {
-        let mut notes = self.notes.write().await;
-        let mut count = 0;
         let now = Utc::now();
-        for n in notes.values_mut() {
-            if n.status == NoteStatus::Active {
-                if let Some(confirmed_at) = n.last_confirmed_at {
-                    let days = (now - confirmed_at).num_days() as f64;
-                    let base_days = n.base_decay_days();
-                    let decay = n.importance.decay_factor();
-                    let raw_staleness = (days * decay / base_days).clamp(0.0, 1.0);
-
-                    // Freshness discount: recent commit touches reduce staleness
-                    let freshness_discount = if let Some(pinged_at) = n.freshness_pinged_at {
-                        let days_since_ping = (now - pinged_at).num_days() as f64;
-                        (-days_since_ping / 30.0_f64).exp() * 0.5
-                    } else {
-                        0.0
-                    };
-
-                    n.staleness_score = (raw_staleness - freshness_discount).clamp(0.0, 1.0);
-                    count += 1;
+        let mut count = 0;
+        for n in self.notes.write().await.values_mut() {
+            if n.status != NoteStatus::Active || n.note_type == crate::notes::NoteType::Assertion {
+                continue;
+            }
+            let staleness = n.staleness_at(now);
+            if (n.staleness_score - staleness).abs() > 0.01 {
+                n.staleness_score = staleness;
+                if staleness > 0.8 {
+                    n.status = NoteStatus::Stale;
                 }
+                count += 1;
             }
         }
         Ok(count)
