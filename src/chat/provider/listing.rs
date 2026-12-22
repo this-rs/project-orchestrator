@@ -8,7 +8,9 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use nexus_claude::agent::{Capabilities, HealthStatus, ProviderError, ProviderHealth};
+use nexus_claude::agent::{
+    Capabilities, HealthStatus, ProviderError, ProviderHealth, ReasoningEffort,
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -25,6 +27,12 @@ pub struct ModelEntry {
     pub alias: Option<String>,
     /// Capabilities of THIS model (A4).
     pub capabilities: Value,
+    /// Reasoning efforts the model takes: absent = unknown, empty = it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_efforts: Option<Vec<ReasoningEffort>>,
+    /// Effort it runs at when nobody asks one, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<ReasoningEffort>,
 }
 
 impl ModelEntry {
@@ -34,6 +42,8 @@ impl ModelEntry {
             id: id.into(),
             alias,
             capabilities: serde_json::to_value(caps).unwrap_or(Value::Null),
+            supported_efforts: None,
+            default_effort: None,
         }
     }
 }

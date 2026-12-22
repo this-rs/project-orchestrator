@@ -1119,6 +1119,9 @@ async fn instance_models(state: &OrchestratorState, id: &str) -> Result<Value, A
     if listed.is_empty() {
         return Ok(json!(stored));
     }
+    if let Some(manager) = state.chat_manager.as_ref() {
+        manager.effort_catalog.keep(&record.id, &listed);
+    }
     // A real Codex catalogue may have deliberately removed an unsupported configured default.
     let default = record.default_model.as_deref().filter(|default| {
         record.kind != "codex" || listed.iter().any(|model| model.id == *default)

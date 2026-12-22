@@ -975,6 +975,7 @@ mod tests {
 
     fn request(cwd: &str, mode: Option<&str>) -> ChatRequest {
         ChatRequest {
+            effort: None,
             file_scope_lifted: false,
             access: None,
             routing_pool: None,
