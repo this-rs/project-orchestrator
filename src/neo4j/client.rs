@@ -38,6 +38,7 @@ const EXPECTED_CONSTRAINTS: &[&str] = &[
     "epistemic_ingestion_id",
     "epistemic_observation_id",
     "epistemic_deduction_id",
+    "consult_run_id",
     "workspace_id",
     "workspace_slug",
     "workspace_milestone_id",
@@ -485,6 +486,8 @@ impl Neo4jClient {
             "CREATE CONSTRAINT epistemic_ingestion_id IF NOT EXISTS FOR (i:Ingestion) REQUIRE i.id IS UNIQUE",
             "CREATE CONSTRAINT epistemic_observation_id IF NOT EXISTS FOR (o:Observation) REQUIRE o.id IS UNIQUE",
             "CREATE CONSTRAINT epistemic_deduction_id IF NOT EXISTS FOR (d:Deduction) REQUIRE d.id IS UNIQUE",
+            // Consultations (RFC 2026-12 « agents d'espace »): MERGEd on their id.
+            "CREATE CONSTRAINT consult_run_id IF NOT EXISTS FOR (r:ConsultRun) REQUIRE r.id IS UNIQUE",
             // Workspace constraints
             "CREATE CONSTRAINT workspace_id IF NOT EXISTS FOR (w:Workspace) REQUIRE w.id IS UNIQUE",
             "CREATE CONSTRAINT workspace_slug IF NOT EXISTS FOR (w:Workspace) REQUIRE w.slug IS UNIQUE",

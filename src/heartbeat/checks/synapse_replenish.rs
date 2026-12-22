@@ -65,8 +65,11 @@ impl HeartbeatCheck for SynapseReplenishCheck {
         // `backfill_synapses` self-gates: it lists only notes that have an embedding
         // but no synapses, and returns early when there are none. So calling it
         // unconditionally is cheap on a healthy graph and rebuilds a depleted one.
-        // `min_similarity = 0.0` auto-calibrates the threshold from the existing
-        // weight distribution (falls back to 0.75 when the graph is empty).
+        // `min_similarity = 0.0` asks for the calibrated threshold: the p70 of the
+        // existing weights, never below 0.75 (`calibrated_min_similarity`). The
+        // calibration can only be stricter than the default: stored weights decay,
+        // so an unfloored p70 collapsed and linked unrelated notes. Fewer than 4
+        // existing weights: 0.75.
         let nm = NoteManager::new(ctx.graph.clone(), search);
         // project_id: None — this check intentionally sweeps ALL projects
         // globally (unlike the bounded, project-scoped self-heal now embedded

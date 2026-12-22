@@ -1822,10 +1822,13 @@ pub async fn reinforce_neurons(
     State(state): State<OrchestratorState>,
     Json(body): Json<ReinforceNeuronsBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    if body.note_ids.len() < 2 {
+    // Counted on DISTINCT ids, and refused before any write: `[a, a]` used to
+    // pass the guard, boost `a` twice, then fail in the store on a set of one.
+    let distinct: std::collections::HashSet<Uuid> = body.note_ids.iter().copied().collect();
+    if distinct.len() < 2 {
         return Err(AppError::BadRequest(format!(
-            "note_ids must contain at least 2 UUIDs (got {})",
-            body.note_ids.len()
+            "note_ids must contain at least 2 distinct UUIDs (got {})",
+            distinct.len()
         )));
     }
 
@@ -1855,8 +1858,12 @@ pub async fn reinforce_neurons(
         neurons_boosted += 1;
     }
 
+    // The client chooses the set and its order: duplicates merged, then cut
+    // like every other co-activation (the energy boost above still reaches
+    // every note sent).
+    let wired = crate::notes::coactivation::coactivation_ids(&body.note_ids);
     let synapses_reinforced = neo4j
-        .reinforce_synapses(&body.note_ids, synapse_boost)
+        .reinforce_synapses(&wired, synapse_boost)
         .await
         .map_err(AppError::Internal)?;
 
@@ -1877,6 +1884,7 @@ pub async fn reinforce_neurons(
     Ok(Json(serde_json::json!({
         "neurons_boosted": neurons_boosted,
         "synapses_reinforced": synapses_reinforced,
+        "notes_wired": wired.len(),
         "energy_boost": energy_boost,
         "synapse_boost": synapse_boost,
     })))
@@ -1990,6 +1998,55 @@ pub async fn purge_auto_observed(
 #[derive(Debug, Default, Deserialize)]
 pub struct PurgeAutoObservedBody {
     /// Restrict to one project; absent = the whole instance.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    /// `true` (the default) reports and writes nothing.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+/// POST /api/notes/neurons/archive-inactive — the synapses that lead nowhere
+///
+/// A `SYNAPSE` with an end that no longer keeps its links (the note is
+/// obsolete or archived; a stale note keeps them) was never cleaned by any
+/// status change. This reports how many there
+/// are (`to_archive`) and how many of them were reinforced enough to be kept
+/// for ever (`protected`); when `dry_run` is false it ARCHIVES them as
+/// `:FORGOTTEN` (`forgotten_reason = 'endpoint_inactive'`). Nothing is ever
+/// deleted, and `dry_run` defaults to TRUE.
+///
+/// Writing needs a project: `dry_run = false` without `project_id` answers 400
+/// (`archive_inactive_requires_project`) and writes nothing. Without a project
+/// only the dry run — the instance-wide count — is served.
+///
+/// The work is `neurons::forgetting::archive_inactive_synapses`, so the HTTP
+/// route and the MCP action cannot drift apart; this function is only the wire.
+pub async fn archive_inactive_synapses(
+    State(state): State<OrchestratorState>,
+    Json(body): Json<ArchiveInactiveSynapsesBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let dry_run = body.dry_run.unwrap_or(true);
+    // The caller's mistake, not the server's: 400, before anything is read.
+    if let Some(refusal) =
+        crate::neurons::forgetting::archive_inactive_refusal(body.project_id, dry_run)
+    {
+        return Err(AppError::BadRequest(refusal));
+    }
+    crate::neurons::forgetting::archive_inactive_synapses(
+        state.orchestrator.neo4j(),
+        body.project_id,
+        dry_run,
+    )
+    .await
+    .map(Json)
+    .map_err(AppError::Internal)
+}
+
+/// POST /api/notes/neurons/archive-inactive body.
+#[derive(Debug, Default, Deserialize)]
+pub struct ArchiveInactiveSynapsesBody {
+    /// Restrict to the edges with an end in one project. Absent = the whole
+    /// instance, which is only accepted for a dry run.
     #[serde(default)]
     pub project_id: Option<Uuid>,
     /// `true` (the default) reports and writes nothing.
@@ -3186,6 +3243,55 @@ mod tests {
     // POST /api/notes/update-energy — Hebbian energy decay
     // ----------------------------------------------------------------
 
+    /// POST /api/notes/neurons/archive-inactive: a dry run by default, instance
+    /// wide or not; a WRITE without a project is a 400 that names its reason.
+    #[tokio::test]
+    async fn test_archive_inactive_synapses_writes_only_with_a_project() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"dry_run": null}),
+            serde_json::json!({"project_id": uuid::Uuid::new_v4()}),
+        ] {
+            let resp = test_app()
+                .await
+                .oneshot(auth_post("/api/notes/neurons/archive-inactive", body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json = body_json(resp).await;
+            assert_eq!(json["dry_run"], true, "{json}");
+            assert_eq!(json["archived"], 0);
+        }
+
+        for body in [
+            serde_json::json!({"dry_run": false}),
+            serde_json::json!({"dry_run": false, "project_id": null}),
+        ] {
+            let resp = test_app()
+                .await
+                .oneshot(auth_post("/api/notes/neurons/archive-inactive", body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let text = body_json(resp).await.to_string();
+            assert!(
+                text.contains(crate::neurons::forgetting::ARCHIVE_INACTIVE_REQUIRES_PROJECT),
+                "{text}"
+            );
+        }
+
+        let resp = test_app()
+            .await
+            .oneshot(auth_post(
+                "/api/notes/neurons/archive-inactive",
+                serde_json::json!({"dry_run": false, "project_id": uuid::Uuid::new_v4()}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["dry_run"], false);
+    }
+
     #[tokio::test]
     async fn test_update_energy_scores() {
         let app = test_app().await;
@@ -3316,6 +3422,22 @@ mod tests {
         let app = test_app().await;
         let body = serde_json::json!({
             "note_ids": []
+        });
+        let resp = app
+            .oneshot(auth_post("/api/notes/neurons/reinforce", body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The same id twice is ONE note: refused as a bad request before any write,
+    /// not a 500 from the store after the energy was already boosted.
+    #[tokio::test]
+    async fn test_reinforce_neurons_a_duplicate_is_one_note() {
+        let app = test_app().await;
+        let id1 = uuid::Uuid::new_v4();
+        let body = serde_json::json!({
+            "note_ids": [id1, id1]
         });
         let resp = app
             .oneshot(auth_post("/api/notes/neurons/reinforce", body))

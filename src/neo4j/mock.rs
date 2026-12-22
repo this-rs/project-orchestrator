@@ -85,6 +85,16 @@ pub struct MockSynapseMeta {
     pub reinforcements: u32,
 }
 
+/// What the archive keeps beside the weight (the properties the real
+/// `:FORGOTTEN` edge copies from the `SYNAPSE` it replaces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockForgottenMeta {
+    /// `forgotten_reason`: `decay` or `endpoint_inactive`.
+    pub reason: String,
+    /// `reinforcement_count` of the edge when it was archived.
+    pub reinforcements: u32,
+}
+
 /// `(project, session, provenance)` of a `SYNAPSE` the mock welded.
 pub type SynapseWeld = (Uuid, Uuid, crate::graph::rules::Provenance);
 
@@ -136,6 +146,12 @@ pub struct MockGraphStore {
     pub epistemic_observations: RwLock<HashMap<Uuid, crate::epistemic::Observation>>,
     pub epistemic_deductions: RwLock<HashMap<Uuid, crate::epistemic::Deduction>>,
     pub epistemic_ingestions: RwLock<HashMap<Uuid, crate::epistemic::Ingestion>>,
+    /// `(:Deduction)-[:PRODUCED_BY]->(:ChatSession)`: deduction id → session id.
+    pub deduction_producers: RwLock<HashMap<Uuid, Uuid>>,
+    /// Consultation runs and their edges, keyed by run id.
+    pub consult_runs: RwLock<HashMap<Uuid, MockConsultRun>>,
+    /// Ids of the reasoning trees `persist_reasoning_tree` wrote.
+    pub persisted_trees: RwLock<std::collections::HashSet<Uuid>>,
     /// Revision state, and when each journal entry was recorded (same order).
     pub epistemic_beliefs: RwLock<(
         crate::epistemic::BeliefNetwork,
@@ -383,6 +399,11 @@ pub struct MockGraphStore {
     /// Archived edges (the `:FORGOTTEN` relation of the real store): the pair and
     /// the weight it had. A reinforcement revives it AT THAT WEIGHT, never 0.5.
     pub forgotten_synapses: RwLock<HashMap<(Uuid, Uuid), f64>>,
+    /// Why each archived pair was archived, and the reinforcement count it
+    /// had. Written by every archive; one entry per pair, REPLACED when the
+    /// pair is archived again (the real store keeps one `:FORGOTTEN` edge per
+    /// direction).
+    pub forgotten_meta: RwLock<HashMap<(Uuid, Uuid), MockForgottenMeta>>,
     /// When the last forgetting pass ran: the decay is proportional to the
     /// ELAPSED TIME, so two passes in a row decay almost nothing the second time.
     pub synapses_decayed_at: RwLock<Option<chrono::DateTime<chrono::Utc>>>,
@@ -488,6 +509,80 @@ pub struct MockGraphStore {
 }
 
 #[allow(dead_code)]
+/// A `(:ConsultRun)` and its edges, as the mock keeps them.
+#[derive(Debug, Clone)]
+pub struct MockConsultRun {
+    pub run: crate::epistemic::model::ConsultRun,
+    /// `MOTIVATED_BY`
+    pub parent: Uuid,
+    /// `CONSULTED`
+    pub consulted: crate::epistemic::model::ConsultScope,
+    /// `ACTIVATED`
+    pub tree: Option<Uuid>,
+    /// `VOICED_BY`, without duplicates.
+    pub voices: Vec<Uuid>,
+}
+
+impl MockGraphStore {
+    /// Every project a decision is attached to: the projects of each of its
+    /// tasks' plans, and the projects it is attached to directly.
+    async fn mock_decision_projects(&self, decision_id: Uuid) -> Vec<Uuid> {
+        let tasks: Vec<Uuid> = self
+            .task_decisions
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ds)| ds.contains(&decision_id))
+            .map(|(t, _)| *t)
+            .collect();
+        let plans: Vec<Uuid> = self
+            .plan_tasks
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ts)| ts.iter().any(|t| tasks.contains(t)))
+            .map(|(p, _)| *p)
+            .collect();
+        let mut projects: Vec<Uuid> = self
+            .project_plans
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ps)| ps.iter().any(|p| plans.contains(p)))
+            .map(|(pr, _)| *pr)
+            .collect();
+        projects.extend(
+            self.project_decisions
+                .read()
+                .await
+                .iter()
+                .filter(|(_, ds)| ds.contains(&decision_id))
+                .map(|(p, _)| *p),
+        );
+        projects.sort();
+        projects.dedup();
+        projects
+    }
+
+    /// The project of a file (by path) or a function (by its graph id,
+    /// `path:name:line`), as Neo4j reads `x.project_id`.
+    async fn mock_code_project(&self, kind: &EntityType, id: &str) -> Option<Uuid> {
+        let files = self.files.read().await;
+        match kind {
+            EntityType::File => files.get(id).and_then(|f| f.project_id),
+            EntityType::Function => self
+                .functions
+                .read()
+                .await
+                .values()
+                .find(|f| format!("{}:{}:{}", f.file_path, f.name, f.line_start) == id)
+                .and_then(|f| files.get(&f.file_path))
+                .and_then(|f| f.project_id),
+            _ => None,
+        }
+    }
+}
+
 impl Default for MockGraphStore {
     fn default() -> Self {
         Self::new()
@@ -539,6 +634,9 @@ impl MockGraphStore {
             epistemic_observations: RwLock::new(HashMap::new()),
             epistemic_deductions: RwLock::new(HashMap::new()),
             epistemic_ingestions: RwLock::new(HashMap::new()),
+            deduction_producers: RwLock::new(HashMap::new()),
+            consult_runs: RwLock::new(HashMap::new()),
+            persisted_trees: RwLock::new(std::collections::HashSet::new()),
             epistemic_beliefs: RwLock::new(Default::default()),
             discussed_calls: RwLock::new(Vec::new()),
             document_links: RwLock::new(HashMap::new()),
@@ -656,6 +754,7 @@ impl MockGraphStore {
             note_synapses: RwLock::new(HashMap::new()),
             synapse_meta: RwLock::new(HashMap::new()),
             forgotten_synapses: RwLock::new(HashMap::new()),
+            forgotten_meta: RwLock::new(HashMap::new()),
             // The store has been decayed one legacy interval ago: a single
             // pass in a test therefore moves the weights, and a second pass
             // right after moves nothing (the property the model exists for).
@@ -1006,6 +1105,102 @@ impl MockGraphStore {
     /// Names of the store reads performed so far (see `read_log`).
     pub fn reads(&self) -> Vec<&'static str> {
         self.read_log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
+impl MockGraphStore {
+    /// The write shared by `reinforce_synapses` and `coactivate_session`, under
+    /// the degree ceiling of the real store
+    /// ([`crate::notes::coactivation::plan_pairs`], the same function the
+    /// Cypher path calls).
+    ///
+    /// `pairs` are the candidates the caller already filtered. Returns the
+    /// DIRECTED edges really created or reinforced.
+    async fn reinforce_pairs_capped(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+        boost: f64,
+    ) -> Vec<(Uuid, Uuid)> {
+        let policy = crate::neurons::forgetting::DecayPolicy::default();
+        let mut synapses = self.note_synapses.write().await;
+        let mut sources = self.synapse_sources.write().await;
+        let mut forgotten = self.forgotten_synapses.write().await;
+        let mut meta = self.synapse_meta.write().await;
+
+        let mut degree: HashMap<Uuid, usize> = HashMap::new();
+        let mut existing: std::collections::HashSet<(Uuid, Uuid)> =
+            std::collections::HashSet::new();
+        for &(a, b) in pairs {
+            for (from, to) in [(a, b), (b, a)] {
+                let out = synapses.get(&from);
+                degree.insert(from, out.map(|v| v.len()).unwrap_or(0));
+                if out.is_some_and(|v| v.iter().any(|(id, _)| *id == to)) {
+                    existing.insert((from, to));
+                }
+            }
+        }
+        let plan = crate::notes::coactivation::plan_pairs(
+            pairs,
+            &mut degree,
+            &existing,
+            policy.max_degree,
+        );
+
+        let mut touched: Vec<(Uuid, Uuid)> = Vec::new();
+        let mut evidence = |a: Uuid, b: Uuid| {
+            let key = if a < b { (a, b) } else { (b, a) };
+            // Tag source as coactivation (upgrade from cosine if applicable).
+            sources.insert(key, "coactivation".to_string());
+            // The reinforcement is the evidence the forgetting pass honours.
+            let entry = meta.entry(key).or_insert(MockSynapseMeta {
+                last_touch: Utc::now(),
+                reinforcements: 0,
+            });
+            entry.reinforcements += 1;
+            entry.last_touch = Utc::now();
+        };
+
+        // Existing edges that are only reinforced: never a creation.
+        let mut seen_pairs: std::collections::HashSet<(Uuid, Uuid)> =
+            std::collections::HashSet::new();
+        for &(from, to) in &plan.reinforce {
+            if let Some(syn) = synapses
+                .get_mut(&from)
+                .and_then(|v| v.iter_mut().find(|(id, _)| *id == to))
+            {
+                syn.1 = (syn.1 + boost).min(1.0);
+                touched.push((from, to));
+                let key = if from < to { (from, to) } else { (to, from) };
+                if seen_pairs.insert(key) {
+                    evidence(from, to);
+                }
+            }
+        }
+
+        // Pairs allowed to create what they miss.
+        for &(a, b) in &plan.write {
+            // An archived edge REVIVES at the weight it had when it was
+            // archived: forgetting is a sleep, never a loss. Same rule as the
+            // Cypher: never under the forget threshold — a revived edge must
+            // not be born already forgettable. A pair the ceiling refused never
+            // reaches this point, so its archive stays.
+            let key = if a < b { (a, b) } else { (b, a) };
+            let start = forgotten
+                .remove(&key)
+                .map(|w| w.max(policy.forget_threshold))
+                .unwrap_or(0.5);
+            for (from, to) in [(a, b), (b, a)] {
+                let entry = synapses.entry(from).or_default();
+                if let Some(syn) = entry.iter_mut().find(|(id, _)| *id == to) {
+                    syn.1 = (syn.1 + boost).min(1.0);
+                } else {
+                    entry.push((to, start));
+                }
+                touched.push((from, to));
+            }
+            evidence(a, b);
+        }
+        touched
     }
 }
 
@@ -12371,15 +12566,425 @@ impl NoteStore for MockGraphStore {
                 missing.join(", ")
             );
         }
+        if let Some(session) = deduction.produced_by {
+            if !self.chat_sessions.read().await.contains_key(&session) {
+                anyhow::bail!(
+                    "deduction {} refused: producing session {} is not in the graph",
+                    deduction.id,
+                    session
+                );
+            }
+        }
         self.epistemic_deductions
             .write()
             .await
             .insert(deduction.id, deduction.clone());
+        if let Some(session) = deduction.produced_by {
+            self.deduction_producers
+                .write()
+                .await
+                .insert(deduction.id, session);
+        }
         let mut beliefs = self.epistemic_beliefs.write().await;
         let (net, dates) = &mut *beliefs;
         let _ = net.add_deduction(deduction, "deduced");
         dates.resize(net.journal().len(), Utc::now());
         Ok(())
+    }
+
+    async fn create_consult_run(&self, run: &crate::epistemic::model::ConsultRun) -> Result<()> {
+        use crate::epistemic::model::ConsultScope;
+        if let Some(bad) = crate::epistemic::model::non_finite_spend(&run.spent) {
+            anyhow::bail!(
+                "consult run {} refused: spend of voice {} is not finite ({})",
+                run.id,
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
+        if !self
+            .chat_sessions
+            .read()
+            .await
+            .contains_key(&run.motivated_by)
+        {
+            anyhow::bail!(
+                "consult run {} refused: parent session {} is not in the graph",
+                run.id,
+                run.motivated_by
+            );
+        }
+        let target_exists = match run.scope {
+            ConsultScope::Persona(id) => self.personas.read().await.contains_key(&id),
+            ConsultScope::Project(id) => self.projects.read().await.contains_key(&id),
+            ConsultScope::Workspace(id) => self.workspaces.read().await.contains_key(&id),
+        };
+        if !target_exists {
+            anyhow::bail!(
+                "consult run {} refused: {} {} is not in the graph",
+                run.id,
+                run.scope.kind(),
+                run.scope.id()
+            );
+        }
+        self.consult_runs
+            .write()
+            .await
+            .entry(run.id)
+            .or_insert_with(|| MockConsultRun {
+                run: run.clone(),
+                parent: run.motivated_by,
+                consulted: run.scope,
+                tree: None,
+                voices: Vec::new(),
+            });
+        Ok(())
+    }
+
+    async fn update_consult_run(
+        &self,
+        id: Uuid,
+        update: &crate::epistemic::model::ConsultRunUpdate,
+    ) -> Result<crate::epistemic::model::ConsultRun> {
+        if let Some(bad) = update
+            .spent
+            .as_deref()
+            .and_then(crate::epistemic::model::non_finite_spend)
+        {
+            anyhow::bail!(
+                "consult run {id}: spend of voice {} is not finite ({})",
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
+        let mut runs = self.consult_runs.write().await;
+        let Some(entry) = runs.get_mut(&id) else {
+            anyhow::bail!("unknown consult run {id}");
+        };
+        if entry.run.status.is_final() {
+            anyhow::bail!(
+                "consult run {id} is {}: a final status is never left",
+                entry.run.status.as_str()
+            );
+        }
+        if let Some(tree) = update.activated_tree {
+            if !self.persisted_trees.read().await.contains(&tree) {
+                anyhow::bail!("consult run {id}: reasoning tree {tree} is not persisted");
+            }
+        }
+        {
+            let sessions = self.chat_sessions.read().await;
+            if let Some(missing) = update.add_voices.iter().find(|v| !sessions.contains_key(v)) {
+                anyhow::bail!("consult run {id}: voice session {missing} is not in the graph");
+            }
+        }
+        if let Some(status) = update.status {
+            entry.run.status = status;
+            if status.is_final() {
+                entry.run.completed_at = Some(Utc::now());
+            }
+        }
+        if let Some(spent) = &update.spent {
+            entry.run.spent = spent.clone();
+        }
+        if let Some(digest) = &update.digest {
+            entry.run.digest = Some(digest.clone());
+        }
+        if let Some(tree) = update.activated_tree {
+            entry.tree = Some(tree);
+        }
+        for voice in &update.add_voices {
+            if !entry.voices.contains(voice) {
+                entry.voices.push(*voice);
+            }
+        }
+        Ok(entry.run.clone())
+    }
+
+    async fn get_consult_trace(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::epistemic::model::ConsultTrace>> {
+        use crate::epistemic::model::{CitedNode, ConsultTrace, TracedDeduction};
+        use crate::epistemic::SourceKind;
+        let Some(mut entry) = self.consult_runs.read().await.get(&id).cloned() else {
+            return Ok(None);
+        };
+        // An edge goes with the node it reaches, as DETACH DELETE does.
+        let (parent, consulted) = {
+            let sessions = self.chat_sessions.read().await;
+            entry.voices.retain(|v| sessions.contains_key(v));
+            let parent = sessions.contains_key(&entry.parent).then_some(entry.parent);
+            use crate::epistemic::model::ConsultScope;
+            let consulted = match entry.consulted {
+                ConsultScope::Persona(p) => self.personas.read().await.contains_key(&p),
+                ConsultScope::Project(p) => self.projects.read().await.contains_key(&p),
+                ConsultScope::Workspace(w) => self.workspaces.read().await.contains_key(&w),
+            }
+            .then_some(entry.consulted);
+            (parent, consulted)
+        };
+        let producers = self.deduction_producers.read().await;
+        let deductions = self.epistemic_deductions.read().await;
+        let observations = self.epistemic_observations.read().await;
+        let sources = self.epistemic_sources.read().await;
+        let mut traced: Vec<TracedDeduction> = producers
+            .iter()
+            .filter(|(_, session)| entry.voices.contains(session))
+            .filter_map(|(did, session)| {
+                let mut deduction = deductions.get(did)?.clone();
+                deduction.premises.sort();
+                deduction.premises.dedup();
+                deduction.produced_by = Some(*session);
+                let mut cited: Vec<CitedNode> = deduction
+                    .premises
+                    .iter()
+                    .filter_map(|p| {
+                        let observation = observations.get(p)?;
+                        let source = sources.get(&observation.source_id)?;
+                        match &source.kind {
+                            SourceKind::GraphNode {
+                                entity_type,
+                                entity_id,
+                            } => Some(CitedNode {
+                                observation_id: observation.id,
+                                entity_type: entity_type.clone(),
+                                entity_id: entity_id.clone(),
+                                content_hash: source.sha256.clone(),
+                            }),
+                            SourceKind::Page | SourceKind::Summary | SourceKind::Document => None,
+                        }
+                    })
+                    .collect();
+                cited.sort_by_key(|c| c.observation_id);
+                Some(TracedDeduction { deduction, cited })
+            })
+            .collect();
+        traced.sort_by_key(|t| t.deduction.id);
+        let mut voices = entry.voices.clone();
+        voices.sort();
+        Ok(Some(ConsultTrace {
+            run: entry.run,
+            parent_session: parent,
+            consulted,
+            activated_tree: entry.tree,
+            voices,
+            deductions: traced,
+        }))
+    }
+
+    async fn scope_entities(
+        &self,
+        scope: &crate::epistemic::model::ConsultScope,
+        excluded_projects: &[Uuid],
+    ) -> Result<crate::epistemic::model::ScopeEntities> {
+        use crate::epistemic::model::ConsultScope;
+        let projects: Option<Vec<Uuid>> = match scope {
+            ConsultScope::Persona(_) => None,
+            ConsultScope::Project(id) => Some(vec![*id]),
+            ConsultScope::Workspace(id) => Some(
+                self.workspace_projects
+                    .read()
+                    .await
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        };
+        let excluded = |attached: &[Uuid]| attached.iter().any(|p| excluded_projects.contains(p));
+        let notes = self.notes.read().await;
+        let decisions = self.decisions.read().await;
+        // The files and functions each note is LINKED_TO and each decision
+        // AFFECTS: consent is read on all of them, in every scope.
+        let mut note_code: HashMap<Uuid, Vec<(EntityType, String)>> = HashMap::new();
+        for (note_id, anchors) in self.note_anchors.read().await.iter() {
+            let code: Vec<(EntityType, String)> = anchors
+                .iter()
+                .filter(|a| matches!(a.entity_type, EntityType::File | EntityType::Function))
+                .map(|a| (a.entity_type.clone(), a.entity_id.clone()))
+                .collect();
+            note_code.insert(*note_id, code);
+        }
+        let mut decision_code: HashMap<Uuid, Vec<(EntityType, String)>> = HashMap::new();
+        for (decision_id, rels) in self.decision_affects.read().await.iter() {
+            let mut code: Vec<(EntityType, String)> = Vec::new();
+            for rel in rels {
+                match rel.entity_type.as_str() {
+                    "file" => code.push((EntityType::File, rel.entity_id.clone())),
+                    "function" => code.push((EntityType::Function, rel.entity_id.clone())),
+                    _ => {}
+                }
+            }
+            decision_code.insert(*decision_id, code);
+        }
+        let mut found_notes: Vec<Uuid> = Vec::new();
+        let mut found_decisions: Vec<Uuid> = Vec::new();
+        match (scope, projects) {
+            (ConsultScope::Persona(persona), _) => {
+                // What the persona KNOWS: an entity enters through one of these.
+                let mut known = std::collections::HashSet::<String>::new();
+                if let Some(files) = self.persona_files.read().await.get(persona) {
+                    known.extend(files.keys().cloned());
+                }
+                if let Some(functions) = self.persona_functions.read().await.get(persona) {
+                    known.extend(functions.keys().cloned());
+                }
+                for (note_id, code) in &note_code {
+                    let Some(note) = notes.get(note_id) else {
+                        continue;
+                    };
+                    if !code.iter().any(|(_, id)| known.contains(id)) {
+                        continue;
+                    }
+                    // Consent reads EVERY file or function the note is linked
+                    // to, known to the persona or not.
+                    let mut attached: Vec<Uuid> = note.project_id.into_iter().collect();
+                    for (kind, id) in code {
+                        if let Some(project) = self.mock_code_project(kind, id).await {
+                            attached.push(project);
+                        }
+                    }
+                    if !excluded(&attached) {
+                        found_notes.push(*note_id);
+                    }
+                }
+                for (decision_id, code) in &decision_code {
+                    if !decisions.contains_key(decision_id) {
+                        continue;
+                    }
+                    if !code.iter().any(|(_, id)| known.contains(id)) {
+                        continue;
+                    }
+                    let mut attached = self.mock_decision_projects(*decision_id).await;
+                    for (kind, id) in code {
+                        if let Some(project) = self.mock_code_project(kind, id).await {
+                            attached.push(project);
+                        }
+                    }
+                    if !excluded(&attached) {
+                        found_decisions.push(*decision_id);
+                    }
+                }
+            }
+            (_, Some(projects)) => {
+                let projects: Vec<Uuid> = projects
+                    .into_iter()
+                    .filter(|p| !excluded_projects.contains(p))
+                    .collect();
+                for note in notes.values() {
+                    if !note.project_id.is_some_and(|p| projects.contains(&p)) {
+                        continue;
+                    }
+                    // The note's own project is in scope; a file or function it
+                    // is linked to may still belong to an excluded project.
+                    let mut linked: Vec<Uuid> = Vec::new();
+                    if let Some(code) = note_code.get(&note.id) {
+                        for (kind, id) in code {
+                            if let Some(project) = self.mock_code_project(kind, id).await {
+                                linked.push(project);
+                            }
+                        }
+                    }
+                    if !excluded(&linked) {
+                        found_notes.push(note.id);
+                    }
+                }
+                for id in decisions.keys() {
+                    let mut attached = self.mock_decision_projects(*id).await;
+                    if !attached.iter().any(|p| projects.contains(p)) {
+                        continue;
+                    }
+                    if let Some(code) = decision_code.get(id) {
+                        for (kind, code_id) in code {
+                            if let Some(project) = self.mock_code_project(kind, code_id).await {
+                                attached.push(project);
+                            }
+                        }
+                    }
+                    if !excluded(&attached) {
+                        found_decisions.push(*id);
+                    }
+                }
+            }
+            (_, None) => {}
+        }
+        found_notes.sort();
+        found_notes.dedup();
+        found_decisions.sort();
+        found_decisions.dedup();
+        Ok(crate::epistemic::model::ScopeEntities {
+            notes: found_notes,
+            decisions: found_decisions,
+        })
+    }
+
+    async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
+        // Entity (each id once) → the files and functions it touches, one per
+        // edge, as the Cypher paths are counted.
+        let mut touched: Vec<(EntityType, String)> = Vec::new();
+        let anchors = self.note_anchors.read().await;
+        let affects = self.decision_affects.read().await;
+        let notes = self.notes.read().await;
+        let decisions = self.decisions.read().await;
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.iter().filter(|id| seen.insert(**id)) {
+            if notes.contains_key(id) {
+                for a in anchors.get(id).into_iter().flatten() {
+                    if matches!(a.entity_type, EntityType::File | EntityType::Function) {
+                        touched.push((a.entity_type.clone(), a.entity_id.clone()));
+                    }
+                }
+            } else if decisions.contains_key(id) {
+                for a in affects.get(id).into_iter().flatten() {
+                    match a.entity_type.as_str() {
+                        "file" => touched.push((EntityType::File, a.entity_id.clone())),
+                        "function" => touched.push((EntityType::Function, a.entity_id.clone())),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let files = self.persona_files.read().await;
+        let functions = self.persona_functions.read().await;
+        let mut weights: HashMap<Uuid, f64> = HashMap::new();
+        for (kind, target) in &touched {
+            let knows = if *kind == EntityType::File {
+                &*files
+            } else {
+                &*functions
+            };
+            for (persona, known) in knows.iter() {
+                if let Some(w) = known.get(target) {
+                    *weights.entry(*persona).or_default() += *w;
+                }
+            }
+        }
+        let mut ranked: Vec<(Uuid, f64)> = weights.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(ranked)
+    }
+
+    async fn record_persona_outcome(
+        &self,
+        persona_id: Uuid,
+        outcome: crate::epistemic::model::ConsultOutcome,
+    ) -> Result<(f64, f64)> {
+        let mut personas = self.personas.write().await;
+        let Some(persona) = personas.get_mut(&persona_id) else {
+            anyhow::bail!("unknown persona {persona_id}");
+        };
+        let (energy, rate) = crate::epistemic::model::persona_after_outcome(
+            persona.energy,
+            persona.success_rate,
+            outcome,
+        );
+        persona.energy = energy;
+        persona.success_rate = rate;
+        persona.activation_count += 1;
+        let now = Utc::now();
+        persona.last_activated = Some(now);
+        persona.updated_at = Some(now);
+        Ok((energy, rate))
     }
 
     async fn get_document(&self, id: Uuid) -> Result<Option<Document>> {
@@ -13136,6 +13741,92 @@ impl NoteStore for MockGraphStore {
     }
 }
 
+impl MockGraphStore {
+    /// Ids of the notes that no longer keep their links: a known note whose
+    /// status is outside [`crate::notes::LINK_KEEPING_NOTE_STATUSES`] (obsolete
+    /// or archived; a stale note keeps them). An id that is not a note is
+    /// never in this set (the Cypher only judges `:Note` ends).
+    async fn inactive_note_ids(&self) -> std::collections::HashSet<Uuid> {
+        self.notes
+            .read()
+            .await
+            .values()
+            .filter(|n| !crate::notes::keeps_links(n.status))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// Archive one pair: ONE archive per pair, and it never gets poorer. An
+    /// archive the pair already has is merged — the highest weight and the
+    /// highest reinforcement count of the two are kept — while the reason is
+    /// the one of this archiving. The same rule as `ARCHIVE_SYNAPSE_TAIL`.
+    fn merge_archive(
+        forgotten: &mut HashMap<(Uuid, Uuid), f64>,
+        forgotten_meta: &mut HashMap<(Uuid, Uuid), MockForgottenMeta>,
+        key: (Uuid, Uuid),
+        weight: f64,
+        reason: &str,
+        reinforcements: u32,
+    ) {
+        let kept = forgotten.get(&key).map_or(weight, |old| old.max(weight));
+        forgotten.insert(key, kept);
+        let kept_reinforcements = forgotten_meta
+            .get(&key)
+            .map_or(reinforcements, |old| old.reinforcements.max(reinforcements));
+        forgotten_meta.insert(
+            key,
+            MockForgottenMeta {
+                reason: reason.to_string(),
+                reinforcements: kept_reinforcements,
+            },
+        );
+    }
+
+    /// The unordered pairs `(a, b, weight)` joined by a synapse with an end
+    /// that no longer keeps its links, restricted to the pairs with an end in
+    /// `project_id` when given. Sorted, so a caller is deterministic.
+    async fn inactive_synapse_pairs(&self, project_id: Option<Uuid>) -> Vec<(Uuid, Uuid, f64)> {
+        let inactive = self.inactive_note_ids().await;
+        let in_scope: Option<std::collections::HashSet<Uuid>> = match project_id {
+            None => None,
+            Some(pid) => Some(
+                self.notes
+                    .read()
+                    .await
+                    .values()
+                    .filter(|n| n.project_id == Some(pid))
+                    .map(|n| n.id)
+                    .collect(),
+            ),
+        };
+        let synapses = self.note_synapses.read().await;
+        let mut seen = std::collections::HashSet::new();
+        let mut pairs = Vec::new();
+        for (owner, neighbors) in synapses.iter() {
+            for (other, weight) in neighbors {
+                if !inactive.contains(owner) && !inactive.contains(other) {
+                    continue;
+                }
+                if let Some(scope) = &in_scope {
+                    if !scope.contains(owner) && !scope.contains(other) {
+                        continue;
+                    }
+                }
+                let key = if owner < other {
+                    (*owner, *other)
+                } else {
+                    (*other, *owner)
+                };
+                if seen.insert(key) {
+                    pairs.push((key.0, key.1, *weight));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+        pairs
+    }
+}
+
 #[async_trait]
 impl AnalyticsStore for MockGraphStore {
     // ========================================================================
@@ -13397,63 +14088,18 @@ impl AnalyticsStore for MockGraphStore {
                 .collect()
         };
 
-        let mut synapses = self.note_synapses.write().await;
-        let mut sources = self.synapse_sources.write().await;
-        let mut count = 0usize;
-
+        // Same candidates as the Cypher: both notes exist and share a project.
+        let mut pairs: Vec<(Uuid, Uuid)> = Vec::new();
         for i in 0..note_ids.len() {
             for j in (i + 1)..note_ids.len() {
-                let a = note_ids[i];
-                let b = note_ids[j];
-                if a == b {
-                    continue;
-                }
+                let (a, b) = (note_ids[i], note_ids[j]);
                 match (project_of[&a], project_of[&b]) {
-                    (Some(pa), Some(pb)) if pa == pb => {}
-                    _ => continue,
+                    (Some(pa), Some(pb)) if pa == pb && a != b => pairs.push((a, b)),
+                    _ => {}
                 }
-
-                // Reinforce or create A → B
-                // An archived edge REVIVES at the weight it had when it was
-                // archived: forgetting is a sleep, never a loss.
-                let key = if a < b { (a, b) } else { (b, a) };
-                let revived = self.forgotten_synapses.write().await.remove(&key);
-                // Same rule as the Cypher: revive AT the archived weight, but
-                // never under the forget threshold 2014 a revived edge must not
-                // be born already forgettable.
-                let floor = crate::neurons::forgetting::DecayPolicy::default().forget_threshold;
-                let start = revived.map(|w| w.max(floor)).unwrap_or(0.5);
-                let entry_a = synapses.entry(a).or_default();
-                if let Some(syn) = entry_a.iter_mut().find(|(id, _)| *id == b) {
-                    syn.1 = (syn.1 + boost).min(1.0);
-                } else {
-                    entry_a.push((b, start));
-                }
-                count += 1;
-
-                // Reinforce or create B → A
-                let entry_b = synapses.entry(b).or_default();
-                if let Some(syn) = entry_b.iter_mut().find(|(id, _)| *id == a) {
-                    syn.1 = (syn.1 + boost).min(1.0);
-                } else {
-                    entry_b.push((a, start));
-                }
-                count += 1;
-
-                // Tag source as coactivation (upgrade from cosine if applicable)
-                sources.insert(key, "coactivation".to_string());
-                // The reinforcement is the evidence the forgetting pass honours.
-                let mut meta = self.synapse_meta.write().await;
-                let entry = meta.entry(key).or_insert(MockSynapseMeta {
-                    last_touch: Utc::now(),
-                    reinforcements: 0,
-                });
-                entry.reinforcements += 1;
-                entry.last_touch = Utc::now();
             }
         }
-
-        Ok(count)
+        Ok(self.reinforce_pairs_capped(&pairs, boost).await.len())
     }
 
     async fn shadow_synapse_edges(
@@ -13754,6 +14400,9 @@ impl AnalyticsStore for MockGraphStore {
         };
 
         let mut report = PassReport::default();
+        // Read before the synapse locks: the notes that can no longer be
+        // reached. An id that is not a note (a decision) is not judged.
+        let inactive = self.inactive_note_ids().await;
         let mut synapses = self.note_synapses.write().await;
         let sources = self.synapse_sources.read().await;
         let meta = self.synapse_meta.read().await;
@@ -13765,8 +14414,17 @@ impl AnalyticsStore for MockGraphStore {
                 let key = ordered(*owner, *other);
                 let source = sources.get(&key).map(|s| s.as_str()).unwrap_or("cosine");
                 let reinforcements = meta.get(&key).map(|m| m.reinforcements).unwrap_or(0);
-                *weight =
-                    policy.decayed_protected(*weight, elapsed_secs as f64, source, reinforcements);
+                // An edge with a dead end is frozen until it is archived;
+                // otherwise decay, then the protection floor
+                // (`DecayPolicy::decayed_in_pass`).
+                let both_alive = !inactive.contains(owner) && !inactive.contains(other);
+                *weight = policy.decayed_in_pass(
+                    *weight,
+                    elapsed_secs as f64,
+                    source,
+                    reinforcements,
+                    both_alive,
+                );
                 report.decayed += 1;
                 if *weight < policy.dormancy_threshold {
                     report.dormant += 1;
@@ -13777,12 +14435,29 @@ impl AnalyticsStore for MockGraphStore {
             }
         }
 
-        // ---- 2. Archive, never destroy --------------------------------
+        // One cap for the whole pass, shared by the two archive steps.
         let cap = policy.archive_cap(report.decayed);
         // One entry per unordered pair: the adjacency list holds both
         // directions, and an edge is archived once, not twice.
-        let mut candidates: Vec<(Uuid, Uuid, f64)> = Vec::new();
         let mut seen: std::collections::HashSet<(Uuid, Uuid)> = std::collections::HashSet::new();
+
+        // ---- 2. Archive the edges that lead nowhere --------------------
+        // An end that is no longer a live note: no protection, age or degree
+        // condition, the same rule as the Cypher.
+        let mut dead_ends: Vec<(Uuid, Uuid, f64)> = Vec::new();
+        for (owner, neighbors) in synapses.iter() {
+            for (other, weight) in neighbors {
+                if !inactive.contains(owner) && !inactive.contains(other) {
+                    continue;
+                }
+                if seen.insert(ordered(*owner, *other)) {
+                    dead_ends.push((*owner, *other, *weight));
+                }
+            }
+        }
+
+        // ---- 3. Archive, never destroy --------------------------------
+        let mut candidates: Vec<(Uuid, Uuid, f64)> = Vec::new();
         for (owner, neighbors) in synapses.iter() {
             for (other, weight) in neighbors {
                 let key = ordered(*owner, *other);
@@ -13804,25 +14479,44 @@ impl AnalyticsStore for MockGraphStore {
                 candidates.push((*owner, *other, *weight));
             }
         }
-        drop(meta);
         drop(sources);
 
+        use crate::neurons::forgetting::{FORGOTTEN_BY_DECAY, FORGOTTEN_ENDPOINT_INACTIVE};
         let mut forgotten = self.forgotten_synapses.write().await;
-        for (a, b, weight) in candidates.into_iter().take(cap) {
+        let mut forgotten_meta = self.forgotten_meta.write().await;
+        let dead_ends = dead_ends
+            .into_iter()
+            .map(|e| (e, FORGOTTEN_ENDPOINT_INACTIVE));
+        let candidates = candidates.into_iter().map(|e| (e, FORGOTTEN_BY_DECAY));
+        // The dead ends first, the faded edges with what is left of the cap.
+        for ((a, b, weight), reason) in dead_ends.chain(candidates).take(cap) {
             if let Some(neighbors) = synapses.get_mut(&a) {
                 neighbors.retain(|(x, _)| *x != b);
             }
             if let Some(neighbors) = synapses.get_mut(&b) {
                 neighbors.retain(|(x, _)| *x != a);
             }
-            forgotten.insert(ordered(a, b), weight);
+            let key = ordered(a, b);
+            Self::merge_archive(
+                &mut forgotten,
+                &mut forgotten_meta,
+                key,
+                weight,
+                reason,
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
+            );
             report.archived += 1;
+            if reason == FORGOTTEN_ENDPOINT_INACTIVE {
+                report.archived_inactive += 1;
+            }
         }
         report.capped = report.archived >= cap && report.archived > 0;
+        drop(meta);
+        drop(forgotten_meta);
         drop(forgotten);
         drop(synapses);
 
-        // ---- 3. Death scars heal, 20x slower than a synapse decays -----
+        // ---- 4. Death scars heal, 20x slower than a synapse decays -----
         let mut notes = self.notes.write().await;
         for note in notes.values_mut() {
             if note.scar_intensity > 0.0 {
@@ -13834,6 +14528,50 @@ impl AnalyticsStore for MockGraphStore {
         }
 
         Ok(report)
+    }
+
+    async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)> {
+        let protected_after = crate::neurons::forgetting::DecayPolicy::default().protected_after;
+        let pairs = self.inactive_synapse_pairs(project_id).await;
+        let meta = self.synapse_meta.read().await;
+        let protected = pairs
+            .iter()
+            .filter(|(a, b, _)| {
+                let key = if a < b { (*a, *b) } else { (*b, *a) };
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0) >= protected_after
+            })
+            .count();
+        // Both directions, as the real store counts directed edges.
+        Ok((pairs.len() * 2, protected * 2))
+    }
+
+    async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize> {
+        use crate::neurons::forgetting::FORGOTTEN_ENDPOINT_INACTIVE;
+        let pairs = self.inactive_synapse_pairs(project_id).await;
+        let mut synapses = self.note_synapses.write().await;
+        let meta = self.synapse_meta.read().await;
+        let mut forgotten = self.forgotten_synapses.write().await;
+        let mut forgotten_meta = self.forgotten_meta.write().await;
+        let mut archived = 0usize;
+        for (a, b, weight) in pairs {
+            for (from, to) in [(a, b), (b, a)] {
+                if let Some(neighbors) = synapses.get_mut(&from) {
+                    let before = neighbors.len();
+                    neighbors.retain(|(x, _)| *x != to);
+                    archived += before - neighbors.len();
+                }
+            }
+            let key = if a < b { (a, b) } else { (b, a) };
+            Self::merge_archive(
+                &mut forgotten,
+                &mut forgotten_meta,
+                key,
+                weight,
+                FORGOTTEN_ENDPOINT_INACTIVE,
+                meta.get(&key).map(|m| m.reinforcements).unwrap_or(0),
+            );
+        }
+        Ok(archived)
     }
 
     async fn apply_scars(&self, node_ids: &[Uuid], increment: f64) -> Result<usize> {
@@ -14135,22 +14873,32 @@ impl AnalyticsStore for MockGraphStore {
     async fn list_notes_needing_synapses(
         &self,
         limit: usize,
-        _offset: usize,
+        offset: usize,
         project_id: Option<Uuid>,
     ) -> Result<(Vec<crate::notes::Note>, usize)> {
         let notes = self.notes.read().await;
         let embeddings = self.note_embeddings.read().await;
         let synapses = self.note_synapses.read().await;
 
-        let needing: Vec<crate::notes::Note> = notes
+        // Same contract as the Neo4j query (`neo4j/note.rs`): embedding, no
+        // outgoing synapse, status active/needs_review, ordered by
+        // (created_at, id), then SKIP/LIMIT. The offset matters: a note with no
+        // eligible neighbour STAYS in this list, and `backfill_synapses` walks
+        // past it with the offset — ignoring it made that loop endless.
+        let mut needing: Vec<crate::notes::Note> = notes
             .values()
-            .filter(|n| embeddings.contains_key(&n.id) && !synapses.contains_key(&n.id))
+            .filter(|n| {
+                embeddings.contains_key(&n.id)
+                    && synapses.get(&n.id).is_none_or(|out| out.is_empty())
+            })
+            .filter(|n| matches!(n.status, NoteStatus::Active | NoteStatus::NeedsReview))
             .filter(|n| project_id.is_none_or(|pid| n.project_id == Some(pid)))
             .cloned()
             .collect();
+        needing.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
         let total = needing.len();
-        let batch: Vec<crate::notes::Note> = needing.into_iter().take(limit).collect();
+        let batch: Vec<crate::notes::Note> = needing.into_iter().skip(offset).take(limit).collect();
         Ok((batch, total))
     }
 
@@ -14443,17 +15191,40 @@ impl AnalyticsStore for MockGraphStore {
         session: Uuid,
         provenance: &crate::graph::rules::AccountableProvenance,
     ) -> Result<usize> {
-        let mut n = 0;
+        // Same candidates as the Cypher (`MATCH` both notes,
+        // `a.project_id = $project AND b.project_id = $project`): a note that
+        // does not exist, a global note or a note of another project is in no
+        // pair.
+        let of_project: std::collections::HashSet<Uuid> = {
+            let known = self.notes.read().await;
+            notes
+                .iter()
+                .filter(|id| known.get(id).and_then(|n| n.project_id) == Some(project))
+                .copied()
+                .collect()
+        };
+        // Same ceiling as `reinforce_synapses`, and the same edges: the real
+        // store welds the very `SYNAPSE` the reinforcement reads.
+        let mut pairs: Vec<(Uuid, Uuid)> = Vec::new();
         for i in 0..notes.len() {
             for j in (i + 1)..notes.len() {
-                self.synapses.write().await.insert(
-                    (notes[i], notes[j]),
-                    (project, session, provenance.as_provenance().clone()),
-                );
-                n += 1;
+                let (a, b) = (notes[i], notes[j]);
+                if a != b && of_project.contains(&a) && of_project.contains(&b) {
+                    pairs.push((a, b));
+                }
             }
         }
-        Ok(n * 2)
+        let touched = self.reinforce_pairs_capped(&pairs, 0.2).await;
+        let mut welds = self.synapses.write().await;
+        for (a, b) in &pairs {
+            if touched.contains(&(*a, *b)) || touched.contains(&(*b, *a)) {
+                welds.insert(
+                    (*a, *b),
+                    (project, session, provenance.as_provenance().clone()),
+                );
+            }
+        }
+        Ok(touched.len())
     }
 
     async fn link_agent_uses(
@@ -14678,39 +15449,90 @@ impl AnalyticsStore for MockGraphStore {
         project: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<crate::graph::rules::FoundationCandidate>> {
-        // The mock has no Cypher: it ranks the notes it holds. « Global » means « born
-        // global » here — it cannot measure a multi-project escalation, and pretending
-        // otherwise would make a test believe a rule the real store computes differently.
+        // The mock has no Cypher: it ranks the notes it holds, with the SAME definition as
+        // the real store (status, importance, energy floor, strong links, score, order).
+        // Two differences, both stated: « global » means « born global » here — it cannot
+        // measure a multi-project escalation — and a note with no file anchor stays
+        // eligible, because most tests of the rules build no `File` at all. The anchors it
+        // does hold are counted in the score.
+        use crate::graph::rules::{
+            rank_foundation, FoundationCandidate, FOUNDATION_CANDIDATE_BOUND,
+            STRONG_LINK_MIN_WEIGHT,
+        };
+        use crate::notes::{NoteImportance, NoteStatus};
         let notes = self.notes.read().await;
-        let mut out: Vec<crate::graph::rules::FoundationCandidate> = notes
+        let synapses = self.note_synapses.read().await;
+        let anchors = self.note_anchors.read().await;
+        let mut eligible: Vec<&crate::notes::Note> = notes
             .values()
             .filter(|n| {
-                n.status == crate::notes::NoteStatus::Active
+                n.status == NoteStatus::Active
                     && matches!(
                         n.importance,
-                        crate::notes::NoteImportance::Critical | crate::notes::NoteImportance::High
+                        NoteImportance::Critical | NoteImportance::High
                     )
+                    && n.energy >= 0.8
                     && match project {
                         Some(p) => n.project_id == Some(p),
                         None => n.project_id.is_none(),
                     }
             })
-            .map(|n| crate::graph::rules::FoundationCandidate {
-                note: n.id,
-                synapses: 0,
-                anchors: 0,
-                energy: 1.0,
-                score: crate::graph::rules::rank_score(0, 0, 1.0),
+            .collect();
+        // The safety bound of the real query, on the same key: critical first, then
+        // energy, then the id.
+        eligible.sort_by(|a, b| {
+            let tier = |n: &crate::notes::Note| n.importance != NoteImportance::Critical;
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| {
+                    b.energy
+                        .partial_cmp(&a.energy)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        eligible.truncate(FOUNDATION_CANDIDATE_BOUND);
+        let out: Vec<FoundationCandidate> = eligible
+            .into_iter()
+            .map(|n| {
+                let strong: std::collections::HashSet<Uuid> = synapses
+                    .get(&n.id)
+                    .map(|edges| {
+                        edges
+                            .iter()
+                            .filter(|(m, w)| {
+                                *w >= STRONG_LINK_MIN_WEIGHT
+                                    && *m != n.id
+                                    && notes.get(m).is_some_and(|m| {
+                                        matches!(
+                                            m.status,
+                                            NoteStatus::Active | NoteStatus::NeedsReview
+                                        )
+                                    })
+                            })
+                            .map(|(m, _)| *m)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let files: std::collections::HashSet<&str> = anchors
+                    .get(&n.id)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|a| a.entity_type == EntityType::File)
+                            .map(|a| a.entity_id.as_str())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                FoundationCandidate::measured(
+                    n.id,
+                    n.importance == NoteImportance::Critical,
+                    strong.len() as i64,
+                    files.len() as i64,
+                    n.energy,
+                )
             })
             .collect();
-        out.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.note.cmp(&b.note))
-        });
-        out.truncate(limit);
-        Ok(out)
+        Ok(rank_foundation(out, limit))
     }
 
     async fn schema_catalog(&self) -> Result<crate::graph::schema::SchemaCatalog> {
@@ -18957,6 +19779,7 @@ impl ProtocolRunStore for MockGraphStore {
         linked_entity_type: Option<&str>,
         linked_entity_id: Option<Uuid>,
     ) -> anyhow::Result<Uuid> {
+        self.persisted_trees.write().await.insert(tree.id);
         if let (Some("run" | "ProtocolRun"), Some(run_id)) = (linked_entity_type, linked_entity_id)
         {
             self.run_reasoning_trees
