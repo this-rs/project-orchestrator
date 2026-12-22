@@ -146,6 +146,12 @@ pub struct MockGraphStore {
     pub epistemic_observations: RwLock<HashMap<Uuid, crate::epistemic::Observation>>,
     pub epistemic_deductions: RwLock<HashMap<Uuid, crate::epistemic::Deduction>>,
     pub epistemic_ingestions: RwLock<HashMap<Uuid, crate::epistemic::Ingestion>>,
+    /// `(:Deduction)-[:PRODUCED_BY]->(:ChatSession)`: deduction id → session id.
+    pub deduction_producers: RwLock<HashMap<Uuid, Uuid>>,
+    /// Consultation runs and their edges, keyed by run id.
+    pub consult_runs: RwLock<HashMap<Uuid, MockConsultRun>>,
+    /// Ids of the reasoning trees `persist_reasoning_tree` wrote.
+    pub persisted_trees: RwLock<std::collections::HashSet<Uuid>>,
     /// Revision state, and when each journal entry was recorded (same order).
     pub epistemic_beliefs: RwLock<(
         crate::epistemic::BeliefNetwork,
@@ -511,6 +517,80 @@ pub struct MockGraphStore {
 }
 
 #[allow(dead_code)]
+/// A `(:ConsultRun)` and its edges, as the mock keeps them.
+#[derive(Debug, Clone)]
+pub struct MockConsultRun {
+    pub run: crate::epistemic::model::ConsultRun,
+    /// `MOTIVATED_BY`
+    pub parent: Uuid,
+    /// `CONSULTED`
+    pub consulted: crate::epistemic::model::ConsultScope,
+    /// `ACTIVATED`
+    pub tree: Option<Uuid>,
+    /// `VOICED_BY`, without duplicates.
+    pub voices: Vec<Uuid>,
+}
+
+impl MockGraphStore {
+    /// Every project a decision is attached to: the projects of each of its
+    /// tasks' plans, and the projects it is attached to directly.
+    async fn mock_decision_projects(&self, decision_id: Uuid) -> Vec<Uuid> {
+        let tasks: Vec<Uuid> = self
+            .task_decisions
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ds)| ds.contains(&decision_id))
+            .map(|(t, _)| *t)
+            .collect();
+        let plans: Vec<Uuid> = self
+            .plan_tasks
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ts)| ts.iter().any(|t| tasks.contains(t)))
+            .map(|(p, _)| *p)
+            .collect();
+        let mut projects: Vec<Uuid> = self
+            .project_plans
+            .read()
+            .await
+            .iter()
+            .filter(|(_, ps)| ps.iter().any(|p| plans.contains(p)))
+            .map(|(pr, _)| *pr)
+            .collect();
+        projects.extend(
+            self.project_decisions
+                .read()
+                .await
+                .iter()
+                .filter(|(_, ds)| ds.contains(&decision_id))
+                .map(|(p, _)| *p),
+        );
+        projects.sort();
+        projects.dedup();
+        projects
+    }
+
+    /// The project of a file (by path) or a function (by its graph id,
+    /// `path:name:line`), as Neo4j reads `x.project_id`.
+    async fn mock_code_project(&self, kind: &EntityType, id: &str) -> Option<Uuid> {
+        let files = self.files.read().await;
+        match kind {
+            EntityType::File => files.get(id).and_then(|f| f.project_id),
+            EntityType::Function => self
+                .functions
+                .read()
+                .await
+                .values()
+                .find(|f| format!("{}:{}:{}", f.file_path, f.name, f.line_start) == id)
+                .and_then(|f| files.get(&f.file_path))
+                .and_then(|f| f.project_id),
+            _ => None,
+        }
+    }
+}
+
 impl Default for MockGraphStore {
     fn default() -> Self {
         Self::new()
@@ -562,6 +642,9 @@ impl MockGraphStore {
             epistemic_observations: RwLock::new(HashMap::new()),
             epistemic_deductions: RwLock::new(HashMap::new()),
             epistemic_ingestions: RwLock::new(HashMap::new()),
+            deduction_producers: RwLock::new(HashMap::new()),
+            consult_runs: RwLock::new(HashMap::new()),
+            persisted_trees: RwLock::new(std::collections::HashSet::new()),
             epistemic_beliefs: RwLock::new(Default::default()),
             discussed_calls: RwLock::new(Vec::new()),
             document_links: RwLock::new(HashMap::new()),
@@ -12587,15 +12670,425 @@ impl NoteStore for MockGraphStore {
                 missing.join(", ")
             );
         }
+        if let Some(session) = deduction.produced_by {
+            if !self.chat_sessions.read().await.contains_key(&session) {
+                anyhow::bail!(
+                    "deduction {} refused: producing session {} is not in the graph",
+                    deduction.id,
+                    session
+                );
+            }
+        }
         self.epistemic_deductions
             .write()
             .await
             .insert(deduction.id, deduction.clone());
+        if let Some(session) = deduction.produced_by {
+            self.deduction_producers
+                .write()
+                .await
+                .insert(deduction.id, session);
+        }
         let mut beliefs = self.epistemic_beliefs.write().await;
         let (net, dates) = &mut *beliefs;
         let _ = net.add_deduction(deduction, "deduced");
         dates.resize(net.journal().len(), Utc::now());
         Ok(())
+    }
+
+    async fn create_consult_run(&self, run: &crate::epistemic::model::ConsultRun) -> Result<()> {
+        use crate::epistemic::model::ConsultScope;
+        if let Some(bad) = crate::epistemic::model::non_finite_spend(&run.spent) {
+            anyhow::bail!(
+                "consult run {} refused: spend of voice {} is not finite ({})",
+                run.id,
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
+        if !self
+            .chat_sessions
+            .read()
+            .await
+            .contains_key(&run.motivated_by)
+        {
+            anyhow::bail!(
+                "consult run {} refused: parent session {} is not in the graph",
+                run.id,
+                run.motivated_by
+            );
+        }
+        let target_exists = match run.scope {
+            ConsultScope::Persona(id) => self.personas.read().await.contains_key(&id),
+            ConsultScope::Project(id) => self.projects.read().await.contains_key(&id),
+            ConsultScope::Workspace(id) => self.workspaces.read().await.contains_key(&id),
+        };
+        if !target_exists {
+            anyhow::bail!(
+                "consult run {} refused: {} {} is not in the graph",
+                run.id,
+                run.scope.kind(),
+                run.scope.id()
+            );
+        }
+        self.consult_runs
+            .write()
+            .await
+            .entry(run.id)
+            .or_insert_with(|| MockConsultRun {
+                run: run.clone(),
+                parent: run.motivated_by,
+                consulted: run.scope,
+                tree: None,
+                voices: Vec::new(),
+            });
+        Ok(())
+    }
+
+    async fn update_consult_run(
+        &self,
+        id: Uuid,
+        update: &crate::epistemic::model::ConsultRunUpdate,
+    ) -> Result<crate::epistemic::model::ConsultRun> {
+        if let Some(bad) = update
+            .spent
+            .as_deref()
+            .and_then(crate::epistemic::model::non_finite_spend)
+        {
+            anyhow::bail!(
+                "consult run {id}: spend of voice {} is not finite ({})",
+                bad.session_id,
+                bad.cost_usd
+            );
+        }
+        let mut runs = self.consult_runs.write().await;
+        let Some(entry) = runs.get_mut(&id) else {
+            anyhow::bail!("unknown consult run {id}");
+        };
+        if entry.run.status.is_final() {
+            anyhow::bail!(
+                "consult run {id} is {}: a final status is never left",
+                entry.run.status.as_str()
+            );
+        }
+        if let Some(tree) = update.activated_tree {
+            if !self.persisted_trees.read().await.contains(&tree) {
+                anyhow::bail!("consult run {id}: reasoning tree {tree} is not persisted");
+            }
+        }
+        {
+            let sessions = self.chat_sessions.read().await;
+            if let Some(missing) = update.add_voices.iter().find(|v| !sessions.contains_key(v)) {
+                anyhow::bail!("consult run {id}: voice session {missing} is not in the graph");
+            }
+        }
+        if let Some(status) = update.status {
+            entry.run.status = status;
+            if status.is_final() {
+                entry.run.completed_at = Some(Utc::now());
+            }
+        }
+        if let Some(spent) = &update.spent {
+            entry.run.spent = spent.clone();
+        }
+        if let Some(digest) = &update.digest {
+            entry.run.digest = Some(digest.clone());
+        }
+        if let Some(tree) = update.activated_tree {
+            entry.tree = Some(tree);
+        }
+        for voice in &update.add_voices {
+            if !entry.voices.contains(voice) {
+                entry.voices.push(*voice);
+            }
+        }
+        Ok(entry.run.clone())
+    }
+
+    async fn get_consult_trace(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::epistemic::model::ConsultTrace>> {
+        use crate::epistemic::model::{CitedNode, ConsultTrace, TracedDeduction};
+        use crate::epistemic::SourceKind;
+        let Some(mut entry) = self.consult_runs.read().await.get(&id).cloned() else {
+            return Ok(None);
+        };
+        // An edge goes with the node it reaches, as DETACH DELETE does.
+        let (parent, consulted) = {
+            let sessions = self.chat_sessions.read().await;
+            entry.voices.retain(|v| sessions.contains_key(v));
+            let parent = sessions.contains_key(&entry.parent).then_some(entry.parent);
+            use crate::epistemic::model::ConsultScope;
+            let consulted = match entry.consulted {
+                ConsultScope::Persona(p) => self.personas.read().await.contains_key(&p),
+                ConsultScope::Project(p) => self.projects.read().await.contains_key(&p),
+                ConsultScope::Workspace(w) => self.workspaces.read().await.contains_key(&w),
+            }
+            .then_some(entry.consulted);
+            (parent, consulted)
+        };
+        let producers = self.deduction_producers.read().await;
+        let deductions = self.epistemic_deductions.read().await;
+        let observations = self.epistemic_observations.read().await;
+        let sources = self.epistemic_sources.read().await;
+        let mut traced: Vec<TracedDeduction> = producers
+            .iter()
+            .filter(|(_, session)| entry.voices.contains(session))
+            .filter_map(|(did, session)| {
+                let mut deduction = deductions.get(did)?.clone();
+                deduction.premises.sort();
+                deduction.premises.dedup();
+                deduction.produced_by = Some(*session);
+                let mut cited: Vec<CitedNode> = deduction
+                    .premises
+                    .iter()
+                    .filter_map(|p| {
+                        let observation = observations.get(p)?;
+                        let source = sources.get(&observation.source_id)?;
+                        match &source.kind {
+                            SourceKind::GraphNode {
+                                entity_type,
+                                entity_id,
+                            } => Some(CitedNode {
+                                observation_id: observation.id,
+                                entity_type: entity_type.clone(),
+                                entity_id: entity_id.clone(),
+                                content_hash: source.sha256.clone(),
+                            }),
+                            SourceKind::Page | SourceKind::Summary | SourceKind::Document => None,
+                        }
+                    })
+                    .collect();
+                cited.sort_by_key(|c| c.observation_id);
+                Some(TracedDeduction { deduction, cited })
+            })
+            .collect();
+        traced.sort_by_key(|t| t.deduction.id);
+        let mut voices = entry.voices.clone();
+        voices.sort();
+        Ok(Some(ConsultTrace {
+            run: entry.run,
+            parent_session: parent,
+            consulted,
+            activated_tree: entry.tree,
+            voices,
+            deductions: traced,
+        }))
+    }
+
+    async fn scope_entities(
+        &self,
+        scope: &crate::epistemic::model::ConsultScope,
+        excluded_projects: &[Uuid],
+    ) -> Result<crate::epistemic::model::ScopeEntities> {
+        use crate::epistemic::model::ConsultScope;
+        let projects: Option<Vec<Uuid>> = match scope {
+            ConsultScope::Persona(_) => None,
+            ConsultScope::Project(id) => Some(vec![*id]),
+            ConsultScope::Workspace(id) => Some(
+                self.workspace_projects
+                    .read()
+                    .await
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        };
+        let excluded = |attached: &[Uuid]| attached.iter().any(|p| excluded_projects.contains(p));
+        let notes = self.notes.read().await;
+        let decisions = self.decisions.read().await;
+        // The files and functions each note is LINKED_TO and each decision
+        // AFFECTS: consent is read on all of them, in every scope.
+        let mut note_code: HashMap<Uuid, Vec<(EntityType, String)>> = HashMap::new();
+        for (note_id, anchors) in self.note_anchors.read().await.iter() {
+            let code: Vec<(EntityType, String)> = anchors
+                .iter()
+                .filter(|a| matches!(a.entity_type, EntityType::File | EntityType::Function))
+                .map(|a| (a.entity_type.clone(), a.entity_id.clone()))
+                .collect();
+            note_code.insert(*note_id, code);
+        }
+        let mut decision_code: HashMap<Uuid, Vec<(EntityType, String)>> = HashMap::new();
+        for (decision_id, rels) in self.decision_affects.read().await.iter() {
+            let mut code: Vec<(EntityType, String)> = Vec::new();
+            for rel in rels {
+                match rel.entity_type.as_str() {
+                    "file" => code.push((EntityType::File, rel.entity_id.clone())),
+                    "function" => code.push((EntityType::Function, rel.entity_id.clone())),
+                    _ => {}
+                }
+            }
+            decision_code.insert(*decision_id, code);
+        }
+        let mut found_notes: Vec<Uuid> = Vec::new();
+        let mut found_decisions: Vec<Uuid> = Vec::new();
+        match (scope, projects) {
+            (ConsultScope::Persona(persona), _) => {
+                // What the persona KNOWS: an entity enters through one of these.
+                let mut known = std::collections::HashSet::<String>::new();
+                if let Some(files) = self.persona_files.read().await.get(persona) {
+                    known.extend(files.keys().cloned());
+                }
+                if let Some(functions) = self.persona_functions.read().await.get(persona) {
+                    known.extend(functions.keys().cloned());
+                }
+                for (note_id, code) in &note_code {
+                    let Some(note) = notes.get(note_id) else {
+                        continue;
+                    };
+                    if !code.iter().any(|(_, id)| known.contains(id)) {
+                        continue;
+                    }
+                    // Consent reads EVERY file or function the note is linked
+                    // to, known to the persona or not.
+                    let mut attached: Vec<Uuid> = note.project_id.into_iter().collect();
+                    for (kind, id) in code {
+                        if let Some(project) = self.mock_code_project(kind, id).await {
+                            attached.push(project);
+                        }
+                    }
+                    if !excluded(&attached) {
+                        found_notes.push(*note_id);
+                    }
+                }
+                for (decision_id, code) in &decision_code {
+                    if !decisions.contains_key(decision_id) {
+                        continue;
+                    }
+                    if !code.iter().any(|(_, id)| known.contains(id)) {
+                        continue;
+                    }
+                    let mut attached = self.mock_decision_projects(*decision_id).await;
+                    for (kind, id) in code {
+                        if let Some(project) = self.mock_code_project(kind, id).await {
+                            attached.push(project);
+                        }
+                    }
+                    if !excluded(&attached) {
+                        found_decisions.push(*decision_id);
+                    }
+                }
+            }
+            (_, Some(projects)) => {
+                let projects: Vec<Uuid> = projects
+                    .into_iter()
+                    .filter(|p| !excluded_projects.contains(p))
+                    .collect();
+                for note in notes.values() {
+                    if !note.project_id.is_some_and(|p| projects.contains(&p)) {
+                        continue;
+                    }
+                    // The note's own project is in scope; a file or function it
+                    // is linked to may still belong to an excluded project.
+                    let mut linked: Vec<Uuid> = Vec::new();
+                    if let Some(code) = note_code.get(&note.id) {
+                        for (kind, id) in code {
+                            if let Some(project) = self.mock_code_project(kind, id).await {
+                                linked.push(project);
+                            }
+                        }
+                    }
+                    if !excluded(&linked) {
+                        found_notes.push(note.id);
+                    }
+                }
+                for id in decisions.keys() {
+                    let mut attached = self.mock_decision_projects(*id).await;
+                    if !attached.iter().any(|p| projects.contains(p)) {
+                        continue;
+                    }
+                    if let Some(code) = decision_code.get(id) {
+                        for (kind, code_id) in code {
+                            if let Some(project) = self.mock_code_project(kind, code_id).await {
+                                attached.push(project);
+                            }
+                        }
+                    }
+                    if !excluded(&attached) {
+                        found_decisions.push(*id);
+                    }
+                }
+            }
+            (_, None) => {}
+        }
+        found_notes.sort();
+        found_notes.dedup();
+        found_decisions.sort();
+        found_decisions.dedup();
+        Ok(crate::epistemic::model::ScopeEntities {
+            notes: found_notes,
+            decisions: found_decisions,
+        })
+    }
+
+    async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
+        // Entity (each id once) → the files and functions it touches, one per
+        // edge, as the Cypher paths are counted.
+        let mut touched: Vec<(EntityType, String)> = Vec::new();
+        let anchors = self.note_anchors.read().await;
+        let affects = self.decision_affects.read().await;
+        let notes = self.notes.read().await;
+        let decisions = self.decisions.read().await;
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.iter().filter(|id| seen.insert(**id)) {
+            if notes.contains_key(id) {
+                for a in anchors.get(id).into_iter().flatten() {
+                    if matches!(a.entity_type, EntityType::File | EntityType::Function) {
+                        touched.push((a.entity_type.clone(), a.entity_id.clone()));
+                    }
+                }
+            } else if decisions.contains_key(id) {
+                for a in affects.get(id).into_iter().flatten() {
+                    match a.entity_type.as_str() {
+                        "file" => touched.push((EntityType::File, a.entity_id.clone())),
+                        "function" => touched.push((EntityType::Function, a.entity_id.clone())),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let files = self.persona_files.read().await;
+        let functions = self.persona_functions.read().await;
+        let mut weights: HashMap<Uuid, f64> = HashMap::new();
+        for (kind, target) in &touched {
+            let knows = if *kind == EntityType::File {
+                &*files
+            } else {
+                &*functions
+            };
+            for (persona, known) in knows.iter() {
+                if let Some(w) = known.get(target) {
+                    *weights.entry(*persona).or_default() += *w;
+                }
+            }
+        }
+        let mut ranked: Vec<(Uuid, f64)> = weights.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(ranked)
+    }
+
+    async fn record_persona_outcome(
+        &self,
+        persona_id: Uuid,
+        outcome: crate::epistemic::model::ConsultOutcome,
+    ) -> Result<(f64, f64)> {
+        let mut personas = self.personas.write().await;
+        let Some(persona) = personas.get_mut(&persona_id) else {
+            anyhow::bail!("unknown persona {persona_id}");
+        };
+        let (energy, rate) = crate::epistemic::model::persona_after_outcome(
+            persona.energy,
+            persona.success_rate,
+            outcome,
+        );
+        persona.energy = energy;
+        persona.success_rate = rate;
+        persona.activation_count += 1;
+        let now = Utc::now();
+        persona.last_activated = Some(now);
+        persona.updated_at = Some(now);
+        Ok((energy, rate))
     }
 
     async fn get_document(&self, id: Uuid) -> Result<Option<Document>> {
@@ -19475,6 +19968,7 @@ impl ProtocolRunStore for MockGraphStore {
         linked_entity_type: Option<&str>,
         linked_entity_id: Option<Uuid>,
     ) -> anyhow::Result<Uuid> {
+        self.persisted_trees.write().await.insert(tree.id);
         if let (Some("run" | "ProtocolRun"), Some(run_id)) = (linked_entity_type, linked_entity_id)
         {
             self.run_reasoning_trees
