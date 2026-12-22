@@ -6702,6 +6702,61 @@ pub mod conformance {
         }
         store.delete_project(p.id, &p.name).await.ok();
     }
+    /// The LAST free slot of a note goes to the first pair that asks for it, in the order of the
+    /// set and not of the ids; the next one is refused in the same call, and again in a later one.
+    /// A pair is decided once, however often its notes are repeated in the set. The same for
+    /// `reinforce_synapses` and for `coactivate_session`.
+    pub async fn check_neural_last_free_slot(store: &dyn GraphStore) {
+        async fn wire(store: &dyn GraphStore, p: Uuid, set: &[Uuid], by_a_session: bool) -> usize {
+            if !by_a_session {
+                return store.reinforce_synapses(set, 0.1).await.unwrap();
+            }
+            let prov = AccountableProvenance::new("co_activation", "notes read together").unwrap();
+            let wired = store.coactivate_session(p, set, Uuid::new_v4(), &prov);
+            wired.await.unwrap()
+        }
+        let ceiling = DecayPolicy::default().max_degree;
+        let p = a_project("neural-slot");
+        store.create_project(&p).await.unwrap();
+        let mut ids = Vec::new();
+        for by_a_session in [false, true] {
+            let mut n = Vec::new();
+            for _ in 0..ceiling + 2 {
+                n.push(a_note_of(store, p.id, 1.0).await.id);
+            }
+            ids.extend(n.iter().copied());
+            let hub = n[0];
+            let (low, high) = (n[1].min(n[2]), n[1].max(n[2]));
+            let around: Vec<(Uuid, f64)> = n[3..].iter().map(|id| (*id, 0.6)).collect();
+            store.create_synapses(hub, &around).await.unwrap();
+            assert_eq!(neighbours(store, hub).await.len(), ceiling - 1);
+
+            // Once with the higher id first, once with the lower.
+            let (first, second) = if by_a_session {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            let set = [hub, first, first, second];
+            // (hub, first) and (first, second), both ways.
+            assert_eq!(wire(store, p.id, &set, by_a_session).await, 4);
+            let of_hub = neighbours(store, hub).await;
+            assert_eq!(of_hub.len(), ceiling);
+            assert!(!of_hub.contains_key(&second));
+            assert!(close_to(of_hub[&first], 0.5), "{}", of_hub[&first]);
+            let of_second = neighbours(store, second).await;
+            assert_eq!(of_second.len(), 1);
+            assert!(close_to(of_second[&first], 0.5), "{}", of_second[&first]);
+
+            let refused = wire(store, p.id, &[second, hub], by_a_session).await;
+            assert_eq!(refused, 0);
+            assert_eq!(neighbours(store, hub).await.len(), ceiling);
+        }
+        for id in ids {
+            store.delete_note(id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
     /// The edges that lead nowhere: an end is an `obsolete` or `archived` note (a `stale` one
     /// keeps its links). The count is directed, read-only, scoped to the edges with an end in the
     /// project given, and says how many were reinforced `protected_after` times. The archive
@@ -10012,6 +10067,7 @@ macro_rules! neural_checks {
             [
                 check_neural_synapses,
                 check_neural_degree_ceiling,
+                check_neural_last_free_slot,
                 check_neural_dead_ends,
                 check_neural_energy_and_scars
             ]

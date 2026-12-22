@@ -625,6 +625,85 @@ async fn a_full_note_keeps_its_archives_and_gets_no_edge() {
     }
 }
 
+/// A pair that has ONE of its two directions, with room at both ends: that one is reinforced, the
+/// other is created, at the weight of its archive if it has one and at the 0.5 of a new edge
+/// otherwise. No writer leaves such a pair but a pass that archived one direction.
+#[tokio::test]
+async fn a_pair_with_one_direction_gets_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let n: Vec<Uuid>;
+    {
+        let store = open(&base).await;
+        let p = projet_actif(&store).await;
+        n = des_notes(&store, Some(p.id), 4)
+            .await
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        store.close().await.unwrap();
+    }
+    let (a, b, c, d) = (n[0], n[1], n[2], n[3]);
+    base_brute(&base, move |db| {
+        for (de, vers, type_, w) in [
+            (a, b, "SYNAPSE", 0.6),
+            (c, d, "SYNAPSE", 0.6),
+            (d, c, "FORGOTTEN", 0.8),
+        ] {
+            let poids = [("weight", Value::from(w))];
+            db.create_edge_with_props(note_brute(db, de), note_brute(db, vers), type_, poids);
+        }
+    })
+    .await;
+    let store = open(&base).await;
+    assert_eq!(store.reinforce_synapses(&[b, a], 0.1).await.unwrap(), 2);
+    assert_eq!(store.reinforce_synapses(&[c, d], 0.1).await.unwrap(), 2);
+    store.close().await.unwrap();
+    let (synapses, oublis) = base_brute(&base, |db| {
+        (aretes_brutes(db, "SYNAPSE"), aretes_brutes(db, "FORGOTTEN"))
+    })
+    .await;
+    assert!(oublis.is_empty(), "{oublis:?}");
+    assert_eq!(synapses.len(), 4, "{synapses:?}");
+    for (de, vers, w) in [(a, b, 0.7), (b, a, 0.5), (c, d, 0.7), (d, c, 0.8)] {
+        let (de, vers) = (de.to_string(), vers.to_string());
+        let lue = synapses.iter().find(|s| s.0 == de && s.1 == vers).unwrap();
+        assert!(proche(poids(lue), w), "{lue:?}");
+    }
+}
+
+/// The degrees are read, the pairs decided and the edges written under ONE hold of the writer
+/// lock: of eight callers that want the last free slot of a note at the same time, one gets it.
+/// Neo4j reads and writes in separate statements and can overshoot there (`plan_synapse_pairs`).
+/// Probabilistic: it shows that none did, not that none could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_callers_never_exceed_the_degree_ceiling() {
+    const APPELANTS: usize = 8;
+    let store = std::sync::Arc::new(ObrainGraphStore::open_temporary().unwrap());
+    let p = projet_actif(&store).await;
+    let plafond = DecayPolicy::default().max_degree;
+    for _ in 0..4 {
+        let n = des_notes(&store, Some(p.id), plafond + APPELANTS).await;
+        let hub = n[0].id;
+        let autour: Vec<(Uuid, f64)> = n[1..plafond].iter().map(|x| (x.id, 0.6)).collect();
+        store.create_synapses(hub, &autour).await.unwrap();
+        let appels: Vec<_> = n[plafond..]
+            .iter()
+            .map(|x| {
+                let (store, paire) = (store.clone(), [hub, x.id]);
+                tokio::spawn(async move { store.reinforce_synapses(&paire, 0.1).await.unwrap() })
+            })
+            .collect();
+        let mut ecrites = Vec::new();
+        for appel in appels {
+            ecrites.push(appel.await.unwrap());
+        }
+        ecrites.sort_unstable();
+        assert_eq!(ecrites, [0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(store.get_synapses(hub).await.unwrap().len(), plafond);
+    }
+}
+
 /// The engine journals an edge, then each of its properties, the weight first: a process killed
 /// inside a creation leaves a synapse with NO property, or one with its weight and not the rest.
 /// The first says nothing and was never acknowledged: opening deletes it, whether it leaves a note
