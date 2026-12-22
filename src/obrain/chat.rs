@@ -571,6 +571,14 @@ struct Parentage {
     task_id: Option<Uuid>,
 }
 
+/// A session started for a task.
+pub(super) struct Lancee<'a> {
+    pub(super) session: &'a ChatSessionNode,
+    pub(super) noeud: NodeId,
+    /// How many sessions were started from it, those that could not be read included.
+    pub(super) enfants: usize,
+}
+
 /// One chat session: where it lives in the base, its decoded state, and the
 /// extra scalar properties the node carries beside `ChatSessionNode`.
 #[derive(Clone)]
@@ -722,31 +730,33 @@ impl IndexChat {
         Some((parent.parent_id, parent.run_id, parent.task_id))
     }
 
-    /// The sessions started for these tasks (`SPAWNED_BY {task_id}`), the oldest first, each with
-    /// its node and the number of sessions started from it. `Err` when one of them could not be
-    /// read.
+    /// The sessions started for these tasks (`SPAWNED_BY {task_id}`), the oldest first. `Err` when
+    /// one of them could not be read.
     pub(super) fn lancees_pour(
         &self,
         taches: &HashSet<Uuid>,
-    ) -> Result<HashMap<Uuid, Vec<(&ChatSessionNode, NodeId, usize)>>> {
+    ) -> Result<HashMap<Uuid, Vec<Lancee<'_>>>> {
         if let Some(tache) = taches.iter().find(|t| self.taches_illisibles.contains(t)) {
             bail!(
                 "tâche {tache} : une session lancée pour elle n'a pas pu être lue à l'ouverture \
                  (quarantaine) ; la réponse serait partielle, elle est refusée"
             );
         }
-        let mut lancees: HashMap<Uuid, Vec<_>> = HashMap::new();
+        let mut lancees: HashMap<Uuid, Vec<Lancee<'_>>> = HashMap::new();
         for e in self.sessions.values() {
             let tache = e.parent.as_ref().and_then(|p| p.task_id);
             if let Some(tache) = tache.filter(|t| taches.contains(t)) {
                 let enfants = self.enfants_de.get(&e.session.id).map_or(0, BTreeSet::len);
                 let illisibles = self.enfants_illisibles.get(&e.session.id).unwrap_or(&0);
-                let siennes = lancees.entry(tache).or_default();
-                siennes.push((&e.session, e.noeud, enfants + illisibles));
+                lancees.entry(tache).or_default().push(Lancee {
+                    session: &e.session,
+                    noeud: e.noeud,
+                    enfants: enfants + illisibles,
+                });
             }
         }
         for siennes in lancees.values_mut() {
-            siennes.sort_by_key(|(s, _, _)| (s.created_at, s.id));
+            siennes.sort_by_key(|l| (l.session.created_at, l.session.id));
         }
         Ok(lancees)
     }

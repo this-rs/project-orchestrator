@@ -113,8 +113,11 @@ impl ObrainGraphStore {
                         verification: s.verification,
                     })
                     .collect();
-                for (session, noeud, enfants) in sessions.remove(&id).unwrap_or_default() {
-                    if !aretes_de_type(db, noeud, Direction::Outgoing, "DISCUSSED").is_empty() {
+                for lancee in sessions.remove(&id).unwrap_or_default() {
+                    let session = lancee.session;
+                    let discutes =
+                        aretes_de_type(db, lancee.noeud, Direction::Outgoing, "DISCUSSED");
+                    if !discutes.is_empty() {
                         return Err(anyhow::Error::new(NonPorte(M)).context(format!(
                             "la session {} de la tâche {id} a discuté des fichiers (DISCUSSED) : \
                              domaine code non porté",
@@ -124,7 +127,7 @@ impl ObrainGraphStore {
                     detail.sessions.push(TaskSessionSummary {
                         session_id: session.id.to_string(),
                         title: session.title.clone(),
-                        child_count: enfants,
+                        child_count: lancee.enfants,
                     });
                 }
             }
