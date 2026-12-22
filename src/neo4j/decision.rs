@@ -837,9 +837,10 @@ impl Neo4jClient {
 
     /// Get a timeline of decisions, optionally filtered by task and date range.
     ///
-    /// For each decision, resolves the SUPERSEDES chain (decisions it supersedes)
-    /// and checks if it has been superseded by a newer decision.
-    /// Returns entries ordered by decided_at DESC.
+    /// ONE entry per decision, by `decided_at` descending: the decisions it
+    /// supersedes, the nearest first (then the latest), and the latest of those
+    /// that supersede it. (A decision came back once per path of its chain, and
+    /// once per decision superseding it.)
     ///
     /// The task is optional on the decision too: a decision recorded with no task
     /// (`create_decision_global`) is in the timeline unless a `task_id` filter asks
@@ -875,10 +876,16 @@ impl Neo4jClient {
             WITH d, t
             {}
             WITH DISTINCT d
-            OPTIONAL MATCH chain = (d)-[:SUPERSEDES*]->(old)
-            WITH d, [n IN nodes(chain) WHERE n <> d | n.id] AS chain_ids
-            OPTIONAL MATCH (newer)-[:SUPERSEDES]->(d)
-            RETURN d, chain_ids, newer.id AS superseded_by
+            OPTIONAL MATCH chain = (d)-[:SUPERSEDES*]->(old:Decision)
+            WHERE old <> d
+            WITH d, old, min(length(chain)) AS depth
+            ORDER BY depth, old.decided_at DESC, old.id DESC
+            WITH d, collect(old.id) AS chain_ids
+            OPTIONAL MATCH (newer:Decision)-[:SUPERSEDES]->(d)
+            WITH d, chain_ids, newer
+            ORDER BY newer.decided_at DESC, newer.id DESC
+            WITH d, chain_ids, head(collect(newer.id)) AS superseded_by
+            RETURN d, chain_ids, superseded_by
             ORDER BY d.decided_at DESC, d.id DESC
             "#,
             where_clause
@@ -1043,7 +1050,8 @@ impl Neo4jClient {
             MATCH (new:Decision {id: $new_id})
             MATCH (old:Decision {id: $old_id})
             SET old.status = 'superseded'
-            MERGE (new)-[:SUPERSEDES {created_at: datetime()}]->(old)
+            MERGE (new)-[r:SUPERSEDES]->(old)
+            ON CREATE SET r.created_at = datetime()
             "#,
         )
         .param("new_id", new_decision_id.to_string())
