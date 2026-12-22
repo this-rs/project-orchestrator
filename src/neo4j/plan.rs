@@ -669,7 +669,7 @@ impl Neo4jClient {
             WITH t, tid,
                  count(s) AS total_steps,
                  count(CASE WHEN s.status = 'Completed' THEN 1 END) AS done_steps
-            OPTIONAL MATCH (t)-[:HAS_DECISION]->(d:Decision)
+            OPTIONAL MATCH (t)-[:INFORMED_BY]->(d:Decision)
             WITH t, tid, total_steps, done_steps, count(d) AS decision_count
             OPTIONAL MATCH (n:Note)-[:LINKED_TO]->(t)
             RETURN tid,
