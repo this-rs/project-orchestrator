@@ -72,6 +72,9 @@ use uuid::Uuid;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use crate::epistemic::model::{
+    ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
+};
 use crate::epistemic::{Deduction, Ingestion, Observation, RevisionRecord, Source, Standing};
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::traits::NoteStore;
@@ -127,6 +130,12 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::set_contradiction",
     "NoteStore::epistemic_standing",
     "NoteStore::revision_journal",
+    "NoteStore::create_consult_run",
+    "NoteStore::update_consult_run",
+    "NoteStore::get_consult_trace",
+    "NoteStore::scope_entities",
+    "NoteStore::personas_for_entities",
+    "NoteStore::record_persona_outcome",
 ];
 
 /// Entity types whose domain this backend ports: the only ones it can link.
@@ -1964,6 +1973,57 @@ impl NoteStore for ObrainGraphStore {
     async fn revision_journal(&self, _id: Uuid) -> Result<Vec<RevisionRecord>> {
         refus(
             "NoteStore::revision_journal",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn create_consult_run(&self, _run: &ConsultRun) -> Result<()> {
+        refus(
+            "NoteStore::create_consult_run",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn update_consult_run(
+        &self,
+        _id: Uuid,
+        _update: &ConsultRunUpdate,
+    ) -> Result<ConsultRun> {
+        refus(
+            "NoteStore::update_consult_run",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn get_consult_trace(&self, _id: Uuid) -> Result<Option<ConsultTrace>> {
+        refus(
+            "NoteStore::get_consult_trace",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn scope_entities(
+        &self,
+        _scope: &ConsultScope,
+        _excluded_projects: &[Uuid],
+    ) -> Result<ScopeEntities> {
+        refus("NoteStore::scope_entities", "domaine épistémique non porté")
+    }
+
+    async fn personas_for_entities(&self, _ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
+        refus(
+            "NoteStore::personas_for_entities",
+            "domaine épistémique non porté",
+        )
+    }
+
+    async fn record_persona_outcome(
+        &self,
+        _persona_id: Uuid,
+        _outcome: ConsultOutcome,
+    ) -> Result<(f64, f64)> {
+        refus(
+            "NoteStore::record_persona_outcome",
             "domaine épistémique non porté",
         )
     }

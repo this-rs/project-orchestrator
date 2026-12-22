@@ -3712,7 +3712,7 @@ pub mod conformance {
     // asserts the Neo4j laxity.
     // ------------------------------------------------------------------
 
-    fn a_workspace(label: &str) -> WorkspaceNode {
+    fn a_ws(label: &str) -> WorkspaceNode {
         let id = Uuid::new_v4();
         WorkspaceNode {
             id,
@@ -3728,7 +3728,7 @@ pub mod conformance {
     /// Created workspaces read back identical by id and by slug; an absent one
     /// reads as absent; `updated_at` stays unset until an update sets it.
     pub async fn check_workspace_roundtrip(store: &dyn GraphStore) {
-        let mut ws = a_workspace("roundtrip");
+        let mut ws = a_ws("roundtrip");
         ws.description = Some("une description — avec un accent : é".to_string());
         ws.created_at = at(7) + Duration::nanoseconds(123_456_789);
         ws.metadata = serde_json::json!({"lane": "backend", "n": 3});
@@ -3761,7 +3761,7 @@ pub mod conformance {
     pub async fn check_workspace_list_order(store: &dyn GraphStore) {
         let mut made = Vec::new();
         for _ in 0..3 {
-            let mut ws = a_workspace("order");
+            let mut ws = a_ws("order");
             ws.name = "conformance ws same-name".to_string();
             store.create_workspace(&ws).await.unwrap();
             made.push(ws);
@@ -3785,8 +3785,8 @@ pub mod conformance {
     /// A slug is validated on update, its uniqueness is checked against the
     /// OTHER workspaces, and a changed slug is the only one that resolves.
     pub async fn check_workspace_slug_rules(store: &dyn GraphStore) {
-        let a = a_workspace("slug-a");
-        let b = a_workspace("slug-b");
+        let a = a_ws("slug-a");
+        let b = a_ws("slug-b");
         store.create_workspace(&a).await.unwrap();
         store.create_workspace(&b).await.unwrap();
 
@@ -3839,7 +3839,7 @@ pub mod conformance {
     /// an unknown project is a silent no-op, and deleting the workspace keeps
     /// the projects.
     pub async fn check_workspace_membership(store: &dyn GraphStore) {
-        let ws = a_workspace("members");
+        let ws = a_ws("members");
         let p = a_project("member-p");
         let q = a_project("member-q");
         store.create_workspace(&ws).await.unwrap();
@@ -3889,7 +3889,7 @@ pub mod conformance {
     /// the status filter pages with a total; an update answers whether the id
     /// exists; a milestone under an absent workspace is not created.
     pub async fn check_workspace_milestones(store: &dyn GraphStore) {
-        let ws = a_workspace("milestones");
+        let ws = a_ws("milestones");
         store.create_workspace(&ws).await.unwrap();
         let mk = |title: &str, day: Option<i64>, status: MilestoneStatus| WorkspaceMilestoneNode {
             id: Uuid::new_v4(),
@@ -3989,7 +3989,7 @@ pub mod conformance {
     /// Resources: listed by name then id per workspace; a project implementing
     /// or using one is listed by it; deleting it removes the links.
     pub async fn check_workspace_resources(store: &dyn GraphStore) {
-        let ws = a_workspace("resources");
+        let ws = a_ws("resources");
         let p = a_project("resource-user");
         store.create_workspace(&ws).await.unwrap();
         store.create_project(&p).await.unwrap();
@@ -4082,7 +4082,7 @@ pub mod conformance {
     /// on the second call; dependencies and mappings show in the topology with
     /// their protocol and flag; deleting a component detaches it.
     pub async fn check_workspace_components(store: &dyn GraphStore) {
-        let ws = a_workspace("components");
+        let ws = a_ws("components");
         let p = a_project("component-home");
         store.create_workspace(&ws).await.unwrap();
         store.create_project(&p).await.unwrap();
@@ -5068,7 +5068,7 @@ pub mod conformance {
     // Persona and feature graph: the node part every backend serves.
     // ------------------------------------------------------------------
 
-    fn a_persona(
+    fn a_persona_of(
         project: Option<Uuid>,
         label: &str,
         energy: f64,
@@ -5107,11 +5107,11 @@ pub mod conformance {
         use project_orchestrator::neo4j::models::PersonaStatus;
         let p = a_project("persona");
         store.create_project(&p).await.unwrap();
-        let mut a = a_persona(Some(p.id), "a", 0.25);
-        let b = a_persona(Some(p.id), "b", 0.75);
-        let mut c = a_persona(Some(p.id), "c", 0.5);
+        let mut a = a_persona_of(Some(p.id), "a", 0.25);
+        let b = a_persona_of(Some(p.id), "b", 0.75);
+        let mut c = a_persona_of(Some(p.id), "c", 0.5);
         c.status = PersonaStatus::Dormant;
-        let g = a_persona(None, "global", 0.5);
+        let g = a_persona_of(None, "global", 0.5);
         for x in [&a, &b, &c, &g] {
             store.create_persona(x).await.unwrap();
         }
@@ -6903,6 +6903,1005 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.ok();
         store.delete_project(q.id, &q.name).await.ok();
     }
+
+    // The block below is main's, word for word but for two imports this module already has (its
+    // fixtures `a_workspace` and `a_persona` are not the `a_ws` and `a_persona_of` of the domains
+    // above): a change there merges without a conflict.
+    // ------------------------------------------------------------------
+    // Epistemic: consultations (RFC 2026-12 « agents d'espace », §3.4).
+    // Nodes of the epistemic layer and ConsultRun have no delete in the
+    // trait: they are left behind, on fresh ids, like alerts.
+    // ------------------------------------------------------------------
+
+    use project_orchestrator::epistemic::model::{
+        CitedNode, ConsultBudget, ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope,
+        ConsultStatus, ScopeEntities, VoiceSpend,
+    };
+    use project_orchestrator::epistemic::{
+        Deduction, EpistemicStatus, Ingestion, Observation, Source, SourceKind, Standing,
+        TemporalFrame,
+    };
+    use project_orchestrator::neo4j::models::{
+        ChatSessionNode, FunctionNode, PersonaNode, Visibility,
+    };
+
+    pub fn a_chat_session() -> ChatSessionNode {
+        let now = Utc::now();
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "cli_session_id": null,
+            "project_slug": null,
+            "cwd": "/tmp/conformance",
+            "title": "conformance consult",
+            "model": "conformance-model",
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .expect("a minimal chat session")
+    }
+
+    pub fn a_persona(project_id: Option<Uuid>, label: &str) -> PersonaNode {
+        let id = Uuid::new_v4();
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "project_id": project_id,
+            "name": format!("conformance-{label}-{id}"),
+            "status": "active",
+            "energy": 0.5,
+            "success_rate": 0.5,
+            "activation_count": 0,
+            "created_at": Utc::now(),
+        }))
+        .expect("a minimal persona")
+    }
+
+    pub fn a_workspace(label: &str) -> WorkspaceNode {
+        let id = Uuid::new_v4();
+        WorkspaceNode {
+            id,
+            name: format!("conformance {label} {id}"),
+            slug: format!("conformance-{label}-{id}"),
+            description: None,
+            created_at: Utc::now(),
+            updated_at: None,
+            metadata: serde_json::json!({}),
+        }
+    }
+
+    pub fn a_function(file_path: &str, name: &str) -> FunctionNode {
+        FunctionNode {
+            name: name.to_string(),
+            visibility: Visibility::Public,
+            params: vec![],
+            return_type: None,
+            generics: vec![],
+            is_async: false,
+            is_unsafe: false,
+            complexity: 1,
+            file_path: file_path.to_string(),
+            line_start: 1,
+            line_end: 2,
+            docstring: None,
+            owner: None,
+        }
+    }
+
+    pub fn a_consult_run(scope: ConsultScope, parent: Uuid) -> ConsultRun {
+        ConsultRun {
+            id: Uuid::new_v4(),
+            question: "où vit la politique de permissions ?".to_string(),
+            scope,
+            scope_reason: "question sans fichier : repli au projet".to_string(),
+            status: ConsultStatus::Launched,
+            budget: ConsultBudget {
+                max_voices: 1,
+                max_tokens_per_voice: Some(20_000),
+                max_duration_secs: Some(120),
+            },
+            spent: vec![],
+            digest: None,
+            motivated_by: parent,
+            created_at: at(0),
+            completed_at: None,
+        }
+    }
+
+    fn a_frame() -> TemporalFrame {
+        TemporalFrame {
+            event_time: None,
+            published_at: None,
+            ingested_at: at(1),
+            requested_at: None,
+        }
+    }
+
+    /// An observation drawn from a cited graph node: source, ingestion, observation.
+    async fn observe_node(
+        store: &dyn GraphStore,
+        entity_type: &str,
+        entity_id: &str,
+        content_hash: &str,
+    ) -> Observation {
+        let source = Source {
+            id: Uuid::new_v4(),
+            kind: SourceKind::GraphNode {
+                entity_type: entity_type.to_string(),
+                entity_id: entity_id.to_string(),
+            },
+            url: None,
+            sha256: content_hash.to_string(),
+            retrieved_at: at(1),
+            motivated_by: None,
+        };
+        store.create_epistemic_source(&source).await.unwrap();
+        let ingestion = Ingestion::new(&source, "consult:conformance", at(1));
+        store.create_ingestion(&ingestion).await.unwrap();
+        let observation = Observation::new(
+            &ingestion,
+            format!("{entity_type} {entity_id} tel que lu"),
+            EpistemicStatus::Relu,
+            a_frame(),
+        )
+        .unwrap();
+        store.create_observation(&observation).await.unwrap();
+        observation
+    }
+
+    /// A run is created against its parent session and its scope, refused
+    /// without either, converges on a retry, records its tree and voices, and
+    /// never leaves a final status.
+    pub async fn check_consult_run_lifecycle(store: &dyn GraphStore) {
+        let project = a_project("consult");
+        store.create_project(&project).await.unwrap();
+        let parent = a_chat_session();
+        let voice = a_chat_session();
+        store.create_chat_session(&parent).await.unwrap();
+        store.create_chat_session(&voice).await.unwrap();
+        let tree = project_orchestrator::reasoning::ReasoningTree::new(
+            "conformance consult",
+            Some(project.id),
+        );
+        store
+            .persist_reasoning_tree(&tree, None, None)
+            .await
+            .unwrap();
+
+        let run = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        let orphan = a_consult_run(ConsultScope::Project(project.id), Uuid::new_v4());
+        assert!(
+            store.create_consult_run(&orphan).await.is_err(),
+            "a run without its parent session is refused"
+        );
+        let nowhere = a_consult_run(ConsultScope::Persona(Uuid::new_v4()), parent.id);
+        assert!(
+            store.create_consult_run(&nowhere).await.is_err(),
+            "a run on an absent scope is refused"
+        );
+        assert!(store.get_consult_trace(orphan.id).await.unwrap().is_none());
+        assert!(store.get_consult_trace(nowhere.id).await.unwrap().is_none());
+
+        store.create_consult_run(&run).await.unwrap();
+        let mut replay = run.clone();
+        replay.question = "réécrite".to_string();
+        store.create_consult_run(&replay).await.unwrap();
+
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(trace.run, run, "a retry writes nothing over the run");
+        assert_eq!(trace.parent_session, Some(parent.id), "MOTIVATED_BY");
+        assert_eq!(
+            trace.consulted,
+            Some(ConsultScope::Project(project.id)),
+            "CONSULTED"
+        );
+        assert_eq!(trace.activated_tree, None);
+        assert!(trace.voices.is_empty());
+        assert!(trace.deductions.is_empty());
+
+        // Nothing is linked to what is not there, and nothing is written.
+        let bad_tree = ConsultRunUpdate {
+            status: Some(ConsultStatus::Deliberating),
+            activated_tree: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        assert!(store.update_consult_run(run.id, &bad_tree).await.is_err());
+        let bad_voice = ConsultRunUpdate {
+            status: Some(ConsultStatus::Deliberating),
+            add_voices: vec![Uuid::new_v4()],
+            ..Default::default()
+        };
+        assert!(store.update_consult_run(run.id, &bad_voice).await.is_err());
+        let unchanged = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(unchanged.run.status, ConsultStatus::Launched);
+        assert!(unchanged.voices.is_empty());
+        assert!(store
+            .update_consult_run(Uuid::new_v4(), &ConsultRunUpdate::default())
+            .await
+            .is_err());
+
+        let deliberating = store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    status: Some(ConsultStatus::Deliberating),
+                    activated_tree: Some(tree.id),
+                    add_voices: vec![voice.id],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliberating.status, ConsultStatus::Deliberating);
+        assert_eq!(deliberating.completed_at, None);
+        // Adding the same voice twice keeps one edge.
+        store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    add_voices: vec![voice.id],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let spent = vec![VoiceSpend {
+            session_id: voice.id,
+            provider: "anthropic".to_string(),
+            model: "conformance-model".to_string(),
+            input_tokens: 1_234,
+            output_tokens: 567,
+            cost_usd: 0.0125,
+        }];
+        let digest = serde_json::json!({"conclusion": "dans policy.rs", "claims": []});
+        let completed = store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    status: Some(ConsultStatus::Completed),
+                    spent: Some(spent.clone()),
+                    digest: Some(digest.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, ConsultStatus::Completed);
+        assert!(
+            completed.completed_at.is_some(),
+            "a final status is stamped"
+        );
+
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(trace.run, completed);
+        assert_eq!(trace.run.spent, spent);
+        assert_eq!(trace.run.digest, Some(digest));
+        assert_eq!(trace.run.question, run.question);
+        assert_eq!(trace.run.budget, run.budget);
+        assert_eq!(trace.activated_tree, Some(tree.id), "ACTIVATED");
+        assert_eq!(trace.voices, vec![voice.id], "VOICED_BY");
+
+        assert!(
+            store
+                .update_consult_run(
+                    run.id,
+                    &ConsultRunUpdate {
+                        status: Some(ConsultStatus::Failed),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err(),
+            "a final status is never left"
+        );
+        assert_eq!(
+            store
+                .get_consult_trace(run.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .run
+                .status,
+            ConsultStatus::Completed
+        );
+
+        // The edges go with the nodes: a deleted parent or voice is no longer read back.
+        store.delete_chat_session(parent.id).await.unwrap();
+        store.delete_chat_session(voice.id).await.unwrap();
+        let orphaned = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(
+            orphaned.parent_session, None,
+            "MOTIVATED_BY went with the parent"
+        );
+        assert!(orphaned.voices.is_empty(), "VOICED_BY went with the voice");
+        assert_eq!(
+            orphaned.run.motivated_by, parent.id,
+            "the run keeps its own record"
+        );
+        store
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+    }
+
+    /// A spend that is not a finite number is refused before anything is
+    /// written: JSON cannot hold it, and the run would no longer read back.
+    pub async fn check_consult_run_refuses_non_finite_spend(store: &dyn GraphStore) {
+        let project = a_project("consult-finite");
+        store.create_project(&project).await.unwrap();
+        let parent = a_chat_session();
+        store.create_chat_session(&parent).await.unwrap();
+        let spend = |cost: f64| VoiceSpend {
+            session_id: parent.id,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: cost,
+        };
+
+        let mut bad = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        bad.spent = vec![spend(f64::NAN)];
+        assert!(store.create_consult_run(&bad).await.is_err());
+        assert!(store.get_consult_trace(bad.id).await.unwrap().is_none());
+
+        let run = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        store.create_consult_run(&run).await.unwrap();
+        for cost in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(store
+                .update_consult_run(
+                    run.id,
+                    &ConsultRunUpdate {
+                        status: Some(ConsultStatus::Deliberating),
+                        spent: Some(vec![spend(cost)]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err());
+        }
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(
+            trace.run, run,
+            "nothing was written, the run still reads back"
+        );
+
+        store.delete_chat_session(parent.id).await.unwrap();
+        store
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+    }
+
+    /// A graph node cited by a voice becomes an observation whose source is
+    /// that node and its content hash; the trace reads it back.
+    pub async fn check_observation_sourced_from_a_graph_node(store: &dyn GraphStore) {
+        let project = a_project("consult-node");
+        store.create_project(&project).await.unwrap();
+        let note = a_note(Some(project.id), "la politique vit dans policy.rs");
+        store.create_note(&note).await.unwrap();
+        let parent = a_chat_session();
+        let voice = a_chat_session();
+        store.create_chat_session(&parent).await.unwrap();
+        store.create_chat_session(&voice).await.unwrap();
+        let run = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        store.create_consult_run(&run).await.unwrap();
+        store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    add_voices: vec![voice.id],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let cited = observe_node(store, "note", &note.id.to_string(), "sha-of-the-note-v1").await;
+        assert_eq!(
+            store.epistemic_standing(cited.id).await.unwrap(),
+            Standing::Valid
+        );
+        let claim = Deduction::new(
+            "la politique de permissions vit dans policy.rs",
+            "consult:anthropic/conformance-model",
+            1,
+            vec![cited.id],
+        )
+        .unwrap()
+        .produced_by(voice.id);
+        store.create_deduction(&claim).await.unwrap();
+
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        assert_eq!(trace.deductions.len(), 1);
+        assert_eq!(
+            trace.deductions[0].cited,
+            vec![CitedNode {
+                observation_id: cited.id,
+                entity_type: "note".to_string(),
+                entity_id: note.id.to_string(),
+                content_hash: "sha-of-the-note-v1".to_string(),
+            }]
+        );
+
+        store.delete_note(note.id).await.unwrap();
+        store.delete_chat_session(parent.id).await.unwrap();
+        store.delete_chat_session(voice.id).await.unwrap();
+        store
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+    }
+
+    /// A deduction names the voice that produced it (`PRODUCED_BY`), the trace
+    /// finds it through that edge, a deduction without provenance stays valid
+    /// and outside the trace, and an absent producer refuses the write.
+    pub async fn check_deduction_provenance_produced_by(store: &dyn GraphStore) {
+        let project = a_project("consult-provenance");
+        store.create_project(&project).await.unwrap();
+        let parent = a_chat_session();
+        let voice = a_chat_session();
+        store.create_chat_session(&parent).await.unwrap();
+        store.create_chat_session(&voice).await.unwrap();
+        let run = a_consult_run(ConsultScope::Project(project.id), parent.id);
+        store.create_consult_run(&run).await.unwrap();
+        store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    add_voices: vec![voice.id],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let premise = observe_node(store, "decision", &Uuid::new_v4().to_string(), "h").await;
+
+        let voiced = Deduction::new("A", "consult:p/m", 2, vec![premise.id])
+            .unwrap()
+            .produced_by(voice.id);
+        store.create_deduction(&voiced).await.unwrap();
+        let unvoiced = Deduction::new("B", "sum", 1, vec![premise.id]).unwrap();
+        store.create_deduction(&unvoiced).await.unwrap();
+        assert_eq!(
+            store.epistemic_standing(unvoiced.id).await.unwrap(),
+            Standing::Valid,
+            "a deduction without provenance stays valid"
+        );
+        let stray = Deduction::new("C", "consult:p/m", 1, vec![premise.id])
+            .unwrap()
+            .produced_by(Uuid::new_v4());
+        assert!(
+            store.create_deduction(&stray).await.is_err(),
+            "a deduction produced by an absent session is refused"
+        );
+        assert!(
+            store.epistemic_standing(stray.id).await.is_err(),
+            "the refused deduction was not written"
+        );
+
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        let found: Vec<&Deduction> = trace.deductions.iter().map(|t| &t.deduction).collect();
+        assert_eq!(
+            found,
+            vec![&voiced],
+            "the trace holds exactly the deduction PRODUCED_BY its voice"
+        );
+        assert_eq!(found[0].produced_by, Some(voice.id));
+
+        // Replayed with another voice: the provenance is replaced, not doubled.
+        let second = a_chat_session();
+        store.create_chat_session(&second).await.unwrap();
+        store
+            .update_consult_run(
+                run.id,
+                &ConsultRunUpdate {
+                    add_voices: vec![second.id],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let revoiced = voiced.clone().produced_by(second.id);
+        store.create_deduction(&revoiced).await.unwrap();
+        let trace = store.get_consult_trace(run.id).await.unwrap().unwrap();
+        let found: Vec<&Deduction> = trace.deductions.iter().map(|t| &t.deduction).collect();
+        assert_eq!(found, vec![&revoiced], "one deduction, one producer");
+
+        store.delete_chat_session(second.id).await.unwrap();
+        store.delete_chat_session(parent.id).await.unwrap();
+        store.delete_chat_session(voice.id).await.unwrap();
+        store
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+    }
+
+    /// Two projects in one workspace, a persona on each, files, a function,
+    /// notes and decisions linked to them.
+    struct ScopeFixture {
+        workspace: WorkspaceNode,
+        a: project_orchestrator::neo4j::models::ProjectNode,
+        b: project_orchestrator::neo4j::models::ProjectNode,
+        persona_a: PersonaNode,
+        persona_b: PersonaNode,
+        files: Vec<String>,
+        /// Notes of A: linked to the file, linked to the function, unlinked.
+        notes_a: [Uuid; 3],
+        /// The note of B, linked to B's file.
+        note_b: Uuid,
+        /// Decisions of A: affecting the file, affecting nothing.
+        decisions_a: [Uuid; 2],
+        /// The decision of B, affecting B's file.
+        decision_b: Uuid,
+    }
+
+    async fn scope_fixture(store: &dyn GraphStore) -> ScopeFixture {
+        let workspace = a_workspace("consult-scope");
+        store.create_workspace(&workspace).await.unwrap();
+        let a = a_project("consult-scope-a");
+        let b = a_project("consult-scope-b");
+        for p in [&a, &b] {
+            store.create_project(p).await.unwrap();
+            store
+                .add_project_to_workspace(workspace.id, p.id)
+                .await
+                .unwrap();
+        }
+        let root = format!("/conformance/consult/{}", Uuid::new_v4());
+        let file_a = format!("{root}/a/policy.rs");
+        let file_b = format!("{root}/b/store.rs");
+        store
+            .upsert_file(&a_file(&file_a, Some(a.id), "ha"))
+            .await
+            .unwrap();
+        store
+            .upsert_file(&a_file(&file_b, Some(b.id), "hb"))
+            .await
+            .unwrap();
+        let function = a_function(&file_a, "decide");
+        store.upsert_function(&function).await.unwrap();
+        let function_id = format!(
+            "{}:{}:{}",
+            function.file_path, function.name, function.line_start
+        );
+
+        let persona_a = a_persona(Some(a.id), "a");
+        let persona_b = a_persona(Some(b.id), "b");
+        store.create_persona(&persona_a).await.unwrap();
+        store.create_persona(&persona_b).await.unwrap();
+        store
+            .add_persona_file(persona_a.id, &file_a, 0.6)
+            .await
+            .unwrap();
+        store
+            .add_persona_function(persona_a.id, &function_id, 0.3)
+            .await
+            .unwrap();
+        store
+            .add_persona_file(persona_b.id, &file_b, 0.9)
+            .await
+            .unwrap();
+        store
+            .add_persona_file(persona_b.id, &file_a, 0.1)
+            .await
+            .unwrap();
+
+        let mut notes_a = [Uuid::nil(); 3];
+        for (i, slot) in notes_a.iter_mut().enumerate() {
+            let note = a_note(Some(a.id), &format!("note {i} de A"));
+            store.create_note(&note).await.unwrap();
+            *slot = note.id;
+        }
+        store
+            .link_note_to_entity(notes_a[0], &EntityType::File, &file_a, None, None)
+            .await
+            .unwrap();
+        store
+            .link_note_to_entity(notes_a[1], &EntityType::Function, &function_id, None, None)
+            .await
+            .unwrap();
+        let note_b = a_note(Some(b.id), "note de B");
+        store.create_note(&note_b).await.unwrap();
+        store
+            .link_note_to_entity(note_b.id, &EntityType::File, &file_b, None, None)
+            .await
+            .unwrap();
+
+        let mut decisions_a = [Uuid::nil(); 2];
+        for (i, slot) in decisions_a.iter_mut().enumerate() {
+            let mut d = a_decision_with(&format!("décision {i} de A"));
+            d.status = DecisionStatus::Accepted;
+            store.create_decision_global(&d, Some(a.id)).await.unwrap();
+            *slot = d.id;
+        }
+        store
+            .add_decision_affects(decisions_a[0], "file", &file_a, None)
+            .await
+            .unwrap();
+        // Accepted, not the Deprecated that two checks list database-wide:
+        // these decisions come and go while those checks read.
+        let mut decision_b = a_decision_with("décision de B");
+        decision_b.status = DecisionStatus::Accepted;
+        store
+            .create_decision_global(&decision_b, Some(b.id))
+            .await
+            .unwrap();
+        store
+            .add_decision_affects(decision_b.id, "file", &file_b, None)
+            .await
+            .unwrap();
+
+        ScopeFixture {
+            workspace,
+            a,
+            b,
+            persona_a,
+            persona_b,
+            files: vec![file_a, file_b],
+            notes_a,
+            note_b: note_b.id,
+            decisions_a,
+            decision_b: decision_b.id,
+        }
+    }
+
+    async fn drop_scope_fixture(store: &dyn GraphStore, f: ScopeFixture) {
+        for id in f.notes_a.iter().chain([&f.note_b]) {
+            store.delete_note(*id).await.unwrap();
+        }
+        for id in f.decisions_a.iter().chain([&f.decision_b]) {
+            store.delete_decision(*id).await.unwrap();
+        }
+        store.delete_persona(f.persona_a.id).await.unwrap();
+        store.delete_persona(f.persona_b.id).await.unwrap();
+        for path in &f.files {
+            store.delete_file(path).await.unwrap();
+        }
+        store.delete_project(f.a.id, &f.a.name).await.unwrap();
+        store.delete_project(f.b.id, &f.b.name).await.unwrap();
+        store.delete_workspace(f.workspace.id).await.unwrap();
+    }
+
+    fn sorted<const N: usize>(ids: [Uuid; N]) -> Vec<Uuid> {
+        let mut v = ids.to_vec();
+        v.sort();
+        v
+    }
+
+    /// Persona: what is linked to what it knows, at distance ≤ 1. Project:
+    /// its notes and decisions. An excluded project yields nothing.
+    pub async fn check_scope_entities_persona_and_project(store: &dyn GraphStore) {
+        let f = scope_fixture(store).await;
+
+        let persona = store
+            .scope_entities(&ConsultScope::Persona(f.persona_a.id), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            persona,
+            ScopeEntities {
+                notes: sorted([f.notes_a[0], f.notes_a[1]]),
+                decisions: vec![f.decisions_a[0]],
+            },
+            "the notes LINKED_TO and the decisions AFFECTS what persona A KNOWS"
+        );
+
+        let project = store
+            .scope_entities(&ConsultScope::Project(f.a.id), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            project,
+            ScopeEntities {
+                notes: sorted(f.notes_a),
+                decisions: sorted(f.decisions_a),
+            }
+        );
+
+        let excluded = store
+            .scope_entities(&ConsultScope::Project(f.a.id), &[f.a.id])
+            .await
+            .unwrap();
+        assert_eq!(excluded, ScopeEntities::default(), "consent excludes A");
+        // Persona B knows A's file too: A's entities drop when A is excluded.
+        let persona_b = store
+            .scope_entities(&ConsultScope::Persona(f.persona_b.id), &[f.a.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            persona_b,
+            ScopeEntities {
+                notes: vec![f.note_b],
+                decisions: vec![f.decision_b],
+            }
+        );
+        assert_eq!(
+            store
+                .scope_entities(&ConsultScope::Persona(Uuid::new_v4()), &[])
+                .await
+                .unwrap(),
+            ScopeEntities::default()
+        );
+
+        drop_scope_fixture(store, f).await;
+    }
+
+    /// Workspace: the union of its projects, minus the projects the parent
+    /// session's consent excludes.
+    pub async fn check_scope_entities_workspace_consent_exclusion(store: &dyn GraphStore) {
+        let f = scope_fixture(store).await;
+
+        let all = store
+            .scope_entities(&ConsultScope::Workspace(f.workspace.id), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            all,
+            ScopeEntities {
+                notes: sorted([f.notes_a[0], f.notes_a[1], f.notes_a[2], f.note_b]),
+                decisions: sorted([f.decisions_a[0], f.decisions_a[1], f.decision_b]),
+            },
+            "a workspace is the union of its projects"
+        );
+
+        let without_b = store
+            .scope_entities(&ConsultScope::Workspace(f.workspace.id), &[f.b.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            without_b,
+            ScopeEntities {
+                notes: sorted(f.notes_a),
+                decisions: sorted(f.decisions_a),
+            },
+            "an excluded project never enters a workspace scope"
+        );
+
+        drop_scope_fixture(store, f).await;
+    }
+
+    /// Consent holds on every project an entity is attached to: a note without
+    /// project that reached the scope through a file of an excluded project
+    /// stays out, so does a decision of two projects when either is excluded,
+    /// and so does an entity linked to a file of an excluded project, in
+    /// every scope and whether or not the persona knows that file.
+    pub async fn check_scope_entities_consent_on_every_attached_project(store: &dyn GraphStore) {
+        let f = scope_fixture(store).await;
+
+        // A note of no project, linked to B's file (which persona B knows).
+        let loose = a_note(None, "note sans projet sur store.rs");
+        store.create_note(&loose).await.unwrap();
+        store
+            .link_note_to_entity(loose.id, &EntityType::File, &f.files[1], None, None)
+            .await
+            .unwrap();
+        // A decision of a task whose plan belongs to A and to B, on A's file.
+        let plan = a_plan(f.a.id, "plan partagé", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        store.link_plan_to_project(plan.id, f.a.id).await.unwrap();
+        store.link_plan_to_project(plan.id, f.b.id).await.unwrap();
+        let task = a_task(Some("tâche partagée"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let mut shared = a_decision_with("décision de A et de B");
+        shared.status = DecisionStatus::Accepted;
+        store.create_decision(task.id, &shared).await.unwrap();
+        store
+            .add_decision_affects(shared.id, "file", &f.files[0], None)
+            .await
+            .unwrap();
+
+        let open = store
+            .scope_entities(&ConsultScope::Persona(f.persona_b.id), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            open,
+            ScopeEntities {
+                notes: sorted([f.notes_a[0], f.note_b, loose.id]),
+                decisions: sorted([f.decisions_a[0], f.decision_b, shared.id]),
+            },
+            "a note without project stays in scope when nothing excludes it"
+        );
+        let without_b = store
+            .scope_entities(&ConsultScope::Persona(f.persona_b.id), &[f.b.id])
+            .await
+            .unwrap();
+        assert_eq!(
+            without_b,
+            ScopeEntities {
+                notes: vec![f.notes_a[0]],
+                decisions: vec![f.decisions_a[0]],
+            },
+            "excluding B drops the loose note on B's file and the decision shared with B"
+        );
+        for excluded in [f.a.id, f.b.id] {
+            let persona_a = store
+                .scope_entities(&ConsultScope::Persona(f.persona_a.id), &[excluded])
+                .await
+                .unwrap();
+            assert!(
+                !persona_a.decisions.contains(&shared.id),
+                "the shared decision leaves when {excluded} is excluded: {persona_a:?}"
+            );
+            let workspace = store
+                .scope_entities(&ConsultScope::Workspace(f.workspace.id), &[excluded])
+                .await
+                .unwrap();
+            assert!(
+                !workspace.decisions.contains(&shared.id),
+                "the shared decision leaves the workspace when {excluded} is excluded"
+            );
+        }
+        // One entity, one verdict (decided on 22/12/2026, PR #1465): consent
+        // reads every file an entity is linked to, known to the persona or
+        // not, and the same way in the three scopes. A note and a decision of
+        // A, each also on B's file (which persona A does not know), are in
+        // every scope of A while nothing is excluded, and leave all three
+        // when B is.
+        let straddling = a_note(Some(f.a.id), "note de A liée aussi au fichier de B");
+        store.create_note(&straddling).await.unwrap();
+        let mut on_b_too = a_decision_with("décision de A, aussi sur le fichier de B");
+        on_b_too.status = DecisionStatus::Accepted;
+        store
+            .create_decision_global(&on_b_too, Some(f.a.id))
+            .await
+            .unwrap();
+        for path in &f.files {
+            store
+                .link_note_to_entity(straddling.id, &EntityType::File, path, None, None)
+                .await
+                .unwrap();
+            store
+                .add_decision_affects(on_b_too.id, "file", path, None)
+                .await
+                .unwrap();
+        }
+        for scope in [
+            ConsultScope::Persona(f.persona_a.id),
+            ConsultScope::Project(f.a.id),
+            ConsultScope::Workspace(f.workspace.id),
+        ] {
+            let unrestricted = store.scope_entities(&scope, &[]).await.unwrap();
+            assert!(
+                unrestricted.notes.contains(&straddling.id),
+                "nothing excluded, the note is in {scope:?}: {unrestricted:?}"
+            );
+            assert!(
+                unrestricted.decisions.contains(&on_b_too.id),
+                "nothing excluded, the decision is in {scope:?}: {unrestricted:?}"
+            );
+            let b_excluded = store.scope_entities(&scope, &[f.b.id]).await.unwrap();
+            assert!(
+                !b_excluded.notes.contains(&straddling.id),
+                "a note linked to a file of excluded B leaves {scope:?}: {b_excluded:?}"
+            );
+            assert!(
+                !b_excluded.decisions.contains(&on_b_too.id),
+                "a decision on a file of excluded B leaves {scope:?}: {b_excluded:?}"
+            );
+        }
+        store.delete_decision(on_b_too.id).await.unwrap();
+        store.delete_note(straddling.id).await.unwrap();
+
+        for project in [f.a.id, f.b.id] {
+            let scoped = store
+                .scope_entities(&ConsultScope::Project(project), &[])
+                .await
+                .unwrap();
+            assert!(
+                scoped.decisions.contains(&shared.id),
+                "the shared decision belongs to {project}"
+            );
+        }
+
+        store.delete_plan(plan.id).await.unwrap();
+        store.delete_decision(shared.id).await.unwrap();
+        store.delete_note(loose.id).await.unwrap();
+        drop_scope_fixture(store, f).await;
+    }
+
+    /// From notes and decisions up to the personas that know what they touch,
+    /// ranked by cumulated KNOWS weight.
+    pub async fn check_personas_for_entities(store: &dyn GraphStore) {
+        let f = scope_fixture(store).await;
+
+        let ranked = store
+            .personas_for_entities(&[f.notes_a[0], f.decisions_a[0], f.note_b, Uuid::new_v4()])
+            .await
+            .unwrap();
+        let ids: Vec<Uuid> = ranked.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![f.persona_a.id, f.persona_b.id]);
+        // A: note→file 0.6 + decision→file 0.6; B: 0.1 + 0.1 + note B→file B 0.9.
+        assert!((ranked[0].1 - 1.2).abs() < 1e-9, "{ranked:?}");
+        assert!((ranked[1].1 - 1.1).abs() < 1e-9, "{ranked:?}");
+        // Through a function, too.
+        let via_function = store.personas_for_entities(&[f.notes_a[1]]).await.unwrap();
+        assert_eq!(via_function.len(), 1);
+        assert_eq!(via_function[0].0, f.persona_a.id);
+        assert!((via_function[0].1 - 0.3).abs() < 1e-9);
+        assert!(store
+            .personas_for_entities(&[f.notes_a[2]])
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Two notes linked to the same file are two paths; an id given twice
+        // counts once.
+        let twin = a_note(Some(f.a.id), "seconde note sur policy.rs");
+        store.create_note(&twin).await.unwrap();
+        store
+            .link_note_to_entity(twin.id, &EntityType::File, &f.files[0], None, None)
+            .await
+            .unwrap();
+        let ranked = store
+            .personas_for_entities(&[f.notes_a[0], twin.id, f.notes_a[0]])
+            .await
+            .unwrap();
+        let ids: Vec<Uuid> = ranked.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![f.persona_a.id, f.persona_b.id], "{ranked:?}");
+        assert!((ranked[0].1 - 1.2).abs() < 1e-9, "A: 0.6 + 0.6, {ranked:?}");
+        assert!((ranked[1].1 - 0.2).abs() < 1e-9, "B: 0.1 + 0.1, {ranked:?}");
+        store.delete_note(twin.id).await.unwrap();
+
+        drop_scope_fixture(store, f).await;
+    }
+
+    /// An outcome moves energy and success rate, both bounded in [0, 1], and
+    /// counts one activation.
+    pub async fn check_record_persona_outcome(store: &dyn GraphStore) {
+        let mut persona = a_persona(None, "outcome");
+        persona.energy = 0.95;
+        persona.success_rate = 0.5;
+        persona.activation_count = 3;
+        store.create_persona(&persona).await.unwrap();
+
+        let (energy, rate) = store
+            .record_persona_outcome(persona.id, ConsultOutcome::Success)
+            .await
+            .unwrap();
+        assert_eq!(energy, 1.0, "energy is capped at 1");
+        assert!((rate - 0.6).abs() < 1e-9);
+        let (energy, rate) = store
+            .record_persona_outcome(persona.id, ConsultOutcome::Failure)
+            .await
+            .unwrap();
+        assert!((energy - 0.9).abs() < 1e-9);
+        assert!((rate - 0.48).abs() < 1e-9);
+
+        let stored = store.get_persona(persona.id).await.unwrap().unwrap();
+        assert!((stored.energy - 0.9).abs() < 1e-9);
+        assert!((stored.success_rate - 0.48).abs() < 1e-9);
+        assert_eq!(stored.activation_count, 5);
+        let recent = |at: Option<DateTime<Utc>>| {
+            at.is_some_and(|at| (Utc::now() - at).num_seconds().abs() < 300)
+        };
+        assert!(
+            recent(stored.last_activated),
+            "last_activated reads back: {:?}",
+            stored.last_activated
+        );
+        assert!(
+            recent(stored.updated_at),
+            "updated_at reads back: {:?}",
+            stored.updated_at
+        );
+
+        for _ in 0..12 {
+            store
+                .record_persona_outcome(persona.id, ConsultOutcome::Failure)
+                .await
+                .unwrap();
+        }
+        let stored = store.get_persona(persona.id).await.unwrap().unwrap();
+        assert_eq!(stored.energy, 0.0, "energy is floored at 0");
+        assert!((0.0..=1.0).contains(&stored.success_rate));
+
+        assert!(store
+            .record_persona_outcome(Uuid::new_v4(), ConsultOutcome::Success)
+            .await
+            .is_err());
+        store.delete_persona(persona.id).await.unwrap();
+    }
 }
 
 // ======================================================================
@@ -6983,8 +7982,11 @@ impl StoreFactory for ObrainFactory {
     }
 }
 
-// ===============================================================// Expected divergences (P0.2 fixes them; the mock converges towards Neo4j).
-// ========================================================/// A known gap between a backend and the contract the checks state.
+// ======================================================================
+// Expected divergences (P0.2 fixes them; the mock converges towards Neo4j).
+// ======================================================================
+
+/// A known gap between a backend and the contract the checks state.
 pub struct Divergence {
     pub backend: &'static str,
     pub check: &'static str,
@@ -7247,6 +8249,15 @@ macro_rules! all_checks {
                 check_numeric_typing_preserved,
                 check_datetime_roundtrip_and_arithmetic,
                 check_ordering_is_deterministic_across_pages,
+                check_consult_run_lifecycle,
+                check_consult_run_refuses_non_finite_spend,
+                check_scope_entities_consent_on_every_attached_project,
+                check_observation_sourced_from_a_graph_node,
+                check_deduction_provenance_produced_by,
+                check_scope_entities_persona_and_project,
+                check_scope_entities_workspace_consent_exclusion,
+                check_personas_for_entities,
+                check_record_persona_outcome,
             ]
         );
     };
