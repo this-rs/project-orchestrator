@@ -1433,7 +1433,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 tracing::warn!(
                     "Failed to parse LLM feature graph proposals: {}. Response: {}",
                     e,
-                    &response_text[..response_text.len().min(500)]
+                    &response_text[..crate::utils::floor_char_boundary(response_text, 500)]
                 );
                 None
             }
@@ -7083,6 +7083,19 @@ mod tests {
         let json = "this is not json at all";
         let result = serde_json::from_str::<Vec<FeatureGraphProposal>>(json);
         assert!(result.is_err());
+    }
+
+    /// The reply is quoted in the log only: a subscriber must listen for it to be cut.
+    #[test]
+    fn an_unreadable_proposal_is_quoted_up_to_a_whole_character() {
+        let reply = format!("a{}", "é".repeat(300));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        let parsed = tracing::subscriber::with_default(subscriber, || {
+            Orchestrator::parse_feature_graph_proposals(&reply)
+        });
+        assert!(parsed.is_none());
     }
 
     #[test]

@@ -2302,7 +2302,10 @@ pub async fn get_health_dashboard(
     let latest_health_report = report_res.ok().and_then(|(notes, _total)| {
         notes.into_iter().next().map(|note| {
             let preview = if note.content.len() > 500 {
-                format!("{}...", &note.content[..500])
+                format!(
+                    "{}...",
+                    &note.content[..crate::utils::floor_char_boundary(&note.content, 500)]
+                )
             } else {
                 note.content.clone()
             };
@@ -2674,7 +2677,10 @@ pub async fn get_auto_roadmap(
                 let pain_score = extract_pain_score_from_content(&note.content);
                 let total_gaps = extract_total_gaps_from_content(&note.content);
                 let preview = if note.content.len() > 200 {
-                    format!("{}...", &note.content[..200])
+                    format!(
+                        "{}...",
+                        &note.content[..crate::utils::floor_char_boundary(&note.content, 200)]
+                    )
                 } else {
                     note.content.clone()
                 };
