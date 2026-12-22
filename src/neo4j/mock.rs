@@ -14135,22 +14135,32 @@ impl AnalyticsStore for MockGraphStore {
     async fn list_notes_needing_synapses(
         &self,
         limit: usize,
-        _offset: usize,
+        offset: usize,
         project_id: Option<Uuid>,
     ) -> Result<(Vec<crate::notes::Note>, usize)> {
         let notes = self.notes.read().await;
         let embeddings = self.note_embeddings.read().await;
         let synapses = self.note_synapses.read().await;
 
-        let needing: Vec<crate::notes::Note> = notes
+        // Same contract as the Neo4j query (`neo4j/note.rs`): embedding, no
+        // outgoing synapse, status active/needs_review, ordered by
+        // (created_at, id), then SKIP/LIMIT. The offset matters: a note with no
+        // eligible neighbour STAYS in this list, and `backfill_synapses` walks
+        // past it with the offset — ignoring it made that loop endless.
+        let mut needing: Vec<crate::notes::Note> = notes
             .values()
-            .filter(|n| embeddings.contains_key(&n.id) && !synapses.contains_key(&n.id))
+            .filter(|n| {
+                embeddings.contains_key(&n.id)
+                    && synapses.get(&n.id).is_none_or(|out| out.is_empty())
+            })
+            .filter(|n| matches!(n.status, NoteStatus::Active | NoteStatus::NeedsReview))
             .filter(|n| project_id.is_none_or(|pid| n.project_id == Some(pid)))
             .cloned()
             .collect();
+        needing.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
         let total = needing.len();
-        let batch: Vec<crate::notes::Note> = needing.into_iter().take(limit).collect();
+        let batch: Vec<crate::notes::Note> = needing.into_iter().skip(offset).take(limit).collect();
         Ok((batch, total))
     }
 
