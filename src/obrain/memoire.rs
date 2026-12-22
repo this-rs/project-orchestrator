@@ -39,7 +39,9 @@
 //! and the highest reinforcement count, the date and the reason of this archiving, and the first
 //! date the direction was archived in `first_forgotten_at`. SEVERAL old ones merge the same way: a
 //! migrated base can hold them (Neo4j used to stack them) and so can a cut between the creation of
-//! the new one and the deletion of the old one.
+//! the new one and the deletion of the old one. Parallel synapses in one direction (no writer here
+//! makes them, a migrated base can hold them) end in the same ONE: the strongest gives its
+//! properties, the others what they have of higher. Each is counted, and counts in the cap.
 //!
 //! # The stock of dead ends (`count_inactive_synapses`, `archive_inactive_synapses`)
 //!
@@ -80,9 +82,13 @@
 //!
 //! ## Atomicity
 //!
-//! An archived edge is created (`FORGOTTEN`, every property in ONE engine record) BEFORE the
-//! `SYNAPSE` edge is deleted: a cut leaves both, readable, never a lost edge; the next pass finds
-//! the `FORGOTTEN` edges of the direction and merges them. Step 1 writes `decayed_at` BEFORE `weight`: a
+//! An archived edge is created (`FORGOTTEN`) BEFORE the `SYNAPSE` edge is deleted: a cut leaves
+//! both, readable, never a lost edge; the next pass finds the `FORGOTTEN` edges of the direction and
+//! merges them, and so does a revival (`synapse.rs`). The engine journals the archive one property
+//! at a time (by name, so its weight last): a process killed inside that write leaves an archive
+//! with some of them only. The synapse and the older archives are still there and hold what it was
+//! to say, and what it lacks is nothing to keep: the next pass writes the whole one and deletes it.
+//! Step 1 writes `decayed_at` BEFORE `weight`: a
 //! cut loses the decay of one interval, it never charges it twice. Every multi-write is under
 //! `ecritures`: a cut makes the store refuse everything until reopened (`indetermine`).
 //!
@@ -128,7 +134,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{Duration, Utc};
-use obrain_common::types::{NodeId, Value};
+use obrain_common::types::{EdgeId, NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
@@ -204,41 +210,88 @@ impl BoutsMorts {
     }
 }
 
-/// The `FORGOTTEN` edges of the directions to archive, read once per source. Each is handed out
-/// ONCE: of two parallel synapses in one direction (a migrated base), the first takes the archives
-/// and the second finds none, so no edge is deleted twice.
+/// The `FORGOTTEN` edges of the directions to archive, read once per source.
 #[derive(Default)]
 struct Anciennes(HashMap<NodeId, HashMap<NodeId, Vec<Arete>>>);
 
 impl Anciennes {
-    fn prendre(&mut self, db: &ObrainDB, synapse: &Arete) -> Result<Vec<Arete>> {
-        let par_cible = match self.0.entry(synapse.de) {
+    fn prendre(&mut self, db: &ObrainDB, de: NodeId, vers: NodeId) -> Result<Vec<Arete>> {
+        let par_cible = match self.0.entry(de) {
             Entry::Occupied(lues) => lues.into_mut(),
             Entry::Vacant(a_lire) => {
                 let mut par_cible: HashMap<NodeId, Vec<Arete>> = HashMap::new();
-                for a in aretes_de(db, synapse.de, Direction::Outgoing, OUBLIE)? {
+                for a in aretes_de(db, de, Direction::Outgoing, OUBLIE)? {
                     par_cible.entry(a.vers).or_default().push(a);
                 }
                 a_lire.insert(par_cible)
             }
         };
-        Ok(par_cible.remove(&synapse.vers).unwrap_or_default())
+        Ok(par_cible.remove(&vers).unwrap_or_default())
     }
 }
 
-/// One edge to archive, ready: everything it reads was read before the first engine write.
+/// The synapses one call archives, by direction, in the order they were taken: a direction is
+/// archived ONCE, whatever the number of its synapses (module doc).
+#[derive(Default)]
+struct AArchiver {
+    rangs: HashMap<(NodeId, NodeId), usize>,
+    directions: Vec<(Vec<Arete>, &'static str)>,
+    /// How many synapses: what the call answers, and what its cap counts.
+    synapses: usize,
+}
+
+impl AArchiver {
+    fn ajouter(&mut self, synapse: Arete, raison: &'static str) {
+        self.synapses += 1;
+        match self.rangs.entry((synapse.de, synapse.vers)) {
+            Entry::Occupied(rang) => self.directions[*rang.get()].0.push(synapse),
+            Entry::Vacant(neuf) => {
+                neuf.insert(self.directions.len());
+                self.directions.push((vec![synapse], raison));
+            }
+        }
+    }
+
+    /// Everything the archives read, the archives the directions already have included, before the
+    /// first engine write.
+    fn preparer(self, db: &ObrainDB, maintenant: &Value, methode: &str) -> Result<Vec<Archivage>> {
+        let mut anciennes = Anciennes::default();
+        let mut v = Vec::with_capacity(self.directions.len());
+        for (mut synapses, raison) in self.directions {
+            // The strongest gives its properties; of two equal ones, the first taken.
+            let mut plus_forte = 0;
+            for i in 1..synapses.len() {
+                if synapses[i].poids()? > synapses[plus_forte].poids()? {
+                    plus_forte = i;
+                }
+            }
+            let synapse = synapses.remove(plus_forte);
+            let deja = anciennes.prendre(db, synapse.de, synapse.vers)?;
+            v.push(preparer_archivage(
+                synapse, synapses, deja, maintenant, raison, methode,
+            )?);
+        }
+        Ok(v)
+    }
+}
+
+/// The archive of one direction, ready to be written.
 struct Archivage {
-    synapse: Arete,
+    de: NodeId,
+    vers: NodeId,
     props: BTreeMap<String, Value>,
-    /// The archives the direction already had, merged into `props`.
-    anciennes: Vec<Arete>,
+    /// What it replaces, in the order it goes: the archives the direction already had, then its
+    /// synapses.
+    remplacees: Vec<EdgeId>,
 }
 
 /// Prepare the archive of `synapse` as `ARCHIVE_SYNAPSE_TAIL` writes it: all its properties, plus
 /// `forgotten_at` and `forgotten_reason`, merged with the archives its direction already has (the
-/// highest weight, the highest reinforcement count, the first date).
+/// highest weight, the highest reinforcement count, the first date) and with its parallel
+/// synapses, if any (the same two).
 fn preparer_archivage(
     synapse: Arete,
+    paralleles: Vec<Arete>,
     anciennes: Vec<Arete>,
     maintenant: &Value,
     raison: &str,
@@ -253,8 +306,8 @@ fn preparer_archivage(
     let mut poids = synapse.poids()?;
     let mut compte = synapse.nombre("reinforcement_count")?.unwrap_or(0.0);
     let mut premiere = None;
-    for a in &anciennes {
-        // An archive with no weight, or no counter, has nothing richer to keep.
+    for a in anciennes.iter().chain(&paralleles) {
+        // An edge with no weight, no counter or no date has nothing to add.
         if let Some(p) = a.nombre("weight")?.filter(|p| *p > poids) {
             poids = p;
             props.insert("weight".into(), Value::from(p));
@@ -279,25 +332,28 @@ fn preparer_archivage(
         "first_forgotten_at".into(),
         premiere.map_or_else(|| maintenant.clone(), instant),
     );
+    let synapses = std::iter::once(&synapse).chain(&paralleles);
+    let remplacees = anciennes.iter().chain(synapses).map(|a| a.id).collect();
     Ok(Archivage {
-        synapse,
+        de: synapse.de,
+        vers: synapse.vers,
         props,
-        anciennes,
+        remplacees,
     })
 }
 
 /// The writes of one archive, in the order a cut survives: the merged archive whole, then the old
-/// ones, then the synapse.
+/// ones, then the synapses.
 fn archiver(w: &mut Ecriture<'_>, a: Archivage, methode: &str) -> Result<()> {
     // L'arête n'existe pas encore : il n'y a pas d'arête sur laquelle poser une propriété, c'est
     // une création complète.
     w.etape()?;
     // hors-poser: création d'arête entière, jamais une propriété posée sur une arête existante.
-    w.db.create_edge_with_props(a.synapse.de, a.synapse.vers, OUBLIE, a.props);
-    for vieille in &a.anciennes {
-        supprimer_arete(w, vieille.id, methode)?;
+    w.db.create_edge_with_props(a.de, a.vers, OUBLIE, a.props);
+    for remplacee in a.remplacees {
+        supprimer_arete(w, remplacee, methode)?;
     }
-    supprimer_arete(w, a.synapse.id, methode)
+    Ok(())
 }
 
 /// Every note and decision this backend holds, in the order of the ids: refused when one was
@@ -564,20 +620,17 @@ impl ObrainGraphStore {
                 }
                 rapport.archived = archives.len();
                 rapport.capped = rapport.archived >= cap && rapport.archived > 0;
-                // Everything the archives read (the `FORGOTTEN` edges the directions already
-                // have), before any write. The edge goes with the weight and the stamp of step 1.
+                // An edge goes with the weight and the stamp of step 1.
                 let maintenant = instant(now);
-                let mut anciennes = Anciennes::default();
-                let mut a_archiver: Vec<Archivage> = Vec::new();
+                let mut a_archiver = AArchiver::default();
                 for (k, raison) in &archives {
                     let mut synapse = lignes[*k].arete.clone();
                     let poids = Value::from(lignes[*k].nouveau);
                     synapse.p.insert("weight".into(), poids);
                     synapse.p.insert("decayed_at".into(), maintenant.clone());
-                    let deja = anciennes.prendre(w.db, &synapse)?;
-                    let a = preparer_archivage(synapse, deja, &maintenant, raison, methode)?;
-                    a_archiver.push(a);
+                    a_archiver.ajouter(synapse, raison);
                 }
+                let a_archiver = a_archiver.preparer(w.db, &maintenant, methode)?;
 
                 // ---- 4. the scars heal, every note and decision --------------------------
                 let mut cicatrises_notes: Vec<(Uuid, f64)> = Vec::new();
@@ -709,8 +762,7 @@ impl ObrainGraphStore {
                 let maintenant = instant(Utc::now());
                 let mut bouts = BoutsMorts::default();
                 let mut portee = Portee::new(projet);
-                let mut anciennes = Anciennes::default();
-                let mut a_archiver: Vec<Archivage> = Vec::new();
+                let mut a_archiver = AArchiver::default();
                 let mut suite = None;
                 'sources: for (id, noeud) in sources {
                     if reprise.is_some_and(|r| id < r) {
@@ -720,17 +772,16 @@ impl ObrainGraphStore {
                         if !(bouts.touche(w.db, &a)? && portee.contient(w.db, &a)?) {
                             continue;
                         }
-                        if a_archiver.len() >= lot {
+                        if a_archiver.synapses >= lot {
                             // This source has more: the next batch starts at it again.
                             suite = Some(id);
                             break 'sources;
                         }
-                        let deja = anciennes.prendre(w.db, &a)?;
-                        let raison = FORGOTTEN_ENDPOINT_INACTIVE;
-                        a_archiver.push(preparer_archivage(a, deja, &maintenant, raison, METHODE)?);
+                        a_archiver.ajouter(a, FORGOTTEN_ENDPOINT_INACTIVE);
                     }
                 }
-                let n = a_archiver.len();
+                let n = a_archiver.synapses;
+                let a_archiver = a_archiver.preparer(w.db, &maintenant, METHODE)?;
                 ecritures(w, |w| {
                     for a in a_archiver {
                         archiver(w, a, METHODE)?;

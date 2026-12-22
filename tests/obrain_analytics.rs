@@ -576,6 +576,58 @@ async fn a_cut_works_on_upsert_keeps_the_old_or_the_new_frequency() {
     );
 }
 
+/// The engine journals the new edge, then its frequency, then its date: a process killed inside
+/// that creation leaves an edge without a date. It was never acknowledged: opening deletes it, the
+/// relation reads as it was before the call, and the next one counts from there.
+#[tokio::test]
+async fn a_works_on_edge_cut_inside_its_creation_is_deleted_at_open() {
+    for deja in [0_u64, 1, 3] {
+        for proprietes in [0, 1] {
+            let cas = format!("deja={deja} proprietes={proprietes}");
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            let p = a_project();
+            {
+                let store = open(&base).await;
+                store.create_project(&p).await.unwrap();
+                store.create_or_get_user_profile("u").await.unwrap();
+                for _ in 0..deja {
+                    store.upsert_works_on("u", p.id).await.unwrap();
+                }
+                store.close().await.unwrap();
+            }
+            write_foreign(&base, move |db| {
+                let u = db.store().nodes_by_label("UserProfile")[0];
+                let pr = db.store().nodes_by_label("Project")[0];
+                let e = db.create_edge(u, pr, "WORKS_ON");
+                if proprietes == 1 {
+                    db.set_edge_property(e, "frequency", Value::from(deja as i64 + 1));
+                }
+            })
+            .await;
+            let store = open(&base).await;
+            let r = store.rapport_d_ouverture().clone();
+            assert_eq!(
+                (r.brouillons_supprimes, r.en_quarantaine),
+                (1, vec![]),
+                "{cas}"
+            );
+            let avant = store.get_works_on("u").await.unwrap();
+            assert_eq!(avant.len(), usize::from(deja > 0), "{cas}");
+            assert!(
+                avant.iter().all(|w| w.frequency == deja),
+                "{cas}: {avant:?}"
+            );
+            store.upsert_works_on("u", p.id).await.unwrap();
+            let apres = store.get_works_on("u").await.unwrap();
+            assert_eq!((apres.len(), apres[0].frequency), (1, deja + 1), "{cas}");
+            store.close().await.unwrap();
+            let store = open(&base).await;
+            assert_eq!(store.rapport_d_ouverture().brouillons_supprimes, 0, "{cas}");
+        }
+    }
+}
+
 /// A `WORKS_ON` edge that does not read is quarantined AND its relation reserved:
 /// an upsert would otherwise write a second edge at frequency 1 and lose its count.
 #[tokio::test]

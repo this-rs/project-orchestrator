@@ -46,16 +46,20 @@
 //! - **A write that would touch two parallel edges refuses.** Neo4j's `MERGE` never
 //!   writes two `SYNAPSE` edges in one direction between two nodes; a migrated base
 //!   could carry them, and the count a `MERGE` would then answer is not reproduced.
-//!   The same for a doubled `FORGOTTEN` edge on a pair that `reinforce_synapses`
-//!   revives; a pair that is only reinforced never reads its archive. The reads answer
-//!   what is there.
+//!   The reads answer what is there.
+//! - **Several `FORGOTTEN` edges in one direction are ONE archive for a revival.** Neo4j
+//!   used to stack them, and a forgetting pass cut before it deletes the old ones leaves
+//!   them (`memoire.rs`). The pair comes back at the highest weight of the direction, what
+//!   the next pass would have merged them into, and all of them go. Neo4j's
+//!   `OPTIONAL MATCH` answers one row per archive there, and its `MERGE` reinforces the
+//!   pair it has just revived at each extra row: not reproduced.
 //! - **A `source` that is not a string, and a `path` that is not a string, refuse.**
 //!   `reinforce_synapses` / `coactivate_session` would otherwise read the `source` as
 //!   absent and rewrite it `coactivation`; `get_project_note_entity_links` would otherwise
 //!   answer the id in place of an unreadable `path`. Both are refused by name, before any
 //!   write.
 //! - **A coactivation's provenance is bounded** (`rule`, `measure`, `at`: 4096 bytes each):
-//!   `AccountableProvenance` bounds nothing, and the edge is created in one small record.
+//!   `AccountableProvenance` bounds nothing, and an edge holds small values only.
 //! - **An unreadable chat session blocks `update_energy_scores`, as a CHOICE.** The dormant
 //!   projects (energy frozen) are computed from the last chat activity of each project; a
 //!   session that cannot be read could belong to any project and make it look dormant, so
@@ -83,8 +87,19 @@
 //!
 //! # Atomicity
 //!
-//! An edge is created with all its properties in ONE engine record
-//! (`create_edge_with_props`). A multi-property update of an edge or of a note is a
+//! The engine does NOT write an edge and its properties in one record:
+//! `create_edge_with_props` journals the edge, then each property, in the order given. The
+//! weight is given FIRST, so a process killed inside that call leaves one of two things:
+//!
+//! - a `SYNAPSE` edge with NO property. Without a weight every read that meets it would
+//!   refuse, for good, and with it the forgetting pass of the whole base. It was never
+//!   acknowledged: opening deletes it ([`creation_coupee`]), where it already reads the
+//!   edges of the notes (`note.rs`) and of the decisions (`decision.rs`), and counts it in
+//!   `RapportOuverture::brouillons_supprimes`;
+//! - an edge with its weight and without some of the rest. It reads as it is: every other
+//!   property is optional to its readers.
+//!
+//! A multi-property update of an edge or of a note is a
 //! sequence of engine writes under `ecritures`: a cut leaves a prefix of them, the
 //! store refuses everything until reopened (`indetermine`), and each property of the
 //! prefix is valid on its own (a weight stays in range, a counter only grows). The
@@ -103,12 +118,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_core::graph::lpg::Edge;
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::task::ecritures;
-use super::{decision, note, persona, project, Ecriture, Etat, ObrainGraphStore};
+use super::{decision, note, persona, project, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::DecisionNode;
 use crate::neurons::forgetting::DecayPolicy;
 use crate::notes::coactivation::plan_pairs;
@@ -293,6 +309,27 @@ pub(super) fn entre(db: &ObrainDB, de: NodeId, vers: NodeId, type_: &str) -> Res
         .collect())
 }
 
+/// Whether `e` is a synapse whose creation was cut inside the engine, before its first property.
+/// Every writer gives a synapse a weight, here and in Neo4j: one without any property was never
+/// acknowledged, and holds nothing.
+pub(super) fn creation_coupee(e: &Edge) -> bool {
+    &*e.edge_type == SYNAPSE && e.properties.is_empty()
+}
+
+/// At open: delete the synapses leaving `noeud` whose creation was cut ([`creation_coupee`]).
+pub(super) fn supprimer_creations_coupees(
+    db: &ObrainDB,
+    noeud: NodeId,
+    rapport: &mut RapportOuverture,
+) {
+    for (_, id) in db.store().edges_from(noeud, Direction::Outgoing) {
+        if db.get_edge(id).is_some_and(|e| creation_coupee(&e)) {
+            db.delete_edge(id);
+            rapport.brouillons_supprimes += 1;
+        }
+    }
+}
+
 /// Refuse, before any write, a pair that carries parallel edges of `type_` in one direction.
 pub(super) fn sans_doublon(db: &ObrainDB, de: NodeId, vers: NodeId, type_: &str) -> Result<()> {
     let n = entre(db, de, vers, type_)?.len();
@@ -380,9 +417,9 @@ pub(super) fn fini(valeur: f64, nom: &str) -> Result<()> {
     Ok(())
 }
 
-/// Create the edge `de → vers` with `creation` in one engine record, or update the one that
-/// exists with what `mise_a_jour` says of it (one engine write per property, in order).
-/// Neo4j's `MERGE … ON CREATE SET … ON MATCH SET`.
+/// Create the edge `de → vers` with `creation` (the weight FIRST: module doc, "Atomicity"), or
+/// update the one that exists with what `mise_a_jour` says of it (one engine write per property,
+/// in order). Neo4j's `MERGE … ON CREATE SET … ON MATCH SET`.
 fn fusionner(
     w: &mut Ecriture<'_>,
     de: NodeId,
@@ -390,6 +427,7 @@ fn fusionner(
     creation: Vec<(&'static str, Value)>,
     mise_a_jour: impl FnOnce(&Arete) -> Result<Vec<(&'static str, Value)>>,
 ) -> Result<()> {
+    debug_assert_eq!(creation.first().map(|(cle, _)| *cle), Some("weight"));
     let existantes = entre(w.db, de, vers, SYNAPSE)?;
     match existantes.as_slice() {
         [] => {
@@ -487,18 +525,27 @@ pub(super) fn supprimer_arete(w: &mut Ecriture<'_>, id: EdgeId, methode: &str) -
     Ok(())
 }
 
+/// The weight the archives of ONE direction stand for: the highest, as `memoire.rs` merges them.
+/// `None`: no archive, or none that has a weight (one whose writing was cut has none).
+fn poids_archive(archives: &[Arete]) -> Result<Option<f64>> {
+    let mut plus_fort: Option<f64> = None;
+    for a in archives {
+        if let Some(p) = a.nombre("weight")? {
+            plus_fort = Some(plus_fort.map_or(p, |m| m.max(p)));
+        }
+    }
+    Ok(plus_fort)
+}
+
 /// What reviving a pair reads, BEFORE any write: the weight the pair starts from (the one an
 /// archived edge had, never under the forget threshold) and the archive rows to delete once
 /// the live edges exist (`FOREACH (x IN stale | DELETE x)`).
 fn lire_reveil(db: &ObrainDB, a: NodeId, b: NodeId) -> Result<(f64, Vec<EdgeId>)> {
     let f1 = entre(db, a, b, OUBLIE)?;
     let f2 = entre(db, b, a, OUBLIE)?;
-    let archive = match (f1.first(), f2.first()) {
-        (Some(x), _) if x.get("weight").is_some() => x.nombre("weight")?,
-        (_, Some(y)) => y.nombre("weight")?,
-        _ => None,
-    }
-    .unwrap_or(0.5);
+    // `coalesce(f1.weight, f2.weight, 0.5)`.
+    let (aller, retour) = (poids_archive(&f1)?, poids_archive(&f2)?);
+    let archive = aller.or(retour).unwrap_or(0.5);
     let depart = if archive < PLANCHER_REVIVAL {
         PLANCHER_REVIVAL
     } else {
@@ -546,15 +593,12 @@ fn valider_sens(db: &ObrainDB, de: NodeId, vers: NodeId) -> Result<()> {
     Ok(())
 }
 
-/// The per-pair checks done before any write: no parallel `SYNAPSE` or `FORGOTTEN` edge.
-/// `avec_oubli`: also the archived `FORGOTTEN` edges, for the writers that read them
-/// (a revival); `create_synapses` never reads them.
+/// The per-pair checks done before any write: no parallel `SYNAPSE` edge.
+/// `avec_oubli`: also that what a reinforcement or a revival reads is readable, the archived
+/// `FORGOTTEN` edges included ([`valider_pair`]); `create_synapses` reads none of it.
 fn pair_sans_doublon(db: &ObrainDB, a: NodeId, b: NodeId, avec_oubli: bool) -> Result<()> {
     for (x, y) in [(a, b), (b, a)] {
         sans_doublon(db, x, y, SYNAPSE)?;
-        if avec_oubli {
-            sans_doublon(db, x, y, OUBLIE)?;
-        }
     }
     if avec_oubli {
         valider_pair(db, a, b)?;
@@ -930,8 +974,8 @@ impl ObrainGraphStore {
         if notes.len() < 2 {
             return Ok(0);
         }
-        // `AccountableProvenance` proves the three are non-empty and bounds nothing; they are
-        // written in the one record that creates an edge, which must stay small.
+        // `AccountableProvenance` proves the three are non-empty and bounds nothing; an edge is
+        // created outside `poser`, so its values must stay small (never out of the WAL).
         for (nom, v) in [("rule", &regle), ("measure", &mesure), ("at", &date)] {
             if v.len() > BORNE_PROVENANCE {
                 bail!(
