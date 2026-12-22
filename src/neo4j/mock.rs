@@ -193,7 +193,7 @@ pub struct MockGraphStore {
     /// Log of the grouped reads the cockpit aggregator performs, in order
     /// (query-count assertions: one entry per store call).
     pub read_log: std::sync::Mutex<Vec<&'static str>>,
-    /// Names of the reads that must fail (see `log_read`).
+    /// Names of the reads that must fail (see `log_read`, and `list_all_triggers`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
     /// The `shell_moved` flag of each chat session (absent: never written).
@@ -19903,6 +19903,10 @@ impl PlanRunStore for MockGraphStore {
         &self,
         trigger_type: Option<&str>,
     ) -> anyhow::Result<Vec<crate::runner::Trigger>> {
+        let read = "list_all_triggers";
+        if self.fail_reads.lock().is_ok_and(|f| f.contains(read)) {
+            anyhow::bail!("injected failure of list_all_triggers");
+        }
         let triggers = self.triggers.read().await;
         Ok(triggers
             .values()
