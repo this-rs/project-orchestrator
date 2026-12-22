@@ -22,7 +22,7 @@ use project_orchestrator::notes::{EntityType, Note, NoteStatus, NoteType};
 use project_orchestrator::obrain::{
     Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
-use project_orchestrator::protocol::RuntimeState;
+use project_orchestrator::protocol::{ProtocolTransition, RuntimeState};
 use project_orchestrator::runner::{RunnerState, TriggerSource};
 use uuid::Uuid;
 
@@ -100,6 +100,12 @@ impl World {
         Self { e, notes }
     }
 
+    /// A transition of the protocol, from its state to the same one.
+    fn again(&self) -> ProtocolTransition {
+        let state = self.e.state.id;
+        ProtocolTransition::new(self.e.protocol.id, state, state, "again")
+    }
+
     async fn write(&self, s: &ObrainGraphStore) {
         self.e.create(s).await;
         for note in &self.notes {
@@ -132,7 +138,8 @@ impl World {
     }
 }
 
-/// The links, their hashes and their dates are what they were.
+/// The links, their hashes and their dates are what they were. One drawn again without hashes has
+/// none.
 #[tokio::test]
 async fn the_links_of_a_note_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -140,6 +147,10 @@ async fn the_links_of_a_note_survive_a_reopen() {
     let s = open(&base).await;
     let w = World::new();
     w.write(&s).await;
+    let step = w.e.id(&EntityType::Step);
+    s.link_note_to_entity(w.notes[0].id, &EntityType::Step, &step, None, None)
+        .await
+        .unwrap();
     let anchors = |v: Vec<project_orchestrator::notes::NoteAnchor>| {
         v.into_iter()
             .map(|a| {
@@ -155,6 +166,10 @@ async fn the_links_of_a_note_survive_a_reopen() {
     };
     let before = anchors(s.get_note_anchors(w.notes[0].id).await.unwrap());
     assert_eq!(before.len(), KINDS.len());
+    let bare = before
+        .iter()
+        .filter(|(_, _, hashes, _)| *hashes == (None, None));
+    assert_eq!(bare.map(|a| a.0.as_str()).collect::<Vec<_>>(), ["step"]);
     let seen = w.seen(&s).await;
     assert!(seen.iter().all(|(_, n)| *n == 3), "{seen:?}");
 
@@ -257,8 +272,38 @@ async fn an_entity_deleted_half_way_keeps_all_its_notes_or_is_gone() {
     }
 }
 
-/// A protocol cut in the middle of its deletion goes with its states, its runs and what these
-/// generated, and with the state and the run that only an edge says to be its own.
+/// A transition of a protocol cut in the middle of its deletion is there, or it is gone.
+#[tokio::test]
+async fn a_transition_deleted_half_way_is_there_or_gone() {
+    for k in 1.. {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let s = open(&base).await;
+        let w = World::new();
+        w.write(&s).await;
+        let transition = w.again();
+        s.upsert_protocol_transition(&transition).await.unwrap();
+        s.interrompre_au_prochain(Interruption::AvantEtape(k));
+        if s.delete_protocol_transition(transition.id).await.is_ok() {
+            assert_eq!(
+                k,
+                1 + 1 + 1 + 1,
+                "the marker, the edge of the protocol, the node"
+            );
+            break;
+        }
+        let s = reopened(s, &base).await;
+        assert!(s.rapport_d_ouverture().en_quarantaine.is_empty(), "{k}");
+        let there = usize::from(k == 1);
+        let served = s.get_protocol_transitions(w.e.protocol.id).await.unwrap();
+        let on_disk = s.noeuds_de_label_pour_test("ProtocolTransition");
+        assert_eq!((served.len(), on_disk), (there, there), "{k}");
+        assert_eq!(w.seen(&s).await.len(), KINDS.len());
+    }
+}
+
+/// A protocol cut in the middle of its deletion goes with its states, its transitions, its runs and
+/// what these generated, and with the state and the run that only an edge says to be its own.
 #[tokio::test]
 async fn a_protocol_deleted_half_way_goes_whole() {
     for k in 1.. {
@@ -269,6 +314,7 @@ async fn a_protocol_deleted_half_way_goes_whole() {
         w.write(&s).await;
         let runtime = RuntimeState::new(w.e.run.id, w.e.state.id, "generated", 0);
         s.create_runtime_state(&runtime).await.unwrap();
+        s.upsert_protocol_transition(&w.again()).await.unwrap();
         s.close().await.unwrap();
         drop(s);
         let protocol = w.e.id(&EntityType::Protocol);
@@ -309,6 +355,7 @@ async fn a_protocol_deleted_half_way_goes_whole() {
         for (label, nodes) in [
             ("Protocol", 1),
             ("ProtocolState", 2),
+            ("ProtocolTransition", 1),
             ("ProtocolRun", 2),
             ("RuntimeState", 1),
         ] {
@@ -533,6 +580,11 @@ async fn the_staleness_pass_cut_anywhere_leaves_no_note_half_way() {
         note
     };
     let faded = |days: f64, over: f64| 1.0 - (-days / over).exp();
+    // The pass is for the active notes that are not assertions: these two keep their score.
+    let mut assertion = confirmed(NoteType::Assertion, 100);
+    assertion.staleness_score = 0.5;
+    let mut review = confirmed(NoteType::Context, 100);
+    review.status = NoteStatus::NeedsReview;
     for k in 1.. {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
@@ -549,7 +601,8 @@ async fn the_staleness_pass_cut_anywhere_leaves_no_note_half_way() {
                 faded(100.0, 30.0),
                 NoteStatus::Stale,
             ),
-            (confirmed(NoteType::Assertion, 100), 0.0, NoteStatus::Active),
+            (assertion.clone(), 0.5, NoteStatus::Active),
+            (review.clone(), 0.0, NoteStatus::NeedsReview),
         ];
         for (note, _, _) in &rows {
             s.create_note(note).await.unwrap();
@@ -593,7 +646,7 @@ async fn the_staleness_pass_cut_anywhere_leaves_no_note_half_way() {
 }
 
 /// A pass over the orphan notes cut anywhere: each note is linked whole or not at all, and the
-/// next pass takes the others.
+/// next pass takes the others. Its links say that they are its own.
 #[tokio::test]
 async fn the_orphan_pass_cut_anywhere_is_taken_up_by_the_next() {
     for k in 1.. {
@@ -609,6 +662,22 @@ async fn the_orphan_pass_cut_anywhere_is_taken_up_by_the_next() {
         s.interrompre_au_prochain(Interruption::AvantEtape(k));
         if s.anchor_orphan_notes_to_project(e.project.id).await.is_ok() {
             assert_eq!(k, 2 * 6 + 1);
+            s.close().await.unwrap();
+            drop(s);
+            let ids = notes.each_ref().map(|n| n.id.to_string());
+            on_the_engine(&base, move |db| {
+                for id in ids {
+                    let note = node_of(db, "Note", "id", &id);
+                    let links = db.store().edges_from(note, Direction::Outgoing).into_iter();
+                    let links: Vec<_> = links.filter_map(|(_, e)| db.get_edge(e)).collect();
+                    assert_eq!(links.len(), 1);
+                    let said = |key: &str| links[0].get_property(key).cloned();
+                    assert_eq!(said("propagated"), Some(Value::from(true)));
+                    let source = Some(Value::from("project_fallback"));
+                    assert_eq!(said("propagation_source"), source);
+                }
+            })
+            .await;
             break;
         }
         let s = reopened(s, &base).await;
@@ -804,6 +873,11 @@ async fn a_note_written_elsewhere_is_neither_an_orphan_nor_stale() {
     })
     .await;
     let s = open(&base).await;
+    let report = &s.rapport_d_ouverture().en_quarantaine;
+    assert_eq!(report.len(), 1);
+    assert!(report[0].contains("vers un nœud `File`"), "{report:?}");
+    let links = s.get_project_note_entity_links(e.project.id).await;
+    refused(links, "incomplète");
     let anchored = s.anchor_orphan_notes_to_project(e.project.id).await;
     assert_eq!(anchored.unwrap(), 0);
     assert_eq!(s.update_staleness_scores().await.unwrap(), 0);

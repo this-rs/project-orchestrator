@@ -4407,6 +4407,8 @@ mod with_the_feature {
         .await;
         let store = open(&base).await;
         assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+        let anchors = store.get_note_anchors(a.id).await.unwrap();
+        assert_eq!(anchors[0].entity_id, b.id.to_string());
         store
             .link_note_to_entity(a.id, &EntityType::Note, &b.id.to_string(), Some("s"), None)
             .await

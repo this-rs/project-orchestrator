@@ -10551,6 +10551,8 @@ pub mod conformance {
             e.delete_one(store, kind).await.unwrap();
             left.retain(|k| *k != kind.to_string());
             assert_eq!(linked_kinds(store, note.id).await, left, "without {kind}");
+            let links = store.get_project_note_entity_links(e.project.id).await;
+            assert_eq!(links.unwrap().len(), left.len(), "without {kind}");
         }
         for kind in KINDS.iter().rev() {
             e.create_one(store, kind).await;
@@ -10714,36 +10716,41 @@ pub mod conformance {
         }
     }
 
-    /// The notes of a workspace come to each of its projects, the most important first; a note
-    /// put away does not, and a project outside has none.
+    /// The notes of a workspace come to each of its projects, the most important first, then the
+    /// last written; a note put away does not, and a project outside has none. A project of two
+    /// workspaces has the notes of both, in that same order. Asked for by its own name, the
+    /// workspace answers the same.
     pub async fn check_notes_of_a_workspace_reach_its_projects(store: &dyn GraphStore) {
         let w = a_workspace("notes-of-workspace");
-        store.create_workspace(&w).await.unwrap();
+        // Before the other by its name, and after it by what its note is worth.
+        let mut second = a_workspace("second-workspace");
+        second.name = format!("0 {}", second.name);
         let (inside, outside) = (a_project("inside"), a_project("outside"));
         for p in [&inside, &outside] {
             store.create_project(p).await.unwrap();
         }
-        store
-            .add_project_to_workspace(w.id, inside.id)
-            .await
-            .unwrap();
+        for workspace in [&w, &second] {
+            store.create_workspace(workspace).await.unwrap();
+            store
+                .add_project_to_workspace(workspace.id, inside.id)
+                .await
+                .unwrap();
+        }
         let mut notes = vec![];
-        for (importance, status) in [
-            (NoteImportance::Low, NoteStatus::Active),
-            (NoteImportance::Medium, NoteStatus::NeedsReview),
-            (NoteImportance::Critical, NoteStatus::Archived),
+        for (workspace, importance, status, age) in [
+            (&w, NoteImportance::Low, NoteStatus::Active, 2),
+            (&w, NoteImportance::Medium, NoteStatus::NeedsReview, 3),
+            (&w, NoteImportance::Critical, NoteStatus::Archived, 1),
+            (&w, NoteImportance::Low, NoteStatus::Active, 0),
+            (&second, NoteImportance::Low, NoteStatus::Active, 4),
         ] {
             let mut note = a_note(None, "of the workspace");
             (note.importance, note.status) = (importance, status);
+            note.created_at -= chrono::Duration::minutes(age);
             store.create_note(&note).await.unwrap();
+            let id = workspace.id.to_string();
             store
-                .link_note_to_entity(
-                    note.id,
-                    &EntityType::Workspace,
-                    &w.id.to_string(),
-                    None,
-                    None,
-                )
+                .link_note_to_entity(note.id, &EntityType::Workspace, &id, None, None)
                 .await
                 .unwrap();
             notes.push(note.id);
@@ -10753,10 +10760,16 @@ pub mod conformance {
             .await
             .unwrap();
         // By the word: "medium" comes after "low".
-        let ids: Vec<Uuid> = seen.iter().map(|x| x.note.id).collect();
-        assert_eq!(ids, [notes[1], notes[0]]);
-        for x in &seen {
-            let name = format!("workspace:{}", w.name);
+        let in_order: Vec<Uuid> = seen.iter().map(|x| x.note.id).collect();
+        assert_eq!(in_order, [notes[1], notes[3], notes[0], notes[4]]);
+        let own = store
+            .get_notes_for_entity(&EntityType::Workspace, &w.id.to_string())
+            .await
+            .unwrap();
+        let own: Vec<Uuid> = own.iter().map(|n| n.id).collect();
+        assert_eq!(own, in_order[..3]);
+        for (x, workspace) in seen.iter().zip([&w, &w, &w, &second]) {
+            let name = format!("workspace:{}", workspace.name);
             assert_eq!((x.relevance_score, x.distance), (0.8, 1));
             assert_eq!(x.source_entity, name);
             assert_eq!(x.propagation_path, [name]);
@@ -10771,13 +10784,16 @@ pub mod conformance {
         for id in notes {
             store.delete_note(id).await.unwrap();
         }
-        store.delete_workspace(w.id).await.unwrap();
+        for workspace in [&w, &second] {
+            store.delete_workspace(workspace.id).await.unwrap();
+        }
         for p in [&inside, &outside] {
             store.delete_project(p.id, &p.name).await.ok();
         }
     }
 
-    /// The notes of a project that are linked to nothing are linked to the project, once.
+    /// The notes of a project that are linked to nothing are linked to the project, once. The note of
+    /// what is deleted is one of them.
     pub async fn check_orphan_notes_are_anchored_to_their_project(store: &dyn GraphStore) {
         let (p, plan) = task_fixture(store, "orphan-notes").await;
         let (one, two) = (a_note(Some(p.id), "one"), a_note(Some(p.id), "two"));
@@ -10799,6 +10815,10 @@ pub mod conformance {
         assert!(linked_kinds(store, global.id).await.is_empty());
         let nowhere = store.anchor_orphan_notes_to_project(Uuid::new_v4()).await;
         assert_eq!(nowhere.unwrap(), 0);
+        store.delete_plan(plan.id).await.unwrap();
+        let left_alone = store.anchor_orphan_notes_to_project(p.id).await.unwrap();
+        assert_eq!(left_alone, 1);
+        assert_eq!(linked_kinds(store, held.id).await, ["project"]);
         for note in [&one, &two, &held, &global] {
             store.delete_note(note.id).await.unwrap();
         }
