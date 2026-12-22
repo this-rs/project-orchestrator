@@ -756,6 +756,22 @@ pub mod conformance {
     // 5. The "entity absent" matrix.
     // ------------------------------------------------------------------
 
+    /// What is to hang on an item that does not exist is refused, and is not written: the caller
+    /// would hold an id that names nothing.
+    pub async fn check_creation_needs_its_parent(store: &dyn GraphStore) {
+        use project_orchestrator::neo4j::models::{ConstraintNode, ConstraintType, StepNode};
+        let ghost = Uuid::new_v4();
+        let constraint = ConstraintNode::new(ConstraintType::Style, "no plan".into(), None);
+        assert!(store.create_constraint(ghost, &constraint).await.is_err());
+        assert!(store.get_constraint(constraint.id).await.unwrap().is_none());
+        let task = a_task(Some("no plan"));
+        assert!(store.create_task(ghost, &task).await.is_err());
+        assert!(store.get_task(task.id).await.unwrap().is_none());
+        let step = StepNode::new(0, "no task".into(), None);
+        assert!(store.create_step(ghost, &step).await.is_err());
+        assert!(store.get_step(step.id).await.unwrap().is_none());
+    }
+
     /// For an id nobody created: reads say `None`, updates and deletes are a
     /// silent no-op (or `false`) where the trait returns a flag, an increment
     /// reports 0.0, and the optimistic-lock update is the one call that errs.
@@ -1112,6 +1128,87 @@ pub mod conformance {
         assert_eq!(affects.len(), 1, "{affects:?}");
 
         store.delete_decision(d.id).await.unwrap();
+        store.delete_project(p.id, &p.name).await.unwrap();
+    }
+
+    /// The timeline has ONE entry per decision, the latest first, whatever hangs on it:
+    /// a chain, two decisions superseded at once, two that supersede the same one, a
+    /// supersession said twice. The dates bound it, both ends included.
+    pub async fn check_decision_timeline_has_one_entry_per_decision(store: &dyn GraphStore) {
+        let p = a_project("timeline");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "timeline plan", 1, Utc::now());
+        store.create_plan(&plan).await.unwrap();
+        let task = a_task(Some("two of them"));
+        store.create_task(plan.id, &task).await.unwrap();
+        // A day of its own, in a past no other scenario writes in.
+        let days = (Uuid::new_v4().as_u128() % 10_000) as i64;
+        let start = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::days(days);
+        let at = |hour: i64| start + chrono::Duration::hours(hour);
+        let decided = |name: &str, hour: i64| DecisionNode {
+            decided_at: at(hour),
+            ..a_decision_with(name)
+        };
+        let [first, second, other, both, late] = [
+            decided("first", 0),
+            decided("second", 1),
+            decided("other", 2),
+            decided("both", 3),
+            decided("late", 4),
+        ];
+        for d in [&first, &second] {
+            store.create_decision(task.id, d).await.unwrap();
+        }
+        for d in [&other, &both, &late] {
+            store.create_decision_global(d, Some(p.id)).await.unwrap();
+        }
+        for (new, old) in [
+            (&second, &first),
+            (&both, &second),
+            (&both, &other),
+            (&both, &other),
+            (&late, &first),
+        ] {
+            store.supersede_decision(new.id, old.id).await.unwrap();
+        }
+        let seen = |task_id: Option<Uuid>, from: String, to: String| async move {
+            store
+                .get_decision_timeline(task_id, Some(&from), Some(&to))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.decision.id, e.supersedes_chain, e.superseded_by))
+                .collect::<Vec<_>>()
+        };
+        let row = |d: &DecisionNode, chain: &[&DecisionNode], by: Option<&DecisionNode>| {
+            let chain: Vec<Uuid> = chain.iter().map(|c| c.id).collect();
+            (d.id, chain, by.map(|b| b.id))
+        };
+        let rows = [
+            row(&late, &[&first], None),
+            row(&both, &[&other, &second, &first], None),
+            row(&other, &[], Some(&both)),
+            row(&second, &[&first], Some(&both)),
+            row(&first, &[], Some(&late)),
+        ];
+        let (from, to) = (at(0).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(seen(None, from, to).await, rows);
+        let (from, to) = (at(2).to_rfc3339(), at(3).to_rfc3339());
+        assert_eq!(seen(None, from, to).await, rows[1..3]);
+        // A date alone is its midnight.
+        let day = |d: i64| at(24 * d).format("%Y-%m-%d").to_string();
+        assert_eq!(seen(Some(task.id), day(0), day(1)).await, rows[3..]);
+        assert!(
+            store
+                .get_decision_timeline(None, Some("last week"), None)
+                .await
+                .is_err(),
+            "a date that is not one is refused"
+        );
+
+        for d in [first, second, other, both, late] {
+            store.delete_decision(d.id).await.unwrap();
+        }
         store.delete_project(p.id, &p.name).await.unwrap();
     }
 
@@ -2096,6 +2193,40 @@ pub mod conformance {
     // ------------------------------------------------------------------
     // 14. Timestamps: the instant, its rank, and a deadline.
     // ------------------------------------------------------------------
+
+    /// What the graph of a plan says of each task: its notes and the decisions taken in it, as
+    /// well as its steps. A task with none counts zero, an unknown id has no entry.
+    pub async fn check_task_enrichment_counts_notes_and_decisions(store: &dyn GraphStore) {
+        let p = a_project("task-enrichment");
+        store.create_project(&p).await.unwrap();
+        let plan = a_plan(p.id, "counted", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        let (busy, bare) = (a_task(Some("busy")), a_task(Some("bare")));
+        for task in [&busy, &bare] {
+            store.create_task(plan.id, task).await.unwrap();
+        }
+        for description in ["conformance: first of the task", "conformance: second"] {
+            let decision = a_decision_with(description);
+            store.create_decision(busy.id, &decision).await.unwrap();
+        }
+        let note = a_note(Some(p.id), "conformance: linked to the task");
+        store.create_note(&note).await.unwrap();
+        store
+            .link_note_to_entity(note.id, &EntityType::Task, &busy.id.to_string(), None, None)
+            .await
+            .unwrap();
+
+        let ids = [busy.id, bare.id, Uuid::new_v4()].map(|id| id.to_string());
+        let counts = store.get_task_enrichment_counts(&ids).await.unwrap();
+        let data = store.get_task_enrichment_data(&ids).await.unwrap();
+        assert!(store.delete_note(note.id).await.unwrap());
+        store.delete_project(p.id, &p.name).await.unwrap();
+
+        let read = |id: &String| counts.get(id).map(|c| (c.note_count, c.decision_count));
+        assert_eq!(ids.each_ref().map(read), [Some((1, 2)), Some((0, 0)), None]);
+        let whole = &data[&ids[0]].counts;
+        assert_eq!((whole.note_count, whole.decision_count), (1, 2));
+    }
 
     /// A run's `started_at` is written as RFC 3339 text: it must read back as the
     /// instant it was, to the nanosecond; three encodings of one second must rank
@@ -3762,6 +3893,11 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
          create_alert inserts by id without the dedup_key MERGE (two alerts, occurrence_count 1 each, both ids readable)",
     ),
     mock(
+        "check_creation_needs_its_parent",
+        "create_task and create_step do not look for the plan or the task they hang on: many unit tests seed one alone \
+         (Neo4j: refused, nothing written; the API answers 404 on every backend)",
+    ),
+    mock(
         "check_merge_idempotence",
         "upsert_file/batch_upsert_files do not link the file to its project (count_project_files 0 after an upsert); \
          add_task_dependency pushes a duplicate edge on repeat",
@@ -3877,6 +4013,7 @@ macro_rules! all_checks {
             $factory,
             [
                 check_uniqueness,
+                check_creation_needs_its_parent,
                 check_merge_idempotence,
                 check_protocol_scope_rule,
                 check_cas_protocol_run,
@@ -3892,6 +4029,7 @@ macro_rules! all_checks {
                 check_task_delete_reports_its_cascade,
                 check_task_delete_detaches_its_decisions,
                 check_plan_delete_detaches_its_decisions,
+                check_decision_timeline_has_one_entry_per_decision,
                 check_empty_prompt_cache_reads_as_none,
                 check_project_scoped_suffix_lookup_filters_before_limit,
                 check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path,
@@ -3904,6 +4042,7 @@ macro_rules! all_checks {
                 check_vector_ranking_with_project_filter,
                 check_vector_project_filter_recall,
                 check_numeric_typing_preserved,
+                check_task_enrichment_counts_notes_and_decisions,
                 check_datetime_roundtrip_and_arithmetic,
                 check_ordering_is_deterministic_across_pages,
                 check_consult_run_lifecycle,

@@ -38,6 +38,7 @@ impl Neo4jClient {
                 updated_at: datetime($updated_at)
             })
             CREATE (p)-[:HAS_TASK]->(t)
+            RETURN t.id AS created_id
             "#,
         )
         .param("plan_id", plan_id.to_string())
@@ -66,7 +67,10 @@ impl Neo4jClient {
         .param("created_at", now.clone())
         .param("updated_at", now);
 
-        self.graph.run(q).await?;
+        let mut result = self.graph.execute(q).await?;
+        if result.next().await?.is_none() {
+            anyhow::bail!("Failed to create task: Plan {plan_id} not found in Neo4j");
+        }
         Ok(())
     }
 

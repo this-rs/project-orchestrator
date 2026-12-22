@@ -193,7 +193,7 @@ pub struct MockGraphStore {
     /// Log of the grouped reads the cockpit aggregator performs, in order
     /// (query-count assertions: one entry per store call).
     pub read_log: std::sync::Mutex<Vec<&'static str>>,
-    /// Names of the reads that must fail (see `log_read`).
+    /// Names of the reads that must fail (see `log_read`, and `list_all_triggers`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
     /// The `shell_moved` flag of each chat session (absent: never written).
@@ -328,6 +328,8 @@ pub struct MockGraphStore {
     /// `(Project)-[:HAS_DECISION]->(Decision)`: decisions recorded with no task but a
     /// project (`create_decision_global` with a project).
     pub project_decisions: RwLock<HashMap<Uuid, Vec<Uuid>>>,
+    /// `(new)-[:SUPERSEDES]->(old)`, one per pair.
+    pub decision_supersedes: RwLock<HashMap<Uuid, std::collections::HashSet<Uuid>>>,
     pub task_dependencies: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub plan_constraints: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub project_plans: RwLock<HashMap<Uuid, Vec<Uuid>>>,
@@ -709,6 +711,7 @@ impl MockGraphStore {
             task_steps: RwLock::new(HashMap::new()),
             task_decisions: RwLock::new(HashMap::new()),
             project_decisions: RwLock::new(HashMap::new()),
+            decision_supersedes: RwLock::new(HashMap::new()),
             task_dependencies: RwLock::new(HashMap::new()),
             plan_constraints: RwLock::new(HashMap::new()),
             project_plans: RwLock::new(HashMap::new()),
@@ -1051,6 +1054,11 @@ impl MockGraphStore {
 // ============================================================================
 // Helper: paginate a Vec
 // ============================================================================
+/// `ORDER BY d.decided_at DESC, d.id DESC`.
+fn latest_first(decisions: &mut [&DecisionNode]) {
+    decisions.sort_by_key(|d| std::cmp::Reverse((d.decided_at, d.id)));
+}
+
 fn paginate<T: Clone>(items: &[T], limit: usize, offset: usize) -> Vec<T> {
     items.iter().skip(offset).take(limit).cloned().collect()
 }
@@ -10202,9 +10210,13 @@ impl PlanStore for MockGraphStore {
         let tasks = self.tasks.read().await;
         let steps_store = self.steps.read().await;
         let task_steps_map = self.task_steps.read().await;
+        let anchors = self.note_anchors.read().await;
+        let task_decisions = self.task_decisions.read().await;
         for tid in task_ids {
             if let Ok(uuid) = tid.parse::<Uuid>() {
                 if tasks.contains_key(&uuid) {
+                    let on_task =
+                        |a: &NoteAnchor| a.entity_type == EntityType::Task && a.entity_id == *tid;
                     let step_ids = task_steps_map.get(&uuid).cloned().unwrap_or_default();
                     let step_count = step_ids.len();
                     let completed_step_count = step_ids
@@ -10221,8 +10233,11 @@ impl PlanStore for MockGraphStore {
                         TaskEnrichmentCounts {
                             step_count,
                             completed_step_count,
-                            note_count: 0,
-                            decision_count: 0,
+                            note_count: anchors
+                                .values()
+                                .filter(|of_note| of_note.iter().any(on_task))
+                                .count(),
+                            decision_count: task_decisions.get(&uuid).map_or(0, Vec::len),
                         },
                     );
                 }
@@ -11120,6 +11135,11 @@ impl DecisionStore for MockGraphStore {
         for ids in pd.values_mut() {
             ids.retain(|id| *id != decision_id);
         }
+        let mut supersedes = self.decision_supersedes.write().await;
+        supersedes.remove(&decision_id);
+        for olds in supersedes.values_mut() {
+            olds.remove(&decision_id);
+        }
         Ok(())
     }
 
@@ -11274,11 +11294,17 @@ impl DecisionStore for MockGraphStore {
 
     async fn supersede_decision(&self, new_decision_id: Uuid, old_decision_id: Uuid) -> Result<()> {
         // As in Neo4j (`MATCH (new) MATCH (old) SET old.status`): nothing is
-        // written unless both decisions exist. The SUPERSEDES edge is not kept.
+        // written unless both decisions exist.
         let mut decisions = self.decisions.write().await;
         if decisions.contains_key(&new_decision_id) {
             if let Some(old) = decisions.get_mut(&old_decision_id) {
                 old.status = DecisionStatus::Superseded;
+                self.decision_supersedes
+                    .write()
+                    .await
+                    .entry(new_decision_id)
+                    .or_default()
+                    .insert(old_decision_id);
             }
         }
         Ok(())
@@ -11286,11 +11312,55 @@ impl DecisionStore for MockGraphStore {
 
     async fn get_decision_timeline(
         &self,
-        _task_id: Option<Uuid>,
-        _from: Option<&str>,
-        _to: Option<&str>,
+        task_id: Option<Uuid>,
+        from: Option<&str>,
+        to: Option<&str>,
     ) -> Result<Vec<DecisionTimelineEntry>> {
-        Ok(vec![])
+        let from = from.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let to = to.map(crate::utils::parse_cypher_datetime).transpose()?;
+        let decisions = self.decisions.read().await;
+        let task_decisions = self.task_decisions.read().await;
+        let supersedes = self.decision_supersedes.read().await;
+        let mut kept: Vec<&DecisionNode> = decisions
+            .values()
+            .filter(|d| {
+                task_id.is_none_or(|t| task_decisions.get(&t).is_some_and(|ds| ds.contains(&d.id)))
+                    && from.is_none_or(|f| d.decided_at >= f)
+                    && to.is_none_or(|t| d.decided_at <= t)
+            })
+            .collect();
+        latest_first(&mut kept);
+        let entry = |d: &DecisionNode| {
+            // By depth: what it supersedes, then what those superseded.
+            let mut chain: Vec<Uuid> = Vec::new();
+            let mut level = vec![d.id];
+            while !level.is_empty() {
+                let olds: std::collections::HashSet<Uuid> = level
+                    .iter()
+                    .filter_map(|id| supersedes.get(id))
+                    .flatten()
+                    .copied()
+                    .filter(|old| *old != d.id && !chain.contains(old))
+                    .collect();
+                let mut next: Vec<&DecisionNode> =
+                    olds.iter().filter_map(|id| decisions.get(id)).collect();
+                latest_first(&mut next);
+                level = next.iter().map(|old| old.id).collect();
+                chain.extend(&level);
+            }
+            let mut newer: Vec<&DecisionNode> = supersedes
+                .iter()
+                .filter(|(_, olds)| olds.contains(&d.id))
+                .filter_map(|(new, _)| decisions.get(new))
+                .collect();
+            latest_first(&mut newer);
+            DecisionTimelineEntry {
+                decision: d.clone(),
+                supersedes_chain: chain,
+                superseded_by: newer.first().map(|n| n.id),
+            }
+        };
+        Ok(kept.into_iter().map(entry).collect())
     }
 }
 
@@ -13515,28 +13585,19 @@ impl NoteStore for MockGraphStore {
     }
 
     async fn update_staleness_scores(&self) -> Result<usize> {
-        let mut notes = self.notes.write().await;
-        let mut count = 0;
         let now = Utc::now();
-        for n in notes.values_mut() {
-            if n.status == NoteStatus::Active {
-                if let Some(confirmed_at) = n.last_confirmed_at {
-                    let days = (now - confirmed_at).num_days() as f64;
-                    let base_days = n.base_decay_days();
-                    let decay = n.importance.decay_factor();
-                    let raw_staleness = (days * decay / base_days).clamp(0.0, 1.0);
-
-                    // Freshness discount: recent commit touches reduce staleness
-                    let freshness_discount = if let Some(pinged_at) = n.freshness_pinged_at {
-                        let days_since_ping = (now - pinged_at).num_days() as f64;
-                        (-days_since_ping / 30.0_f64).exp() * 0.5
-                    } else {
-                        0.0
-                    };
-
-                    n.staleness_score = (raw_staleness - freshness_discount).clamp(0.0, 1.0);
-                    count += 1;
+        let mut count = 0;
+        for n in self.notes.write().await.values_mut() {
+            if n.status != NoteStatus::Active || n.note_type == crate::notes::NoteType::Assertion {
+                continue;
+            }
+            let staleness = n.staleness_at(now);
+            if (n.staleness_score - staleness).abs() > 0.01 {
+                n.staleness_score = staleness;
+                if staleness > 0.8 {
+                    n.status = NoteStatus::Stale;
                 }
+                count += 1;
             }
         }
         Ok(count)
@@ -19890,6 +19951,10 @@ impl PlanRunStore for MockGraphStore {
         &self,
         trigger_type: Option<&str>,
     ) -> anyhow::Result<Vec<crate::runner::Trigger>> {
+        let read = "list_all_triggers";
+        if self.fail_reads.lock().is_ok_and(|f| f.contains(read)) {
+            anyhow::bail!("injected failure of list_all_triggers");
+        }
         let triggers = self.triggers.read().await;
         Ok(triggers
             .values()
