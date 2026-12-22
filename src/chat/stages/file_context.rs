@@ -170,7 +170,7 @@ async fn boost_profiled_file_notes(graph: &dyn GraphStore, path: &str, project_i
     }
     // If 2+ notes co-surfaced, reinforce their synapses
     if notes.len() >= 2 {
-        let note_ids: Vec<uuid::Uuid> = notes.iter().map(|n| n.id).collect();
+        let note_ids: Vec<uuid::Uuid> = crate::notes::coactivation::coactivation_set(&notes);
         let _ = graph.reinforce_synapses(&note_ids, 0.03).await;
     }
     debug!(

@@ -1009,6 +1009,102 @@ impl MockGraphStore {
     }
 }
 
+impl MockGraphStore {
+    /// The write shared by `reinforce_synapses` and `coactivate_session`, under
+    /// the degree ceiling of the real store
+    /// ([`crate::notes::coactivation::plan_pairs`], the same function the
+    /// Cypher path calls).
+    ///
+    /// `pairs` are the candidates the caller already filtered. Returns the
+    /// DIRECTED edges really created or reinforced.
+    async fn reinforce_pairs_capped(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+        boost: f64,
+    ) -> Vec<(Uuid, Uuid)> {
+        let policy = crate::neurons::forgetting::DecayPolicy::default();
+        let mut synapses = self.note_synapses.write().await;
+        let mut sources = self.synapse_sources.write().await;
+        let mut forgotten = self.forgotten_synapses.write().await;
+        let mut meta = self.synapse_meta.write().await;
+
+        let mut degree: HashMap<Uuid, usize> = HashMap::new();
+        let mut existing: std::collections::HashSet<(Uuid, Uuid)> =
+            std::collections::HashSet::new();
+        for &(a, b) in pairs {
+            for (from, to) in [(a, b), (b, a)] {
+                let out = synapses.get(&from);
+                degree.insert(from, out.map(|v| v.len()).unwrap_or(0));
+                if out.is_some_and(|v| v.iter().any(|(id, _)| *id == to)) {
+                    existing.insert((from, to));
+                }
+            }
+        }
+        let plan = crate::notes::coactivation::plan_pairs(
+            pairs,
+            &mut degree,
+            &existing,
+            policy.max_degree,
+        );
+
+        let mut touched: Vec<(Uuid, Uuid)> = Vec::new();
+        let mut evidence = |a: Uuid, b: Uuid| {
+            let key = if a < b { (a, b) } else { (b, a) };
+            // Tag source as coactivation (upgrade from cosine if applicable).
+            sources.insert(key, "coactivation".to_string());
+            // The reinforcement is the evidence the forgetting pass honours.
+            let entry = meta.entry(key).or_insert(MockSynapseMeta {
+                last_touch: Utc::now(),
+                reinforcements: 0,
+            });
+            entry.reinforcements += 1;
+            entry.last_touch = Utc::now();
+        };
+
+        // Existing edges that are only reinforced: never a creation.
+        let mut seen_pairs: std::collections::HashSet<(Uuid, Uuid)> =
+            std::collections::HashSet::new();
+        for &(from, to) in &plan.reinforce {
+            if let Some(syn) = synapses
+                .get_mut(&from)
+                .and_then(|v| v.iter_mut().find(|(id, _)| *id == to))
+            {
+                syn.1 = (syn.1 + boost).min(1.0);
+                touched.push((from, to));
+                let key = if from < to { (from, to) } else { (to, from) };
+                if seen_pairs.insert(key) {
+                    evidence(from, to);
+                }
+            }
+        }
+
+        // Pairs allowed to create what they miss.
+        for &(a, b) in &plan.write {
+            // An archived edge REVIVES at the weight it had when it was
+            // archived: forgetting is a sleep, never a loss. Same rule as the
+            // Cypher: never under the forget threshold — a revived edge must
+            // not be born already forgettable. A pair the ceiling refused never
+            // reaches this point, so its archive stays.
+            let key = if a < b { (a, b) } else { (b, a) };
+            let start = forgotten
+                .remove(&key)
+                .map(|w| w.max(policy.forget_threshold))
+                .unwrap_or(0.5);
+            for (from, to) in [(a, b), (b, a)] {
+                let entry = synapses.entry(from).or_default();
+                if let Some(syn) = entry.iter_mut().find(|(id, _)| *id == to) {
+                    syn.1 = (syn.1 + boost).min(1.0);
+                } else {
+                    entry.push((to, start));
+                }
+                touched.push((from, to));
+            }
+            evidence(a, b);
+        }
+        touched
+    }
+}
+
 #[async_trait]
 impl GraphStore for MockGraphStore {
     fn capabilities(&self) -> StoreCapabilities {
@@ -13397,63 +13493,18 @@ impl AnalyticsStore for MockGraphStore {
                 .collect()
         };
 
-        let mut synapses = self.note_synapses.write().await;
-        let mut sources = self.synapse_sources.write().await;
-        let mut count = 0usize;
-
+        // Same candidates as the Cypher: both notes exist and share a project.
+        let mut pairs: Vec<(Uuid, Uuid)> = Vec::new();
         for i in 0..note_ids.len() {
             for j in (i + 1)..note_ids.len() {
-                let a = note_ids[i];
-                let b = note_ids[j];
-                if a == b {
-                    continue;
-                }
+                let (a, b) = (note_ids[i], note_ids[j]);
                 match (project_of[&a], project_of[&b]) {
-                    (Some(pa), Some(pb)) if pa == pb => {}
-                    _ => continue,
+                    (Some(pa), Some(pb)) if pa == pb && a != b => pairs.push((a, b)),
+                    _ => {}
                 }
-
-                // Reinforce or create A → B
-                // An archived edge REVIVES at the weight it had when it was
-                // archived: forgetting is a sleep, never a loss.
-                let key = if a < b { (a, b) } else { (b, a) };
-                let revived = self.forgotten_synapses.write().await.remove(&key);
-                // Same rule as the Cypher: revive AT the archived weight, but
-                // never under the forget threshold 2014 a revived edge must not
-                // be born already forgettable.
-                let floor = crate::neurons::forgetting::DecayPolicy::default().forget_threshold;
-                let start = revived.map(|w| w.max(floor)).unwrap_or(0.5);
-                let entry_a = synapses.entry(a).or_default();
-                if let Some(syn) = entry_a.iter_mut().find(|(id, _)| *id == b) {
-                    syn.1 = (syn.1 + boost).min(1.0);
-                } else {
-                    entry_a.push((b, start));
-                }
-                count += 1;
-
-                // Reinforce or create B → A
-                let entry_b = synapses.entry(b).or_default();
-                if let Some(syn) = entry_b.iter_mut().find(|(id, _)| *id == a) {
-                    syn.1 = (syn.1 + boost).min(1.0);
-                } else {
-                    entry_b.push((a, start));
-                }
-                count += 1;
-
-                // Tag source as coactivation (upgrade from cosine if applicable)
-                sources.insert(key, "coactivation".to_string());
-                // The reinforcement is the evidence the forgetting pass honours.
-                let mut meta = self.synapse_meta.write().await;
-                let entry = meta.entry(key).or_insert(MockSynapseMeta {
-                    last_touch: Utc::now(),
-                    reinforcements: 0,
-                });
-                entry.reinforcements += 1;
-                entry.last_touch = Utc::now();
             }
         }
-
-        Ok(count)
+        Ok(self.reinforce_pairs_capped(&pairs, boost).await.len())
     }
 
     async fn shadow_synapse_edges(
@@ -14453,17 +14504,40 @@ impl AnalyticsStore for MockGraphStore {
         session: Uuid,
         provenance: &crate::graph::rules::AccountableProvenance,
     ) -> Result<usize> {
-        let mut n = 0;
+        // Same candidates as the Cypher (`MATCH` both notes,
+        // `a.project_id = $project AND b.project_id = $project`): a note that
+        // does not exist, a global note or a note of another project is in no
+        // pair.
+        let of_project: std::collections::HashSet<Uuid> = {
+            let known = self.notes.read().await;
+            notes
+                .iter()
+                .filter(|id| known.get(id).and_then(|n| n.project_id) == Some(project))
+                .copied()
+                .collect()
+        };
+        // Same ceiling as `reinforce_synapses`, and the same edges: the real
+        // store welds the very `SYNAPSE` the reinforcement reads.
+        let mut pairs: Vec<(Uuid, Uuid)> = Vec::new();
         for i in 0..notes.len() {
             for j in (i + 1)..notes.len() {
-                self.synapses.write().await.insert(
-                    (notes[i], notes[j]),
-                    (project, session, provenance.as_provenance().clone()),
-                );
-                n += 1;
+                let (a, b) = (notes[i], notes[j]);
+                if a != b && of_project.contains(&a) && of_project.contains(&b) {
+                    pairs.push((a, b));
+                }
             }
         }
-        Ok(n * 2)
+        let touched = self.reinforce_pairs_capped(&pairs, 0.2).await;
+        let mut welds = self.synapses.write().await;
+        for (a, b) in &pairs {
+            if touched.contains(&(*a, *b)) || touched.contains(&(*b, *a)) {
+                welds.insert(
+                    (*a, *b),
+                    (project, session, provenance.as_provenance().clone()),
+                );
+            }
+        }
+        Ok(touched.len())
     }
 
     async fn link_agent_uses(

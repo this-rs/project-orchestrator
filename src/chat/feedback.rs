@@ -149,24 +149,34 @@ impl Default for ReasoningPathTracker {
 ///
 /// Traverses the tree (roots -> children) and parses each `entity_id` with
 /// `Uuid::parse_str`. Non-UUID strings (e.g., file paths) are silently filtered out.
-/// Results are deduplicated via HashSet.
+/// Results are deduplicated and come in TREE order (each root, then its
+/// children, depth first): the reinforcement keeps the first
+/// `MAX_COACTIVATION_SET` of them, and that cut must not depend on the order of
+/// a hash set.
 pub fn collect_node_ids(roots: &[crate::reasoning::models::ReasoningNode]) -> Vec<Uuid> {
     let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
 
-    fn walk(node: &crate::reasoning::models::ReasoningNode, seen: &mut HashSet<Uuid>) {
+    fn walk(
+        node: &crate::reasoning::models::ReasoningNode,
+        seen: &mut HashSet<Uuid>,
+        ordered: &mut Vec<Uuid>,
+    ) {
         if let Ok(id) = Uuid::parse_str(&node.entity_id) {
-            seen.insert(id);
+            if seen.insert(id) {
+                ordered.push(id);
+            }
         }
         for child in &node.children {
-            walk(child, seen);
+            walk(child, seen, ordered);
         }
     }
 
     for root in roots {
-        walk(root, &mut seen);
+        walk(root, &mut seen, &mut ordered);
     }
 
-    seen.into_iter().collect()
+    ordered
 }
 
 /// Reinforce all tracked reasoning paths after successful actions.
@@ -212,15 +222,20 @@ pub async fn reinforce_tracked_paths(
             }
         }
 
-        // Reinforce synapses between all nodes in the path
-        if node_ids.len() >= 2 {
-            match graph.reinforce_synapses(node_ids, synapse_boost).await {
+        // Reinforce synapses between the nodes of the path, cut like every
+        // other co-activation: a tree is up to `max_nodes` notes, and n notes
+        // are n × (n − 1) edges. The first ones in tree order are kept (see
+        // `collect_node_ids`); the energy boost above reaches them all.
+        let wired = crate::notes::coactivation::coactivation_ids(node_ids);
+        if wired.len() >= 2 {
+            match graph.reinforce_synapses(&wired, synapse_boost).await {
                 Ok(count) => {
                     total_reinforced += count;
                     debug!(
-                        "[feedback] Reinforced {} synapses for path ({} nodes)",
+                        "[feedback] Reinforced {} synapses for path ({} nodes, {} wired)",
                         count,
-                        node_ids.len()
+                        node_ids.len(),
+                        wired.len()
                     );
                 }
                 Err(e) => {
@@ -1585,10 +1600,11 @@ mod tests {
         let ids = collect_node_ids(&[root]);
 
         // Should have exactly 3 UUIDs (uuid1, uuid2, uuid3), not the file/function strings
-        assert_eq!(ids.len(), 3);
-        assert!(ids.contains(&uuid1));
-        assert!(ids.contains(&uuid2));
-        assert!(ids.contains(&uuid3));
+        assert_eq!(
+            ids,
+            vec![uuid1, uuid2, uuid3],
+            "tree order: the root, its child, the grandchild"
+        );
     }
 
     // ── E2E tracker + reinforce test ─────────────────────────────────
@@ -1629,6 +1645,48 @@ mod tests {
         assert_eq!(count, 6);
         // Tracker should be drained after reinforcement
         assert!(tracker.is_empty().await);
+    }
+
+    /// A reasoning tree is up to `max_nodes` notes: the path is cut like every
+    /// other co-activation (the first ones, in the order tracked), while the
+    /// energy boost still reaches every note of the path.
+    #[tokio::test]
+    async fn test_a_long_tracked_path_wires_a_bounded_set() {
+        use crate::notes::coactivation::MAX_COACTIVATION_SET;
+        use crate::notes::models::{Note, NoteType};
+        let mock = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let pid = Uuid::new_v4();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_COACTIVATION_SET + 16 {
+            let mut n = Note::new(Some(pid), NoteType::Guideline, "n".into(), "t".into());
+            n.energy = 0.3;
+            mock.create_note(&n).await.unwrap();
+            ids.push(n.id);
+        }
+        let tracker = ReasoningPathTracker::new();
+        tracker.record_path(Uuid::new_v4(), ids.clone()).await;
+        let graph: Arc<dyn crate::neo4j::traits::GraphStore> = mock.clone();
+
+        let count = reinforce_tracked_paths(graph, &tracker, Some(pid)).await;
+
+        assert_eq!(
+            count,
+            MAX_COACTIVATION_SET * (MAX_COACTIVATION_SET - 1),
+            "a full set, not the 40 × 39 edges of the whole path"
+        );
+        for (i, id) in ids.iter().enumerate() {
+            let degree = mock.get_synapses(*id).await.unwrap().len();
+            let expected = if i < MAX_COACTIVATION_SET {
+                MAX_COACTIVATION_SET - 1
+            } else {
+                0
+            };
+            assert_eq!(degree, expected, "note {i} of the path");
+            assert!(
+                mock.get_note(*id).await.unwrap().unwrap().energy > 0.3,
+                "every note of the path is still boosted"
+            );
+        }
     }
 
     /// T0f-bis: a tracked path warms the notes of the session's project only;

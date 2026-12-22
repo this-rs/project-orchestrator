@@ -2189,6 +2189,11 @@ pub trait AnalyticsStore: Send + Sync {
     /// - **ON CREATE**: set weight = 0.5 (new connection)
     /// - **ON MATCH**: set weight = min(weight + `boost`, 1.0)
     ///
+    /// A pair creates (or revives) an edge only when both notes have fewer
+    /// outgoing synapses than `DecayPolicy::max_degree`; existing edges are
+    /// reinforced whatever the degree
+    /// ([`crate::notes::coactivation::plan_pairs`], shared by every store).
+    ///
     /// Returns the number of synapses reinforced (created + updated).
     async fn reinforce_synapses(&self, note_ids: &[Uuid], boost: f64) -> Result<usize>;
 
@@ -3127,6 +3132,9 @@ pub trait AnalyticsStore: Send + Sync {
     /// `project`, and records on each edge WHICH rule and WHICH measure produced the
     /// reinforcement — plus the session that did it. `last_session` is the last activator,
     /// never a claim about who created the edge.
+    ///
+    /// Same degree ceiling as [`Self::reinforce_synapses`]: no new edge for a note
+    /// already at `DecayPolicy::max_degree` outgoing synapses.
     ///
     /// Returns the number of edges touched (created or reinforced).
     async fn coactivate_session(

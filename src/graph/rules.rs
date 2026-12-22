@@ -1007,8 +1007,12 @@ async fn run_session_co_activation(
         notes.len()
     );
     let provenance = AccountableProvenance::new(name, measure.clone())?;
+    // The production source is the activation registry, already bounded to
+    // `MAX_NOTES` distinct notes; the rule takes any measurement, so the bound
+    // is repeated here (a no-op for the registry).
+    let wired = crate::notes::coactivation::coactivation_ids(notes);
     let written = graph
-        .coactivate_session(project, notes, session, &provenance)
+        .coactivate_session(project, &wired, session, &provenance)
         .await?;
 
     Ok(RuleOutcome {
@@ -1817,7 +1821,12 @@ mod tests {
             report
         }
 
+        // Le premier passage change lui-même une donnée que les règles lisent : la session
+        // soude ses notes (SYNAPSE), et la mesure de KNOWS compte les liens forts. « Les
+        // mêmes données » ne commence donc qu'une fois ce passage fait : on compare les deux
+        // passages suivants, qui partent du même graphe.
         let first = pass(&graph, &activation, &session_notes).await;
+        pass(&graph, &activation, &session_notes).await;
         let after_first = derived_edges(&graph).await;
         let second = pass(&graph, &activation, &session_notes).await;
         let after_second = derived_edges(&graph).await;
