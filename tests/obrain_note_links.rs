@@ -258,7 +258,7 @@ async fn an_entity_deleted_half_way_keeps_all_its_notes_or_is_gone() {
 }
 
 /// A protocol cut in the middle of its deletion goes with its states, its runs and what these
-/// generated.
+/// generated, and with the state and the run that only an edge says to be its own.
 #[tokio::test]
 async fn a_protocol_deleted_half_way_goes_whole() {
     for k in 1.. {
@@ -269,6 +269,25 @@ async fn a_protocol_deleted_half_way_goes_whole() {
         w.write(&s).await;
         let runtime = RuntimeState::new(w.e.run.id, w.e.state.id, "generated", 0);
         s.create_runtime_state(&runtime).await.unwrap();
+        s.close().await.unwrap();
+        drop(s);
+        let protocol = w.e.id(&EntityType::Protocol);
+        on_the_engine(&base, move |db| {
+            let protocol = node_of(db, "Protocol", "id", &protocol);
+            for (label, relation) in [
+                ("ProtocolState", "HAS_STATE"),
+                ("ProtocolRun", "INSTANCE_OF"),
+            ] {
+                let stray = db.create_node(&[label]);
+                db.set_node_property(stray, "name", Value::from("stray"));
+                match relation {
+                    "HAS_STATE" => db.create_edge(protocol, stray, relation),
+                    _ => db.create_edge(stray, protocol, relation),
+                };
+            }
+        })
+        .await;
+        let s = open(&base).await;
         s.interrompre_au_prochain(Interruption::AvantEtape(k));
         if w.e.delete_one(&s, &EntityType::Protocol).await.is_ok() {
             assert!(
@@ -278,17 +297,23 @@ async fn a_protocol_deleted_half_way_goes_whole() {
             break;
         }
         let s = reopened(s, &base).await;
-        assert!(s.rapport_d_ouverture().en_quarantaine.is_empty(), "{k}");
         let there = k == 1;
+        let unread = s.rapport_d_ouverture().en_quarantaine.len();
+        assert_eq!(unread, if there { 2 } else { 0 }, "{k}: the two strays");
         let id = w.e.protocol.id;
         assert_eq!(s.get_protocol(id).await.unwrap().is_some(), there, "{k}");
         let states = s.get_protocol_states(id).await.unwrap();
         assert_eq!(states.len(), usize::from(there), "{k}");
         let run = s.get_protocol_run(w.e.run.id).await.unwrap();
         assert_eq!(run.is_some(), there, "{k}");
-        for label in ["Protocol", "ProtocolState", "ProtocolRun", "RuntimeState"] {
+        for (label, nodes) in [
+            ("Protocol", 1),
+            ("ProtocolState", 2),
+            ("ProtocolRun", 2),
+            ("RuntimeState", 1),
+        ] {
             let on_disk = s.noeuds_de_label_pour_test(label);
-            assert_eq!(on_disk, usize::from(there), "{k} {label}");
+            assert_eq!(on_disk, if there { nodes } else { 0 }, "{k} {label}");
         }
     }
 }
@@ -641,29 +666,34 @@ async fn the_sessions_of_a_task_that_could_not_be_read_are_named() {
         Parent,
         Child,
         Discussed,
+        Step,
     }
     for damage in [
         Damage::Started,
         Damage::Parent,
         Damage::Child,
         Damage::Discussed,
+        Damage::Step,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
         let s = open(&base).await;
         let e = LinkedEntities::new("sessions");
         e.create(&s).await;
-        let sessions = [(); 3].map(|()| ChatSessionNode {
+        let sessions = [0, 2, 3, 1].map(|age| ChatSessionNode {
             id: Uuid::new_v4(),
+            created_at: e.session.created_at + Duration::seconds(age),
             ..e.session.clone()
         });
         for session in &sessions {
             s.create_chat_session(session).await.unwrap();
         }
-        let [parent, started, child] = sessions.each_ref().map(|x| x.id.to_string());
+        let [parent, started, child, before] = sessions.each_ref().map(|x| x.id.to_string());
         for (from, to, task) in [
             (&started, &parent, Some(e.task.id)),
             (&child, &started, None),
+            (&before, &child, Some(e.task.id)),
+            (&e.session.id.to_string(), &started, None),
         ] {
             s.create_spawned_by_relation(from, to, "delegate", None, task)
                 .await
@@ -674,9 +704,15 @@ async fn the_sessions_of_a_task_that_could_not_be_read_are_named() {
         let hurt = match damage {
             Damage::Started | Damage::Discussed => started.clone(),
             Damage::Parent => parent,
-            Damage::Child => child,
+            Damage::Child => e.session.id.to_string(),
+            Damage::Step => e.id(&EntityType::Step),
         };
         on_the_engine(&base, move |db| {
+            if damage == Damage::Step {
+                let step = node_of(db, "Step", "id", &hurt);
+                db.remove_node_property(step, "description");
+                return;
+            }
             let session = node_of(db, "ChatSession", "id", &hurt);
             if damage == Damage::Discussed {
                 let file = db.create_node(&["File"]);
@@ -690,19 +726,85 @@ async fn the_sessions_of_a_task_that_could_not_be_read_are_named() {
         let s = open(&base).await;
         let ids = [e.id(&EntityType::Task)];
         let data = s.get_task_enrichment_data(&ids).await;
+        let counts = s.get_task_enrichment_counts(&ids).await;
+        if damage == Damage::Step {
+            refused(data, "partielle");
+            refused(counts, "partielle");
+            continue;
+        }
         match damage {
             Damage::Started | Damage::Parent => refused(data, "partielle"),
+            // The oldest first; the child that does not read counts for one all the same.
             Damage::Child => {
                 let shown = &data.unwrap()[&ids[0]].sessions;
-                assert_eq!(shown.len(), 1);
-                assert_eq!((&shown[0].session_id, shown[0].child_count), (&started, 1));
+                let shown = shown.iter().map(|x| (&x.session_id, x.child_count));
+                assert_eq!(shown.collect::<Vec<_>>(), [(&before, 0), (&started, 2)]);
             }
             Damage::Discussed => assert_eq!(
                 not_ported(data),
                 NonPorte("PlanStore::get_task_enrichment_data")
             ),
+            Damage::Step => unreachable!(),
         }
-        // The counts say nothing of the sessions.
-        assert_eq!(s.get_task_enrichment_counts(&ids).await.unwrap().len(), 1);
+        // The counts say nothing of the sessions. Another spelling names no task.
+        assert_eq!(counts.unwrap().len(), 1);
+        let shouted = [ids[0].to_uppercase()];
+        let none = s.get_task_enrichment_counts(&shouted).await.unwrap();
+        assert!(none.is_empty() || shouted == ids);
     }
+}
+
+/// A workspace that could not be read has notes of its own, that its projects would miss.
+#[tokio::test]
+async fn an_unreadable_workspace_is_missed_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let s = open(&base).await;
+    let w = World::new();
+    w.write(&s).await;
+    let (project, workspace) = (w.e.project.id, w.e.workspace.id);
+    s.add_project_to_workspace(workspace, project)
+        .await
+        .unwrap();
+    let notes = s.get_workspace_notes_for_project(project, 0.8).await;
+    assert_eq!(notes.unwrap().len(), 3);
+    s.close().await.unwrap();
+    drop(s);
+    on_the_engine(&base, move |db| {
+        let node = node_of(db, "Workspace", "id", &workspace.to_string());
+        db.remove_node_property(node, "name");
+    })
+    .await;
+    let s = open(&base).await;
+    let notes = s.get_workspace_notes_for_project(project, 0.8).await;
+    refused(notes, "illisible");
+}
+
+/// What a base written elsewhere holds: a note linked to a file only is no orphan, and a note that
+/// was never confirmed has no age.
+#[tokio::test]
+async fn a_note_written_elsewhere_is_neither_an_orphan_nor_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let s = open(&base).await;
+    let e = LinkedEntities::new("elsewhere");
+    s.create_project(&e.project).await.unwrap();
+    let mut note = a_note(Some(e.project.id), "of a file");
+    note.created_at = Utc::now() - Duration::days(400);
+    s.create_note(&note).await.unwrap();
+    s.close().await.unwrap();
+    drop(s);
+    let id = note.id.to_string();
+    on_the_engine(&base, move |db| {
+        let node = node_of(db, "Note", "id", &id);
+        db.remove_node_property(node, "last_confirmed_at");
+        let file = db.create_node(&["File"]);
+        db.set_node_property(file, "path", Value::from("/src/lib.rs"));
+        db.create_edge(node, file, "LINKED_TO");
+    })
+    .await;
+    let s = open(&base).await;
+    let anchored = s.anchor_orphan_notes_to_project(e.project.id).await;
+    assert_eq!(anchored.unwrap(), 0);
+    assert_eq!(s.update_staleness_scores().await.unwrap(), 0);
 }

@@ -10645,7 +10645,8 @@ pub mod conformance {
         let reach = |min: f64, project: Option<Uuid>| {
             store.get_propagated_notes(&target.0, &target.1, 2, min, None, project, false)
         };
-        let of_project = reach(0.2, Some(p.id)).await.unwrap();
+        // The score of the last one is the least asked for: it is there.
+        let of_project = reach(0.25, Some(p.id)).await.unwrap();
         let expected: Vec<(Uuid, f64)> = notes
             .iter()
             .filter_map(|(n, score)| score.map(|s| (n.id, s)))
@@ -10684,8 +10685,28 @@ pub mod conformance {
         let nowhere = Uuid::new_v4().to_string();
         let of_absent = store.get_propagated_notes(&target.0, &nowhere, 2, 0.0, None, None, false);
         assert!(of_absent.await.unwrap().is_empty());
+        // Twenty of them, no more; those of one score by identifier, the greatest first.
+        let mut same = vec![];
+        for _ in 0..18 {
+            let note = a_note(Some(p.id), "as good as the others");
+            store.create_note(&note).await.unwrap();
+            store
+                .link_note_to_entity(note.id, &target.0, &target.1, None, None)
+                .await
+                .unwrap();
+            same.push(note.id);
+        }
+        same.sort_by(|a, b| b.cmp(a));
+        let cut = reach(0.5, Some(p.id)).await.unwrap();
+        let seen: Vec<Uuid> = cut.iter().map(|x| x.note.id).collect();
+        assert_eq!(
+            seen[..3],
+            expected[..3].iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        assert_eq!(seen[3..], same[..17]);
 
-        for id in notes.iter().map(|(n, _)| n.id).chain([review.id]) {
+        let all = notes.iter().map(|(n, _)| n.id).chain([review.id]);
+        for id in all.chain(same) {
             store.delete_note(id).await.unwrap();
         }
         for x in [&p, &other] {
