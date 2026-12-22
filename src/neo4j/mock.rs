@@ -12071,28 +12071,15 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn get_project_task_dependencies(&self, project_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
-        let plan_ids = self
-            .project_plans
-            .read()
-            .await
-            .get(&project_id)
-            .cloned()
-            .unwrap_or_default();
-        let pt = self.plan_tasks.read().await;
+        let tasks = self.get_project_tasks(project_id).await?;
+        let inside: std::collections::BTreeSet<Uuid> = tasks.iter().map(|t| t.id).collect();
         let deps = self.task_dependencies.read().await;
-
-        let mut result = Vec::new();
-        for plan_id in &plan_ids {
-            let task_ids = pt.get(plan_id).cloned().unwrap_or_default();
-            for tid in &task_ids {
-                if let Some(dep_ids) = deps.get(tid) {
-                    for did in dep_ids {
-                        result.push((*tid, *did));
-                    }
-                }
-            }
+        let mut edges = std::collections::BTreeSet::new();
+        for task in &inside {
+            let on = deps.get(task).into_iter().flatten();
+            edges.extend(on.filter(|d| inside.contains(d)).map(|d| (*task, *d)));
         }
-        Ok(result)
+        Ok(edges.into_iter().collect())
     }
 
     async fn get_project_tasks(&self, project_id: Uuid) -> Result<Vec<TaskNode>> {

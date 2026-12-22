@@ -192,7 +192,7 @@ pub(crate) async fn router_over(graph: Arc<MockGraphStore>) -> axum::Router {
     create_router(state)
 }
 
-async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+pub(crate) async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let resp = app
         .clone()
         .oneshot(
