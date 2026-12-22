@@ -704,13 +704,15 @@ impl ObrainGraphStore {
     }
 
     /// `count_inactive_synapses`: the edges with a dead end, and of those the ones reinforced
-    /// `protected_after` times.
+    /// `protected_after` times. ONE snapshot: an archive deletes its edges in the engine before
+    /// its fsync, and a count taken in between would answer "none left" for a write that may
+    /// still fail.
     pub(super) async fn synapses_mortes_compter(
         &self,
         projet: Option<Uuid>,
     ) -> Result<(usize, usize)> {
         let prouvee = f64::from(DecayPolicy::default().protected_after);
-        self.lire(move |db, etat| {
+        self.lire_instantane(move |db, etat| {
             let mut bouts = BoutsMorts::default();
             let mut portee = Portee::new(projet);
             let (mut total, mut prouvees) = (0, 0);
@@ -727,6 +729,7 @@ impl ObrainGraphStore {
             }
             Ok((total, prouvees))
         })
+        .await
     }
 
     /// `archive_inactive_synapses`: archive that stock, one durable write per batch.
@@ -1281,6 +1284,49 @@ mod lots {
             }
             assert_eq!(lots, attendus, "lot de {lot}");
             assert_eq!(store.count_inactive_synapses(None).await.unwrap(), (0, 0));
+        }
+    }
+
+    /// Parallel synapses that batches split: each batch merges what the ones before it archived,
+    /// and the direction still ends with ONE archive, the highest weight and counter of all.
+    #[tokio::test]
+    async fn a_direction_split_between_batches_ends_in_one_archive() {
+        for lot in 1..=4 {
+            let store = ObrainGraphStore::open_temporary().unwrap();
+            let mut noeuds = Vec::new();
+            for statut in [NoteStatus::Archived, NoteStatus::Active] {
+                let n = Note::new(None, NoteType::Observation, "n".into(), "t".into());
+                store.create_note(&n).await.unwrap();
+                let change = store.update_note(n.id, None, None, Some(statut), None, None);
+                assert!(change.await.unwrap().is_some());
+                noeuds.push(store.interne.etat.read().unwrap().notes.noeud_de(n.id));
+            }
+            let (de, vers) = (noeuds[0].unwrap(), noeuds[1].unwrap());
+            for (poids, compte) in [(0.3, 1_i64), (0.7, 2), (0.5, 9)] {
+                let props = [
+                    ("weight", Value::from(poids)),
+                    ("reinforcement_count", Value::from(compte)),
+                ];
+                let db = &store.interne.db;
+                // hors-poser: a test base, with the parallel edges only a migration could leave
+                db.create_edge_with_props(de, vers, SYNAPSE, props);
+            }
+            let (mut total, mut reprise) = (0, None);
+            loop {
+                let un_lot = store.synapses_mortes_archiver_un_lot(None, reprise, lot);
+                let (n, suite) = un_lot.await.unwrap();
+                total += n;
+                reprise = suite;
+                if reprise.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(total, 3, "lot de {lot}");
+            let archives = aretes_de(&store.interne.db, de, Direction::Outgoing, OUBLIE).unwrap();
+            assert_eq!(archives.len(), 1, "lot de {lot}");
+            assert_eq!(archives[0].poids().unwrap(), 0.7);
+            let compte = archives[0].nombre("reinforcement_count").unwrap();
+            assert_eq!(compte, Some(9.0), "lot de {lot}");
         }
     }
 }
