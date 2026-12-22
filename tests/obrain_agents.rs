@@ -1155,16 +1155,84 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
     store.close().await.unwrap();
     drop(store);
 
-    // An INFORMED_BY edge on ANY decision: its project is unresolved, every call refuses.
+    // The decision of a task is in the project of its plan.
+    let (plan, task) = (a_plan(Some(q.id), 1, "plan"), a_task("task", 1));
+    let of_a_task = a_decision(40, "of a task");
+    let store = open(&base).await;
+    store.create_plan(&plan).await.unwrap();
+    store.create_task(plan.id, &task).await.unwrap();
+    store.create_decision(task.id, &of_a_task).await.unwrap();
+    let got = store.get_project_decisions_for_graph(q.id).await.unwrap();
+    assert_eq!(
+        got.iter().map(|(d, _)| d.id).collect::<Vec<_>>(),
+        vec![other.id, of_a_task.id]
+    );
+    store.close().await.unwrap();
+    drop(store);
+}
+
+/// Only the task of a decision says which project it is in. When that task does not read, its
+/// project refuses, and the others do not: neither a project without it, nor one that holds the
+/// decision itself.
+#[tokio::test]
+async fn the_decision_of_an_unreadable_task_refuses_only_the_project_that_misses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let (p, q, holder) = (a_project(), a_project(), a_project());
+    let (plan, task) = (a_plan(Some(q.id), 1, "plan"), a_task("task", 1));
+    let (of_p, of_the_task) = (a_decision(1, "p"), a_decision(2, "q"));
+    let store = open(&base).await;
+    for project in [&p, &q, &holder] {
+        store.create_project(project).await.unwrap();
+    }
+    store.create_plan(&plan).await.unwrap();
+    store.create_task(plan.id, &task).await.unwrap();
+    store.create_decision(task.id, &of_the_task).await.unwrap();
+    store
+        .create_decision_global(&of_p, Some(p.id))
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    drop(store);
+    let (tid, did, hid) = (task.id, of_the_task.id, holder.id);
     with_engine(&base, move |db| {
-        let d = node_of(db, "Decision", oid);
-        let t = db.create_node(&["Task"]);
-        db.set_node_property(t, "id", Value::from(Uuid::new_v4().to_string()));
-        db.create_edge(t, d, "INFORMED_BY");
+        db.remove_node_property(node_of(db, "Task", tid), "description");
+        let decision = node_of(db, "Decision", did);
+        db.create_edge(node_of(db, "Project", hid), decision, "HAS_DECISION");
     })
     .await;
     let store = open(&base).await;
-    assert!(store.get_project_decisions_for_graph(q.id).await.is_err());
+    assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
+    let e = store
+        .get_project_decisions_for_graph(q.id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.downcast_ref::<NonPorte>(),
+        Some(&NonPorte("AnalyticsStore::get_project_decisions_for_graph")),
+        "{e:#}"
+    );
+    for (project, decision) in [(&p, &of_p), (&holder, &of_the_task)] {
+        let got = store
+            .get_project_decisions_for_graph(project.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            got.iter().map(|(d, _)| d.id).collect::<Vec<_>>(),
+            vec![decision.id]
+        );
+    }
+    // The list by status shows the task and its project: it refuses wherever it would show the
+    // decision without them.
+    let list = |project: Option<Uuid>| {
+        let page = store.list_decisions_by_status(DecisionStatus::Accepted, project, None, 10, 0);
+        async move { page.await.map(|(items, _)| items.len()) }
+    };
+    assert_eq!(list(Some(p.id)).await.unwrap(), 1);
+    for refused in [Some(q.id), Some(holder.id), None] {
+        let e = list(refused).await.unwrap_err();
+        assert!(format!("{e:#}").contains("INFORMED_BY"), "{e:#}");
+    }
 }
 
 fn a_constraint(text: &str) -> ConstraintNode {
@@ -1590,41 +1658,6 @@ async fn a_quarantined_decision_of_the_project_refuses_the_graph_view() {
         e.downcast_ref::<NonPorte>(),
         Some(&NonPorte("AnalyticsStore::get_project_decisions_for_graph")),
         "{e:#}"
-    );
-}
-
-/// An `INFORMED_BY` edge on a decision of ANOTHER project does not refuse this project's
-/// graph view: the refusal is bounded to the project's own decisions, as `AFFECTS`.
-#[tokio::test]
-async fn informed_by_on_another_projects_decision_does_not_refuse_this_project() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base");
-    let (p, q) = (a_project(), a_project());
-    let store = open(&base).await;
-    store.create_project(&p).await.unwrap();
-    store.create_project(&q).await.unwrap();
-    let (dp, dq) = (a_decision(1, "p"), a_decision(2, "q"));
-    store.create_decision_global(&dp, Some(p.id)).await.unwrap();
-    store.create_decision_global(&dq, Some(q.id)).await.unwrap();
-    store.close().await.unwrap();
-    drop(store);
-    let (pid, qid, dqid) = (p.id, q.id, dq.id);
-    with_engine(&base, move |db| {
-        let d = node_of(db, "Decision", dqid);
-        let t = db.create_node(&["Task"]);
-        db.set_node_property(t, "id", Value::from(Uuid::new_v4().to_string()));
-        db.create_edge(t, d, "INFORMED_BY");
-        let _ = (pid, qid);
-    })
-    .await;
-    let store = open(&base).await;
-    // q's own decision carries INFORMED_BY: q refuses.
-    assert!(store.get_project_decisions_for_graph(qid).await.is_err());
-    // p's decisions are clean: p serves, the refusal does not leak across projects.
-    let got = store.get_project_decisions_for_graph(pid).await.unwrap();
-    assert_eq!(
-        got.iter().map(|(d, _)| d.id).collect::<Vec<_>>(),
-        vec![dp.id]
     );
 }
 

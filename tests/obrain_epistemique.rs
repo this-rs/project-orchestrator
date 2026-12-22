@@ -1075,6 +1075,38 @@ struct Scopes {
     straddling_decision: Uuid,
 }
 
+/// A task of a new plan of this project.
+async fn a_task_of(store: &ObrainGraphStore, project: Uuid) -> Uuid {
+    let plan = PlanNode {
+        id: Uuid::new_v4(),
+        title: "plan".to_string(),
+        description: String::new(),
+        status: PlanStatus::Draft,
+        created_at: at(0),
+        created_by: "test".to_string(),
+        priority: 1,
+        project_id: Some(project),
+        execution_context: None,
+        persona: None,
+    };
+    store.create_plan(&plan).await.unwrap();
+    let task: TaskNode = serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4(),
+        "title": "tâche",
+        "description": "t",
+        "status": "pending",
+        "assigned_to": null,
+        "priority": 1,
+        "tags": [],
+        "acceptance_criteria": [],
+        "affected_files": [],
+        "created_at": at(0),
+    }))
+    .expect("a minimal task");
+    store.create_task(plan.id, &task).await.unwrap();
+    task.id
+}
+
 async fn scopes(base: &Path) -> Scopes {
     let store = open(base).await;
     let workspace = WorkspaceNode {
@@ -1117,48 +1149,19 @@ async fn scopes(base: &Path) -> Scopes {
         (Some(a.id), "fichier"),
         (Some(a.id), "rien"),
         (Some(b.id), "de B"),
-        (None, "partagée"),
         (Some(a.id), "à cheval"),
     ] {
         let d = a_decision(text);
         store.create_decision_global(&d, project).await.unwrap();
         decisions.push(d.id);
     }
-    let plan = PlanNode {
-        id: Uuid::new_v4(),
-        title: "partagé".to_string(),
-        description: String::new(),
-        status: PlanStatus::Draft,
-        created_at: at(0),
-        created_by: "test".to_string(),
-        priority: 1,
-        project_id: Some(a.id),
-        execution_context: None,
-        persona: None,
-    };
-    store.create_plan(&plan).await.unwrap();
-    for p in [a.id, b.id] {
-        store.link_plan_to_project(plan.id, p).await.unwrap();
-    }
-    let task: TaskNode = serde_json::from_value(serde_json::json!({
-        "id": Uuid::new_v4(),
-        "title": "partagée",
-        "description": "t",
-        "status": "pending",
-        "assigned_to": null,
-        "priority": 1,
-        "tags": [],
-        "acceptance_criteria": [],
-        "affected_files": [],
-        "created_at": at(0),
-    }))
-    .expect("a minimal task");
-    store.create_task(plan.id, &task).await.unwrap();
-    assert!(store.creer_arete_brute_pour_test(
-        ("Task", task.id),
-        ("Decision", decisions[3]),
-        "INFORMED_BY"
-    ));
+    // Linked to A last: the plan names A in its property, and B by its edge alone.
+    let task = a_task_of(&store, b.id).await;
+    let plan = store.get_plan_id_for_task(task).await.unwrap().unwrap();
+    store.link_plan_to_project(plan, a.id).await.unwrap();
+    let shared = a_decision("partagée");
+    store.create_decision(task, &shared).await.unwrap();
+    decisions.insert(3, shared.id);
     close(store).await;
 
     let s = Scopes {
@@ -1476,6 +1479,52 @@ async fn an_excluded_project_excludes_from_quarantine_too() {
             assert_eq!(whole.notes.len(), notes.len(), "{case} {scope:?}");
             assert!(notes.iter().all(|n| whole.notes.contains(n)), "{case}");
         }
+    }
+}
+
+/// A plan created in a project names it by a property, not by an edge: a decision of its tasks is
+/// left out with that project all the same, and refused when the property does not read.
+#[tokio::test]
+async fn the_project_a_plan_names_excludes_as_one_it_is_linked_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let (a, b) = (a_project("a"), a_project("b"));
+    let decision = a_decision("of a task of B");
+    let store = open(&base).await;
+    for p in [&a, &b] {
+        store.create_project(p).await.unwrap();
+    }
+    let task = a_task_of(&store, b.id).await;
+    store.create_decision(task, &decision).await.unwrap();
+    // Held by A too, as a base written elsewhere may say.
+    let held = ("Decision", decision.id);
+    assert!(store.creer_arete_brute_pour_test(("Project", a.id), held, "HAS_DECISION"));
+    close(store).await;
+    let scope = ConsultScope::Project(a.id);
+    for readable in [true, false] {
+        if !readable {
+            with_engine(&base, |db| {
+                for plan in db.store().nodes_by_label("Plan") {
+                    db.set_node_property(plan, "project_id", Value::from(7i64));
+                }
+            })
+            .await;
+        }
+        let store = open(&base).await;
+        assert_eq!(
+            store.scope_entities(&scope, &[]).await.unwrap(),
+            found([], [decision.id])
+        );
+        let without_b = store.scope_entities(&scope, &[b.id]).await;
+        if readable {
+            assert_eq!(without_b.unwrap(), found([], []));
+        } else {
+            refused(
+                without_b.unwrap_err(),
+                "le consentement ne peut pas être vérifié",
+            );
+        }
+        close(store).await;
     }
 }
 

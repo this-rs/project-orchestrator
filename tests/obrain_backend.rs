@@ -103,12 +103,10 @@ mod with_the_feature {
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
         defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees,
-        refusees_analytics, refusees_chat, refusees_code, refusees_commit, refusees_decision,
-        refusees_featuregraph, refusees_note, refusees_persona, refusees_plan, refusees_planrun,
-        refusees_protocolrun, refusees_release, refusees_sharing, refusees_skill, Creation,
-        Durabilite, Interruption, NonPorte, ObrainGraphStore, RapportOuverture,
-        FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO, PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN,
-        SCHEMA_PO,
+        refusees_code, refusees_ecrites, refusees_featuregraph, refusees_persona, refusees_planrun,
+        refusees_protocolrun, refusees_sharing, refusees_skill, Creation, Durabilite, Interruption,
+        NonPorte, ObrainGraphStore, RapportOuverture, FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO,
+        PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN, SCHEMA_PO,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -2535,34 +2533,13 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// What of `ProtocolRunStore` is not ported refuses by name; `ProtocolStore`
-    /// refuses nothing.
-    #[tokio::test]
-    async fn the_run_methods_that_name_other_domains_refuse_by_name() {
-        let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
-        // What each refused method ACTUALLY answers, by calling it.
-        let answered = [
-            not_ported(store.get_run_outcomes(id).await),
-            not_ported(store.create_produced_during("note", id, id).await),
-        ];
-        assert_eq!(
-            answered,
-            [
-                NonPorte("ProtocolRunStore::get_run_outcomes"),
-                NonPorte("ProtocolRunStore::create_produced_during"),
-            ]
-        );
-        // The registry the accounting reads names exactly the refusals the calls
-        // gave: one more, or one fewer, is caught here.
-        let mut registry: Vec<&str> = refusees_protocolrun().to_vec();
-        let mut called: Vec<&str> = answered.iter().map(|n| n.0).collect();
-        registry.sort_unstable();
-        called.sort_unstable();
-        assert_eq!(registry, called);
+    /// The two protocol traits refuse nothing.
+    #[test]
+    fn the_protocol_stores_refuse_nothing() {
+        assert!(refusees_protocolrun().is_empty());
         assert!(!methodes_refusees()
             .iter()
-            .any(|m| m.starts_with("ProtocolStore::")));
+            .any(|m| m.starts_with("ProtocolStore::") || m.starts_with("ProtocolRunStore::")));
     }
 
     /// The commit methods that are not ported refuse by name, with their reason.
@@ -2585,18 +2562,6 @@ mod with_the_feature {
         assert_eq!(
             not_ported(store.link_task_to_files(id, &[]).await),
             NonPorte("CommitStore::link_task_to_files")
-        );
-        assert_eq!(
-            not_ported(store.link_commit_to_task("h", id).await),
-            NonPorte("CommitStore::link_commit_to_task")
-        );
-        assert_eq!(
-            not_ported(store.link_commit_to_task_from("h", id, "merged").await),
-            NonPorte("CommitStore::link_commit_to_task_from")
-        );
-        assert_eq!(
-            not_ported(store.get_task_commits(id).await),
-            NonPorte("CommitStore::get_task_commits")
         );
         assert_eq!(
             not_ported(store.ping_freshness_for_files(&[]).await),
@@ -3982,14 +3947,6 @@ mod with_the_feature {
             sharing_consent: Default::default(),
         };
         assert_eq!(
-            not_ported(store.create_decision(Uuid::new_v4(), &d).await),
-            NonPorte("DecisionStore::create_decision")
-        );
-        assert_eq!(
-            not_ported(store.get_all_decisions_with_task_id().await),
-            NonPorte("DecisionStore::get_all_decisions_with_task_id")
-        );
-        assert_eq!(
             not_ported(store.get_decisions_for_entity("File", "src/x.rs", 5).await),
             NonPorte("DecisionStore::get_decisions_for_entity")
         );
@@ -4020,18 +3977,6 @@ mod with_the_feature {
         assert_eq!(
             not_ported(store.list_decision_affects(d.id).await),
             NonPorte("DecisionStore::list_decision_affects")
-        );
-        assert_eq!(
-            not_ported(store.get_decision_timeline(None, None, None).await),
-            NonPorte("DecisionStore::get_decision_timeline")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .list_decisions_by_status(DecisionStatus::Proposed, None, None, 10, 0)
-                    .await
-            ),
-            NonPorte("DecisionStore::list_decisions_by_status")
         );
         // Les refus n'ont rien écrit : ni la décision, ni aucun autre nœud.
         assert!(store.get_decision(d.id).await.unwrap().is_none());
@@ -5659,22 +5604,34 @@ mod with_the_feature {
                 fichier.display()
             );
         }
-        // The written refusals are written, and are not counted as serving.
-        assert!(refusees_note().iter().all(|m| written.contains(m)));
-        assert!(refusees_code().iter().all(|m| written.contains(m)));
-        assert!(refusees_release().iter().all(|m| written.contains(m)));
-        assert!(refusees_commit().iter().all(|m| written.contains(m)));
-        assert!(refusees_chat().iter().all(|m| written.contains(m)));
-        assert!(refusees_decision().iter().all(|m| written.contains(m)));
-        assert!(refusees_plan().iter().all(|m| written.contains(m)));
-        assert!(refusees_protocolrun().iter().all(|m| written.contains(m)));
-
-        assert!(refusees_planrun().iter().all(|m| written.contains(m)));
-
-        assert!(refusees_skill().iter().all(|m| written.contains(m)));
-        assert!(refusees_sharing().iter().all(|m| written.contains(m)));
-        assert!(refusees_analytics().iter().all(|m| written.contains(m)));
-        assert!(REFUS_ECRITS_A_LA_MAIN.iter().all(|m| written.contains(m)));
+        // The written refusals are written, and are not counted as serving. Every list that
+        // `src/obrain/` declares is in the account: four refusals of `task.rs` once were not.
+        let ecrits: Vec<&str> = refusees_ecrites().collect();
+        for m in &ecrits {
+            assert!(written.contains(m), "{m} is refused, and not written");
+            assert!(
+                !servent.contains(m),
+                "{m} is refused, and counted as serving"
+            );
+        }
+        for module in std::fs::read_dir(root.join("src/obrain")).unwrap() {
+            let source = std::fs::read_to_string(module.unwrap().path()).unwrap_or_default();
+            for liste in [
+                "const REFUSEES: &[&str] = &[",
+                "const REFUS: &[(&str, &str)] = &[",
+            ] {
+                let Some((_, liste)) = source.split_once(liste) else {
+                    continue;
+                };
+                let liste = liste.split("];").next().unwrap();
+                for nom in liste.split('"').filter(|t| t.contains("Store::")) {
+                    assert!(
+                        ecrits.contains(&nom),
+                        "{nom} is refused, and not in the account"
+                    );
+                }
+            }
+        }
         // What keeps a default is known and justified where it is declared.
         // `run_data_migrations` was the one: `analytics.rs` now writes it (an empty list,
         // the contract's own "no migration"), so nothing inherits a default any more.
@@ -6397,47 +6354,18 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// Every method of `PlanRunStore` listed as refused refuses BY NAME, and the
-    /// one partial refusal (`mark_third_party_write` of a task) too.
+    /// Every method of `PlanRunStore` listed as refused refuses BY NAME.
     #[tokio::test]
     async fn plan_run_refusals_are_named() {
-        // `CostGroupBy` is not reachable from outside the crate: the ninth refusal,
-        // `agent_execution_cost_breakdown`, is checked by the unit test of `planrun.rs`.
-        use project_orchestrator::neo4j::AgentExecutionNode;
-        use project_orchestrator::runner::PlanContent;
         let store = temporary(Durabilite::Wal).await;
         let id = Uuid::new_v4();
-        let ae = AgentExecutionNode::new(id, id);
         let names: Vec<NonPorte> = vec![
-            not_ported(store.create_agent_execution(&ae).await),
-            not_ported(store.update_agent_execution(&ae).await),
-            not_ported(store.get_agent_executions_for_run(id).await),
-            not_ported(store.record_agent_execution_verification(id, "{}").await),
-            not_ported(store.list_running_agent_executions().await),
             not_ported(store.get_all_pagerank_values(id).await),
             not_ported(store.get_community_risk_vectors(id).await),
             not_ported(store.get_all_risk_score_values(id).await),
         ];
-        let expected: Vec<NonPorte> = refusees_planrun()
-            .iter()
-            .filter(|m| **m != "PlanRunStore::agent_execution_cost_breakdown")
-            .map(|m| NonPorte(m))
-            .collect();
-        assert_eq!(refusees_planrun().len(), 9);
+        let expected: Vec<NonPorte> = refusees_planrun().iter().map(|m| NonPorte(m)).collect();
         assert_eq!(names, expected);
-        for content in [
-            PlanContent::Task(id),
-            PlanContent::Step(id),
-            PlanContent::Constraint(id),
-            PlanContent::Decision(id),
-        ] {
-            let e = store.mark_third_party_write(content).await.unwrap_err();
-            assert_eq!(
-                e.downcast_ref::<NonPorte>(),
-                Some(&NonPorte("PlanRunStore::mark_third_party_write")),
-                "{content:?}"
-            );
-        }
     }
 
     /// The guards under contention: eight concurrent reservations of one signal,
@@ -7880,33 +7808,15 @@ mod with_the_feature {
     /// son nom ; les refus conditionnels aussi, et rien n'est écrit.
     #[tokio::test]
     async fn les_refus_skill_et_partage_sont_nommes_et_n_ecrivent_rien() {
-        use project_orchestrator::episodes::distill_models::SharingConsent;
         use project_orchestrator::skills::SkillNode;
         let store = temporary(Durabilite::Wal).await;
         let id = Uuid::new_v4();
-        let mut verifiees = 0;
-        for nom in refusees_skill().iter().chain(refusees_sharing()) {
-            let resultat = match *nom {
-                "SkillStore::create_used_skill_relation" => {
-                    store.create_used_skill_relation(id, id, "success").await
-                }
-                "SharingStore::update_decision_sharing_consent" => {
-                    store
-                        .update_decision_sharing_consent(id, &SharingConsent::ExplicitAllow)
-                        .await
-                }
-                "SharingStore::list_sharing_events" => {
-                    store.list_sharing_events(id, 10, 0).await.map(|_| ())
-                }
-                autre => panic!("refus sans vérification : {autre}"),
-            };
-            assert_eq!(
-                resultat.unwrap_err().downcast_ref::<NonPorte>(),
-                Some(&NonPorte(nom))
-            );
-            verifiees += 1;
-        }
-        assert_eq!(verifiees, 3);
+        assert!(refusees_skill().is_empty());
+        assert_eq!(refusees_sharing(), ["SharingStore::list_sharing_events"]);
+        assert_eq!(
+            not_ported(store.list_sharing_events(id, 10, 0).await),
+            NonPorte("SharingStore::list_sharing_events")
+        );
 
         // Conditional refusals: a Decision member, a tags filter.
         let p = a_project("skill-refus");
@@ -8119,14 +8029,11 @@ mod with_the_feature {
         assert_eq!(store.list_tombstones().await.unwrap().len(), 2);
         assert!(store.is_tombstoned("hash-vrai").await.unwrap());
         assert!(!store.is_tombstoned("hash-factice").await.unwrap());
-        assert_eq!(
-            not_ported(
-                store
-                    .update_decision_sharing_consent(Uuid::new_v4(), &SharingConsent::NotSet)
-                    .await
-            ),
-            NonPorte("SharingStore::update_decision_sharing_consent")
-        );
+        // No such decision: nothing to write, as the `MATCH … SET` of Neo4j.
+        store
+            .update_decision_sharing_consent(Uuid::new_v4(), &SharingConsent::NotSet)
+            .await
+            .unwrap();
         store.close().await.unwrap();
     }
     /// Relecture de #1213 (C1, C2, C3, M4) : une base importée, écrite hors de PO,
