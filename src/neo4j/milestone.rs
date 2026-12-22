@@ -270,7 +270,7 @@ impl Neo4jClient {
 
     /// Get milestone details with tasks
     /// Returns tasks from both direct links (INCLUDES_TASK) and
-    /// plan-based links (TARGETS_MILESTONE → HAS_TASK)
+    /// plan-based links (TARGETS_MILESTONE → HAS_TASK), each task once
     pub async fn get_milestone_details(
         &self,
         milestone_id: Uuid,
@@ -280,9 +280,8 @@ impl Neo4jClient {
             MATCH (m:Milestone {id: $id})
             OPTIONAL MATCH (m)-[:INCLUDES_TASK]->(t1:Task)
             OPTIONAL MATCH (p:Plan)-[:TARGETS_MILESTONE]->(m), (p)-[:HAS_TASK]->(t2:Task)
-            WITH m,
-                 [x IN collect(DISTINCT t1) + collect(DISTINCT t2) WHERE x IS NOT NULL] AS tasks
-            RETURN m, tasks
+            WITH m, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b
+            RETURN m, a + [y IN b WHERE NOT y IN a] AS tasks
             "#,
         )
         .param("id", milestone_id.to_string());
@@ -307,14 +306,15 @@ impl Neo4jClient {
 
     /// Get milestone progress (total, completed, in_progress, pending)
     /// Counts tasks from both direct links (INCLUDES_TASK) and
-    /// plan-based links (TARGETS_MILESTONE → HAS_TASK)
+    /// plan-based links (TARGETS_MILESTONE → HAS_TASK), each task once
     pub async fn get_milestone_progress(&self, milestone_id: Uuid) -> Result<(u32, u32, u32, u32)> {
         let q = query(
             r#"
             MATCH (m:Milestone {id: $id})
             OPTIONAL MATCH (m)-[:INCLUDES_TASK]->(t1:Task)
             OPTIONAL MATCH (p:Plan)-[:TARGETS_MILESTONE]->(m), (p)-[:HAS_TASK]->(t2:Task)
-            WITH [x IN collect(DISTINCT t1) + collect(DISTINCT t2) WHERE x IS NOT NULL] AS tasks
+            WITH m, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b
+            WITH a + [y IN b WHERE NOT y IN a] AS tasks
             RETURN
                 size(tasks) AS total,
                 size([t IN tasks WHERE t.status = 'Completed']) AS completed,

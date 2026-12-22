@@ -76,17 +76,22 @@ fn refus_contextuel<T>(methode: &'static str, raison: String) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(raison))
 }
 
-/// Is a `Project` node of this id on disk? Called for a project the index does not hold:
+/// Is a node of this label and this id on disk? Called for an id the index does not hold:
 /// then the node was quarantined at open.
-pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
+pub(super) fn noeud_de_cet_id(db: &ObrainDB, etiquette: &str, id: Uuid) -> bool {
     let voulu = id.to_string();
-    db.store().nodes_by_label("Project").into_iter().any(|n| {
+    db.store().nodes_by_label(etiquette).into_iter().any(|n| {
         db.get_node(n).is_some_and(|nd| {
             nd.get_property("id")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| s == voulu)
         })
     })
+}
+
+/// [`noeud_de_cet_id`] for a project.
+pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
+    noeud_de_cet_id(db, "Project", id)
 }
 
 /// The edges of one type leaving (`Outgoing`) or entering (`Incoming`) a node, with the
@@ -543,25 +548,9 @@ impl ObrainGraphStore {
             groupe("DEPENDS_ON", dependances);
             let mut jalons: Vec<(String, String)> = Vec::new();
             for (e, _) in &plans {
-                for (cible, _) in
-                    aretes_de_type(db, e.noeud, Direction::Outgoing, "TARGETS_MILESTONE")
-                {
-                    if !db
-                        .get_node_labels(cible)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|l| l == "Milestone")
-                    {
-                        continue;
-                    }
-                    let id = texte_brut(db, cible, "id")?.ok_or_else(|| {
-                        anyhow!(
-                            "plan {} : TARGETS_MILESTONE vers un nœud sans `id`",
-                            e.plan.id
-                        )
-                    })?;
-                    jalons.push((e.plan.id.to_string(), id));
-                }
+                let plan = e.plan.id;
+                let vises = etat.liens.jalons_du_plan(plan)?;
+                jalons.extend(vises.map(|jalon| (plan.to_string(), jalon.to_string())));
             }
             groupe("TARGETS_MILESTONE", jalons);
             Ok((noeuds, aretes))

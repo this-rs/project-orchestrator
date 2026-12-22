@@ -985,8 +985,12 @@ impl Neo4jClient {
             "" // Default ordering already includes direction
         };
 
-        // Count query
-        let count_cypher = format!("{} {} RETURN count(t) AS total", plan_match, where_clause);
+        // Count query. DISTINCT, here and below: a plan linked to two projects of the
+        // workspace matches twice.
+        let count_cypher = format!(
+            "{} {} RETURN count(DISTINCT t) AS total",
+            plan_match, where_clause
+        );
         let scope = |q: neo4rs::Query| {
             let q = where_builder.bind(q);
             if let Some(pid) = plan_id {
@@ -1012,7 +1016,7 @@ impl Neo4jClient {
             r#"
             {}
             {}
-            RETURN t, p.id AS plan_id, p.title AS plan_title,
+            RETURN DISTINCT t, p.id AS plan_id, p.title AS plan_title,
                    COALESCE(p.status, '') AS plan_status
             ORDER BY {} {}, t.id
             SKIP {}

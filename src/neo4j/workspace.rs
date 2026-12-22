@@ -830,7 +830,7 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// Get workspace milestone progress (direct + plan-based task links)
+    /// Get workspace milestone progress (direct + plan-based task links, each task once)
     pub async fn get_workspace_milestone_progress(
         &self,
         milestone_id: Uuid,
@@ -840,7 +840,8 @@ impl Neo4jClient {
             MATCH (wm:WorkspaceMilestone {id: $milestone_id})
             OPTIONAL MATCH (wm)-[:INCLUDES_TASK]->(t1:Task)
             OPTIONAL MATCH (p:Plan)-[:TARGETS_MILESTONE]->(wm), (p)-[:HAS_TASK]->(t2:Task)
-            WITH [x IN collect(DISTINCT t1) + collect(DISTINCT t2) WHERE x IS NOT NULL] AS tasks
+            WITH wm, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b
+            WITH a + [y IN b WHERE NOT y IN a] AS tasks
             RETURN
                 size(tasks) AS total,
                 size([t IN tasks WHERE t.status = 'Completed']) AS completed,
@@ -869,7 +870,7 @@ impl Neo4jClient {
 
     /// Get tasks linked to a workspace milestone (with plan info)
     /// Merges tasks from direct links (INCLUDES_TASK) and
-    /// plan-based links (TARGETS_MILESTONE → HAS_TASK)
+    /// plan-based links (TARGETS_MILESTONE → HAS_TASK), each task once
     pub async fn get_workspace_milestone_tasks(
         &self,
         milestone_id: Uuid,
@@ -879,8 +880,8 @@ impl Neo4jClient {
             MATCH (wm:WorkspaceMilestone {id: $milestone_id})
             OPTIONAL MATCH (wm)-[:INCLUDES_TASK]->(t1:Task)
             OPTIONAL MATCH (p:Plan)-[:TARGETS_MILESTONE]->(wm), (p)-[:HAS_TASK]->(t2:Task)
-            WITH [x IN collect(DISTINCT t1) + collect(DISTINCT t2) WHERE x IS NOT NULL] AS tasks
-            UNWIND tasks AS t
+            WITH wm, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b
+            UNWIND a + [y IN b WHERE NOT y IN a] AS t
             OPTIONAL MATCH (pl:Plan)-[:HAS_TASK]->(t)
             RETURN t, COALESCE(pl.id, '') AS plan_id,
                    COALESCE(pl.title, '') AS plan_title,
@@ -913,7 +914,7 @@ impl Neo4jClient {
 
     /// Get all steps for all tasks linked to a workspace milestone (batch query)
     /// Includes steps from both direct (INCLUDES_TASK) and
-    /// plan-based (TARGETS_MILESTONE → HAS_TASK) task links
+    /// plan-based (TARGETS_MILESTONE → HAS_TASK) task links, each step once
     pub async fn get_workspace_milestone_steps(
         &self,
         milestone_id: Uuid,
@@ -923,8 +924,8 @@ impl Neo4jClient {
             MATCH (wm:WorkspaceMilestone {id: $milestone_id})
             OPTIONAL MATCH (wm)-[:INCLUDES_TASK]->(t1:Task)
             OPTIONAL MATCH (p:Plan)-[:TARGETS_MILESTONE]->(wm), (p)-[:HAS_TASK]->(t2:Task)
-            WITH [x IN collect(DISTINCT t1) + collect(DISTINCT t2) WHERE x IS NOT NULL] AS tasks
-            UNWIND tasks AS t
+            WITH wm, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b
+            UNWIND a + [y IN b WHERE NOT y IN a] AS t
             MATCH (t)-[:HAS_STEP]->(s:Step)
             RETURN t.id AS task_id, s
             ORDER BY t.id, s.order

@@ -144,17 +144,20 @@
 //!
 //! `RESULTED_IN`, `TOUCHES`, `CO_CHANGED` and `CO_CHANGED_TRANSITIVE` are engine
 //! edges; they have no marker, so an interruption can leave a subset of them (as
-//! in `note.rs`): the next call re-runs. Every read is served from the
-//! in-memory index — never from the engine directly, which shows a write before
-//! it is durable — decoded from the base at open and published after each
-//! durable write. The index holds the commits, the `plan → commits` and
-//! `commit → TOUCHES` maps, a `path → File` map (see the coupling above), and
-//! the two co-change maps keyed by `(project_id, path_a, path_b)`.
+//! in `note.rs`): the next call re-runs. The deletion of a commit has one,
+//! `_suppression`, set first: opening finishes it, with every edge of the commit.
+//!
+//! Every read is served from the in-memory index — never from the engine
+//! directly, which shows a write before it is durable — decoded from the base at
+//! open and published after each durable write. The index holds the commits, the
+//! `plan → commits` and `commit → TOUCHES` maps, a `path → File` map (see the
+//! coupling above), and the two co-change maps keyed by `(project_id, path_a,
+//! path_b)`.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
@@ -162,8 +165,9 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::liens::Lie;
 use super::project::poser_horodatage;
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CommitStore;
 
@@ -329,6 +333,24 @@ pub(super) struct IndexCommits {
 }
 
 impl IndexCommits {
+    /// The node of a commit; `None` when the base holds none of this hash. `Err` when the hash
+    /// is reserved by a quarantined node.
+    pub(super) fn noeud_de(&self, hash: &str) -> Result<Option<NodeId>> {
+        if self.reserves.contains(hash) {
+            return refus_reserve("liens", hash);
+        }
+        Ok(self.par_hash.get(hash).map(|e| e.noeud))
+    }
+
+    /// The commit at this node, if this index serves it.
+    pub(super) fn hash_du_noeud(&self, noeud: NodeId) -> Option<String> {
+        self.par_noeud.get(&noeud).cloned()
+    }
+
+    pub(super) fn commit(&self, hash: &str) -> Option<&CommitNode> {
+        self.par_hash.get(hash).map(|e| &e.commit)
+    }
+
     /// Rebuild the index from the persisted nodes and edges at open.
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
         let store = db.store();
@@ -809,29 +831,15 @@ impl CommitStore for ObrainGraphStore {
                     };
                     n
                 };
-                // DETACH DELETE: every edge of the commit goes with it.
-                let aretes: Vec<EdgeId> =
-                    w.db.store()
-                        .edges_from(noeud, Direction::Outgoing)
-                        .into_iter()
-                        .chain(w.db.store().edges_from(noeud, Direction::Incoming))
-                        .map(|(_, a)| a)
-                        .collect();
-                for a in aretes {
-                    w.db.delete_edge(a);
-                }
-                if !w.db.delete_node(noeud) {
-                    // The edges are already gone: what is on disk is no longer the
-                    // state before this call. Same contract as `note.rs`: everything
-                    // is refused until a restart rebuilds the index from the base.
-                    w.interne
-                        .indetermine
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    bail!(
-                        "obrain a refusé la suppression du nœud {noeud:?} (commit {hash}) APRÈS \
-                         la suppression de ses arêtes : base indéterminée, redémarrer"
-                    );
-                }
+                // DETACH DELETE: every edge of the commit goes with it, one engine record
+                // each. The marker goes first: a cut deletion is finished at open, it never
+                // leaves a release or a plan without a commit that is still there.
+                w.verifier_vivants(&[noeud], &format!("suppression du commit {hash}"))?;
+                task::ecritures(w, |w| {
+                    w.etape()?;
+                    w.poser(noeud, task::SUPPRESSION, Value::from(true));
+                    task::detacher(w, noeud)
+                })?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 let idx = &mut etat.commits;
@@ -841,6 +849,7 @@ impl CommitStore for ObrainGraphStore {
                 for hashes in idx.resultats.values_mut() {
                     hashes.remove(&hash);
                 }
+                etat.liens.oublier(&Lie::Commit(hash));
                 Ok(())
             },
         )

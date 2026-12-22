@@ -51,12 +51,13 @@
 //!
 //! - `create_plan` with a `project_id` whose project does not exist is REFUSED.
 //!   Neo4j's `MATCH` on the project silently creates a plan with no link.
-//! - `delete_plan` deletes only a plan with no OUTGOING edge: the Neo4j cascade
+//! - `delete_plan` deletes only a plan with no OUTGOING edge but those to the
+//!   milestones it targets (`liens.rs`), which go with it: the Neo4j cascade
 //!   follows `HAS_TASK` and `CONSTRAINED_BY` from the plan (tasks, their steps and
 //!   decisions, constraints), and that cascade is not ported. A plan that has such
 //!   an edge (a constraint written by `create_constraint`, or a migrated base) is
 //!   refused by name; once its constraints are deleted, it goes. The check
-//!   is the plan's degree (O(1)); the nodes of other domains do not count.
+//!   is the plan's edges; the nodes of other domains do not count.
 //! - A plan whose `created_at` does not parse, or that lacks `title`,
 //!   `description`, `created_by`, `status` or `priority`, is quarantined at open
 //!   (as projects are). Neo4j fails the read of such a node, except for an
@@ -92,14 +93,15 @@ use std::collections::{BTreeSet, HashMap};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use obrain_common::types::{NodeId, Value};
+use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::project::IndexProjets;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{constraint, task, Ecriture, NonPorte, ObrainGraphStore};
+use super::{constraint, liens, task, Ecriture, NonPorte, ObrainGraphStore};
 use crate::neo4j::client::pascal_to_snake_case;
 use crate::neo4j::models::*;
 use crate::neo4j::plan::plan_status_values;
@@ -214,6 +216,11 @@ pub(super) struct Entree {
 }
 
 impl Entree {
+    /// The status as stored: what the filters compare.
+    pub(super) fn statut(&self) -> &str {
+        &self.statut
+    }
+
     /// Is the plan in this project: its `project_id`, or a `HAS_PLAN` edge.
     pub(super) fn appartient_a(&self, projet: Uuid) -> bool {
         self.plan.project_id == Some(projet) || self.lies.contains(&projet)
@@ -264,6 +271,8 @@ pub(super) struct IndexPlans {
     /// creation with one of them is refused (Neo4j's uniqueness constraint on
     /// `Plan.id`), as `note.rs` and `chat.rs` do.
     reserves: std::collections::HashSet<Uuid>,
+    /// Why each plan quarantined at open was, for the lists over the whole base.
+    quarantaine: Vec<String>,
     /// The quarantined plans of each project (its `project_id` or a `HAS_PLAN`
     /// edge), with their reason. `vue_pm` refuses by name rather than drop them
     /// in silence.
@@ -297,6 +306,24 @@ impl IndexPlans {
     /// to link a commit to a plan, or to list a plan's commits).
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
         self.par_id.get(&id).map(|e| e.noeud)
+    }
+
+    /// The plan `id` for a read: `Err` when its id is reserved by a quarantined node,
+    /// `Ok(None)` when the base holds no such plan.
+    pub(super) fn plan(&self, id: Uuid) -> Result<Option<&Entree>> {
+        let plan = self.par_id.get(&id);
+        if plan.is_none() && self.reserves.contains(&id) {
+            bail!(
+                "le plan {id} est en quarantaine (nœud illisible à l'ouverture) : le backend obrain \
+                 ne répond pas pour lui"
+            );
+        }
+        Ok(plan)
+    }
+
+    /// Every plan quarantined at open, with its reason.
+    pub(super) fn quarantaine(&self) -> &[String] {
+        &self.quarantaine
     }
 
     /// The quarantined plans of a project, with their reasons: `vue_pm` refuses
@@ -379,6 +406,7 @@ impl IndexPlans {
                     .or_default()
                     .push(raison.clone());
             }
+            index.quarantaine.push(raison);
         }
         Ok((index, brouillons, quarantaine))
     }
@@ -588,9 +616,14 @@ impl PlanStore for ObrainGraphStore {
                 };
                 // The Neo4j cascade starts from the plan's OUTGOING edges
                 // (`HAS_TASK`, `CONSTRAINED_BY`): what it would reach hangs there,
-                // and that cascade is not ported. The incoming `HAS_PLAN` are
-                // detached by the deletion, as `DETACH DELETE`.
-                let sortantes = w.db.store().out_degree(noeud);
+                // and that cascade is not ported. The incoming `HAS_PLAN` and the
+                // milestones it targets are only detached, as `DETACH DELETE`.
+                let sortantes = w.db.store().edges_from(noeud, Direction::Outgoing);
+                let hors_jalon = |(_, arete): &(NodeId, EdgeId)| {
+                    let arete = w.db.get_edge(*arete);
+                    arete.is_none_or(|e| &*e.edge_type != liens::VISE)
+                };
+                let sortantes = sortantes.iter().filter(|a| hors_jalon(a)).count();
                 if sortantes > 0 {
                     return Err(
                         anyhow::Error::new(NonPorte("PlanStore::delete_plan (cascade)")).context(
@@ -603,11 +636,19 @@ impl PlanStore for ObrainGraphStore {
                         ),
                     );
                 }
-                if !w.db.delete_node(noeud) {
-                    bail!("obrain a refusé la suppression du nœud {noeud:?} (plan {plan_id})");
-                }
+                // The edges go one engine record at a time, then the node: the marker first,
+                // so that opening finishes a cut deletion instead of finding a plan that lost
+                // its project or its milestone.
+                w.verifier_vivants(&[noeud], &format!("suppression du plan {plan_id}"))?;
+                task::ecritures(w, |w| {
+                    w.etape()?;
+                    w.poser(noeud, task::SUPPRESSION, Value::from(true));
+                    task::detacher(w, noeud)
+                })?;
                 w.rendre_durable()?;
-                w.index_mut()?.plans.par_id.remove(&plan_id);
+                let mut etat = w.index_mut()?;
+                etat.plans.par_id.remove(&plan_id);
+                etat.liens.oublier(&liens::Lie::Plan(plan_id));
                 Ok(())
             },
         )

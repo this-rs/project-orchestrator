@@ -9,6 +9,7 @@ use crate::neo4j::traits::*;
 
 use crate::events::trigger::EventTrigger;
 use crate::lifecycle::{LifecycleHook, LifecycleScope, UpdateLifecycleHookRequest};
+use crate::neo4j::client::{snake_to_pascal_case, status_variants};
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::models::*;
 #[allow(unused_imports)]
@@ -968,6 +969,162 @@ impl MockGraphStore {
 }
 
 // ============================================================================
+// Helpers: how the Neo4j queries filter and order plans and tasks
+// ============================================================================
+
+/// `ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC`.
+fn by_priority_then_age(
+    t: &TaskNode,
+) -> (std::cmp::Reverse<i32>, chrono::DateTime<Utc>, uuid::Uuid) {
+    (
+        std::cmp::Reverse(t.priority.unwrap_or(0)),
+        t.created_at,
+        t.id,
+    )
+}
+
+/// One key of an `ORDER BY`: descending unless the direction says exactly `asc`.
+fn directed(key: std::cmp::Ordering, sort_order: &str) -> std::cmp::Ordering {
+    if sort_order == "asc" {
+        key
+    } else {
+        key.reverse()
+    }
+}
+
+/// The filters of the lists of plans and of tasks (`WhereBuilder`): a status in either
+/// spelling, an empty list of them filtering nothing; both bounds of the priority included.
+struct ListFilter {
+    statuses: Option<Vec<String>>,
+    priority: (Option<i32>, Option<i32>),
+}
+
+impl ListFilter {
+    fn new(statuses: Option<Vec<String>>, min: Option<i32>, max: Option<i32>) -> Self {
+        let stored = |s: Vec<String>| s.iter().map(|x| snake_to_pascal_case(x)).collect();
+        Self {
+            statuses: statuses.filter(|s| !s.is_empty()).map(stored),
+            priority: (min, max),
+        }
+    }
+
+    fn keeps(&self, status: &impl std::fmt::Debug, priority: i32) -> bool {
+        let status = format!("{status:?}");
+        self.statuses.as_ref().is_none_or(|s| s.contains(&status))
+            && self.priority.0.is_none_or(|min| priority >= min)
+            && self.priority.1.is_none_or(|max| priority <= max)
+    }
+}
+
+// ============================================================================
+// Helpers: the tasks of a milestone (project or workspace)
+// ============================================================================
+
+/// `(total, completed, in_progress, pending)`: every task counts in the total, whatever its
+/// status.
+fn progress_of(tasks: &[TaskNode]) -> (u32, u32, u32, u32) {
+    let of = |status: TaskStatus| tasks.iter().filter(|t| t.status == status).count() as u32;
+    (
+        tasks.len() as u32,
+        of(TaskStatus::Completed),
+        of(TaskStatus::InProgress),
+        of(TaskStatus::Pending),
+    )
+}
+
+impl MockGraphStore {
+    /// The tasks of a milestone, as the Neo4j store collects them: those it INCLUDES and those
+    /// of the plans that TARGET it, each one once, by priority then age.
+    async fn tasks_of_milestone(
+        &self,
+        included: &RwLock<HashMap<Uuid, Vec<Uuid>>>,
+        targeting: &RwLock<HashMap<Uuid, Vec<Uuid>>>,
+        milestone_id: Uuid,
+    ) -> Vec<TaskNode> {
+        let mut ids: Vec<Uuid> = included
+            .read()
+            .await
+            .get(&milestone_id)
+            .cloned()
+            .unwrap_or_default();
+        let plans = targeting.read().await;
+        let plan_tasks = self.plan_tasks.read().await;
+        for plan in plans.get(&milestone_id).into_iter().flatten() {
+            ids.extend(plan_tasks.get(plan).into_iter().flatten());
+        }
+        ids.sort();
+        ids.dedup();
+        let tasks = self.tasks.read().await;
+        let mut out: Vec<TaskNode> = ids.iter().filter_map(|id| tasks.get(id).cloned()).collect();
+        out.sort_by_key(by_priority_then_age);
+        out
+    }
+
+    /// Each task with the plan that owns it.
+    async fn with_their_plans(&self, tasks: Vec<TaskNode>) -> Vec<TaskWithPlan> {
+        let plan_tasks = self.plan_tasks.read().await;
+        let plans = self.plans.read().await;
+        let owner = |task: Uuid| {
+            plan_tasks
+                .iter()
+                .find(|(_, tasks)| tasks.contains(&task))
+                .and_then(|(id, _)| plans.get(id))
+        };
+        tasks
+            .into_iter()
+            .map(|task| {
+                let plan = owner(task.id);
+                TaskWithPlan {
+                    plan_id: plan.map(|p| p.id).unwrap_or_default(),
+                    plan_title: plan.map(|p| p.title.clone()).unwrap_or_default(),
+                    plan_status: plan.and_then(|p| {
+                        let status = serde_json::to_value(&p.status).ok()?;
+                        status.as_str().map(str::to_string)
+                    }),
+                    task,
+                }
+            })
+            .collect()
+    }
+
+    /// The milestones of one workspace, or of every workspace, in no order; `status` in either
+    /// spelling.
+    async fn milestones_of_workspaces(
+        &self,
+        workspace_id: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Vec<WorkspaceMilestoneNode> {
+        let accepted = status.map(status_variants);
+        let workspaces = self.workspaces.read().await;
+        let milestones = self.workspace_milestones.read().await;
+        let of = |m: &&WorkspaceMilestoneNode| {
+            workspaces.contains_key(&m.workspace_id)
+                && workspace_id.is_none_or(|id| m.workspace_id == id)
+                && accepted
+                    .as_ref()
+                    .is_none_or(|a| a.contains(&m.status.to_string()))
+        };
+        milestones.values().filter(of).cloned().collect()
+    }
+
+    /// The steps of these tasks, in their order; a task without any is not a key.
+    async fn steps_by_task(&self, tasks: &[TaskNode]) -> HashMap<Uuid, Vec<StepNode>> {
+        let steps = self.steps.read().await;
+        let task_steps = self.task_steps.read().await;
+        let mut map = HashMap::new();
+        for task in tasks {
+            let ids = task_steps.get(&task.id).into_iter().flatten();
+            let mut of_task: Vec<StepNode> = ids.filter_map(|id| steps.get(id).cloned()).collect();
+            of_task.sort_by_key(|s| s.order);
+            if !of_task.is_empty() {
+                map.insert(task.id, of_task);
+            }
+        }
+        map
+    }
+}
+
+// ============================================================================
 // Helper: paginate a Vec
 // ============================================================================
 fn paginate<T: Clone>(items: &[T], limit: usize, offset: usize) -> Vec<T> {
@@ -1005,6 +1162,18 @@ impl MockGraphStore {
         } else {
             None
         }
+    }
+
+    /// The plans of the projects in scope ([`Self::scope_projects`]); `None` means "no scope".
+    async fn plans_in_scope(
+        &self,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+    ) -> Option<std::collections::HashSet<Uuid>> {
+        let projects = self.scope_projects(project_id, workspace_slug).await?;
+        let of = self.project_plans.read().await;
+        let plans = projects.iter().filter_map(|p| of.get(p));
+        Some(plans.flatten().copied().collect())
     }
 }
 
@@ -7100,31 +7269,18 @@ impl WorkspaceStore for MockGraphStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<(WorkspaceMilestoneNode, String, String, String)>> {
-        let milestones = self.workspace_milestones.read().await;
+        let mut found = self.milestones_of_workspaces(workspace_id, status).await;
+        // ORDER BY wm.target_date, wm.title, wm.id: an absent date is stored as "".
+        found.sort_by_cached_key(|m| {
+            let date = m.target_date.map(|d| d.to_rfc3339()).unwrap_or_default();
+            (date, m.title.clone(), m.id)
+        });
         let workspaces = self.workspaces.read().await;
-        let mut results: Vec<(WorkspaceMilestoneNode, String, String, String)> = Vec::new();
-        for m in milestones.values() {
-            if let Some(ws_id) = workspace_id {
-                if m.workspace_id != ws_id {
-                    continue;
-                }
-            }
-            if let Some(s) = status {
-                let ms = serde_json::to_string(&m.status)
-                    .unwrap_or_default()
-                    .trim_matches('"')
-                    .to_string();
-                if ms != s {
-                    continue;
-                }
-            }
-            let ws = workspaces.get(&m.workspace_id);
-            let ws_id_str = m.workspace_id.to_string();
-            let ws_name = ws.map(|w| w.name.clone()).unwrap_or_default();
-            let ws_slug = ws.map(|w| w.slug.clone()).unwrap_or_default();
-            results.push((m.clone(), ws_id_str, ws_name, ws_slug));
-        }
-        Ok(paginate(&results, limit, offset))
+        let named = found.into_iter().filter_map(|m| {
+            let w = workspaces.get(&m.workspace_id)?;
+            Some((m, w.id.to_string(), w.name.clone(), w.slug.clone()))
+        });
+        Ok(named.skip(offset).take(limit).collect())
     }
 
     async fn count_all_workspace_milestones(
@@ -7132,28 +7288,8 @@ impl WorkspaceStore for MockGraphStore {
         workspace_id: Option<Uuid>,
         status: Option<&str>,
     ) -> Result<usize> {
-        let milestones = self.workspace_milestones.read().await;
-        let count = milestones
-            .values()
-            .filter(|m| {
-                if let Some(ws_id) = workspace_id {
-                    if m.workspace_id != ws_id {
-                        return false;
-                    }
-                }
-                if let Some(s) = status {
-                    let ms = serde_json::to_string(&m.status)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string();
-                    if ms != s {
-                        return false;
-                    }
-                }
-                true
-            })
-            .count();
-        Ok(count)
+        let found = self.milestones_of_workspaces(workspace_id, status).await;
+        Ok(found.len())
     }
 
     async fn update_workspace_milestone(
@@ -7195,6 +7331,7 @@ impl WorkspaceStore for MockGraphStore {
             }
         }
         self.ws_milestone_tasks.write().await.remove(&id);
+        self.ws_milestone_plans.write().await.remove(&id);
         Ok(())
     }
 
@@ -7203,12 +7340,11 @@ impl WorkspaceStore for MockGraphStore {
         milestone_id: Uuid,
         task_id: Uuid,
     ) -> Result<()> {
-        self.ws_milestone_tasks
-            .write()
-            .await
-            .entry(milestone_id)
-            .or_default()
-            .push(task_id);
+        let mut map = self.ws_milestone_tasks.write().await;
+        let tasks = map.entry(milestone_id).or_default();
+        if !tasks.contains(&task_id) {
+            tasks.push(task_id);
+        }
         Ok(())
     }
 
@@ -7251,104 +7387,40 @@ impl WorkspaceStore for MockGraphStore {
         &self,
         milestone_id: Uuid,
     ) -> Result<(u32, u32, u32, u32)> {
-        let task_ids = self
-            .ws_milestone_tasks
-            .read()
-            .await
-            .get(&milestone_id)
-            .cloned()
-            .unwrap_or_default();
-        let tasks = self.tasks.read().await;
-        let mut total = 0u32;
-        let mut completed = 0u32;
-        let mut in_progress = 0u32;
-        let mut pending = 0u32;
-        for tid in &task_ids {
-            if let Some(t) = tasks.get(tid) {
-                total += 1;
-                match t.status {
-                    TaskStatus::Completed => completed += 1,
-                    TaskStatus::InProgress => in_progress += 1,
-                    TaskStatus::Pending => pending += 1,
-                    _ => {}
-                }
-            }
-        }
-        Ok((total, completed, in_progress, pending))
+        Ok(progress_of(
+            &self
+                .tasks_of_milestone(
+                    &self.ws_milestone_tasks,
+                    &self.ws_milestone_plans,
+                    milestone_id,
+                )
+                .await,
+        ))
     }
 
     async fn get_workspace_milestone_tasks(&self, milestone_id: Uuid) -> Result<Vec<TaskWithPlan>> {
-        let task_ids = self
-            .ws_milestone_tasks
-            .read()
-            .await
-            .get(&milestone_id)
-            .cloned()
-            .unwrap_or_default();
-        let tasks = self.tasks.read().await;
-        let plan_tasks = self.plan_tasks.read().await;
-        let plans = self.plans.read().await;
-
-        Ok(task_ids
-            .iter()
-            .filter_map(|id| {
-                let task = tasks.get(id)?.clone();
-                // Find which plan owns this task
-                let (plan_id, plan_title) = plan_tasks
-                    .iter()
-                    .find_map(|(pid, tids)| {
-                        if tids.contains(id) {
-                            let title = plans.get(pid).map(|p| p.title.clone()).unwrap_or_default();
-                            Some((*pid, title))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-                let plan_status = plans.get(&plan_id).map(|p| {
-                    serde_json::to_value(&p.status)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_string()
-                });
-                Some(TaskWithPlan {
-                    task,
-                    plan_id,
-                    plan_title,
-                    plan_status,
-                })
-            })
-            .collect())
+        let tasks = self
+            .tasks_of_milestone(
+                &self.ws_milestone_tasks,
+                &self.ws_milestone_plans,
+                milestone_id,
+            )
+            .await;
+        Ok(self.with_their_plans(tasks).await)
     }
 
     async fn get_workspace_milestone_steps(
         &self,
         milestone_id: Uuid,
     ) -> Result<std::collections::HashMap<Uuid, Vec<StepNode>>> {
-        let task_ids = self
-            .ws_milestone_tasks
-            .read()
-            .await
-            .get(&milestone_id)
-            .cloned()
-            .unwrap_or_default();
-        let steps = self.steps.read().await;
-        let task_steps = self.task_steps.read().await;
-
-        let mut map: std::collections::HashMap<Uuid, Vec<StepNode>> =
-            std::collections::HashMap::new();
-        for tid in &task_ids {
-            if let Some(step_ids) = task_steps.get(tid) {
-                let mut task_step_list: Vec<StepNode> = step_ids
-                    .iter()
-                    .filter_map(|sid| steps.get(sid).cloned())
-                    .collect();
-                task_step_list.sort_by_key(|s| s.order);
-                map.insert(*tid, task_step_list);
-            }
-        }
-        Ok(map)
+        let tasks = self
+            .tasks_of_milestone(
+                &self.ws_milestone_tasks,
+                &self.ws_milestone_plans,
+                milestone_id,
+            )
+            .await;
+        Ok(self.steps_by_task(&tasks).await)
     }
 
     // ========================================================================
@@ -11674,22 +11746,31 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn add_task_to_release(&self, release_id: Uuid, task_id: Uuid) -> Result<()> {
-        self.release_tasks
-            .write()
-            .await
-            .entry(release_id)
-            .or_default()
-            .push(task_id);
+        // As the two `MATCH` of Neo4j: an unknown end links nothing.
+        if !self.releases.read().await.contains_key(&release_id)
+            || !self.tasks.read().await.contains_key(&task_id)
+        {
+            return Ok(());
+        }
+        let mut links = self.release_tasks.write().await;
+        let ids = links.entry(release_id).or_default();
+        if !ids.contains(&task_id) {
+            ids.push(task_id);
+        }
         Ok(())
     }
 
     async fn add_commit_to_release(&self, release_id: Uuid, commit_hash: &str) -> Result<()> {
-        self.release_commits
-            .write()
-            .await
-            .entry(release_id)
-            .or_default()
-            .push(commit_hash.to_string());
+        if !self.releases.read().await.contains_key(&release_id)
+            || !self.commits.read().await.contains_key(commit_hash)
+        {
+            return Ok(());
+        }
+        let mut links = self.release_commits.write().await;
+        let hashes = links.entry(release_id).or_default();
+        if !hashes.iter().any(|h| h == commit_hash) {
+            hashes.push(commit_hash.to_string());
+        }
         Ok(())
     }
 
@@ -11711,18 +11792,7 @@ impl ReleaseStore for MockGraphStore {
             Some(r) => r,
             None => return Ok(None),
         };
-        let task_ids = self
-            .release_tasks
-            .read()
-            .await
-            .get(&release_id)
-            .cloned()
-            .unwrap_or_default();
-        let tasks_map = self.tasks.read().await;
-        let tasks: Vec<TaskNode> = task_ids
-            .iter()
-            .filter_map(|id| tasks_map.get(id).cloned())
-            .collect();
+        let tasks = self.get_release_tasks(release_id).await?;
         let commit_hashes = self
             .release_commits
             .read()
@@ -11996,12 +12066,11 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn add_task_to_milestone(&self, milestone_id: Uuid, task_id: Uuid) -> Result<()> {
-        self.milestone_tasks
-            .write()
-            .await
-            .entry(milestone_id)
-            .or_default()
-            .push(task_id);
+        let mut map = self.milestone_tasks.write().await;
+        let tasks = map.entry(milestone_id).or_default();
+        if !tasks.contains(&task_id) {
+            tasks.push(task_id);
+        }
         Ok(())
     }
 
@@ -12034,98 +12103,23 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn get_milestone_progress(&self, milestone_id: Uuid) -> Result<(u32, u32, u32, u32)> {
-        let tasks = self.get_milestone_tasks(milestone_id).await?;
-        let total = tasks.len() as u32;
-        let completed = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Completed)
-            .count() as u32;
-        let in_progress = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::InProgress)
-            .count() as u32;
-        let pending = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Pending)
-            .count() as u32;
-        Ok((total, completed, in_progress, pending))
+        Ok(progress_of(&self.get_milestone_tasks(milestone_id).await?))
     }
 
     async fn get_milestone_tasks_with_plans(
         &self,
         milestone_id: Uuid,
     ) -> Result<Vec<TaskWithPlan>> {
-        let task_ids = self
-            .milestone_tasks
-            .read()
-            .await
-            .get(&milestone_id)
-            .cloned()
-            .unwrap_or_default();
-        let tasks = self.tasks.read().await;
-        let plan_tasks = self.plan_tasks.read().await;
-        let plans = self.plans.read().await;
-
-        Ok(task_ids
-            .iter()
-            .filter_map(|id| {
-                let task = tasks.get(id)?.clone();
-                // Find which plan owns this task
-                let (plan_id, plan_title) = plan_tasks
-                    .iter()
-                    .find_map(|(pid, tids)| {
-                        if tids.contains(id) {
-                            let title = plans.get(pid).map(|p| p.title.clone()).unwrap_or_default();
-                            Some((*pid, title))
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-                let plan_status = plans.get(&plan_id).map(|p| {
-                    serde_json::to_value(&p.status)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_string()
-                });
-                Some(TaskWithPlan {
-                    task,
-                    plan_id,
-                    plan_title,
-                    plan_status,
-                })
-            })
-            .collect())
+        let tasks = self.get_milestone_tasks(milestone_id).await?;
+        Ok(self.with_their_plans(tasks).await)
     }
 
     async fn get_milestone_steps_batch(
         &self,
         milestone_id: Uuid,
     ) -> Result<std::collections::HashMap<Uuid, Vec<StepNode>>> {
-        let task_ids = self
-            .milestone_tasks
-            .read()
-            .await
-            .get(&milestone_id)
-            .cloned()
-            .unwrap_or_default();
-        let steps = self.steps.read().await;
-        let task_steps = self.task_steps.read().await;
-
-        let mut map: std::collections::HashMap<Uuid, Vec<StepNode>> =
-            std::collections::HashMap::new();
-        for tid in &task_ids {
-            if let Some(step_ids) = task_steps.get(tid) {
-                let mut task_step_list: Vec<StepNode> = step_ids
-                    .iter()
-                    .filter_map(|sid| steps.get(sid).cloned())
-                    .collect();
-                task_step_list.sort_by_key(|s| s.order);
-                map.insert(*tid, task_step_list);
-            }
-        }
-        Ok(map)
+        let tasks = self.get_milestone_tasks(milestone_id).await?;
+        Ok(self.steps_by_task(&tasks).await)
     }
 
     async fn delete_milestone(&self, milestone_id: Uuid) -> Result<()> {
@@ -12135,21 +12129,23 @@ impl ReleaseStore for MockGraphStore {
             }
         }
         self.milestone_tasks.write().await.remove(&milestone_id);
+        self.milestone_plans.write().await.remove(&milestone_id);
         Ok(())
     }
 
     async fn get_milestone_tasks(&self, milestone_id: Uuid) -> Result<Vec<TaskNode>> {
-        let mt = self.milestone_tasks.read().await;
-        let tasks = self.tasks.read().await;
-        let ids = mt.get(&milestone_id).cloned().unwrap_or_default();
-        Ok(ids.iter().filter_map(|id| tasks.get(id).cloned()).collect())
+        Ok(self
+            .tasks_of_milestone(&self.milestone_tasks, &self.milestone_plans, milestone_id)
+            .await)
     }
 
     async fn get_release_tasks(&self, release_id: Uuid) -> Result<Vec<TaskNode>> {
-        let rt = self.release_tasks.read().await;
+        let links = self.release_tasks.read().await;
         let tasks = self.tasks.read().await;
-        let ids = rt.get(&release_id).cloned().unwrap_or_default();
-        Ok(ids.iter().filter_map(|id| tasks.get(id).cloned()).collect())
+        let ids = links.get(&release_id).into_iter().flatten();
+        let mut found: Vec<TaskNode> = ids.filter_map(|id| tasks.get(id).cloned()).collect();
+        found.sort_by_key(by_priority_then_age);
+        Ok(found)
     }
 
     // ========================================================================
@@ -12157,69 +12153,30 @@ impl ReleaseStore for MockGraphStore {
     // ========================================================================
 
     async fn get_project_progress(&self, project_id: Uuid) -> Result<(u32, u32, u32, u32)> {
-        let tasks = self.get_project_tasks(project_id).await?;
-        let total = tasks.len() as u32;
-        let completed = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Completed)
-            .count() as u32;
-        let in_progress = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::InProgress)
-            .count() as u32;
-        let pending = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Pending)
-            .count() as u32;
-        Ok((total, completed, in_progress, pending))
+        Ok(progress_of(&self.get_project_tasks(project_id).await?))
     }
 
     async fn get_project_task_dependencies(&self, project_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
-        let plan_ids = self
-            .project_plans
-            .read()
-            .await
-            .get(&project_id)
-            .cloned()
-            .unwrap_or_default();
-        let pt = self.plan_tasks.read().await;
+        let tasks = self.get_project_tasks(project_id).await?;
+        let inside: std::collections::BTreeSet<Uuid> = tasks.iter().map(|t| t.id).collect();
         let deps = self.task_dependencies.read().await;
-
-        let mut result = Vec::new();
-        for plan_id in &plan_ids {
-            let task_ids = pt.get(plan_id).cloned().unwrap_or_default();
-            for tid in &task_ids {
-                if let Some(dep_ids) = deps.get(tid) {
-                    for did in dep_ids {
-                        result.push((*tid, *did));
-                    }
-                }
-            }
+        let mut edges = std::collections::BTreeSet::new();
+        for task in &inside {
+            let on = deps.get(task).into_iter().flatten();
+            edges.extend(on.filter(|d| inside.contains(d)).map(|d| (*task, *d)));
         }
-        Ok(result)
+        Ok(edges.into_iter().collect())
     }
 
     async fn get_project_tasks(&self, project_id: Uuid) -> Result<Vec<TaskNode>> {
-        let plan_ids = self
-            .project_plans
-            .read()
-            .await
-            .get(&project_id)
-            .cloned()
-            .unwrap_or_default();
-        let pt = self.plan_tasks.read().await;
+        let plans = self.project_plans.read().await;
+        let plan_tasks = self.plan_tasks.read().await;
         let tasks = self.tasks.read().await;
-
-        let mut result = Vec::new();
-        for plan_id in &plan_ids {
-            let task_ids = pt.get(plan_id).cloned().unwrap_or_default();
-            for tid in &task_ids {
-                if let Some(t) = tasks.get(tid) {
-                    result.push(t.clone());
-                }
-            }
-        }
-        Ok(result)
+        let of_plans = plans.get(&project_id).into_iter().flatten();
+        let ids = of_plans.filter_map(|p| plan_tasks.get(p)).flatten();
+        let mut found: Vec<TaskNode> = ids.filter_map(|id| tasks.get(id).cloned()).collect();
+        found.sort_by_key(by_priority_then_age);
+        Ok(found)
     }
 
     // ========================================================================
@@ -12230,62 +12187,44 @@ impl ReleaseStore for MockGraphStore {
     async fn list_plans_filtered(
         &self,
         project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
+        workspace_slug: Option<&str>,
         statuses: Option<Vec<String>>,
         priority_min: Option<i32>,
         priority_max: Option<i32>,
         search: Option<&str>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<PlanNode>, usize)> {
         self.log_read("list_plans_filtered")?;
+        let in_scope = self.plans_in_scope(project_id, workspace_slug).await;
+        let filter = ListFilter::new(statuses, priority_min, priority_max);
+        let needle = search
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_lowercase);
         let plans = self.plans.read().await;
-        let pp = self.project_plans.read().await;
-
-        let plan_ids_for_project: Option<Vec<Uuid>> =
-            project_id.map(|pid| pp.get(&pid).cloned().unwrap_or_default());
-
-        let filtered: Vec<PlanNode> = plans
+        let mut filtered: Vec<PlanNode> = plans
             .values()
             .filter(|p| {
-                if let Some(ref ids) = plan_ids_for_project {
-                    if !ids.contains(&p.id) {
-                        return false;
-                    }
-                }
-                if let Some(ref sts) = statuses {
-                    let ps = serde_json::to_string(&p.status)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string();
-                    if !sts.contains(&ps) {
-                        return false;
-                    }
-                }
-                if let Some(min) = priority_min {
-                    if p.priority < min {
-                        return false;
-                    }
-                }
-                if let Some(max) = priority_max {
-                    if p.priority > max {
-                        return false;
-                    }
-                }
-                if let Some(q) = search {
-                    let q = q.to_lowercase();
-                    if !p.title.to_lowercase().contains(&q)
-                        && !p.description.to_lowercase().contains(&q)
-                    {
-                        return false;
-                    }
-                }
-                true
+                in_scope.as_ref().is_none_or(|ids| ids.contains(&p.id))
+                    && filter.keeps(&p.status, p.priority)
+                    && needle.as_ref().is_none_or(|n| {
+                        p.title.to_lowercase().contains(n)
+                            || p.description.to_lowercase().contains(n)
+                    })
             })
             .cloned()
             .collect();
+        filtered.sort_by(|a, b| {
+            let key = match sort_by {
+                Some("priority") => a.priority.cmp(&b.priority),
+                Some("title") => a.title.cmp(&b.title),
+                Some("status") => format!("{:?}", a.status).cmp(&format!("{:?}", b.status)),
+                _ => a.created_at.cmp(&b.created_at),
+            };
+            directed(key, sort_order).then_with(|| a.id.cmp(&b.id))
+        });
 
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
@@ -12296,7 +12235,7 @@ impl ReleaseStore for MockGraphStore {
         &self,
         plan_id: Option<Uuid>,
         project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
+        workspace_slug: Option<&str>,
         statuses: Option<Vec<String>>,
         priority_min: Option<i32>,
         priority_max: Option<i32>,
@@ -12304,14 +12243,20 @@ impl ReleaseStore for MockGraphStore {
         assigned_to: Option<&str>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<TaskWithPlan>, usize)> {
         self.log_read("list_all_tasks_filtered")?;
+        // The narrowest scope given is the one that counts: the plan, else the project, else
+        // the workspace.
+        let in_scope = match plan_id {
+            Some(id) => Some([id].into_iter().collect()),
+            None => self.plans_in_scope(project_id, workspace_slug).await,
+        };
+        let filter = ListFilter::new(statuses, priority_min, priority_max);
         let pt = self.plan_tasks.read().await;
         let tasks = self.tasks.read().await;
         let plans = self.plans.read().await;
-        let pp = self.project_plans.read().await;
 
         // Build task_id -> plan_id mapping
         let mut task_plan_map: HashMap<Uuid, Uuid> = HashMap::new();
@@ -12321,47 +12266,19 @@ impl ReleaseStore for MockGraphStore {
             }
         }
 
-        let filtered: Vec<TaskWithPlan> = tasks
+        let mut filtered: Vec<TaskWithPlan> = tasks
             .values()
             .filter(|t| {
-                if let Some(pid) = plan_id {
-                    if task_plan_map.get(&t.id) != Some(&pid) {
+                if let Some(ref ids) = in_scope {
+                    if !task_plan_map.get(&t.id).is_some_and(|p| ids.contains(p)) {
                         return false;
                     }
                 }
-                if let Some(pid) = project_id {
-                    // Filter tasks whose plan belongs to this project
-                    if let Some(plan_id) = task_plan_map.get(&t.id) {
-                        if !pp.get(&pid).is_some_and(|plans| plans.contains(plan_id)) {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
+                if !filter.keeps(&t.status, t.priority.unwrap_or(0)) {
+                    return false;
                 }
-                if let Some(ref sts) = statuses {
-                    let ts = serde_json::to_string(&t.status)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string();
-                    if !sts.contains(&ts) {
-                        return false;
-                    }
-                }
-                if let Some(min) = priority_min {
-                    if t.priority.unwrap_or(0) < min {
-                        return false;
-                    }
-                }
-                if let Some(max) = priority_max {
-                    if t.priority.unwrap_or(0) > max {
-                        return false;
-                    }
-                }
-                if let Some(ref tag_filter) = tags {
-                    if !tag_filter.iter().any(|tg| t.tags.contains(tg)) {
-                        return false;
-                    }
+                if !tags.iter().flatten().all(|tag| t.tags.contains(tag)) {
+                    return false;
                 }
                 if let Some(agent) = assigned_to {
                     if t.assigned_to.as_deref() != Some(agent) {
@@ -12386,6 +12303,30 @@ impl ReleaseStore for MockGraphStore {
                 })
             })
             .collect();
+        filtered.sort_by(|a, b| {
+            let (a, b) = (&a.task, &b.task);
+            let priority = |t: &TaskNode| t.priority.unwrap_or(0);
+            let title = |t: &TaskNode| t.title.clone().unwrap_or_default();
+            let status = |t: &TaskNode| format!("{:?}", t.status);
+            let key = match sort_by {
+                None => return by_priority_then_age(a).cmp(&by_priority_then_age(b)),
+                Some("priority") => directed(priority(a).cmp(&priority(b)), sort_order),
+                Some("title") => directed(title(a).cmp(&title(b)), sort_order),
+                Some("status") => directed(status(a).cmp(&status(b)), sort_order),
+                Some("created_at") => directed(a.created_at.cmp(&b.created_at), sort_order),
+                // Neo4j's null sorts after every value.
+                Some("updated_at") => directed(
+                    (a.updated_at.is_none(), a.updated_at)
+                        .cmp(&(b.updated_at.is_none(), b.updated_at)),
+                    sort_order,
+                ),
+                // `COALESCE(t.priority, 0) DESC, t.created_at <direction>`.
+                Some(_) => priority(b)
+                    .cmp(&priority(a))
+                    .then_with(|| directed(a.created_at.cmp(&b.created_at), sort_order)),
+            };
+            key.then_with(|| a.id.cmp(&b.id))
+        });
 
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))

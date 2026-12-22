@@ -954,7 +954,7 @@ mod tests {
     /// Red without the fix: the route returned 200 with `file_count == 0`.
     #[cfg(feature = "obrain-backend")]
     #[tokio::test]
-    async fn a_project_count_that_cannot_be_read_is_an_error_not_a_zero() {
+    async fn a_project_count_that_obrain_refuses_is_an_error_not_a_zero() {
         let graph = Arc::new(crate::obrain::ObrainGraphStore::open_temporary().unwrap());
         let mut app = crate::test_helpers::mock_app_state();
         app.neo4j = graph.clone();

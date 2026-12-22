@@ -115,6 +115,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::liens::{self, Lie};
 use super::{plan, step, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::plan::{compute_waves_from_graph, WaveComputationResult};
@@ -173,7 +174,7 @@ pub(super) fn refus<T>(methode: &'static str) -> Result<T> {
 // ============================================================================
 
 /// The Neo4j spelling of a task status: `format!("{:?}")`.
-fn nom_statut(s: &TaskStatus) -> &'static str {
+pub(super) fn nom_statut(s: &TaskStatus) -> &'static str {
     match s {
         TaskStatus::Pending => "Pending",
         TaskStatus::InProgress => "InProgress",
@@ -335,7 +336,7 @@ fn decoder_tache(db: &ObrainDB, noeud: NodeId) -> Result<TaskNode> {
 }
 
 /// `ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC`.
-fn ordre_du_plan(a: &TaskNode, b: &TaskNode) -> Ordering {
+pub(super) fn ordre_du_plan(a: &TaskNode, b: &TaskNode) -> Ordering {
     b.priority
         .unwrap_or(0)
         .cmp(&a.priority.unwrap_or(0))
@@ -578,13 +579,23 @@ impl IndexTaches {
         Ok((page, total))
     }
 
+    /// The ids of a plan's tasks (unsorted); `Err` when the base holds a part of the plan
+    /// that this index could not read.
+    pub(super) fn ids_du_plan(&self, plan: Uuid) -> Result<impl Iterator<Item = Uuid> + '_> {
+        self.plan_complet(plan)?;
+        Ok(self.par_plan.get(&plan).into_iter().flatten().copied())
+    }
+
+    /// The ids of the tasks `id` depends on (unsorted).
+    pub(super) fn ids_des_dependances(&self, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+        let deps = self.deps.get(&id).into_iter();
+        deps.flat_map(|m| m.keys()).copied()
+    }
+
     /// The tasks `id` depends on (unsorted).
     fn dependances(&self, id: Uuid) -> Vec<&TaskNode> {
-        self.deps
-            .get(&id)
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .filter_map(|d| self.taches.get(d).map(|e| &e.tache))
+        self.ids_des_dependances(id)
+            .filter_map(|d| self.taches.get(&d).map(|e| &e.tache))
             .collect()
     }
 
@@ -942,6 +953,10 @@ impl IndexTaches {
                         }
                     }
                     A_INCLUT if etiquette(source) == LABEL_JOUR => {}
+                    // Read by `liens.rs`, from the release's or the milestone's side.
+                    liens::INCLUT_TACHE
+                        if liens::ETIQUETTES_DES_PORTEURS.contains(&etiquette(source).as_str()) => {
+                    }
                     _ => etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source))),
                 }
             }
@@ -1472,7 +1487,9 @@ impl ObrainGraphStore {
                     detacher(w, noeud)
                 })?;
                 w.rendre_durable()?;
-                w.index_mut()?.taches.retirer_tache(task_id);
+                let mut etat = w.index_mut()?;
+                etat.taches.retirer_tache(task_id);
+                etat.liens.oublier(&Lie::Tache(task_id));
                 // Neo4j's `delete_task` also deletes the decisions behind
                 // `INFORMED_BY` and reports their ids. This portage refuses that
                 // case above (non-empty `hors`) instead of deleting them, so a

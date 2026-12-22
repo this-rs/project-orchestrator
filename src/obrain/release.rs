@@ -1,11 +1,9 @@
-//! `ReleaseStore` on obrain — the second ported domain (vague V2).
+//! `ReleaseStore` on obrain — the second ported domain (vague V2), whole.
 //!
-//! What is ported: the releases, the environments, their deployments and the
-//! milestones, with the lists that read them. What is refused by name
-//! ([`REFUSEES`]): every method that reads or links a `Task`, a `Plan`, a
-//! `Commit` or a `Step`, which belong to domains not ported yet. A port that
-//! answered those with an empty list or a silent `Ok` would be a false success,
-//! so they answer `NonPorte` instead.
+//! Here: the releases, the environments, their deployments and the milestones,
+//! with the lists that read them. In `liens.rs`, which the methods below call:
+//! what a release or a milestone links (tasks, plans, commits), what is read
+//! through those links, and the lists and progress over the plans of a project.
 //!
 //! The values, the order and the errors are those of the Neo4j adapter
 //! (`src/neo4j/release.rs`, `environment.rs`, `milestone.rs`, `project.rs`), which
@@ -17,10 +15,9 @@
 //!   unaddressable (quarantined at open) instead of being replaced by "now";
 //! - a second release, environment or milestone with an existing id is refused
 //!   (Neo4j would keep two nodes with the same id);
-//! - the Commit link of a deployment (`DEPLOYS`) is NOT written: commits are not
-//!   ported, so there is no node to link to. This is a limit, not a refusal: the
-//!   deployment itself is complete, and only a query starting from a commit would
-//!   see the missing edge.
+//! - the Commit link of a deployment (`DEPLOYS`) is NOT written. This is a limit,
+//!   not a refusal: the deployment itself is complete, and only a query starting
+//!   from a commit would see the missing edge.
 //! - a release or a milestone without a `status` is quarantined at open (Neo4j's
 //!   read fails on it too). An UNKNOWN stored status decodes as `planned` /
 //!   `open`, as on Neo4j, but the status filters compare the DECODED status where
@@ -77,9 +74,10 @@ use obrain_engine::ObrainDB;
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::liens::{self, Filtre, Lie, Page, Portee, Porteur};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::ReleaseStore;
@@ -94,29 +92,9 @@ const BROUILLON: &str = "_brouillon";
 /// deleted, gone with the environment. Opening finishes what carries it.
 const SUPPRESSION: &str = "_suppression";
 
-/// The methods this domain refuses by name. They are written (so the build sees
-/// them as implemented) but they answer [`NonPorte`]; see `mod.rs`
-/// (`methodes_qui_servent`).
-pub const REFUSEES: &[&str] = &[
-    "ReleaseStore::add_task_to_release",
-    "ReleaseStore::add_commit_to_release",
-    "ReleaseStore::remove_commit_from_release",
-    "ReleaseStore::get_release_details",
-    "ReleaseStore::get_release_tasks",
-    "ReleaseStore::add_task_to_milestone",
-    "ReleaseStore::link_plan_to_milestone",
-    "ReleaseStore::unlink_plan_from_milestone",
-    "ReleaseStore::get_milestone_details",
-    "ReleaseStore::get_milestone_progress",
-    "ReleaseStore::get_milestone_tasks_with_plans",
-    "ReleaseStore::get_milestone_steps_batch",
-    "ReleaseStore::get_milestone_tasks",
-    "ReleaseStore::get_project_progress",
-    "ReleaseStore::get_project_task_dependencies",
-    "ReleaseStore::get_project_tasks",
-    "ReleaseStore::list_plans_filtered",
-    "ReleaseStore::list_all_tasks_filtered",
-];
+/// The methods this domain refuses by name: none is left. Kept for the accounting
+/// (`mod.rs`), which reads one list per domain.
+pub const REFUSEES: &[&str] = &[];
 
 /// A property lookup over one node: `None` for an absent or null property.
 type Lecture<'a> = &'a dyn Fn(&str) -> Option<Value>;
@@ -160,6 +138,31 @@ fn projet_brut(db: &ObrainDB, noeud: NodeId) -> Option<Uuid> {
 }
 
 impl IndexReleases {
+    pub(super) fn release(&self, id: Uuid) -> Option<&ReleaseNode> {
+        self.releases.get(&id).map(|e| &e.valeur)
+    }
+
+    pub(super) fn jalon(&self, id: Uuid) -> Option<&MilestoneNode> {
+        self.jalons.get(&id).map(|e| &e.valeur)
+    }
+
+    pub(super) fn noeud_de_release(&self, id: Uuid) -> Option<NodeId> {
+        self.releases.get(&id).map(|e| e.noeud)
+    }
+
+    pub(super) fn noeud_de_jalon(&self, id: Uuid) -> Option<NodeId> {
+        self.jalons.get(&id).map(|e| e.noeud)
+    }
+
+    /// Every node that holds links, for `liens.rs`.
+    pub(super) fn porteurs(&self) -> impl Iterator<Item = (NodeId, Porteur)> + '_ {
+        let releases = self.releases.iter();
+        let jalons = self.jalons.iter();
+        releases
+            .map(|(id, e)| (e.noeud, Porteur::Release(*id)))
+            .chain(jalons.map(|(id, e)| (e.noeud, Porteur::Jalon(*id))))
+    }
+
     /// The milestones of a project with their node, in id order (the read of the PM graph,
     /// `vues.rs`).
     pub(super) fn jalons_du_projet(&self, projet: Uuid) -> Vec<(Uuid, NodeId)> {
@@ -942,9 +945,11 @@ impl ReleaseStore for ObrainGraphStore {
                     };
                     (e.noeud, e.valeur.project_id)
                 };
-                w.supprimer_noeuds(&[noeud], &format!("suppression de la release {release_id}"))?;
+                let porteur = Porteur::Release(release_id);
+                liens::supprimer_porteur(w, porteur, noeud)?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
+                etat.liens.oublier_porteur(porteur);
                 let idx = &mut etat.releases;
                 oublier(
                     &mut idx.releases,
@@ -1000,34 +1005,34 @@ impl ReleaseStore for ObrainGraphStore {
     }
 
     // ------------------------------------------------------------------------
-    // Release / milestone links to tasks, plans and commits: not ported
+    // What a release links (`liens.rs`)
     // ------------------------------------------------------------------------
 
-    async fn add_task_to_release(&self, _release_id: Uuid, _task_id: Uuid) -> Result<()> {
-        Err(NonPorte("ReleaseStore::add_task_to_release").into())
+    async fn add_task_to_release(&self, release_id: Uuid, task_id: Uuid) -> Result<()> {
+        self.lien_poser(Porteur::Release(release_id), Lie::Tache(task_id))
+            .await
     }
 
-    async fn add_commit_to_release(&self, _release_id: Uuid, _commit_hash: &str) -> Result<()> {
-        Err(NonPorte("ReleaseStore::add_commit_to_release").into())
+    async fn add_commit_to_release(&self, release_id: Uuid, commit_hash: &str) -> Result<()> {
+        let commit = Lie::Commit(commit_hash.to_string());
+        self.lien_poser(Porteur::Release(release_id), commit).await
     }
 
-    async fn remove_commit_from_release(
-        &self,
-        _release_id: Uuid,
-        _commit_hash: &str,
-    ) -> Result<()> {
-        Err(NonPorte("ReleaseStore::remove_commit_from_release").into())
+    async fn remove_commit_from_release(&self, release_id: Uuid, commit_hash: &str) -> Result<()> {
+        let commit = Lie::Commit(commit_hash.to_string());
+        self.lien_retirer(Porteur::Release(release_id), commit)
+            .await
     }
 
     async fn get_release_details(
         &self,
-        _release_id: Uuid,
+        release_id: Uuid,
     ) -> Result<Option<(ReleaseNode, Vec<TaskNode>, Vec<CommitNode>)>> {
-        Err(NonPorte("ReleaseStore::get_release_details").into())
+        self.release_details(release_id)
     }
 
-    async fn get_release_tasks(&self, _release_id: Uuid) -> Result<Vec<TaskNode>> {
-        Err(NonPorte("ReleaseStore::get_release_tasks").into())
+    async fn get_release_tasks(&self, release_id: Uuid) -> Result<Vec<TaskNode>> {
+        self.porteur_taches(Porteur::Release(release_id))
     }
 
     // ------------------------------------------------------------------------
@@ -1472,9 +1477,11 @@ impl ReleaseStore for ObrainGraphStore {
                     };
                     (j.noeud, j.valeur.project_id)
                 };
-                w.supprimer_noeuds(&[noeud], &format!("suppression du jalon {milestone_id}"))?;
+                let porteur = Porteur::Jalon(milestone_id);
+                liens::supprimer_porteur(w, porteur, noeud)?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
+                etat.liens.oublier_porteur(porteur);
                 let idx = &mut etat.releases;
                 oublier(
                     &mut idx.jalons,
@@ -1520,98 +1527,112 @@ impl ReleaseStore for ObrainGraphStore {
     }
 
     // ------------------------------------------------------------------------
-    // Milestone links and progress: not ported (they read tasks and plans)
+    // What a milestone links, and what its tasks say (`liens.rs`)
     // ------------------------------------------------------------------------
 
-    async fn add_task_to_milestone(&self, _milestone_id: Uuid, _task_id: Uuid) -> Result<()> {
-        Err(NonPorte("ReleaseStore::add_task_to_milestone").into())
+    async fn add_task_to_milestone(&self, milestone_id: Uuid, task_id: Uuid) -> Result<()> {
+        self.lien_poser(Porteur::Jalon(milestone_id), Lie::Tache(task_id))
+            .await
     }
 
-    async fn link_plan_to_milestone(&self, _plan_id: Uuid, _milestone_id: Uuid) -> Result<()> {
-        Err(NonPorte("ReleaseStore::link_plan_to_milestone").into())
+    async fn link_plan_to_milestone(&self, plan_id: Uuid, milestone_id: Uuid) -> Result<()> {
+        self.lien_poser(Porteur::Jalon(milestone_id), Lie::Plan(plan_id))
+            .await
     }
 
-    async fn unlink_plan_from_milestone(&self, _plan_id: Uuid, _milestone_id: Uuid) -> Result<()> {
-        Err(NonPorte("ReleaseStore::unlink_plan_from_milestone").into())
+    async fn unlink_plan_from_milestone(&self, plan_id: Uuid, milestone_id: Uuid) -> Result<()> {
+        self.lien_retirer(Porteur::Jalon(milestone_id), Lie::Plan(plan_id))
+            .await
     }
 
     async fn get_milestone_details(
         &self,
-        _milestone_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<Option<(MilestoneNode, Vec<TaskNode>)>> {
-        Err(NonPorte("ReleaseStore::get_milestone_details").into())
+        self.jalon_details(milestone_id)
     }
 
-    async fn get_milestone_progress(&self, _milestone_id: Uuid) -> Result<(u32, u32, u32, u32)> {
-        Err(NonPorte("ReleaseStore::get_milestone_progress").into())
+    async fn get_milestone_progress(&self, milestone_id: Uuid) -> Result<(u32, u32, u32, u32)> {
+        self.porteur_progres(Porteur::Jalon(milestone_id))
     }
 
     async fn get_milestone_tasks_with_plans(
         &self,
-        _milestone_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<Vec<TaskWithPlan>> {
-        Err(NonPorte("ReleaseStore::get_milestone_tasks_with_plans").into())
+        self.porteur_taches_et_plans(Porteur::Jalon(milestone_id))
     }
 
     async fn get_milestone_steps_batch(
         &self,
-        _milestone_id: Uuid,
+        milestone_id: Uuid,
     ) -> Result<HashMap<Uuid, Vec<StepNode>>> {
-        Err(NonPorte("ReleaseStore::get_milestone_steps_batch").into())
+        self.porteur_etapes(Porteur::Jalon(milestone_id))
     }
 
-    async fn get_milestone_tasks(&self, _milestone_id: Uuid) -> Result<Vec<TaskNode>> {
-        Err(NonPorte("ReleaseStore::get_milestone_tasks").into())
+    async fn get_milestone_tasks(&self, milestone_id: Uuid) -> Result<Vec<TaskNode>> {
+        self.porteur_taches(Porteur::Jalon(milestone_id))
     }
 
     // ------------------------------------------------------------------------
-    // Project-wide reads over tasks and plans: not ported
+    // Over the plans of a project, or more (`liens.rs`)
     // ------------------------------------------------------------------------
 
-    async fn get_project_progress(&self, _project_id: Uuid) -> Result<(u32, u32, u32, u32)> {
-        Err(NonPorte("ReleaseStore::get_project_progress").into())
+    async fn get_project_progress(&self, project_id: Uuid) -> Result<(u32, u32, u32, u32)> {
+        self.projet_progres(project_id)
     }
 
-    async fn get_project_task_dependencies(&self, _project_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
-        Err(NonPorte("ReleaseStore::get_project_task_dependencies").into())
+    async fn get_project_task_dependencies(&self, project_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
+        self.projet_dependances(project_id)
     }
 
-    async fn get_project_tasks(&self, _project_id: Uuid) -> Result<Vec<TaskNode>> {
-        Err(NonPorte("ReleaseStore::get_project_tasks").into())
+    async fn get_project_tasks(&self, project_id: Uuid) -> Result<Vec<TaskNode>> {
+        self.projet_taches(project_id)
     }
 
     async fn list_plans_filtered(
         &self,
-        _project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
-        _statuses: Option<Vec<String>>,
-        _priority_min: Option<i32>,
-        _priority_max: Option<i32>,
-        _search: Option<&str>,
-        _limit: usize,
-        _offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        statuses: Option<Vec<String>>,
+        priority_min: Option<i32>,
+        priority_max: Option<i32>,
+        search: Option<&str>,
+        limit: usize,
+        offset: usize,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<PlanNode>, usize)> {
-        Err(NonPorte("ReleaseStore::list_plans_filtered").into())
+        self.plans_filtres(
+            &Portee::de(None, project_id, workspace_slug),
+            &Filtre::de(statuses, priority_min, priority_max),
+            search,
+            &Page::de(limit, offset, sort_by, sort_order),
+        )
     }
 
     async fn list_all_tasks_filtered(
         &self,
-        _plan_id: Option<Uuid>,
-        _project_id: Option<Uuid>,
-        _workspace_slug: Option<&str>,
-        _statuses: Option<Vec<String>>,
-        _priority_min: Option<i32>,
-        _priority_max: Option<i32>,
-        _tags: Option<Vec<String>>,
-        _assigned_to: Option<&str>,
-        _limit: usize,
-        _offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        plan_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        statuses: Option<Vec<String>>,
+        priority_min: Option<i32>,
+        priority_max: Option<i32>,
+        tags: Option<Vec<String>>,
+        assigned_to: Option<&str>,
+        limit: usize,
+        offset: usize,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<TaskWithPlan>, usize)> {
-        Err(NonPorte("ReleaseStore::list_all_tasks_filtered").into())
+        self.taches_filtrees(
+            &Portee::de(plan_id, project_id, workspace_slug),
+            &Filtre::de(statuses, priority_min, priority_max),
+            &tags.unwrap_or_default(),
+            assigned_to,
+            &Page::de(limit, offset, sort_by, sort_order),
+        )
     }
 
     // ------------------------------------------------------------------------
