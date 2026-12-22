@@ -70,6 +70,9 @@ pub(super) const INCLUT_TACHE: &str = "INCLUDES_TASK";
 const INCLUT_COMMIT: &str = "INCLUDES_COMMIT";
 pub(super) const VISE: &str = "TARGETS_MILESTONE";
 
+/// A release with its tasks and its commits (`ReleaseStore::get_release_details`).
+pub(super) type DetailsDeRelease = (ReleaseNode, Vec<TaskNode>, Vec<CommitNode>);
+
 /// The labels of what includes tasks.
 pub(super) const ETIQUETTES_DES_PORTEURS: [&str; 3] =
     ["Release", "Milestone", "WorkspaceMilestone"];
@@ -697,10 +700,7 @@ impl ObrainGraphStore {
         self.lire_porteur(porteur, |_, taches| Ok(progres(&taches)))
     }
 
-    pub(super) fn release_details(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<(ReleaseNode, Vec<TaskNode>, Vec<CommitNode>)>> {
+    pub(super) fn release_details(&self, id: Uuid) -> Result<Option<DetailsDeRelease>> {
         let porteur = Porteur::Release(id);
         self.lire_porteur(porteur, |etat, taches| {
             let Some(release) = etat.releases.release(id) else {
