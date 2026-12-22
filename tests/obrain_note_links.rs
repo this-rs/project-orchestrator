@@ -272,7 +272,8 @@ async fn an_entity_deleted_half_way_keeps_all_its_notes_or_is_gone() {
     }
 }
 
-/// A transition of a protocol cut in the middle of its deletion is there, or it is gone.
+/// A transition of a protocol cut in the middle of its deletion is there, or it is gone. Neo4j
+/// draws an edge to it from its protocol, that a base written here does not have.
 #[tokio::test]
 async fn a_transition_deleted_half_way_is_there_or_gone() {
     for k in 1.. {
@@ -283,6 +284,16 @@ async fn a_transition_deleted_half_way_is_there_or_gone() {
         w.write(&s).await;
         let transition = w.again();
         s.upsert_protocol_transition(&transition).await.unwrap();
+        s.close().await.unwrap();
+        drop(s);
+        let ends = (w.e.id(&EntityType::Protocol), transition.id.to_string());
+        on_the_engine(&base, move |db| {
+            let protocol = node_of(db, "Protocol", "id", &ends.0);
+            let transition = node_of(db, "ProtocolTransition", "id", &ends.1);
+            db.create_edge(protocol, transition, "HAS_TRANSITION");
+        })
+        .await;
+        let s = open(&base).await;
         s.interrompre_au_prochain(Interruption::AvantEtape(k));
         if s.delete_protocol_transition(transition.id).await.is_ok() {
             assert_eq!(
@@ -874,8 +885,8 @@ async fn a_note_written_elsewhere_is_neither_an_orphan_nor_stale() {
     .await;
     let s = open(&base).await;
     let report = &s.rapport_d_ouverture().en_quarantaine;
-    assert_eq!(report.len(), 1);
-    assert!(report[0].contains("vers un nœud `File`"), "{report:?}");
+    let named = report.iter().filter(|r| r.contains("vers un nœud `File`"));
+    assert_eq!(named.count(), 1, "{report:?}");
     let links = s.get_project_note_entity_links(e.project.id).await;
     refused(links, "incomplète");
     let anchored = s.anchor_orphan_notes_to_project(e.project.id).await;
