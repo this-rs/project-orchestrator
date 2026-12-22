@@ -636,7 +636,7 @@ async fn a_base_written_elsewhere_keeps_its_links() {
     })
     .await;
     let store = open(&base).await;
-    refused(store.get_session_links(session).await, "RFC");
+    refused(store.get_session_links(session).await, "note liée");
     let alone = store.get_session_links(world.alone.id).await;
     assert!(alone.unwrap().linked_rfcs.is_empty());
 }

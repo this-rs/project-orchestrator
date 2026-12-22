@@ -3187,37 +3187,31 @@ mod with_the_feature {
             .is_err());
     }
 
-    /// What the note domain refuses, refuses by name and before any write: an
-    /// agent author, a workspace filter, a link to an entity of another domain.
+    /// What the note domain refuses, refuses by name and before any write: a link to a
+    /// code entity, and what its notes are.
     #[tokio::test]
     async fn note_refusals_are_named_and_write_nothing() {
         use project_orchestrator::neo4j::traits::NoteStore;
-        use project_orchestrator::notes::{EntityType, Note, NoteFilters, NoteType};
+        use project_orchestrator::notes::{EntityType, Note, NoteType};
         let store = temporary(Durabilite::Wal).await;
         let p = a_project("note-refus");
         store.create_project(&p).await.unwrap();
 
-        let agent = Note::new(
-            Some(p.id),
-            NoteType::Tip,
-            "écrite par un agent".to_string(),
-            format!("agent:{}", Uuid::new_v4()),
-        );
-        let err = store.create_note(&agent).await.unwrap_err();
         assert_eq!(
-            err.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("NoteStore::create_note"))
-        );
-        assert!(store.get_note(agent.id).await.unwrap().is_none());
-
-        let f = NoteFilters::default();
-        assert_eq!(
-            not_ported(store.list_notes(None, Some("ws"), &f).await),
-            NonPorte("NoteStore::list_notes")
+            not_ported(
+                store
+                    .get_notes_for_entity(&EntityType::File, "src/lib.rs")
+                    .await
+            ),
+            NonPorte("NoteStore::get_notes_for_entity")
         );
         assert_eq!(
-            not_ported(store.get_notes_needing_review(None, Some("ws")).await),
-            NonPorte("NoteStore::get_notes_needing_review")
+            not_ported(
+                store
+                    .get_propagated_notes(&EntityType::File, "a.rs", 2, 0.0, None, None, false)
+                    .await
+            ),
+            NonPorte("NoteStore::get_propagated_notes")
         );
         let n = Note::new(
             Some(p.id),
@@ -3338,8 +3332,8 @@ mod with_the_feature {
             store.close().await.unwrap();
         }
 
-        // delete: edges first, then the node. A crash between them leaves a note with no
-        // edges; the retry deletes it.
+        // delete: the marker first, then the edges, then the node. Opening finishes a deletion
+        // cut after the marker; the retry deletes nothing more.
         for k in 1..=10 {
             let (store, _p, a, _b) = fixture(dir.path(), "delete", k).await;
             store.interrompre_au_prochain(Interruption::AvantEtape(k));
@@ -3418,9 +3412,9 @@ mod with_the_feature {
             store.close().await.unwrap();
         }
 
-        // link: the edge is created, then its three properties. A crash after the edge
-        // leaves a link with no hashes; the retry gives it its hashes (no duplicate edge).
-        for k in 1..=6 {
+        // link: the whole link on the note, the edge, its three properties. Opening finishes
+        // the one that was cut; the retry finds it (no duplicate edge).
+        for k in 1..=9 {
             let (store, _p, a, b) = fixture(dir.path(), "link", k).await;
             store.interrompre_au_prochain(Interruption::AvantEtape(k));
             let issue = store
@@ -3455,8 +3449,8 @@ mod with_the_feature {
             assert_eq!(anchors[0].signature_hash.as_deref(), Some("sig"), "k={k}");
             store.close().await.unwrap();
         }
-        // supersede 4, rescope 2, delete 2, update 3, confirm 8, link 3 writes.
-        assert_eq!(atteints, 22, "the crash points were reached");
+        // supersede 4, rescope 2, delete 3, update 3, confirm 8, link 6 writes.
+        assert_eq!(atteints, 26, "the crash points were reached");
     }
 
     /// An id whose node is on disk but unreadable at open is reserved: a new note may not

@@ -458,8 +458,8 @@ async fn a_write_cut_at_any_engine_write_is_wholly_done_or_not_done() {
         (Act::DeleteDecision, 4, 1),
         // The marker; the task; the commit.
         (Act::DeleteCommit, 3, 1),
-        // The marker; the run; the note.
-        (Act::DeleteNote, 3, 1),
+        // The marker; the project; the run; the note.
+        (Act::DeleteNote, 4, 1),
         // The marker; its runtime state; what it produced, the note and the decision; the run.
         (Act::DeleteRun, 5, 1),
     ] {

@@ -448,7 +448,7 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
     assert!(d.decisions.is_empty() && d.modifies_files.is_empty());
 }
 
-/// The four task methods still refused are named (a `NonPorte` downcast), give
+/// The two task methods still refused are named (a `NonPorte` downcast), give
 /// their cause, write nothing, and are listed among the plan refusals.
 #[tokio::test]
 async fn the_task_methods_still_refused_are_named_with_their_cause() {
@@ -460,7 +460,6 @@ async fn the_task_methods_still_refused_are_named_with_their_cause() {
     let t = a_task("t", 0, 0);
     store.create_plan(&plan).await.unwrap();
     store.create_task(plan.id, &t).await.unwrap();
-    let ids = [t.id.to_string()];
     let erreurs: Vec<(anyhow::Error, &str)> = vec![
         (
             store.assign_task(t.id, "agent").await.unwrap_err(),
@@ -469,14 +468,6 @@ async fn the_task_methods_still_refused_are_named_with_their_cause() {
         (
             store.analyze_task_impact(t.id).await.unwrap_err(),
             "PlanStore::analyze_task_impact",
-        ),
-        (
-            store.get_task_enrichment_counts(&ids).await.unwrap_err(),
-            "PlanStore::get_task_enrichment_counts",
-        ),
-        (
-            store.get_task_enrichment_data(&ids).await.unwrap_err(),
-            "PlanStore::get_task_enrichment_data",
         ),
     ];
     for (err, nom) in erreurs {
