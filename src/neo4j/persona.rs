@@ -495,6 +495,100 @@ impl Neo4jClient {
         Ok(())
     }
 
+    /// Fold one consultation outcome into a persona. See
+    /// [`crate::neo4j::traits::NoteStore::record_persona_outcome`]; the
+    /// arithmetic is [`crate::epistemic::model::persona_after_outcome`],
+    /// written in Cypher. The first `SET` takes the node's write lock before
+    /// `energy` and `success_rate` are read, so two concurrent outcomes are
+    /// applied one after the other instead of one overwriting the other.
+    /// Timestamps are RFC 3339 strings, as `create_persona` writes them and
+    /// the persona reader parses them.
+    pub async fn record_persona_outcome(
+        &self,
+        persona_id: Uuid,
+        outcome: crate::epistemic::model::ConsultOutcome,
+    ) -> Result<(f64, f64)> {
+        let q = query(
+            r#"
+            MATCH (p:Persona {id: $persona_id})
+            SET p.activation_count = coalesce(p.activation_count, 0) + 1,
+                p.last_activated = $now,
+                p.updated_at = $now
+            WITH p
+            WITH p,
+                 CASE WHEN p.energy IS NULL OR isNaN(toFloat(p.energy)) THEN 0.5
+                      WHEN p.energy < 0 THEN 0.0 WHEN p.energy > 1 THEN 1.0
+                      ELSE toFloat(p.energy) END AS e0,
+                 CASE WHEN p.success_rate IS NULL OR isNaN(toFloat(p.success_rate)) THEN 0.5
+                      WHEN p.success_rate < 0 THEN 0.0 WHEN p.success_rate > 1 THEN 1.0
+                      ELSE toFloat(p.success_rate) END AS r0
+            WITH p, e0 + $delta AS e1, r0 + $smoothing * ($score - r0) AS r1
+            SET p.energy = CASE WHEN e1 < 0 THEN 0.0 WHEN e1 > 1 THEN 1.0 ELSE e1 END,
+                p.success_rate = CASE WHEN r1 < 0 THEN 0.0 WHEN r1 > 1 THEN 1.0 ELSE r1 END
+            RETURN p.energy AS energy, p.success_rate AS rate
+            "#,
+        )
+        .param("persona_id", persona_id.to_string())
+        .param("now", chrono::Utc::now().to_rfc3339())
+        .param("delta", outcome.energy_delta())
+        .param("score", outcome.score())
+        .param(
+            "smoothing",
+            crate::epistemic::model::PERSONA_OUTCOME_SMOOTHING,
+        );
+        let mut rows = self
+            .graph
+            .execute(q)
+            .await
+            .context("record_persona_outcome")?;
+        let Some(row) = rows.next().await? else {
+            anyhow::bail!("unknown persona {persona_id}");
+        };
+        Ok((row.get::<f64>("energy")?, row.get::<f64>("rate")?))
+    }
+
+    /// The personas behind some notes and decisions, ranked by cumulated
+    /// `KNOWS` weight. See [`crate::neo4j::traits::NoteStore::personas_for_entities`].
+    pub async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>> {
+        // Each id once, and every aggregation keyed by the entity: two
+        // entities touching the same files are two sets of paths.
+        let mut unique: Vec<String> = Vec::with_capacity(ids.len());
+        for id in ids.iter().map(Uuid::to_string) {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        let q = query(
+            r#"
+            UNWIND $ids AS eid
+            OPTIONAL MATCH (:Note {id: eid})-[:LINKED_TO]->(xn)
+            WHERE xn:File OR xn:Function
+            WITH eid, collect(xn) AS via_notes
+            OPTIONAL MATCH (:Decision {id: eid})-[:AFFECTS]->(xd)
+            WHERE xd:File OR xd:Function
+            WITH eid, via_notes, collect(xd) AS via_decisions
+            UNWIND via_notes + via_decisions AS x
+            MATCH (p:Persona)-[k:KNOWS]->(x)
+            RETURN p.id AS id, sum(coalesce(k.weight, 0.0)) AS weight
+            "#,
+        )
+        .param("ids", unique);
+        let mut rows = self
+            .graph
+            .execute(q)
+            .await
+            .context("personas_for_entities")?;
+        let mut ranked = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ranked.push((
+                row.get::<String>("id")?.parse::<Uuid>()?,
+                row.get::<f64>("weight")?,
+            ));
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(ranked)
+    }
+
     /// Remove SCOPED_TO relation from a Persona
     pub async fn remove_persona_feature_graph(&self, persona_id: Uuid) -> Result<()> {
         let q = query(

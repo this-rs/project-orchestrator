@@ -4,6 +4,9 @@
 //! This trait mirrors all public async methods of `Neo4jClient`,
 //! enabling testing with mock implementations and future backend swaps.
 
+use crate::epistemic::model::{
+    ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
+};
 use crate::epistemic::{Deduction, Ingestion, Observation, RevisionRecord, Source, Standing};
 use crate::events::trigger::EventTrigger;
 use crate::graph::models::{
@@ -1754,6 +1757,12 @@ pub trait NoteStore: Send + Sync {
     async fn create_observation(&self, observation: &Observation) -> Result<()>;
 
     /// Write a [`Deduction`]. Fails, writing nothing, when a premise is absent.
+    ///
+    /// Provenance: when `deduction.produced_by` names a chat session, the
+    /// deduction is linked `(:Deduction)-[:PRODUCED_BY]->(:ChatSession)`; an
+    /// absent session refuses the write, writing nothing. A replay naming
+    /// another session replaces the edge (one producer per deduction). `None`
+    /// writes no edge: a deduction without provenance stays valid.
     async fn create_deduction(&self, deduction: &Deduction) -> Result<()>;
 
     /// Withdraw or restore a node's support; returns the deductions resting on it.
@@ -1773,6 +1782,92 @@ pub trait NoteStore: Send + Sync {
 
     /// Every recorded change to a node, oldest first.
     async fn revision_journal(&self, id: Uuid) -> Result<Vec<RevisionRecord>>;
+
+    // ========================================================================
+    // Consultations (RFC 2026-12 « agents d'espace », §3.4)
+    // ========================================================================
+
+    /// Write a [`ConsultRun`] with `(:ConsultRun)-[:MOTIVATED_BY]->(:ChatSession)`
+    /// (its `motivated_by`) and `(:ConsultRun)-[:CONSULTED]->(:Persona | :Project
+    /// | :Workspace)` (its `scope`).
+    ///
+    /// Fails, writing nothing, when the parent session or the consulted node is
+    /// absent, or when a spend is not a finite number. Idempotent on the id: a second call with the same id writes
+    /// nothing over the existing run (a retry converges, a replay never resets
+    /// a finished run).
+    async fn create_consult_run(&self, run: &ConsultRun) -> Result<()>;
+
+    /// Apply `update` to a run and return the run as stored afterwards.
+    ///
+    /// - `activated_tree` links `(:ConsultRun)-[:ACTIVATED]->(:PersistedReasoningTree)`;
+    ///   the tree must already be persisted.
+    /// - `add_voices` links `(:ConsultRun)-[:VOICED_BY]->(:ChatSession)`, one per
+    ///   voice; each session must exist. Existing voices are kept.
+    /// - Moving to a final status (`completed`, `refused`, `failed`) stamps
+    ///   `completed_at` (RFC 3339 UTC, from the caller's clock like `created_at`).
+    ///
+    /// The final-status guard holds under concurrency: the run's write lock is
+    /// taken before its status is read.
+    ///
+    /// Fails, writing nothing, when the run is unknown, when it already has a
+    /// final status (a final status is never left), when a tree or voice
+    /// session is absent, or when a spend is not a finite number.
+    async fn update_consult_run(&self, id: Uuid, update: &ConsultRunUpdate) -> Result<ConsultRun>;
+
+    /// Read a run back with everything it wrote, from its edges: parent
+    /// session, consulted node, activated tree, voices (an edge goes with the
+    /// node it reaches: a deleted session is no longer read back), and the deductions
+    /// `PRODUCED_BY` one of its voices with the graph nodes they cite (through
+    /// observations whose source is a [`crate::epistemic::SourceKind::GraphNode`]).
+    /// `None` when the run is unknown. Lists are sorted by id.
+    async fn get_consult_trace(&self, id: Uuid) -> Result<Option<ConsultTrace>>;
+
+    /// The notes and decisions inside `scope`, the allowed set of a scoped activation:
+    ///
+    /// - persona: the notes `LINKED_TO` and the decisions that `AFFECTS` a file or
+    ///   a function the persona `KNOWS` (distance ≤ 1 from what it knows);
+    /// - project: the project's notes (`project_id`) and decisions (through its
+    ///   tasks, or attached directly);
+    /// - workspace: the union of its projects' notes and decisions.
+    ///
+    /// `excluded_projects` (the parent session's consent) is a property of the
+    /// ENTITY, not of the scope nor of the path that reached it: an entity is
+    /// dropped as soon as one project it is attached to is excluded. Attached
+    /// means: a note's `project_id`; every project of a decision (through each
+    /// of its tasks' plans, and attached directly); and the project of every
+    /// file or function the entity is linked to (`LINKED_TO` for a note,
+    /// `AFFECTS` for a decision), whether or not the persona `KNOWS` it.
+    /// The rule is the same in the three scopes, so one entity gets one
+    /// verdict for one excluded set: a note of A also linked to a file of an
+    /// excluded B is out of A's persona scope, of A's project scope and of
+    /// the workspace (decided on 22/12/2026, see PR #1465). A note attached
+    /// to no project at all (no `project_id`, linked to files of no project)
+    /// stays in scope: nothing excludes it. A workspace drops the excluded
+    /// projects entirely. An unknown scope yields an empty set. Both lists
+    /// are sorted by id.
+    async fn scope_entities(
+        &self,
+        scope: &ConsultScope,
+        excluded_projects: &[Uuid],
+    ) -> Result<ScopeEntities>;
+
+    /// The personas behind some notes and decisions: from each entity to the
+    /// files and functions it is `LINKED_TO` (note) or `AFFECTS` (decision),
+    /// then to the personas that `KNOWS` them. Each persona is ranked by the
+    /// sum of the `KNOWS` weights over every path, highest first (ties by id).
+    /// Unknown ids are ignored; an id given twice counts once.
+    async fn personas_for_entities(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, f64)>>;
+
+    /// Fold one consultation outcome into a persona: `activation_count` + 1,
+    /// `energy` and `success_rate` moved by
+    /// [`crate::epistemic::model::persona_after_outcome`], both kept in `[0, 1]`,
+    /// `last_activated` stamped. Returns the new `(energy, success_rate)`.
+    /// Fails when the persona is unknown.
+    async fn record_persona_outcome(
+        &self,
+        persona_id: Uuid,
+        outcome: ConsultOutcome,
+    ) -> Result<(f64, f64)>;
 
     /// Get a document by ID
     async fn get_document(&self, id: Uuid) -> Result<Option<Document>>;
