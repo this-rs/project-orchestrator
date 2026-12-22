@@ -2343,6 +2343,11 @@ pub trait AnalyticsStore: Send + Sync {
     /// - **ON CREATE**: set weight = 0.5 (new connection)
     /// - **ON MATCH**: set weight = min(weight + `boost`, 1.0)
     ///
+    /// A pair creates (or revives) an edge only when both notes have fewer
+    /// outgoing synapses than `DecayPolicy::max_degree`; existing edges are
+    /// reinforced whatever the degree
+    /// ([`crate::notes::coactivation::plan_pairs`], shared by every store).
+    ///
     /// Returns the number of synapses reinforced (created + updated).
     async fn reinforce_synapses(&self, note_ids: &[Uuid], boost: f64) -> Result<usize>;
 
@@ -2803,6 +2808,18 @@ pub trait AnalyticsStore: Send + Sync {
     ) -> Result<crate::neurons::forgetting::PassReport> {
         self.decay_synapses(policy).await
     }
+
+    /// The `SYNAPSE` edges with an end that no longer keeps its links
+    /// ([`crate::notes::LINK_KEEPING_NOTE_STATUSES`]): `(edges, of which reinforced
+    /// `protected_after` times)`. Read-only. `project_id` restricts to the
+    /// edges with an end in that project; `None` is the whole instance.
+    async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)>;
+
+    /// Archive — never destroy — the edges
+    /// [`Self::count_inactive_synapses`] counts, as `:FORGOTTEN` with
+    /// `forgotten_reason = 'endpoint_inactive'`. Bounded batches, idempotent.
+    /// Returns how many edges moved.
+    async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize>;
 
     /// Weaken one node's synapses (see the Neo4j implementation). Defaults to
     /// a no-op for stores without synapse storage.
@@ -3282,6 +3299,9 @@ pub trait AnalyticsStore: Send + Sync {
     /// reinforcement — plus the session that did it. `last_session` is the last activator,
     /// never a claim about who created the edge.
     ///
+    /// Same degree ceiling as [`Self::reinforce_synapses`]: no new edge for a note
+    /// already at `DecayPolicy::max_degree` outgoing synapses.
+    ///
     /// Returns the number of edges touched (created or reinforced).
     async fn coactivate_session(
         &self,
@@ -3384,6 +3404,11 @@ pub trait AnalyticsStore: Send + Sync {
     /// `project = Some(p)` : la fondation de CE projet. `None` : l'échelle globale, qui
     /// n'est pas un fourre-tout — elle contient ce qui est ancré dans des fichiers de
     /// **plusieurs** projets (l'escalade), plus ce qui est né global.
+    ///
+    /// Le store remonte les éligibles et leur mesure ; le score
+    /// ([`crate::graph::rules::rank_score`]), le tri et la troncature à `limit` ont UNE
+    /// définition, [`crate::graph::rules::rank_foundation`], que chaque implémentation
+    /// appelle. Aucun `ORDER BY … LIMIT` de requête ne doit choisir avant elle.
     async fn ranked_foundation(
         &self,
         project: Option<Uuid>,

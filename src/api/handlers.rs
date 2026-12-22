@@ -6091,6 +6091,7 @@ pub async fn reinforce_isomorphic_synapses(
     for group in &groups {
         // Collect note IDs linked to files in this group
         let mut note_ids: Vec<uuid::Uuid> = Vec::new();
+        let mut group_notes: Vec<crate::notes::Note> = Vec::new();
         let entity_type = crate::notes::models::EntityType::File;
         for file_path in &group.members {
             if let Ok(notes) = neo4j.get_notes_for_entity(&entity_type, file_path).await {
@@ -6103,6 +6104,7 @@ pub async fn reinforce_isomorphic_synapses(
                     }
                     if !note_ids.contains(&note.id) {
                         note_ids.push(note.id);
+                        group_notes.push(note);
                     }
                 }
             }
@@ -6122,8 +6124,12 @@ pub async fn reinforce_isomorphic_synapses(
                         project_id.to_string(),
                     ));
             }
-            // Reinforce synapses between all note pairs
-            match neo4j.reinforce_synapses(&note_ids, synapse_boost).await {
+            // Reinforce synapses between the note pairs of a bounded set: a
+            // large isomorphic group used to wire every note of every member.
+            // The set is ranked (importance, energy, date), never the first
+            // notes the members happened to return.
+            let wired = crate::notes::coactivation::coactivation_set(&group_notes);
+            match neo4j.reinforce_synapses(&wired, synapse_boost).await {
                 Ok(count) => {
                     total_synapses_reinforced += count as u64;
                     total_groups += 1;

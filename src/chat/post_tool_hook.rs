@@ -174,7 +174,10 @@ async fn reinforce_file_notes(graph: &dyn GraphStore, path: &str, project_id: uu
             if !config.enabled {
                 return;
             }
-            let note_ids: Vec<uuid::Uuid> = notes.iter().map(|n| n.id).collect();
+            // Every note is boosted, the first `MAX_COACTIVATION_SET` are wired:
+            // they go best first (importance, energy, date), not in the order
+            // of the store, which sorts importance as a string.
+            let note_ids: Vec<uuid::Uuid> = crate::notes::coactivation::ranked_ids(&notes);
             if let Err(e) =
                 crate::skills::activation::reinforce_hook_activation(graph, &note_ids, &config)
                     .await
@@ -332,6 +335,153 @@ mod tests {
 
     fn test_context() -> HookContext {
         HookContext { signal: None }
+    }
+
+    /// A note of `project` with this importance, anchored on each of `files`.
+    async fn anchored(
+        mock: &MockGraphStore,
+        project: uuid::Uuid,
+        importance: crate::notes::NoteImportance,
+        files: &[&str],
+    ) -> uuid::Uuid {
+        let mut n = crate::notes::Note::new(
+            Some(project),
+            crate::notes::NoteType::Guideline,
+            "n".into(),
+            "t".into(),
+        );
+        n.importance = importance;
+        mock.create_note(&n).await.unwrap();
+        for file in files {
+            mock.link_note_to_entity(n.id, &crate::notes::EntityType::File, file, None, None)
+                .await
+                .unwrap();
+        }
+        n.id
+    }
+
+    /// The TRUNCATION, not the degree ceiling: a file with many notes must not
+    /// wire them all together. 60 notes on one file used to become 60 × 59
+    /// synapses on the first tool call (measured in production: ~250 edges per
+    /// note). The set is cut to `MAX_COACTIVATION_SET`. A cut set of 24 stays
+    /// under `max_degree` by construction, so this test says nothing about the
+    /// ceiling: that is `file_reinforcement_stops_a_shared_note_at_the_degree_ceiling`.
+    #[tokio::test]
+    async fn file_reinforcement_cuts_a_hub_file_to_the_coactivation_set() {
+        use crate::notes::coactivation::MAX_COACTIVATION_SET;
+        let mock = MockGraphStore::new();
+        let project = uuid::Uuid::new_v4();
+        let mut ids = Vec::new();
+        for _ in 0..60 {
+            ids.push(
+                anchored(
+                    &mock,
+                    project,
+                    crate::notes::NoteImportance::Medium,
+                    &["src/hub.rs"],
+                )
+                .await,
+            );
+        }
+
+        for _ in 0..3 {
+            reinforce_file_notes(&mock, "src/hub.rs", project).await;
+        }
+
+        let mut degrees = Vec::new();
+        for id in &ids {
+            degrees.push(mock.get_synapses(*id).await.unwrap().len());
+        }
+        let wired = degrees.iter().filter(|d| **d > 0).count();
+        let worst = degrees.iter().copied().max().unwrap_or(0);
+        assert_eq!(
+            wired, MAX_COACTIVATION_SET,
+            "the set wired is cut to {MAX_COACTIVATION_SET} notes, not the 60 of the file, \
+             and it is the same set at each call"
+        );
+        assert_eq!(
+            worst,
+            MAX_COACTIVATION_SET - 1,
+            "a wired note is linked to the others of its set only"
+        );
+    }
+
+    /// The cut keeps the most important notes of the file, whatever order the
+    /// store returns them in (the real one sorts `importance` as a string:
+    /// `medium` before `critical`).
+    #[tokio::test]
+    async fn file_reinforcement_wires_the_most_important_notes_of_a_hub_file() {
+        use crate::notes::coactivation::MAX_COACTIVATION_SET;
+        use crate::notes::NoteImportance;
+        let mock = MockGraphStore::new();
+        let project = uuid::Uuid::new_v4();
+        let mut medium = Vec::new();
+        for _ in 0..40 {
+            medium.push(anchored(&mock, project, NoteImportance::Medium, &["src/hub.rs"]).await);
+        }
+        let mut critical = Vec::new();
+        for _ in 0..5 {
+            critical
+                .push(anchored(&mock, project, NoteImportance::Critical, &["src/hub.rs"]).await);
+        }
+
+        reinforce_file_notes(&mock, "src/hub.rs", project).await;
+
+        for id in &critical {
+            assert_eq!(
+                mock.get_synapses(*id).await.unwrap().len(),
+                MAX_COACTIVATION_SET - 1,
+                "every critical note is in the set wired"
+            );
+        }
+        let mut wired_medium = 0;
+        for id in &medium {
+            if !mock.get_synapses(*id).await.unwrap().is_empty() {
+                wired_medium += 1;
+            }
+        }
+        assert_eq!(wired_medium, MAX_COACTIVATION_SET - 5);
+    }
+
+    /// The degree CEILING, by the file hook: one note shared by three hub files
+    /// whose other notes are disjoint. Each file is a full set (the shared note
+    /// and 23 others), so the truncation changes nothing and the three calls
+    /// offer the shared note 3 × 23 = 69 neighbours. Only `max_degree` stops it.
+    #[tokio::test]
+    async fn file_reinforcement_stops_a_shared_note_at_the_degree_ceiling() {
+        use crate::notes::coactivation::MAX_COACTIVATION_SET;
+        use crate::notes::NoteImportance;
+        let max_degree = crate::neurons::forgetting::DecayPolicy::default().max_degree;
+        let files = ["src/hub_a.rs", "src/hub_b.rs", "src/hub_c.rs"];
+        let offered = files.len() * (MAX_COACTIVATION_SET - 1);
+        assert!(
+            offered > max_degree,
+            "the scenario must offer more neighbours ({offered}) than the ceiling ({max_degree})"
+        );
+        let mock = MockGraphStore::new();
+        let project = uuid::Uuid::new_v4();
+        // Critical: the shared note is in the set of each of its files.
+        let shared = anchored(&mock, project, NoteImportance::Critical, &files).await;
+        let mut others = Vec::new();
+        for file in files {
+            for _ in 0..MAX_COACTIVATION_SET - 1 {
+                others.push(anchored(&mock, project, NoteImportance::Medium, &[file]).await);
+            }
+        }
+
+        for file in files {
+            reinforce_file_notes(&mock, file, project).await;
+        }
+
+        assert_eq!(
+            mock.get_synapses(shared).await.unwrap().len(),
+            max_degree,
+            "{offered} neighbours offered over three files, the shared note stops at the ceiling"
+        );
+        for id in &others {
+            let degree = mock.get_synapses(*id).await.unwrap().len();
+            assert!(degree <= max_degree, "{degree} > {max_degree}");
+        }
     }
 
     /// T0f-bis: a touched file warms the notes of the session's project only.

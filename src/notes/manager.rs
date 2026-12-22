@@ -80,10 +80,50 @@ pub struct SynapseConfig {
     pub enabled: bool,
 }
 
+/// Default minimum similarity for a similarity (`cosine`) synapse.
+///
+/// One value for both creation paths: the event-driven one
+/// ([`SynapseConfig::min_weight`]) and the backfill, where it is the FLOOR of
+/// the calibrated threshold (see [`calibrated_min_similarity`]).
+pub const DEFAULT_SYNAPSE_MIN_WEIGHT: f64 = 0.75;
+
+/// Fewer existing synapse weights than this: no calibration, the default applies.
+const MIN_WEIGHTS_FOR_CALIBRATION: usize = 4;
+
+/// The p70 of the existing synapse weights, BEFORE the floor.
+///
+/// `None` when there are too few weights to calibrate from.
+fn raw_calibrated_min_similarity(weights: &[f64]) -> Option<f64> {
+    if weights.len() < MIN_WEIGHTS_FOR_CALIBRATION {
+        return None;
+    }
+    Some(crate::analytics::distribution::adaptive_threshold(
+        weights,
+        0.70,
+        DEFAULT_SYNAPSE_MIN_WEIGHT,
+    ))
+}
+
+/// Similarity threshold the synapse backfill uses when the caller gave none.
+///
+/// The p70 of the existing weights, never below [`DEFAULT_SYNAPSE_MIN_WEIGHT`]:
+/// calibration may only make the threshold STRICTER.
+///
+/// The floor is the point. Stored weights are not creation-time similarities:
+/// forgetting decays them (`neurons::forgetting`), so their p70 falls with time
+/// (0.75 → 0.54 → 0.39 → 0.28 in 36 h for similarity edges). Without a floor the
+/// threshold followed it down until any vector neighbour passed
+/// `score >= min_similarity`, and every pass linked unrelated notes.
+pub(crate) fn calibrated_min_similarity(weights: &[f64]) -> f64 {
+    raw_calibrated_min_similarity(weights)
+        .unwrap_or(DEFAULT_SYNAPSE_MIN_WEIGHT)
+        .max(DEFAULT_SYNAPSE_MIN_WEIGHT)
+}
+
 impl Default for SynapseConfig {
     fn default() -> Self {
         Self {
-            min_weight: 0.75,
+            min_weight: DEFAULT_SYNAPSE_MIN_WEIGHT,
             max_neighbors: 10,
             enabled: true,
         }
@@ -1989,26 +2029,30 @@ impl NoteManager {
         // Calibrate min_similarity from existing synapse weights when no explicit
         // value was provided (min_similarity <= 0.0).
         //
-        // Synapse weights are initialised from cosine similarities at creation,
-        // so their distribution approximates the embedding density of this project.
-        // Using the p70 of existing weights as the floor keeps only the top-30%
-        // most similar connections — adapting to each project rather than a fixed 0.75.
-        // Falls back to 0.75 on first-ever backfill (no synapses yet).
+        // The p70 of the existing weights, FLOORED at the default (0.75): the
+        // calibration can only make the threshold stricter. Stored weights decay
+        // with time, so an unfloored p70 collapsed (0.2 measured on a live
+        // instance) and let any vector neighbour through — see
+        // `calibrated_min_similarity`. An explicit value from the caller is
+        // used as given. Fewer than 4 weights (first-ever backfill): 0.75.
         let min_similarity = if min_similarity > 0.0 {
             min_similarity
         } else {
             match self.neo4j.get_all_synapse_weights(project_id).await {
-                Ok(weights) if weights.len() >= 4 => {
-                    let calibrated =
-                        crate::analytics::distribution::adaptive_threshold(&weights, 0.70, 0.75);
-                    tracing::info!(
-                        calibrated_min_similarity = calibrated,
-                        n_existing_synapses = weights.len(),
-                        "backfill_synapses: min_similarity calibrated from weight distribution"
-                    );
+                Ok(weights) => {
+                    let calibrated = calibrated_min_similarity(&weights);
+                    if let Some(raw) = raw_calibrated_min_similarity(&weights) {
+                        tracing::info!(
+                            calibrated_min_similarity = calibrated,
+                            raw_p70_before_floor = raw,
+                            floor = DEFAULT_SYNAPSE_MIN_WEIGHT,
+                            n_existing_synapses = weights.len(),
+                            "backfill_synapses: min_similarity calibrated from weight distribution"
+                        );
+                    }
                     calibrated
                 }
-                _ => 0.75,
+                Err(_) => DEFAULT_SYNAPSE_MIN_WEIGHT,
             }
         };
 
@@ -3559,6 +3603,148 @@ mod tests {
             .with_embedding_provider(provider);
 
         (mgr, note_ids, graph)
+    }
+
+    // ================================================================
+    // Synapse backfill: the calibrated threshold never goes below the floor
+    // ================================================================
+
+    #[test]
+    fn calibrated_min_similarity_is_floored_when_weights_have_decayed() {
+        // Decayed weights: their p70 is 0.05, the threshold must stay at 0.75.
+        let t = calibrated_min_similarity(&[0.05; 10]);
+        assert!(t >= DEFAULT_SYNAPSE_MIN_WEIGHT, "got {t}");
+        assert_eq!(t, 0.75);
+    }
+
+    #[test]
+    fn calibrated_min_similarity_can_only_get_stricter() {
+        // A dense, high distribution raises the threshold above the floor.
+        let t = calibrated_min_similarity(&[0.9; 10]);
+        assert!(t > 0.75, "got {t}");
+        assert!((t - 0.9).abs() < 1e-9, "got {t}");
+    }
+
+    #[test]
+    fn calibrated_min_similarity_falls_back_under_four_weights() {
+        assert_eq!(calibrated_min_similarity(&[]), 0.75);
+        // Too few to calibrate, even when they are high or low.
+        assert_eq!(calibrated_min_similarity(&[0.99, 0.99, 0.99]), 0.75);
+        assert_eq!(calibrated_min_similarity(&[0.01, 0.01, 0.01]), 0.75);
+    }
+
+    /// Regression: with decayed existing synapses (0.05), the auto-calibrated
+    /// threshold used to follow them down, so a note whose best neighbour is at
+    /// similarity ~0.3 got linked. The floor keeps it unlinked.
+    #[tokio::test]
+    async fn backfill_synapses_does_not_link_weak_neighbours_when_weights_decayed() {
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let meili = Arc::new(crate::meilisearch::mock::MockSearchStore::new());
+        let project = crate::test_helpers::test_project();
+        let pid = project.id;
+        graph.create_project(&project).await.unwrap();
+
+        let mk = |content: &str| {
+            Note::new(
+                Some(pid),
+                NoteType::Observation,
+                content.to_string(),
+                "test".to_string(),
+            )
+        };
+        let (a, b, d, e, c) = (mk("a"), mk("b"), mk("d"), mk("e"), mk("c"));
+        for n in [&a, &b, &d, &e, &c] {
+            graph.create_note(n).await.unwrap();
+        }
+
+        // Four existing directed synapses, all decayed to 0.05 (a<->b, d<->e).
+        graph.create_synapses(a.id, &[(b.id, 0.05)]).await.unwrap();
+        graph.create_synapses(d.id, &[(e.id, 0.05)]).await.unwrap();
+        let weights = graph.get_all_synapse_weights(None).await.unwrap();
+        assert_eq!(weights.len(), 4);
+        assert!(weights.iter().all(|w| *w == 0.05));
+
+        // A is the only possible neighbour of C; cosine(C, A) = 0.3.
+        graph
+            .set_note_embedding(a.id, &[1.0, 0.0, 0.0], "test-model")
+            .await
+            .unwrap();
+        let c_emb = [0.3_f32, (1.0_f32 - 0.09).sqrt(), 0.0];
+        graph
+            .set_note_embedding(c.id, &c_emb, "test-model")
+            .await
+            .unwrap();
+        let found = graph
+            .vector_search_notes(&c_emb, 11, Some(pid), None, None)
+            .await
+            .unwrap();
+        let best = found
+            .iter()
+            .filter(|(n, _)| n.id != c.id)
+            .map(|(_, s)| *s)
+            .fold(f64::MIN, f64::max);
+        assert!((best - 0.3).abs() < 1e-3, "best neighbour score: {best}");
+
+        let mgr = NoteManager::new(graph.clone() as Arc<dyn crate::neo4j::GraphStore>, meili);
+        let progress = mgr
+            .backfill_synapses(100, 0.0, 10, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            progress.synapses_created, 0,
+            "a 0.3 neighbour must not be linked: the threshold is floored at 0.75"
+        );
+        assert!(
+            graph.get_synapses(c.id).await.unwrap().is_empty(),
+            "C must stay without synapses"
+        );
+        // C was examined, and the pass terminated on it instead of looping.
+        assert_eq!(progress.total, 1);
+        assert_eq!(progress.processed, 1);
+    }
+
+    /// An explicit threshold from the caller is used as given, floor or not.
+    #[tokio::test]
+    async fn backfill_synapses_respects_an_explicit_min_similarity() {
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let meili = Arc::new(crate::meilisearch::mock::MockSearchStore::new());
+        let project = crate::test_helpers::test_project();
+        let pid = project.id;
+        graph.create_project(&project).await.unwrap();
+
+        let a = Note::new(
+            Some(pid),
+            NoteType::Observation,
+            "a".to_string(),
+            "test".to_string(),
+        );
+        let c = Note::new(
+            Some(pid),
+            NoteType::Observation,
+            "c".to_string(),
+            "test".to_string(),
+        );
+        graph.create_note(&a).await.unwrap();
+        graph.create_note(&c).await.unwrap();
+        graph
+            .set_note_embedding(a.id, &[1.0, 0.0, 0.0], "test-model")
+            .await
+            .unwrap();
+        graph
+            .set_note_embedding(c.id, &[0.3, (1.0_f32 - 0.09).sqrt(), 0.0], "test-model")
+            .await
+            .unwrap();
+
+        let mgr = NoteManager::new(graph.clone() as Arc<dyn crate::neo4j::GraphStore>, meili);
+        let progress = mgr
+            .backfill_synapses(100, 0.2, 10, None, None)
+            .await
+            .unwrap();
+        assert!(
+            progress.synapses_created > 0,
+            "explicit 0.2 lets 0.3 through"
+        );
     }
 
     #[tokio::test]

@@ -52,6 +52,14 @@ pub(crate) async fn shadow_pass(
     (decayed, settled)
 }
 
+/// Per-run timeout. The pass writes every `SYNAPSE` of the graph in one
+/// query, then archives, then updates the energies and the shadow layer: on a
+/// graph of several hundred thousand edges that does not fit in the engine's
+/// 5 s default, and a check that times out is retried every 10 minutes without
+/// ever completing. Five minutes, as the maintenance check: checks run one
+/// after the other, so the budget stays bounded.
+const SYNAPSE_DECAY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// Default energy half-life in days.
 const DEFAULT_HALF_LIFE_DAYS: f64 = crate::notes::ENERGY_HALF_LIFE_DAYS;
 
@@ -68,6 +76,10 @@ impl HeartbeatCheck for SynapseDecayCheck {
         Duration::from_secs(6 * 60 * 60) // 6 hours
     }
 
+    fn timeout_override(&self) -> Option<Duration> {
+        Some(SYNAPSE_DECAY_TIMEOUT)
+    }
+
     async fn run(&self, ctx: &HeartbeatContext) -> Result<()> {
         // 1. Decay synapses
         let report = ctx
@@ -79,6 +91,7 @@ impl HeartbeatCheck for SynapseDecayCheck {
             dormant = report.dormant,
             protected = report.protected,
             archived = report.archived,
+            archived_inactive = report.archived_inactive,
             capped = report.capped,
             "SynapseDecayCheck: forgetting pass"
         );
@@ -104,6 +117,14 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+
+    /// The pass writes every synapse of the graph: the engine's 5 s default
+    /// timed it out on a large graph, every 10 minutes, for ever.
+    #[test]
+    fn the_decay_check_declares_a_timeout_above_the_engine_default() {
+        let t = SynapseDecayCheck.timeout_override();
+        assert!(t.is_some_and(|t| t > Duration::from_secs(5)), "{t:?}");
+    }
 
     #[test]
     fn test_synapse_decay_check_name() {
