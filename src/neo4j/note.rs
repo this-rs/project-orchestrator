@@ -4914,3 +4914,23 @@ mod dead_end_archive_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod propagation_relations_tests {
+    use super::*;
+
+    /// They are written into the Cypher text: only those of the list are, whatever is asked for.
+    #[test]
+    fn a_propagation_follows_the_relations_of_the_list_and_no_other() {
+        let asked = |relations: &[&str]| {
+            let relations: Vec<String> = relations.iter().map(|r| r.to_string()).collect();
+            Neo4jClient::propagation_relations(Some(&relations))
+        };
+        let default = ["CONTAINS", "IMPORTS", "CALLS"];
+        assert_eq!(Neo4jClient::propagation_relations(None), default);
+        assert_eq!(asked(&[]), default);
+        assert_eq!(asked(&["CALLS]-() DETACH DELETE n //"]), default);
+        let mixed = ["affects", "unknown", "Calls"];
+        assert_eq!(asked(&mixed), ["AFFECTS", "CALLS"]);
+    }
+}
