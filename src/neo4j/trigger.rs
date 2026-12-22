@@ -61,7 +61,7 @@ impl Neo4jClient {
         // the two compare equal exactly when nothing was written since.
         let mut result = self.graph.execute(q).await?;
         match result.next().await? {
-            Some(row) => self.node_to_trigger(&row.get::<neo4rs::Node>("t")?),
+            Some(row) => Self::node_to_trigger(&row.get::<neo4rs::Node>("t")?),
             None => Ok(trigger.clone()),
         }
     }
@@ -79,7 +79,7 @@ impl Neo4jClient {
         let mut result = self.graph.execute(q).await?;
         if let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("t")?;
-            Ok(Some(self.node_to_trigger(&node)?))
+            Ok(Some(Self::node_to_trigger(&node)?))
         } else {
             Ok(None)
         }
@@ -99,10 +99,18 @@ impl Neo4jClient {
         let mut result = self.graph.execute(q).await?;
         let mut triggers = Vec::new();
         while let Some(row) = result.next().await? {
-            let node: neo4rs::Node = row.get("t")?;
-            triggers.push(self.node_to_trigger(&node)?);
+            triggers.extend(Self::trigger_of_row(&row.get("t")?)?);
         }
         Ok(triggers)
+    }
+
+    /// The trigger of a row of a list; `None` when it was deleted while the list was read. The
+    /// server can then give its node without any property: it is gone, and the others are not.
+    fn trigger_of_row(node: &neo4rs::Node) -> Result<Option<Trigger>> {
+        if node.keys().is_empty() {
+            return Ok(None);
+        }
+        Self::node_to_trigger(node).map(Some)
     }
 
     /// List all triggers, optionally filtered by type.
@@ -123,8 +131,7 @@ impl Neo4jClient {
             let mut result = self.graph.execute(q).await?;
             let mut triggers = Vec::new();
             while let Some(row) = result.next().await? {
-                let node: neo4rs::Node = row.get("t")?;
-                triggers.push(self.node_to_trigger(&node)?);
+                triggers.extend(Self::trigger_of_row(&row.get("t")?)?);
             }
             Ok(triggers)
         })
@@ -151,7 +158,7 @@ impl Neo4jClient {
         let mut result = self.graph.execute(q).await?;
         if let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("t")?;
-            Ok(Some(self.node_to_trigger(&node)?))
+            Ok(Some(Self::node_to_trigger(&node)?))
         } else {
             Ok(None)
         }
@@ -253,7 +260,7 @@ impl Neo4jClient {
         let mut result = self.graph.execute(q).await?;
         if let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("t")?;
-            Ok(Some(self.node_to_trigger(&node)?))
+            Ok(Some(Self::node_to_trigger(&node)?))
         } else {
             Ok(None)
         }
@@ -382,7 +389,7 @@ impl Neo4jClient {
     }
 
     /// Convert a Neo4j node to a Trigger.
-    fn node_to_trigger(&self, node: &neo4rs::Node) -> Result<Trigger> {
+    fn node_to_trigger(node: &neo4rs::Node) -> Result<Trigger> {
         let id: String = node.get("id")?;
         let plan_id: String = node.get("plan_id")?;
         let trigger_type: String = node.get("trigger_type")?;
@@ -498,5 +505,33 @@ impl Neo4jClient {
             }),
             start_error: start_error.filter(|e| !e.is_empty()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In a list, a node without any property is a trigger that is gone; one that lacks its id
+    /// only is broken, and says so.
+    #[test]
+    fn a_trigger_deleted_while_it_is_listed_is_left_out() {
+        use neo4rs::{BoltInteger, BoltList, BoltNode, BoltString, BoltType};
+        let id = Uuid::new_v4();
+        let row = |properties: &[(&str, String)]| {
+            let properties = properties.iter();
+            let properties = properties.map(|(k, v)| (BoltString::new(k), BoltType::from(&**v)));
+            let node = BoltNode::new(BoltInteger::new(1), BoltList::new(), properties.collect());
+            Neo4jClient::trigger_of_row(&neo4rs::Node::new(node))
+        };
+        let whole = [
+            ("id", id.to_string()),
+            ("plan_id", Uuid::new_v4().to_string()),
+            ("trigger_type", "schedule".to_string()),
+            ("created_at", Utc::now().to_rfc3339()),
+        ];
+        assert_eq!(row(&whole).unwrap().map(|t| t.id), Some(id));
+        assert!(row(&[]).unwrap().is_none());
+        assert!(row(&whole[1..]).is_err());
     }
 }
