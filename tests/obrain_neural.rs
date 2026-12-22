@@ -19,6 +19,7 @@ use obrain_core::graph::Direction;
 use project_orchestrator::graph::rules::AccountableProvenance;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
+use project_orchestrator::neurons::forgetting::DecayPolicy;
 use project_orchestrator::notes::{EntityType, Note, NoteType};
 use project_orchestrator::obrain::{
     methodes_qui_servent, refusees_analytics, Creation, Interruption, NonPorte, ObrainGraphStore,
@@ -82,6 +83,17 @@ fn aretes_brutes(db: &obrain_engine::ObrainDB, type_: &str) -> Vec<Brute> {
     }
     v.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     v
+}
+
+/// The node of the note `id`.
+fn note_brute(db: &obrain_engine::ObrainDB, id: Uuid) -> obrain_common::types::NodeId {
+    let id = id.to_string();
+    let du_bon_id = |n: &obrain_common::types::NodeId| {
+        db.get_node(*n)
+            .is_some_and(|x| x.get_property("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+    };
+    let mut notes = db.store().nodes_by_label("Note").into_iter();
+    notes.find(du_bon_id).expect("la note est dans la base")
 }
 
 fn poids(b: &Brute) -> f64 {
@@ -457,8 +469,8 @@ async fn parallel_edges_refuse_a_write_that_must_choose() {
 }
 
 /// `coactivate_session`: scoped to the given project, a fixed +0.2, two edges per pair, and
-/// the rule, measure, date and session recorded on each; `decayed_at` only on the first
-/// direction (as the Cypher's two `SET`s).
+/// the rule, measure, date and session recorded on each; `decayed_at` on BOTH directions, or the
+/// next forgetting pass would charge one of them for the time before the session.
 #[tokio::test]
 async fn coactivation_records_its_provenance_on_each_edge() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,12 +511,7 @@ async fn coactivation_records_its_provenance_on_each_edge() {
 
     let b = base_brute(&base, |db| aretes_brutes(db, "SYNAPSE")).await;
     assert_eq!(b.len(), 2);
-    let (premier, second) = if b[0].0 == a[0].id.to_string() {
-        (&b[0], &b[1])
-    } else {
-        (&b[1], &b[0])
-    };
-    for e in [premier, second] {
+    for e in &b {
         assert_eq!(e.2["rule"].as_str(), Some("co_activation"));
         assert_eq!(e.2["measure"].as_str(), Some("3 notes read together"));
         assert_eq!(
@@ -513,9 +520,107 @@ async fn coactivation_records_its_provenance_on_each_edge() {
         );
         assert!(e.2.contains_key("at") && e.2.contains_key("last_reinforced_at"));
         assert_eq!(e.2["reinforcement_count"].as_int64(), Some(2));
+        assert_eq!(e.2["decayed_at"], e.2["last_reinforced_at"]);
     }
-    assert!(premier.2.contains_key("decayed_at"));
-    assert!(!second.2.contains_key("decayed_at"));
+}
+
+/// A note at the degree ceiling: the pair it is refused writes nothing at all, and its archive is
+/// still there. The direction that already exists is reinforced, the one it misses is not created.
+/// A complete pair never reads its archive, so two parallel ones do not stop a reinforcement; the
+/// same two refuse a revival, which would have to choose.
+#[tokio::test]
+async fn a_full_note_keeps_its_archives_and_gets_no_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let plafond = DecayPolicy::default().max_degree;
+    let n: Vec<Uuid>;
+    {
+        let store = open(&base).await;
+        let p = projet_actif(&store).await;
+        n = des_notes(&store, Some(p.id), plafond + 5)
+            .await
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        store.close().await.unwrap();
+    }
+    // `plein` → `plafond` notes, of which `demi`. From the others: `demi` → `plein` is missing,
+    // `complete` ↔ `plein` is whole and has two archives, `oubliee` → `plein` is one archive.
+    let (plein, oubliee, x, y, z) = (n[0], n[1], n[2], n[3], n[4]);
+    let (demi, complete) = (n[5], n[6]);
+    let voisins = n[5..].to_vec();
+    base_brute(&base, move |db| {
+        let vers = |de: Uuid, vers: Uuid, type_: &str, poids: f64| {
+            db.create_edge_with_props(
+                note_brute(db, de),
+                note_brute(db, vers),
+                type_,
+                [("weight", Value::from(poids))],
+            );
+        };
+        for v in voisins {
+            vers(plein, v, "SYNAPSE", 0.6);
+        }
+        vers(complete, plein, "SYNAPSE", 0.6);
+        for poids in [0.9, 0.8] {
+            vers(complete, plein, "FORGOTTEN", poids);
+            vers(x, y, "FORGOTTEN", poids);
+        }
+        vers(oubliee, plein, "FORGOTTEN", 0.7);
+    })
+    .await;
+
+    let store = open(&base).await;
+    assert_eq!(
+        store
+            .reinforce_synapses(&[plein, oubliee], 0.1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.reinforce_synapses(&[demi, plein], 0.1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .reinforce_synapses(&[plein, complete], 0.1)
+            .await
+            .unwrap(),
+        2
+    );
+    let e = store.reinforce_synapses(&[x, y], 0.1).await.unwrap_err();
+    assert!(format!("{e:#}").contains("parallèles"), "{e:#}");
+    // Two notes with room, in a set with the full one.
+    assert_eq!(
+        store
+            .reinforce_synapses(&[plein, oubliee, z], 0.1)
+            .await
+            .unwrap(),
+        2
+    );
+    store.close().await.unwrap();
+
+    let (synapses, oublis) = base_brute(&base, |db| {
+        (aretes_brutes(db, "SYNAPSE"), aretes_brutes(db, "FORGOTTEN"))
+    })
+    .await;
+    let poids = |v: &[Brute], de: Uuid, vers: Uuid| -> Vec<f64> {
+        v.iter()
+            .filter(|b| b.0 == de.to_string() && b.1 == vers.to_string())
+            .map(|b| b.2["weight"].as_float64().unwrap())
+            .collect()
+    };
+    let sortantes = synapses.iter().filter(|b| b.0 == plein.to_string());
+    assert_eq!(sortantes.count(), plafond);
+    assert!(proche(poids(&synapses, plein, demi)[0], 0.7));
+    assert!(poids(&synapses, demi, plein).is_empty());
+    assert!(proche(poids(&synapses, plein, complete)[0], 0.7));
+    assert!(proche(poids(&synapses, complete, plein)[0], 0.7));
+    assert_eq!(poids(&synapses, oubliee, z), [0.5]);
+    assert_eq!(poids(&oublis, oubliee, plein), [0.7], "the archive stays");
+    assert_eq!(poids(&oublis, complete, plein).len(), 2, "never read");
+    assert_eq!(poids(&oublis, x, y).len(), 2);
 }
 
 /// `weaken_node_synapses`: every edge of the node (both directions, a decision too) loses

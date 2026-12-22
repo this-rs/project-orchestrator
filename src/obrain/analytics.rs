@@ -1,9 +1,9 @@
 //! `AnalyticsStore` on obrain, in four sub-lots: A1 ("profiles, rules, routing, settings"),
 //! A2 delegated to `synapse.rs` ("the neural layer of the notes": synapses, energy, scars,
 //! the deep-maintenance clock), the memory-and-maintenance lot (`memoire.rs`), and the
-//! "agents and views" lot (`agent.rs`, `vues.rs`, 15 methods that delegate there): 79 of the
+//! "agents and views" lot (`agent.rs`, `vues.rs`, 15 methods that delegate there): 81 of the
 //! 147 methods serve, `run_data_migrations` answers its documented "no migration", and the
-//! 67 others are refused by name in this very `impl` ([`REFUSEES`]). Nothing here answers an
+//! 65 others are refused by name in this very `impl` ([`REFUSEES`]). Nothing here answers an
 //! empty or default value in place of a
 //! refusal. The classification of the 145 methods into sub-lots is in
 //! `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` : sous-lots").
@@ -1204,8 +1204,6 @@ pub(super) const REFUSEES: &[&str] = &[
     "AnalyticsStore::schema_catalog",
     "AnalyticsStore::causal_walk",
     "AnalyticsStore::typed_path",
-    "AnalyticsStore::count_inactive_synapses",
-    "AnalyticsStore::archive_inactive_synapses",
 ];
 
 #[async_trait]
@@ -1808,12 +1806,11 @@ impl AnalyticsStore for ObrainGraphStore {
     ) -> Result<crate::neurons::forgetting::PassReport> {
         self.synapses_oublier(policy, Some(_project_id)).await
     }
-    // REFUSED: the dead-end archive of main (#1479) is not ported to `memoire.rs` yet.
     async fn count_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<(usize, usize)> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::count_inactive_synapses").into())
+        self.synapses_mortes_compter(project_id).await
     }
     async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> Result<usize> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::archive_inactive_synapses").into())
+        self.synapses_mortes_archiver(project_id).await
     }
     async fn weaken_node_synapses(
         &self,
@@ -2230,7 +2227,7 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
-        assert_eq!(REFUSEES.len(), 67);
+        assert_eq!(REFUSEES.len(), 65);
     }
 
     /// The reserved keys of `trigger::cle_reservee` never collide on a value that

@@ -945,6 +945,28 @@ jobs:
           set -o pipefail
           cargo test --features obrain-backend --test obrain_dates 2>&1 | tee /tmp/dates.log
           grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/dates.log
+      # The portage suites no other step names. Measured on 22/12/2026: `obrain_agents`,
+      # `obrain_analytics`, `obrain_memoire`, `obrain_neural` and `obrain_recherche` (123 tests)
+      # were run by NO job — nextest builds the default features, where
+      # `#![cfg(feature = "obrain-backend")]` empties them, and clippy only type-checks them.
+      # The list is DERIVED from the files, minus the ones run elsewhere: a new suite runs here
+      # by default, it cannot be forgotten. Elsewhere: the steps of this job, and
+      # `obrain-migrateur-reel` for the two that need a disposable Neo4j.
+      - name: Run every other obrain portage suite
+        run: |
+          set -o pipefail
+          ailleurs=" obrain_backend obrain_taches obrain_dates obrain_d03_direct_start_staging obrain_migrateur obrain_migrateur_tombstone "
+          lancees=0
+          for fichier in tests/obrain_*.rs; do
+            suite=$(basename "$fichier" .rs)
+            case "$ailleurs" in *" $suite "*) continue ;; esac
+            cargo test --locked --features obrain-backend --test "$suite" 2>&1 | tee "/tmp/$suite.log"
+            # A suite that ran nothing is the failure this step exists to prevent.
+            grep -E 'test result: ok\. [1-9][0-9]* passed' "/tmp/$suite.log"
+            lancees=$((lancees + 1))
+          done
+          echo "$lancees suites"
+          test "$lancees" -ge 5
       # C03: the cognitive-conversion witness runs here, whole (module tests included through
       # `#[path]`). No nextest selector lists it, so a green CI proved nothing about it.
       - name: Run the cognitive conversion witness
