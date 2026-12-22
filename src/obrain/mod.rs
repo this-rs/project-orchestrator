@@ -114,6 +114,7 @@ mod commit;
 mod constraint;
 mod conversations;
 mod decision;
+mod enrichissement;
 mod epistemique;
 mod featuregraph;
 mod federation;
@@ -138,6 +139,7 @@ mod skill;
 mod step;
 mod synapse;
 mod task;
+mod trace;
 mod trigger;
 mod vecteur;
 mod vues;
@@ -186,8 +188,8 @@ pub fn methodes_portees() -> &'static [&'static str] {
 }
 
 /// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
-/// (`note.rs`). Five more note methods refuse only in some cases, two of them on a base that
-/// holds no code (`epistemique.rs`).
+/// (`note.rs`). A few more refuse only for a code entity (`note/ancres.rs`), two others on a base
+/// that holds no code (`epistemique.rs`).
 pub fn refusees_note() -> &'static [&'static str] {
     note::REFUSEES
 }
@@ -1150,8 +1152,7 @@ impl ObrainGraphStore {
             .extend(rapport_releases.en_quarantaine);
         let espaces = workspace::IndexEspaces::reconstruire(&db, &projets, &mut rapport)
             .with_context(contexte)?;
-        let notes =
-            note::IndexNotes::reconstruire(&db, &projets, &mut rapport).with_context(contexte)?;
+        let notes = note::IndexNotes::reconstruire(&db, &mut rapport).with_context(contexte)?;
         conversations::achever_les_liens(&db, &mut rapport);
         let chat = chat::IndexChat::reconstruire(&db, &mut rapport).with_context(contexte)?;
         let decisions =
@@ -1232,8 +1233,9 @@ impl ObrainGraphStore {
         };
         // Last: its edges reach sessions, personas, projects, workspaces and runs, and are
         // resolved against the indexes above. So do those of the releases and milestones,
-        // against the tasks, the plans and the commits, and those of the sessions, against the
-        // tasks, the plans and the runs.
+        // against the tasks, the plans and the commits, those of the sessions, against the
+        // tasks, the plans and the runs, and those of the notes, against every domain.
+        note::ancres::resoudre(&db, &mut etat, &mut rapport);
         etat.epistemique = epistemique::IndexEpistemique::reconstruire(&db, &etat, &mut rapport);
         etat.liens = liens::IndexLiens::reconstruire(&db, &etat);
         let aretes = std::mem::take(&mut etat.chat.aretes);

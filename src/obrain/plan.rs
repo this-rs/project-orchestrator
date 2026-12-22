@@ -65,9 +65,6 @@
 //!   listed and counted under that project here, and not on Neo4j. It cannot be
 //!   told from a plan this backend wrote, which has no edge either; it also keeps
 //!   `delete_project` of that project refused.
-//! - Deleting a plan that a migrated note links (`LINKED_TO`) does not update the
-//!   note's unresolved anchors (`note.rs`): `get_note_anchors` of that note keeps
-//!   refusing until a restart, then answers. Strict side, transient.
 //! - An update writes its properties one by one (one WAL record each; obrain has
 //!   no multi-property write): a crash in the middle of `update_plan` can reopen
 //!   with the new title and the old description. Each state is a valid plan;
@@ -870,14 +867,14 @@ impl PlanStore for ObrainGraphStore {
         &self,
         task_ids: &[String],
     ) -> Result<std::collections::HashMap<String, crate::neo4j::plan::TaskEnrichmentCounts>> {
-        task::refus("PlanStore::get_task_enrichment_counts")
+        self.comptes_des_taches(task_ids)
     }
 
     async fn get_task_enrichment_data(
         &self,
         task_ids: &[String],
     ) -> Result<std::collections::HashMap<String, crate::neo4j::plan::TaskEnrichmentData>> {
-        task::refus("PlanStore::get_task_enrichment_data")
+        self.details_des_taches(task_ids)
     }
 
     async fn get_plan_critical_path(&self, plan_id: Uuid) -> Result<Vec<TaskNode>> {

@@ -64,14 +64,14 @@
 //!
 //! # Atomicity
 //!
-//! A creation follows the draft-marker protocol of `project.rs`. A cascade
-//! deletes the leaves first and the protocol node LAST, one durable commit at the
-//! end: a crash half-way leaves a protocol with fewer children, never children
-//! without their protocol, and a second `delete_protocol` finishes the job.
+//! A creation follows the draft-marker protocol of `project.rs`. A cascade marks
+//! the protocol first (`_suppression`), then deletes the leaves, the protocol node
+//! LAST, one durable commit at the end: opening finishes the one that was cut
+//! ([`achever_les_suppressions`]).
 //! Reads come from the in-memory index, which a write publishes only once durable.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Result};
@@ -83,7 +83,9 @@ use obrain_engine::ObrainDB;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::task::SUPPRESSION;
+use super::vues::aretes_de_type;
+use super::{liens, protocolrun, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::traits::ProtocolStore;
 use crate::protocol::{Protocol, ProtocolCategory, ProtocolState, ProtocolTransition};
 
@@ -396,6 +398,62 @@ pub(super) fn supprimer_detache(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<(
     supprimer(w, noeud)
 }
 
+/// A text property of a node, when it has one.
+pub(super) fn texte_de(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
+    let n = db.get_node(noeud)?;
+    Some(n.get_property(cle)?.as_str()?.to_string())
+}
+
+/// The nodes of this label whose deletion has started.
+pub(super) fn marques(db: &ObrainDB, etiquette: &str) -> Vec<NodeId> {
+    let marque = |n: &NodeId| {
+        let n = db.get_node(*n);
+        n.is_some_and(|n| n.get_property(SUPPRESSION).is_some())
+    };
+    let noeuds = db.store().nodes_by_label(etiquette).into_iter();
+    noeuds.filter(marque).collect()
+}
+
+/// Finishes the deletions of protocols that were cut: each goes with its states, its transitions
+/// and its runs, those that name it and those that its edges reach. How many there were.
+fn achever_les_suppressions(db: &ObrainDB) -> usize {
+    let marques = marques(db, PROTOCOLE);
+    let ids: HashSet<String> = marques
+        .iter()
+        .filter_map(|n| texte_de(db, *n, "id"))
+        .collect();
+    let mut emportes: HashSet<NodeId> = HashSet::new();
+    for noeud in &marques {
+        for (sens, type_) in [
+            (Direction::Outgoing, "HAS_STATE"),
+            (Direction::Outgoing, "HAS_TRANSITION"),
+            (Direction::Incoming, "INSTANCE_OF"),
+        ] {
+            emportes.extend(
+                aretes_de_type(db, *noeud, sens, type_)
+                    .into_iter()
+                    .map(|(n, _)| n),
+            );
+        }
+    }
+    let siens = |etiquette: &str| -> Vec<NodeId> {
+        if marques.is_empty() {
+            return vec![];
+        }
+        let nomme = |n: &NodeId| {
+            emportes.contains(n)
+                || texte_de(db, *n, "protocol_id").is_some_and(|id| ids.contains(&id))
+        };
+        let noeuds = db.store().nodes_by_label(etiquette).into_iter();
+        noeuds.filter(nomme).collect()
+    };
+    protocolrun::supprimer_a_l_ouverture(db, &siens("ProtocolRun"));
+    for noeud in siens(ETAT).iter().chain(&siens(TRANSITION)).chain(&marques) {
+        task::supprimer_a_l_ouverture(db, *noeud);
+    }
+    marques.len()
+}
+
 // ============================================================================
 // Encoding and decoding of the three entities
 // ============================================================================
@@ -601,6 +659,7 @@ impl IndexProtocoles {
     /// decode, repeats an id, or names a protocol that is not there is named in
     /// the report and left untouched.
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Self {
+        rapport.suppressions_achevees += achever_les_suppressions(db);
         let mut index = Self::default();
         for f in charger(db, PROTOCOLE, rapport, &lire_protocole) {
             if index.protocoles.contains_key(&f.valeur.id) {
@@ -648,7 +707,7 @@ impl IndexProtocoles {
                 }
             }
         }
-        let servis: std::collections::HashSet<NodeId> = index
+        let servis: HashSet<NodeId> = index
             .etats
             .values()
             .map(|f| f.noeud)
@@ -872,41 +931,39 @@ impl ProtocolStore for ObrainGraphStore {
                         .collect();
                     let (runs, etats_runtime) = etat.runs.du_protocole(id);
                     // The runtime states of every run reached, served or not.
-                    let ids_runs: std::collections::HashSet<Uuid> = runs
+                    let ids_runs: HashSet<Uuid> = runs
                         .iter()
                         .map(|(i, _)| *i)
                         .chain(runs_hors_index.iter().filter_map(|(i, _)| *i))
                         .collect();
                     detaches.extend(etat.runs.etats_hors_index_des(&ids_runs));
                     // A node the index serves is deleted in its own place below.
-                    let servis: std::collections::HashSet<NodeId> = etats
+                    let servis: HashSet<NodeId> = etats
                         .iter()
                         .chain(&transitions)
                         .chain(&runs)
                         .chain(&etats_runtime)
                         .map(|(_, n)| *n)
                         .collect();
-                    let mut vus = std::collections::HashSet::new();
+                    let mut vus = HashSet::new();
                     detaches.retain(|n| !servis.contains(n) && vus.insert(*n));
                     (f.noeud, etats, transitions, runs, etats_runtime, detaches)
                 };
-                // Leaves first, the protocol node last (module doc).
-                for (_, n) in &etats_runtime {
-                    supprimer_detache(w, *n)?;
-                }
-                for n in &detaches {
-                    supprimer_detache(w, *n)?;
-                }
-                for (_, n) in &runs {
-                    supprimer_detache(w, *n)?;
-                }
-                for (_, n) in &etats {
-                    supprimer_detache(w, *n)?;
-                }
-                for (_, n) in &transitions {
-                    supprimer_detache(w, *n)?;
-                }
-                supprimer_detache(w, noeud)?;
+                // The marker first, then the leaves, the protocol node last (module doc).
+                task::ecritures(w, |w| {
+                    // The nodes the index does not serve are marked too: once their edges are
+                    // gone, nothing else says they were of this protocol.
+                    for n in [&noeud].into_iter().chain(&detaches) {
+                        w.etape()?;
+                        w.poser(*n, SUPPRESSION, Value::from(true));
+                    }
+                    let servis = [&etats_runtime, &runs, &etats, &transitions];
+                    let servis = servis.into_iter().flatten().map(|(_, n)| n);
+                    for n in detaches.iter().chain(servis).chain([&noeud]) {
+                        supprimer_detache(w, *n)?;
+                    }
+                    Ok(())
+                })?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 etat.runs.retirer(
@@ -919,7 +976,7 @@ impl ProtocolStore for ObrainGraphStore {
                 for (i, _) in &transitions {
                     etat.protocoles.transitions.remove(i);
                 }
-                let detaches: std::collections::HashSet<NodeId> = detaches.into_iter().collect();
+                let detaches: HashSet<NodeId> = detaches.into_iter().collect();
                 etat.protocoles
                     .hors_index
                     .retain(|(n, _)| !detaches.contains(n));
@@ -1014,7 +1071,7 @@ impl ProtocolStore for ObrainGraphStore {
                 else {
                     return Ok(false);
                 };
-                supprimer(w, noeud)?;
+                liens::supprimer_avec_ses_liens(w, format!("l'état {state_id}"), noeud)?;
                 w.rendre_durable()?;
                 w.index_mut()?.protocoles.etats.remove(&state_id);
                 Ok(true)
@@ -1086,7 +1143,8 @@ impl ProtocolStore for ObrainGraphStore {
                 else {
                     return Ok(false);
                 };
-                supprimer(w, noeud)?;
+                let quoi = format!("la transition {transition_id}");
+                liens::supprimer_avec_ses_liens(w, quoi, noeud)?;
                 w.rendre_durable()?;
                 w.index_mut()?.protocoles.transitions.remove(&transition_id);
                 Ok(true)

@@ -102,8 +102,8 @@ use uuid::Uuid;
 
 use super::protocol::{
     chaine, charger, creer, date_facultative, date_requise, enumeration, enumeration_requise,
-    facultative, json_attendu, non_signe, relire, requise, supprimer, supprimer_detache,
-    texte_attendu, uuid_facultatif, uuid_requis, Fiche, Lecteur,
+    facultative, json_attendu, marques, non_signe, relire, requise, supprimer, supprimer_detache,
+    texte_attendu, texte_de, uuid_facultatif, uuid_requis, Fiche, Lecteur,
 };
 use super::{task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::protocol::ProducedArtefact;
@@ -129,34 +129,27 @@ fn texte(s: impl Into<String>) -> Value {
     Value::from(s.into())
 }
 
-/// Finishes the deletions of runs that were cut: each marked run goes with its runtime states
-/// and its edges. How many there were.
+/// Finishes the deletions of runs that were cut. How many there were.
 fn achever_les_suppressions(db: &ObrainDB) -> usize {
-    let store = db.store();
-    let texte_de = |noeud: NodeId, cle: &str| {
-        let n = db.get_node(noeud)?;
-        Some(n.get_property(cle)?.as_str()?.to_string())
-    };
-    let marque = |n: &NodeId| {
-        let n = db.get_node(*n);
-        n.is_some_and(|n| n.get_property(SUPPRESSION).is_some())
-    };
-    let marques: Vec<NodeId> = store
-        .nodes_by_label(RUN)
-        .into_iter()
-        .filter(marque)
-        .collect();
-    for noeud in &marques {
-        if let Some(id) = texte_de(*noeud, "id") {
-            for etat in store.nodes_by_label(ETAT_RUNTIME) {
-                if texte_de(etat, "run_id").as_ref() == Some(&id) {
-                    task::supprimer_a_l_ouverture(db, etat);
-                }
-            }
+    let marques = marques(db, RUN);
+    supprimer_a_l_ouverture(db, &marques);
+    marques.len()
+}
+
+/// At open: deletes these runs, each with its runtime states and its edges.
+pub(super) fn supprimer_a_l_ouverture(db: &ObrainDB, runs: &[NodeId]) {
+    if runs.is_empty() {
+        return;
+    }
+    let ids: HashSet<String> = runs.iter().filter_map(|n| texte_de(db, *n, "id")).collect();
+    for etat in db.store().nodes_by_label(ETAT_RUNTIME) {
+        if texte_de(db, etat, "run_id").is_some_and(|run| ids.contains(&run)) {
+            task::supprimer_a_l_ouverture(db, etat);
         }
+    }
+    for noeud in runs {
         task::supprimer_a_l_ouverture(db, *noeud);
     }
-    marques.len()
 }
 
 /// The `PRODUCED_DURING` edges of a node in this direction: the node at the other end, the

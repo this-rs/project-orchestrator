@@ -25,8 +25,8 @@
 //!
 //! # Writes
 //!
-//! An edge and its properties are as many engine writes. The whole link goes first on the session,
-//! in one property: from there, opening finishes it ([`achever_les_liens`]).
+//! A link is written whole, from the session ([`trace::tracer`]); opening finishes the one that was
+//! cut ([`achever_les_liens`]).
 //!
 //! # Orders
 //!
@@ -42,21 +42,17 @@ use std::fmt;
 use anyhow::{bail, Result};
 use chrono::Utc;
 use obrain_common::types::{EdgeId, NodeId, Value};
-use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::chat::AreteDeSession;
 use super::plan::Entree as EntreePlan;
-use super::task::{self, ecritures, EntreeTache};
-use super::{Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use super::task::{self, EntreeTache};
+use super::{trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 
 pub(super) const ASSOCIE: &str = "ASSOCIATED_WITH";
 pub(super) const DU_RUN: &str = "SPAWNED_BY_RUN";
-/// The link being written, on the `ChatSession` node.
-const COMMENCE: &str = "_lien";
 /// The source of a link that the runner's execution makes.
 const RUNNER: &str = "runner";
 /// The source of an association that carries none.
@@ -231,93 +227,16 @@ fn complet(raisons: Option<&Vec<String>>, quoi: impl fmt::Display) -> Result<()>
     Ok(())
 }
 
-// ============================================================================
-// Writing a link
-// ============================================================================
-
-/// A link that is being written.
-#[derive(Serialize, Deserialize)]
-struct LienCommence {
-    relation: String,
-    vers: u64,
-    proprietes: Vec<(String, String)>,
-}
-
-/// Draws the edge, or takes the one that is there, and gives it these properties.
-fn tracer(
-    w: &mut Ecriture<'_>,
-    session: NodeId,
-    vers: NodeId,
-    relation: &str,
-    existante: Option<EdgeId>,
-    proprietes: Vec<(&str, String)>,
-) -> Result<EdgeId> {
-    w.verifier_vivants(&[session, vers], &format!("lien {relation}"))?;
-    let commence = serde_json::to_string(&LienCommence {
-        relation: relation.to_string(),
-        vers: vers.as_u64(),
-        proprietes: proprietes
-            .iter()
-            .map(|(cle, valeur)| (cle.to_string(), valeur.clone()))
-            .collect(),
-    })?;
-    ecritures(w, |w| {
-        w.etape()?;
-        w.poser(session, COMMENCE, Value::from(commence));
-        let arete = match existante {
-            Some(arete) => arete,
-            None => {
-                w.etape()?;
-                w.db.create_edge(session, vers, relation)
-            }
-        };
-        for (cle, valeur) in proprietes {
-            w.etape()?;
-            w.poser_arete(arete, cle, Value::from(valeur));
-        }
-        w.etape()?;
-        w.db.remove_node_property(session, COMMENCE);
-        Ok(arete)
-    })
-}
-
 /// At open, before the sessions are read: finishes the link that each of them says is under way.
 pub(super) fn achever_les_liens(db: &ObrainDB, rapport: &mut RapportOuverture) {
-    let store = db.store();
-    for session in store.nodes_by_label("ChatSession") {
-        let brut = db.get_node(session).and_then(|n| {
-            let v = n.get_property(COMMENCE)?;
-            v.as_str().map(str::to_string)
-        });
-        let Some(brut) = brut else {
-            continue;
-        };
-        let Ok(lien) = serde_json::from_str::<LienCommence>(&brut) else {
-            rapport.en_quarantaine.push(format!(
-                "nœud ChatSession {session:?} : `{COMMENCE}` illisible, le lien commencé reste tel quel"
-            ));
-            continue;
-        };
-        let vers = NodeId::new(lien.vers);
-        if db.get_node(vers).is_some() {
-            let sienne = |(cible, arete): &(NodeId, EdgeId)| {
-                *cible == vers
-                    && db
-                        .get_edge(*arete)
-                        .is_some_and(|e| *e.edge_type == *lien.relation)
-            };
-            let sortantes = store.edges_from(session, Direction::Outgoing);
-            let deja = sortantes.into_iter().find(sienne).map(|(_, arete)| arete);
-            let arete = deja.unwrap_or_else(|| db.create_edge(session, vers, &lien.relation));
-            for (cle, valeur) in lien.proprietes {
-                // hors-poser: a word, an id or a date, which the WAL recovers
-                db.set_edge_property(arete, &cle, Value::from(valeur));
-            }
-        }
-        db.remove_node_property(session, COMMENCE);
-        rapport.mises_a_jour_achevees += 1;
+    for session in db.store().nodes_by_label("ChatSession") {
+        trace::achever(db, session, rapport);
     }
 }
+
+// ============================================================================
+// The methods
+// ============================================================================
 
 impl ObrainGraphStore {
     pub(super) async fn associer(
@@ -349,10 +268,10 @@ impl ObrainGraphStore {
                     (de, vers)
                 };
                 let proprietes = vec![
-                    ("source", source.clone()),
-                    ("created_at", Utc::now().to_rfc3339()),
+                    ("source", Value::from(source.clone())),
+                    ("created_at", Value::from(Utc::now().to_rfc3339())),
                 ];
-                tracer(w, de, vers, ASSOCIE, None, proprietes)?;
+                trace::tracer(w, de, vers, ASSOCIE, None, proprietes)?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 etat.conversations.associer(session, cible, &source);
@@ -385,13 +304,14 @@ impl ObrainGraphStore {
                     let existante = siens.and_then(|m| m.get(&run)).map(|l| l.arete);
                     (de, vers, existante)
                 };
-                let vide = |id: Option<Uuid>| id.map(|id| id.to_string()).unwrap_or_default();
+                let vide =
+                    |id: Option<Uuid>| Value::from(id.map(|id| id.to_string()).unwrap_or_default());
                 let mut proprietes = vec![("plan_id", vide(plan)), ("task_id", vide(tache))];
                 if existante.is_none() {
-                    proprietes.push(("run_id", run.to_string()));
-                    proprietes.push(("created_at", Utc::now().to_rfc3339()));
+                    proprietes.push(("run_id", Value::from(run.to_string())));
+                    proprietes.push(("created_at", Value::from(Utc::now().to_rfc3339())));
                 }
-                let arete = tracer(w, de, vers, DU_RUN, existante, proprietes)?;
+                let arete = trace::tracer(w, de, vers, DU_RUN, existante, proprietes)?;
                 w.rendre_durable()?;
                 let lien = LienDeRun { arete, plan, tache };
                 let mut etat = w.index_mut()?;
@@ -407,7 +327,7 @@ impl ObrainGraphStore {
     // ------------------------------------------------------------------
 
     pub(super) fn liens_de_session(&self, session: Uuid) -> Result<LinkedSessionInfo> {
-        self.lire(|db, etat| Ok(liens_de(db, etat, session)?.unwrap_or_default()))
+        self.lire(|_, etat| Ok(liens_de(etat, session)?.unwrap_or_default()))
     }
 
     /// One entry per session that exists.
@@ -415,10 +335,10 @@ impl ObrainGraphStore {
         &self,
         sessions: &[Uuid],
     ) -> Result<HashMap<Uuid, LinkedSessionInfo>> {
-        self.lire(|db, etat| {
+        self.lire(|_, etat| {
             let mut tous = HashMap::new();
             for session in sessions {
-                if let Some(liens) = liens_de(db, etat, *session)? {
+                if let Some(liens) = liens_de(etat, *session)? {
                     tous.insert(*session, liens);
                 }
             }
@@ -490,7 +410,7 @@ impl ObrainGraphStore {
 /// A task that the runner executed and that is associated too comes twice, with each source; the
 /// plan of an associated task is said to come from the runner. Both are what the reference
 /// answers.
-fn liens_de(db: &ObrainDB, etat: &Etat, session: Uuid) -> Result<Option<LinkedSessionInfo>> {
+fn liens_de(etat: &Etat, session: Uuid) -> Result<Option<LinkedSessionInfo>> {
     if etat.chat.session(session)?.is_none() {
         return Ok(None);
     }
@@ -527,7 +447,7 @@ fn liens_de(db: &ObrainDB, etat: &Etat, session: Uuid) -> Result<Option<LinkedSe
     plans.extend(par_date(directs));
     let mut rfcs = BTreeMap::new();
     for (e, _) in &plans {
-        for rfc in etat.notes.rfcs_de(db, e.noeud)? {
+        for rfc in etat.notes.rfcs_de(e.noeud)? {
             let cle = (rfc.created_at, rfc.id);
             rfcs.insert(cle, LinkedRfcInfo::of_note(rfc.id, &rfc.content));
         }

@@ -580,6 +580,17 @@ impl IndexDecisions {
         self.entrees_des_taches(&HashSet::from([tache]))
     }
 
+    /// How many decisions each of these tasks has; `Err` when one of them could not be read.
+    pub(super) fn compter_par_tache(&self, taches: &HashSet<Uuid>) -> Result<HashMap<Uuid, usize>> {
+        let mut comptes = HashMap::new();
+        for e in self.entrees_des_taches(taches)? {
+            for tache in e.attaches.taches.iter().filter(|t| taches.contains(*t)) {
+                *comptes.entry(*tache).or_insert(0) += 1;
+            }
+        }
+        Ok(comptes)
+    }
+
     /// The decisions of these tasks, each one once, the first one first; `Err` when one of them
     /// could not be read.
     fn entrees_des_taches(&self, taches: &HashSet<Uuid>) -> Result<Vec<&EntreeDecision>> {

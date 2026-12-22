@@ -946,7 +946,7 @@ impl ReleaseStore for ObrainGraphStore {
                     (e.noeud, e.valeur.project_id)
                 };
                 let porteur = Porteur::Release(release_id);
-                liens::supprimer_porteur(w, porteur, noeud)?;
+                liens::supprimer_avec_ses_liens(w, porteur, noeud)?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 etat.liens.oublier_porteur(porteur);
@@ -1478,7 +1478,7 @@ impl ReleaseStore for ObrainGraphStore {
                     (j.noeud, j.valeur.project_id)
                 };
                 let porteur = Porteur::Jalon(milestone_id);
-                liens::supprimer_porteur(w, porteur, noeud)?;
+                liens::supprimer_avec_ses_liens(w, porteur, noeud)?;
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 etat.liens.oublier_porteur(porteur);

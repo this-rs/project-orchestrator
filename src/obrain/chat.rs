@@ -628,6 +628,10 @@ pub(super) struct IndexChat {
     sessions: HashMap<Uuid, EntreeSession>,
     /// parent session id → child session ids (SPAWNED_BY edge).
     enfants_de: HashMap<Uuid, BTreeSet<Uuid>>,
+    /// parent session id → how many of its children could not be read at open.
+    enfants_illisibles: HashMap<Uuid, usize>,
+    /// The tasks that a `SPAWNED_BY` edge names when one of its two sessions could not be read.
+    taches_illisibles: HashSet<Uuid>,
     /// session id → its events, ordered by seq.
     evenements: HashMap<Uuid, Vec<EntreeEvenement>>,
     /// (scope, key) → LlmSetting node.
@@ -716,6 +720,35 @@ impl IndexChat {
     pub(super) fn origine(&self, id: Uuid) -> Option<(Uuid, Option<Uuid>, Option<Uuid>)> {
         let parent = self.sessions.get(&id)?.parent.as_ref()?;
         Some((parent.parent_id, parent.run_id, parent.task_id))
+    }
+
+    /// The sessions started for these tasks (`SPAWNED_BY {task_id}`), the oldest first, each with
+    /// its node and the number of sessions started from it. `Err` when one of them could not be
+    /// read.
+    pub(super) fn lancees_pour(
+        &self,
+        taches: &HashSet<Uuid>,
+    ) -> Result<HashMap<Uuid, Vec<(&ChatSessionNode, NodeId, usize)>>> {
+        if let Some(tache) = taches.iter().find(|t| self.taches_illisibles.contains(t)) {
+            bail!(
+                "tâche {tache} : une session lancée pour elle n'a pas pu être lue à l'ouverture \
+                 (quarantaine) ; la réponse serait partielle, elle est refusée"
+            );
+        }
+        let mut lancees: HashMap<Uuid, Vec<_>> = HashMap::new();
+        for e in self.sessions.values() {
+            let tache = e.parent.as_ref().and_then(|p| p.task_id);
+            if let Some(tache) = tache.filter(|t| taches.contains(t)) {
+                let enfants = self.enfants_de.get(&e.session.id).map_or(0, BTreeSet::len);
+                let illisibles = self.enfants_illisibles.get(&e.session.id).unwrap_or(&0);
+                let siennes = lancees.entry(tache).or_default();
+                siennes.push((&e.session, e.noeud, enfants + illisibles));
+            }
+        }
+        for siennes in lancees.values_mut() {
+            siennes.sort_by_key(|(s, _, _)| (s.created_at, s.id));
+        }
+        Ok(lancees)
     }
 
     /// The node of a session this backend serves.
@@ -938,25 +971,25 @@ impl IndexChat {
                         arete,
                     });
                 }
-                let (Some(id), ARETE_SPAWNED) = (session, &*e.edge_type) else {
-                    continue;
-                };
-                let Some(cible_id) = db.get_node(cible).and_then(|n| {
-                    n.get_property("id")
-                        .and_then(|v| v.as_str().map(str::to_string))
-                }) else {
-                    continue;
-                };
-                let Ok(parent_id) = cible_id.parse::<Uuid>() else {
-                    continue;
-                };
-                if !index.sessions.contains_key(&parent_id) {
+                if &*e.edge_type != ARETE_SPAWNED {
                     continue;
                 }
                 let texte = |cle: &str| {
                     e.get_property(cle)
                         .and_then(|v| v.as_str().map(str::to_string))
                         .filter(|s| !s.is_empty())
+                };
+                let task_id = texte("task_id").and_then(|s| s.parse().ok());
+                let parent_id = db.get_node(cible).and_then(|n| {
+                    let id = n.get_property("id")?.as_str()?.parse::<Uuid>().ok()?;
+                    index.sessions.contains_key(&id).then_some(id)
+                });
+                let (Some(id), Some(parent_id)) = (session, parent_id) else {
+                    index.taches_illisibles.extend(task_id);
+                    if let Some(parent_id) = parent_id {
+                        *index.enfants_illisibles.entry(parent_id).or_insert(0) += 1;
+                    }
+                    continue;
                 };
                 liens.push((
                     id,
@@ -965,7 +998,7 @@ impl IndexChat {
                         parent_id,
                         spawn_type: texte("type"),
                         run_id: texte("run_id").and_then(|s| s.parse().ok()),
-                        task_id: texte("task_id").and_then(|s| s.parse().ok()),
+                        task_id,
                     },
                 ));
             }

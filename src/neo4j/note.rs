@@ -1533,6 +1533,24 @@ impl Neo4jClient {
     const DEFAULT_PROPAGATION_RELATIONS: &'static [&'static str] =
         &["CONTAINS", "IMPORTS", "CALLS"];
 
+    /// The relations a propagation follows: those asked for that are allowed, else the default.
+    pub(crate) fn propagation_relations(requested: Option<&[String]>) -> Vec<&'static str> {
+        let allowed = |r: &String| {
+            let upper = r.to_uppercase();
+            let mut relations = Self::ALLOWED_PROPAGATION_RELATIONS.iter();
+            relations.find(|allowed| **allowed == upper).copied()
+        };
+        let followed: Vec<_> = requested
+            .into_iter()
+            .flatten()
+            .filter_map(allowed)
+            .collect();
+        if followed.is_empty() {
+            return Self::DEFAULT_PROPAGATION_RELATIONS.to_vec();
+        }
+        followed
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn get_propagated_notes(
         &self,
@@ -1592,26 +1610,7 @@ impl Neo4jClient {
         // Build the relation traversal pattern from the whitelist.
         // If relation_types is None, use the default (CONTAINS|IMPORTS|CALLS).
         // Only whitelisted relations are allowed to prevent Cypher injection.
-        let rel_pattern = match relation_types {
-            Some(types) => {
-                let filtered: Vec<&str> = types
-                    .iter()
-                    .filter_map(|r| {
-                        let upper = r.to_uppercase();
-                        Self::ALLOWED_PROPAGATION_RELATIONS
-                            .iter()
-                            .find(|&&allowed| allowed == upper)
-                            .copied()
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    Self::DEFAULT_PROPAGATION_RELATIONS.join("|")
-                } else {
-                    filtered.join("|")
-                }
-            }
-            None => Self::DEFAULT_PROPAGATION_RELATIONS.join("|"),
-        };
+        let rel_pattern = Self::propagation_relations(relation_types).join("|");
 
         // Build the target match clause. For relative file paths, use ENDS WITH
         // to match against the suffix of the absolute path stored in Neo4j.

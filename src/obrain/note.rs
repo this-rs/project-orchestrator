@@ -20,43 +20,27 @@
 //!
 //! - a creation whose id is already taken is refused (Neo4j would create a
 //!   second node with the same id);
-//! - a note whose `created_by` names an agent (`agent:<uuid>`) is refused: the
-//!   Neo4j write also stamps the `Agent` node and its `AUTHORED` edge, and the
-//!   agent domain is not ported;
-//! - a link to an entity whose domain is not ported (anything but `Project`
-//!   and `Note`) is refused: the entity may exist in the Neo4j world, and an
-//!   edge to it cannot be written here without losing it silently;
-//! - a link to a `Project` or `Note` that this backend does not hold is a
-//!   no-op answered `Ok`, as Neo4j's `MATCH … MERGE` does;
-//! - an entity id is canonical (lowercase, hyphenated UUID) on both sides. A
-//!   request with another spelling is refused. A target STORED with another
-//!   spelling (a migrated `ABC…`) is the node `abc…`: `get_note_anchors` answers
-//!   `abc…` where Neo4j answers the stored value, and `link` /
-//!   `get_notes_for_entity` with `abc…` find it where Neo4j's exact match finds
-//!   nothing;
-//! - a base holding two `LINKED_TO` edges from one note to one target (Neo4j's
-//!   `MERGE` never writes that, a migration could) is not representable in the
-//!   index: `get_note_anchors` of the note, `link` / `unlink` of that target and
-//!   `get_notes_for_entity` of that target are refused by name. Deleting a `Note`
-//!   target removes both edges and lifts the refusal; for a `Project` target it
-//!   stays, as long as `delete_project` is refused;
-//! - an edge to a node quarantined at open (for instance an id already taken by
-//!   another node) is not a link of the indexed node: it counts as unresolved.
+//! - the pass that ages the notes (`update_staleness_scores`) refuses when a note
+//!   could not be read at open, as the other passes over the notes do.
+//!
+//! What a note is linked to, and what comes back from it, is in `note/ancres.rs`.
 //!
 //! # Reads are served from memory, a write is visible once durable
 //!
 //! Same discipline as `project.rs`: the decoded note and its links are held in
 //! `IndexNotes`, rebuilt from the base at open, and every write is published to
 //! the index only after its durability step. Per-project and global sets bound
-//! a project-scoped list to that project's notes. Entity links are indexed by
-//! `(entity, id)`, so `get_notes_for_entity` costs the links of that entity.
+//! a project-scoped list to that project's notes. Links are indexed by the node
+//! they reach, so `get_notes_for_entity` costs the links of that entity.
 //!
 //! # Atomicity
 //!
 //! The creation carries the draft marker `_brouillon` (see `project.rs`): the
 //! node, its properties and its `HAS_NOTE` edge are written under it, the marker
 //! is removed last (the commit point), and opening deletes any draft with its
-//! edges.
+//! edges. A deletion carries `_suppression` from its first write; a link goes first
+//! whole on the note (`trace.rs`), and so do the two properties of a note that
+//! becomes stale (`_maj`, `analytics.rs`): opening finishes what was cut.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -69,10 +53,11 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::vues::aretes_de_type;
+use super::analytics::{achever_la_mise_a_jour, poser_par_marqueur, sans_marqueur, MAJ};
+use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{project, synapse, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{synapse, trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::epistemic::model::{
     ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
 };
@@ -82,22 +67,21 @@ use crate::neo4j::traits::NoteStore;
 use crate::notes::provenance;
 use crate::notes::{
     EntityType, MemoryHorizon, Note, NoteAnchor, NoteAuthorKind, NoteFilters, NoteImportance,
-    NoteScope, NoteStatus, NoteType, PropagatedNote,
+    NoteScope, NoteStatus, NoteType, PropagatedNote, PropagationScope,
 };
 
+pub(super) mod ancres;
 mod vecteur;
 
 const LABEL: &str = "Note";
 const BROUILLON: &str = "_brouillon";
-const LIEN: &str = "LINKED_TO";
 const APPARTIENT: &str = "HAS_NOTE";
 const SUCCEDE: &str = "SUPERSEDES";
 
 /// The methods of `NoteStore` refused on every call, by name. Listed here so the
 /// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
-/// refusal from a port. Three more are ported and refuse only in some cases
-/// (`create_note` for an agent author, `list_notes` and
-/// `get_notes_needing_review` for a `workspace_slug`); they are not listed.
+/// refusal from a port. Those that write or read a link, and `get_propagated_notes`, are
+/// ported and refuse for a code entity (`ancres.rs`); they are not listed.
 pub const REFUSEES: &[&str] = &[
     "NoteStore::create_document",
     "NoteStore::get_document",
@@ -119,51 +103,7 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::propagate_note_via_protocol",
     "NoteStore::propagate_semantic_links",
     "NoteStore::semantic_anchor_note",
-    "NoteStore::anchor_orphan_notes_to_project",
-    "NoteStore::get_propagated_notes",
-    "NoteStore::get_workspace_notes_for_project",
-    "NoteStore::update_staleness_scores",
 ];
-
-/// Entity types whose domain this backend ports: the only ones it can link.
-fn entite_portee(t: &EntityType) -> bool {
-    matches!(t, EntityType::Project | EntityType::Note)
-}
-
-/// The domain of an entity this backend does not port, as a named refusal.
-fn refus_entite<T>(methode: &'static str, t: &EntityType) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(format!(
-        "entité `{t}` : son domaine n'est pas porté ; l'arête ne peut pas être écrite ici sans \
-         être perdue en silence"
-    )))
-}
-
-/// An entity id of a ported type must be canonical (UUID, lowercase, hyphenated). Two
-/// spellings of one node would otherwise give two links, since the index keys on the
-/// string. Refused by name, before any write. Neo4j silently matches nothing for the
-/// non-canonical spelling: a named divergence.
-fn id_entite_canonique(t: &EntityType, id: &str) -> Result<()> {
-    if entite_portee(t) {
-        let canonique = id.parse::<Uuid>().is_ok_and(|u| u.to_string() == id);
-        if !canonique {
-            bail!(
-                "identifiant d'entité non canonique « {id} » pour `{t}` (attendu : UUID en \
-                 minuscules, avec tirets) : refusé pour qu'un même nœud ne reçoive pas deux liens"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `link` / `unlink` to a target the base links with several edges (see
-/// `EntreeNote::doublons`): refused by name, before any write.
-fn refus_doublon<T>(methode: &'static str) -> Result<T> {
-    refus(
-        methode,
-        "la base a plusieurs arêtes LINKED_TO de cette note vers cette entité : l'index n'en \
-         garde qu'une, les autres resteraient sur disque",
-    )
-}
 
 /// Delete one edge of a note write. The engine refusing it means the index named an edge
 /// the base does not delete: base and index disagree, so the store is indeterminate until a
@@ -332,17 +272,6 @@ fn proprietes_de_creation(note: &Note) -> Result<Vec<(&'static str, Value)>> {
     Ok(p)
 }
 
-/// An edge `LINKED_TO` from a note to an entity, as the index holds it.
-#[derive(Clone)]
-struct Lien {
-    entite: EntityType,
-    id_entite: String,
-    arete: EdgeId,
-    signature_hash: Option<String>,
-    body_hash: Option<String>,
-    last_verified: DateTime<Utc>,
-}
-
 /// One note: where it lives in the base, what the base says about it (decoded
 /// once), its `updated_at`, and its links.
 #[derive(Clone)]
@@ -350,12 +279,11 @@ pub(super) struct EntreeNote {
     /// Links on disk that this backend does not resolve (an unported domain, or a
     /// missing target). Their presence makes `get_note_anchors` refuse by name.
     non_resolus: usize,
-    /// Targets `(entity type, entity id)` that a base migrated from Neo4j links with more
-    /// than one `LINKED_TO` edge. The index keeps one; `link` and `unlink` would leave the
-    /// others on disk (stale hashes, or a link back at the next open), so they refuse by
-    /// name for those targets.
+    /// Targets that a base migrated from Neo4j links with more than one `LINKED_TO` edge.
+    /// The index keeps one; `link` and `unlink` would leave the others on disk (stale
+    /// hashes, or a link back at the next open), so they refuse by name for those targets.
     /// The value is the number of extra edges (counted in `non_resolus` too).
-    doublons: BTreeMap<(String, String), usize>,
+    doublons: BTreeMap<NodeId, usize>,
     noeud: NodeId,
     note: Note,
     vecteur: vecteur::VecteurNote,
@@ -364,12 +292,12 @@ pub(super) struct EntreeNote {
     importance_projection: Option<String>,
     energie_projection: f64,
     mise_a_jour: Option<DateTime<Utc>>,
-    liens: Vec<Lien>,
+    liens: Vec<ancres::Lien>,
 }
 
 impl EntreeNote {
     /// Decode the node (one hydration) into an entry with the given links.
-    fn decoder(db: &ObrainDB, noeud: NodeId, liens: Vec<Lien>) -> Result<Self> {
+    fn decoder(db: &ObrainDB, noeud: NodeId, liens: Vec<ancres::Lien>) -> Result<Self> {
         decoder_note(noeud, &lecteur(db, noeud)?, liens)
     }
 }
@@ -390,7 +318,7 @@ fn lecteur(db: &ObrainDB, noeud: NodeId) -> Result<impl Fn(&str) -> Option<Value
 fn decoder_note(
     noeud: NodeId,
     get: &dyn Fn(&str) -> Option<Value>,
-    liens: Vec<Lien>,
+    liens: Vec<ancres::Lien>,
 ) -> Result<EntreeNote> {
     let chaine = |cle: &str| get(cle).and_then(|v| v.as_str().map(str::to_string));
     // The three shapes a stored date can take: ISO string, `Timestamp` (obrain's
@@ -533,8 +461,12 @@ pub(super) struct IndexNotes {
     par_projet: HashMap<Uuid, BTreeSet<Uuid>>,
     /// Notes with no project (`project_id` absent).
     globales: BTreeSet<Uuid>,
-    /// Notes linked to an entity, by `(entity type, entity id)`.
-    par_entite: HashMap<(String, String), BTreeSet<Uuid>>,
+    /// The notes linked to a node.
+    par_cible: HashMap<NodeId, BTreeSet<Uuid>>,
+    /// The nodes linked by a note that could not be read at open.
+    cibles_illisibles: HashSet<NodeId>,
+    /// The links met while the notes are read at open, until [`ancres::resoudre`] takes them.
+    aretes: Vec<ancres::Arete>,
     /// `Note` nodes left on disk at open because they could not be read (quarantined):
     /// a count over every note would miss them (see `sharing.rs`).
     en_quarantaine: usize,
@@ -546,27 +478,16 @@ impl IndexNotes {
         self.par_id.get(&id).map(|e| e.noeud)
     }
 
-    /// The RFCs linked to this node. Read from its edges: this index resolves the links to the
-    /// projects and the notes only ([`entite_portee`]). `Err` when a note linked to it is one that
-    /// could not be read: it may be an RFC.
-    pub(super) fn rfcs_de(&self, db: &ObrainDB, noeud: NodeId) -> Result<Vec<&Note>> {
-        let mut rfcs = Vec::new();
-        for (source, _) in aretes_de_type(db, noeud, Direction::Incoming, LIEN) {
-            let id = db.get_node(source).and_then(|n| {
-                let id = n.get_property("id")?;
-                id.as_str()?.parse::<Uuid>().ok()
-            });
-            let Some(e) = id.and_then(|id| self.par_id.get(&id)) else {
-                bail!(
-                    "une note liée ({source:?}) n'a pas pu être lue à l'ouverture (quarantaine) : \
-                     les RFC liées seraient partielles, elles sont refusées"
-                );
-            };
-            if e.note.note_type == NoteType::Rfc {
-                rfcs.push(&e.note);
-            }
+    /// The entry of a note, `None` when the base holds none of this id. `Err` when it holds one
+    /// that opening could not read.
+    fn entree(&self, id: Uuid) -> Result<Option<&EntreeNote>> {
+        if self.reserves.contains(&id) {
+            bail!(
+                "la note {id} est sur disque mais en quarantaine (illisible à l'ouverture) : le \
+                 backend obrain ne répond pas pour elle"
+            );
         }
-        Ok(rfcs)
+        Ok(self.par_id.get(&id))
     }
 
     /// The note this backend holds under `id`, and its node (none for an unknown id).
@@ -602,10 +523,7 @@ impl IndexNotes {
             }
         }
         for l in &e.liens {
-            self.par_entite
-                .entry((l.entite.to_string(), l.id_entite.clone()))
-                .or_default()
-                .insert(id);
+            self.par_cible.entry(l.cible).or_default().insert(id);
         }
         self.par_id.insert(id, e);
     }
@@ -627,15 +545,42 @@ impl IndexNotes {
             }
         }
         for l in &e.liens {
-            let cle = (l.entite.to_string(), l.id_entite.clone());
-            if let Some(s) = self.par_entite.get_mut(&cle) {
+            if let Some(s) = self.par_cible.get_mut(&l.cible) {
                 s.remove(&id);
                 if s.is_empty() {
-                    self.par_entite.remove(&cle);
+                    self.par_cible.remove(&l.cible);
                 }
             }
         }
         Some(e)
+    }
+
+    /// The notes of a project; else those of the projects of a workspace; else all of them.
+    fn du_perimetre(
+        &self,
+        etat: &Etat,
+        projet: Option<Uuid>,
+        espace: Option<&str>,
+    ) -> Vec<&EntreeNote> {
+        let projets = match (projet, espace) {
+            (Some(projet), _) => HashSet::from([projet]),
+            (None, Some(slug)) => etat.espaces.projets_du_slug(slug),
+            (None, None) => return self.par_id.values().collect(),
+        };
+        let ids = projets.iter().filter_map(|p| self.par_projet.get(p));
+        ids.flatten().filter_map(|id| self.par_id.get(id)).collect()
+    }
+
+    /// A note is gone, with its edges: those that linked it to something, and those of the
+    /// notes linked to it.
+    fn oublier(&mut self, id: Uuid, noeud: NodeId) {
+        self.desinscrire(id);
+        for source in self.par_cible.remove(&noeud).unwrap_or_default() {
+            if let Some(e) = self.par_id.get_mut(&source) {
+                e.liens.retain(|l| l.cible != noeud);
+                e.non_resolus -= e.doublons.remove(&noeud).unwrap_or(0);
+            }
+        }
     }
 
     /// Publish a new state of a note (after its durability step).
@@ -644,170 +589,81 @@ impl IndexNotes {
         self.inscrire(e);
     }
 
-    /// Rebuild the index from the persisted `Note` nodes at open: drafts are
-    /// deleted (with their edges), what cannot be addressed is quarantined, and
-    /// the links are read from the `LINKED_TO` edges. A scan of the notes and of
-    /// their out-edges: O(notes + their links), paid at open only.
-    pub(super) fn reconstruire(
-        db: &ObrainDB,
-        projets: &project::IndexProjets,
-        rapport: &mut RapportOuverture,
-    ) -> Result<Self> {
+    /// Rebuild the index from the persisted `Note` nodes at open: drafts are deleted (with
+    /// their edges), what a call left half way is finished, what cannot be addressed is
+    /// quarantined. The `LINKED_TO` edges met on the way are kept aside: what they reach is
+    /// known once every domain is ([`ancres::resoudre`]). A scan of the notes and of their
+    /// out-edges: O(notes + their links), paid at open only.
+    pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
         let store = db.store();
         let mut index = Self::default();
-        let mut vus: Vec<(NodeId, Uuid)> = Vec::new();
         for noeud in store.nodes_by_label(LABEL) {
-            let Some(n) = db.get_node(noeud) else {
-                index.en_quarantaine += 1;
-                rapport
-                    .en_quarantaine
-                    .push(format!("nœud Note {noeud:?} : illisible"));
-                continue;
-            };
-            let get = |cle: &str| {
-                n.get_property(cle)
-                    .filter(|v| !matches!(v, Value::Null))
-                    .cloned()
-            };
-            if get(BROUILLON).is_some() || (n.properties.is_empty() && store.out_degree(noeud) == 0)
-            {
-                for (_, arete) in store.edges_from(noeud, Direction::Outgoing) {
-                    db.delete_edge(arete);
-                }
-                for (_, arete) in store.edges_from(noeud, Direction::Incoming) {
-                    db.delete_edge(arete);
-                }
-                db.delete_node(noeud);
-                rapport.brouillons_supprimes += 1;
+            let mut n = db.get_node(noeud);
+            let porte = |cle: &str| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
+            if porte(SUPPRESSION) {
+                supprimer_a_l_ouverture(db, noeud);
+                rapport.suppressions_achevees += 1;
                 continue;
             }
-            let entree = match decoder_note(noeud, &get, vec![]) {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(id) =
-                        get("id").and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
-                    {
-                        index.reserves.insert(id);
+            if porte(MAJ) || porte(trace::COMMENCE) {
+                if achever_la_mise_a_jour(db, noeud) {
+                    rapport.mises_a_jour_achevees += 1;
+                }
+                trace::achever(db, noeud, rapport);
+                n = db.get_node(noeud);
+            }
+            let lue = match n {
+                None => Err(anyhow!("illisible")),
+                Some(n) => {
+                    let get = |cle: &str| {
+                        n.get_property(cle)
+                            .filter(|v| !matches!(v, Value::Null))
+                            .cloned()
+                    };
+                    let vide = n.properties.is_empty() && store.out_degree(noeud) == 0;
+                    if get(BROUILLON).is_some() || vide {
+                        supprimer_a_l_ouverture(db, noeud);
+                        rapport.brouillons_supprimes += 1;
+                        continue;
                     }
-                    index.en_quarantaine += 1;
-                    rapport
-                        .en_quarantaine
-                        .push(format!("nœud Note {noeud:?} : {e}"));
-                    continue;
+                    let lue = sans_marqueur(&get, "note", |get| decoder_note(noeud, get, vec![]));
+                    if lue.is_err() {
+                        let id = get("id").and_then(|v| v.as_str()?.parse::<Uuid>().ok());
+                        index.reserves.extend(id);
+                    }
+                    lue.and_then(|e| match index.par_id.contains_key(&e.note.id) {
+                        true => Err(anyhow!("id {} déjà pris", e.note.id)),
+                        false => Ok(e),
+                    })
                 }
             };
-            let id = entree.note.id;
-            if index.par_id.contains_key(&id) {
-                index.en_quarantaine += 1;
-                rapport
-                    .en_quarantaine
-                    .push(format!("nœud Note {noeud:?} : id {id} déjà pris"));
-                continue;
-            }
-            index.inscrire(entree);
-            vus.push((noeud, id));
-        }
-
-        // The links: the out-edges `LINKED_TO` of every indexed note.
-        type LiensLus = (Uuid, Vec<Lien>, usize, BTreeMap<(String, String), usize>);
-        let mut liens_par_note: Vec<LiensLus> = Vec::new();
-        for (noeud, id) in &vus {
-            let mut liens: Vec<Lien> = Vec::new();
-            let mut non_resolus = 0usize;
-            let mut doublons = BTreeMap::new();
-            for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
+            let note = lue.as_ref().ok().map(|e| e.note.id);
+            for (cible, arete) in store.edges_from(noeud, Direction::Outgoing) {
                 let Some(e) = db.get_edge(arete) else {
                     continue;
                 };
                 // A synapse whose creation was cut inside the engine (`synapse.rs`,
                 // "Atomicity"): this scan reads every out-edge of the note, so it finds it.
-                if synapse::creation_coupee(&e) {
+                if note.is_some() && synapse::creation_coupee(&e) {
                     db.delete_edge(arete);
                     rapport.brouillons_supprimes += 1;
-                    continue;
-                }
-                if &*e.edge_type != LIEN {
-                    continue;
-                }
-                let etiquette = db
-                    .get_node_labels(cible)
-                    .and_then(|l| l.into_iter().next())
-                    .unwrap_or_default();
-                let cible_id = db.get_node(cible).and_then(|n| {
-                    n.get_property("id")
-                        .and_then(|v| v.as_str().map(str::to_string))
-                });
-                let entite = match etiquette.as_str() {
-                    "Project" => EntityType::Project,
-                    "Note" => EntityType::Note,
-                    autre => {
-                        rapport.en_quarantaine.push(format!(
-                            "lien de la note {id} vers un nœud `{autre}` : domaine non porté, ignoré"
-                        ));
-                        non_resolus += 1;
-                        continue;
+                } else if &*e.edge_type == ancres::LIEN {
+                    match note {
+                        Some(note) => index.aretes.push(ancres::Arete { note, cible, arete }),
+                        None => {
+                            index.cibles_illisibles.insert(cible);
+                        }
                     }
-                };
-                let cible_existe = match &entite {
-                    // The id must name THIS node: a node quarantined for an id already
-                    // taken carries the id of an indexed one, and an edge to it is not a
-                    // link to the indexed node (deleting that one would leave the edge).
-                    EntityType::Project => cible_id
-                        .as_deref()
-                        .and_then(|s| s.parse::<Uuid>().ok())
-                        .is_some_and(|u| projets.noeud_de(u) == Some(cible)),
-                    _ => cible_id
-                        .as_deref()
-                        .and_then(|s| s.parse::<Uuid>().ok())
-                        .is_some_and(|u| index.par_id.get(&u).is_some_and(|e| e.noeud == cible)),
-                };
-                let Some(id_cible) = cible_id.filter(|_| cible_existe) else {
-                    non_resolus += 1;
-                    continue;
-                };
-                // Canonical form, as every link written here: a migrated `ABC…` id is the
-                // same node as `abc…`, so the index must key on the canonical string.
-                let id_entite = match id_cible.parse::<Uuid>() {
-                    Ok(u) => u.to_string(),
-                    Err(_) => {
-                        non_resolus += 1;
-                        continue;
-                    }
-                };
-                // A second edge to a node already linked cannot be represented (the index
-                // keys on the target): the note's anchors are refused, and so are `link`
-                // and `unlink` to that target.
-                if liens
-                    .iter()
-                    .any(|l| l.entite == entite && l.id_entite == id_entite)
-                {
-                    non_resolus += 1;
-                    *doublons.entry((entite.to_string(), id_entite)).or_insert(0) += 1;
-                    continue;
                 }
-                let texte = |cle: &str| {
-                    e.get_property(cle)
-                        .and_then(|v| v.as_str().map(str::to_string))
-                };
-                liens.push(Lien {
-                    entite,
-                    id_entite,
-                    arete,
-                    signature_hash: texte("signature_hash").filter(|s| !s.is_empty()),
-                    body_hash: texte("body_hash").filter(|s| !s.is_empty()),
-                    last_verified: texte("last_verified")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(Utc::now),
-                });
             }
-            liens_par_note.push((*id, liens, non_resolus, doublons));
-        }
-        for (id, liens, nr, doublons) in liens_par_note {
-            if let Some(mut e) = index.desinscrire(id) {
-                e.non_resolus = nr;
-                e.doublons = doublons;
-                e.liens = liens;
-                index.inscrire(e);
+            match lue {
+                Ok(entree) => index.inscrire(entree),
+                Err(e) => {
+                    index.en_quarantaine += 1;
+                    rapport
+                        .en_quarantaine
+                        .push(format!("nœud Note {noeud:?} : {e}"));
+                }
             }
         }
         Ok(index)
@@ -862,31 +718,6 @@ impl IndexNotes {
     /// Every note this backend holds, with its node.
     pub(super) fn toutes_avec_noeud(&self) -> impl Iterator<Item = (&Note, NodeId)> + '_ {
         self.par_id.values().map(|e| (&e.note, e.noeud))
-    }
-
-    /// The `LINKED_TO` links of the notes of a project, as `(note, entity id)` in
-    /// that order, for `get_project_note_entity_links`. A note whose links this
-    /// backend does not all resolve (an unported domain, a missing target, a
-    /// duplicated edge) makes the answer incomplete: refused, never shortened.
-    pub(super) fn liens_du_projet(&self, projet: Uuid) -> Result<Vec<(Uuid, String)>> {
-        let mut v = Vec::new();
-        for id in self.par_projet.get(&projet).into_iter().flatten() {
-            let Some(e) = self.par_id.get(id) else {
-                continue;
-            };
-            if e.non_resolus > 0 {
-                bail!(
-                    "la note {id} a {} lien(s) LINKED_TO que ce backend ne résout pas (domaine non \
-                     porté, cible absente ou arête en double) : la liste des liens du projet \
-                     serait incomplète",
-                    e.non_resolus
-                );
-            }
-            for l in &e.liens {
-                v.push((*id, l.id_entite.clone()));
-            }
-        }
-        Ok(v)
     }
 
     /// Publish a note entry returned by [`poser_proprietes_de_note`], AFTER the durability
@@ -1112,13 +943,6 @@ impl NoteStore for ObrainGraphStore {
     // ------------------------------------------------------------------
 
     async fn create_note(&self, note: &Note) -> Result<()> {
-        if provenance::parse_actor(&note.created_by).is_some() {
-            return refus(
-                "NoteStore::create_note",
-                "auteur agent (`agent:<uuid>`) : Neo4j écrit aussi le nœud Agent et l'arête \
-                 AUTHORED, domaine non porté",
-            );
-        }
         let n = note.clone();
         self.ecrire(
             move || n,
@@ -1179,7 +1003,18 @@ impl NoteStore for ObrainGraphStore {
                 Ok(())
             },
         )
-        .await
+        .await?;
+        // Its author is a node, and the note is one of its own: as Neo4j, never a reason to
+        // refuse the note.
+        if let Some(agent) = provenance::parse_actor(&note.created_by) {
+            if let Err(e) = self.agent_assurer(agent, None).await {
+                tracing::warn!(error = %e, "the node of the author of a note could not be made");
+            }
+            if let Err(e) = self.agent_a_ecrit(agent, note.id).await {
+                tracing::warn!(error = %e, "the note could not be given to its author");
+            }
+        }
+        Ok(())
     }
 
     async fn get_note(&self, id: Uuid) -> Result<Option<Note>> {
@@ -1304,6 +1139,10 @@ impl NoteStore for ObrainGraphStore {
                     return Ok(false);
                 };
                 let noeud = e.noeud;
+                // The marker first: from there, opening finishes a deletion that was cut, and
+                // never serves a note with part of its edges.
+                w.etape()?;
+                w.poser(noeud, SUPPRESSION, Value::from(true));
                 // DETACH DELETE: every edge of the note goes with it, in both directions.
                 let aretes: Vec<EdgeId> =
                     w.db.store()
@@ -1333,33 +1172,8 @@ impl NoteStore for ObrainGraphStore {
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLaSuppression)?;
                 w.rendre_durable()?;
-                // The notes that linked TO this one lost their edge with it (DETACH):
-                // their links are dropped from the index too.
                 let mut etat = w.index_mut()?;
-                let idx = &mut etat.notes;
-                let sources: Vec<Uuid> = idx
-                    .par_entite
-                    .get(&(EntityType::Note.to_string(), id.to_string()))
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                idx.desinscrire(id);
-                for source in sources {
-                    if let Some(mut s) = idx.desinscrire(source) {
-                        s.liens.retain(|l| {
-                            !(l.entite == EntityType::Note && l.id_entite == id.to_string())
-                        });
-                        // Its extra edges to this note went with it too (DETACH).
-                        if let Some(n) = s
-                            .doublons
-                            .remove(&(EntityType::Note.to_string(), id.to_string()))
-                        {
-                            s.non_resolus -= n;
-                        }
-                        idx.inscrire(s);
-                    }
-                }
+                etat.notes.oublier(id, noeud);
                 // The personas that USED this note lost that edge too (`persona.rs`).
                 etat.personas.oublier_note(id);
                 Ok(true)
@@ -1374,12 +1188,6 @@ impl NoteStore for ObrainGraphStore {
         workspace_slug: Option<&str>,
         filters: &NoteFilters,
     ) -> Result<(Vec<Note>, usize)> {
-        if filters.global_only != Some(true) && project_id.is_none() && workspace_slug.is_some() {
-            return refus(
-                "NoteStore::list_notes",
-                "filtre par workspace_slug : le domaine Workspace n'est pas porté",
-            );
-        }
         let limite = filters.limit.unwrap_or(50);
         let decalage = filters.offset.unwrap_or(0);
         if limite < 0 || decalage < 0 {
@@ -1394,16 +1202,8 @@ impl NoteStore for ObrainGraphStore {
                     .iter()
                     .filter_map(|id| etat.notes.par_id.get(id))
                     .collect()
-            } else if let Some(pid) = project_id {
-                etat.notes
-                    .par_projet
-                    .get(&pid)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| etat.notes.par_id.get(id))
-                    .collect()
             } else {
-                etat.notes.par_id.values().collect()
+                etat.notes.du_perimetre(etat, project_id, workspace_slug)
             };
             let mut notes: Vec<&EntreeNote> = candidats
                 .into_iter()
@@ -1436,70 +1236,8 @@ impl NoteStore for ObrainGraphStore {
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
     ) -> Result<()> {
-        if !entite_portee(entity_type) {
-            return refus_entite("NoteStore::link_note_to_entity", entity_type);
-        }
-        id_entite_canonique(entity_type, entity_id)?;
-        let signature = signature_hash.unwrap_or("").to_string();
-        let corps = body_hash.unwrap_or("").to_string();
-        let entite = entity_type.clone();
-        let id_entite = entity_id.to_string();
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(mut e) = Self::entree_de(w, note_id)? else {
-                    return Ok(());
-                };
-                if e.doublons
-                    .contains_key(&(entite.to_string(), id_entite.clone()))
-                {
-                    return refus_doublon("NoteStore::link_note_to_entity");
-                }
-                // The target must exist in this backend, else nothing is written (Neo4j's MATCH).
-                let cible = {
-                    let etat = w.index()?;
-                    match (&entite, id_entite.parse::<Uuid>().ok()) {
-                        (EntityType::Project, Some(u)) => etat.projets.noeud_de(u),
-                        (EntityType::Note, Some(u)) => etat.notes.par_id.get(&u).map(|n| n.noeud),
-                        _ => None,
-                    }
-                };
-                let Some(noeud_cible) = cible else {
-                    return Ok(());
-                };
-                let maintenant = Utc::now();
-                let arete = match e
-                    .liens
-                    .iter()
-                    .position(|l| l.entite == entite && l.id_entite == id_entite)
-                {
-                    Some(k) => e.liens[k].arete,
-                    None => w.db.create_edge(e.noeud, noeud_cible, LIEN),
-                };
-                w.etape()?;
-                w.poser_arete(arete, "signature_hash", Value::from(signature.clone()));
-                w.etape()?;
-                w.poser_arete(arete, "body_hash", Value::from(corps.clone()));
-                w.etape()?;
-                w.poser_arete(arete, "last_verified", Value::from(maintenant.to_rfc3339()));
-                let lien = Lien {
-                    entite: entite.clone(),
-                    id_entite: id_entite.clone(),
-                    arete,
-                    signature_hash: Some(signature.clone()).filter(|s| !s.is_empty()),
-                    body_hash: Some(corps.clone()).filter(|s| !s.is_empty()),
-                    last_verified: maintenant,
-                };
-                match e.liens.iter().position(|l| l.arete == arete) {
-                    Some(k) => e.liens[k] = lien,
-                    None => e.liens.push(lien),
-                }
-                w.rendre_durable()?;
-                w.index_mut()?.notes.publier(e);
-                Ok(())
-            },
-        )
-        .await
+        self.lier_la_note(note_id, entity_type, entity_id, signature_hash, body_hash)
+            .await
     }
 
     async fn propagate_structural_links(&self, _project_id: Uuid) -> Result<usize> {
@@ -1568,11 +1306,8 @@ impl NoteStore for ObrainGraphStore {
         )
     }
 
-    async fn anchor_orphan_notes_to_project(&self, _project_id: Uuid) -> Result<usize> {
-        refus(
-            "NoteStore::anchor_orphan_notes_to_project",
-            "passe de rattrapage sur les orphelins : hors de ce lot",
-        )
+    async fn anchor_orphan_notes_to_project(&self, project_id: Uuid) -> Result<usize> {
+        self.rattacher_les_orphelines(project_id).await
     }
 
     async fn unlink_note_from_entity(
@@ -1581,39 +1316,7 @@ impl NoteStore for ObrainGraphStore {
         entity_type: &EntityType,
         entity_id: &str,
     ) -> Result<()> {
-        if !entite_portee(entity_type) {
-            return refus_entite("NoteStore::unlink_note_from_entity", entity_type);
-        }
-        id_entite_canonique(entity_type, entity_id)?;
-        let entite = entity_type.clone();
-        let id_entite = entity_id.to_string();
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(mut e) = Self::entree_de(w, note_id)? else {
-                    return Ok(());
-                };
-                if e.doublons
-                    .contains_key(&(entite.to_string(), id_entite.clone()))
-                {
-                    return refus_doublon("NoteStore::unlink_note_from_entity");
-                }
-                let Some(k) = e
-                    .liens
-                    .iter()
-                    .position(|l| l.entite == entite && l.id_entite == id_entite)
-                else {
-                    return Ok(());
-                };
-                let arete = e.liens.remove(k).arete;
-                w.etape()?;
-                supprimer_arete(w, arete, "unlink_note_from_entity")?;
-                w.rendre_durable()?;
-                w.index_mut()?.notes.publier(e);
-                Ok(())
-            },
-        )
-        .await
+        self.delier_la_note(note_id, entity_type, entity_id).await
     }
 
     async fn get_notes_for_entity(
@@ -1621,68 +1324,29 @@ impl NoteStore for ObrainGraphStore {
         entity_type: &EntityType,
         entity_id: &str,
     ) -> Result<Vec<Note>> {
-        if !entite_portee(entity_type) {
-            return refus_entite("NoteStore::get_notes_for_entity", entity_type);
-        }
-        id_entite_canonique(entity_type, entity_id)?;
-        let cle = (entity_type.to_string(), entity_id.to_string());
-        self.lire(|_, etat| {
-            let entrees: Vec<&EntreeNote> = etat
-                .notes
-                .par_entite
-                .get(&cle)
-                .into_iter()
-                .flatten()
-                .filter_map(|id| etat.notes.par_id.get(id))
-                .collect();
-            // Neo4j's MATCH has no DISTINCT: a note with two edges to the entity comes back
-            // twice. The index holds one; answering once would be a short answer, silently.
-            if entrees.iter().any(|e| e.doublons.contains_key(&cle)) {
-                return refus_doublon("NoteStore::get_notes_for_entity");
-            }
-            let mut notes: Vec<&Note> = entrees
-                .into_iter()
-                .map(|e| &e.note)
-                .filter(|n| matches!(n.status, NoteStatus::Active | NoteStatus::NeedsReview))
-                .collect();
-            // ORDER BY importance DESC, created_at DESC, id DESC — the importance is
-            // compared as its stored string, as Neo4j does.
-            notes.sort_by(|a, b| {
-                b.importance
-                    .to_string()
-                    .cmp(&a.importance.to_string())
-                    .then_with(|| b.created_at.cmp(&a.created_at))
-                    .then_with(|| b.id.cmp(&a.id))
-            });
-            Ok(notes.into_iter().cloned().collect())
-        })
+        self.notes_de_l_entite(entity_type, entity_id)
     }
 
     async fn get_propagated_notes(
         &self,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        entity_type: &EntityType,
+        entity_id: &str,
         _max_depth: u32,
-        _min_score: f64,
-        _relation_types: Option<&[String]>,
-        _source_project_id: Option<Uuid>,
-        _force_cross_project: bool,
+        min_score: f64,
+        relation_types: Option<&[String]>,
+        source_project_id: Option<Uuid>,
+        force_cross_project: bool,
     ) -> Result<Vec<PropagatedNote>> {
-        refus(
-            "NoteStore::get_propagated_notes",
-            "propagation : parcours de graphe et couplage inter-projets, hors de ce lot",
-        )
+        let perimetre = PropagationScope::from_params(source_project_id, force_cross_project);
+        self.notes_propagees(entity_type, entity_id, min_score, relation_types, perimetre)
     }
 
     async fn get_workspace_notes_for_project(
         &self,
-        _project_id: Uuid,
-        _propagation_factor: f64,
+        project_id: Uuid,
+        propagation_factor: f64,
     ) -> Result<Vec<PropagatedNote>> {
-        refus(
-            "NoteStore::get_workspace_notes_for_project",
-            "domaine Workspace non porté",
-        )
+        self.notes_des_espaces_du_projet(project_id, propagation_factor)
     }
 
     async fn supersede_note(&self, old_note_id: Uuid, new_note_id: Uuid) -> Result<()> {
@@ -1803,24 +1467,8 @@ impl NoteStore for ObrainGraphStore {
         project_id: Option<Uuid>,
         workspace_slug: Option<&str>,
     ) -> Result<Vec<Note>> {
-        if project_id.is_none() && workspace_slug.is_some() {
-            return refus(
-                "NoteStore::get_notes_needing_review",
-                "filtre par workspace_slug : le domaine Workspace n'est pas porté",
-            );
-        }
         self.lire(|_, etat| {
-            let candidats: Vec<&EntreeNote> = match project_id {
-                Some(pid) => etat
-                    .notes
-                    .par_projet
-                    .get(&pid)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| etat.notes.par_id.get(id))
-                    .collect(),
-                None => etat.notes.par_id.values().collect(),
-            };
+            let candidats = etat.notes.du_perimetre(etat, project_id, workspace_slug);
             let mut notes: Vec<&Note> = candidats
                 .into_iter()
                 .map(|e| &e.note)
@@ -1837,39 +1485,54 @@ impl NoteStore for ObrainGraphStore {
     }
 
     async fn update_staleness_scores(&self) -> Result<usize> {
-        refus(
-            "NoteStore::update_staleness_scores",
-            "passe sur toutes les notes actives (coût proportionnel au nombre de notes) : hors de ce lot",
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let maintenant = Utc::now();
+                let depassees: Vec<(EntreeNote, f64)> = {
+                    let etat = w.index()?;
+                    synapse::refus_si_notes_en_quarantaine(&etat, "update_staleness_scores")?;
+                    let actives = etat.notes.par_id.values().filter(|e| {
+                        e.note.status == NoteStatus::Active
+                            && e.note.note_type != NoteType::Assertion
+                            && e.note.last_confirmed_at.is_some()
+                    });
+                    let perimees = actives.map(|e| (e, e.note.staleness_at(maintenant)));
+                    perimees
+                        .filter(|(e, p)| (e.note.staleness_score - p).abs() > 0.01)
+                        .map(|(e, p)| (e.clone(), p))
+                        .collect()
+                };
+                let total = depassees.len();
+                let mut relues = Vec::with_capacity(total);
+                for (e, peremption) in depassees {
+                    let score = ("staleness_score", Value::from(peremption));
+                    if peremption > 0.8 {
+                        // Two properties: the note is never left with the score of a stale one
+                        // and still active, which no later pass would see.
+                        let statut = ("status", Value::from(NoteStatus::Stale.to_string()));
+                        ecritures(w, |w| poser_par_marqueur(w, e.noeud, vec![score, statut]))?;
+                    } else {
+                        w.etape()?;
+                        w.poser(e.noeud, score.0, score.1);
+                    }
+                    relues.push(Self::relire(w, &e)?);
+                }
+                if total > 0 {
+                    w.rendre_durable()?;
+                    let mut etat = w.index_mut()?;
+                    for e in relues {
+                        etat.notes.publier(e);
+                    }
+                }
+                Ok(total)
+            },
         )
+        .await
     }
 
     async fn get_note_anchors(&self, note_id: Uuid) -> Result<Vec<NoteAnchor>> {
-        self.lire(|_, etat| {
-            let Some(e) = etat.notes.par_id.get(&note_id) else {
-                return Ok(vec![]);
-            };
-            // A base migrated from Neo4j can hold links to domains this backend does not
-            // port: they are not in `liens`. Answering the partial list would be a silent
-            // empty or short result, so the answer is a named refusal instead.
-            if e.non_resolus > 0 {
-                return refus(
-                    "NoteStore::get_note_anchors",
-                    "la note a des liens sur disque vers des domaines non portés ou des cibles \
-                     absentes : la liste serait partielle",
-                );
-            }
-            Ok(e.liens
-                .iter()
-                .map(|l| NoteAnchor {
-                    entity_type: l.entite.clone(),
-                    entity_id: l.id_entite.clone(),
-                    signature_hash: l.signature_hash.clone(),
-                    body_hash: l.body_hash.clone(),
-                    last_verified: l.last_verified,
-                    is_valid: true,
-                })
-                .collect())
-        })
+        self.ancres_de_la_note(note_id)
     }
 
     async fn set_note_embedding(

@@ -124,6 +124,7 @@ use uuid::Uuid;
 
 use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
+use super::note::ancres;
 use super::{
     commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
     RapportOuverture,
@@ -160,15 +161,6 @@ pub const REFUS: &[(&str, &str)] = &[
     (
         "PlanStore::analyze_task_impact",
         "lit les arêtes MODIFIES (Task→File) et IMPORTS (File→File) : domaine code non porté",
-    ),
-    (
-        "PlanStore::get_task_enrichment_counts",
-        "compte les notes liées à la tâche (LINKED_TO) : côté tâche du domaine Note non porté",
-    ),
-    (
-        "PlanStore::get_task_enrichment_data",
-        "lit les sessions de chat lancées pour la tâche (SPAWNED_BY {task_id}), les fichiers \
-         discutés (DISCUSSED→File) et les notes : côté tâche de ces domaines non porté",
     ),
 ];
 
@@ -1020,6 +1012,7 @@ impl IndexTaches {
                     _ if EXECUTE == (t.as_str(), etiquette(source).as_str()) => {}
                     // Read by `conversations.rs`, from the session's side.
                     conversations::ASSOCIE if etiquette(source) == "ChatSession" => {}
+                    ancres::LIEN if etiquette(source) == "Note" => {}
                     _ => etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source))),
                 }
             }
@@ -1043,7 +1036,8 @@ impl IndexTaches {
             }
             for (source, a) in store.edges_from(*noeud, Direction::Incoming) {
                 let t = type_de(a).unwrap_or_default();
-                if !(t == A_ETAPE && tache_de_noeud.contains_key(&source)) {
+                let d_une_note = t == ancres::LIEN && etiquette(source) == "Note";
+                if !(d_une_note || t == A_ETAPE && tache_de_noeud.contains_key(&source)) {
                     etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source)));
                 }
             }
