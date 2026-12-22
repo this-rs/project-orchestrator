@@ -8815,7 +8815,7 @@ pub mod conformance {
         for hash in [&first.hash, &first.hash, &no_commit] {
             store.remove_commit_from_release(r.id, hash).await.unwrap();
         }
-        assert_eq!(held(store, r.id).await.1, [second.hash.clone()]);
+        assert_eq!(held(store, r.id).await.1, [second.hash.as_str()]);
 
         // Deleted: gone from both releases.
         store.delete_task(low.id).await.unwrap();
