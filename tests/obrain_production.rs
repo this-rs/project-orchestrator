@@ -157,8 +157,9 @@ struct World {
     free: TaskNode,
     step: StepNode,
     asked: DecisionNode,
-    /// Held by the first project.
+    /// Held by the first project; it superseded `replaced`.
     direct: DecisionNode,
+    replaced: DecisionNode,
     commit: CommitNode,
     free_commit: CommitNode,
     run: RunnerState,
@@ -226,6 +227,7 @@ impl World {
             },
             asked: a_decision("asked", 10),
             direct: a_decision("direct", 20),
+            replaced: a_decision("replaced", 1),
             commit: a_commit("linked", 0),
             free_commit: a_commit("free", 1),
             execution: execution(&worked, 5),
@@ -262,7 +264,12 @@ impl World {
         s.create_decision(self.worked.id, &self.asked)
             .await
             .unwrap();
-        s.create_decision_global(&self.direct, Some(self.project.id))
+        for decision in [&self.replaced, &self.direct] {
+            s.create_decision_global(decision, Some(self.project.id))
+                .await
+                .unwrap();
+        }
+        s.supersede_decision(self.direct.id, self.replaced.id)
             .await
             .unwrap();
         for commit in [&self.commit, &self.free_commit] {
@@ -334,6 +341,8 @@ async fn what_a_task_produced_survives_a_reopen() {
     assert_eq!(before["of the project"][1], 2);
     let shown = &before["projects"][world.asked.id.to_string()];
     assert_eq!(shown, &json!(world.project.id));
+    let replaced = &before["timeline"][2];
+    assert_eq!(replaced["superseded_by"], json!(world.direct.id));
     assert_eq!(before["commits"][0]["hash"], json!(world.commit.hash));
     assert_eq!(before["executions"][0]["task_id"], json!(world.worked.id));
     assert_eq!(before["produced"].as_array().unwrap().len(), 2);
@@ -680,7 +689,7 @@ async fn an_unreadable_decision_is_missed_by_name() {
     // Without it, and said in the log, as Neo4j does with a node that does not decode.
     let timeline = store.get_decision_timeline(None, None, None).await;
     let ids: Vec<Uuid> = timeline.unwrap().iter().map(|e| e.decision.id).collect();
-    assert_eq!(ids, [world.direct.id]);
+    assert_eq!(ids, [world.direct.id, world.replaced.id]);
     let of_tasks = store.get_all_decisions_with_task_id().await;
     assert!(of_tasks.unwrap().is_empty());
     let free = store.get_task_with_full_details(world.free.id).await;
@@ -709,6 +718,10 @@ async fn an_end_that_could_not_be_read_refuses_the_lists_it_is_in() {
     let proposed = store.list_decisions_by_status(DecisionStatus::Proposed, None, None, 10, 0);
     assert_eq!(proposed.await.unwrap().1, 0);
     refused(store.get_task_commits(worked).await, "quarantaine");
+    refused(
+        store.get_decision_timeline(Some(worked), None, None).await,
+        "quarantaine",
+    );
     refused(
         store.create_decision(worked, &world.new_decision).await,
         "quarantaine",

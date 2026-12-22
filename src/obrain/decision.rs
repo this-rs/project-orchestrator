@@ -713,7 +713,7 @@ impl IndexDecisions {
             index.par_id.iter().map(|(id, e)| (e.noeud, *id)).collect();
         for (noeud, id) in &de_noeud {
             for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
-                if !db.get_edge(arete).is_some_and(|e| &*e.edge_type == SUCCEDE) {
+                if db.get_edge(arete).is_none_or(|e| &*e.edge_type != SUCCEDE) {
                     continue;
                 }
                 // One that opening could not read keeps its place in the chain, by its id.

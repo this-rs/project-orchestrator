@@ -1217,6 +1217,25 @@ pub mod conformance {
             "a date that is not one is refused"
         );
 
+        // A deleted decision is in no chain, and supersedes nothing.
+        store.delete_decision(both.id).await.unwrap();
+        let (from, to) = (at(0).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(
+            seen(None, from, to).await,
+            [
+                row(&late, &[&first], None),
+                row(&other, &[], None),
+                row(&second, &[&first], None),
+                row(&first, &[], Some(&late)),
+            ]
+        );
+        store.delete_decision(first.id).await.unwrap();
+        let (from, to) = (at(1).to_rfc3339(), at(4).to_rfc3339());
+        assert_eq!(
+            seen(None, from, to).await,
+            [&late, &other, &second].map(|d| row(d, &[], None))
+        );
+
         for d in [first, second, other, both, late] {
             store.delete_decision(d.id).await.unwrap();
         }
@@ -9715,11 +9734,15 @@ pub mod conformance {
         assert!(of(Uuid::new_v4()).await.is_empty());
 
         store.delete_commit(&second.hash).await.unwrap();
-        assert_eq!(of(task.id).await, [first.hash.as_str(), old.hash.as_str()]);
+        let left = [first.hash.as_str(), old.hash.as_str()];
+        assert_eq!(of(task.id).await, left);
+        // Written again, it is linked to nothing.
+        store.create_commit(&second).await.unwrap();
+        assert_eq!(of(task.id).await, left);
         store.delete_task(task.id).await.unwrap();
         assert!(of(task.id).await.is_empty());
         assert_eq!(of(other.id).await, [first.hash.as_str()]);
-        for c in [&old, &first] {
+        for c in [&old, &first, &second] {
             assert!(store.get_commit(&c.hash).await.unwrap().is_some());
             store.delete_commit(&c.hash).await.unwrap();
         }
