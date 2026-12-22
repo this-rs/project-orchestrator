@@ -3092,6 +3092,17 @@ impl AnalyticsStore for Neo4jClient {
         self.decay_project_synapses(project_id, policy).await
     }
 
+    async fn count_inactive_synapses(
+        &self,
+        project_id: Option<Uuid>,
+    ) -> anyhow::Result<(usize, usize)> {
+        self.count_inactive_synapses(project_id).await
+    }
+
+    async fn archive_inactive_synapses(&self, project_id: Option<Uuid>) -> anyhow::Result<usize> {
+        self.archive_inactive_synapses(project_id).await
+    }
+
     async fn run_data_migrations(&self) -> Vec<crate::neo4j::data_migrations::MigrationOutcome> {
         self.run_data_migrations().await
     }

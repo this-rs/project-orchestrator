@@ -1,11 +1,23 @@
 %% name: po-synaptic-forgetting
 %% covers: backend:src/neurons/forgetting.rs
-%% verified: 2bd49022
+%% verified: c09a045c
 %% ---
 %% PROUVE : l'oubli synaptique, tel que le code le fait sur la branche feat/forgetting-proportional
 %%   (PR #1081, base 2bd49022) : la décroissance se compte en TEMPS écoulé et non en passages,
 %%   la preuve d'usage protège une arête, et une arête oubliée est ARCHIVÉE (:FORGOTTEN) —
 %%   jamais détruite — puis ranimée à son poids par le renfort qui la retrouve.
+%% ---
+%% AJOUT (branche fix/synapse-inactive-endpoints, base c09a045c) : une arête dont un bout est
+%%   une note INVALIDÉE (obsolete / archived) est archivée par la passe, sans condition de
+%%   protection, d'âge ni de degré, et SANS décroître en attendant (poids gelé) ; une note stale
+%%   garde ses liens, comme active et needs_review (LINK_KEEPING_NOTE_STATUSES) ; une arête prouvée
+%%   entre deux notes qui gardent leurs liens est TENUE au plancher (jamais dormante), et le
+%%   plancher de legacy() ne dépasse jamais celui du défaut (0.15) ; l'archive d'une paire est
+%%   FUSIONNÉE, jamais appauvrie (poids et compteur les plus forts, date du premier archivage) ;
+%%   rattrapage du stock par l'action admin archive_inactive_synapses (dry_run par défaut,
+%%   écriture refusée sans project_id).
+%%   MESURE (prod, 16/12/2026, un projet) : 552 410 SYNAPSE pour 2 201 notes actives, 29 % vers
+%%   des notes archivées ou obsolètes.
 %% ---
 %% MESURE AYANT MOTIVE LE CHANGEMENT (prod, 01/11/2026, lecture seule) :
 %%   59 254 SYNAPSE (44 013 cosine dont 43 997 jamais renforcées), 2 092 arêtes dans [0.05, 0.15),
@@ -23,6 +35,12 @@
 %%               src/api/note_handlers.rs (POST /api/notes/neurons/decay)
 %% ---
 %% NON ETABLI :
+%%   les nœuds « bout mort » sont prouvés sur le store en mémoire (MockGraphStore) et par la forme
+%%   de la Cypher ; le scénario Neo4j réel (tests/data_migrations.rs) ne tourne qu'en CI, contre un
+%%   Neo4j jetable ; au retour d'une arête archivée, la restitution du compteur de renforts
+%%   (remis à 1 côté Neo4j) n'est pas faite : suite de la PR #1482 ;
+%%   le store obrain ne porte pas encore la règle ; les arêtes protégées entre deux notes VIVANTES
+%%   et un plafond de degré sont hors périmètre ;
 %%   la passe complète n'a pas encore été exécutée sur la copie restaurée avec un binaire release ;
 %%   la Cypher, elle, tourne : tests/data_migrations.rs passe contre un Neo4j 5.26 + APOC jetable
 %%   (décroissance, archivage, degré minimal) ;
@@ -40,21 +58,23 @@ flowchart TD
         L3["⚪ autre domaine"]
     end
 
-    HB["⚪ SynapseDecayCheck — toutes les 6 h, tout le graphe (projets dormants gelés)"]
+    HB["✅ SynapseDecayCheck — toutes les 6 h, tout le graphe (projets dormants gelés),<br/>délai propre de 5 min (le défaut moteur de 5 s ne tenait pas)<br/>test : the_decay_check_declares_a_timeout_above_the_engine_default"]
+    ADM["✅ POST /api/notes/neurons/archive-inactive, admin archive_inactive_synapses<br/>rattrapage du stock : dry_run par défaut (to_archive, protected),<br/>lots de 5 000, idempotent ; ÉCRIRE exige un project_id (sinon refus nommé<br/>archive_inactive_requires_project : 400 HTTP, erreur MCP, rien d'écrit)<br/>test : the_catch_up_counts_first_then_archives_then_finds_nothing,<br/>the_catch_up_refuses_to_write_without_a_project,<br/>test_archive_inactive_synapses_writes_only_with_a_project"]
     HO["⚪ HomeostasisController — quand synapses/notes &gt; 3.0, projet seul :<br/>elle décide QUAND, plus COMBIEN (DecaySynapses n'a plus de champ)"]
     API["⚪ POST /api/notes/neurons/decay, admin decay_synapses<br/>DecayPolicy::legacy(amount, threshold) : les deux nombres<br/>deviennent le calendrier et le seuil"]
     POL["✅ DecayPolicy::default — un seul seuil<br/>dormancy 0.15, oubli 0.02, oubli après 14 j sans contact,<br/>protection dès 3 renforts, plancher 0.15, degré minimal 3, plafond 5 %<br/>test : the_thresholds_are_ordered_and_single"]
 
     DEC["✅ w · 2^(−Δt / h), Δt = now − coalesce(last_reinforced_at, created_at)<br/>h : renfort 2.11 j (10.9 j pour atteindre l'oubli), similarité 2× plus vite<br/>test : two_short_passes_forget_exactly_as_one_long_pass,<br/>a_downtime_is_caught_up_by_the_next_pass, a_used_edge_forgets_on_the_legacy_calendar"]
-    PRO["✅ plancher de protection : renforcée ≥ 3 fois → jamais sous 0.15<br/>test : a_proven_edge_never_become_dormant_nor_forgettable"]
+    PRO["✅ plancher de protection : renforcée ≥ 3 fois, deux bouts qui gardent leurs liens → TENUE à 0.15<br/>(remontée si elle est dessous : une arête prouvée n'est jamais dormante) ;<br/>le plancher de legacy() = min(seuil de dormance, 0.15), jamais 0.75<br/>test : a_proven_edge_never_become_dormant_nor_forgettable, a_proven_edge_is_protected_for_good,<br/>the_legacy_floor_never_exceeds_the_default_one, a_legacy_pass_never_raises_a_proven_edge"]
+    DEAD{"✅ bout mort ? une extrémité est une note obsolete ou archived (statut connu hors<br/>active / needs_review / stale) — aucune condition de poids, d'âge, de renforts ni de degré ;<br/>en attendant l'archive son poids est GELÉ (pas de décroissance)<br/>test : a_protected_edge_to_an_archived_note_is_archived_not_kept,<br/>a_stale_note_keeps_its_edges_and_an_obsolete_one_loses_them, an_edge_with_a_dead_end_is_frozen,<br/>a_dead_end_edge_left_by_the_cap_is_frozen_until_it_is_archived,<br/>the_dead_end_predicate_only_judges_a_note_with_a_known_status"}
     DOR["🟠 dormante : sous 0.15, conservée, plus traversée"]
 
     FOR{"✅ oubliable ? poids &lt; 0.02 ET non prouvée ET sans contact depuis 14 j<br/>test : an_abandoned_weak_edge_is_forgettable,<br/>a_fresh_edge_is_not_forgettable, an_edge_of_unknown_age_is_never_forgotten"}
     DEG{"✅ degré des DEUX bouts &gt; 3 ? (une note garde ses 3 plus fortes arêtes)<br/>test : a_pass_never_orphans_a_node"}
-    CAP["✅ plafond : 5 % des arêtes parcourues par passe<br/>test : one_pass_cannot_empty_the_graph"]
-    ARC["✅ CREATE (:FORGOTTEN) puis DELETE : source, poids, created_at,<br/>reinforcement_count, forgotten_at, forgotten_reason<br/>test : an_abandoned_edge_is_archived_never_destroyed"]
-    REV["✅ renfort sur une paire archivée → ranimée À SON POIDS, jamais 0.5<br/>test : a_reinforced_archived_edge_comes_back_at_its_own_weight"]
-    REP["✅ PassReport journalisé : décrochues, dormantes, protégées, archivées,<br/>plafond atteint — la perte devient un chiffre lisible"]
+    CAP["✅ plafond : 5 % des arêtes parcourues par passe, partagé :<br/>les bouts morts d'abord, les arêtes éteintes avec le reste<br/>test : one_pass_cannot_empty_the_graph"]
+    ARC["✅ UNE archive par paire et par sens, FUSIONNÉE avec l'ancienne : poids = max, reinforcement_count = max,<br/>forgotten_at et forgotten_reason (decay | endpoint_inactive) du nouvel archivage,<br/>first_forgotten_at = date du premier ; puis DELETE de la SYNAPSE (source, created_at conservés)<br/>test : an_abandoned_edge_is_archived_never_destroyed, a_pair_archived_twice_has_one_archive,<br/>a_richer_edge_enriches_the_archive_of_its_pair, the_archive_query_replaces_the_archive_of_the_pair"]
+    REV["✅ renfort sur une paire archivée → ranimée À SON POIDS, jamais 0.5<br/>test : a_reinforced_archived_edge_comes_back_at_its_own_weight,<br/>an_edge_archived_for_a_dead_end_revives_when_the_note_comes_back"]
+    REP["✅ PassReport journalisé : décrochues, dormantes, protégées, archivées<br/>(dont archived_inactive), plafond atteint — la perte devient un chiffre lisible"]
 
     HB --> POL
     HO --> POL
@@ -62,7 +82,10 @@ flowchart TD
     POL --> DEC
     DEC --> PRO
     DEC --> DOR
-    DEC --> FOR
+    DEC --> DEAD
+    DEAD -->|oui| CAP
+    DEAD -->|non| FOR
+    ADM -. même règle, sans plafond de passe .-> ARC
     FOR -->|oui| DEG
     FOR -->|non| DOR
     DEG -->|oui| CAP

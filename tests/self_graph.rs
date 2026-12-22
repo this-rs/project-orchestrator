@@ -840,6 +840,121 @@ async fn the_foundation_query_ranks_a_project_scale_and_a_global_one() {
     cleanup(&e).await;
 }
 
+/// LA régression de classement, contre le vrai Cypher.
+///
+/// Deux notes ancrées du même projet. A : `critical`, énergie 1,0, 2 liens de poids 0,9 vers
+/// des notes actives. B : `high`, énergie 0,8, 300 liens de poids 0,2 (créés dans les deux
+/// sens, comme en production), dont un tiers vers des notes archivées. L'ancienne requête
+/// triait `ORDER BY synapses DESC LIMIT $limit` : avec `limit = 1` elle ne rendait que B.
+#[tokio::test]
+async fn a_critical_note_with_two_strong_links_outranks_three_hundred_weak_ones() {
+    let _serial = serial().await;
+    let Some(e) = env("stronglinks").await else {
+        return;
+    };
+    let project = e.project.id.to_string();
+
+    let mut a = a_note("api");
+    a.project_id = Some(e.project.id);
+    a.importance = project_orchestrator::notes::NoteImportance::Critical;
+    a.energy = 1.0;
+    e.client.create_note(&a).await.unwrap();
+
+    let mut b = a_note("api");
+    b.project_id = Some(e.project.id);
+    b.importance = project_orchestrator::notes::NoteImportance::High;
+    b.energy = 0.8;
+    e.client.create_note(&b).await.unwrap();
+
+    let files: Vec<Uuid> = vec![Uuid::new_v4(), Uuid::new_v4()];
+    for (note, file) in [(&a, files[0]), (&b, files[1])] {
+        e.raw
+            .run(
+                query(
+                    "MATCH (n:Note {id: $n}) \
+                     CREATE (f:File {id: $f, path: $p, project_id: $proj}) \
+                     CREATE (n)-[:LINKED_TO]->(f)",
+                )
+                .param("n", note.id.to_string())
+                .param("f", file.to_string())
+                .param("p", format!("/tmp/{file}.rs"))
+                .param("proj", project.clone()),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Les voisins : des `:Note` du projet du test, pour que la cascade du projet les
+    // emporte au nettoyage. `medium` : un voisin n'est pas lui-même candidat.
+    let neighbours =
+        |n: usize| -> Vec<String> { (0..n).map(|_| Uuid::new_v4().to_string()).collect() };
+    let strong = neighbours(2);
+    let weak = neighbours(300);
+    let link = "MATCH (n:Note {id: $n}) \
+                UNWIND range(0, size($ids) - 1) AS i \
+                CREATE (m:Note {id: $ids[i], project_id: $proj, importance: 'medium', \
+                                energy: 1.0, content: 'neighbour', \
+                                status: CASE WHEN $archive_thirds AND i % 3 = 0 \
+                                             THEN 'archived' ELSE 'active' END}) \
+                CREATE (n)-[:SYNAPSE {weight: $w}]->(m) \
+                CREATE (m)-[:SYNAPSE {weight: $w}]->(n)";
+    for (note, ids, weight, archive_thirds) in
+        [(&a, &strong, 0.9_f64, false), (&b, &weak, 0.2_f64, true)]
+    {
+        e.raw
+            .run(
+                query(link)
+                    .param("n", note.id.to_string())
+                    .param("ids", ids.clone())
+                    .param("proj", project.clone())
+                    .param("w", weight)
+                    .param("archive_thirds", archive_thirds),
+            )
+            .await
+            .unwrap();
+    }
+
+    let first = e
+        .client
+        .ranked_foundation(Some(e.project.id), 1)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(
+        first[0].note, a.id,
+        "the critical note with two strong links comes first: {first:?}"
+    );
+    assert_eq!(first[0].strong_links, 2, "distinct neighbours, not edges");
+    assert_eq!(first[0].anchors, 1);
+    assert_eq!(first[0].score, 56.0, "41 + 2·2 + 1 + 10·1.0");
+
+    let both = e
+        .client
+        .ranked_foundation(Some(e.project.id), 6)
+        .await
+        .unwrap();
+    let of_b = both
+        .iter()
+        .find(|c| c.note == b.id)
+        .expect("B stays eligible");
+    assert_eq!(
+        of_b.strong_links, 0,
+        "three hundred links of weight 0.2 are not strong links"
+    );
+    assert_eq!(of_b.score, 9.0, "0 + 0 + 1 + 10·0.8");
+
+    // Les voisins d'abord (ce sont des nœuds bruts), puis les fichiers et les deux notes.
+    let all: Vec<String> = strong.iter().chain(weak.iter()).cloned().collect();
+    e.raw
+        .run(query("MATCH (m:Note) WHERE m.id IN $ids DETACH DELETE m").param("ids", all))
+        .await
+        .unwrap();
+    drop_nodes(&e, "File", &files).await;
+    e.client.delete_note(a.id).await.unwrap();
+    e.client.delete_note(b.id).await.unwrap();
+    cleanup(&e).await;
+}
+
 #[tokio::test]
 async fn the_catalog_says_what_the_graph_really_has() {
     let _serial = serial().await;

@@ -989,13 +989,19 @@ pub(crate) async fn reinforce_hook_activation(
             .await?;
     }
 
-    // 2. Reinforce synapses between co-activated notes
-    if note_ids.len() >= 2 {
+    // 2. Reinforce synapses between co-activated notes. The set is cut to
+    //    `MAX_COACTIVATION_SET`: "every note linked to this file" is unbounded,
+    //    and n notes are n × (n − 1) edges. Only ids are known here, so the
+    //    FIRST ones are kept: the caller hands them best first (the file hook
+    //    ranks them, a skill activation gives its own order).
+    let wired = crate::notes::coactivation::coactivation_ids(note_ids);
+    if wired.len() >= 2 {
         let reinforced = graph_store
-            .reinforce_synapses(note_ids, config.hook_synapse_boost)
+            .reinforce_synapses(&wired, config.hook_synapse_boost)
             .await?;
         tracing::debug!(
             notes = note_ids.len(),
+            wired = wired.len(),
             synapses = reinforced,
             "Hook Hebbian reinforcement completed"
         );
