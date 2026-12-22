@@ -2159,6 +2159,10 @@ impl Neo4jClient {
     /// that decays as `exp(-days_since_ping / 30)` (time constant 30 days, i.e.
     /// a half-life of ~20.8 days). This means actively-maintained
     /// code keeps its linked notes fresher.
+    ///
+    /// Days are counted with `duration.inDays`. The `days` of a `duration.between` are what is
+    /// left once the months are taken out: read that way, an age starts over every month and no
+    /// note ever becomes stale.
     pub async fn update_staleness_scores(&self) -> Result<usize> {
         // This updates staleness based on time since last confirmation,
         // with a freshness discount from recent commit touches.
@@ -2167,7 +2171,7 @@ impl Neo4jClient {
             MATCH (n:Note)
             WHERE n.status = 'active' AND n.note_type <> 'assertion'
             WITH n,
-                 duration.between(
+                 duration.inDays(
                      datetime(n.last_confirmed_at),
                      datetime()
                  ).days AS days_since_confirmed,
@@ -2189,7 +2193,7 @@ impl Neo4jClient {
                  END AS decay_factor,
                  CASE
                      WHEN n.freshness_pinged_at IS NOT NULL
-                     THEN duration.between(datetime(n.freshness_pinged_at), datetime()).days
+                     THEN duration.inDays(datetime(n.freshness_pinged_at), datetime()).days
                      ELSE -1
                  END AS days_since_ping
             WITH n, days_since_confirmed, base_decay_days, decay_factor,
