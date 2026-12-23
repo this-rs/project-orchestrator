@@ -585,7 +585,7 @@ impl Neo4jClient {
         let q1 = query(
             r#"
             MATCH (p:Project {id: $pid})-[:HAS_PLAN]->(plan)-[:HAS_TASK]->(t:Task)
-            WHERE t.status = 'completed'
+            WHERE t.status = 'Completed'
               AND t.completed_at IS NOT NULL
               AND datetime(t.completed_at) > datetime() - duration('PT48H')
             RETURN count(t) AS cnt
@@ -597,8 +597,8 @@ impl Neo4jClient {
         let q2 = query(
             r#"
             MATCH (p:Project {id: $pid})-[:HAS_PLAN]->(plan)-[:HAS_TASK]->(t:Task)
-            WHERE t.status = 'in_progress' AND t.frustration IS NOT NULL
-            RETURN avg(t.frustration) AS avg_f, count(t) AS cnt
+            WHERE t.status = 'InProgress'
+            RETURN avg(coalesce(t.frustration_score, 0.0)) AS avg_f, count(t) AS cnt
             "#,
         )
         .param("pid", project_id.to_string());
@@ -618,8 +618,7 @@ impl Neo4jClient {
             r#"
             MATCH (c:Commit)-[:TOUCHES]->(f:File)
             WHERE EXISTS { MATCH (p:Project {id: $pid})-[:CONTAINS]->(f) }
-              AND c.created_at IS NOT NULL
-              AND datetime(c.created_at) > datetime() - duration('PT48H')
+              AND c.timestamp > datetime() - duration('PT48H')
             RETURN count(DISTINCT c) AS cnt
             "#,
         )
@@ -656,54 +655,12 @@ impl Neo4jClient {
             .and_then(|r| r.get::<i64>("cnt").ok())
             .unwrap_or(0);
 
-        // Energy trend: below 0.4 = declining (proxy without historical snapshots)
-        let energy_trend = mean_energy - 0.5; // negative = below midpoint
-
-        // Count triggered signals
-        let mut signals: u8 = 0;
-        let mut recommendations: Vec<String> = Vec::new();
-
-        if tasks_completed_48h == 0 {
-            signals += 1;
-            recommendations.push("No tasks completed in 48h — consider reviewing blocked tasks or splitting large tasks.".to_string());
-        }
-        if avg_frustration > 0.6 {
-            signals += 1;
-            recommendations.push(format!(
-                "High avg frustration ({:.2}) — consider abandoning stuck tasks or reassessing scope.",
-                avg_frustration
-            ));
-        }
-        if energy_trend < 0.0 {
-            signals += 1;
-            recommendations.push(format!(
-                "Note energy declining (mean: {:.2}) — run deep_maintenance to consolidate knowledge.",
-                mean_energy
-            ));
-        }
-        if commits_48h == 0 {
-            signals += 1;
-            recommendations
-                .push("No commits in 48h — project may be abandoned or blocked.".to_string());
-        }
-
-        let is_stagnating = signals >= 3;
-
-        if is_stagnating {
-            recommendations.push(
-                "⚠️ Global stagnation detected — recommend running deep_maintenance.".to_string(),
-            );
-        }
-
-        Ok(crate::neo4j::models::StagnationReport {
-            is_stagnating,
+        Ok(crate::neo4j::models::StagnationReport::of(
             tasks_completed_48h,
             avg_frustration,
-            energy_trend,
+            mean_energy,
             commits_48h,
-            signals_triggered: signals,
-            recommendations,
-        })
+        ))
     }
 
     /// Detect circular dependencies between files (import cycles).

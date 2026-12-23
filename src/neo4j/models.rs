@@ -2238,6 +2238,59 @@ pub struct StagnationReport {
     pub recommendations: Vec<String>,
 }
 
+impl StagnationReport {
+    /// What the four signals say: three of them make a project stagnate. `mean_energy` is that of the
+    /// active notes, 1.0 when there is none.
+    pub fn of(
+        tasks_completed_48h: i64,
+        avg_frustration: f64,
+        mean_energy: f64,
+        commits_48h: i64,
+    ) -> Self {
+        // Negative below the middle: a proxy, there is no history of the energy.
+        let energy_trend = mean_energy - 0.5;
+        let mut recommendations: Vec<String> = Vec::new();
+        if tasks_completed_48h == 0 {
+            recommendations.push(
+                "No tasks completed in 48h — consider reviewing blocked tasks or splitting large tasks."
+                    .to_string(),
+            );
+        }
+        if avg_frustration > 0.6 {
+            recommendations.push(format!(
+                "High avg frustration ({avg_frustration:.2}) — consider abandoning stuck tasks or \
+                 reassessing scope."
+            ));
+        }
+        if energy_trend < 0.0 {
+            recommendations.push(format!(
+                "Note energy declining (mean: {mean_energy:.2}) — run deep_maintenance to \
+                 consolidate knowledge."
+            ));
+        }
+        if commits_48h == 0 {
+            recommendations
+                .push("No commits in 48h — project may be abandoned or blocked.".to_string());
+        }
+        let signals = recommendations.len() as u8;
+        let is_stagnating = signals >= 3;
+        if is_stagnating {
+            recommendations.push(
+                "⚠️ Global stagnation detected — recommend running deep_maintenance.".to_string(),
+            );
+        }
+        Self {
+            is_stagnating,
+            tasks_completed_48h,
+            avg_frustration,
+            energy_trend,
+            commits_48h,
+            signals_triggered: signals,
+            recommendations,
+        }
+    }
+}
+
 /// Coupling metrics from clustering coefficients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CouplingMetrics {

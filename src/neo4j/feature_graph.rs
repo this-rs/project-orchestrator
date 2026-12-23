@@ -5,6 +5,7 @@ use crate::neo4j::traits::*;
 
 use super::client::Neo4jClient;
 use super::models::*;
+use crate::graph::features::{self, Border};
 use anyhow::Result;
 use neo4rs::query;
 use uuid::Uuid;
@@ -542,53 +543,6 @@ impl Neo4jClient {
         }
     }
 
-    /// Standard/derive traits that are noise in feature graphs.
-    /// These are ubiquitous traits (std, serde, tokio) that don't convey feature-specific meaning.
-    const FEATURE_GRAPH_TRAIT_BLACKLIST: &'static [&'static str] = &[
-        // std derives
-        "Debug",
-        "Display",
-        "Clone",
-        "Copy",
-        "Default",
-        "PartialEq",
-        "Eq",
-        "PartialOrd",
-        "Ord",
-        "Hash",
-        "From",
-        "Into",
-        "TryFrom",
-        "TryInto",
-        "AsRef",
-        "AsMut",
-        "Deref",
-        "DerefMut",
-        "Drop",
-        "Send",
-        "Sync",
-        "Sized",
-        // serde
-        "Serialize",
-        "Deserialize",
-        "Serializer",
-        "Deserializer",
-        // tokio / async
-        "AsyncRead",
-        "AsyncWrite",
-        "AsyncSeek",
-        "AsyncBufRead",
-        // common derives
-        "Error",
-        "Future",
-        "Stream",
-    ];
-
-    /// Check if a trait name is in the standard blacklist
-    fn is_blacklisted_trait(name: &str) -> bool {
-        Self::FEATURE_GRAPH_TRAIT_BLACKLIST.contains(&name)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn auto_build_feature_graph(
         &self,
@@ -600,13 +554,7 @@ impl Neo4jClient {
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
     ) -> Result<FeatureGraphDetail> {
-        // Helper: check if a relation type should be included
-        let should_include = |rel: &str| -> bool {
-            match &include_relations {
-                None => true, // default: include all
-                Some(rels) => rels.iter().any(|r| r.eq_ignore_ascii_case(rel)),
-            }
-        };
+        let should_include = |relation: &str| features::follows(include_relations, relation);
 
         let filter_community = filter_community.unwrap_or(true);
 
@@ -723,7 +671,9 @@ impl Neo4jClient {
         }
 
         // Step 1b: Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR for structs/enums in collected files
-        let mut structs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // The structs and the enums, each as (kind, name)
+        let mut types: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let mut traits: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         if !files.is_empty()
@@ -750,12 +700,15 @@ impl Neo4jClient {
 
             let type_rows = self.execute_with_params(types_q).await?;
             for row in &type_rows {
-                if let Ok(type_name) = row.get::<String>("type_name") {
-                    structs.insert(type_name);
+                if let (Ok(label), Ok(name)) = (
+                    row.get::<String>("type_label"),
+                    row.get::<String>("type_name"),
+                ) {
+                    types.insert((label.to_lowercase(), name));
                 }
                 if let Ok(trait_list) = row.get::<Vec<String>>("trait_names") {
                     for t in trait_list {
-                        if !t.is_empty() && !Self::is_blacklisted_trait(&t) {
+                        if !t.is_empty() && !features::is_common_trait(&t) {
                             traits.insert(t);
                         }
                     }
@@ -894,20 +847,20 @@ impl Neo4jClient {
         }
 
         // Add structs/enums discovered via IMPLEMENTS_FOR with role: data_model
-        for struct_name in &structs {
+        for (kind, name) in &types {
             let _ = self
                 .add_entity_to_feature_graph(
                     fg.id,
-                    "struct",
-                    struct_name,
+                    kind,
+                    name,
                     Some("data_model"),
                     Some(project_id),
                 )
                 .await;
             entities.push(FeatureGraphEntity {
-                entity_type: "struct".to_string(),
-                entity_id: struct_name.clone(),
-                name: Some(struct_name.clone()),
+                entity_type: kind.clone(),
+                entity_id: name.clone(),
+                name: Some(name.clone()),
                 role: Some("data_model".to_string()),
                 importance_score: None,
                 ..Default::default()
@@ -968,26 +921,13 @@ impl Neo4jClient {
         let include_relations = fg.include_relations.clone();
         let project_id = fg.project_id;
 
-        // 3. Delete all existing INCLUDES_ENTITY relationships
-        let delete_q = query(
-            "MATCH (fg:FeatureGraph {id: $fg_id})-[r:INCLUDES_ENTITY]->()
-             DELETE r
-             RETURN count(r) AS deleted",
-        )
-        .param("fg_id", id.to_string());
-        self.execute_with_params(delete_q).await?;
-
-        // 4. Re-run the BFS traversal (same logic as auto_build_feature_graph)
-        let should_include = |rel: &str| -> bool {
-            match &include_relations {
-                None => true,
-                Some(rels) => rels.iter().any(|r| r.eq_ignore_ascii_case(rel)),
-            }
-        };
+        // 3. Re-run the BFS traversal (same logic as auto_build_feature_graph)
+        let should_include =
+            |relation: &str| features::follows(include_relations.as_deref(), relation);
 
         let depth = depth.clamp(1, 5);
 
-        // Step 4a: Collect functions via call graph
+        // Step 3a: Collect functions via call graph
         let q = query(&format!(
             r#"
             MATCH (entry:Function {{name: $name}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p:Project {{id: $project_id}})
@@ -1034,8 +974,10 @@ impl Neo4jClient {
             ));
         }
 
-        // Step 4b: Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR
-        let mut structs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Step 3b: Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR
+        // The structs and the enums, each as (kind, name)
+        let mut types: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         let mut traits: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         if !files.is_empty()
@@ -1062,12 +1004,15 @@ impl Neo4jClient {
 
             let type_rows = self.execute_with_params(types_q).await?;
             for row in &type_rows {
-                if let Ok(type_name) = row.get::<String>("type_name") {
-                    structs.insert(type_name);
+                if let (Ok(label), Ok(name)) = (
+                    row.get::<String>("type_label"),
+                    row.get::<String>("type_name"),
+                ) {
+                    types.insert((label.to_lowercase(), name));
                 }
                 if let Ok(trait_list) = row.get::<Vec<String>>("trait_names") {
                     for t in trait_list {
-                        if !t.is_empty() && !Self::is_blacklisted_trait(&t) {
+                        if !t.is_empty() && !features::is_common_trait(&t) {
                             traits.insert(t);
                         }
                     }
@@ -1075,7 +1020,7 @@ impl Neo4jClient {
             }
         }
 
-        // Step 4c: Expand via IMPORTS
+        // Step 3c: Expand via IMPORTS
         if !files.is_empty() && should_include("imports") {
             let file_list: Vec<String> = files.iter().cloned().collect();
             let imports_q = query(
@@ -1097,6 +1042,16 @@ impl Neo4jClient {
                 }
             }
         }
+
+        // 4. Delete all existing INCLUDES_ENTITY relationships: only now that there is something to
+        // put in their place
+        let delete_q = query(
+            "MATCH (fg:FeatureGraph {id: $fg_id})-[r:INCLUDES_ENTITY]->()
+             DELETE r
+             RETURN count(r) AS deleted",
+        )
+        .param("fg_id", id.to_string());
+        self.execute_with_params(delete_q).await?;
 
         // 5. Update the updated_at timestamp
         let update_q = query(
@@ -1156,20 +1111,14 @@ impl Neo4jClient {
             });
         }
 
-        for struct_name in &structs {
+        for (kind, name) in &types {
             let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "struct",
-                    struct_name,
-                    Some("data_model"),
-                    Some(project_id),
-                )
+                .add_entity_to_feature_graph(id, kind, name, Some("data_model"), Some(project_id))
                 .await;
             entities.push(FeatureGraphEntity {
-                entity_type: "struct".to_string(),
-                entity_id: struct_name.clone(),
-                name: Some(struct_name.clone()),
+                entity_type: kind.clone(),
+                entity_id: name.clone(),
+                name: Some(name.clone()),
                 role: Some("data_model".to_string()),
                 importance_score: None,
                 ..Default::default()
@@ -1245,124 +1194,25 @@ impl Neo4jClient {
         &self,
         id: Uuid,
     ) -> Result<Option<FeatureGraphStatistics>> {
-        // 1. Get the graph + entities
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(detail) = self.get_feature_graph_detail(id).await? else {
+            return Ok(None);
         };
-
-        let entity_count = detail.entities.len();
-        if entity_count == 0 {
-            return Ok(Some(FeatureGraphStatistics {
-                id,
-                name: detail.graph.name.clone(),
-                entity_count: 0,
-                entity_breakdown: std::collections::HashMap::new(),
-                role_breakdown: std::collections::HashMap::new(),
-                internal_edge_count: 0,
-                external_edge_count: 0,
-                cohesion: 0.0,
-                coupling: 0.0,
-                avg_importance: None,
-                entry_points: vec![],
-                exit_points: vec![],
-            }));
-        }
-
-        // Entity & role breakdowns
-        let mut entity_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut role_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut importance_sum = 0.0_f64;
-        let mut importance_count = 0_usize;
-
-        for e in &detail.entities {
-            *entity_breakdown.entry(e.entity_type.clone()).or_insert(0) += 1;
-            if let Some(role) = &e.role {
-                *role_breakdown.entry(role.clone()).or_insert(0) += 1;
-            }
-            if let Some(score) = e.importance_score {
-                importance_sum += score;
-                importance_count += 1;
-            }
-        }
-
-        let internal_edge_count = detail.relations.len();
-
-        // 2. Count external edges: edges from/to entities in the graph to entities outside
         let q = query(
             "MATCH (fg:FeatureGraph {id: $id})-[:INCLUDES_ENTITY]->(a)
              MATCH (a)-[r:CALLS|IMPORTS|EXTENDS|IMPLEMENTS|IMPLEMENTS_TRAIT|IMPLEMENTS_FOR]-(b)
              WHERE NOT (fg)-[:INCLUDES_ENTITY]->(b)
-             RETURN labels(a)[0] AS a_type,
-                    COALESCE(a.path, a.name) AS a_id,
-                    labels(b)[0] AS b_type,
-                    COALESCE(b.path, b.name) AS b_id,
-                    type(r) AS rel_type,
-                    startNode(r) = a AS is_outgoing",
+             RETURN COALESCE(a.path, a.name) AS a_id, startNode(r) = a AS is_outgoing",
         )
         .param("id", id.to_string());
-
         let mut stream = self.graph.execute(q).await?;
-        let mut external_edge_count = 0_usize;
-        let mut incoming_external: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut outgoing_external: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-
+        let mut border = Border::default();
         while let Some(row) = stream.next().await? {
-            external_edge_count += 1;
-            let a_id: String = row.get("a_id").unwrap_or_default();
-            let is_outgoing: bool = row.get("is_outgoing").unwrap_or(false);
-            if is_outgoing {
-                outgoing_external.insert(a_id);
-            } else {
-                incoming_external.insert(a_id);
-            }
+            border.cross(
+                row.get("a_id").unwrap_or_default(),
+                row.get("is_outgoing").unwrap_or(false),
+            );
         }
-
-        // Entry points: entities that have incoming external edges (called from outside)
-        let entry_points: Vec<String> = incoming_external.into_iter().collect();
-        // Exit points: entities that have outgoing external edges (call outside)
-        let exit_points: Vec<String> = outgoing_external.into_iter().collect();
-
-        // Cohesion: internal_edges / max_possible_edges
-        let max_possible = if entity_count > 1 {
-            entity_count * (entity_count - 1) / 2
-        } else {
-            1
-        };
-        let cohesion = internal_edge_count as f64 / max_possible as f64;
-
-        // Coupling: external / total
-        let total_edges = internal_edge_count + external_edge_count;
-        let coupling = if total_edges > 0 {
-            external_edge_count as f64 / total_edges as f64
-        } else {
-            0.0
-        };
-
-        let avg_importance = if importance_count > 0 {
-            Some(importance_sum / importance_count as f64)
-        } else {
-            None
-        };
-
-        Ok(Some(FeatureGraphStatistics {
-            id,
-            name: detail.graph.name,
-            entity_count,
-            entity_breakdown,
-            role_breakdown,
-            internal_edge_count,
-            external_edge_count,
-            cohesion,
-            coupling,
-            avg_importance,
-            entry_points,
-            exit_points,
-        }))
+        Ok(Some(features::statistics(detail, border)))
     }
 
     /// Compare two feature graphs.
@@ -1371,72 +1221,11 @@ impl Neo4jClient {
         id_a: Uuid,
         id_b: Uuid,
     ) -> Result<Option<FeatureGraphComparison>> {
-        let detail_a = match self.get_feature_graph_detail(id_a).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(a) = self.get_feature_graph_detail(id_a).await? else {
+            return Ok(None);
         };
-        let detail_b = match self.get_feature_graph_detail(id_b).await? {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        let set_a: std::collections::HashSet<(String, String)> = detail_a
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let set_b: std::collections::HashSet<(String, String)> = detail_b
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-
-        let shared_keys: std::collections::HashSet<_> = set_a.intersection(&set_b).collect();
-        let union_count = set_a.union(&set_b).count();
-
-        let shared_entities: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| shared_keys.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_a: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| !set_b.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_b: Vec<FeatureGraphEntity> = detail_b
-            .entities
-            .iter()
-            .filter(|e| !set_a.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let similarity = if union_count > 0 {
-            shared_keys.len() as f64 / union_count as f64
-        } else {
-            0.0
-        };
-
-        Ok(Some(FeatureGraphComparison {
-            graph_a: FeatureGraphComparisonSide {
-                id: id_a,
-                name: detail_a.graph.name,
-                entity_count: detail_a.entities.len(),
-            },
-            graph_b: FeatureGraphComparisonSide {
-                id: id_b,
-                name: detail_b.graph.name,
-                entity_count: detail_b.entities.len(),
-            },
-            shared_entities,
-            unique_to_a,
-            unique_to_b,
-            similarity,
-        }))
+        let b = self.get_feature_graph_detail(id_b).await?;
+        Ok(b.map(|b| features::comparison(&a, &b)))
     }
 
     /// Find feature graphs that overlap with a reference graph.
@@ -1445,68 +1234,15 @@ impl Neo4jClient {
         id: Uuid,
         min_overlap: f64,
     ) -> Result<Vec<FeatureGraphOverlap>> {
-        // Get reference graph
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(vec![]),
-        };
-        let ref_set: std::collections::HashSet<(String, String)> = detail
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let ref_count = ref_set.len();
-        if ref_count == 0 {
+        let Some(reference) = self.get_feature_graph_detail(id).await? else {
             return Ok(vec![]);
+        };
+        let project = Some(reference.graph.project_id);
+        let mut others = Vec::new();
+        for other in self.list_feature_graphs(project).await? {
+            others.extend(self.get_feature_graph_detail(other.id).await?);
         }
-
-        // Find all other feature graphs in the same project
-        let others = self
-            .list_feature_graphs(Some(detail.graph.project_id))
-            .await?;
-
-        let mut overlaps = Vec::new();
-        for other in others {
-            if other.id == id {
-                continue;
-            }
-            let other_detail = match self.get_feature_graph_detail(other.id).await? {
-                Some(d) => d,
-                None => continue,
-            };
-            let other_set: std::collections::HashSet<(String, String)> = other_detail
-                .entities
-                .iter()
-                .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-                .collect();
-
-            let shared: Vec<String> = ref_set
-                .intersection(&other_set)
-                .map(|(t, id)| format!("{}:{}", t, id))
-                .collect();
-            let shared_count = shared.len();
-
-            if shared_count == 0 {
-                continue;
-            }
-
-            let min_count = ref_count.min(other_set.len());
-            let overlap_ratio = shared_count as f64 / min_count as f64;
-
-            if overlap_ratio >= min_overlap {
-                overlaps.push(FeatureGraphOverlap {
-                    id: other.id,
-                    name: other.name,
-                    entity_count: other_set.len(),
-                    shared_count,
-                    shared_entities: shared,
-                    overlap_ratio,
-                });
-            }
-        }
-
-        overlaps.sort_by(|a, b| b.overlap_ratio.partial_cmp(&a.overlap_ratio).unwrap());
-        Ok(overlaps)
+        Ok(features::overlaps(&reference, &others, min_overlap))
     }
 
     fn node_to_feature_graph(&self, node: &neo4rs::Node) -> Result<FeatureGraphNode> {
@@ -1530,10 +1266,15 @@ impl Neo4jClient {
                 .parse()
                 .unwrap_or_else(|_| chrono::Utc::now()),
             entity_count: None,
-            entry_function: node.get::<String>("entry_function").ok(),
+            // Stored `''` and `0` for a graph that nobody built from a function.
+            entry_function: node
+                .get::<String>("entry_function")
+                .ok()
+                .filter(|f| !f.is_empty()),
             build_depth: node
                 .get::<i64>("build_depth")
                 .ok()
+                .filter(|depth| *depth > 0)
                 .and_then(unsigned_opt::<u32>),
             include_relations: node
                 .get::<String>("include_relations")

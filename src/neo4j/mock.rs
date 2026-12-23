@@ -8,6 +8,7 @@
 use crate::neo4j::traits::*;
 
 use crate::events::trigger::EventTrigger;
+use crate::graph::features;
 use crate::lifecycle::{LifecycleHook, LifecycleScope, UpdateLifecycleHookRequest};
 use crate::neo4j::client::{snake_to_pascal_case, status_variants};
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
@@ -9280,92 +9281,33 @@ impl CodeStore for MockGraphStore {
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::models::StagnationReport> {
-        // Mock: check task statuses in this project's plans
         let plans = self.plans.read().await;
         let tasks = self.tasks.read().await;
         let plan_tasks = self.plan_tasks.read().await;
-
-        let mut completed_recent = 0i64;
-        let mut total_frustration = 0.0f64;
-        let mut frustration_count = 0i64;
-
-        for (plan_id, plan) in plans.iter() {
-            if plan.project_id != Some(project_id) {
-                continue;
-            }
-            if let Some(task_ids) = plan_tasks.get(plan_id) {
-                for task_id in task_ids {
-                    if let Some(t) = tasks.get(task_id) {
-                        if t.status == crate::neo4j::models::TaskStatus::Completed {
-                            completed_recent += 1;
-                        }
-                        if t.status == crate::neo4j::models::TaskStatus::InProgress
-                            && t.frustration_score > 0.0
-                        {
-                            total_frustration += t.frustration_score;
-                            frustration_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        let avg_frustration = if frustration_count > 0 {
-            total_frustration / frustration_count as f64
-        } else {
-            0.0
-        };
-
-        let notes = self.notes.read().await;
-        let note_count = notes
-            .values()
-            .filter(|n| n.project_id == Some(project_id))
+        let of_project = plans.values().filter(|p| p.project_id == Some(project_id));
+        let of_project: Vec<&TaskNode> = of_project
+            .filter_map(|p| plan_tasks.get(&p.id))
+            .flatten()
+            .filter_map(|id| tasks.get(id))
+            .collect();
+        let of_status = |status: TaskStatus| of_project.iter().filter(move |t| t.status == status);
+        let since = Utc::now() - chrono::Duration::hours(48);
+        let completed = of_status(TaskStatus::Completed)
+            .filter(|t| t.completed_at.is_some_and(|at| at > since))
             .count() as i64;
-        let mean_energy = if note_count > 0 {
-            notes
-                .values()
-                .filter(|n| n.project_id == Some(project_id))
-                .map(|n| n.energy)
-                .sum::<f64>()
-                / note_count as f64
-        } else {
-            1.0
+        let mean = |values: Vec<f64>, none: f64| match values.len() {
+            0 => none,
+            n => values.iter().sum::<f64>() / n as f64,
         };
-        let energy_trend = mean_energy - 0.5;
-
-        let mut signals: u8 = 0;
-        let mut recommendations = Vec::new();
-
-        if completed_recent == 0 {
-            signals += 1;
-            recommendations.push("No tasks completed recently.".to_string());
-        }
-        if avg_frustration > 0.6 {
-            signals += 1;
-            recommendations.push(format!("High frustration: {:.2}", avg_frustration));
-        }
-        if energy_trend < 0.0 {
-            signals += 1;
-            recommendations.push("Note energy declining.".to_string());
-        }
-        // Mock: no commit tracking, assume 0
-        signals += 1;
-        recommendations.push("No commits tracked in mock.".to_string());
-
-        let is_stagnating = signals >= 3;
-        if is_stagnating {
-            recommendations.push("⚠️ Global stagnation detected.".to_string());
-        }
-
-        Ok(crate::neo4j::models::StagnationReport {
-            is_stagnating,
-            tasks_completed_48h: completed_recent,
-            avg_frustration,
-            energy_trend,
-            commits_48h: 0,
-            signals_triggered: signals,
-            recommendations,
-        })
+        let frustration = of_status(TaskStatus::InProgress).map(|t| t.frustration_score);
+        let frustration = mean(frustration.collect(), 0.0);
+        let notes = self.notes.read().await;
+        let active = notes
+            .values()
+            .filter(|n| n.project_id == Some(project_id) && n.status == NoteStatus::Active);
+        let energy = mean(active.map(|n| n.energy).collect(), 1.0);
+        // It links no commit to a file.
+        Ok(StagnationReport::of(completed, frustration, energy, 0))
     }
 
     async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>> {
@@ -21558,255 +21500,49 @@ impl FeatureGraphStore for MockGraphStore {
         &self,
         id: Uuid,
     ) -> Result<Option<FeatureGraphStatistics>> {
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(detail) = self.get_feature_graph_detail(id).await? else {
+            return Ok(None);
         };
-
-        let entity_count = detail.entities.len();
-        if entity_count == 0 {
-            return Ok(Some(FeatureGraphStatistics {
-                id,
-                name: detail.graph.name.clone(),
-                entity_count: 0,
-                entity_breakdown: std::collections::HashMap::new(),
-                role_breakdown: std::collections::HashMap::new(),
-                internal_edge_count: 0,
-                external_edge_count: 0,
-                cohesion: 0.0,
-                coupling: 0.0,
-                avg_importance: None,
-                entry_points: vec![],
-                exit_points: vec![],
-            }));
-        }
-
-        let mut entity_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut role_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut importance_sum = 0.0_f64;
-        let mut importance_count = 0_usize;
-
-        let entity_ids: std::collections::HashSet<String> = detail
-            .entities
-            .iter()
-            .map(|e| e.entity_id.clone())
-            .collect();
-
-        for e in &detail.entities {
-            *entity_breakdown.entry(e.entity_type.clone()).or_insert(0) += 1;
-            if let Some(role) = &e.role {
-                *role_breakdown.entry(role.clone()).or_insert(0) += 1;
-            }
-            if let Some(score) = e.importance_score {
-                importance_sum += score;
-                importance_count += 1;
-            }
-        }
-
-        let internal_edge_count = detail.relations.len();
-
-        // External edges: count call relationships going outside the graph
-        let cr = self.call_relationships.read().await;
-        let mut external_edge_count = 0_usize;
-        let mut entry_points_set: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut exit_points_set: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-
-        for e in &detail.entities {
-            if e.entity_type == "function" || e.entity_type == "Function" {
-                // Outgoing calls to outside
-                if let Some(callees) = cr.get(&e.entity_id) {
-                    for callee in callees {
-                        if !entity_ids.contains(callee) {
-                            external_edge_count += 1;
-                            exit_points_set.insert(e.entity_id.clone());
-                        }
-                    }
-                }
-                // Incoming calls from outside
-                for (caller, callees) in cr.iter() {
-                    if !entity_ids.contains(caller) && callees.contains(&e.entity_id) {
-                        external_edge_count += 1;
-                        entry_points_set.insert(e.entity_id.clone());
-                    }
+        let ids: std::collections::HashSet<&String> =
+            detail.entities.iter().map(|e| &e.entity_id).collect();
+        let mut border = features::Border::default();
+        let calls = self.call_relationships.read().await;
+        for (caller, callees) in calls.iter() {
+            for callee in callees {
+                match (ids.contains(caller), ids.contains(callee)) {
+                    (true, false) => border.cross(caller.clone(), true),
+                    (false, true) => border.cross(callee.clone(), false),
+                    _ => {}
                 }
             }
         }
-        drop(cr);
-
-        let max_possible = if entity_count > 1 {
-            entity_count * (entity_count - 1) / 2
-        } else {
-            1
-        };
-        let cohesion = internal_edge_count as f64 / max_possible as f64;
-        let total_edges = internal_edge_count + external_edge_count;
-        let coupling = if total_edges > 0 {
-            external_edge_count as f64 / total_edges as f64
-        } else {
-            0.0
-        };
-
-        let avg_importance = if importance_count > 0 {
-            Some(importance_sum / importance_count as f64)
-        } else {
-            None
-        };
-
-        Ok(Some(FeatureGraphStatistics {
-            id,
-            name: detail.graph.name,
-            entity_count,
-            entity_breakdown,
-            role_breakdown,
-            internal_edge_count,
-            external_edge_count,
-            cohesion,
-            coupling,
-            avg_importance,
-            entry_points: entry_points_set.into_iter().collect(),
-            exit_points: exit_points_set.into_iter().collect(),
-        }))
+        Ok(Some(features::statistics(detail, border)))
     }
     async fn compare_feature_graphs(
         &self,
         id_a: Uuid,
         id_b: Uuid,
     ) -> Result<Option<FeatureGraphComparison>> {
-        let detail_a = match self.get_feature_graph_detail(id_a).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(a) = self.get_feature_graph_detail(id_a).await? else {
+            return Ok(None);
         };
-        let detail_b = match self.get_feature_graph_detail(id_b).await? {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        let set_a: std::collections::HashSet<(String, String)> = detail_a
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let set_b: std::collections::HashSet<(String, String)> = detail_b
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-
-        let shared_keys: std::collections::HashSet<_> = set_a.intersection(&set_b).collect();
-        let union_count = set_a.union(&set_b).count();
-
-        let shared_entities: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| shared_keys.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_a: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| !set_b.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_b: Vec<FeatureGraphEntity> = detail_b
-            .entities
-            .iter()
-            .filter(|e| !set_a.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let similarity = if union_count > 0 {
-            shared_keys.len() as f64 / union_count as f64
-        } else {
-            0.0
-        };
-
-        Ok(Some(FeatureGraphComparison {
-            graph_a: FeatureGraphComparisonSide {
-                id: id_a,
-                name: detail_a.graph.name,
-                entity_count: detail_a.entities.len(),
-            },
-            graph_b: FeatureGraphComparisonSide {
-                id: id_b,
-                name: detail_b.graph.name,
-                entity_count: detail_b.entities.len(),
-            },
-            shared_entities,
-            unique_to_a,
-            unique_to_b,
-            similarity,
-        }))
+        let b = self.get_feature_graph_detail(id_b).await?;
+        Ok(b.map(|b| features::comparison(&a, &b)))
     }
     async fn find_overlapping_feature_graphs(
         &self,
         id: Uuid,
         min_overlap: f64,
     ) -> Result<Vec<FeatureGraphOverlap>> {
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(vec![]),
-        };
-        let ref_set: std::collections::HashSet<(String, String)> = detail
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let ref_count = ref_set.len();
-        if ref_count == 0 {
+        let Some(reference) = self.get_feature_graph_detail(id).await? else {
             return Ok(vec![]);
+        };
+        let project = Some(reference.graph.project_id);
+        let mut others = Vec::new();
+        for other in self.list_feature_graphs(project).await? {
+            others.extend(self.get_feature_graph_detail(other.id).await?);
         }
-
-        let others = self
-            .list_feature_graphs(Some(detail.graph.project_id))
-            .await?;
-
-        let mut overlaps = Vec::new();
-        for other in others {
-            if other.id == id {
-                continue;
-            }
-            let other_detail = match self.get_feature_graph_detail(other.id).await? {
-                Some(d) => d,
-                None => continue,
-            };
-            let other_set: std::collections::HashSet<(String, String)> = other_detail
-                .entities
-                .iter()
-                .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-                .collect();
-
-            let shared: Vec<String> = ref_set
-                .intersection(&other_set)
-                .map(|(t, id)| format!("{}:{}", t, id))
-                .collect();
-            let shared_count = shared.len();
-            if shared_count == 0 {
-                continue;
-            }
-
-            let min_count = ref_count.min(other_set.len());
-            let overlap_ratio = shared_count as f64 / min_count as f64;
-
-            if overlap_ratio >= min_overlap {
-                overlaps.push(FeatureGraphOverlap {
-                    id: other.id,
-                    name: other.name,
-                    entity_count: other_set.len(),
-                    shared_count,
-                    shared_entities: shared,
-                    overlap_ratio,
-                });
-            }
-        }
-
-        overlaps.sort_by(|a, b| b.overlap_ratio.partial_cmp(&a.overlap_ratio).unwrap());
-        Ok(overlaps)
+        Ok(features::overlaps(&reference, &others, min_overlap))
     }
 }
 
