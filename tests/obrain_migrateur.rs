@@ -137,7 +137,8 @@ async fn seed() -> ProjectNode {
         slug: format!("mig-{id}"),
         root_path: String::new(),
         description: Some("seeded through the Neo4j client".into()),
-        created_at: chrono::Utc::now(),
+        // To the nanosecond, which Neo4j keeps.
+        created_at: chrono::DateTime::from_timestamp(1_790_000_000, 123_456_789).unwrap(),
         last_synced: None,
         analytics_computed_at: None,
         last_co_change_computed_at: None,
@@ -151,7 +152,8 @@ async fn seed() -> ProjectNode {
     run(
         &g,
         "CREATE (a:Probe {k: 'a', neg: -1, small: -16, big: 9007199254740993, f: -0.5, \
-                  when: datetime('2026-11-20T10:00:00.123456+01:00'), day: date('2026-11-20'), \
+                  when: datetime('2026-11-20T10:00:00.123456+01:00'), \
+                  exact: datetime('2026-11-20T10:00:00.123456789+01:00'), day: date('2026-11-20'), \
                   l: [1, -2, 3], vec: [0.5, 0.25]}) \
          CREATE (b:Probe {k: 'b', note: 'é\u{1F600}'}) \
          CREATE (c:Other {k: 'c'}) \
@@ -297,11 +299,13 @@ async fn counts_equal_switch_once_and_restart_without_a_copy() {
         Some(obrain_common::types::Value::Int64(9007199254740993))
     );
 
-    // Dates: a datetime as Neo4j says it (+01:00, 123456 us), a date, and the project's `created_at` read
-    // back through PO's own store.
+    // Dates: datetimes as Neo4j says them (+01:00, to the microsecond and to the nanosecond), a date, and
+    // the project's `created_at` read back through PO's own store.
     use obrain_common::types::Value;
     let when = "2026-11-20T10:00:00.123456+01:00";
     assert_eq!(int("when"), Some(Value::from(when)));
+    let exact = "2026-11-20T10:00:00.123456789+01:00";
+    assert_eq!(int("exact"), Some(Value::from(exact)));
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     match int("day") {
@@ -334,7 +338,8 @@ async fn counts_equal_switch_once_and_restart_without_a_copy() {
         .await
         .unwrap();
     assert_eq!(second.calls.load(Ordering::SeqCst), 0, "no copy on restart");
-    assert!(again.graph.get_project(project.id).await.unwrap().is_some());
+    let again = again.graph.get_project(project.id).await.unwrap().unwrap();
+    assert_eq!(again.created_at, project.created_at);
 }
 
 #[tokio::test]

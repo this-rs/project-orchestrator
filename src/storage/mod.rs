@@ -726,7 +726,7 @@ mod tests {
         std::fs::create_dir(&cible).unwrap();
         let done = cible.join(DONE_MARKER);
         let contenu =
-            br#"{"version":1,"source":"default","target":"obrain","nodes":{},"relationships":{}}"#;
+            br#"{"version":2,"source":"default","target":"obrain","nodes":{},"relationships":{}}"#;
         std::fs::write(&done, contenu).unwrap();
         let mut config = migrating_config(DEFAULT_BACKEND, dir.path());
         let ecoute = adresse_du_banc(&mut config).await;

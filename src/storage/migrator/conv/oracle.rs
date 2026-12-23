@@ -89,6 +89,23 @@ fn a_date_says_the_instant_and_the_offset_of_the_source() {
     }
 }
 
+/// By choice, the type is not in the base: PO writes its own dates there as texts, and reads them so. A date
+/// and the text that says it are one value, alone or in a list; another spelling of the instant is not.
+#[test]
+fn a_date_and_the_text_that_says_it_are_one_value() {
+    let says = "2026-11-20T10:00:00.123456789Z";
+    let both = |v: BoltType| vec![("at", v.clone()), ("all", bolt::list(vec![v.clone(), v]))];
+    let (date, losses) = convert(both(bolt_dt(says)));
+    assert_eq!(losses, Losses::default());
+    assert_eq!(said(&date, "at").0, dt(says).timestamp_nanos_opt().unwrap());
+    let print = |text: &str| node_print("Note", 1, &convert(both(s(text))).0);
+    assert_eq!(node_print("Note", 1, &date), print(says));
+    assert_ne!(
+        node_print("Note", 1, &date),
+        print("2026-11-20T10:00:00.123456789+00:00")
+    );
+}
+
 #[test]
 fn a_named_zone_is_refused_even_when_its_offset_is_kept() {
     // Paris is UTC+01:00 at this unambiguous winter wall time.

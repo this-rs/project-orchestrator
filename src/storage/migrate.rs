@@ -50,8 +50,9 @@ pub const DONE_MARKER: &str = ".po-migration-done";
 /// the source. Its presence leaves the return to `default` unproved.
 pub const ROLLBACK_MARKER: &str = ".po-migration-rolled-back";
 
-/// Version of the [`DONE_MARKER`] content.
-const MARKER_VERSION: u64 = 1;
+/// Version of the [`DONE_MARKER`] content. 2: the copy has the dates to the nanosecond. One that an
+/// older version marked may have cut them to the microsecond: it is refused, and made again.
+const MARKER_VERSION: u64 = 2;
 
 /// Suffix of the lock file that serializes a migration across processes. It
 /// lives NEXT TO the target directory (`<parent>/.<name>.po-migration.lock`),
@@ -603,7 +604,10 @@ fn read_marker(dest: &Path) -> anyhow::Result<Option<serde_json::Value>> {
     let v: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| invalid(&format!("not JSON: {e}")))?;
     if v["version"] != MARKER_VERSION {
-        return Err(invalid("unknown version"));
+        let its = &v["version"];
+        return Err(invalid(&format!(
+            "version {its} instead of {MARKER_VERSION}"
+        )));
     }
     if !v["nodes"].is_object() || !v["relationships"].is_object() {
         return Err(invalid("no verified counts"));
@@ -1526,7 +1530,7 @@ mod tests {
         let dest = root.path().join("base");
         migrated(&gate, &dest).await;
         let marker = read_marker(&dest).unwrap().expect("valid marker");
-        assert_eq!(marker["version"], 1);
+        assert_eq!(marker["version"], 2);
         assert_eq!(marker["nodes"]["Note"], 7);
         assert_eq!(marker["relationships"]["LINKED_TO"], 4);
 
@@ -1537,7 +1541,12 @@ mod tests {
                 "foreign version",
                 r#"{"version":99,"nodes":{},"relationships":{}}"#,
             ),
-            ("no counts", r#"{"version":1}"#),
+            ("no counts", r#"{"version":2}"#),
+            (
+                "a copy that cut its dates",
+                r#"{"version":1,"nodes":{"Note":7},"relationships":{},
+                    "narrowings":{"sub_microsecond_datetimes":5}}"#,
+            ),
         ] {
             std::fs::write(dest.join(DONE_MARKER), body).unwrap();
             let ro = gate.enter();

@@ -186,7 +186,11 @@ démontre pas une copie « strictement identique » à la source. Trois points p
 2. **Datetimes : la nanoseconde et le décalage sont gardés (23/12/2026).** Une date devient dans la copie le
    texte que Neo4j en donne (`toString`, `conv::instant`) : les réponses qui montrent ce texte sont les mêmes
    sur les deux bases, et les lecteurs de PO le relisent à pleine précision (`obrain::date_valeur`). Rien n'est tronqué : il n'y a plus de perte à compter, ni de
-   décision à prendre. Les types de date du moteur gardent moins : `ZonedDatetime` compte des microsecondes,
+   décision à prendre. **Le type n'est pas dans la base** : une date et le texte qui la dit y sont une même
+   valeur, pour l'empreinte aussi. C'est voulu : PO écrit ainsi ses propres dates sur Obrain, et les ordonne par
+   leur instant, pas par leur texte (`tests/obrain_dates.rs`). Une copie faite avant cette règle a pu couper ses
+   dates : son marqueur (`MARKER_VERSION` 1) est refusé par son nom, et la copie est à refaire.
+   Les types de date du moteur gardent moins : `ZonedDatetime` compte des microsecondes,
    `Timestamp` n'a pas de décalage. C'était déjà la règle du seul `issued_at` d'un tombstone, que sa signature
    couvre à la nanoseconde ; elle vaut pour toutes les dates. Un nom de fuseau et une date sans fuseau
    refusent toujours la copie, par leur nom. Preuves sans Neo4j : `conv.rs`, `conv/oracle.rs`,
