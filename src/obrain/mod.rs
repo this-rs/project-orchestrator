@@ -392,8 +392,9 @@ pub enum Durabilite {
 pub const MARQUEUR_PO: &str = "po-obrain-base";
 /// Its content: the schema of what PO writes in the base. Bumped by a lot that
 /// changes the shape of a node this backend writes. 2: the labels that a base holds in
-/// small numbers share one (`etiquettes.rs`).
-pub const SCHEMA_PO: &str = "schema = 2\n";
+/// small numbers share one (`etiquettes.rs`). 3: a conversation leads to its events
+/// (`chat/evenements.rs`).
+pub const SCHEMA_PO: &str = "schema = 3\n";
 
 /// Flush the directory entry of `dir` (a rename is durable only once its
 /// directory is).

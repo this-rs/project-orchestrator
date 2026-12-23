@@ -393,3 +393,25 @@ async fn the_shape_of_a_large_graph() {
     assert!(shape.shapes_of("RARE").is_empty(), "one file in three");
     assert!(!shape.has_edge("SYNAPSE"));
 }
+
+/// The only node of a label comes and goes while someone asks for the shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shape_is_told_while_a_label_empties() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, c) = written(&dir.path().join("base")).await;
+    let project = c.project.id.to_string();
+    let rule = a_rule(&project, TopologyRuleType::MustNotImport, "ring/**");
+    let come_and_go = async {
+        for _ in 0..200 {
+            s.create_topology_rule(&rule).await.unwrap();
+            s.delete_topology_rule(&rule.id).await.unwrap();
+        }
+    };
+    tokio::pin!(come_and_go);
+    loop {
+        tokio::select! {
+            () = &mut come_and_go => break,
+            shape = s.schema_catalog() => assert!(shape.unwrap().has_edge("IMPORTS")),
+        }
+    }
+}

@@ -1,19 +1,21 @@
 //! The reasoning effort of a conversation, and what each of its turns ran at, on obrain. The methods
 //! belong to `ChatStore` (`chat.rs`), which delegates here. Reference: `src/neo4j/chat.rs`.
 //!
-//! # Layout (the Neo4j one)
+//! # Layout
 //!
 //! - On the session: `effort`, what the person chose, and `effort_applied`, what the engine confirmed;
 //!   `""` for none.
 //! - On the stored `result` event of a turn: `turn_effort`, `turn_effort_source`, `turn_model`,
-//!   `turn_tool_calls`, `turn_stalled`.
+//!   `turn_tool_calls`, `turn_stalled`. This much is the layout of Neo4j.
+//! - On the session again, [`TOURS`]: how many turns its events recorded, by effort, source and model.
 //!
 //! # Rules
 //!
-//! - **A turn is recorded whole or not at all**, and so is what replaces its record: the five
-//!   properties go first in one ([`MAJ`]), and opening finishes what a stop cut after it.
-//! - **The report reads no event**: its counts are kept in memory, one per effort, source and model.
-//! - A record that opening could not read refuses the report by name, instead of leaving it short.
+//! - **A turn is recorded whole or not at all**, and so is what replaces its record: all that is about to be
+//!   written goes first on the session, in one property ([`EN_COURS`]), and opening finishes what a stop cut
+//!   after it.
+//! - **The report reads no event**: it adds up what the sessions say.
+//! - A session that opening could not read refuses the report by name, instead of leaving it short.
 //!
 //! # Difference with the Neo4j adapter
 //!
@@ -22,15 +24,15 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{poser, IndexChat};
+use super::evenements::{places_pour_ecrire, Genre};
+use super::{lecteur, poser, IndexChat};
 use crate::chat::effort::{EffortStallRow, TurnEffort};
-use crate::obrain::analytics::{achever_la_mise_a_jour, poser_par_marqueur, sans_marqueur, MAJ};
 use crate::obrain::protocol::Lecteur;
 use crate::obrain::task::ecritures;
 use crate::obrain::{Ecriture, ObrainGraphStore};
@@ -40,22 +42,21 @@ const SOURCE: &str = "turn_effort_source";
 const MODELE: &str = "turn_model";
 const OUTILS: &str = "turn_tool_calls";
 const CALE: &str = "turn_stalled";
+pub(super) const TOURS: &str = "_tours";
+const EN_COURS: &str = "_tour_en_cours";
 
-/// At open: finishes the record that a stop cut. Whether there was one.
-pub(super) fn achever(db: &ObrainDB, evenement: NodeId, get: Lecteur) -> bool {
-    get(MAJ).is_some() && achever_la_mise_a_jour(db, evenement)
-}
-
-pub(super) fn a_un_tour(get: Lecteur) -> bool {
-    get(EFFORT).is_some() || get(MAJ).is_some()
+fn proprietes(tour: &TurnEffort) -> Vec<(&'static str, Value)> {
+    vec![
+        (EFFORT, Value::from(tour.effort.clone())),
+        (SOURCE, Value::from(tour.source.clone())),
+        (MODELE, Value::from(tour.model.clone())),
+        (OUTILS, Value::from(tour.tool_calls)),
+        (CALE, Value::from(tour.stalled)),
+    ]
 }
 
 /// What a stored event says of its turn; `None` when nothing was recorded there.
 pub(super) fn lire_tour(get: Lecteur) -> Result<Option<TurnEffort>> {
-    sans_marqueur(get, "effort d'un tour", lire)
-}
-
-fn lire(get: Lecteur) -> Result<Option<TurnEffort>> {
     let texte = |cle: &str| get(cle).and_then(|v| v.as_str().map(str::to_string));
     let Some(effort) = texte(EFFORT) else {
         return Ok(None);
@@ -74,48 +75,94 @@ fn lire(get: Lecteur) -> Result<Option<TurnEffort>> {
     }))
 }
 
-/// The recorded turns, counted by effort, source and model.
-#[derive(Default)]
-pub(super) struct Tours {
-    comptes: BTreeMap<(String, String, String), Compte>,
-    /// How many records opening could not read.
-    pub(super) illisibles: usize,
-}
+/// An effort, its source and the model.
+type Cle = (String, String, String);
 
-#[derive(Default)]
-struct Compte {
-    tours: i64,
-    sans_outil: i64,
-    cales: i64,
-}
+/// How many turns, how many called no tool, how many stalled.
+type Compte = [i64; 3];
+
+/// The turns that the events of a session recorded.
+#[derive(Default, Clone)]
+pub(super) struct Tours(BTreeMap<Cle, Compte>);
 
 impl Tours {
     pub(super) fn ajouter(&mut self, tour: &TurnEffort) {
         self.compter(tour, 1);
     }
 
-    pub(super) fn retirer(&mut self, tour: &TurnEffort) {
+    fn retirer(&mut self, tour: &TurnEffort) {
         self.compter(tour, -1);
     }
 
     fn compter(&mut self, tour: &TurnEffort, n: i64) {
         let cle = (tour.effort.clone(), tour.source.clone(), tour.model.clone());
-        let compte = self.comptes.entry(cle.clone()).or_default();
-        compte.tours += n;
-        compte.sans_outil += n * i64::from(tour.tool_calls == 0);
-        compte.cales += n * i64::from(tour.stalled);
-        if compte.tours == 0 {
-            self.comptes.remove(&cle);
+        let sans_outil = i64::from(tour.tool_calls == 0);
+        self.reunir(cle, [n, n * sans_outil, n * i64::from(tour.stalled)]);
+    }
+
+    fn reunir(&mut self, cle: Cle, autre: Compte) {
+        let compte = self.0.entry(cle.clone()).or_default();
+        for (ici, la) in compte.iter_mut().zip(autre) {
+            *ici += la;
         }
+        if compte[0] == 0 {
+            self.0.remove(&cle);
+        }
+    }
+
+    fn ecrits(&self) -> Result<Value> {
+        let lignes: Vec<_> = self.0.iter().collect();
+        Ok(Value::from(serde_json::to_string(&lignes)?))
     }
 }
 
+/// The counts that a session holds; `None` when they do not read.
+pub(super) fn lire_les_tours(get: Lecteur) -> Option<Tours> {
+    let Some(ecrits) = get(TOURS) else {
+        // A record that was cut and that opening could not finish.
+        return get(EN_COURS).is_none().then(Tours::default);
+    };
+    let lignes: Vec<(Cle, Compte)> = serde_json::from_str(ecrits.as_str()?).ok()?;
+    Some(Tours(lignes.into_iter().collect()))
+}
+
+/// The record of a turn that is being written: the events, what each will say, what the session will count.
+type EnCours = (Vec<u64>, (String, String, String, i64, bool), String);
+
+/// At open: finishes the record that a stop cut. Whether there was one.
+pub(super) fn achever(db: &ObrainDB, session: NodeId, get: Lecteur) -> bool {
+    let coupe = get(EN_COURS).and_then(|v| serde_json::from_str::<EnCours>(v.as_str()?).ok());
+    let Some((evenements, (effort, source, model, tool_calls, stalled), tours)) = coupe else {
+        return false;
+    };
+    let tour = TurnEffort {
+        effort,
+        source,
+        model,
+        tool_calls,
+        stalled,
+    };
+    for evenement in evenements {
+        for (cle, valeur) in proprietes(&tour) {
+            // hors-poser: recovery at open, outside a write closure (no `Ecriture`); open flushes after
+            db.set_node_property(NodeId(evenement), cle, valeur);
+        }
+    }
+    // hors-poser: as above
+    db.set_node_property(session, TOURS, Value::from(tours));
+    db.remove_node_property(session, EN_COURS);
+    true
+}
+
 impl IndexChat {
-    /// The turns that the events of this session recorded leave the report.
-    pub(super) fn oublier_les_tours(&mut self, session: Uuid) {
-        let evenements = self.evenements.get(&session).into_iter().flatten();
-        for tour in evenements.filter_map(|e| e.tour.as_ref()) {
-            self.tours.retirer(tour);
+    fn tours_de(&self, session: Uuid) -> Result<Tours> {
+        let siens = self.sessions.get(&session).and_then(|e| e.tours.clone());
+        siens.ok_or_else(|| anyhow!("session {session} : le compte de ses tours est illisible"))
+    }
+
+    fn tenir_les_tours(&mut self, session: Uuid, tours: Tours) {
+        if let Some(e) = self.sessions.get_mut(&session) {
+            e.tours = Some(tours);
         }
     }
 }
@@ -181,40 +228,69 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let vises: Vec<NodeId> = {
-                    let etat = w.index()?;
-                    let siens = etat.chat.evenements.get(&session).into_iter().flatten();
-                    let vises = siens.filter(|e| e.du_resultat(seq));
-                    vises.map(|e| e.noeud).collect()
+                let Some(porteur) = w.index()?.chat.noeud_de_session(session) else {
+                    return Ok(());
                 };
-                if vises.is_empty() {
+                let places = places_pour_ecrire(w, session)?.into_iter();
+                let fins = places.filter(|p| p.seq == seq && p.genre == Genre::Fin);
+                let fins: Vec<NodeId> = fins.map(|p| p.noeud).collect();
+                if fins.is_empty() {
                     return Ok(());
                 }
-                ecritures(w, |w| {
-                    for noeud in vises {
-                        let proprietes = vec![
-                            (EFFORT, Value::from(tour.effort.clone())),
-                            (SOURCE, Value::from(tour.source.clone())),
-                            (MODELE, Value::from(tour.model.clone())),
-                            (OUTILS, Value::from(tour.tool_calls)),
-                            (CALE, Value::from(tour.stalled)),
-                        ];
-                        poser_par_marqueur(w, noeud, proprietes)?;
-                    }
-                    Ok(())
-                })?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                let IndexChat {
-                    evenements, tours, ..
-                } = &mut etat.chat;
-                let siens = evenements.get_mut(&session).into_iter().flatten();
-                for e in siens.filter(|e| e.du_resultat(seq)) {
-                    if let Some(avant) = e.tour.replace(tour.clone()) {
+                let mut tours = w.index()?.chat.tours_de(session)?;
+                for fin in &fins {
+                    if let Some(avant) = lire_tour(&lecteur(w.db, *fin)?)? {
                         tours.retirer(&avant);
                     }
                     tours.ajouter(&tour);
                 }
+                let compte = tours.ecrits()?;
+                let en_cours = serde_json::json!([
+                    fins.iter().map(|fin| fin.0).collect::<Vec<_>>(),
+                    [
+                        tour.effort,
+                        tour.source,
+                        tour.model,
+                        tour.tool_calls,
+                        tour.stalled
+                    ],
+                    compte.as_str(),
+                ]);
+                ecritures(w, |w| {
+                    w.etape()?;
+                    w.poser(porteur, EN_COURS, Value::from(en_cours.to_string()));
+                    for fin in fins {
+                        poser(w, fin, proprietes(&tour))?;
+                    }
+                    w.etape()?;
+                    w.poser(porteur, TOURS, compte);
+                    w.etape()?;
+                    w.db.remove_node_property(porteur, EN_COURS);
+                    Ok(())
+                })?;
+                w.rendre_durable()?;
+                w.index_mut()?.chat.tenir_les_tours(session, tours);
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    /// What a session counts, when its events were written elsewhere.
+    pub(super) async fn compter_les_tours(&self, session: Uuid, tours: Tours) -> Result<()> {
+        if tours.0.is_empty() {
+            return Ok(());
+        }
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let Some(porteur) = w.index()?.chat.noeud_de_session(session) else {
+                    return Ok(());
+                };
+                w.etape()?;
+                w.poser(porteur, TOURS, tours.ecrits()?);
+                w.rendre_durable()?;
+                w.index_mut()?.chat.tenir_les_tours(session, tours);
                 Ok(())
             },
         )
@@ -223,26 +299,31 @@ impl ObrainGraphStore {
 
     pub(super) fn tours_par_effort(&self) -> Result<Vec<EffortStallRow>> {
         self.lire(|_, etat| {
-            let tours = &etat.chat.tours;
-            if tours.illisibles > 0 {
-                bail!(
-                    "ChatStore::turn_effort_stalls : l'effort de {} tour(s) est illisible depuis \
-                     l'ouverture (quarantaine), le compte serait partiel",
-                    tours.illisibles
-                );
+            let illisibles = etat.chat.sessions_en_quarantaine();
+            anyhow::ensure!(
+                illisibles == 0,
+                "ChatStore::turn_effort_stalls : {illisibles} session(s) en quarantaine depuis \
+                 l'ouverture, le compte serait partiel"
+            );
+            let mut tous = Tours::default();
+            for session in etat.chat.sessions.keys() {
+                for (cle, compte) in etat.chat.tours_de(*session)?.0 {
+                    tous.reunir(cle, compte);
+                }
             }
-            let ligne =
-                |((effort, source, model), compte): (&(String, String, String), &Compte)| {
-                    EffortStallRow {
-                        effort: effort.clone(),
-                        source: source.clone(),
-                        model: model.clone(),
-                        turns: compte.tours,
-                        turns_without_tools: compte.sans_outil,
-                        stalled: compte.cales,
-                    }
-                };
-            Ok(tours.comptes.iter().map(ligne).collect())
+            let ligne = |(cle, compte): (Cle, Compte)| {
+                let ((effort, source, model), [turns, turns_without_tools, stalled]) =
+                    (cle, compte);
+                EffortStallRow {
+                    effort,
+                    source,
+                    model,
+                    turns,
+                    turns_without_tools,
+                    stalled,
+                }
+            };
+            Ok(tous.0.into_iter().map(ligne).collect())
         })
     }
 }

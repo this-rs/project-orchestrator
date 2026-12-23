@@ -366,12 +366,13 @@ async fn a_link_cut_at_any_engine_write_is_whole_or_absent() {
         // The same with four properties; then with two, on the edge that is there.
         (Act::LinkRun, 7),
         (Act::LinkRunAgain, 4),
-        // All five properties in one, each of them, and the first one off.
-        (Act::RecordTurn, 7),
-        (Act::RecordTurnAgain, 7),
-        // The marker; the anchor, its journal, the episode, the three events; the task, the other
-        // task, the plan, the run, the child; the session.
-        (Act::DeleteSession, 13),
+        // All that follows in one, on the session; the five properties of the event, the count of the
+        // session, and the first one off.
+        (Act::RecordTurn, 8),
+        (Act::RecordTurnAgain, 8),
+        // The marker; the anchor, its journal, the episode, the three events and their edges; the task, the
+        // other task, the plan, the run, the child; the session.
+        (Act::DeleteSession, 16),
         // The marker; the plan, the session; the task.
         (Act::DeleteTask, 4),
         // The marker; the session; the plan, which names its project by a property.
@@ -494,16 +495,21 @@ async fn the_report_on_the_turns_counts_what_is_there_or_refuses() {
     store.delete_chat_events(session).await.unwrap();
     assert_eq!(turns().await, []);
 
+    // The session holds the count. An event whose record does not read cannot leave it for another.
     let result = world.events[1].id;
-    for (property, unreadable) in [
-        ("turn_model", None),
-        ("turn_stalled", None),
-        ("_maj", Some("not a record")),
-    ] {
+    for property in ["turn_model", "turn_stalled"] {
         let base = dir.path().join(property);
-        let damage = (property, unreadable);
-        let store = damaged(&base, &world, "ChatEvent", ("id", result), damage).await;
-        refused(store.turn_effort_stalls().await, "quarantaine");
+        let store = open(&base).await;
+        world.write(&store).await;
+        store.close().await.unwrap();
+        on_the_engine(&base, move |db| {
+            db.remove_node_property(node_of(db, "ChatEvent", "id", result), property);
+        })
+        .await;
+        let store = open(&base).await;
+        let high = a_turn("high", 3);
+        refused(store.record_turn_effort(session, 2, &high).await, property);
+        assert_eq!(store.turn_effort_stalls().await.unwrap().len(), 1);
         let events = store.get_chat_events(session, 0, 10).await.unwrap();
         assert_eq!(events.len(), 3, "{property}");
     }
