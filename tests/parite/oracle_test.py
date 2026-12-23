@@ -10,11 +10,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import exceptions as admis
 from formes import formes, schema
 from lectures import lisible, trie
 from oracle import ecarts, juger, rapprocher
+from rejouer import adresses, relever_deux_fois, routeur, verdict
 
 ROUTE = "/api/tasks"
 RECHERCHE = "/api/code/search"
@@ -257,6 +259,42 @@ class Formes(unittest.TestCase):
         for dits, etat in (([synapse, appel], 0), ([synapse], 0), ([appel], 1), ([synapse, invente], 1)):
             releve = json.dumps({"/api/graph/schema": lu({"edges": dits})})
             self.assertEqual(self.jugement(schema, self.SOURCE, releve), etat, dits)
+
+
+class Rejeu(unittest.TestCase):
+    def test_le_journal_dit_ses_lectures_et_leur_route(self):
+        lignes = ["\x1b[3mmethod\x1b[0m\x1b[2m=\x1b[0mGET \x1b[3muri\x1b[0m\x1b[2m=\x1b[0m/api/plans/a?limit=5 version", "method=GET uri=/health v",
+                  "method=POST uri=/api/plans v", "method=GET uri=/api/plans/a?limit=5 v", "method=GET uri=/api/notes/search?q=x v"]
+        with tempfile.NamedTemporaryFile("w", suffix=".log") as journal:
+            journal.write("\n".join(lignes))
+            journal.flush()
+            lues = adresses(journal.name)
+        self.assertEqual(lues, ["/api/notes/search?q=x", "/api/plans/a?limit=5"])
+        route_de = routeur()
+        self.assertEqual([route_de(lue) for lue in lues], ["/api/notes/search", "/api/plans/{plan_id}"])
+        self.assertEqual(route_de("/api/code/symbols/src/lib.rs"), "/api/code/symbols/{*file_path}")
+        self.assertIsNone(route_de("/api/inconnue"))
+
+    def test_un_vrai_trafic_a_des_refus_et_des_reponses_vides(self):
+        absent, autre = (lu({"error": quoi}, codes=(404, 404)) for quoi in ("absent", "autre"))
+        vide, un, deux = lu([]), lu([{"id": 1}]), lu([{"id": 2}])
+        for source, copie, daccord in ((absent, absent, True), (absent, autre, False), (vide, vide, True), (un, un, True),
+                                       (un, deux, False), (un, vide, False), (un, absent, False)):
+            self.assertEqual(verdict(ROUTE, source, copie)[1], daccord, (source, copie))
+        egales, premiere = lu(trouves((0.9, "a"), (0.9, "b"))), lu(trouves((0.9, "b"), (0.9, "a")))
+        self.assertTrue(verdict(RECHERCHE, egales, copy.deepcopy(egales))[1])
+        self.assertFalse(verdict(RECHERCHE, egales, premiere)[1])
+
+    def test_un_instant_qui_n_a_pas_change_entre_deux_lectures_est_tu(self):
+        dites = {"source": {"now_ms": 7, "enfants": [{"age_secs": 3, "nom": "a"}]},
+                 "copie": {"now_ms": 8, "enfants": [{"age_secs": 4, "nom": "a"}]},
+                 "autre": {"now_ms": 8, "enfants": [{"age_secs": 4, "nom": "b"}]},
+                 "muette": {"enfants": [{"age_secs": 4, "nom": "a"}]}}
+        with mock.patch("rejouer.demander", lambda _, adresse, delai: (200, dites[adresse], 1.0)):
+            source, copie, autre, muette = (relever_deux_fois(url, "") for url in dites)
+        self.assertEqual(source["variable"], [".enfants[].age_secs", ".now_ms"])
+        for lue, daccord in ((copie, True), (autre, False), (muette, False)):
+            self.assertEqual(verdict(ROUTE, source, lue)[1], daccord, lue)
 
 
 if __name__ == "__main__":

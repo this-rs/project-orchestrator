@@ -43,7 +43,7 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 | a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **en cours** — la jambe Neo4j tourne en CI ; les 48 contrôles transverses tournent aussi sur obrain |
 | b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | non vérifié ici (côté obrain, plan O-VEC) |
 | c | Graphe migré, aller-retour vérifié | G7 | **en cours** — le migrateur réel est dans le dépôt (#1256) et démontré sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; la copie se fait à côté et prend sa place d'un seul renommage, entière, relue et marquée ; **non rejoué sur la copie complète** |
-| d | Double-run sans divergence de justesse | G9 | **non conçu** |
+| d | Double-run sans divergence de justesse | G9 | **outil écrit et joué en CI** (23/12) : les lectures qu'un PO a gardées dans son journal sont posées aux deux bases ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | e | Retour arrière = une variable de configuration | G10 | **en CI depuis le 23/12** (`Parité REST`) — `storage.backend: default` avec `storage.migration.from: obrain` rend toute la base, écritures d'après la bascule comprises, à un Neo4j et un Meilisearch vides, et relit tout avant de servir ; à jouer sur la copie complète |
 
 Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (verte en CI depuis le 24/12, à refaire sur la vraie base), **G8** performance (mesurée à la taille de la production le 23/12 : tenue sur les lectures et les écritures, pas sur l'ouverture, 7 s), **G11** stabilité des tests (à mesurer en boucle).
@@ -118,7 +118,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 1. **La parité de lecture sur copie (G6)** : la CI la joue à chaque PR qui touche la copie, et elle est verte depuis le 24/12. Reste à la refaire sur la vraie base.
 2. **Rejouer le migrateur sur la copie complète** (G7).
 3. **Tenir la barre de performance de `SearchStore`** (G8) : ouverture, filtre par projet, suppression.
-4. **Double-run** (G9, conçu, non écrit). Le **retour arrière** (G10) rend toute la base depuis le 23/12 : le jouer sur la copie complète.
+4. **Jouer sur la copie complète** ce que la CI joue sur la petite : un jour de vrai trafic sur les deux bases (G9), et le **retour arrière** (G10).
 5. **Étendre la conformité transversale** : 17 contrôles sur 30 sans jambe obrain (G4) ; stabiliser G11.
 6. **Épingles** : `pins.toml` pointe `this` à `61040a2c` et `obrain` à `82467ff1` ; au 23/11 le `main` de this est à `eec7a96b` et celui d'obrain à `bd9b3b4f`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.
 7. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).
