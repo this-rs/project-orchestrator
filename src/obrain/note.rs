@@ -57,9 +57,12 @@ use uuid::Uuid;
 
 use super::analytics::{achever_la_mise_a_jour, poser_par_marqueur, sans_marqueur, MAJ};
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
+use super::vues::voisins;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{synapse, trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{
+    decision, synapse, trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+};
 use crate::epistemic::model::{
     ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
 };
@@ -799,6 +802,56 @@ impl ObrainGraphStore {
 
 /// The ported half of `NoteStore`. The name of the trait method is the name of
 /// its refusal, so a refusal is findable by grepping the contract.
+impl ObrainGraphStore {
+    /// Archives the notes of a project, and takes them from it, by sections. What takes one from the
+    /// project is written last: a stop leaves it there, for the next call.
+    pub(super) async fn archiver_les_notes(&self, projet: Uuid, nom: &str) -> Result<()> {
+        let siennes = self.lire(|_, etat| Ok(etat.notes.du_projet(projet)))?;
+        for section in siennes.chunks(decision::PAR_SECTION) {
+            let (section, nom) = (section.to_vec(), nom.to_string());
+            self.ecrire(
+                || (),
+                move |(), w: &mut Ecriture<'_>| {
+                    let source = w.index()?.projets.noeud_de(projet);
+                    ecritures(w, |w| {
+                        for (_, note) in &section {
+                            for (cle, valeur) in decision::archivage(&nom) {
+                                w.etape()?;
+                                w.poser(*note, cle, valeur);
+                            }
+                            for (porteur, arete) in
+                                voisins(w.db, *note, Direction::Incoming, APPARTIENT)
+                            {
+                                if Some(porteur) == source {
+                                    w.etape()?;
+                                    w.db.delete_edge(arete);
+                                }
+                            }
+                            w.etape()?;
+                            w.db.remove_node_property(*note, "project_id");
+                        }
+                        Ok(())
+                    })?;
+                    let mut entrees = Vec::with_capacity(section.len());
+                    for (id, _) in &section {
+                        if let Some(note) = Self::entree_de(w, *id)? {
+                            entrees.push(Self::relire(w, &note)?);
+                        }
+                    }
+                    w.rendre_durable()?;
+                    let mut etat = w.index_mut()?;
+                    for entree in entrees {
+                        etat.notes.publier(entree);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl NoteStore for ObrainGraphStore {
     // ------------------------------------------------------------------

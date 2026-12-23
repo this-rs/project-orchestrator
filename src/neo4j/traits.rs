@@ -265,8 +265,9 @@ pub trait ProjectStore: Send + Sync {
     /// Update project analytics_computed_at timestamp
     async fn update_project_analytics_timestamp(&self, id: Uuid) -> Result<()>;
 
-    /// Delete a project and all its data.
-    /// `project_name` is used to tag archived notes/decisions with the source project.
+    /// Delete a project with its work and its code. Its notes and decisions are archived, tagged with
+    /// `project_name`; a plan or a decision that another project has too, and a commit that another one
+    /// knows, stay.
     async fn delete_project(&self, id: Uuid, project_name: &str) -> Result<()>;
 }
 

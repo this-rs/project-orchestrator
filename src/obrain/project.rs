@@ -11,24 +11,12 @@
 //! - an absent description is stored as `""` and reads back as `Some("")`;
 //! - an update or a timestamp on an unknown project is a silent no-op.
 //!
-//! Two deliberate differences, both on the strict side:
+//! A deliberate difference, on the strict side: timestamps are stored as RFC 3339 **strings** (obrain has
+//! temporal types, but the decoding stays a plain string, as the Cypher/GQL mapping recommends). A
+//! `created_at` that does not parse makes the node unaddressable (see "Opening"); the Neo4j adapter
+//! replaces it with "now".
 //!
-//! - timestamps are stored as RFC 3339 **strings** (obrain has temporal types,
-//!   but the decoding stays a plain string, as the Cypher/GQL mapping
-//!   recommends). A `created_at` that does not parse makes the node
-//!   unaddressable (see "Opening"); the Neo4j adapter replaces it with "now";
-//! - `delete_project` deletes only a project with no plan attached, and only
-//!   while the base holds nothing but the `Project` and `Plan` nodes this backend
-//!   addresses. The Neo4j cascade walks plans, tasks, milestones, releases,
-//!   environments and deployments, notes, files, feature graphs, commits (linked
-//!   by edge OR by a `project_id` property). This backend does not port that
-//!   cascade yet, and finding what belongs to ONE project would need a scan by
-//!   `project_id` of every domain. So the delete is refused by name as soon as
-//!   the base holds any other node — written by a ported domain (a workspace, a
-//!   release, a note, a user, a chat session, an MCP server…) or by another
-//!   writer (a migrated base) — even when none of it belongs to the project.
-//!   The check is one counter (O(1)); the refusal then names the domains whose
-//!   nodes it found (one label scan per label, paid by the refusal only).
+//! `delete_project` is in `suppression.rs`: what a project holds goes with it, or is archived.
 //!
 //! Order: `list_projects` sorts by `(name, id)` ascending — the total order
 //! `ORDER BY p.name, p.id ASC` states. Names compare by Unicode code point;
@@ -93,9 +81,10 @@ use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::task::{supprimer_a_l_ouverture, SUPPRESSION};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::file_uid::{
     canonical_path_update, canonical_root, declared_root_of, try_canonical_root, PathPolicy,
 };
@@ -166,6 +155,13 @@ impl IndexProjets {
         self.par_id.get(&id).map(|e| e.noeud)
     }
 
+    /// A project that is deleted, once it is durable.
+    pub(super) fn oublier(&mut self, id: Uuid) {
+        if let Some(e) = self.par_id.remove(&id) {
+            self.par_slug.remove(&e.projet.slug);
+        }
+    }
+
     pub(super) fn id_du_slug(&self, slug: &str) -> Option<Uuid> {
         self.par_slug.get(slug).copied()
     }
@@ -215,6 +211,11 @@ impl IndexProjets {
             {
                 db.delete_node(noeud);
                 rapport.brouillons_supprimes += 1;
+                continue;
+            }
+            if get(SUPPRESSION).is_some() {
+                supprimer_a_l_ouverture(db, noeud);
+                rapport.suppressions_achevees += 1;
                 continue;
             }
             let Ok(projet) = lire_projet(&get) else {
@@ -648,179 +649,9 @@ impl ProjectStore for ObrainGraphStore {
         self.horodater(id, "analytics_computed_at").await
     }
 
-    async fn delete_project(&self, id: Uuid, _project_name: &str) -> Result<()> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let (noeud, slug, projets, plans, rattaches) = {
-                    let etat = w.index()?;
-                    let Some(e) = etat.projets.par_id.get(&id) else {
-                        return Ok(());
-                    };
-                    // Plans of THIS project: the cascade would reach them (tasks too).
-                    let rattaches = etat
-                        .plans
-                        .par_id
-                        .values()
-                        .filter(|p| p.appartient_a(id))
-                        .count();
-                    (
-                        e.noeud,
-                        e.projet.slug.clone(),
-                        etat.projets.par_id.len(),
-                        etat.plans.par_id.len(),
-                        rattaches,
-                    )
-                };
-                if rattaches > 0 {
-                    return Err(anyhow::Error::new(NonPorte(
-                        "ProjectStore::delete_project (cascade)",
-                    ))
-                    .context(format!(
-                        "{rattaches} plan(s) rattaché(s) à ce projet : la suppression en cascade \
-                         des plans d'un projet (et de leurs tâches, étapes, contraintes) n'est pas \
-                         portée"
-                    )));
-                }
-                // One counter, no scan: every live node of the base against the
-                // projects and plans this backend addresses. `project_name` only tags
-                // the notes and decisions the cascade archives: part of what is refused.
-                let noeuds = w.db.store().node_count();
-                if noeuds != projets + plans {
-                    return Err(anyhow::Error::new(NonPorte(
-                        "ProjectStore::delete_project (cascade)",
-                    ))
-                    .context(format!(
-                        "la base contient {} nœud(s) hors des {projets} projet(s) et {plans} \
-                         plan(s) que ce backend adresse : {}. La suppression en cascade d'un \
-                         projet (jalons, releases, environnements, notes, tâches…) n'est pas \
-                         portée, et ce qui appartient à CE projet ne se trouve qu'en parcourant \
-                         chaque domaine : la suppression est refusée pour tout projet tant que \
-                         ces nœuds existent, même s'ils n'appartiennent pas à celui-ci",
-                        noeuds.saturating_sub(projets + plans),
-                        noeuds_hors_projets_et_plans(w.db, projets, plans)
-                    )));
-                }
-                if !w.db.delete_node(noeud) {
-                    bail!("obrain a refusé la suppression du nœud {noeud:?} (projet {id})");
-                }
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLaSuppression)?;
-                // Gone for the readers once the deletion is durable, not before.
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.projets.par_id.remove(&id);
-                etat.projets.par_slug.remove(&slug);
-                Ok(())
-            },
-        )
-        .await
+    async fn delete_project(&self, id: Uuid, project_name: &str) -> Result<()> {
+        self.supprimer_le_projet(id, project_name).await
     }
-}
-
-/// The labels each ported domain writes, by domain: what the refusal of
-/// `delete_project` names. A label absent from this table is not written by
-/// this backend (a migrated base, or another writer).
-const LABELS_PAR_DOMAINE: &[(&str, &[&str])] = &[
-    ("projets non adressés (quarantaine)", &["Project"]),
-    ("plans non adressés (quarantaine)", &["Plan"]),
-    ("authentification", &["User", "RefreshToken", "McpToken"]),
-    (
-        "releases",
-        &["Release", "Environment", "Deployment", "Milestone"],
-    ),
-    (
-        "workspaces",
-        &["Workspace", "WorkspaceMilestone", "Resource", "Component"],
-    ),
-    ("notes", &["Note"]),
-    ("graphe de code", super::code::LABELS),
-    ("agents", &["Agent"]),
-    ("épistémique", super::epistemique::LABELS),
-    (
-        "chat",
-        &[
-            "ChatSession",
-            "ChatEvent",
-            "LlmSetting",
-            "SessionEpisode",
-            "Anchor",
-            "AnchorEvent",
-            "ExecutionPlaceEvent",
-            "ConversationSegment",
-            "ConversationBoundary",
-            "AgentIdentityRoot",
-        ],
-    ),
-    ("fédération", &["McpServer", "McpTool"]),
-    ("skills", &["Skill", "PublishedSkill"]),
-    ("partage", &["SharingEvent", "Tombstone"]),
-    ("recherche", super::search::LABELS),
-    (
-        "analytics",
-        &[
-            "AnalysisProfile",
-            "TopologyRule",
-            "UserProfile",
-            "RoutingArm",
-            "RoutingDecision",
-        ],
-    ),
-];
-
-/// What the nodes outside the addressed projects and plans are, by domain:
-/// `domaine (Label ×n, …)`, then the labels no ported domain writes. One label
-/// scan per label of the base: paid only by a refusal.
-fn noeuds_hors_projets_et_plans(db: &ObrainDB, projets: usize, plans: usize) -> String {
-    let store = db.store();
-    let mut par_label: Vec<(String, usize)> = store
-        .all_labels()
-        .into_iter()
-        .map(|l| {
-            let mut n = store.nodes_by_label(&l).len();
-            // The addressed ones are not "outside"; what is left of these two
-            // labels is quarantined or unreadable.
-            if l == LABEL {
-                n = n.saturating_sub(projets);
-            } else if l == "Plan" {
-                n = n.saturating_sub(plans);
-            }
-            (l, n)
-        })
-        .filter(|(_, n)| *n > 0)
-        .collect();
-    par_label.sort();
-    let mut parties = Vec::new();
-    for (domaine, labels) in LABELS_PAR_DOMAINE {
-        let detail: Vec<String> = par_label
-            .iter()
-            .filter(|(l, _)| labels.contains(&l.as_str()))
-            .map(|(l, n)| format!("{l} ×{n}"))
-            .collect();
-        if !detail.is_empty() {
-            parties.push(format!("{domaine} ({})", detail.join(", ")));
-        }
-    }
-    let etrangers: Vec<String> = par_label
-        .iter()
-        .filter(|(l, _)| {
-            !LABELS_PAR_DOMAINE
-                .iter()
-                .any(|(_, ls)| ls.contains(&l.as_str()))
-        })
-        .map(|(l, n)| format!("{l} ×{n}"))
-        .collect();
-    if !etrangers.is_empty() {
-        parties.push(format!(
-            "hors des domaines portés, écrits par un autre que ce backend ({})",
-            etrangers.join(", ")
-        ));
-    }
-    if parties.is_empty() {
-        // Nodes without any label: counted by the engine, named by no label.
-        parties.push("des nœuds sans label".to_string());
-    }
-    parties.join(" ; ")
 }
 
 /// A project timestamp written inside a running write ([`poser_horodatage`]),

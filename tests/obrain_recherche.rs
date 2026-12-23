@@ -9,7 +9,7 @@
 //! - what only this backend does: the filter applied AFTER the text index (never a
 //!   missing hit), freshness of the index after writes, a reopen, a torn write
 //!   repaired at open, a batch cut before its commit, the named refusal of a query
-//!   the index cannot answer, the score, and the refusal of `delete_project`.
+//!   the index cannot answer, and the score.
 #![cfg(feature = "obrain-backend")]
 
 use std::path::Path;
@@ -626,43 +626,6 @@ async fn an_id_is_required_and_replaces() {
     assert_eq!(s.get_notes_stats().await.unwrap().total_documents, 2);
     assert!(s.search_notes("first", 5).await.unwrap().is_empty());
     assert_eq!(s.search_notes("second", 5).await.unwrap().len(), 1);
-}
-
-/// The search documents are nodes of the base: `delete_project` refuses while any
-/// exists, and its refusal NAMES them under « recherche ».
-#[tokio::test]
-async fn delete_project_refusal_names_the_search_documents() {
-    use project_orchestrator::neo4j::models::{ProjectNode, ProjectProfile};
-    use project_orchestrator::neo4j::traits::ProjectStore;
-    use uuid::Uuid;
-    let g = ObrainGraphStore::open_temporary().unwrap();
-    let id = Uuid::new_v4();
-    let p = ProjectNode {
-        id,
-        name: "p".into(),
-        slug: format!("p-{id}"),
-        root_path: String::new(),
-        description: Some("d".into()),
-        created_at: chrono::Utc::now(),
-        last_synced: None,
-        analytics_computed_at: None,
-        last_co_change_computed_at: None,
-        default_note_energy: None,
-        scaffolding_override: None,
-        sharing_policy: None,
-        watch_enabled: false,
-        profile: ProjectProfile::Software,
-    };
-    g.create_project(&p).await.unwrap();
-    g.recherche()
-        .index_note(&note("n1", "wombat", "p", "active"))
-        .await
-        .unwrap();
-    let err = format!("{:#}", g.delete_project(id, "p").await.unwrap_err());
-    assert!(
-        err.contains("recherche (RechercheNote ×1)"),
-        "the refusal names the search documents: {err}"
-    );
 }
 
 // ===========================================================================

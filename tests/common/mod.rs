@@ -17,6 +17,7 @@ pub mod metamorphic;
 pub mod on_obrain;
 pub mod paths;
 pub mod personas;
+pub mod project_deletion;
 pub mod sharing;
 pub mod sweeps;
 pub mod throwaway;

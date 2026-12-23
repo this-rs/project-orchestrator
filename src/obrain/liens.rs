@@ -67,7 +67,7 @@ use crate::neo4j::client::{pascal_to_snake_case, snake_to_pascal_case};
 use crate::neo4j::models::*;
 
 pub(super) const INCLUT_TACHE: &str = "INCLUDES_TASK";
-const INCLUT_COMMIT: &str = "INCLUDES_COMMIT";
+pub(super) const INCLUT_COMMIT: &str = "INCLUDES_COMMIT";
 pub(super) const VISE: &str = "TARGETS_MILESTONE";
 
 /// A release with its tasks and its commits (`ReleaseStore::get_release_details`).

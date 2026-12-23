@@ -137,10 +137,8 @@
 //!   `delete_orphan_code_documents`, `delete_all_code`: a pass over the in-memory
 //!   copies (no index by project or task).
 //!
-//! `ProjectStore::delete_project` refuses while the base holds any node outside the
-//! projects and plans (`project.rs`): these documents are such nodes, listed under
-//! « recherche » in its refusal. `Orchestrator::delete_project` therefore deletes
-//! the code documents AFTER the graph deletion succeeded, never before.
+//! `Orchestrator::delete_project` deletes the code documents of a project AFTER the graph
+//! deletion succeeded, never before: one that refuses leaves the project its code index.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -168,8 +166,8 @@ const TEXTE: &str = "texte";
 const ID: &str = "id";
 const LABEL_LOT: &str = "RechercheLot";
 
-/// The labels this domain writes (`LABELS_PAR_DOMAINE` of `project.rs`).
-pub(super) const LABELS: &[&str] = &[
+/// The labels this domain writes.
+const LABELS: &[&str] = &[
     "RechercheCode",
     "RechercheDecision",
     "RechercheNote",
@@ -1323,7 +1321,7 @@ mod tests {
     }
 
     /// The whole chain of `Orchestrator::delete_project` on obrain: the graph
-    /// deletion refuses (a search document is a node outside the projects), so the
+    /// deletion refuses (an environment of the project does not read), so the
     /// code index of the project must be left whole. REGRESSION: the code documents
     /// were deleted BEFORE the graph deletion, which then refused — the project
     /// stayed, its code index was gone.
@@ -1332,6 +1330,9 @@ mod tests {
         let graphe = ObrainGraphStore::open_temporary().unwrap();
         let recherche = Arc::new(graphe.recherche());
         let id = uuid::Uuid::new_v4();
+        let texte = id.to_string();
+        let du_projet = [("project_id", crate::obrain::ValeurBrute::Texte(&texte))];
+        graphe.creer_noeud_brut_pour_test("Environment", &du_projet);
         let slug = format!("p-{id}");
         graphe
             .create_project(&ProjectNode {
@@ -1374,7 +1375,7 @@ mod tests {
 
         let err = orchestrateur.delete_project(id).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("ProjectStore::delete_project (cascade)"),
+            format!("{err:#}").contains("1 nœud(s) Environment"),
             "the graph deletion refuses: {err:#}"
         );
         assert_eq!(
