@@ -169,6 +169,13 @@ fn dites_par(db: &ObrainDB, etat: &Etat, session: NodeId) -> Result<Vec<Dite>> {
     Ok(dites)
 }
 
+/// The files that a conversation discussed.
+pub(super) fn fichiers_dits(db: &ObrainDB, session: NodeId) -> BTreeSet<NodeId> {
+    let dites = voisins(db, session, Direction::Outgoing, DISCUTE).into_iter();
+    let est_un_fichier = |n: &NodeId| etiquette(db, *n).as_deref() == Some("File");
+    dites.map(|(n, _)| n).filter(est_un_fichier).collect()
+}
+
 /// The files that these conversations discussed: the most mentioned first, then the greatest path.
 pub(super) fn fichiers_discutes(
     db: &ObrainDB,
@@ -303,11 +310,8 @@ impl ObrainGraphStore {
         self.lire_le_graphe_indexe(move |db, etat| {
             let dernieres = etat.projets.projet(projet).into_iter();
             let dernieres = dernieres.flat_map(|p| etat.chat.du_projet(&p.slug));
-            let dites = dernieres
-                .take(conversations)
-                .flat_map(|(_, noeud)| voisins(db, noeud, Direction::Outgoing, DISCUTE));
-            let est_un_fichier = |n: &NodeId| etiquette(db, *n).as_deref() == Some("File");
-            let fichiers = dites.map(|(noeud, _)| noeud).filter(est_un_fichier);
+            let dernieres = dernieres.take(conversations);
+            let fichiers = dernieres.flat_map(|(_, noeud)| fichiers_dits(db, noeud));
             let fichiers: BTreeSet<NodeId> = fichiers.collect();
             changent_avec(db, &fichiers, CO_CHANGEMENTS_MIN, limite)
         })

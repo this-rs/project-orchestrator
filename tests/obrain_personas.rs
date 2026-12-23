@@ -459,7 +459,7 @@ async fn in_communities(
     s.batch_upsert_files(&nodes).await.unwrap();
     let (all, communities) = (files.clone(), communities.to_vec());
     let s = hurt(s, path, move |db| {
-        // hors-poser: what the analysis writes, that this backend does not yet.
+        // hors-poser: as the analysis writes them, but one that has no label.
         for (files, (id, _, label)) in all.iter().zip(communities) {
             for file in files {
                 let node = node_of(db, "File", "path", file);

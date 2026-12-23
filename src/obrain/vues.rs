@@ -89,6 +89,18 @@ pub(super) fn texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
     valeur.as_str().map(str::to_string)
 }
 
+/// A number, whole or not.
+pub(super) fn en_nombre(valeur: &Value) -> Option<f64> {
+    let entier = || valeur.as_int64().map(|v| v as f64);
+    valeur.as_float64().or_else(entier)
+}
+
+/// A property of a node, when it is a number.
+pub(super) fn nombre(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<f64> {
+    let valeur = db.store().get_node_property(noeud, &PropertyKey::new(cle));
+    en_nombre(&valeur?)
+}
+
 /// How many edges of this type a node has, when the engine keeps the count.
 fn degre_tenu(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> Option<usize> {
     let store = db.store();

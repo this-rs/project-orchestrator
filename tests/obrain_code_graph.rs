@@ -1400,6 +1400,7 @@ async fn cleaning_everything_leaves_the_projects_and_nothing_of_the_code() {
             "INCLUDES_ENTITY",
         );
         let process = db.create_node(&["Process"]);
+        db.set_node_property(process, "id", Value::from("process"));
         db.create_edge(process, start, "STEP_IN_PROCESS");
         let unreadable = db.create_node(&["File"]);
         db.set_node_property(unreadable, "path", Value::from("/unreadable.rs"));

@@ -51,6 +51,13 @@ use std::sync::Arc;
 /// The backend-agnostic checks. Each one is `async fn check_x(store: &dyn GraphStore)`,
 /// panics on the first violated expectation, and cleans up after itself.
 pub mod conformance {
+    pub use crate::common::analysis::{
+        check_a_project_is_measured, check_synapses_link_the_files,
+        check_the_analysis_is_written_on_the_code, check_the_analysis_takes_the_code,
+        check_the_files_are_scored, check_the_files_have_a_card, check_the_files_have_a_shape,
+        check_the_health_of_the_code, check_the_processes_of_the_code,
+        check_the_projects_are_coupled, check_what_is_near_a_file, check_what_the_personas_learned,
+    };
     use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
     pub use crate::common::feature_graphs::{
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_from_a_function,
@@ -13011,10 +13018,37 @@ persona_checks!(neo4j_persona, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 persona_checks!(obrain_persona, ObrainFactory);
 
-/// What only the obrain adapter does: the refusals of the workspace methods it
-/// does not port are named (a `NonPorte` downcast), and what it writes is read
-/// back, identical, after a close and an open of the same base (the index is
-/// rebuilt from the base at open).
+/// The analysis of the code (`tests/common/analysis.rs`; obrain: `src/obrain/code/`, `src/obrain/bilans.rs`).
+/// Not on the mock: it has no graph.
+macro_rules! analysis_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_the_analysis_takes_the_code,
+                check_the_analysis_is_written_on_the_code,
+                check_the_files_have_a_shape,
+                check_the_files_are_scored,
+                check_the_files_have_a_card,
+                check_what_is_near_a_file,
+                check_the_processes_of_the_code,
+                check_synapses_link_the_files,
+                check_a_project_is_measured,
+                check_the_health_of_the_code,
+                check_what_the_personas_learned,
+                check_the_projects_are_coupled,
+            ]
+        );
+    };
+}
+
+analysis_checks!(neo4j_analysis, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+analysis_checks!(obrain_analysis, ObrainFactory);
+
+/// What only the obrain adapter does: what it writes is read back, identical, after a close and an open of
+/// the same base (the index is rebuilt from the base at open).
 #[cfg(feature = "obrain-backend")]
 mod obrain_workspace_specifique {
     use chrono::Utc;
@@ -13023,28 +13057,8 @@ mod obrain_workspace_specifique {
         ResourceNode, ResourceType, WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::traits::{ProjectStore, WorkspaceStore};
-    use project_orchestrator::obrain::{
-        Creation, Interruption, NonPorte, ObrainGraphStore, ValeurBrute,
-    };
+    use project_orchestrator::obrain::{Creation, Interruption, ObrainGraphStore, ValeurBrute};
     use uuid::Uuid;
-
-    fn erreur<T>(r: anyhow::Result<T>) -> anyhow::Error {
-        match r {
-            Err(e) => e,
-            Ok(_) => panic!("this method must refuse on obrain"),
-        }
-    }
-
-    /// The one method of `WorkspaceStore` that refuses.
-    #[tokio::test]
-    async fn the_coupling_matrix_refuses_by_its_name() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let err = erreur(store.compute_coupling_matrix(Uuid::new_v4()).await);
-        assert_eq!(
-            err.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("WorkspaceStore::compute_coupling_matrix"))
-        );
-    }
 
     #[tokio::test]
     async fn workspace_graph_survives_close_and_reopen() {

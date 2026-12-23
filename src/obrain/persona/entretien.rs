@@ -92,17 +92,14 @@ fn etiquette_de_communaute(db: &ObrainDB, fichier: NodeId) -> Option<String> {
 /// The communities of the files that a project contains, each with its files by path.
 fn communautes(db: &ObrainDB, etat: &Etat, projet: Uuid) -> BTreeMap<i64, Communaute> {
     let mut communautes: BTreeMap<i64, Communaute> = BTreeMap::new();
-    for chemin in etat.code.contenus_de(projet).iter() {
-        let Some(noeud) = etat.code.noeud_de(chemin) else {
-            continue;
-        };
+    for (chemin, noeud) in etat.code.fichiers_de(projet) {
         if let Some(id) = communaute(db, noeud) {
             let c = communautes.entry(id).or_default();
             c.etiquette = c
                 .etiquette
                 .take()
                 .or_else(|| etiquette_de_communaute(db, noeud));
-            c.fichiers.push((chemin.clone(), noeud));
+            c.fichiers.push((chemin, noeud));
         }
     }
     communautes

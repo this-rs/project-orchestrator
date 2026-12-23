@@ -25,6 +25,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::aretes::{APPELLE, HERITE, IMPLEMENTE, IMPORTE, IMPORTE_SYMBOLE, UTILISE};
+use super::processus::PROCESSUS;
 use super::symboles::{enfants, homonymes, supprimer_un_symbole, Genre, POUR, REALISE};
 use super::{IndexCode, CONTIENT, ETIQUETTE_FICHIER};
 use crate::neo4j::traits::FeatureGraphStore;
@@ -383,7 +384,7 @@ impl ObrainGraphStore {
         for etiquette in Genre::TOUS
             .map(Genre::etiquette)
             .into_iter()
-            .chain(["Process"])
+            .chain([PROCESSUS])
         {
             loop {
                 let section = self
@@ -397,6 +398,8 @@ impl ObrainGraphStore {
                             }
                             Ok(())
                         })?;
+                        w.rendre_durable()?;
+                        w.index_mut()?.code.processus.oublier(&seuls);
                         Ok(partis)
                     })
                     .await?;

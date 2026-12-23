@@ -44,7 +44,7 @@ use crate::obrain::entites::{
     admettre, entite_du_noeud, est_du_code, etiquette, identifiant_lu, noeud_de, noeud_servi,
     noeuds_de, portee,
 };
-use crate::obrain::vues::aretes_de_type;
+use crate::obrain::vues::{aretes_de_type, texte};
 use crate::obrain::{
     synapse, trace, workspace, Ecriture, Etat, ObrainGraphStore, RapportOuverture,
 };
@@ -237,6 +237,48 @@ impl IndexNotes {
         }
         let rangs = self.par_cible.get(&noeud).into_iter().flatten();
         Ok(rangs.filter_map(move |rang| self.par_id.get(&rang.note())))
+    }
+
+    /// The notes linked to a node, among those that opening could read: for what is counted, not listed.
+    pub(in crate::obrain) fn lisibles(&self, noeud: NodeId) -> impl Iterator<Item = &Note> {
+        let rangs = self.par_cible.get(&noeud).into_iter().flatten();
+        rangs.filter_map(|rang| Some(&self.par_id.get(&rang.note())?.note))
+    }
+
+    /// The note that a node is, when opening could read it.
+    pub(in crate::obrain) fn du_noeud(&self, db: &ObrainDB, noeud: NodeId) -> Option<Uuid> {
+        let id = texte(db, noeud, "id")?.parse().ok()?;
+        (self.noeud_de(id) == Some(noeud)).then_some(id)
+    }
+
+    /// The files that a note is linked to.
+    pub(in crate::obrain) fn fichiers_de(&self, db: &ObrainDB, note: Uuid) -> Vec<String> {
+        let fichiers = self
+            .par_id
+            .get(&note)
+            .into_iter()
+            .flat_map(|e| e.fichiers(db));
+        fichiers.filter_map(|n| texte(db, n, "path")).collect()
+    }
+
+    /// Each note linked to the code, with the files that it is linked to, itself or by what they hold.
+    pub(in crate::obrain) fn du_code<'a>(
+        &'a self,
+        db: &'a ObrainDB,
+    ) -> impl Iterator<Item = (Uuid, Vec<String>)> + 'a {
+        let fichier = |l: &Lien| match l.entite {
+            EntityType::File => texte(db, l.cible, "path"),
+            _ => texte(db, l.cible, "file_path"),
+        };
+        let du_code = move |e: &EntreeNote| {
+            let liens = e.liens.iter().filter(|l| est_du_code(&l.entite));
+            (
+                e.note.id,
+                liens.filter_map(fichier).collect::<Vec<String>>(),
+            )
+        };
+        let notes = self.par_id.values().map(du_code);
+        notes.filter(|(_, fichiers)| !fichiers.is_empty())
     }
 
     /// [`Self::liees`], each of them by one edge: a note that the base links twice is a row that

@@ -8,10 +8,11 @@
 
 mod common;
 
+use common::analysis::ranked;
 use common::code_graph::{a_call, a_function, an_impl, id_of, CodeBase};
 use common::feature_graphs::{a_feature_graph, included};
-use common::on_obrain::{hurt, node_of, nothing_unread, reopened, written};
-use obrain_common::types::Value;
+use common::on_obrain::{nothing_unread, reopened, written};
+use project_orchestrator::graph::models::FunctionAnalyticsUpdate;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
@@ -295,27 +296,25 @@ async fn the_communities_bound_a_build_and_widen_it() {
         id_of(&c.start()),
         id_of(&a_function(&c.engine, &c.name("helper"), (72, 75))),
     );
-    let (engine, usage) = (c.engine.clone(), c.usage.clone());
-    let ranked = extra.clone();
-    let s = hurt(s, &path, move |db| {
-        // hors-poser: what the analysis writes, that this backend does not yet.
-        let set = |label: &str, key: &str, id: &str, community: i64, rank: f64| {
-            let node = node_of(db, label, key, id);
-            db.set_node_property(node, "community_id", Value::from(community));
-            db.set_node_property(node, "pagerank", Value::from(rank));
-        };
-        set("Function", "id", &run, 1, 0.2);
-        // One call away: it stays, though it is of another community. The function that it calls goes.
-        set("Function", "id", &start, 2, 0.1);
-        set("Function", "id", &far, 2, 0.1);
-        set("File", "path", &usage, 1, 0.4);
-        set("File", "path", &engine, 7, 0.3);
-        for (n, path) in ranked.iter().enumerate() {
-            let community = if n == 6 { 9 } else { 7 };
-            set("File", "path", path, community, n as f64 / 100.0);
-        }
-    })
-    .await;
+    // `start` is one call away: it stays, though it is of another community. What it calls goes.
+    let functions = [(run, 1, 0.2), (start, 2, 0.1), (far, 2, 0.1)];
+    let functions = functions.map(|(id, community_id, pagerank)| FunctionAnalyticsUpdate {
+        id,
+        pagerank,
+        betweenness: 0.0,
+        community_id,
+        clustering_coefficient: 0.0,
+        component_id: 0,
+    });
+    s.batch_update_function_analytics(&functions).await.unwrap();
+    let of_extra = |(n, path)| (path, if n == 6 { 9 } else { 7 }, n as f64 / 100.0);
+    let files = extra.iter().enumerate().map(of_extra);
+    let files = files.chain([(&c.usage, 1, 0.4), (&c.engine, 7, 0.3)]);
+    let files =
+        files.map(|(path, community, rank)| ranked(path, (rank, 0.0), (community, "a"), 0.0));
+    s.batch_update_file_analytics(&files.collect::<Vec<_>>())
+        .await
+        .unwrap();
     let built = build(&s, &c, 2).await.unwrap();
     let paths = |detail: &FeatureGraphDetail, kind: &str| {
         let entities = detail.entities.iter().filter(|e| e.entity_type == kind);

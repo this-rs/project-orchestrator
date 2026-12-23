@@ -4,13 +4,9 @@
 //! Reference: `src/neo4j/code.rs`. The files and what they belong to are below; the symbols are in
 //! `code/symboles.rs`, the calls, imports and inheritance in `code/aretes.rs`, the reads of all this in
 //! `code/lectures.rs`, the deletions and the cleanings in `code/nettoyage.rs`, and what the commits and
-//! the tasks say of the files (`CommitStore`, `PlanStore`) in `code/changements.rs`.
-//!
-//! # What is refused
-//!
-//! By name ([`REFUSEES`]), each with its reason: what the ANALYSIS of the graph writes on the nodes and
-//! reads back (communities, risk, health, percentiles, processes), and two readings
-//! over several domains. A port that answered those with an empty list would be a false success.
+//! the tasks say of the files (`CommitStore`, `PlanStore`) in `code/changements.rs`. What the analysis of
+//! the code takes and writes is in `code/analyse.rs`, the scores in `code/mesures.rs`, the context cards
+//! in `code/cartes.rs`, the processes in `code/processus.rs`.
 //!
 //! # A sync that stops
 //!
@@ -79,11 +75,15 @@
 //! by name after a stop builds that index again, one pass over the names of the base (about 1 µs per
 //! node, measured).
 
+mod analyse;
 mod aretes;
+mod cartes;
 pub(super) mod changements;
 mod fonctionnalite;
 mod lectures;
+mod mesures;
 mod nettoyage;
+mod processus;
 mod symboles;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -97,13 +97,15 @@ use obrain_engine::ObrainDB;
 use serde_json::json;
 use uuid::Uuid;
 
-pub(super) use self::aretes::{Demande, IMPORTE, MODIFIE, RELATIONS_DU_CODE, TOUCHE};
+pub(super) use self::aretes::{Demande, APPELLE, IMPORTE, MODIFIE, RELATIONS_DU_CODE, TOUCHE};
 pub(super) use self::changements::CO_CHANGE;
 pub(super) use self::fonctionnalite::{autour_de, Etendue};
-pub(super) use self::lectures::Lu;
+pub(super) use self::lectures::{est_orphelin, fonctions_de, Lu};
+pub(super) use self::mesures::forme;
 
 use self::aretes::Portee;
 use self::nettoyage::SUPPRESSION;
+use self::processus::IndexProcessus;
 use self::symboles::{Symbole, EN_COURS};
 use super::project::IndexProjets;
 use super::{trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
@@ -127,36 +129,11 @@ const CONTIENT: &str = "CONTAINS";
 /// The draft marker: present from the first record of a creation to the last.
 const BROUILLON: &str = "_brouillon";
 
-const ANALYSE: &str = "ce que l'analyse du graphe calcule et écrit sur les nœuds (GDS : pagerank, \
-     betweenness, communautés, santé) : son écrivain n'est pas porté, la réponse serait vide sur une \
-     base qui n'en a pas et périmée sur une base migrée";
-const PROCESSUS: &str =
-    "les processus (Process, STEP_IN_PROCESS) sont écrits par l'analyse, non portée";
-
-/// The methods this domain refuses by name, as `CodeStore::<method>`. They are
-/// written (so the build sees them as implemented) but they answer [`NonPorte`].
-pub const REFUSEES: &[&str] = &[
-    "CodeStore::invalidate_computed_properties",
-    "CodeStore::list_processes",
-    "CodeStore::get_process_detail",
-    "CodeStore::get_project_communities",
-    "CodeStore::get_node_analytics",
-    "CodeStore::get_affected_communities",
-    "CodeStore::get_code_health_report",
-    "CodeStore::compute_maintenance_snapshot",
-    "CodeStore::compute_scaffolding_level",
-    "CodeStore::get_node_gds_metrics",
-    "CodeStore::get_project_percentiles",
-    "CodeStore::get_top_bridges_by_betweenness",
-];
+/// The methods this domain refuses by name on every call: none.
+pub const REFUSEES: &[&str] = &[];
 
 /// A property lookup over one node: `None` for an absent or null property.
 type Lecture<'a> = &'a dyn Fn(&str) -> Option<Value>;
-
-/// A refusal, by name, with the reason it is not ported.
-fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(raison))
-}
 
 // ============================================================================
 // Index
@@ -188,6 +165,7 @@ pub(super) struct IndexCode {
     /// `project → quarantined paths it CONTAINS` (what `delete_stale_files` cannot
     /// see in `contenus` and must not silently leave behind).
     quarantaine_contenue: HashMap<Uuid, BTreeSet<String>>,
+    processus: IndexProcessus,
 }
 
 impl IndexCode {
@@ -308,6 +286,17 @@ impl IndexCode {
         self.contenus.get(&projet).cloned().unwrap_or_default()
     }
 
+    /// The same with their nodes, by path.
+    pub(super) fn fichiers_de(&self, projet: Uuid) -> Vec<(String, NodeId)> {
+        let chemins = self
+            .contenus
+            .get(&projet)
+            .into_iter()
+            .flat_map(|c| c.iter());
+        let fichiers = chemins.filter_map(|c| Some((c.clone(), self.noeud_de(c)?)));
+        fichiers.collect()
+    }
+
     /// The files that name this project, in path order.
     fn du_projet(&self, projet: Uuid) -> impl Iterator<Item = &Fichier> {
         let chemins = self.nommes.get(&projet).into_iter().flatten();
@@ -339,7 +328,10 @@ impl IndexCode {
         rapport: &mut RapportOuverture,
     ) -> Self {
         Self::reprendre(db, rapport);
-        let mut idx = Self::default();
+        let mut idx = Self {
+            processus: IndexProcessus::reconstruire(db, rapport),
+            ..Self::default()
+        };
         let mut chemin_de: HashMap<NodeId, String> = HashMap::new();
         let mut chemin_en_quarantaine: HashMap<NodeId, String> = HashMap::new();
         for noeud in db.store().nodes_by_label(ETIQUETTE_FICHIER) {
@@ -1380,7 +1372,7 @@ impl CodeStore for ObrainGraphStore {
     }
 
     // ------------------------------------------------------------------------
-    // Refused by name (see `REFUSEES`)
+    // What the analysis says
     // ------------------------------------------------------------------------
 
     async fn count_co_change_pairs(&self, project_id: Uuid, min_count: i64) -> Result<i64> {
@@ -1389,58 +1381,54 @@ impl CodeStore for ObrainGraphStore {
 
     async fn invalidate_computed_properties(
         &self,
-        _project_id: Uuid,
-        _paths: &[String],
+        project_id: Uuid,
+        paths: &[String],
     ) -> Result<u64> {
-        refus("CodeStore::invalidate_computed_properties", ANALYSE)
+        self.perimer_ce_qui_est_calcule(paths, project_id).await
     }
 
-    async fn list_processes(&self, _project_id: Uuid) -> Result<Vec<serde_json::Value>> {
-        refus("CodeStore::list_processes", PROCESSUS)
+    async fn list_processes(&self, project_id: Uuid) -> Result<Vec<serde_json::Value>> {
+        self.processus_du_projet(project_id).await
     }
 
-    async fn get_process_detail(&self, _process_id: &str) -> Result<Option<serde_json::Value>> {
-        refus("CodeStore::get_process_detail", PROCESSUS)
+    async fn get_process_detail(&self, process_id: &str) -> Result<Option<serde_json::Value>> {
+        self.detail_du_processus(process_id).await
     }
 
-    async fn get_project_communities(&self, _project_id: Uuid) -> Result<Vec<CommunityRow>> {
-        refus("CodeStore::get_project_communities", ANALYSE)
+    async fn get_project_communities(&self, project_id: Uuid) -> Result<Vec<CommunityRow>> {
+        self.communautes_du_projet(project_id).await
     }
 
     async fn get_node_analytics(
         &self,
-        _identifier: &str,
-        _node_type: &str,
+        identifier: &str,
+        node_type: &str,
     ) -> Result<Option<NodeAnalyticsRow>> {
-        refus("CodeStore::get_node_analytics", ANALYSE)
+        self.analyse_du_noeud(identifier, node_type).await
     }
 
-    async fn get_affected_communities(&self, _file_paths: &[String]) -> Result<Vec<String>> {
-        refus("CodeStore::get_affected_communities", ANALYSE)
+    async fn get_affected_communities(&self, file_paths: &[String]) -> Result<Vec<String>> {
+        self.communautes_de(file_paths).await
     }
 
     async fn get_code_health_report(
         &self,
-        _project_id: Uuid,
-        _god_function_threshold: usize,
+        project_id: Uuid,
+        god_function_threshold: usize,
     ) -> Result<CodeHealthReport> {
-        refus("CodeStore::get_code_health_report", ANALYSE)
+        self.sante_du_code(project_id, god_function_threshold).await
     }
 
-    async fn compute_maintenance_snapshot(&self, _project_id: Uuid) -> Result<MaintenanceSnapshot> {
-        refus("CodeStore::compute_maintenance_snapshot", ANALYSE)
+    async fn compute_maintenance_snapshot(&self, project_id: Uuid) -> Result<MaintenanceSnapshot> {
+        self.etat_avant_maintenance(project_id).await
     }
 
     async fn compute_scaffolding_level(
         &self,
-        _project_id: Uuid,
-        _scaffolding_override: Option<u8>,
+        project_id: Uuid,
+        scaffolding_override: Option<u8>,
     ) -> Result<ScaffoldingLevel> {
-        refus(
-            "CodeStore::compute_scaffolding_level",
-            "agrège des tâches, des notes, des décisions et des mesures de l'analyse (niveau \
-             d'échafaudage calculé) : à porter avec elle",
-        )
+        self.niveau_d_aide(project_id, scaffolding_override).await
     }
 
     async fn detect_global_stagnation(&self, project_id: Uuid) -> Result<StagnationReport> {
@@ -1449,27 +1437,27 @@ impl CodeStore for ObrainGraphStore {
 
     async fn get_node_gds_metrics(
         &self,
-        _node_path: &str,
-        _node_type: &str,
-        _project_id: Uuid,
+        node_path: &str,
+        node_type: &str,
+        project_id: Uuid,
     ) -> Result<Option<NodeGdsMetrics>> {
-        refus("CodeStore::get_node_gds_metrics", ANALYSE)
+        self.mesures_du_noeud(node_path, node_type, project_id)
+            .await
     }
 
-    async fn get_project_percentiles(&self, _project_id: Uuid) -> Result<ProjectPercentiles> {
-        refus("CodeStore::get_project_percentiles", ANALYSE)
+    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
+        self.rangs_en_chiffres(project_id).await
     }
 
     async fn get_top_bridges_by_betweenness(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> Result<Vec<BridgeFile>> {
-        refus("CodeStore::get_top_bridges_by_betweenness", ANALYSE)
+        self.plus_traverses(project_id, limit).await
     }
 }
 
-/// The lines of an inheritance answer: `(distance, file, name)`, in that order.
 fn dire_la_lignee(lignee: BTreeSet<(u32, String, String)>) -> Vec<serde_json::Value> {
     let dire = |(distance, fichier, nom)| json!({"name": nom, "path": fichier, "depth": distance});
     lignee.into_iter().map(dire).collect()

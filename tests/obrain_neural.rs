@@ -22,8 +22,7 @@ use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::neurons::forgetting::DecayPolicy;
 use project_orchestrator::notes::{EntityType, Note, NoteType};
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_analytics, Creation, Interruption, NonPorte, ObrainGraphStore,
-    MARQUEUR_PO, SCHEMA_PO,
+    methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use uuid::Uuid;
 
@@ -2016,27 +2015,9 @@ async fn a_boost_cut_at_every_write_keeps_a_valid_energy() {
     assert!(k > 3, "la coupure n'a atteint que {} points", k - 1);
 }
 
-/// The sub-lot's own refusals are still named, and the accounting is exact: 23 methods
-/// moved from the refused list to the served one.
-#[tokio::test]
-async fn what_is_not_ported_still_refuses_by_name() {
-    let store = ObrainGraphStore::open_temporary().unwrap();
-    let id = Uuid::new_v4();
-    macro_rules! refuse {
-        ($call:expr, $name:literal) => {{
-            let e = $call.await.unwrap_err();
-            assert_eq!(
-                e.downcast_ref::<NonPorte>(),
-                Some(&NonPorte($name)),
-                "{e:#}"
-            );
-            assert!(refusees_analytics().contains(&$name));
-        }};
-    }
-    refuse!(
-        store.get_project_synapse_edges(id),
-        "AnalyticsStore::get_project_synapse_edges"
-    );
+/// The methods of the sub-lot serve, and are counted as serving.
+#[test]
+fn the_methods_of_the_synapses_serve() {
     let servent = methodes_qui_servent();
     for m in [
         "create_synapses",
@@ -2044,6 +2025,7 @@ async fn what_is_not_ported_still_refuses_by_name() {
         "delete_synapses",
         "get_all_synapse_weights",
         "get_project_note_synapses",
+        "get_project_synapse_edges",
         "get_synapse_graph",
         "reinforce_synapses",
         "coactivate_session",
@@ -2065,10 +2047,6 @@ async fn what_is_not_ported_still_refuses_by_name() {
     ] {
         let nom = format!("AnalyticsStore::{m}");
         assert!(servent.contains(&nom.as_str()), "{nom} must serve");
-        assert!(
-            !refusees_analytics().contains(&nom.as_str()),
-            "{nom} must not be refused"
-        );
     }
     // The full AnalyticsStore catalogue is checked in obrain_analytics.rs.
 }

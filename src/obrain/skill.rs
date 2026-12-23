@@ -626,6 +626,15 @@ impl IndexSkills {
         e.into_iter().flat_map(|e| e.notes.keys().copied())
     }
 
+    /// How many skills of a project are in use, or coming.
+    pub(super) fn vivantes(&self, projet: Uuid) -> usize {
+        let vit = |s: &SkillNode| {
+            let vivante = matches!(s.status, SkillStatus::Active | SkillStatus::Emerging);
+            vivante && s.project_id == Some(projet)
+        };
+        self.par_id.values().filter(|e| vit(&e.skill)).count()
+    }
+
     fn inscrire(&mut self, e: EntreeSkill) {
         let id = e.skill.id;
         for n in e.notes.keys() {

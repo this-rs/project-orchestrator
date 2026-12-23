@@ -92,6 +92,14 @@ impl IndexDecisions {
         })
     }
 
+    /// The decisions that affect a node, among those that opening could read: for what is counted, not
+    /// listed.
+    pub(in crate::obrain) fn lisibles(&self, db: &ObrainDB, noeud: NodeId) -> Vec<&DecisionNode> {
+        let decisions = voisins(db, noeud, Direction::Incoming, AFFECTE).into_iter();
+        let lisible = |(decision, _)| self.entree_du_noeud(db, decision).ok();
+        decisions.filter_map(lisible).map(|e| &e.decision).collect()
+    }
+
     /// The decisions that affect one of these nodes, each once.
     fn qui_affectent(&self, db: &ObrainDB, noeuds: &[NodeId]) -> Result<Vec<&EntreeDecision>> {
         let aretes = noeuds

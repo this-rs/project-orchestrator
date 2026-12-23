@@ -224,6 +224,16 @@ pub(super) struct EntreePersona {
 }
 
 impl EntreePersona {
+    /// The files that it knows, each with the weight of its link.
+    pub(super) fn fichiers(&self, db: &ObrainDB) -> Vec<(NodeId, Option<f64>)> {
+        recherche::fichiers_sus(db, self.noeud)
+    }
+
+    /// The notes that it uses.
+    pub(super) fn notes(&self, db: &ObrainDB) -> BTreeSet<NodeId> {
+        recherche::notes_utilisees(db, self.noeud)
+    }
+
     fn decoder(db: &ObrainDB, noeud: NodeId) -> Result<Self> {
         let n = db
             .get_node(noeud)
@@ -273,7 +283,7 @@ impl IndexPersonas {
         siennes.filter_map(|id| self.par_id.get(id))
     }
 
-    fn du_projet(&self, projet: Uuid) -> impl Iterator<Item = &EntreePersona> {
+    pub(super) fn du_projet(&self, projet: Uuid) -> impl Iterator<Item = &EntreePersona> {
         self.de(Some(projet))
     }
 

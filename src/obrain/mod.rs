@@ -36,8 +36,9 @@
 //!   tasks, the plans and the runs in `conversations.rs`),
 //!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`) and
 //!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`);
-//! - [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs` and `code/`): the files, their symbols
-//!   and what links them; not what the analysis of the graph computes.
+//! - [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs` and `code/`): the files, their symbols,
+//!   what links them, and what the analysis of the code writes on them. How a project goes, in figures,
+//!   is in `bilans.rs`.
 //!
 //! # How obrain is used
 //!
@@ -113,6 +114,7 @@ mod admission_oracle;
 mod agent;
 mod analytics;
 mod auth;
+mod bilans;
 mod chat;
 mod code;
 mod commit;
@@ -352,7 +354,7 @@ pub fn refusees_protocolrun() -> &'static [&'static str] {
 }
 
 /// The methods of `PlanRunStore` refused on every call, as
-/// `PlanRunStore::<method>` (`planrun.rs`): the statistics of the code graph.
+/// `PlanRunStore::<method>` (`planrun.rs`): none is left.
 pub fn refusees_planrun() -> &'static [&'static str] {
     planrun::REFUSEES
 }
@@ -368,30 +370,26 @@ pub fn refusees_featuregraph() -> &'static [&'static str] {
 }
 
 /// The methods of `CodeStore` refused on every call, as `CodeStore::<method>`
-/// (`code.rs`): symbols, their edges, processes, graph analytics, `CO_CHANGED`,
-/// and the file domain (its two writes, which would store a hash before the refused
-/// symbols, and its eight reads, which would answer empty on a base nothing can fill).
+/// (`code.rs`): none is left.
 pub fn refusees_code() -> &'static [&'static str] {
     code::REFUSEES
 }
 
 /// The methods of `AnalyticsStore` refused on every call, as
-/// `AnalyticsStore::<method>` (`analytics.rs`): every sub-lot but the first.
+/// `AnalyticsStore::<method>` (`analytics.rs`).
 pub fn refusees_analytics() -> &'static [&'static str] {
     analytics::REFUSEES
 }
 
 /// The hand-written methods that REFUSE: the five `FederationStore` methods whose relation
-/// writes and backfills are not ported (`federation.rs`), and the coupling matrix of a
-/// workspace, which reads its files. They are in [`methodes_portees`] because they are
-/// written, not because they work.
+/// writes and backfills are not ported (`federation.rs`). They are in [`methodes_portees`]
+/// because they are written, not because they work.
 pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[
     "FederationStore::create_mcp_similar_to",
     "FederationStore::create_mcp_co_activated",
     "FederationStore::create_mcp_often_follows",
     "FederationStore::backfill_co_activated_with",
     "FederationStore::backfill_often_follows",
-    "WorkspaceStore::compute_coupling_matrix",
 ];
 
 /// Every method written by hand that refuses on every call: the list of each domain, and

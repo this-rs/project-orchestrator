@@ -36,8 +36,11 @@ use super::{Etat, Fichier, IndexCode};
 use crate::neo4j::client::Neo4jClient;
 use crate::neo4j::models::*;
 use crate::neo4j::unsigned::unsigned;
-use crate::obrain::vues::{texte, voisins};
+use crate::obrain::vues::{degre, en_nombre, texte, voisins};
 use crate::obrain::ObrainGraphStore;
+
+/// A symbol as the graph of the code shows it.
+type SymboleDit = (String, String, String, String, Option<String>, Option<i64>);
 
 /// The files a project contains.
 pub(super) type Fichiers = Arc<BTreeSet<String>>;
@@ -88,9 +91,13 @@ impl Lu {
             .ok_or_else(|| anyhow!("symbole {:?} du graphe de code : sans `{cle}`", self.noeud))
     }
 
-    fn nombre(&self, cle: &str) -> u32 {
-        let lu = self.valeur(cle).and_then(Value::as_int64);
-        unsigned(lu.unwrap_or(0), u32::MAX)
+    pub(in crate::obrain) fn entier(&self, cle: &str) -> Option<i64> {
+        self.valeur(cle)?.as_int64()
+    }
+
+    /// A count; 0 when there is none.
+    pub(super) fn nombre(&self, cle: &str) -> u32 {
+        unsigned(self.entier(cle).unwrap_or(0), u32::MAX)
     }
 
     /// The line of a symbol; none for what has none.
@@ -109,7 +116,11 @@ impl Lu {
     }
 
     pub(in crate::obrain) fn mesure(&self, cle: &str) -> Option<f64> {
-        self.valeur(cle)?.as_float64()
+        en_nombre(self.valeur(cle)?)
+    }
+
+    pub(in crate::obrain) fn nombres(&self, cle: &str) -> Option<Vec<f64>> {
+        self.valeur(cle)?.as_list()?.iter().map(en_nombre).collect()
     }
 }
 
@@ -327,7 +338,7 @@ impl IndexCode {
     }
 
     /// The files that an identifier may start with the path of.
-    fn fichiers_possibles(&self, id: &str) -> Vec<NodeId> {
+    pub(super) fn fichiers_possibles(&self, id: &str) -> Vec<NodeId> {
         let coupes = id.match_indices(':').rev();
         coupes
             .filter_map(|(fin, _)| self.noeud_de(&id[..fin]))
@@ -1007,17 +1018,57 @@ impl ObrainGraphStore {
         .await
     }
 
+    /// The functions, structs, traits and enums of a project, by file, then by line: `(identifier, name,
+    /// kind, path, visibility, line)`.
+    pub(in crate::obrain) async fn symboles_du_projet(
+        &self,
+        projet: Uuid,
+        limite: usize,
+    ) -> Result<Vec<SymboleDit>> {
+        self.lire_le_graphe(
+            move |etat| Ok(etat.code.fichiers_de(projet)),
+            move |db, fichiers| {
+                let mut dits = Vec::new();
+                for (chemin, fichier) in fichiers {
+                    if dits.len() >= limite {
+                        break;
+                    }
+                    let symboles = enfants(db, fichier).into_iter();
+                    let symboles =
+                        symboles.filter(|(_, g)| !matches!(g, Genre::Impl | Genre::Import));
+                    let dire = |(noeud, genre): (NodeId, Genre)| {
+                        let lu = Lu::de(db, noeud);
+                        let texte = |cle| lu.texte(cle).unwrap_or_default();
+                        let genre = genre.etiquette().to_lowercase();
+                        let visibilite = lu.texte("visibility");
+                        let ligne = lu.entier("line_start");
+                        (
+                            texte("id"),
+                            texte("name"),
+                            genre,
+                            chemin.clone(),
+                            visibilite,
+                            ligne,
+                        )
+                    };
+                    let mut siens: Vec<SymboleDit> = symboles.map(dire).collect();
+                    siens.sort_by(|a, b| (a.5, &a.0).cmp(&(b.5, &b.0)));
+                    dits.extend(siens);
+                }
+                dits.truncate(limite);
+                Ok(dits)
+            },
+        )
+        .await
+    }
+
     /// The files of a project that import nothing, that nothing imports, and that hold no function.
     pub(super) async fn compter_les_orphelins(&self, projet: Uuid) -> Result<i64> {
         self.lire_le_graphe(
             move |etat| Ok(fichiers_du_projet(etat, projet)),
             |db, fichiers| {
-                let orphelin = |f: &&NodeId| {
-                    voisins(db, **f, Direction::Outgoing, IMPORTE).is_empty()
-                        && voisins(db, **f, Direction::Incoming, IMPORTE).is_empty()
-                        && enfants(db, **f).iter().all(|(_, g)| *g != Genre::Fonction)
-                };
-                Ok(fichiers.iter().filter(orphelin).count() as i64)
+                let orphelins = fichiers.iter().filter(|f| est_orphelin(db, **f));
+                Ok(orphelins.count() as i64)
             },
         )
         .await
@@ -1069,7 +1120,7 @@ impl ObrainGraphStore {
                         pagerank: lu.mesure("pagerank"),
                         betweenness: lu.mesure("betweenness"),
                         community_label: lu.texte("community_label"),
-                        community_id: lu.valeur("community_id").and_then(Value::as_int64),
+                        community_id: lu.entier("community_id"),
                     }
                 };
                 let mut fichiers: Vec<ConnectedFileNode> =
@@ -1093,16 +1144,7 @@ impl ObrainGraphStore {
     /// starts and ends with the first of its paths.
     pub(super) async fn cycles_d_imports(&self, projet: Uuid) -> Result<Vec<Vec<String>>> {
         self.lire_le_graphe(
-            move |etat| {
-                let chemins = etat.code.contenus.get(&projet).cloned().unwrap_or_default();
-                let noeuds = chemins.iter().map(|c| noeud_du_fichier(etat, c));
-                let fichiers: Vec<(String, NodeId)> = chemins
-                    .iter()
-                    .zip(noeuds)
-                    .filter_map(|(c, n)| Some((c.clone(), n?)))
-                    .collect();
-                Ok(fichiers)
-            },
+            move |etat| Ok(etat.code.fichiers_de(projet)),
             |db, fichiers| {
                 // Numbered in path order: a cycle is found from its first file, whose number is the least.
                 let rangs: HashMap<NodeId, usize> = fichiers
@@ -1132,9 +1174,8 @@ impl ObrainGraphStore {
 }
 
 pub(super) fn fichiers_du_projet(etat: &Etat, projet: Uuid) -> Vec<NodeId> {
-    let chemins = etat.code.contenus.get(&projet).cloned().unwrap_or_default();
-    let noeuds = chemins.iter().filter_map(|c| noeud_du_fichier(etat, c));
-    noeuds.collect()
+    let fichiers = etat.code.fichiers_de(projet).into_iter();
+    fichiers.map(|(_, noeud)| noeud).collect()
 }
 
 fn nomme(fichier: &Fichier) -> (String, NodeId) {
@@ -1143,6 +1184,18 @@ fn nomme(fichier: &Fichier) -> (String, NodeId) {
 
 fn tous_les_fichiers(etat: &Etat) -> Vec<(String, NodeId)> {
     etat.code.fichiers.values().map(nomme).collect()
+}
+
+/// The functions of a file.
+pub(in crate::obrain) fn fonctions_de(db: &ObrainDB, fichier: NodeId) -> Vec<NodeId> {
+    let symboles = enfants(db, fichier).into_iter();
+    let fonctions = symboles.filter(|(_, genre)| *genre == Genre::Fonction);
+    fonctions.map(|(noeud, _)| noeud).collect()
+}
+
+/// Whether a file imports nothing, nothing imports it, and it holds no function.
+pub(in crate::obrain) fn est_orphelin(db: &ObrainDB, fichier: NodeId) -> bool {
+    degre(db, fichier, Direction::Both, IMPORTE) == 0 && fonctions_de(db, fichier).is_empty()
 }
 
 /// The first cycles of a graph, the shortest first, each once: from its least node, and through a node

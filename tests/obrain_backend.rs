@@ -106,9 +106,9 @@ mod with_the_feature {
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
         defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees,
-        refusees_code, refusees_ecrites, refusees_featuregraph, refusees_persona, refusees_planrun,
-        refusees_protocolrun, refusees_sharing, refusees_skill, Creation, Durabilite, Interruption,
-        NonPorte, ObrainGraphStore, RapportOuverture, FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO,
+        refusees_ecrites, refusees_featuregraph, refusees_persona, refusees_protocolrun,
+        refusees_sharing, refusees_skill, Creation, Durabilite, Interruption, NonPorte,
+        ObrainGraphStore, RapportOuverture, FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO,
         PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN, SCHEMA_PO,
     };
     use std::sync::Arc;
@@ -307,8 +307,8 @@ mod with_the_feature {
         // …and the rest of the storage refuses by name, graph and
         // trajectories alike.
         assert_eq!(
-            not_ported(backend.graph.compute_coupling_matrix(Uuid::new_v4()).await),
-            NonPorte("WorkspaceStore::compute_coupling_matrix")
+            not_ported(backend.graph.schema_catalog().await),
+            NonPorte("AnalyticsStore::schema_catalog")
         );
         // …the search store is the obrain one: ported, it answers (an empty index
         // says so with a count, not with a refusal).
@@ -2338,26 +2338,18 @@ mod with_the_feature {
         let id = Uuid::new_v4();
 
         assert_eq!(
-            not_ported(store.compute_coupling_matrix(id).await),
-            NonPorte("WorkspaceStore::compute_coupling_matrix")
-        );
-        assert_eq!(
-            not_ported(store.list_processes(id).await),
-            NonPorte("CodeStore::list_processes")
+            not_ported(store.schema_catalog().await),
+            NonPorte("AnalyticsStore::schema_catalog")
         );
         assert_eq!(
             not_ported(store.propagate_semantic_links(id, 0.5).await),
             NonPorte("NoteStore::propagate_semantic_links")
         );
         // The message is the stated one.
-        let msg = store
-            .compute_coupling_matrix(Uuid::new_v4())
-            .await
-            .unwrap_err()
-            .to_string();
+        let msg = store.schema_catalog().await.unwrap_err().to_string();
         assert_eq!(
             msg,
-            "non porté sur le backend obrain : WorkspaceStore::compute_coupling_matrix"
+            "non porté sur le backend obrain : AnalyticsStore::schema_catalog"
         );
     }
 
@@ -5318,36 +5310,6 @@ mod with_the_feature {
         assert!(vus >= 6, "files checked: {vus}");
     }
 
-    /// What the code domain does not port refuses by name, with a reason, and never
-    /// answers an empty list.
-    #[tokio::test]
-    async fn the_unported_code_methods_refuse_by_name() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let p = Uuid::new_v4();
-        assert_eq!(
-            not_ported(store.list_processes(p).await),
-            NonPorte("CodeStore::list_processes")
-        );
-        assert_eq!(
-            not_ported(store.get_code_health_report(p, 10).await),
-            NonPorte("CodeStore::get_code_health_report")
-        );
-        assert_eq!(
-            not_ported(store.invalidate_computed_properties(p, &[]).await),
-            NonPorte("CodeStore::invalidate_computed_properties")
-        );
-        let err = store.list_processes(p).await.unwrap_err();
-        assert!(
-            format!("{err:#}").contains("l'analyse, non portée"),
-            "{err:#}"
-        );
-        assert_eq!(refusees_code().len(), 12);
-        assert!(refusees_code().iter().all(|m| m.starts_with("CodeStore::")));
-        assert!(refusees_code()
-            .iter()
-            .all(|m| methodes_portees().contains(m)));
-    }
-
     /// The generator skips nothing: every `async fn` of the two contracts is
     /// either refused, or written by hand (and the build has checked that it IS
     /// written), or one of the few that cannot refuse and keep the contract's
@@ -6173,20 +6135,6 @@ mod with_the_feature {
             project_orchestrator::runner::PlanRunStatus::Completed
         );
         store.close().await.unwrap();
-    }
-
-    /// Every method of `PlanRunStore` listed as refused refuses BY NAME.
-    #[tokio::test]
-    async fn plan_run_refusals_are_named() {
-        let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
-        let names: Vec<NonPorte> = vec![
-            not_ported(store.get_all_pagerank_values(id).await),
-            not_ported(store.get_community_risk_vectors(id).await),
-            not_ported(store.get_all_risk_score_values(id).await),
-        ];
-        let expected: Vec<NonPorte> = refusees_planrun().iter().map(|m| NonPorte(m)).collect();
-        assert_eq!(names, expected);
     }
 
     /// The guards under contention: eight concurrent reservations of one signal,

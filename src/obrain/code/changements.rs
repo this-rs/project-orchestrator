@@ -63,7 +63,7 @@ use crate::obrain::vues::{aretes_de_type, voisins};
 use crate::obrain::{Ecriture, ObrainGraphStore, RapportOuverture};
 
 pub(in crate::obrain) const CO_CHANGE: &str = "CO_CHANGED";
-const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
+pub(super) const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
 
 /// On a project: the computation of its co-changes that is being written ([`Calcul`]).
 const CALCUL: &str = "_co_changements";
@@ -161,7 +161,8 @@ impl Fichiers {
     }
 }
 
-fn compte(db: &ObrainDB, arete: EdgeId) -> Result<i64> {
+/// How many times two files changed together.
+pub(super) fn compte(db: &ObrainDB, arete: EdgeId) -> Result<i64> {
     entier(db, arete, "count").ok_or_else(|| anyhow!("arête {CO_CHANGE} {arete:?} : sans `count`"))
 }
 

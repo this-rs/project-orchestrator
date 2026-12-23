@@ -1,10 +1,10 @@
 //! `AnalyticsStore` on obrain: the profiles, the rules, the routing and the settings, here; the neural
 //! layer of the notes in `synapse.rs` (synapses, energy, scars, the deep-maintenance clock); the memory
 //! and its maintenance in `memoire.rs`; the agents in `agent.rs`, the views in `vues.rs`; what the
-//! personas learn in `persona/`. `run_data_migrations` answers its documented "no migration". The others
-//! are refused by name in this very `impl` ([`REFUSEES`]): nothing here answers an empty or default value
-//! in place of a refusal. The sub-lots are in `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` :
-//! sous-lots").
+//! personas learn in `persona/`; the analysis of the code in `code/`, and how a project goes in
+//! `bilans.rs`. `run_data_migrations` answers its documented "no migration". The others are refused by
+//! name in this very `impl` ([`REFUSEES`]): nothing here answers an empty or default value in place of a
+//! refusal. The sub-lots are in `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` : sous-lots").
 //!
 //! # What serves here
 //!
@@ -1168,54 +1168,9 @@ pub(super) const REFUSEES: &[&str] = &[
     "AnalyticsStore::vector_search_files",
     "AnalyticsStore::vector_search_functions",
     "AnalyticsStore::shadow_trace_closures",
-    "AnalyticsStore::compute_homeostasis",
-    "AnalyticsStore::compute_structural_drift",
-    "AnalyticsStore::get_project_import_edges",
-    "AnalyticsStore::get_project_call_edges",
-    "AnalyticsStore::get_project_extends_edges",
-    "AnalyticsStore::get_project_implements_edges",
-    "AnalyticsStore::batch_update_file_analytics",
-    "AnalyticsStore::batch_update_function_analytics",
-    "AnalyticsStore::batch_update_fabric_file_analytics",
-    "AnalyticsStore::batch_update_structural_dna",
-    "AnalyticsStore::write_predicted_links",
-    "AnalyticsStore::get_project_structural_dna",
-    "AnalyticsStore::batch_update_structural_fingerprints",
-    "AnalyticsStore::get_project_structural_fingerprints",
-    "AnalyticsStore::get_project_file_signals",
-    "AnalyticsStore::get_file_structural_dna",
-    "AnalyticsStore::get_import_edges_among",
-    "AnalyticsStore::get_call_edges_among",
-    "AnalyticsStore::get_project_synapse_edges",
-    "AnalyticsStore::get_neural_metrics",
-    "AnalyticsStore::compute_churn_scores",
-    "AnalyticsStore::batch_update_churn_scores",
-    "AnalyticsStore::get_top_hotspots",
-    "AnalyticsStore::compute_knowledge_density",
-    "AnalyticsStore::batch_update_knowledge_density",
-    "AnalyticsStore::get_top_knowledge_gaps",
-    "AnalyticsStore::compute_risk_scores",
-    "AnalyticsStore::batch_update_risk_scores",
-    "AnalyticsStore::get_risk_summary",
-    "AnalyticsStore::batch_upsert_processes",
-    "AnalyticsStore::batch_create_step_relationships",
-    "AnalyticsStore::delete_project_processes",
-    "AnalyticsStore::get_learning_health",
     "AnalyticsStore::find_bridge_subgraph",
-    "AnalyticsStore::get_knowledge_density",
-    "AnalyticsStore::get_node_pagerank",
-    "AnalyticsStore::get_bridge_proximity",
-    "AnalyticsStore::get_avg_multi_signal_score",
     "AnalyticsStore::check_topology_rules",
     "AnalyticsStore::check_file_topology",
-    "AnalyticsStore::batch_save_context_cards",
-    "AnalyticsStore::invalidate_context_cards",
-    "AnalyticsStore::get_context_card",
-    "AnalyticsStore::get_context_cards_batch",
-    "AnalyticsStore::find_isomorphic_groups",
-    "AnalyticsStore::has_context_cards",
-    "AnalyticsStore::list_project_symbols",
-    "AnalyticsStore::get_project_inheritance_edges",
     "AnalyticsStore::get_entity_neighborhood",
     "AnalyticsStore::get_scoped_entity_neighborhood",
     "AnalyticsStore::entity_exists",
@@ -1818,7 +1773,7 @@ impl AnalyticsStore for ObrainGraphStore {
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(String, String, f64)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_synapse_edges").into())
+        self.synapses_entre_fichiers(project_id).await
     }
     async fn decay_project_synapses(
         &self,
@@ -1966,149 +1921,152 @@ impl AnalyticsStore for ObrainGraphStore {
 
     // ---- sub-lot A5 ----
     async fn get_project_import_edges(&self, project_id: Uuid) -> Result<Vec<(String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_import_edges").into())
+        self.imports_du_projet(project_id, None).await
     }
     async fn get_project_call_edges(&self, project_id: Uuid) -> Result<Vec<(String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_call_edges").into())
+        self.appels_du_projet(project_id, None).await
     }
     async fn get_project_extends_edges(&self, project_id: Uuid) -> Result<Vec<(String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_extends_edges").into())
+        self.heritages_entre_fichiers(project_id, "EXTENDS").await
     }
     async fn get_project_implements_edges(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_implements_edges").into())
+        self.heritages_entre_fichiers(project_id, "IMPLEMENTS")
+            .await
     }
     async fn get_project_structural_dna(
         &self,
         project_id: &str,
     ) -> Result<Vec<(String, Vec<f64>)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_structural_dna").into())
+        self.nombres_des_fichiers(project_id, "structural_dna")
+            .await
     }
     async fn get_project_structural_fingerprints(
         &self,
         project_id: &str,
     ) -> Result<Vec<(String, Vec<f64>)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_structural_fingerprints").into())
+        self.nombres_des_fichiers(project_id, "structural_fingerprint")
+            .await
     }
     async fn get_project_file_signals(
         &self,
         project_id: &str,
     ) -> Result<Vec<crate::graph::models::FileSignalRecord>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_file_signals").into())
+        self.signaux_des_fichiers(project_id).await
     }
     async fn get_file_structural_dna(
         &self,
         project_id: &str,
         path: &str,
     ) -> Result<Option<Vec<f64>>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_file_structural_dna").into())
+        self.adn_du_fichier(project_id, path).await
     }
     async fn get_import_edges_among(
         &self,
         project_id: Uuid,
         paths: &[String],
     ) -> Result<Vec<(String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_import_edges_among").into())
+        self.imports_du_projet(project_id, Some(paths)).await
     }
     async fn get_call_edges_among(
         &self,
         project_id: Uuid,
         ids: &[String],
     ) -> Result<Vec<(String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_call_edges_among").into())
+        self.appels_du_projet(project_id, Some(ids)).await
     }
     async fn get_top_hotspots(
         &self,
         project_id: Uuid,
         limit: usize,
     ) -> Result<Vec<FileChurnScore>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_top_hotspots").into())
+        self.plus_changeants(project_id, limit).await
     }
     async fn get_top_knowledge_gaps(
         &self,
         project_id: Uuid,
         limit: usize,
     ) -> Result<Vec<FileKnowledgeDensity>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_top_knowledge_gaps").into())
+        self.moins_connus(project_id, limit).await
     }
     async fn get_node_pagerank(&self, file_path: &str, project_id: &str) -> Result<f64> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_node_pagerank").into())
+        self.rang_du_fichier(file_path, project_id).await
     }
     async fn get_bridge_proximity(
         &self,
         file_path: &str,
         project_id: &str,
     ) -> Result<Vec<(String, f64)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_bridge_proximity").into())
+        self.proximites(file_path, project_id).await
     }
     async fn list_project_symbols(
         &self,
         project_id: Uuid,
         limit: usize,
     ) -> Result<Vec<(String, String, String, String, Option<String>, Option<i64>)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::list_project_symbols").into())
+        self.symboles_du_projet(project_id, limit).await
     }
     async fn get_project_inheritance_edges(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(String, String, String)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_project_inheritance_edges").into())
+        self.heritages_du_projet(project_id).await
     }
 
     // ---- sub-lot A6 ----
     async fn batch_update_file_analytics(&self, updates: &[FileAnalyticsUpdate]) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_file_analytics").into())
+        self.ecrire_l_analyse_des_fichiers(updates).await
     }
     async fn batch_update_function_analytics(
         &self,
         updates: &[FunctionAnalyticsUpdate],
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_function_analytics").into())
+        self.ecrire_l_analyse_des_fonctions(updates).await
     }
     async fn batch_update_fabric_file_analytics(
         &self,
         updates: &[FabricFileAnalyticsUpdate],
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_fabric_file_analytics").into())
+        self.ecrire_l_analyse_des_couches(updates).await
     }
     async fn batch_update_structural_dna(
         &self,
         updates: &[crate::graph::models::StructuralDnaUpdate],
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_structural_dna").into())
+        self.ecrire_l_adn(updates).await
     }
     async fn write_predicted_links(
         &self,
         project_id: &str,
         links: &[crate::graph::models::LinkPrediction],
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::write_predicted_links").into())
+        self.ecrire_les_liens_predits(project_id, links).await
     }
     async fn batch_update_structural_fingerprints(
         &self,
         updates: &[crate::graph::models::StructuralFingerprintUpdate],
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_structural_fingerprints").into())
+        self.ecrire_les_empreintes(updates).await
     }
     async fn batch_update_churn_scores(&self, updates: &[FileChurnScore]) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_churn_scores").into())
+        self.ecrire_les_changements(updates).await
     }
     async fn batch_update_knowledge_density(&self, updates: &[FileKnowledgeDensity]) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_knowledge_density").into())
+        self.ecrire_ce_qui_est_su(updates).await
     }
     async fn batch_update_risk_scores(&self, updates: &[FileRiskScore]) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_update_risk_scores").into())
+        self.ecrire_les_risques(updates).await
     }
     async fn batch_upsert_processes(&self, processes: &[ProcessNode]) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_upsert_processes").into())
+        self.ecrire_les_processus(processes).await
     }
     async fn batch_create_step_relationships(&self, steps: &[(String, String, u32)]) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_create_step_relationships").into())
+        self.ecrire_les_etapes(steps).await
     }
     async fn delete_project_processes(&self, project_id: Uuid) -> Result<u64> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::delete_project_processes").into())
+        self.supprimer_les_processus(project_id).await
     }
 
     // ---- sub-lot A7 ----
@@ -2117,7 +2075,7 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
         custom_ranges: Option<&[(String, f64, f64)]>,
     ) -> Result<crate::neo4j::models::HomeostasisReport> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::compute_homeostasis").into())
+        self.equilibre_du_projet(project_id, custom_ranges).await
     }
     async fn compute_structural_drift(
         &self,
@@ -2125,47 +2083,48 @@ impl AnalyticsStore for ObrainGraphStore {
         warning_threshold: Option<f64>,
         critical_threshold: Option<f64>,
     ) -> Result<crate::neo4j::models::StructuralDriftReport> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::compute_structural_drift").into())
+        self.derive_des_fichiers(project_id, warning_threshold, critical_threshold)
+            .await
     }
     async fn get_neural_metrics(
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::models::NeuralMetrics> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_neural_metrics").into())
+        self.reseau_des_notes(project_id).await
     }
     async fn compute_churn_scores(&self, project_id: Uuid) -> Result<Vec<FileChurnScore>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::compute_churn_scores").into())
+        self.compter_les_changements(project_id).await
     }
     async fn compute_knowledge_density(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<FileKnowledgeDensity>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::compute_knowledge_density").into())
+        self.compter_ce_qui_est_su(project_id).await
     }
     async fn compute_risk_scores(&self, project_id: Uuid) -> Result<Vec<FileRiskScore>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::compute_risk_scores").into())
+        self.estimer_les_risques(project_id).await
     }
     async fn get_risk_summary(&self, project_id: Uuid) -> Result<serde_json::Value> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_risk_summary").into())
+        self.risques_en_chiffres(project_id).await
     }
     async fn get_learning_health(
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::analytics::LearningHealthReport> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_learning_health").into())
+        self.sante_de_l_apprentissage(project_id).await
     }
     async fn get_knowledge_density(&self, file_path: &str, project_id: &str) -> Result<f64> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_knowledge_density").into())
+        self.densite_du_fichier(file_path, project_id).await
     }
     async fn get_avg_multi_signal_score(&self, project_id: Uuid) -> Result<f64> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_avg_multi_signal_score").into())
+        self.score_des_plus_centraux(project_id).await
     }
     async fn find_isomorphic_groups(
         &self,
         project_id: &str,
         min_group_size: usize,
     ) -> Result<Vec<crate::graph::models::IsomorphicGroup>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::find_isomorphic_groups").into())
+        self.memes_formes(project_id, min_group_size).await
     }
     async fn audit_knowledge_gaps(&self, project_id: Uuid) -> Result<AuditGapsReport> {
         self.memoire_lacunes(project_id).await
@@ -2176,27 +2135,28 @@ impl AnalyticsStore for ObrainGraphStore {
         &self,
         cards: &[crate::graph::models::ContextCard],
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::batch_save_context_cards").into())
+        self.ecrire_les_cartes(cards).await
     }
     async fn invalidate_context_cards(&self, paths: &[String], project_id: &str) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::invalidate_context_cards").into())
+        self.perimer_les_cartes(paths, project_id).await.map(|_| ())
     }
     async fn get_context_card(
         &self,
         path: &str,
         project_id: &str,
     ) -> Result<Option<crate::graph::models::ContextCard>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_context_card").into())
+        let cartes = self.cartes_de(&[path.to_string()], project_id).await?;
+        Ok(cartes.into_iter().next())
     }
     async fn get_context_cards_batch(
         &self,
         paths: &[String],
         project_id: &str,
     ) -> Result<Vec<crate::graph::models::ContextCard>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_context_cards_batch").into())
+        self.cartes_de(paths, project_id).await
     }
     async fn has_context_cards(&self, project_id: &str) -> Result<bool> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::has_context_cards").into())
+        self.a_des_cartes(project_id).await
     }
 
     // ---- sub-lot A9 ----

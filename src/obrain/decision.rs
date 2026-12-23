@@ -616,12 +616,22 @@ impl IndexDecisions {
                 raisons.join(" ; ")
             );
         }
-        let ids = taches.iter().filter_map(|t| self.par_tache.get(t));
-        let ids: BTreeSet<&Uuid> = ids.flatten().collect();
-        let entrees = ids.into_iter().filter_map(|id| self.par_id.get(id));
-        let mut v: Vec<&EntreeDecision> = entrees.collect();
+        let mut v: Vec<&EntreeDecision> = self.lisibles_des_taches(taches).collect();
         v.sort_by(|a, b| plus_recente(b, a));
         Ok(v)
+    }
+
+    /// The decisions of these tasks, each one once, among those that opening could read.
+    fn lisibles_des_taches(&self, taches: &HashSet<Uuid>) -> impl Iterator<Item = &EntreeDecision> {
+        let ids = taches.iter().filter_map(|t| self.par_tache.get(t));
+        let ids: BTreeSet<&Uuid> = ids.flatten().collect();
+        ids.into_iter().filter_map(|id| self.par_id.get(id))
+    }
+
+    /// The same, for what is counted, not listed.
+    pub(super) fn comptees(&self, taches: &HashSet<Uuid>) -> Vec<&DecisionNode> {
+        let siennes = self.lisibles_des_taches(taches);
+        siennes.map(|e| &e.decision).collect()
     }
 
     /// A list that leaves out what opening could not read says so in the log, as Neo4j does

@@ -933,7 +933,6 @@ async fn note_embedding_projection_preserves_the_project_sample_after_reopen() {
 #[tokio::test]
 async fn the_other_sub_lots_refuse_by_name() {
     let store = ObrainGraphStore::open_temporary().unwrap();
-    let id = Uuid::new_v4();
     macro_rules! refuse {
         ($call:expr, $name:literal) => {{
             let e = $call.await.unwrap_err();
@@ -946,27 +945,19 @@ async fn the_other_sub_lots_refuse_by_name() {
         }};
     }
     refuse!(
-        store.get_project_import_edges(id),
-        "AnalyticsStore::get_project_import_edges"
-    );
-    refuse!(
-        store.compute_churn_scores(id),
-        "AnalyticsStore::compute_churn_scores"
+        store.check_topology_rules("p"),
+        "AnalyticsStore::check_topology_rules"
     );
     refuse!(
         store.shadow_trace_closures(chrono::Utc::now(), 10),
         "AnalyticsStore::shadow_trace_closures"
-    );
-    refuse!(
-        store.has_context_cards("p"),
-        "AnalyticsStore::has_context_cards"
     );
     refuse!(store.schema_catalog(), "AnalyticsStore::schema_catalog");
     refuse!(
         store.causal_walk("Note", "x", 2),
         "AnalyticsStore::causal_walk"
     );
-    assert_eq!(refusees_analytics().len(), 61);
+    assert_eq!(refusees_analytics().len(), 16);
     assert!(refusees_analytics()
         .iter()
         .all(|m| m.starts_with("AnalyticsStore::")));
@@ -976,7 +967,7 @@ async fn the_other_sub_lots_refuse_by_name() {
         .iter()
         .filter(|m| m.starts_with("AnalyticsStore::"))
         .count();
-    assert_eq!(n, 147 - 61);
+    assert_eq!(n, 147 - 16);
     // The one that cannot refuse says what it is.
     assert!(store.run_data_migrations().await.is_empty());
     assert!(store.health_check().await.unwrap());
