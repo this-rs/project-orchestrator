@@ -842,7 +842,7 @@ impl Ecriture<'_> {
         }
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
         if let (code::NOM, Value::String(nom)) = (cle, &valeur) {
-            self.interne.noms.noter(noeud, nom);
+            self.interne.noms.noter(self.db, noeud, nom);
         }
         if !self.valeur_refusee() {
             self.db.set_node_property(noeud, cle, valeur.clone());

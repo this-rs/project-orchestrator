@@ -349,13 +349,17 @@ async fn the_turns_of_a_session_go_with_its_events() {
     }
 
     let named = session.to_string();
-    let store = hurt(store, &path, move |db| {
+    let hurt = hurt(store, &path, move |db| {
         let session = node_of(db, "ChatSession", "id", &named);
         let links = db.store().edges_from(session, Direction::Outgoing);
         assert!(links.is_empty(), "{links:?}");
         db.set_node_property(session, "id", Value::from("nobody"));
     });
-    refused(store.await.turn_effort_stalls().await, "en quarantaine");
+    let mut store = hurt.await;
+    for _ in 0..2 {
+        refused(store.turn_effort_stalls().await, "en quarantaine");
+        store = again(&store, &path).await;
+    }
 }
 
 /// A session that has no preview takes its title and its preview from the first thing that was asked in it.

@@ -117,6 +117,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::code::Noms;
 use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
 use super::note::ancres;
@@ -1276,8 +1277,12 @@ pub(super) fn detacher(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<()> {
         w.db.delete_edge(a);
     }
     w.etape()?;
+    let nom = Noms::place(w.db, noeud);
     if !w.db.delete_node(noeud) {
         bail!("obrain a refusé la suppression du nœud {noeud:?}, indexé");
+    }
+    if let Some(place) = nom {
+        w.interne.noms.oublier(place);
     }
     Ok(())
 }
