@@ -48,7 +48,7 @@ use super::note::supprimer_arete;
 use super::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use super::vecteur::{Embedding, VecteurStocke};
 use super::vues::{aretes_de_type, texte, voisins};
-use super::{trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::document::{format_from_str, Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::unsigned::unsigned;
 use crate::notes::EntityType;
@@ -265,7 +265,7 @@ impl IndexDocuments {
         let store = db.store();
         let (mut fiches, mut index) = (HashMap::new(), Self::default());
         let mut connus = HashSet::new();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let n = db.get_node(noeud);
             let porte = |cle| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
             let vide = n.as_ref().is_some_and(|n| n.properties.is_empty());
@@ -303,7 +303,7 @@ impl IndexDocuments {
                 }
             }
         }
-        for noeud in store.nodes_by_label(MORCEAU) {
+        for noeud in etiquettes::noeuds(db, MORCEAU) {
             let Some(id) = texte(db, noeud, ID) else {
                 supprimer_a_l_ouverture(db, noeud);
                 rapport.brouillons_supprimes += 1;
@@ -373,7 +373,7 @@ fn ecrire_les_morceaux(
             _ => None,
         };
         w.etape()?;
-        let noeud = w.db.create_node(&[MORCEAU]);
+        let noeud = etiquettes::creer(w.db, MORCEAU);
         w.etape()?;
         w.db.create_edge(document, noeud, CONTIENT);
         let nombre = |n: usize| Value::from(n as i64);
@@ -443,7 +443,7 @@ impl ObrainGraphStore {
                     }
                     None => {
                         w.etape()?;
-                        let noeud = w.db.create_node(&[LABEL]);
+                        let noeud = etiquettes::creer(w.db, LABEL);
                         w.etape()?;
                         w.poser(noeud, BROUILLON, Value::from(true));
                         let dites = proprietes(&d).into_iter();

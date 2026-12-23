@@ -88,7 +88,7 @@ use super::trigger::{
     indexer, instant, json_facultatif, refus_reserve, relire, requise, texte, uuid_facultatif,
     uuid_requis, Lecteur,
 };
-use super::{Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::epistemic::model::{
     non_finite_spend, persona_after_outcome, CitedNode, ConsultOutcome, ConsultRun,
     ConsultRunUpdate, ConsultScope, ConsultStatus, ConsultTrace, ScopeEntities, TracedDeduction,
@@ -191,15 +191,11 @@ impl Voisin {
             return Ok(Some(noeud));
         }
         let voulu = id.to_string();
-        let sur_disque = db
-            .store()
-            .nodes_by_label(self.label())
-            .into_iter()
-            .any(|n| {
-                db.get_node(n).is_some_and(|n| {
-                    n.get_property("id").and_then(|v| v.as_str()) == Some(voulu.as_str())
-                })
-            });
+        let sur_disque = etiquettes::noeuds(db, self.label()).into_iter().any(|n| {
+            db.get_node(n).is_some_and(|n| {
+                n.get_property("id").and_then(|v| v.as_str()) == Some(voulu.as_str())
+            })
+        });
         if sur_disque {
             return Err(refus_reserve(&format!("{} {id}", self.label())));
         }
@@ -605,8 +601,7 @@ impl EntreeConsultation {
 
 /// The nodes of a label that `servis` does not hold: quarantined at open.
 fn non_servis(db: &ObrainDB, label: &str, servis: &HashSet<NodeId>) -> Vec<NodeId> {
-    db.store()
-        .nodes_by_label(label)
+    etiquettes::noeuds(db, label)
         .into_iter()
         .filter(|n| !servis.contains(n))
         .collect()
@@ -1081,7 +1076,7 @@ fn creer_lie(
     aretes: &[(&str, NodeId)],
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = w.db.create_node(&[label]);
+    let noeud = etiquettes::creer(w.db, label);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
@@ -1200,8 +1195,7 @@ fn dependantes(db: &ObrainDB, depart: &[NodeId]) -> Result<Vec<Uuid>> {
 }
 
 fn porte(db: &ObrainDB, noeud: NodeId, labels: &[&str]) -> bool {
-    db.get_node_labels(noeud)
-        .is_some_and(|l| l.iter().any(|l| labels.contains(&l.as_str())))
+    etiquettes::de(db, noeud).is_some_and(|l| labels.contains(&l.as_str()))
 }
 
 impl ObrainGraphStore {

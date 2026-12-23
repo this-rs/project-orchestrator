@@ -57,7 +57,7 @@ use crate::neo4j::symbol_key::{
 };
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use crate::obrain::vues::texte;
-use crate::obrain::{trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 
 /// On a file: its symbols are being written.
 pub(super) const EN_COURS: &str = "_en_cours";
@@ -115,10 +115,8 @@ impl Genre {
     }
 
     pub(super) fn du_noeud(db: &ObrainDB, noeud: NodeId) -> Option<Self> {
-        let store = db.store();
-        Self::TOUS
-            .into_iter()
-            .find(|g| store.node_has_label(noeud, g.etiquette()) == Some(true))
+        let mut tous = Self::TOUS.into_iter();
+        tous.find(|g| etiquettes::a_le_bit(db, noeud, g.etiquette()))
     }
 }
 
@@ -856,7 +854,7 @@ pub(super) fn finir(w: &mut Ecriture<'_>, fichier: NodeId) -> Result<()> {
 
 fn creer(w: &mut Ecriture<'_>, fichier: &FichierVise, symbole: Symbole) -> Result<NodeId> {
     w.etape()?;
-    let noeud = w.db.create_node(&[symbole.genre.etiquette()]);
+    let noeud = etiquettes::creer(w.db, symbole.genre.etiquette());
     w.etape()?;
     let _ =
         w.db.create_edge(fichier.noeud, noeud, symbole.genre.relation());
@@ -928,7 +926,7 @@ fn lier_au_trait_externe(
         }
         (None, _) => {
             w.etape()?;
-            let noeud = w.db.create_node(&[Genre::Trait.etiquette()]);
+            let noeud = etiquettes::creer(w.db, Genre::Trait.etiquette());
             poser_puis_nommer(w, noeud, externe.proprietes, externe.id.clone())?;
             crees.insert(externe.id, noeud);
             noeud
@@ -972,7 +970,7 @@ pub(super) fn reprendre(db: &ObrainDB, fichiers: &[NodeId], rapport: &mut Rappor
     // Wherever it is: a creation cut before its edge is under no file.
     let id = PropertyKey::new(ID);
     for genre in Genre::TOUS {
-        for symbole in db.store().nodes_by_label(genre.etiquette()) {
+        for symbole in etiquettes::noeuds(db, genre.etiquette()) {
             let nomme = db.store().get_node_property(symbole, &id);
             if nomme.is_none_or(|v| matches!(v, Value::Null)) {
                 supprimer_a_l_ouverture(db, symbole);

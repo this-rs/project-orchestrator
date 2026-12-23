@@ -17,7 +17,7 @@ use obrain_engine::ObrainDB;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    Creation, Interruption, ObrainGraphStore, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, ObrainGraphStore, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -52,7 +52,7 @@ fn node_of(db: &ObrainDB, label: &str, key: &str, value: &str) -> NodeId {
             .and_then(|v| v.as_str().map(str::to_string))
             == Some(value.to_string())
     };
-    let mut nodes = db.store().nodes_by_label(label).into_iter();
+    let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
 }
 
@@ -554,7 +554,7 @@ async fn a_child_that_lost_its_workspace_first_goes_with_the_cut_deletion() {
         // Whichever child is left, its edge to the workspace goes first.
         let mut left = 0;
         for (label, id) in [("WorkspaceMilestone", &shared), ("Resource", &other)] {
-            for node in db.store().nodes_by_label(label) {
+            for node in etiquettes::noeuds(db, label) {
                 assert_eq!(node, node_of(db, label, "id", id));
                 assert!(db
                     .get_node(node)

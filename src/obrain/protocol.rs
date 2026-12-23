@@ -85,7 +85,7 @@ use uuid::Uuid;
 
 use super::task::SUPPRESSION;
 use super::vues::aretes_de_type;
-use super::{liens, protocolrun, task, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, liens, protocolrun, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::traits::ProtocolStore;
 use crate::protocol::{Protocol, ProtocolCategory, ProtocolState, ProtocolTransition};
 
@@ -300,7 +300,7 @@ pub(super) fn charger<T>(
 ) -> Vec<Fiche<T>> {
     let store = db.store();
     let mut fiches = Vec::new();
-    for noeud in store.nodes_by_label(label) {
+    for noeud in etiquettes::noeuds(db, label) {
         let Some(n) = db.get_node(noeud) else {
             rapport
                 .en_quarantaine
@@ -336,7 +336,7 @@ pub(super) fn creer<T>(
     decoder: &dyn Fn(Lecteur) -> Result<T>,
 ) -> Result<Fiche<T>> {
     w.etape()?;
-    let noeud = w.db.create_node(&[label]);
+    let noeud = etiquettes::creer(w.db, label);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
@@ -410,7 +410,7 @@ pub(super) fn marques(db: &ObrainDB, etiquette: &str) -> Vec<NodeId> {
         let n = db.get_node(*n);
         n.is_some_and(|n| n.get_property(SUPPRESSION).is_some())
     };
-    let noeuds = db.store().nodes_by_label(etiquette).into_iter();
+    let noeuds = etiquettes::noeuds(db, etiquette).into_iter();
     noeuds.filter(marque).collect()
 }
 
@@ -444,7 +444,7 @@ fn achever_les_suppressions(db: &ObrainDB) -> usize {
             emportes.contains(n)
                 || texte_de(db, *n, "protocol_id").is_some_and(|id| ids.contains(&id))
         };
-        let noeuds = db.store().nodes_by_label(etiquette).into_iter();
+        let noeuds = etiquettes::noeuds(db, etiquette).into_iter();
         noeuds.filter(nomme).collect()
     };
     protocolrun::supprimer_a_l_ouverture(db, &siens("ProtocolRun"));
@@ -743,7 +743,7 @@ impl IndexProtocoles {
             .chain(index.transitions.values().map(|f| f.noeud))
             .collect();
         for label in [ETAT, TRANSITION] {
-            for noeud in db.store().nodes_by_label(label) {
+            for noeud in etiquettes::noeuds(db, label) {
                 if servis.contains(&noeud) {
                     continue;
                 }

@@ -115,7 +115,8 @@ use super::vues::voisins;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{
-    plan, project, synapse, task, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture,
+    etiquettes, plan, project, synapse, task, trace, Ecriture, Etat, ObrainGraphStore,
+    RapportOuverture,
 };
 use crate::episodes::distill_models::SharingConsent;
 use crate::neo4j::models::{
@@ -695,7 +696,7 @@ impl IndexDecisions {
         let taches: HashMap<NodeId, Uuid> =
             taches.taches.iter().map(|(id, e)| (e.noeud, *id)).collect();
         let mut index = Self::default();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             trace::achever(db, noeud, rapport);
             let Some(n) = db.get_node(noeud) else {
                 let raison = format!("nœud Decision {noeud:?} : illisible");
@@ -876,7 +877,7 @@ impl ObrainGraphStore {
                     };
                     (source, attaches)
                 };
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeNoeud)?;
                 w.etape()?;

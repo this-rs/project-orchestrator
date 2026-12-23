@@ -73,7 +73,7 @@ use super::trigger::{
     charger, cle_reservee, creer_noeud, refus_reserve, relire, requise, supprimer, texte, Fiche,
     Lecteur,
 };
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::TaskStatus;
 use crate::neo4j::AgentExecutionNode;
 use crate::neurons::synaptic_shadow::{
@@ -238,9 +238,7 @@ impl IndexOmbres {
                 }
             }
         }
-        index.en_quarantaine = db
-            .store()
-            .nodes_by_label(OMBRE)
+        index.en_quarantaine = etiquettes::noeuds(db, OMBRE)
             .len()
             .saturating_sub(index.par_id.len());
         index

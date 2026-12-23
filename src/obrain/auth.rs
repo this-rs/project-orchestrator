@@ -102,7 +102,7 @@ use uuid::Uuid;
 
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{AuthProvider, McpTokenNode, RefreshTokenNode, UserNode};
 use crate::neo4j::traits::AuthStore;
 
@@ -511,7 +511,7 @@ impl IndexAuth {
         let store = db.store();
         let mut index = Self::default();
         for etiquette in [UTILISATEUR, JETON_RAFRAICHISSEMENT, JETON_MCP] {
-            for noeud in store.nodes_by_label(etiquette) {
+            for noeud in etiquettes::noeuds(db, etiquette) {
                 let Some(n) = db.get_node(noeud) else {
                     rapport
                         .en_quarantaine
@@ -626,7 +626,7 @@ fn creer_noeud(
     etiquette: &str,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = w.db.create_node(&[etiquette]);
+    let noeud = etiquettes::creer(w.db, etiquette);
     #[cfg(any(test, feature = "mock-store"))]
     w.point(Interruption::ApresLeNoeud)?;
     w.poser(noeud, BROUILLON, Value::from(true));
@@ -1387,7 +1387,7 @@ mod tests {
     /// damaged import), made durable by the close that follows.
     fn noeud_etranger(store: &ObrainGraphStore, etiquette: &str, proprietes: &[(&str, Value)]) {
         let db = &store.interne.db;
-        let n = db.create_node(&[etiquette]);
+        let n = etiquettes::creer(db, etiquette);
         for (cle, valeur) in proprietes {
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, cle, valeur.clone());

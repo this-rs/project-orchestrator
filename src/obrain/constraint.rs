@@ -98,7 +98,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{plan, project, task, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, plan, project, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{ConstraintNode, ConstraintType};
 
 const LABEL: &str = "Constraint";
@@ -168,8 +168,7 @@ fn toutes_les_aretes(db: &ObrainDB, noeud: NodeId) -> Vec<EdgeId> {
 
 /// The `id` of a node carrying `label`, if readable.
 fn id_du_noeud(db: &ObrainDB, noeud: NodeId, label: &str) -> Option<Uuid> {
-    let labels = db.get_node_labels(noeud)?;
-    if !labels.iter().any(|l| l.as_str() == label) {
+    if !etiquettes::porte(db, noeud, label) {
         return None;
     }
     db.get_node(noeud)?
@@ -199,8 +198,7 @@ pub(super) fn projets_lies(
 /// address (a quarantined one)? A scan of that label: paid only on the miss
 /// path of a link.
 fn en_quarantaine(db: &ObrainDB, label: &str, id: Uuid) -> bool {
-    db.store()
-        .nodes_by_label(label)
+    etiquettes::noeuds(db, label)
         .into_iter()
         .any(|n| id_du_noeud(db, n, label) == Some(id))
 }
@@ -213,7 +211,7 @@ pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
 /// Opening: finishes every unlink interrupted after its marker (module doc).
 /// Runs BEFORE the plan index is rebuilt, so the plans decode finished.
 pub(super) fn achever_les_deliaisons(db: &ObrainDB, rapport: &mut RapportOuverture) {
-    for noeud in db.store().nodes_by_label(LABEL_PLAN) {
+    for noeud in etiquettes::noeuds(db, LABEL_PLAN) {
         let marque = db
             .get_node(noeud)
             .and_then(|n| n.get_property(DELIAISON).cloned())
@@ -345,10 +343,9 @@ impl IndexContraintes {
         plans: &plan::IndexPlans,
         rapport: &mut RapportOuverture,
     ) -> Self {
-        let store = db.store();
         let mut index = Self::default();
         let mut en_quarantaine: Vec<(NodeId, String)> = Vec::new();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let Some(n) = db.get_node(noeud) else {
                 let raison = format!("nœud Constraint {noeud:?} : illisible");
                 rapport.en_quarantaine.push(raison.clone());
@@ -458,7 +455,7 @@ impl ObrainGraphStore {
                 ];
                 // A value past the blob threshold is not recovered by the WAL: the
                 // full flush runs before the marker goes (as in plan.rs / note.rs).
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 w.etape()?;
@@ -1128,7 +1125,7 @@ mod tests {
     fn dupliquer(store: &ObrainGraphStore, noeud: NodeId, label: &str) -> NodeId {
         let db = &store.interne.db;
         let n = db.get_node(noeud).unwrap();
-        let copie = db.create_node(&[label]);
+        let copie = etiquettes::creer(db, label);
         for (k, v) in n.properties.iter() {
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(copie, k.as_ref(), v.clone());
@@ -1162,7 +1159,7 @@ mod tests {
             let original = store.interne.etat.read().unwrap().plans.par_id[&p.id].noeud;
             let double = dupliquer(&store, original, LABEL_PLAN);
             let db = &store.interne.db;
-            let n = db.create_node(&[LABEL]);
+            let n = etiquettes::creer(db, LABEL);
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, "id", Value::from(c.id.to_string()));
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)

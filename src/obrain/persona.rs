@@ -52,7 +52,7 @@ use self::liens::{Lien, Poids};
 use super::analytics::{achever_les_mises_a_jour, poser_par_marqueur, sans_marqueur};
 use super::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use super::vues::texte;
-use super::{trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{PersonaNode, PersonaStatus, PersonaSubgraph};
 use crate::neo4j::persona::{PersonaAffinityScore, PersonaProposal};
 use crate::neo4j::traits::PersonaStore;
@@ -305,7 +305,7 @@ impl IndexPersonas {
         rapport.mises_a_jour_achevees += achever_les_mises_a_jour(db, LABEL);
         let store = db.store();
         let mut index = Self::default();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let n = db.get_node(noeud);
             let porte = |cle| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
             if porte(SUPPRESSION) {
@@ -444,7 +444,7 @@ impl PersonaStore for ObrainGraphStore {
             };
             let noeud = ecritures(w, |w| {
                 w.etape()?;
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {

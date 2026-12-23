@@ -22,7 +22,7 @@ use crate::obrain::code::{Lu, RELATIONS_DU_CODE};
 use crate::obrain::entites::{etiquette, noeuds_de};
 use crate::obrain::task::ecritures;
 use crate::obrain::vues::{aretes_de_type, texte, voisins};
-use crate::obrain::{trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{etiquettes, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 
 pub(super) const ROLE: &str = "role";
 /// On a graph: what it is to include, as long as its edges do not say it.
@@ -64,7 +64,7 @@ pub(super) fn accorder(
         }
     }
     for (entite, tenue, role) in a_tracer {
-        if db.get_node_labels(entite).is_none() {
+        if etiquettes::de(db, entite).is_none() {
             continue; // it is gone since it was found
         }
         let arete = match tenue {

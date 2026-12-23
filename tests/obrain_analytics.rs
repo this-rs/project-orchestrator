@@ -17,7 +17,8 @@ use project_orchestrator::graph::models::{
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO,
+    SCHEMA_PO,
 };
 use uuid::Uuid;
 
@@ -202,7 +203,7 @@ async fn a_duplicated_works_on_edge_keeps_the_highest_frequency() {
     // An update cut between the creation of the new edge and the deletion of the old.
     write_foreign(&base, |db| {
         let store = db.store();
-        let u = store.nodes_by_label("UserProfile")[0];
+        let u = etiquettes::noeuds(db, "UserProfile")[0];
         let pr = store.nodes_by_label("Project")[0];
         db.create_edge_with_props(
             u,
@@ -233,16 +234,18 @@ async fn an_unreadable_node_is_quarantined_and_its_key_is_reserved() {
     open(&base).await.close().await.unwrap();
     write_foreign(&base, |db| {
         // No `created_at`: a user profile this backend cannot decode.
-        db.create_node_with_props(
-            &["UserProfile"],
+        etiquettes::creer_avec(
+            db,
+            "UserProfile",
             vec![
                 ("id", Value::from(Uuid::new_v4().to_string())),
                 ("user_id", Value::from("broken")),
             ],
         );
         // A rule with an unknown type.
-        db.create_node_with_props(
-            &["TopologyRule"],
+        etiquettes::creer_avec(
+            db,
+            "TopologyRule",
             vec![
                 ("id", Value::from("bad-rule")),
                 ("project_id", Value::from("p")),
@@ -253,8 +256,9 @@ async fn an_unreadable_node_is_quarantined_and_its_key_is_reserved() {
             ],
         );
         // An arm with no counters.
-        db.create_node_with_props(
-            &["RoutingArm"],
+        etiquettes::creer_avec(
+            db,
+            "RoutingArm",
             vec![
                 ("class", Value::from("c")),
                 ("provider_id", Value::from("prov")),
@@ -596,7 +600,7 @@ async fn a_works_on_edge_cut_inside_its_creation_is_deleted_at_open() {
                 store.close().await.unwrap();
             }
             write_foreign(&base, move |db| {
-                let u = db.store().nodes_by_label("UserProfile")[0];
+                let u = etiquettes::noeuds(db, "UserProfile")[0];
                 let pr = db.store().nodes_by_label("Project")[0];
                 let e = db.create_edge(u, pr, "WORKS_ON");
                 if proprietes == 1 {
@@ -648,7 +652,7 @@ async fn an_unreadable_works_on_edge_reserves_its_relation() {
         }
         write_foreign(&base, move |db| {
             let store = db.store();
-            let u = store.nodes_by_label("UserProfile")[0];
+            let u = etiquettes::noeuds(db, "UserProfile")[0];
             let pr = store.nodes_by_label("Project")[0];
             // No `last_active`: unreadable.
             let compte = [("frequency", Value::from(frequence))];
@@ -675,20 +679,23 @@ async fn a_list_that_could_miss_a_quarantined_node_refuses() {
     let base = dir.path().join("base");
     open(&base).await.close().await.unwrap();
     write_foreign(&base, |db| {
-        db.create_node_with_props(
-            &["RoutingArm"],
+        etiquettes::creer_avec(
+            db,
+            "RoutingArm",
             vec![
                 ("class", Value::from("c")),
                 ("provider_id", Value::from("prov")),
                 ("model", Value::from("m")),
             ],
         );
-        db.create_node_with_props(
-            &["TopologyRule"],
+        etiquettes::creer_avec(
+            db,
+            "TopologyRule",
             vec![("id", Value::from("r")), ("project_id", Value::from("p1"))],
         );
-        db.create_node_with_props(
-            &["AnalysisProfile"],
+        etiquettes::creer_avec(
+            db,
+            "AnalysisProfile",
             vec![("id", Value::from("a")), ("project_id", Value::from("p1"))],
         );
     })
@@ -721,16 +728,18 @@ async fn reserved_keys_do_not_collide() {
     open(&base).await.close().await.unwrap();
     write_foreign(&base, |db| {
         // An unreadable profile whose `id` is the text "alice".
-        db.create_node_with_props(
-            &["UserProfile"],
+        etiquettes::creer_avec(
+            db,
+            "UserProfile",
             vec![
                 ("id", Value::from("alice")),
                 ("user_id", Value::from("zzz")),
             ],
         );
         // An unreadable arm ("a|b", "c", "m").
-        db.create_node_with_props(
-            &["RoutingArm"],
+        etiquettes::creer_avec(
+            db,
+            "RoutingArm",
             vec![
                 ("class", Value::from("a|b")),
                 ("provider_id", Value::from("c")),

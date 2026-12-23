@@ -34,7 +34,7 @@ use super::liens::INCLUT_COMMIT;
 use super::plan::SuppressionDePlan;
 use super::task::{detacher, ecritures, SUPPRESSION};
 use super::vues::{texte, voisins};
-use super::{Ecriture, Etat, ObrainGraphStore};
+use super::{etiquettes, Ecriture, Etat, ObrainGraphStore};
 use crate::neo4j::traits::{AnalyticsStore, CodeStore, FeatureGraphStore, PlanStore, ReleaseStore};
 
 /// What knows a commit: the relation, and its direction from the commit.
@@ -140,7 +140,7 @@ impl Contenu {
             ("FeatureGraph", "project_id", self.graphes.len()),
             ("Note", "project_id", self.notes),
         ] {
-            let noeuds = db.store().nodes_by_label(etiquette).into_iter();
+            let noeuds = etiquettes::noeuds(db, etiquette).into_iter();
             let siens = noeuds.filter(|n| texte(db, *n, cle).as_ref() == Some(&voulu));
             let siens = siens.count();
             if siens > connus {

@@ -124,7 +124,10 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::task::ecritures;
-use super::{decision, note, persona, project, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use super::{
+    decision, etiquettes, note, persona, project, Ecriture, Etat, ObrainGraphStore,
+    RapportOuverture,
+};
 use crate::neo4j::models::DecisionNode;
 use crate::neurons::forgetting::DecayPolicy;
 use crate::notes::coactivation::plan_pairs;
@@ -345,15 +348,13 @@ pub(super) fn sans_doublon(db: &ObrainDB, de: NodeId, vers: NodeId, type_: &str)
 /// The kind of a node: `None` for a node that is neither a note nor a decision. A node the
 /// engine cannot give the labels of (a dangling edge) is an error, never a skipped neighbour.
 pub(super) fn genre_de(db: &ObrainDB, noeud: NodeId) -> Result<Option<Genre>> {
-    let l = db.get_node_labels(noeud).ok_or_else(|| {
+    let etiquette = etiquettes::de(db, noeud).ok_or_else(|| {
         anyhow!("nœud {noeud:?} voisin d'une arête SYNAPSE mais illisible (arête pendante)")
     })?;
-    Ok(if l.iter().any(|e| &**e == "Note") {
-        Some(Genre::Note)
-    } else if l.iter().any(|e| &**e == "Decision") {
-        Some(Genre::Decision)
-    } else {
-        None
+    Ok(match etiquette.as_str() {
+        "Note" => Some(Genre::Note),
+        "Decision" => Some(Genre::Decision),
+        _ => None,
     })
 }
 
@@ -816,7 +817,7 @@ impl ObrainGraphStore {
                     // MATCH ()-[s:SYNAPSE]->(): every SYNAPSE edge. Only a note or a
                     // decision carries one.
                     for etiquette in ["Note", "Decision"] {
-                        for noeud in db.store().nodes_by_label(etiquette) {
+                        for noeud in etiquettes::noeuds(db, etiquette) {
                             for a in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
                                 v.push(a.poids()?);
                             }
@@ -1717,7 +1718,7 @@ impl ObrainGraphStore {
         self.lire(|db, _| {
             // Every `Project` node of the base, readable or not: an unreadable one refuses.
             let mut v = Vec::new();
-            for noeud in db.store().nodes_by_label("Project") {
+            for noeud in etiquettes::noeuds(db, "Project") {
                 let get = |cle: &str| {
                     db.get_node(noeud).and_then(|n| {
                         n.get_property(cle)

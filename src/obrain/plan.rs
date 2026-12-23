@@ -93,7 +93,8 @@ use super::task::SuppressionDeTaches;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{
-    commit, constraint, decision, liens, task, Ecriture, Etat, NonPorte, ObrainGraphStore,
+    commit, constraint, decision, etiquettes, liens, task, Ecriture, Etat, NonPorte,
+    ObrainGraphStore,
 };
 use crate::neo4j::client::pascal_to_snake_case;
 use crate::neo4j::models::*;
@@ -296,14 +297,12 @@ pub(super) fn achever_les_suppressions(db: &ObrainDB, projets: &IndexProjets) ->
         let aretes = store.edges_from(de, Direction::Outgoing).into_iter();
         let bonne = |(cible, a): &(NodeId, EdgeId)| {
             db.get_edge(*a).is_some_and(|e| &*e.edge_type == type_)
-                && db
-                    .get_node_labels(*cible)
-                    .is_some_and(|l| l.iter().any(|l| &**l == etiquette))
+                && etiquettes::porte(db, *cible, etiquette)
         };
         aretes.filter(bonne).map(|(cible, _)| cible).collect()
     };
     let mut achevees = 0;
-    for plan in store.nodes_by_label(LABEL) {
+    for plan in etiquettes::noeuds(db, LABEL) {
         if !marque(db, plan) {
             continue;
         }
@@ -411,7 +410,7 @@ impl IndexPlans {
         let mut brouillons = 0;
         let mut quarantaine = Vec::new();
         let mut en_quarantaine: Vec<(NodeId, String)> = Vec::new();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let Some(n) = db.get_node(noeud) else {
                 let raison = format!("nœud Plan {noeud:?} : illisible");
                 quarantaine.push(raison.clone());
@@ -578,7 +577,7 @@ impl PlanStore for ObrainGraphStore {
                         }
                     }
                 }
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeNoeud)?;
                 w.poser(noeud, BROUILLON, Value::from(true));

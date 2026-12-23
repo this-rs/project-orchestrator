@@ -22,7 +22,8 @@ use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::neurons::forgetting::DecayPolicy;
 use project_orchestrator::notes::{EntityType, Note, NoteType};
 use project_orchestrator::obrain::{
-    methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO,
+    SCHEMA_PO,
 };
 use uuid::Uuid;
 
@@ -66,7 +67,7 @@ fn aretes_brutes(db: &obrain_engine::ObrainDB, type_: &str) -> Vec<Brute> {
     };
     let mut v = Vec::new();
     for etiquette in ["Note", "Decision"] {
-        for n in db.store().nodes_by_label(etiquette) {
+        for n in etiquettes::noeuds(db, etiquette) {
             for (dst, e) in db.store().edges_from(n, Direction::Outgoing) {
                 let Some(e) = db.get_edge(e) else { continue };
                 if &*e.edge_type == type_ {
@@ -415,7 +416,7 @@ async fn reinforce_revives_a_forgotten_edge_at_its_weight() {
     let oublies = base_brute(&base, |db| {
         let mut n = 0;
         for l in ["Note"] {
-            for x in db.store().nodes_by_label(l) {
+            for x in etiquettes::noeuds(db, l) {
                 for (_, e) in db.store().edges_from(x, Direction::Outgoing) {
                     if &*db.get_edge(e).unwrap().edge_type == "FORGOTTEN" {
                         n += 1;
@@ -2225,7 +2226,7 @@ async fn a_neighbour_that_is_not_a_note_is_left_out_as_the_cypher_does() {
     }
     base_brute(&base, move |db| {
         let na = futures_noeud(db, a);
-        let autre = db.create_node_with_props(&["Other"], vec![("id", Value::from("x"))]);
+        let autre = etiquettes::creer_avec(db, "Other", vec![("id", Value::from("x"))]);
         db.create_edge_with_props(na, autre, "SYNAPSE", [("weight", Value::from(0.5_f64))]);
         let mort = db.create_node_with_props(&["Note"], vec![("id", Value::from("y"))]);
         db.create_edge_with_props(na, mort, "SYNAPSE", [("weight", Value::from(0.5_f64))]);
@@ -2278,8 +2279,7 @@ fn id_brut_sync(
     etiquette: &str,
     id: Uuid,
 ) -> obrain_common::types::NodeId {
-    db.store()
-        .nodes_by_label(etiquette)
+    etiquettes::noeuds(db, etiquette)
         .into_iter()
         .find(|n| {
             db.get_node(*n).and_then(|x| {

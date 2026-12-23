@@ -110,7 +110,7 @@ use self::processus::IndexProcessus;
 use self::symboles::{Symbole, EN_COURS};
 use super::project::IndexProjets;
 use super::vecteur::VecteurStocke;
-use super::{trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CodeStore;
 use crate::parser::FunctionCall;
@@ -118,7 +118,7 @@ use crate::parser::FunctionCall;
 const ETIQUETTE_FICHIER: &str = "File";
 /// The labels this domain writes.
 #[cfg(any(test, feature = "mock-store"))]
-const LABELS: &[&str] = &[
+pub(super) const LABELS: &[&str] = &[
     ETIQUETTE_FICHIER,
     "Function",
     "Struct",
@@ -368,7 +368,7 @@ impl IndexCode {
         };
         let mut chemin_de: HashMap<NodeId, String> = HashMap::new();
         let mut chemin_en_quarantaine: HashMap<NodeId, String> = HashMap::new();
-        for noeud in db.store().nodes_by_label(ETIQUETTE_FICHIER) {
+        for noeud in etiquettes::noeuds(db, ETIQUETTE_FICHIER) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -438,7 +438,7 @@ impl IndexCode {
     fn reprendre(db: &ObrainDB, rapport: &mut RapportOuverture) {
         let store = db.store();
         let (mut en_cours, mut supprimes) = (Vec::new(), Vec::new());
-        for noeud in store.nodes_by_label(ETIQUETTE_FICHIER) {
+        for noeud in etiquettes::noeuds(db, ETIQUETTE_FICHIER) {
             let Some(n) = db.get_node(noeud) else {
                 continue;
             };
@@ -611,7 +611,7 @@ impl ObrainGraphStore {
                         Some(n) => *n,
                         None => {
                             w.etape()?;
-                            let n = w.db.create_node(&[ETIQUETTE_FICHIER]);
+                            let n = etiquettes::creer(w.db, ETIQUETTE_FICHIER);
                             w.etape()?;
                             w.poser(n, BROUILLON, Value::from(true));
                             crees.push(n);
@@ -714,7 +714,7 @@ impl ObrainGraphStore {
         let mut noms: HashMap<NodeId, String> = HashMap::new();
         let mut lignes = Vec::new();
         for etiquette in LABELS.iter().copied().chain(autour) {
-            for noeud in store.nodes_by_label(etiquette) {
+            for noeud in etiquettes::noeuds(db, etiquette) {
                 let lu = db.get_node(noeud);
                 let texte = |cle: &str| {
                     let valeur = lu.as_ref()?.get_property(cle)?;

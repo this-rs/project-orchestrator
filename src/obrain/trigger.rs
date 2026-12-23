@@ -74,7 +74,7 @@ use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::events::trigger::EventTrigger;
 use crate::lifecycle::{
     LifecycleActionType, LifecycleHook, LifecycleScope, UpdateLifecycleHookRequest,
@@ -326,7 +326,7 @@ pub(super) fn charger<T>(
 ) -> Vec<Fiche<T>> {
     let store = db.store();
     let mut fiches = Vec::new();
-    for noeud in store.nodes_by_label(label) {
+    for noeud in etiquettes::noeuds(db, label) {
         let Some(n) = db.get_node(noeud) else {
             rapport
                 .en_quarantaine
@@ -390,7 +390,7 @@ pub(super) fn creer_noeud(
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = w.db.create_node(&[label]);
+    let noeud = etiquettes::creer(w.db, label);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
@@ -1559,7 +1559,7 @@ mod tests {
             store.create_lifecycle_hook(&bon).await.unwrap();
             let db = &store.interne.db;
             // A hook whose scope Neo4j would read as `Task` in silence.
-            let n = db.create_node(&[CROCHET]);
+            let n = etiquettes::creer(db, CROCHET);
             for (k, v) in proprietes_crochet(&crochet("mauvais", LifecycleScope::Task, 2)).unwrap()
             {
                 // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
@@ -1568,7 +1568,7 @@ mod tests {
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, "scope", Value::from("Galaxy"));
             // An alert with an unknown severity.
-            let n = db.create_node(&[ALERTE]);
+            let n = etiquettes::creer(db, ALERTE);
             for (k, v) in proprietes_alerte(&alerte("x", "y")) {
                 // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
                 db.set_node_property(n, k, v);
@@ -1576,7 +1576,7 @@ mod tests {
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, "severity", Value::from("apocalyptic"));
             // A draft event trigger: deleted at open.
-            let n = db.create_node(&[DECLENCHEUR]);
+            let n = etiquettes::creer(db, DECLENCHEUR);
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, BROUILLON, Value::from(true));
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)

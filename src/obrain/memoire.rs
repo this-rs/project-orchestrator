@@ -143,7 +143,7 @@ use super::synapse::{
     Arete, Genre, OUBLIE, SYNAPSE,
 };
 use super::task::ecritures;
-use super::{decision, note, Ecriture, Etat, ObrainGraphStore};
+use super::{decision, etiquettes, note, Ecriture, Etat, ObrainGraphStore};
 use crate::neo4j::models::{AuditGapsReport, RelTypeCount};
 use crate::neurons::forgetting::{
     DecayPolicy, PassReport, FORGOTTEN_BY_DECAY, FORGOTTEN_ENDPOINT_INACTIVE,
@@ -1108,7 +1108,7 @@ fn cle_requise(db: &ObrainDB, noeud: NodeId, cle: &str, label: &str) -> Result<S
 /// The live nodes of a label of a project (raw `project_id`), drafts left out.
 fn noeuds_du_projet(db: &ObrainDB, label: &str, pid: &str) -> Result<Vec<NodeId>> {
     let mut v = Vec::new();
-    for noeud in db.store().nodes_by_label(label) {
+    for noeud in etiquettes::noeuds(db, label) {
         if propriete(db, noeud, BROUILLON)?.is_some() {
             continue;
         }

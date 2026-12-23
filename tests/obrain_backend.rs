@@ -105,8 +105,8 @@ mod with_the_feature {
     };
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
-        defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees, Creation,
-        Durabilite, Interruption, NonPorte, ObrainGraphStore, RapportOuverture,
+        defauts_conserves, etiquettes, methodes_portees, methodes_qui_servent, methodes_refusees,
+        Creation, Durabilite, Interruption, NonPorte, ObrainGraphStore, RapportOuverture,
         FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO, PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN,
         SCHEMA_PO,
     };
@@ -509,16 +509,21 @@ mod with_the_feature {
             msg.contains(MARQUEUR_PO) && msg.contains("pas une base PO"),
             "{msg}"
         );
-        // An empty marker file is still not a PO base: the content is checked.
-        std::fs::write(base.join(MARQUEUR_PO), b"").unwrap();
-        let msg = format!(
-            "{:#}",
-            try_open(&base, Creation::Interdite).await.err().unwrap()
-        );
-        assert!(
-            msg.contains(MARQUEUR_PO) && msg.contains("pas une base PO"),
-            "{msg}"
-        );
+        // An empty marker file is still not a PO base: the content is checked. Nor is a base that
+        // an earlier PO wrote in another shape.
+        for marker in ["", "schema = 1\n"] {
+            std::fs::write(base.join(MARQUEUR_PO), marker).unwrap();
+            let msg = format!(
+                "{:#}",
+                try_open(&base, Creation::Interdite).await.err().unwrap()
+            );
+            assert!(
+                msg.contains(MARQUEUR_PO) && msg.contains("pas une base PO"),
+                "{msg}"
+            );
+            let read = format!("lu : « {} »", marker.trim());
+            assert!(msg.contains(&read), "{msg}");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3693,8 +3698,7 @@ mod with_the_feature {
         let db = obrain_engine::ObrainDB::open(&base).unwrap();
         let noeud = |label, id: Uuid| {
             let id = id.to_string();
-            db.store()
-                .nodes_by_label(label)
+            etiquettes::noeuds(&db, label)
                 .into_iter()
                 .find(|&n| {
                     db.get_node(n).is_some_and(|node| {
@@ -6014,8 +6018,9 @@ mod with_the_feature {
                 ],
             );
             // A hook whose scope Neo4j reads as `Task` in silence.
-            db.create_node_with_props(
-                &["LifecycleHook"],
+            etiquettes::creer_avec(
+                db,
+                "LifecycleHook",
                 vec![
                     ("id", s(&hook.to_string())),
                     ("name", s("h")),
@@ -6159,7 +6164,7 @@ mod with_the_feature {
                     ("severity", s("apocalyptic")),
                 ],
             );
-            db.create_node_with_props(&["EventTrigger"], vec![("id", s(&et))]);
+            etiquettes::creer_avec(db, "EventTrigger", vec![("id", s(&et))]);
         })
         .await;
         let store = open(&base).await;
@@ -6321,8 +6326,9 @@ mod with_the_feature {
         let (hook, trigger) = (Uuid::new_v4(), Uuid::new_v4());
         write_foreign(&base, move |db| {
             let s = |x: &str| Value::from(x.to_string());
-            db.create_node_with_props(
-                &["LifecycleHook"],
+            etiquettes::creer_avec(
+                db,
+                "LifecycleHook",
                 vec![
                     ("id", s(&hook.to_string())),
                     ("name", s("old hook")),
@@ -6335,8 +6341,9 @@ mod with_the_feature {
                     ("created_at", s("2026-01-01T00:00:00Z")),
                 ],
             );
-            db.create_node_with_props(
-                &["EventTrigger"],
+            etiquettes::creer_avec(
+                db,
+                "EventTrigger",
                 vec![
                     ("id", s(&trigger.to_string())),
                     ("name", s("old trigger")),
@@ -6621,15 +6628,17 @@ mod with_the_feature {
         let (pid, kid, fid) = (p.id, knows.id, fg.id);
         write_foreign(&base, move |db| {
             // A persona with no `created_at`, a graph whose `created_at` does not parse.
-            db.create_node_with_props(
-                &["Persona"],
+            etiquettes::creer_avec(
+                db,
+                "Persona",
                 vec![
                     ("id", Value::from(bad_persona.to_string())),
                     ("name", Value::from("sans date")),
                 ],
             );
-            db.create_node_with_props(
-                &["FeatureGraph"],
+            etiquettes::creer_avec(
+                db,
+                "FeatureGraph",
                 vec![
                     ("id", Value::from(bad_graph.to_string())),
                     ("name", Value::from("mauvaise date")),
@@ -6693,8 +6702,9 @@ mod with_the_feature {
 
     /// A node of a foreign base, by label and properties (no `created_at`: unreadable).
     fn unreadable_persona(db: &obrain_engine::ObrainDB, id: Uuid) -> obrain_common::types::NodeId {
-        db.create_node_with_props(
-            &["Persona"],
+        etiquettes::creer_avec(
+            db,
+            "Persona",
             vec![
                 ("id", Value::from(id.to_string())),
                 ("name", Value::from("illisible")),
@@ -6897,17 +6907,17 @@ mod with_the_feature {
             };
             let mut sans_statut = base_props(ids[0]);
             sans_statut.push(("energy", Value::from(0.5)));
-            db.create_node_with_props(&["Persona"], sans_statut);
+            etiquettes::creer_avec(db, "Persona", sans_statut);
             let mut sans_energie = base_props(ids[1]);
             sans_energie.push(("status", Value::from("active")));
-            db.create_node_with_props(&["Persona"], sans_energie);
+            etiquettes::creer_avec(db, "Persona", sans_energie);
             let mut projet_illisible = base_props(ids[2]);
             projet_illisible.extend([
                 ("status", Value::from("active")),
                 ("energy", Value::from(0.5)),
                 ("project_id", Value::from("pas-un-uuid")),
             ]);
-            db.create_node_with_props(&["Persona"], projet_illisible);
+            etiquettes::creer_avec(db, "Persona", projet_illisible);
         })
         .await;
         let store = open(&base).await;
@@ -7204,7 +7214,11 @@ mod with_the_feature {
                 vec![("id", Value::from(Uuid::new_v4().to_string()))],
             );
             db.create_edge(d, s, "MEMBER_OF_SKILL");
-            db.create_node_with_props(&["SharingEvent"], vec![("id", Value::from("ev-sans-date"))]);
+            etiquettes::creer_avec(
+                db,
+                "SharingEvent",
+                vec![("id", Value::from("ev-sans-date"))],
+            );
         })
         .await;
 
@@ -7540,8 +7554,9 @@ mod with_the_feature {
             );
             // C3: a placeholder and the real tombstone, same hash.
             for (emetteur, signature) in [("did:local:unknown", "00"), ("did:key:zreel", "abcd")] {
-                db.create_node_with_props(
-                    &["Tombstone"],
+                etiquettes::creer_avec(
+                    db,
+                    "Tombstone",
                     vec![
                         ("content_hash", Value::from("h-double")),
                         ("issuer_did", Value::from(emetteur)),

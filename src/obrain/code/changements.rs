@@ -60,7 +60,7 @@ use crate::obrain::commit::commit_du_moteur;
 use crate::obrain::project::{poser_horodatage, CO_CHANGEMENTS_CALCULES};
 use crate::obrain::task::ecritures;
 use crate::obrain::vues::{aretes_de_type, voisins};
-use crate::obrain::{Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 
 pub(in crate::obrain) const CO_CHANGE: &str = "CO_CHANGED";
 pub(super) const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
@@ -778,7 +778,7 @@ fn transitifs(
 
 /// Before the projects are read: finishes the computations that a stop cut.
 pub(in crate::obrain) fn achever(db: &ObrainDB, rapport: &mut RapportOuverture) {
-    for projet in db.store().nodes_by_label("Project") {
+    for projet in etiquettes::noeuds(db, "Project") {
         let Some(lu) = db.get_node(projet) else {
             continue;
         };

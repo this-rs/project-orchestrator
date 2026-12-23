@@ -25,6 +25,7 @@ use obrain_common::types::NodeId;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+pub(super) use super::etiquettes::de as etiquette;
 use super::vues::{noeud_de_cet_id, texte};
 use super::{Etat, NonPorte};
 use crate::notes::EntityType;
@@ -194,10 +195,6 @@ pub(super) fn identifiant_lu(db: &ObrainDB, noeud: NodeId, genre: &EntityType) -
 pub(super) fn nom_du_noeud(db: &ObrainDB, noeud: NodeId) -> Option<String> {
     let cles = ["name", "path", "id", "hash", "run_id"];
     cles.into_iter().find_map(|cle| texte(db, noeud, cle))
-}
-
-pub(super) fn etiquette(db: &ObrainDB, noeud: NodeId) -> Option<String> {
-    db.get_node_labels(noeud)?.into_iter().next()
 }
 
 /// Refuses what is not an identifier this backend can serve: a domain that is not ported, and

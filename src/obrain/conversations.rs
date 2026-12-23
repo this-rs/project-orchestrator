@@ -48,7 +48,7 @@ use uuid::Uuid;
 use super::chat::AreteDeSession;
 use super::plan::Entree as EntreePlan;
 use super::task::{self, EntreeTache};
-use super::{trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 
 pub(super) const ASSOCIE: &str = "ASSOCIATED_WITH";
@@ -229,7 +229,7 @@ fn complet(raisons: Option<&Vec<String>>, quoi: impl fmt::Display) -> Result<()>
 
 /// At open, before the sessions are read: finishes the link that each of them says is under way.
 pub(super) fn achever_les_liens(db: &ObrainDB, rapport: &mut RapportOuverture) {
-    for session in db.store().nodes_by_label("ChatSession") {
+    for session in etiquettes::noeuds(db, "ChatSession") {
         trace::achever(db, session, rapport);
     }
 }

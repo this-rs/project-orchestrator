@@ -20,7 +20,7 @@ use obrain_engine::ObrainDB;
 
 use super::entites::{etiquette, noeud_de};
 use super::vues::texte;
-use super::{lire_l_etat, trajectoire, Etat, ObrainGraphStore};
+use super::{etiquettes, lire_l_etat, trajectoire, Etat, ObrainGraphStore};
 use crate::graph::schema::{
     causal_depth, CausalStep, CausalWalk, PathNode, RelationShape, SchemaCatalog, TypedPath,
     CAUSAL_ANCHORS, CAUSAL_STEPS, CAUSAL_TYPES,
@@ -227,11 +227,8 @@ impl ObrainGraphStore {
                 None => store.all_edge_types().into_iter().collect(),
             };
             let (mut labels, mut formes) = (BTreeSet::new(), BTreeSet::new());
-            for label in store.all_labels() {
-                let noeuds = store.nodes_by_label(&label);
-                if noeuds.is_empty() {
-                    continue;
-                }
+            for label in etiquettes::comptes(db).into_keys() {
+                let noeuds = etiquettes::noeuds(db, &label);
                 let pas = noeuds.len().div_ceil(ECHANTILLON);
                 for noeud in noeuds.into_iter().step_by(pas) {
                     let aretes = store.edges_from(noeud, Direction::Outgoing).into_iter();

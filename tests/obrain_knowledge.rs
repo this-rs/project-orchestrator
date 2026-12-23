@@ -21,7 +21,7 @@ use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, Note, PropagatedNote};
 use project_orchestrator::obrain::{
-    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use uuid::Uuid;
 
@@ -70,7 +70,7 @@ fn node_of(db: &ObrainDB, label: &str, key: &str, id: &str) -> NodeId {
         let value = db.get_node(*n).and_then(|n| n.get_property(key).cloned());
         value.is_some_and(|v| v.as_str() == Some(id))
     };
-    let mut nodes = db.store().nodes_by_label(label).into_iter();
+    let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
 }
 

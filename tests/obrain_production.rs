@@ -21,7 +21,7 @@ use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::neo4j::{AgentExecutionNode, AgentExecutionStatus};
 use project_orchestrator::notes::{Note, NoteType};
 use project_orchestrator::obrain::{
-    Creation, Interruption, ObrainGraphStore, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, ObrainGraphStore, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolRun, ProtocolState, RuntimeState};
 use project_orchestrator::runner::{PlanContent, RunnerState, TriggerSource};
@@ -63,7 +63,7 @@ fn node_of(db: &ObrainDB, label: &str, key: &str, value: &str) -> NodeId {
             .and_then(|v| v.as_str().map(str::to_string))
             == Some(value.to_string())
     };
-    let mut nodes = db.store().nodes_by_label(label).into_iter();
+    let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
 }
 

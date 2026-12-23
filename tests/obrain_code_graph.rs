@@ -22,7 +22,7 @@ use obrain_engine::ObrainDB;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    Creation, Durabilite, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Durabilite, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::orchestrator::Orchestrator;
 use project_orchestrator::{AppState, Config};
@@ -63,7 +63,7 @@ fn node_of(db: &ObrainDB, label: &str, id: &str) -> NodeId {
         let value = db.get_node(*n).and_then(|n| n.get_property("id").cloned());
         value.is_some_and(|v| v.as_str() == Some(id))
     };
-    let mut nodes = db.store().nodes_by_label(label).into_iter();
+    let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
 }
 
@@ -699,7 +699,7 @@ async fn an_answer_is_in_order_and_an_edge_that_is_there_twice_counts_once() {
     on_the_engine(&path, |db| {
         let store = db.store();
         for label in ["File", "Function", "Import", "Impl", "Struct"] {
-            for node in store.nodes_by_label(label) {
+            for node in etiquettes::noeuds(db, label) {
                 for (to, edge) in store.edges_from(node, Direction::Outgoing) {
                     let kind = store.edge_type(edge).unwrap().to_string();
                     let twin = db.create_edge(node, to, &kind);

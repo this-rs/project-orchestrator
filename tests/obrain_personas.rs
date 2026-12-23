@@ -17,7 +17,7 @@ use obrain_common::types::Value;
 use obrain_core::graph::Direction;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
-use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
+use project_orchestrator::obrain::{etiquettes, Interruption, ObrainGraphStore};
 use uuid::Uuid;
 
 async fn created(s: &ObrainGraphStore, project: Uuid, name: &str) -> PersonaNode {
@@ -396,7 +396,7 @@ async fn what_could_not_be_read_is_named() {
         db.remove_node_property(node_of(db, "Decision", "id", &d), "rationale");
         // Another node of the same identifier, that knows another file.
         let first = db.get_node(node_of(db, "Persona", "id", &twin)).unwrap();
-        let second = db.create_node(&["Persona"]);
+        let second = etiquettes::creer(db, "Persona");
         for (key, value) in first.properties.iter() {
             db.set_node_property(second, key.as_str(), value.clone());
         }

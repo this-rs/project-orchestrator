@@ -34,7 +34,7 @@ use super::symboles::{Genre, Regard};
 use crate::neo4j::models::ProcessNode;
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use crate::obrain::vues::{aretes_de_type, degre, texte, voisins};
-use crate::obrain::{trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 
 pub(super) const PROCESSUS: &str = "Process";
 const ETAPE: &str = "STEP_IN_PROCESS";
@@ -77,7 +77,7 @@ impl IndexProcessus {
 
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Self {
         let mut index = Self::default();
-        for noeud in db.store().nodes_by_label(PROCESSUS) {
+        for noeud in etiquettes::noeuds(db, PROCESSUS) {
             let Some(id) = texte(db, noeud, ID) else {
                 supprimer_a_l_ouverture(db, noeud);
                 rapport.brouillons_supprimes += 1;
@@ -163,7 +163,7 @@ impl ObrainGraphStore {
                                 w.db.remove_node_property(*noeud, ID);
                                 *noeud
                             }
-                            None => w.db.create_node(&[PROCESSUS]),
+                            None => etiquettes::creer(w.db, PROCESSUS),
                         };
                         let siennes = proprietes(p).into_iter();
                         for (cle, valeur) in siennes.chain([(ID, Value::from(p.id.clone()))]) {
