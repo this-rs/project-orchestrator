@@ -1,0 +1,215 @@
+//! What the files of the engine refuse, on obrain (`src/obrain/refus_muets.rs`): the engine says it in its
+//! log alone, and keeps the value in memory. No write that misses a value is acknowledged, whoever makes it,
+//! and the next opening finds it whole or not at all.
+#![cfg(feature = "obrain-backend")]
+mod common;
+
+use chrono::{DateTime, TimeZone, Utc};
+use common::on_obrain::{again, nothing_unread, open, refused};
+use project_orchestrator::neo4j::models::*;
+use project_orchestrator::neo4j::traits::*;
+use project_orchestrator::notes::{Note, NoteType};
+use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
+use serde::Serialize;
+use serde_json::{from_value, json, to_value, Value};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Project,
+    Rename,
+    Plan,
+    Task,
+    Step,
+    Note,
+    Commit,
+    Release,
+    Workspace,
+    User,
+}
+
+const ACTS: [Act; 10] = [
+    Act::Project,
+    Act::Rename,
+    Act::Plan,
+    Act::Task,
+    Act::Step,
+    Act::Note,
+    Act::Commit,
+    Act::Release,
+    Act::Workspace,
+    Act::User,
+];
+
+struct World {
+    /// There before each act.
+    home: ProjectNode,
+    parent: PlanNode,
+    whole: TaskNode,
+    project: ProjectNode,
+    plan: PlanNode,
+    task: TaskNode,
+    step: StepNode,
+    note: Note,
+    commit: CommitNode,
+    release: ReleaseNode,
+    workspace: WorkspaceNode,
+    user: UserNode,
+}
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
+}
+
+fn a_project(name: &str) -> ProjectNode {
+    let project = json!({"id": Uuid::new_v4(), "name": name, "slug": name, "root_path": "",
+        "description": "what it is", "created_at": at(0)});
+    from_value(project).unwrap()
+}
+
+fn a_plan(project: Uuid, title: &str) -> PlanNode {
+    let plan = json!({"id": Uuid::new_v4(), "title": title, "description": "what it does", "priority": 3,
+        "status": "draft", "created_at": at(1), "created_by": "someone", "project_id": project});
+    from_value(plan).unwrap()
+}
+
+fn a_task(title: &str) -> TaskNode {
+    let mut task = TaskNode::new("what is to be done".to_string());
+    (task.title, task.tags) = (Some(title.to_string()), vec!["one".into(), "two".into()]);
+    task
+}
+
+impl World {
+    fn new() -> Self {
+        let home = a_project("home");
+        let id = home.id;
+        let release = json!({"id": Uuid::new_v4(), "version": "1.0", "title": "the first", "status": "planned",
+            "created_at": at(2), "project_id": id});
+        let workspace = json!({"id": Uuid::new_v4(), "name": "Shared", "slug": "shared", "created_at": at(3),
+            "metadata": {"of": "two"}});
+        let user = json!({"id": Uuid::new_v4(), "email": "a@example.com", "name": "A", "auth_provider": "oidc",
+            "external_id": "a", "created_at": at(4), "last_login_at": at(4)});
+        Self {
+            parent: a_plan(id, "parent"),
+            whole: a_task("whole"),
+            project: a_project("other"),
+            plan: a_plan(id, "plan"),
+            task: a_task("task"),
+            step: StepNode::new(1, "the first".to_string(), Some("it works".to_string())),
+            note: Note::new(
+                Some(id),
+                NoteType::Tip,
+                "what it says".to_string(),
+                "someone".to_string(),
+            ),
+            commit: CommitNode {
+                hash: "abc".to_string(),
+                message: "what changed".to_string(),
+                author: "someone".to_string(),
+                timestamp: at(5),
+            },
+            release: from_value(release).unwrap(),
+            workspace: from_value(workspace).unwrap(),
+            user: from_value(user).unwrap(),
+            home,
+        }
+    }
+
+    async fn write(&self, s: &ObrainGraphStore) {
+        s.create_project(&self.home).await.unwrap();
+        s.create_plan(&self.parent).await.unwrap();
+        s.create_task(self.parent.id, &self.whole).await.unwrap();
+    }
+}
+
+impl Act {
+    async fn run(self, s: &ObrainGraphStore, w: &World) -> anyhow::Result<()> {
+        match self {
+            Self::Project => s.create_project(&w.project).await,
+            Self::Rename => {
+                let (name, said) = (
+                    Some("renamed".to_string()),
+                    Some(Some("otherwise".to_string())),
+                );
+                s.update_project(w.home.id, name, said, None, None).await
+            }
+            Self::Plan => s.create_plan(&w.plan).await,
+            Self::Task => s.create_task(w.parent.id, &w.task).await,
+            Self::Step => s.create_step(w.whole.id, &w.step).await,
+            Self::Note => s.create_note(&w.note).await,
+            Self::Commit => s.create_commit(&w.commit).await,
+            Self::Release => s.create_release(&w.release).await,
+            Self::Workspace => s.create_workspace(&w.workspace).await,
+            Self::User => s.upsert_user(&w.user).await.map(|_| ()),
+        }
+    }
+
+    /// What it writes, as it is read; `null` when it is not there.
+    async fn seen(self, s: &ObrainGraphStore, w: &World) -> Value {
+        fn told<T: Serialize>(read: anyhow::Result<T>) -> Value {
+            to_value(read.unwrap()).unwrap()
+        }
+        match self {
+            Self::Project => told(s.get_project(w.project.id).await),
+            Self::Rename => told(s.get_project(w.home.id).await),
+            Self::Plan => told(s.get_plan(w.plan.id).await),
+            Self::Task => told(s.get_task(w.task.id).await),
+            Self::Step => told(
+                s.get_task_steps(w.whole.id)
+                    .await
+                    .map(|steps| steps.first().cloned()),
+            ),
+            Self::Note => told(s.get_note(w.note.id).await),
+            Self::Commit => told(s.get_commit(&w.commit.hash).await),
+            Self::Release => told(s.get_release(w.release.id).await),
+            Self::Workspace => told(s.get_workspace(w.workspace.id).await),
+            Self::User => told(s.get_user_by_id(w.user.id).await),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_the_engine_refuses_is_never_acknowledged() {
+    let world = World::new();
+    for act in ACTS {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir.path().join("whole")).await;
+        world.write(&store).await;
+        let before = act.seen(&store, &world).await;
+        act.run(&store, &world).await.unwrap();
+        let whole = act.seen(&store, &world).await;
+        assert_ne!(before, whole, "{act:?}");
+
+        for n in 1.. {
+            let path = dir.path().join(n.to_string());
+            let store = open(&path).await;
+            world.write(&store).await;
+            store.interrompre_au_prochain(Interruption::ValeurRefusee(n));
+            let answer = act.run(&store, &world).await;
+            let all_taken = answer.is_ok();
+            if !all_taken {
+                refused(answer, "ses fichiers l'ont refusé");
+                refused(store.get_project(world.home.id).await, "indéterminé");
+            }
+
+            let store = again(&store, &path).await;
+            nothing_unread(&store);
+            let left = act.seen(&store, &world).await;
+            if all_taken {
+                assert_eq!(left, whole, "{act:?}, whose value {n} was refused");
+                assert!(n > 2, "{act:?}");
+                break;
+            }
+            // A name and a description are two writes of the same act.
+            let partly = matches!(act, Act::Rename);
+            assert!(
+                left == before || left == whole || partly,
+                "{act:?} {n}: {left}"
+            );
+            if left != whole {
+                act.run(&store, &world).await.unwrap();
+                assert_eq!(act.seen(&store, &world).await, whole, "{act:?} {n}");
+            }
+        }
+    }
+}

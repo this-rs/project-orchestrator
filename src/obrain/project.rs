@@ -523,6 +523,7 @@ impl ProjectStore for ObrainGraphStore {
                 }
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::AvantLeRetraitDuMarqueur)?;
+                w.etape()?;
                 // The commit point.
                 w.db.remove_node_property(noeud, BROUILLON);
                 #[cfg(any(test, feature = "mock-store"))]

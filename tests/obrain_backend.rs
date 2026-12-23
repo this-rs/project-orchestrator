@@ -1680,6 +1680,35 @@ mod with_the_feature {
         );
     }
 
+    /// The kills above land there once in a few hundred rounds: between the moment when the engine takes
+    /// the number of a new page of texts and the one when it writes it. It then refused every text of the
+    /// next processes, and said so in its log alone (`src/obrain/refus_muets.rs`).
+    #[tokio::test]
+    async fn a_stop_before_a_new_page_of_texts_loses_nothing_that_comes_after() {
+        use obrain_substrate::borne_allocation::BorneAllocation;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = open(&base).await;
+        let before = a_project("before the stop");
+        store.create_project(&before).await.unwrap();
+        store.close().await.unwrap();
+        let pages = BorneAllocation::ouvrir(&base).unwrap();
+        let texts = base.join("substrate.props.heap.v2");
+        let texts = std::fs::File::options().write(true).open(texts).unwrap();
+        texts.set_len(pages.reserver_pages_tas(1) * 4096).unwrap();
+
+        let store = open(&base).await;
+        let after = a_project("after the stop");
+        store.create_project(&after).await.unwrap();
+        store.close().await.unwrap();
+        let store = open(&base).await;
+        assert_eq!(store.rapport_d_ouverture(), &RapportOuverture::default());
+        for project in [before, after] {
+            let kept = store.get_project(project.id).await.unwrap();
+            assert_eq!(kept.map(|p| p.name), Some(project.name));
+        }
+    }
+
     /// A cut tail can look like a complete record except for the final newline.
     /// Once it is counted, a second read cannot count it again.
     #[test]

@@ -6667,6 +6667,7 @@ dependencies = [
  "obrain-common",
  "obrain-core",
  "obrain-engine",
+ "obrain-substrate",
  "office_oxide",
  "openssl-sys",
  "pasetors",

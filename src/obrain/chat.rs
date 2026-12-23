@@ -4648,15 +4648,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
         let store = ouvrir(&base);
-        let s = session(Uuid::new_v4());
+        let mut s = session(Uuid::new_v4());
+        s.updated_at -= chrono::Duration::hours(1);
+        let avant = s.updated_at;
         store.create_chat_session(&s).await.unwrap();
-        let avant = store
-            .get_chat_session(s.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .updated_at;
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         store
             .set_chat_session_fingerprint(s.id, "fp")
             .await
