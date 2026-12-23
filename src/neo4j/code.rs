@@ -613,9 +613,11 @@ impl Neo4jClient {
     ) -> Result<Vec<(String, String, String)>> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)-[:CONTAINS]->(child)
-                  -[r:EXTENDS|IMPLEMENTS]->(parent)<-[:CONTAINS]-(f2:File)<-[:CONTAINS]-(p)
+            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(:File)-[:CONTAINS]->(child)
+                  -[r:EXTENDS|IMPLEMENTS]->(parent)
             WHERE (child:Struct OR child:Trait) AND (parent:Struct OR parent:Trait)
+            // Apart: one `MATCH` follows no edge twice, and would lose the parents of the same file.
+            MATCH (p)-[:CONTAINS]->(:File)-[:CONTAINS]->(parent)
             RETURN child.id AS source_id, parent.id AS target_id, type(r) AS rel_type
             "#,
         )
@@ -2979,18 +2981,18 @@ impl Neo4jClient {
             MATCH (p:Process {id: $process_id})
             OPTIONAL MATCH (p)-[s:STEP_IN_PROCESS]->(f:Function)
             WITH p, f, s
-            ORDER BY s.order ASC, f.id ASC
+            ORDER BY s.step ASC, f.id ASC
             RETURN p.id AS id,
                    p.label AS label,
                    p.process_type AS process_type,
                    p.entry_point_id AS entry_point,
                    p.terminal_id AS terminal,
-                   collect({
+                   collect(CASE WHEN f IS NOT NULL THEN {
                        function_id: f.id,
                        name: f.name,
                        file_path: f.file_path,
-                       order: s.order
-                   }) AS steps
+                       order: s.step
+                   } END) AS steps
             "#,
         )
         .param("process_id", process_id);
@@ -4325,7 +4327,8 @@ impl Neo4jClient {
             WITH f, p, count(DISTINCT n) AS note_count
             OPTIONAL MATCH (d:Decision)-[:AFFECTS]->(f)
             WHERE d.status IN ['proposed', 'accepted']
-            WITH f, p, note_count + count(DISTINCT d) AS target_count
+            WITH f, p, note_count, count(DISTINCT d) AS decision_count
+            WITH f, p, note_count + decision_count AS target_count
 
             // Find max knowledge count across all files in the project
             OPTIONAL MATCH (p)-[:CONTAINS]->(af:File)
@@ -4334,7 +4337,8 @@ impl Neo4jClient {
             WITH f, target_count, af, count(DISTINCT an) AS af_note_count
             OPTIONAL MATCH (ad:Decision)-[:AFFECTS]->(af)
             WHERE ad.status IN ['proposed', 'accepted']
-            WITH target_count, af_note_count + count(DISTINCT ad) AS af_total
+            WITH target_count, af, af_note_count, count(DISTINCT ad) AS af_decision_count
+            WITH target_count, af_note_count + af_decision_count AS af_total
             WITH target_count, max(af_total) AS max_count
 
             RETURN target_count,
@@ -4545,59 +4549,42 @@ impl Neo4jClient {
         Ok((nodes, edges))
     }
 
-    /// Compute average multi-signal impact score for top-10 files by PageRank.
-    /// Single Cypher query that approximates the 5-signal fusion:
-    ///   structural (normalized degree), co_change (churn_score), knowledge (knowledge_density),
-    ///   pagerank (cc_pagerank normalized), bridge (cc_betweenness normalized).
-    /// Default weights: structural=0.35, co_change=0.25, knowledge=0.15, pagerank=0.10, bridge=0.15
+    /// The mean score of the most central files of a project: see [`multi_signal`].
+    ///
+    /// [`multi_signal`]: crate::graph::scores::multi_signal
     pub async fn get_avg_multi_signal_score(&self, project_id: impl Into<String>) -> Result<f64> {
-        let project_id = project_id.into();
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
             WHERE f.cc_pagerank IS NOT NULL
-            WITH collect(f) AS all_files,
-                 max(f.cc_pagerank) AS max_pr,
-                 max(f.cc_betweenness) AS max_bt
-            // No GDS data → return 0
-            WITH all_files, max_pr, max_bt
-            WHERE size(all_files) > 0
-            UNWIND all_files AS f
-            WITH f, max_pr, max_bt
-            ORDER BY f.cc_pagerank DESC, f.path DESC LIMIT 10
-
-            // Count structural connections (IMPORTS in/out)
-            OPTIONAL MATCH (f)-[:IMPORTS]->(imp_out:File)
-            WITH f, max_pr, max_bt, count(DISTINCT imp_out) AS out_deg
-            OPTIONAL MATCH (imp_in:File)-[:IMPORTS]->(f)
-            WITH f, max_pr, max_bt, out_deg + count(DISTINCT imp_in) AS total_degree
-
-            // Normalize each signal to 0-1
-            WITH f, max_pr, max_bt,
-                 CASE WHEN total_degree >= 20 THEN 1.0
-                      ELSE toFloat(total_degree) / 20.0 END AS structural,
-                 coalesce(f.churn_score, 0.0) AS co_change,
-                 coalesce(f.knowledge_density, 0.0) AS knowledge,
-                 CASE WHEN max_pr > 0 THEN toFloat(f.cc_pagerank) / max_pr ELSE 0.0 END AS pagerank,
-                 CASE WHEN max_bt > 0 THEN toFloat(f.cc_betweenness) / max_bt ELSE 0.0 END AS bridge
-
-            // Weighted fusion (default profile weights)
-            WITH (0.35 * structural + 0.25 * co_change + 0.15 * knowledge
-                  + 0.10 * pagerank + 0.15 * bridge) AS combined
-
-            RETURN avg(combined) AS avg_score
+            OPTIONAL MATCH (f)-[:IMPORTS]->(imported:File)
+            WITH f, count(DISTINCT imported) AS imported
+            OPTIONAL MATCH (importing:File)-[:IMPORTS]->(f)
+            WITH f, imported, count(DISTINCT importing) AS importing
+            RETURN f.path AS path, imported + importing AS neighbours,
+                   toFloat(f.cc_pagerank) AS pagerank,
+                   toFloat(coalesce(f.cc_betweenness, 0.0)) AS betweenness,
+                   toFloat(coalesce(f.churn_score, 0.0)) AS churn,
+                   toFloat(coalesce(f.knowledge_density, 0.0)) AS knowledge
             "#,
         )
-        .param("project_id", project_id);
+        .param("project_id", project_id.into());
 
         let mut result = self.graph.execute(q).await?;
-
-        if let Some(row) = result.next().await? {
-            let score: f64 = row.get("avg_score").unwrap_or(0.0);
-            Ok(score)
-        } else {
-            Ok(0.0)
+        let (mut files, mut neighbours) = (Vec::new(), std::collections::HashMap::new());
+        while let Some(row) = result.next().await? {
+            let path: String = row.get("path")?;
+            neighbours.insert(path.clone(), row.get::<i64>("neighbours")? as usize);
+            files.push(crate::graph::scores::Signals {
+                path,
+                pagerank: row.get("pagerank")?,
+                betweenness: row.get("betweenness")?,
+                churn: row.get("churn")?,
+                knowledge: row.get("knowledge")?,
+            });
         }
+        let of = |path: &str| neighbours.get(path).copied().unwrap_or(0);
+        Ok(crate::graph::scores::multi_signal(files, of))
     }
 }
 

@@ -5,40 +5,10 @@ use crate::neo4j::traits::*;
 use super::client::Neo4jClient;
 use super::models::*;
 use super::unsigned::unsigned;
+use crate::graph::{health, scores};
 use anyhow::Result;
 use neo4rs::query;
 use uuid::Uuid;
-
-/// Map a scaffolding level (0-4) to its label and recommended steps description.
-pub fn level_info(level: u8) -> (u8, String, String) {
-    match level {
-        0 => (
-            0,
-            "L0 — Reflexe".to_string(),
-            "5+ steps détaillés avec snippets".to_string(),
-        ),
-        1 => (
-            1,
-            "L1 — Associatif".to_string(),
-            "3-4 steps guidés".to_string(),
-        ),
-        2 => (
-            2,
-            "L2 — Contextuel".to_string(),
-            "3-4 steps standard".to_string(),
-        ),
-        3 => (
-            3,
-            "L3 — Stratégique".to_string(),
-            "2 steps, autonomie élevée".to_string(),
-        ),
-        _ => (
-            4,
-            "L4 — Méta-cognitif".to_string(),
-            "1 step abstrait, libre décomposition".to_string(),
-        ),
-    }
-}
 
 /// Learning health metrics for a project's persona system.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -60,51 +30,41 @@ pub struct LearningHealthReport {
 }
 
 impl Neo4jClient {
-    /// Get distinct communities for a project (from graph analytics Louvain clustering).
-    /// Returns communities sorted by file_count descending.
+    /// The communities that the analysis of the code found in a project, the largest first, then the
+    /// greatest; each with its three most central files.
     pub async fn get_project_communities(&self, project_id: Uuid) -> Result<Vec<CommunityRow>> {
         let q = query(
             r#"
             MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
             WHERE f.community_id IS NOT NULL
-            WITH f.community_id AS cid, f.community_label AS label,
-                 count(f) AS file_count,
-                 collect(f.path) AS all_paths,
-                 size([x IN collect(DISTINCT f.cc_wl_hash) WHERE x IS NOT NULL AND x <> 0]) AS unique_fps
+            WITH f
+            ORDER BY coalesce(f.pagerank, 0.0) DESC, f.path
+            WITH f.community_id AS cid, collect(f) AS files,
+                 count(DISTINCT CASE WHEN f.cc_wl_hash <> 0 THEN f.cc_wl_hash END) AS unique_fps
+            RETURN cid, [f IN files WHERE f.community_label IS NOT NULL | f.community_label][0] AS label,
+                   size(files) AS file_count, [f IN files[..3] | f.path] AS key_files, unique_fps
             ORDER BY file_count DESC, cid DESC
-            RETURN cid, label, file_count,
-                   [p IN all_paths | p][..3] AS key_files,
-                   unique_fps
             "#,
         )
         .param("pid", project_id.to_string());
 
-        let mut result = self.graph.execute(q).await?;
-        let mut communities = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let community_id = row.get::<i64>("cid").unwrap_or(0);
-            let community_label = row
-                .get::<String>("label")
-                .unwrap_or_else(|_| format!("Community {}", community_id));
-            let file_count = row.get::<i64>("file_count").unwrap_or(0) as usize;
-            let key_files: Vec<String> = row.get::<Vec<String>>("key_files").unwrap_or_default();
-
-            let unique_fingerprints = row.get::<i64>("unique_fps").unwrap_or(0) as usize;
-
-            communities.push(CommunityRow {
+        let rows = self.execute_with_params(q).await?;
+        let community = |row: &neo4rs::Row| {
+            let community_id: i64 = row.get("cid")?;
+            let label = row.get::<String>("label");
+            Ok(CommunityRow {
                 community_id,
-                community_label,
-                file_count,
-                key_files,
-                unique_fingerprints,
-            });
-        }
-
-        Ok(communities)
+                community_label: label.unwrap_or_else(|_| format!("Community {community_id}")),
+                file_count: row.get::<i64>("file_count")? as usize,
+                key_files: row.get("key_files")?,
+                unique_fingerprints: row.get::<i64>("unique_fps")? as usize,
+            })
+        };
+        rows.iter().map(community).collect()
     }
 
-    /// Get GDS analytics properties for a node (File by path, or Function by name).
+    /// Get GDS analytics properties for a node: a File by its path, a Function by its name (of
+    /// several, the most central).
     pub async fn get_node_analytics(
         &self,
         identifier: &str,
@@ -115,6 +75,7 @@ impl Neo4jClient {
             MATCH (n:Function {name: $id})
             RETURN n.pagerank AS pagerank, n.betweenness AS betweenness,
                    n.community_id AS community_id, n.community_label AS community_label
+            ORDER BY coalesce(n.pagerank, -1.0) DESC, n.id
             LIMIT 1
             "#
         } else {
@@ -235,12 +196,10 @@ impl Neo4jClient {
             r#"
             MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
             WHERE f.clustering_coefficient IS NOT NULL
-            WITH avg(f.clustering_coefficient) AS avg_cc,
-                 max(f.clustering_coefficient) AS max_cc,
-                 collect({path: f.path, cc: f.clustering_coefficient}) AS files
-            WITH avg_cc, max_cc, files,
-                 [x IN files WHERE x.cc = max_cc | x.path][0] AS most_coupled
-            RETURN avg_cc, max_cc, most_coupled
+            WITH f
+            ORDER BY f.clustering_coefficient DESC, f.path
+            WITH avg(f.clustering_coefficient) AS avg_cc, collect(f)[0] AS most
+            RETURN avg_cc, most.clustering_coefficient AS max_cc, most.path AS most_coupled
             "#,
         )
         .param("pid", project_id.to_string());
@@ -258,13 +217,13 @@ impl Neo4jClient {
         });
 
         // WorldModel prediction accuracy (biomimicry T7)
-        let prediction_accuracy = self.compute_prediction_accuracy(project_id, 10).await.ok();
+        let accuracy = self.compute_prediction_accuracy(project_id, 10).await?;
 
         Ok(CodeHealthReport {
             god_functions,
             orphan_files,
             coupling_metrics,
-            prediction_accuracy,
+            prediction_accuracy: Some(accuracy),
         })
     }
 
@@ -314,7 +273,7 @@ impl Neo4jClient {
             WITH sessions[i] AS current_session, sessions[i+1] AS prev_session
             MATCH (prev_session)-[:DISCUSSED]->(prev_file:File)
             WITH current_session, collect(DISTINCT prev_file.path) AS prev_files, prev_session
-            OPTIONAL MATCH (pf:File)-[:CO_CHANGED]->(predicted:File)
+            OPTIONAL MATCH (pf:File)-[:CO_CHANGED]-(predicted:File)
             WHERE pf.path IN prev_files AND predicted.path <> pf.path
             WITH current_session, collect(DISTINCT predicted.path) AS predicted_paths
             MATCH (current_session)-[:DISCUSSED]->(actual_file:File)
@@ -356,222 +315,82 @@ impl Neo4jClient {
         }
     }
 
-    /// Capture a lightweight maintenance snapshot (biomimicry T11).
-    /// 5 queries: health_score proxy, active_synapses, mean_energy, skill_count, note_count.
+    /// What a maintenance changes of a project, to compare before and after (biomimicry T11): how healthy
+    /// its code is ([`health::code_health`]), its synapses, its active notes and their mean energy, its
+    /// living skills.
     pub async fn compute_maintenance_snapshot(
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::models::MaintenanceSnapshot> {
-        use chrono::Utc;
-
-        // Q1: health_score proxy — count god functions + orphan files (lower = healthier)
-        let q1 = query(
+        let q = query(
             r#"
-            MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)-[:DEFINES]->(fn:Function)
-            WHERE fn.line_count > 100
-            WITH count(fn) AS god_fns
-            OPTIONAL MATCH (p2:Project {id: $pid})-[:CONTAINS]->(orphan:File)
-            WHERE NOT EXISTS { (orphan)-[:IMPORTS]->() }
-              AND NOT EXISTS { ()-[:IMPORTS]->(orphan) }
-            WITH god_fns, count(orphan) AS orphans
-            RETURN god_fns, orphans,
-                   CASE WHEN god_fns + orphans = 0 THEN 1.0
-                        ELSE 1.0 / (1.0 + god_fns * 0.1 + orphans * 0.05)
-                   END AS health_score
-            "#,
-        )
-        .param("pid", project_id.to_string());
-
-        // Q2: active synapses count
-        let q2 = query(
-            r#"
-            MATCH (p:Project {id: $pid})
-            OPTIONAL MATCH (p)-[:HAS_NOTE]->(n1:Note)-[s:SYNAPSE]->(n2:Note)
-            WHERE s.strength > 0
-            RETURN count(s) AS active_synapses
-            "#,
-        )
-        .param("pid", project_id.to_string());
-
-        // Q3: mean energy across notes
-        let q3 = query(
-            r#"
-            MATCH (p:Project {id: $pid})-[:HAS_NOTE]->(n:Note)
+            OPTIONAL MATCH (:Project {id: $pid})-[:CONTAINS]->(:File)-[:CONTAINS]->(fn:Function)
+            WHERE fn.line_end - fn.line_start > $long
+            WITH count(DISTINCT fn) AS long_functions
+            OPTIONAL MATCH (n:Note {project_id: $pid})
             WHERE n.status = 'active'
-            RETURN avg(coalesce(n.energy, 0.5)) AS mean_energy
+            WITH long_functions, count(n) AS notes, avg(coalesce(n.energy, 0.5)) AS energy
+            OPTIONAL MATCH (:Note {project_id: $pid})-[s:SYNAPSE]->(:Note)
+            WHERE s.weight > 0
+            WITH long_functions, notes, energy, count(s) AS synapses
+            OPTIONAL MATCH (skill:Skill {project_id: $pid})
+            WHERE skill.status IN ['active', 'emerging']
+            RETURN long_functions, notes, energy, synapses, count(skill) AS skills
             "#,
         )
-        .param("pid", project_id.to_string());
-
-        // Q4: active skill count
-        let q4 = query(
-            r#"
-            MATCH (p:Project {id: $pid})-[:HAS_SKILL]->(s:Skill)
-            WHERE s.status IN ['active', 'emerging']
-            RETURN count(s) AS skill_count
-            "#,
-        )
-        .param("pid", project_id.to_string());
-
-        // Q5: active note count
-        let q5 = query(
-            r#"
-            MATCH (p:Project {id: $pid})-[:HAS_NOTE]->(n:Note)
-            WHERE n.status = 'active'
-            RETURN count(n) AS note_count
-            "#,
-        )
-        .param("pid", project_id.to_string());
-
-        // Execute all 5 in parallel
-        let (r1, r2, r3, r4, r5) = tokio::join!(
-            self.execute_with_params(q1),
-            self.execute_with_params(q2),
-            self.execute_with_params(q3),
-            self.execute_with_params(q4),
-            self.execute_with_params(q5),
-        );
-
-        let health_score = r1
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get::<f64>("health_score").ok())
-            .unwrap_or(0.5);
-
-        let active_synapses = r2
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get::<i64>("active_synapses").ok())
-            .unwrap_or(0);
-
-        let mean_energy = r3
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get::<f64>("mean_energy").ok())
-            .unwrap_or(0.5);
-
-        let skill_count = r4
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get::<i64>("skill_count").ok())
-            .unwrap_or(0);
-
-        let note_count = r5
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get::<i64>("note_count").ok())
-            .unwrap_or(0);
-
+        .param("pid", project_id.to_string())
+        .param("long", health::LONG_FUNCTION);
+        let rows = self.execute_with_params(q).await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no row for the state of project {project_id}"))?;
+        let orphans = self.count_orphan_files(project_id).await?;
         Ok(crate::neo4j::models::MaintenanceSnapshot {
-            health_score,
-            active_synapses,
-            mean_energy,
-            skill_count,
-            note_count,
-            captured_at: Utc::now().to_rfc3339(),
+            health_score: health::code_health(row.get("long_functions")?, orphans),
+            active_synapses: row.get("synapses")?,
+            mean_energy: row.get("energy")?,
+            skill_count: row.get("skills")?,
+            note_count: row.get("notes")?,
+            captured_at: chrono::Utc::now().to_rfc3339(),
         })
     }
 
-    /// Compute the scaffolding level for adaptive task complexity (biomimicry T8).
-    /// Combines 4 signals: task_success_rate, avg_frustration, scar_density, homeostasis_pain.
-    /// Returns a ScaffoldingLevel (L0-L4) with competence score and metrics.
+    /// How much the tasks of a project are to be broken down: see [`health::scaffolding`]. From its last
+    /// twenty tasks that ended, its active notes and its balance.
     pub async fn compute_scaffolding_level(
         &self,
         project_id: Uuid,
         scaffolding_override: Option<u8>,
     ) -> Result<crate::neo4j::models::ScaffoldingLevel> {
-        // Q1: task success rate + avg frustration (last 20 tasks)
-        let q1 = query(
+        let q = query(
             r#"
-            MATCH (p:Project {id: $pid})-[:HAS_PLAN]->(plan)-[:HAS_TASK]->(t:Task)
-            WHERE t.status IN ['completed', 'failed']
-            WITH t ORDER BY t.updated_at DESC, t.id DESC LIMIT 20
-            WITH count(t) AS total,
-                 sum(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) AS completed,
-                 avg(coalesce(t.frustration_score, 0.0)) AS avg_frust
-            RETURN total, completed,
-                   CASE WHEN total > 0 THEN toFloat(completed) / total ELSE 1.0 END AS success_rate,
-                   avg_frust
-            "#,
-        )
-        .param("pid", project_id.to_string());
-
-        // Q2: scar density (avg scar_intensity across project notes)
-        let q2 = query(
-            r#"
-            MATCH (p:Project {id: $pid})-[:HAS_NOTE]->(n:Note)
+            OPTIONAL MATCH (n:Note {project_id: $pid})
             WHERE n.status = 'active'
-            RETURN avg(coalesce(n.scar_intensity, 0.0)) AS scar_density
+            WITH avg(coalesce(n.scar_intensity, 0.0)) AS scars
+            OPTIONAL MATCH (:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)
+            WHERE t.status IN ['Completed', 'Failed']
+            WITH DISTINCT scars, t
+            ORDER BY t.updated_at DESC, t.id DESC
+            LIMIT 20
+            RETURN scars, count(t) AS ended,
+                   count(CASE WHEN t.status = 'Completed' THEN 1 END) AS completed,
+                   avg(coalesce(t.frustration_score, 0.0)) AS frustration
             "#,
         )
         .param("pid", project_id.to_string());
-
-        // Execute in parallel
-        let (r1, r2) = tokio::join!(self.execute_with_params(q1), self.execute_with_params(q2),);
-
-        let (tasks_analyzed, task_success_rate, avg_frustration) = r1
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .map(|r| {
-                let total = r.get::<i64>("total").unwrap_or(0);
-                let rate = r.get::<f64>("success_rate").unwrap_or(1.0);
-                let frust = r.get::<f64>("avg_frust").unwrap_or(0.0);
-                (total, rate, frust)
-            })
-            .unwrap_or((0, 1.0, 0.0));
-
-        let scar_density = r2
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get::<f64>("scar_density").ok())
-            .unwrap_or(0.0);
-
-        // Q3: homeostasis pain (reuse compute_homeostasis)
-        let homeostasis_pain = self
-            .compute_homeostasis(project_id, None)
-            .await
-            .map(|h| h.pain_score)
-            .unwrap_or(0.0);
-
-        // Composite competence score (0.0 = struggling, 1.0 = expert)
-        // Weights: success_rate dominates, frustration/scars/pain are penalties
-        let competence_score = (task_success_rate * 0.5
-            + (1.0 - avg_frustration) * 0.2
-            + (1.0 - scar_density) * 0.15
-            + (1.0 - homeostasis_pain) * 0.15)
-            .clamp(0.0, 1.0);
-
-        // Map competence to level (L0-L4)
-        let (level, label, recommended_steps) = if let Some(ovr) = scaffolding_override {
-            let ovr = ovr.min(4);
-            level_info(ovr)
-        } else {
-            let auto_level = if competence_score >= 0.9 {
-                4
-            } else if competence_score >= 0.75 {
-                3
-            } else if competence_score >= 0.5 {
-                2
-            } else if competence_score >= 0.3 {
-                1
-            } else {
-                0
-            };
-            level_info(auto_level)
+        let rows = self.execute_with_params(q).await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no row for the tasks of project {project_id}"))?;
+        let balance = self.compute_homeostasis(project_id, None).await?;
+        let experience = health::Experience {
+            ended: row.get("ended")?,
+            completed: row.get("completed")?,
+            frustration: row.get("frustration")?,
+            scars: row.get("scars")?,
+            pain: balance.pain_score,
         };
-
-        Ok(crate::neo4j::models::ScaffoldingLevel {
-            level,
-            label,
-            recommended_steps,
-            task_success_rate,
-            avg_frustration,
-            scar_density,
-            homeostasis_pain,
-            competence_score,
-            is_overridden: scaffolding_override.is_some(),
-            tasks_analyzed,
-        })
+        Ok(health::scaffolding(&experience, scaffolding_override))
     }
 
     /// Detect global stagnation across a project (biomimicry T12).
@@ -712,6 +531,7 @@ impl Neo4jClient {
         let cypher = format!(
             r#"
             {match_pattern}
+            WITH n ORDER BY coalesce(n.pagerank, -1.0) DESC, n.id LIMIT 1
             OPTIONAL MATCH (caller)-[]->(n)
             WITH n, count(DISTINCT caller) AS in_deg
             OPTIONAL MATCH (n)-[]->(callee)
@@ -761,56 +581,22 @@ impl Neo4jClient {
         }
     }
 
-    /// Get statistical percentiles for GDS metrics across all files+functions in a project.
+    /// How the ranks of the files of a project are distributed: see [`scores::percentiles`].
     pub async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $pid})-[:CONTAINS]->(n)
-            WHERE (n:File OR n:Function) AND n.pagerank IS NOT NULL
-            WITH collect(toFloat(n.pagerank)) AS prs, collect(toFloat(COALESCE(n.betweenness, 0.0))) AS bws
-            WITH prs, bws,
-                 apoc.coll.sort(prs) AS sorted_pr,
-                 apoc.coll.sort(bws) AS sorted_bw
-            WITH sorted_pr, sorted_bw, size(sorted_pr) AS cnt,
-                 reduce(s = 0.0, x IN bws | s + x) / size(bws) AS bw_mean
-            WITH sorted_pr, sorted_bw, cnt, bw_mean,
-                 sorted_pr[toInteger(cnt * 0.5)] AS pr_p50,
-                 sorted_pr[toInteger(cnt * 0.8)] AS pr_p80,
-                 sorted_pr[toInteger(cnt * 0.95)] AS pr_p95,
-                 sorted_bw[toInteger(cnt * 0.5)] AS bw_p50,
-                 sorted_bw[toInteger(cnt * 0.8)] AS bw_p80,
-                 sorted_bw[toInteger(cnt * 0.95)] AS bw_p95
-            WITH *, reduce(s = 0.0, x IN sorted_bw | s + (x - bw_mean) * (x - bw_mean)) / cnt AS bw_var
-            RETURN pr_p50, pr_p80, pr_p95, bw_p50, bw_p80, bw_p95, bw_mean, sqrt(bw_var) AS bw_stddev
+            MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
+            WHERE f.pagerank IS NOT NULL
+            RETURN toFloat(f.pagerank) AS pagerank,
+                   toFloat(COALESCE(f.betweenness, 0.0)) AS betweenness
             "#,
         )
         .param("pid", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;
-        if let Some(row) = rows.first() {
-            Ok(ProjectPercentiles {
-                pagerank_p50: row.get::<f64>("pr_p50").unwrap_or(0.0),
-                pagerank_p80: row.get::<f64>("pr_p80").unwrap_or(0.0),
-                pagerank_p95: row.get::<f64>("pr_p95").unwrap_or(0.0),
-                betweenness_p50: row.get::<f64>("bw_p50").unwrap_or(0.0),
-                betweenness_p80: row.get::<f64>("bw_p80").unwrap_or(0.0),
-                betweenness_p95: row.get::<f64>("bw_p95").unwrap_or(0.0),
-                betweenness_mean: row.get::<f64>("bw_mean").unwrap_or(0.0),
-                betweenness_stddev: row.get::<f64>("bw_stddev").unwrap_or(0.0),
-            })
-        } else {
-            // No data — return zeroes
-            Ok(ProjectPercentiles {
-                pagerank_p50: 0.0,
-                pagerank_p80: 0.0,
-                pagerank_p95: 0.0,
-                betweenness_p50: 0.0,
-                betweenness_p80: 0.0,
-                betweenness_p95: 0.0,
-                betweenness_mean: 0.0,
-                betweenness_stddev: 0.0,
-            })
-        }
+        let ranks = |row: &neo4rs::Row| Ok((row.get("pagerank")?, row.get("betweenness")?));
+        let files: Result<Vec<(f64, f64)>> = rows.iter().map(ranks).collect();
+        Ok(scores::percentiles(&files?))
     }
 
     /// Get top N files by betweenness centrality (bridge files).
@@ -876,11 +662,13 @@ impl Neo4jClient {
     }
 
     /// Get all CALLS edges between functions in a project as (caller_id, callee_id) pairs.
-    /// Scoped to the same project (no cross-project calls).
+    /// Scoped to the same project (no cross-project calls). In two `MATCH`: one alone follows no edge
+    /// twice, and would lose the calls between two functions of one file.
     pub async fn get_project_call_edges(&self, project_id: Uuid) -> Result<Vec<(String, String)>> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(:File)-[:CONTAINS]->(f1:Function)-[:CALLS]->(f2:Function)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p)
+            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(:File)-[:CONTAINS]->(f1:Function)-[:CALLS]->(f2:Function)
+            MATCH (p)-[:CONTAINS]->(:File)-[:CONTAINS]->(f2)
             RETURN f1.id AS source, f2.id AS target
             "#,
         )
@@ -940,7 +728,8 @@ impl Neo4jClient {
     ) -> Result<Vec<(String, String)>> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(:File)-[:CONTAINS]->(f1:Function)-[:CALLS]->(f2:Function)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p)
+            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(:File)-[:CONTAINS]->(f1:Function)-[:CALLS]->(f2:Function)
+            MATCH (p)-[:CONTAINS]->(:File)-[:CONTAINS]->(f2)
             WHERE f1.id IN $ids AND f2.id IN $ids
             RETURN f1.id AS source, f2.id AS target
             "#,
@@ -1612,60 +1401,31 @@ impl Neo4jClient {
     // T5.5 — Churn score (commit frequency per file)
     // ========================================================================
 
-    /// Compute churn metrics per file via TOUCHES relations.
-    ///
-    /// For each file in the project, counts distinct commits touching it,
-    /// sums additions+deletions, and counts co-change partners. The churn_score
-    /// is normalized 0–1 by dividing by the max commit_count across the project.
+    /// How much each file of a project changes: see [`scores::churn`].
     pub async fn compute_churn_scores(&self, project_id: Uuid) -> Result<Vec<FileChurnScore>> {
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
             OPTIONAL MATCH (c:Commit)-[t:TOUCHES]->(f)
-            WITH f,
-                 count(DISTINCT c) AS commit_count,
-                 COALESCE(sum(t.additions), 0) + COALESCE(sum(t.deletions), 0) AS total_churn
-            OPTIONAL MATCH (f)-[:CO_CHANGED]->()
-            WITH f, commit_count, total_churn, count(*) AS co_change_raw
-            // co_change_count is 0 when there are no CO_CHANGED rels
-            WITH f, commit_count, total_churn,
-                 CASE WHEN commit_count = 0 THEN 0 ELSE co_change_raw END AS co_change_count
-            ORDER BY commit_count DESC, f.path DESC
-            RETURN f.path AS path, commit_count, total_churn, co_change_count
+            WITH f, count(DISTINCT c) AS commits,
+                 COALESCE(sum(t.additions), 0) + COALESCE(sum(t.deletions), 0) AS lines
+            OPTIONAL MATCH (f)-[:CO_CHANGED]-(partner:File)
+            RETURN f.path AS path, commits, lines, count(DISTINCT partner) AS partners
             "#,
         )
         .param("project_id", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;
-
-        // Find max commit_count for normalization
-        let max_commits = rows
-            .iter()
-            .filter_map(|r| r.get::<i64>("commit_count").ok())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-
-        let scores: Vec<FileChurnScore> = rows
-            .iter()
-            .filter_map(|row| {
-                let path = row.get::<String>("path").ok()?;
-                let commit_count = row.get::<i64>("commit_count").unwrap_or(0);
-                let total_churn = row.get::<i64>("total_churn").unwrap_or(0);
-                let co_change_count = row.get::<i64>("co_change_count").unwrap_or(0);
-                let churn_score = (commit_count as f64 / max_commits as f64).min(1.0);
-
-                Some(FileChurnScore {
-                    path,
-                    commit_count,
-                    total_churn,
-                    co_change_count,
-                    churn_score,
-                })
+        let history = |row: &neo4rs::Row| {
+            Ok(scores::History {
+                path: row.get("path")?,
+                commits: row.get("commits")?,
+                lines: row.get("lines")?,
+                partners: row.get("partners")?,
             })
-            .collect();
-
-        Ok(scores)
+        };
+        let files: Result<Vec<_>> = rows.iter().map(history).collect();
+        Ok(scores::churn(files?))
     }
 
     /// Batch-write churn scores to File nodes.
@@ -1714,10 +1474,7 @@ impl Neo4jClient {
     // T5.6 — Knowledge density score
     // ========================================================================
 
-    /// Compute knowledge density per file based on linked notes and decisions.
-    ///
-    /// The raw density is `note_count + decision_count * 2`, then normalized
-    /// using min-max scaling across the project. Returns 0 if no notes anywhere.
+    /// How much is known of each file of a project: see [`scores::knowledge`].
     pub async fn compute_knowledge_density(
         &self,
         project_id: Uuid,
@@ -1727,54 +1484,26 @@ impl Neo4jClient {
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
             OPTIONAL MATCH (n:Note)-[:LINKED_TO]->(f)
             WHERE n.status <> 'obsolete'
-            WITH f, count(DISTINCT n) AS note_count,
-                 sum(COALESCE(n.energy, 0.5)) AS energy_sum
+            WITH DISTINCT f, n
+            WITH f, count(n) AS notes,
+                 sum(CASE WHEN n IS NULL THEN 0.0 ELSE COALESCE(n.energy, 0.5) END) AS energy
             OPTIONAL MATCH (d:Decision)-[:AFFECTS]->(f)
-            WITH f, note_count, count(DISTINCT d) AS decision_count, energy_sum
-            WITH f, note_count, decision_count,
-                 toInteger(energy_sum + decision_count * 2) AS raw_density
-            RETURN f.path AS path, note_count, decision_count, raw_density
-            ORDER BY raw_density DESC, f.path DESC
+            RETURN f.path AS path, notes, energy, count(DISTINCT d) AS decisions
             "#,
         )
         .param("project_id", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;
-
-        // Min-max normalization of raw_density
-        let densities: Vec<i64> = rows
-            .iter()
-            .filter_map(|r| r.get::<i64>("raw_density").ok())
-            .collect();
-        let max_density = densities.iter().copied().max().unwrap_or(0);
-        let min_density = densities.iter().copied().min().unwrap_or(0);
-        let range = (max_density - min_density).max(1); // avoid division by zero
-
-        let scores: Vec<FileKnowledgeDensity> = rows
-            .iter()
-            .filter_map(|row| {
-                let path = row.get::<String>("path").ok()?;
-                let note_count = row.get::<i64>("note_count").unwrap_or(0);
-                let decision_count = row.get::<i64>("decision_count").unwrap_or(0);
-                let raw_density = row.get::<i64>("raw_density").unwrap_or(0);
-
-                // If max_density is 0, no notes anywhere -> all densities are 0
-                let knowledge_density = if max_density == 0 {
-                    0.0
-                } else {
-                    ((raw_density - min_density) as f64 / range as f64).min(1.0)
-                };
-
-                Some(FileKnowledgeDensity {
-                    path,
-                    note_count,
-                    decision_count,
-                    knowledge_density,
-                })
+        let known = |row: &neo4rs::Row| {
+            Ok(scores::Knowledge {
+                path: row.get("path")?,
+                notes: row.get("notes")?,
+                decisions: row.get("decisions")?,
+                energy: row.get("energy")?,
             })
-            .collect();
-
-        Ok(scores)
+        };
+        let files: Result<Vec<_>> = rows.iter().map(known).collect();
+        Ok(scores::knowledge(files?))
     }
 
     /// Batch-write knowledge density scores to File nodes.
@@ -1823,149 +1552,33 @@ impl Neo4jClient {
     // T5.7 — Risk score composite
     // ========================================================================
 
-    /// Compute composite risk scores for all files in a project.
-    ///
-    /// Reads pre-computed properties from File nodes:
-    /// - `fabric_pagerank` (structural importance)
-    /// - `churn_score` (change frequency)
-    /// - `knowledge_density` (documentation coverage)
-    /// - `fabric_betweenness` (bridge/bottleneck role)
-    ///
-    /// Formula: `risk = 0.3 * pagerank_norm + 0.3 * churn + 0.25 * (1 - density) + 0.15 * betweenness_norm`
+    /// How risky each file of a project is: see [`scores::risk`]. From what the analysis of all the
+    /// layers says of it, else that of the code alone.
     pub async fn compute_risk_scores(&self, project_id: Uuid) -> Result<Vec<FileRiskScore>> {
-        // Simplified query: return raw values, normalization happens in Rust
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
-            WITH f,
-                 COALESCE(f.fabric_pagerank, f.pagerank, 0.0) AS pr,
-                 COALESCE(f.churn_score, 0.0) AS churn,
-                 COALESCE(f.knowledge_density, 0.0) AS density,
-                 COALESCE(f.fabric_betweenness, f.betweenness, 0.0) AS bw
-            RETURN f.path AS path, pr, churn, density, bw
-            ORDER BY path
+            RETURN f.path AS path,
+                   toFloat(COALESCE(f.fabric_pagerank, f.pagerank, 0.0)) AS pagerank,
+                   toFloat(COALESCE(f.churn_score, 0.0)) AS churn,
+                   toFloat(COALESCE(f.knowledge_density, 0.0)) AS density,
+                   toFloat(COALESCE(f.fabric_betweenness, f.betweenness, 0.0)) AS betweenness
             "#,
         )
         .param("project_id", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;
-
-        // Collect raw values for percentile computation
-        struct RawFile {
-            path: String,
-            pr: f64,
-            churn: f64,
-            density: f64,
-            bw: f64,
-        }
-
-        let raw_files: Vec<RawFile> = rows
-            .iter()
-            .filter_map(|row| {
-                let path = row.get::<String>("path").ok()?;
-                Some(RawFile {
-                    path,
-                    pr: row.get::<f64>("pr").unwrap_or(0.0),
-                    churn: row.get::<f64>("churn").unwrap_or(0.0),
-                    density: row.get::<f64>("density").unwrap_or(0.0),
-                    bw: row.get::<f64>("bw").unwrap_or(0.0),
-                })
+        let signals = |row: &neo4rs::Row| {
+            Ok(scores::RiskSignals {
+                path: row.get("path")?,
+                pagerank: row.get("pagerank")?,
+                churn: row.get("churn")?,
+                density: row.get("density")?,
+                betweenness: row.get("betweenness")?,
             })
-            .collect();
-
-        if raw_files.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Apply percentiles in Rust: log for pagerank (power-law), linear for betweenness
-        let pr_vals: Vec<f64> = raw_files.iter().map(|f| f.pr).collect();
-        let bw_vals: Vec<f64> = raw_files.iter().map(|f| f.bw).collect();
-
-        let pr_pct = crate::graph::algorithms::to_log_percentiles(&pr_vals);
-        let bw_pct = crate::graph::algorithms::to_linear_percentiles(&bw_vals);
-
-        // Step 1 — compute raw risk scores for all files (formula unchanged)
-        struct InterimScore {
-            path: String,
-            risk_score: f64,
-            factors: RiskFactors,
-        }
-
-        let interim: Vec<InterimScore> = raw_files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let pr_percentile = pr_pct[i];
-                let bw_percentile = bw_pct[i];
-                let risk_score = 0.3 * pr_percentile
-                    + 0.3 * f.churn
-                    + 0.25 * (1.0 - f.density)
-                    + 0.15 * bw_percentile;
-
-                InterimScore {
-                    path: f.path.clone(),
-                    risk_score,
-                    factors: RiskFactors {
-                        pagerank: pr_percentile,
-                        churn: f.churn,
-                        knowledge_gap: 1.0 - f.density,
-                        betweenness: bw_percentile,
-                    },
-                }
-            })
-            .collect();
-
-        // Step 2 — derive adaptive thresholds from the actual risk distribution
-        // rather than hardcoded constants (0.75 / 0.5 / 0.25).
-        // Fallbacks match the previous defaults so behaviour is unchanged
-        // when n < 4 (adaptive_threshold returns fallback on empty/tiny slices).
-        let risk_vals: Vec<f64> = interim.iter().map(|s| s.risk_score).collect();
-        let critical_threshold =
-            crate::analytics::distribution::adaptive_threshold(&risk_vals, 0.90, 0.75);
-        let high_threshold =
-            crate::analytics::distribution::adaptive_threshold(&risk_vals, 0.70, 0.50);
-        let medium_threshold =
-            crate::analytics::distribution::adaptive_threshold(&risk_vals, 0.40, 0.25);
-
-        tracing::debug!(
-            critical_threshold,
-            high_threshold,
-            medium_threshold,
-            n = risk_vals.len(),
-            "compute_risk_scores: adaptive thresholds derived from distribution"
-        );
-
-        // Step 3 — classify each file using the project-specific thresholds
-        let mut scores: Vec<FileRiskScore> = interim
-            .into_iter()
-            .map(|s| {
-                let risk_level = if s.risk_score >= critical_threshold {
-                    "critical"
-                } else if s.risk_score >= high_threshold {
-                    "high"
-                } else if s.risk_score >= medium_threshold {
-                    "medium"
-                } else {
-                    "low"
-                }
-                .to_string();
-
-                FileRiskScore {
-                    path: s.path,
-                    risk_score: s.risk_score,
-                    risk_level,
-                    factors: s.factors,
-                }
-            })
-            .collect();
-
-        scores.sort_by(|a, b| {
-            b.risk_score
-                .partial_cmp(&a.risk_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        Ok(scores)
+        };
+        let files: Result<Vec<_>> = rows.iter().map(signals).collect();
+        Ok(scores::risk(files?))
     }
 
     /// Batch-write composite risk scores to File nodes.
@@ -2085,42 +1698,21 @@ impl Neo4jClient {
         Ok(results)
     }
 
-    /// Get risk assessment summary stats for a project (pre-computed on File nodes).
+    /// The risks of a project in figures: see [`scores::risk_summary`].
     pub async fn get_risk_summary(&self, project_id: Uuid) -> Result<serde_json::Value> {
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
             WHERE f.risk_score IS NOT NULL
-            WITH count(f) AS total,
-                 avg(f.risk_score) AS avg_risk,
-                 max(f.risk_score) AS max_risk,
-                 sum(CASE WHEN f.risk_level = 'critical' THEN 1 ELSE 0 END) AS critical_count,
-                 sum(CASE WHEN f.risk_level = 'high' THEN 1 ELSE 0 END) AS high_count,
-                 sum(CASE WHEN f.risk_level = 'medium' THEN 1 ELSE 0 END) AS medium_count,
-                 sum(CASE WHEN f.risk_level = 'low' THEN 1 ELSE 0 END) AS low_count
-            RETURN total, avg_risk, max_risk, critical_count, high_count, medium_count, low_count
+            RETURN toFloat(f.risk_score) AS score, f.risk_level AS level
             "#,
         )
         .param("project_id", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;
-        if let Some(row) = rows.first() {
-            let total = row.get::<i64>("total").unwrap_or(0);
-            if total == 0 {
-                return Ok(serde_json::json!(null));
-            }
-            Ok(serde_json::json!({
-                "files_assessed": total,
-                "avg_risk_score": row.get::<f64>("avg_risk").unwrap_or(0.0),
-                "max_risk_score": row.get::<f64>("max_risk").unwrap_or(0.0),
-                "critical_count": row.get::<i64>("critical_count").unwrap_or(0),
-                "high_count": row.get::<i64>("high_count").unwrap_or(0),
-                "medium_count": row.get::<i64>("medium_count").unwrap_or(0),
-                "low_count": row.get::<i64>("low_count").unwrap_or(0),
-            }))
-        } else {
-            Ok(serde_json::json!(null))
-        }
+        let risk = |row: &neo4rs::Row| Ok((row.get("score")?, row.get("level").ok()));
+        let risks: Result<Vec<(f64, Option<String>)>> = rows.iter().map(risk).collect();
+        Ok(scores::risk_summary(&risks?))
     }
 
     /// Batch-write context cards as cc_* properties on File nodes.
@@ -2204,7 +1796,7 @@ impl Neo4jClient {
 
     /// Invalidate context cards for given file paths and their 1-hop neighbors.
     ///
-    /// Sets `cc_version = -1` on the target files and any direct neighbor
+    /// Sets `cc_version = -1` on the target files and any direct neighbor of the same project
     /// connected via IMPORTS or CALLS relationships. This ensures stale cards
     /// are recomputed on next analytics run.
     pub async fn invalidate_context_cards(&self, paths: &[String], project_id: &str) -> Result<()> {
@@ -2220,7 +1812,7 @@ impl Neo4jClient {
             MATCH (f:File {path: path, project_id: $project_id})
             SET f.cc_version = -1
             WITH f
-            OPTIONAL MATCH (f)-[:IMPORTS|CALLS]-(neighbor:File)
+            OPTIONAL MATCH (f)-[:IMPORTS|CALLS]-(neighbor:File {project_id: $project_id})
             SET neighbor.cc_version = -1
             "#,
         )
@@ -2674,439 +2266,116 @@ impl Neo4jClient {
             .await?
             .ok_or_else(|| anyhow::anyhow!("No homeostasis data returned"))?;
 
-        let file_count: i64 = row.get("file_count").unwrap_or(0);
-        let note_count: i64 = row.get("note_count").unwrap_or(0);
-        let files_with_decisions: i64 = row.get("files_with_decisions").unwrap_or(0);
-        let total_decisions: i64 = row.get("total_decisions").unwrap_or(0);
-        let active_synapses: i64 = row.get("active_synapses").unwrap_or(0);
-        let hotspot_count: i64 = row.get("hotspot_count").unwrap_or(0);
-        let covered_hotspots: i64 = row.get("covered_hotspots").unwrap_or(0);
-        let scarred_total: i64 = row.get("scarred_total").unwrap_or(0);
-
-        // Default target ranges (overridable via analysis_profile)
-        let default_ranges: Vec<(&str, f64, f64)> = vec![
-            ("note_density", 0.3, 2.0),      // 0.3-2.0 notes per file
-            ("decision_coverage", 0.1, 0.8), // 10-80% of files have decisions
-            ("synapse_health", 0.2, 3.0),    // 0.2-3.0 synapses per note
-            ("churn_balance", 0.3, 1.0),     // 30-100% hotspots covered
-            ("scar_load", 0.0, 0.15),        // 0-15% scarred nodes
-        ];
-
-        let get_range = |name: &str, default_min: f64, default_max: f64| -> (f64, f64) {
-            if let Some(ranges) = custom_ranges {
-                for (n, min, max) in ranges {
-                    if n == name {
-                        return (*min, *max);
-                    }
-                }
-            }
-            (default_min, default_max)
+        let balance = health::Balance {
+            files: row.get("file_count")?,
+            notes: row.get("note_count")?,
+            files_with_decisions: row.get("files_with_decisions")?,
+            decisions: row.get("total_decisions")?,
+            synapses: row.get("active_synapses")?,
+            hotspots: row.get("hotspot_count")?,
+            covered_hotspots: row.get("covered_hotspots")?,
+            scarred: row.get("scarred_total")?,
         };
-
-        let mut ratios = Vec::new();
-        let mut total_pain = 0.0;
-
-        // 1. Note density
-        let note_density = if file_count > 0 {
-            note_count as f64 / file_count as f64
-        } else {
-            0.0
-        };
-        let (min, max) = get_range("note_density", default_ranges[0].1, default_ranges[0].2);
-        ratios.push(Self::make_ratio("note_density", note_density, min, max));
-
-        // 2. Decision coverage
-        let decision_cov = if file_count > 0 {
-            files_with_decisions as f64 / file_count as f64
-        } else {
-            0.0
-        };
-        let (min, max) = get_range(
-            "decision_coverage",
-            default_ranges[1].1,
-            default_ranges[1].2,
-        );
-        ratios.push(Self::make_ratio(
-            "decision_coverage",
-            decision_cov,
-            min,
-            max,
-        ));
-
-        // 3. Synapse health
-        let synapse_ratio = if note_count > 0 {
-            active_synapses as f64 / note_count as f64
-        } else {
-            0.0
-        };
-        let (min, max) = get_range("synapse_health", default_ranges[2].1, default_ranges[2].2);
-        ratios.push(Self::make_ratio("synapse_health", synapse_ratio, min, max));
-
-        // 4. Churn balance
-        let churn_bal = if hotspot_count > 0 {
-            covered_hotspots as f64 / hotspot_count as f64
-        } else {
-            1.0 // no hotspots = perfectly balanced
-        };
-        let (min, max) = get_range("churn_balance", default_ranges[3].1, default_ranges[3].2);
-        ratios.push(Self::make_ratio("churn_balance", churn_bal, min, max));
-
-        // 5. Scar load
-        let total_nodes = (note_count + total_decisions).max(1) as f64;
-        let scar_ratio = scarred_total as f64 / total_nodes;
-        let (min, max) = get_range("scar_load", default_ranges[4].1, default_ranges[4].2);
-        ratios.push(Self::make_ratio("scar_load", scar_ratio, min, max));
-
-        // Aggregate pain score (mean of normalized distances, clamped to [0, 1])
-        for r in &ratios {
-            total_pain += r.distance_to_equilibrium;
-        }
-        let pain_score = (total_pain / ratios.len() as f64).clamp(0.0, 1.0);
-
-        // Generate overall recommendations
-        let mut recommendations = Vec::new();
-        for r in &ratios {
-            if let Some(ref rec) = r.recommendation {
-                recommendations.push(rec.clone());
-            }
-        }
-
-        Ok(HomeostasisReport {
-            ratios,
-            pain_score,
-            recommendations,
-            total_notes_count: note_count,
-        })
-    }
-
-    /// Helper: build a HomeostasisRatio with distance and severity computation.
-    fn make_ratio(name: &str, value: f64, min: f64, max: f64) -> HomeostasisRatio {
-        let distance = if value < min {
-            (min - value) / min.max(0.01)
-        } else if value > max {
-            (value - max) / max.max(0.01)
-        } else {
-            0.0
-        };
-        let distance = distance.clamp(0.0, 2.0); // cap at 2.0
-
-        let severity = if distance == 0.0 {
-            HomeostasisSeverity::Ok
-        } else if distance < 0.5 {
-            HomeostasisSeverity::Warning
-        } else {
-            HomeostasisSeverity::Critical
-        };
-
-        let recommendation = match (name, &severity) {
-            (_, HomeostasisSeverity::Ok) => None,
-            ("note_density", _) if value < min => {
-                Some(format!("Knowledge gap: only {:.2} notes/file (target ≥ {:.1}). Add notes to under-documented files.", value, min))
-            }
-            ("note_density", _) => {
-                Some(format!("Over-documentation: {:.2} notes/file (target ≤ {:.1}). Consider consolidating redundant notes.", value, max))
-            }
-            ("decision_coverage", _) if value < min => {
-                Some(format!("Low decision coverage: {:.0}% of files have architectural decisions (target ≥ {:.0}%). Add AFFECTS links to decisions.", value * 100.0, min * 100.0))
-            }
-            ("decision_coverage", _) => {
-                Some(format!("High decision coverage: {:.0}% (target ≤ {:.0}%). Some decisions may be too granular.", value * 100.0, max * 100.0))
-            }
-            ("synapse_health", _) if value < min => {
-                Some(format!("Weak neural network: {:.2} synapses/note (target ≥ {:.1}). Run reinforce_neurons on related notes.", value, min))
-            }
-            ("synapse_health", _) => {
-                Some(format!("Dense neural network: {:.2} synapses/note (target ≤ {:.1}). Run decay_synapses to prune weak links.", value, max))
-            }
-            ("churn_balance", _) if value < min => {
-                Some(format!("Hotspot blind spots: only {:.0}% of frequently-changed files have notes (target ≥ {:.0}%). Prioritize documenting hotspots.", value * 100.0, min * 100.0))
-            }
-            ("churn_balance", _) => None, // can't have too much coverage
-            ("scar_load", _) => {
-                Some(format!("High scar load: {:.1}% of nodes are scarred (target ≤ {:.0}%). Run heal_scars on resolved issues.", value * 100.0, max * 100.0))
-            }
-            _ => None,
-        };
-
-        HomeostasisRatio {
-            name: name.to_string(),
-            value,
-            target_range: (min, max),
-            distance_to_equilibrium: distance,
-            severity,
-            recommendation,
-        }
+        Ok(health::homeostasis(&balance, custom_ranges))
     }
 
     // ========================================================================
     // Identity Manifold — Community centroids & structural drift
     // ========================================================================
 
-    /// Compute structural drift for all files in a project.
-    ///
-    /// 1. Fetches all files with fingerprint + community_id from Neo4j (single query)
-    /// 2. Groups by community, computes centroid (mean fingerprint) per community
-    /// 3. Computes euclidean distance from each file to its community centroid
-    /// 4. Returns files sorted by drift (descending) with severity classification
-    ///
-    /// Thresholds (configurable via `warning_threshold` and `critical_threshold`):
-    /// - ok: distance < warning_threshold
-    /// - warning: warning_threshold ≤ distance < critical_threshold
-    /// - critical: distance ≥ critical_threshold
+    /// How far the files of a project are from the others of their community: see [`health::drift`].
     pub async fn compute_structural_drift(
         &self,
         project_id: Uuid,
         warning_threshold: Option<f64>,
         critical_threshold: Option<f64>,
     ) -> Result<crate::neo4j::models::StructuralDriftReport> {
-        use crate::neo4j::models::{
-            CommunityIdentity, HomeostasisSeverity, StructuralDrift, StructuralDriftReport,
-        };
-
-        let warn_thresh = warning_threshold.unwrap_or(1.5);
-        let crit_thresh = critical_threshold.unwrap_or(3.0);
-
-        // Single query: get all files with fingerprint + community data
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
-            WHERE f.structural_fingerprint IS NOT NULL
-              AND f.community_id IS NOT NULL
-            RETURN f.path AS path,
-                   f.structural_fingerprint AS fingerprint,
-                   f.community_id AS community_id,
-                   COALESCE(f.community_label, 'Community ' + toString(f.community_id)) AS community_label
+            WHERE f.structural_fingerprint IS NOT NULL AND f.community_id IS NOT NULL
+            RETURN f.path AS path, f.structural_fingerprint AS fingerprint,
+                   f.community_id AS community_id, f.community_label AS community_label
+            ORDER BY path
             "#,
         )
         .param("project_id", project_id.to_string());
 
-        let mut result = self.graph.execute(q).await?;
-
-        // Collect all files
-        struct FileEntry {
-            path: String,
-            fingerprint: Vec<f64>,
-            community_id: i64,
-            community_label: String,
-        }
-
-        let mut files: Vec<FileEntry> = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            if let (Ok(path), Ok(fp), Ok(cid)) = (
-                row.get::<String>("path"),
-                row.get::<Vec<f64>>("fingerprint"),
-                row.get::<i64>("community_id"),
-            ) {
-                let label = row
-                    .get::<String>("community_label")
-                    .unwrap_or_else(|_| format!("Community {}", cid));
-                files.push(FileEntry {
-                    path,
-                    fingerprint: fp,
-                    community_id: cid,
-                    community_label: label,
-                });
-            }
-        }
-
-        if files.is_empty() {
-            return Ok(StructuralDriftReport {
-                drifting_files: vec![],
-                centroids: vec![],
-                mean_drift: 0.0,
-                warning_count: 0,
-                critical_count: 0,
-            });
-        }
-
-        // Group by community and compute centroids
-        let mut community_files: std::collections::HashMap<i64, Vec<&FileEntry>> =
-            std::collections::HashMap::new();
-        for file in &files {
-            community_files
-                .entry(file.community_id)
-                .or_default()
-                .push(file);
-        }
-
-        let now = chrono::Utc::now();
-        let mut centroids: Vec<CommunityIdentity> = Vec::new();
-        let mut centroid_map: std::collections::HashMap<i64, Vec<f64>> =
-            std::collections::HashMap::new();
-
-        for (cid, members) in &community_files {
-            let n = members.len();
-            if n == 0 {
-                continue;
-            }
-
-            // Determine dimensionality from first member
-            let dims = members[0].fingerprint.len();
-            let mut centroid = vec![0.0f64; dims];
-
-            for m in members {
-                for (i, &v) in m.fingerprint.iter().enumerate() {
-                    if i < dims {
-                        centroid[i] += v;
-                    }
-                }
-            }
-            for v in centroid.iter_mut() {
-                *v /= n as f64;
-            }
-
-            centroids.push(CommunityIdentity {
-                community_id: *cid,
-                community_label: members[0].community_label.clone(),
-                centroid: centroid.clone(),
-                member_count: n,
-                last_computed: now,
-            });
-            centroid_map.insert(*cid, centroid);
-        }
-
-        // Compute drift for each file
-        let mut drifting_files: Vec<StructuralDrift> = Vec::new();
-        let mut total_drift = 0.0;
-
-        for file in &files {
-            if let Some(centroid) = centroid_map.get(&file.community_id) {
-                let distance = euclidean_distance(&file.fingerprint, centroid);
-                let severity = if distance >= crit_thresh {
-                    HomeostasisSeverity::Critical
-                } else if distance >= warn_thresh {
-                    HomeostasisSeverity::Warning
-                } else {
-                    HomeostasisSeverity::Ok
-                };
-
-                let suggestion = match severity {
-                    HomeostasisSeverity::Critical => Some(format!(
-                        "File has drifted significantly from Community {} identity (distance: {:.2}). Consider migrating to a structurally closer community.",
-                        file.community_id, distance
-                    )),
-                    HomeostasisSeverity::Warning => Some(format!(
-                        "Moderate structural drift from Community {} (distance: {:.2}). Monitor for further divergence.",
-                        file.community_id, distance
-                    )),
-                    HomeostasisSeverity::Ok => None,
-                };
-
-                total_drift += distance;
-
-                drifting_files.push(StructuralDrift {
-                    file_path: file.path.clone(),
-                    community_id: file.community_id,
-                    community_label: file.community_label.clone(),
-                    drift_distance: distance,
-                    severity,
-                    suggestion,
-                });
-            }
-        }
-
-        // Sort by drift descending
-        drifting_files.sort_by(|a, b| {
-            b.drift_distance
-                .partial_cmp(&a.drift_distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mean_drift = if files.is_empty() {
-            0.0
-        } else {
-            total_drift / files.len() as f64
+        let rows = self.execute_with_params(q).await?;
+        let identity = |row: &neo4rs::Row| {
+            Ok(health::Identity {
+                path: row.get("path")?,
+                fingerprint: row.get("fingerprint")?,
+                community_id: row.get("community_id")?,
+                community_label: row.get("community_label").ok(),
+            })
         };
-
-        let warning_count = drifting_files
-            .iter()
-            .filter(|f| matches!(f.severity, HomeostasisSeverity::Warning))
-            .count();
-        let critical_count = drifting_files
-            .iter()
-            .filter(|f| matches!(f.severity, HomeostasisSeverity::Critical))
-            .count();
-
-        Ok(StructuralDriftReport {
-            drifting_files,
-            centroids,
-            mean_drift,
-            warning_count,
-            critical_count,
-        })
+        let files: Result<Vec<_>> = rows.iter().map(identity).collect();
+        Ok(health::drift(
+            &files?,
+            warning_threshold,
+            critical_threshold,
+        ))
     }
     // =========================================================================
     // rs-stats data providers — bulk metric retrieval for statistical analysis
     // =========================================================================
 
-    /// Fetch all PageRank values for a project as a flat vector.
-    ///
-    /// Returns an empty Vec if no analytics have been computed yet.
-    /// Used by `analytics::distribution::analyze_distribution` to produce a
-    /// full distribution analysis (best-fit model, p95 threshold, etc.).
+    /// The page ranks of the files of a project, in ascending order: what a distribution is fitted on.
+    /// Nothing before the first analysis.
     pub async fn get_all_pagerank_values(&self, project_id: Uuid) -> Result<Vec<f64>> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $pid})-[:CONTAINS]->(n)
-            WHERE (n:File OR n:Function) AND n.pagerank IS NOT NULL
-            RETURN toFloat(n.pagerank) AS pr
+            MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
+            WHERE f.pagerank IS NOT NULL
+            RETURN toFloat(f.pagerank) AS value
+            ORDER BY value
             "#,
         )
         .param("pid", project_id.to_string());
-
-        let rows = self.execute_with_params(q).await?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| r.get::<f64>("pr").ok())
-            .collect())
+        self.values_of(q).await
     }
 
-    /// Fetch risk scores grouped by community for ANOVA analysis.
-    ///
-    /// Returns a Vec of Vecs — each inner Vec is the risk scores of one community.
-    /// Communities with fewer than 2 files are excluded (ANOVA precondition).
-    /// Returns an empty Vec if risk scores have not been computed yet.
+    /// The column `value` of a query, a number per row.
+    async fn values_of(&self, q: neo4rs::Query) -> Result<Vec<f64>> {
+        let rows = self.execute_with_params(q).await?;
+        let values = rows.iter().map(|row| row.get::<f64>("value"));
+        Ok(values.collect::<Result<_, _>>()?)
+    }
+
+    /// The risk scores of each community of two files or more, in ascending order: what tells whether the
+    /// risk depends on the community. By identifier of community.
     pub async fn get_community_risk_vectors(&self, project_id: Uuid) -> Result<Vec<Vec<f64>>> {
         let q = query(
             r#"
             MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
             WHERE f.risk_score IS NOT NULL AND f.community_id IS NOT NULL
-            WITH f.community_id AS cid, collect(toFloat(f.risk_score)) AS scores
+            WITH f.community_id AS community, toFloat(f.risk_score) AS score
+            ORDER BY community, score
+            WITH community, collect(score) AS scores
             WHERE size(scores) >= 2
             RETURN scores
-            ORDER BY cid
+            ORDER BY community
             "#,
         )
         .param("pid", project_id.to_string());
-
         let rows = self.execute_with_params(q).await?;
-        let groups = rows
-            .iter()
-            .filter_map(|r| r.get::<Vec<f64>>("scores").ok())
-            .filter(|g| g.len() >= 2)
-            .collect();
-        Ok(groups)
+        let scores = rows.iter().map(|row| row.get::<Vec<f64>>("scores"));
+        Ok(scores.collect::<Result<_, _>>()?)
     }
 
-    /// Fetch all risk scores for a project as a flat vector.
-    ///
-    /// Returns an empty Vec if risk scores have not been computed yet.
+    /// The risk scores of the files of a project, in ascending order. Nothing before they are computed.
     pub async fn get_all_risk_score_values(&self, project_id: Uuid) -> Result<Vec<f64>> {
         let q = query(
             r#"
             MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
             WHERE f.risk_score IS NOT NULL
-            RETURN toFloat(f.risk_score) AS rs
+            RETURN toFloat(f.risk_score) AS value
+            ORDER BY value
             "#,
         )
         .param("pid", project_id.to_string());
-
-        let rows = self.execute_with_params(q).await?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| r.get::<f64>("rs").ok())
-            .collect())
+        self.values_of(q).await
     }
 
     /// Get learning health metrics for a project's persona system.
@@ -3132,7 +2401,7 @@ impl Neo4jClient {
         let q2 = query(r#"
             MATCH (proj:Project {id: $pid})-[:CONTAINS]->(f:File)
             WITH count(f) AS total_files
-            OPTIONAL MATCH (p:Persona {project_id: $pid})-[:KNOWS]->(kf:File)
+            OPTIONAL MATCH (:Persona {project_id: $pid})-[:KNOWS]->(kf:File)<-[:CONTAINS]-(:Project {id: $pid})
             WITH total_files, count(DISTINCT kf) AS known_files
             RETURN CASE WHEN total_files > 0 THEN toFloat(known_files) / total_files ELSE 0.0 END AS coverage
         "#).param("pid", project_id.to_string());
@@ -3158,14 +2427,10 @@ impl Neo4jClient {
         // Q4: CO_CHANGED coverage
         let q4 = query(
             r#"
-            MATCH (f1:File)-[:CO_CHANGED]-(f2:File)
-            WHERE EXISTS { MATCH (proj:Project {id: $pid})-[:CONTAINS]->(f1) }
-              AND f1.path < f2.path
-            WITH DISTINCT f1, f2
-            OPTIONAL MATCH (p:Persona {project_id: $pid})-[:KNOWS]->(f1),
-                           (p)-[:KNOWS]->(f2)
-            WITH count(DISTINCT f1.path + '|' + f2.path) AS covered_pairs
-            RETURN covered_pairs
+            MATCH (p:Persona {project_id: $pid})-[:KNOWS]->(f1:File)
+                  -[:CO_CHANGED]-(f2:File)<-[:KNOWS]-(p)
+            WHERE f1.path < f2.path
+            RETURN count(DISTINCT f1.path + '|' + f2.path) AS covered_pairs
         "#,
         )
         .param("pid", project_id.to_string());
@@ -3233,15 +2498,6 @@ impl Neo4jClient {
             total_knows,
         })
     }
-}
-
-/// Euclidean distance between two vectors.
-fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum::<f64>()
-        .sqrt()
 }
 
 /// Bridges note-level synapses to file-level edges.

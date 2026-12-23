@@ -40,11 +40,13 @@ pub mod enrichment;
 pub mod extraction;
 pub mod features;
 pub mod guard;
+pub mod health;
 pub mod models;
 pub mod neighborhood;
 pub mod process;
 pub mod rules;
 pub mod schema;
+pub mod scores;
 pub mod writer;
 
 #[cfg(test)]

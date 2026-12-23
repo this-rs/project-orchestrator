@@ -9217,7 +9217,7 @@ impl CodeStore for MockGraphStore {
 
         let (level, label, recommended_steps) = if let Some(ovr) = scaffolding_override {
             let ovr = ovr.min(4);
-            crate::neo4j::analytics::level_info(ovr)
+            crate::graph::health::level_info(ovr)
         } else {
             let auto_level = if competence_score >= 0.9 {
                 4
@@ -9230,7 +9230,7 @@ impl CodeStore for MockGraphStore {
             } else {
                 0
             };
-            crate::neo4j::analytics::level_info(auto_level)
+            crate::graph::health::level_info(auto_level)
         };
 
         Ok(crate::neo4j::models::ScaffoldingLevel {
