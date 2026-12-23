@@ -660,6 +660,23 @@ impl Migrator for Neo4jToObrain {
         finish_copy(dest, &expected, nodes, links, &losses).await
     }
 
+    /// The graph has nothing of what Meilisearch held: the notes, the decisions and the files are searched
+    /// from documents of their own, written here from the copy.
+    async fn complete(&self, dest: &Path) -> Result<()> {
+        use crate::obrain::{Creation, ObrainGraphStore};
+        let dest = dest.to_path_buf();
+        let store =
+            tokio::task::spawn_blocking(move || ObrainGraphStore::open(dest, Creation::Interdite))
+                .await??;
+        let written = store.recherche().rebatir().await?;
+        store.close().await?;
+        tracing::info!(
+            ?written,
+            "storage migration: the search is built from the copy"
+        );
+        Ok(())
+    }
+
     async fn target_counts(&self, dest: &Path) -> Result<PerTypeCounts> {
         let dest = dest.to_path_buf();
         let (nodes, links) =

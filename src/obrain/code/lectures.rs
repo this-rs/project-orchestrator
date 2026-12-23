@@ -33,6 +33,7 @@ use uuid::Uuid;
 use super::aretes::{APPELLE, HERITE, IMPLEMENTE, IMPORTE, IMPORTE_SYMBOLE};
 use super::symboles::{enfants, est_externe, homonymes, sorties, Genre, Homonyme, POUR, REALISE};
 use super::{Etat, Fichier, IndexCode};
+use crate::meilisearch::indexes::{CodeDocument, SearchedFile, SearchedSymbol};
 use crate::neo4j::client::Neo4jClient;
 use crate::neo4j::models::*;
 use crate::neo4j::unsigned::unsigned;
@@ -266,6 +267,50 @@ fn du_fichier(db: &ObrainDB, fichier: NodeId, genre: Genre) -> Vec<NodeId> {
         .collect();
     symboles.sort_unstable();
     symboles.into_iter().map(|(_, noeud)| noeud).collect()
+}
+
+/// What is searched of a file: what its sync gave, but for the names that the graph does not keep. None for
+/// a file that no project holds.
+pub(in crate::obrain) fn document_du_fichier(
+    db: &ObrainDB,
+    etat: &Etat,
+    chemin: &str,
+) -> Result<Option<CodeDocument>> {
+    let fichier = etat.code.fichiers.get(chemin);
+    let projet = fichier.and_then(|f| etat.projets.projet(f.valeur.project_id?));
+    let (Some(fichier), Some(projet)) = (fichier, projet) else {
+        return Ok(None);
+    };
+    let symboles = |genre| du_fichier(db, fichier.noeud, genre).into_iter();
+    let fonctions = symboles(Genre::Fonction).map(|n| fonction(db, n));
+    let fonctions = fonctions.collect::<Result<Vec<FunctionNode>>>()?;
+    let types = [Genre::Structure, Genre::Trait, Genre::Enumeration];
+    let types = types.into_iter().flat_map(symboles).map(|n| {
+        let lu = Lu::de(db, n);
+        let nom = lu.requis("name")?;
+        Ok((lu.nombre("line_start"), nom, lu.non_vide("docstring")))
+    });
+    let types = types.collect::<Result<Vec<_>>>()?;
+    let imports = symboles(Genre::Import).map(|n| {
+        let lu = Lu::de(db, n);
+        Ok((lu.nombre("line"), lu.requis("path")?))
+    });
+    let dits = types
+        .iter()
+        .map(|(ligne, nom, dit)| SearchedSymbol::of_type(*ligne, nom, dit.as_deref()));
+    let lu = SearchedFile {
+        path: chemin,
+        language: &fichier.valeur.language,
+        symbols: fonctions
+            .iter()
+            .map(SearchedSymbol::function)
+            .chain(dits)
+            .collect(),
+        others: vec![],
+        imports: imports.collect::<Result<_>>()?,
+    };
+    let document = CodeDocument::of(lu, &projet.id.to_string(), &projet.slug);
+    Ok(Some(document))
 }
 
 /// The symbol of this identifier, among those of the files that may hold it.

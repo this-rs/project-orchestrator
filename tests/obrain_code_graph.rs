@@ -16,16 +16,16 @@ use std::sync::Arc;
 use common::code_graph::{
     a_call, a_file, a_function, a_param, a_struct, an_impl, id_of, CodeBase, Parsed,
 };
+use common::on_obrain::application;
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
+use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
     etiquettes, Creation, Durabilite, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
-use project_orchestrator::orchestrator::Orchestrator;
-use project_orchestrator::{AppState, Config};
 use uuid::Uuid;
 
 async fn open(path: &Path) -> ObrainGraphStore {
@@ -1587,20 +1587,6 @@ async fn a_read_does_not_tell_what_is_not_durable_yet() {
 // The sync itself
 // ============================================================================
 
-/// The application, on this store.
-async fn an_orchestrator(store: Arc<ObrainGraphStore>) -> Orchestrator {
-    let dir = tempfile::tempdir().unwrap();
-    let yaml = dir.path().join("config.yaml");
-    let settings = "storage:\n  backend: memory\nembeddings:\n  provider: disabled\n";
-    std::fs::write(&yaml, settings).unwrap();
-    let mut config = Config::from_yaml_and_env(Some(&yaml)).unwrap();
-    config.storage_backend = "memory".into();
-    config.embedding_provider = Some("disabled".into());
-    let mut state = AppState::new(config).await.unwrap();
-    state.neo4j = store;
-    Orchestrator::new(state).await.unwrap()
-}
-
 const LIB: &str =
     "mod usage;\n\npub struct Engine;\n\npub trait Pilot {\n    fn tune(&self);\n}\n\n\
      impl Engine {\n    pub fn start_engine(&self) -> bool {\n        warm_up()\n    }\n}\n\n\
@@ -1621,7 +1607,7 @@ async fn a_directory_is_synced_edited_and_synced_again() {
     let mut project = CodeBase::new().project;
     project.root_path = root.to_string_lossy().into_owned();
     store.create_project(&project).await.unwrap();
-    let orchestrator = an_orchestrator(store.clone()).await;
+    let orchestrator = application(store.clone(), Arc::new(MockSearchStore::new())).await;
     let sync = async || {
         let slug = Some(project.slug.as_str());
         let synced = orchestrator
@@ -1704,7 +1690,7 @@ async fn a_sync_that_stops_is_taken_up_by_the_next_one() {
     let mut project = CodeBase::new().project;
     project.root_path = root.to_string_lossy().into_owned();
     let sync = async |store: &Arc<ObrainGraphStore>| {
-        let orchestrator = an_orchestrator(store.clone()).await;
+        let orchestrator = application(store.clone(), Arc::new(MockSearchStore::new())).await;
         let slug = Some(project.slug.as_str());
         orchestrator
             .sync_directory_for_project_with_options(&root, Some(project.id), slug, false)

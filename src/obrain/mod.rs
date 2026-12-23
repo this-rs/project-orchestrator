@@ -1487,7 +1487,7 @@ impl GraphStore for ObrainGraphStore {
     }
 }
 
-pub use search::ObrainSearchStore;
+pub use search::{ObrainSearchStore, Rebatis};
 pub use trajectoire::ObrainTrajectoryStore;
 
 #[cfg(test)]

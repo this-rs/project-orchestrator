@@ -110,6 +110,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::liens::Portee;
+use super::task::projet_de_la_tache;
 use super::vecteur::{Embedding, VecteurStocke};
 use super::vues::voisins;
 #[cfg(any(test, feature = "mock-store"))]
@@ -119,6 +120,7 @@ use super::{
     RapportOuverture,
 };
 use crate::episodes::distill_models::SharingConsent;
+use crate::meilisearch::indexes::DecisionDocument;
 use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
@@ -440,6 +442,22 @@ impl IndexDecisions {
     /// The decision `id`, as the index holds it.
     pub(super) fn decision(&self, id: Uuid) -> Option<&DecisionNode> {
         self.par_id.get(&id).map(|e| &e.decision)
+    }
+
+    /// What is searched of a decision, with its first task when it has one.
+    pub(super) fn document(&self, etat: &Etat, id: Uuid) -> Result<Option<DecisionDocument>> {
+        let Some(e) = self.par_id.get(&id) else {
+            return Ok(None);
+        };
+        let tache = e.attaches.taches.first().copied();
+        let projet = match tache {
+            Some(tache) => projet_de_la_tache(etat, tache)?,
+            None => {
+                let projet = e.attaches.projets.first();
+                projet.and_then(|projet| etat.projets.projet(*projet))
+            }
+        };
+        Ok(Some(DecisionDocument::of(&e.decision, tache, projet)))
     }
 
     /// Publish an entry returned by [`poser_proprietes_de_decision`], AFTER the

@@ -1084,6 +1084,14 @@ pub(super) fn supprimer_a_l_ouverture(db: &ObrainDB, noeud: NodeId) {
     db.delete_node(noeud);
 }
 
+/// The project of the plan of a task.
+pub(super) fn projet_de_la_tache(etat: &Etat, tache: Uuid) -> Result<Option<&ProjectNode>> {
+    let plan = etat.taches.tache(tache)?.map(|e| e.plan);
+    let plan = plan.and_then(|plan| etat.plans.par_id.get(&plan));
+    let projet = plan.and_then(|e| e.plan.project_id);
+    Ok(projet.and_then(|projet| etat.projets.projet(projet)))
+}
+
 // ============================================================================
 // Write helpers
 // ============================================================================
@@ -1356,17 +1364,7 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn tache_projet(&self, task_id: Uuid) -> Result<Option<ProjectNode>> {
-        self.lire(|_, etat| {
-            let Some(e) = etat.taches.tache(task_id)? else {
-                return Ok(None);
-            };
-            Ok(etat
-                .plans
-                .par_id
-                .get(&e.plan)
-                .and_then(|p| p.plan.project_id)
-                .and_then(|p| etat.projets.projet(p).cloned()))
-        })
+        self.lire(|_, etat| Ok(projet_de_la_tache(etat, task_id)?.cloned()))
     }
 
     pub(super) async fn tache_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>> {
