@@ -52,7 +52,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
-| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
+| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **@@G11@@** |
 
 ## Détail des portes automatisées
 
@@ -426,7 +426,13 @@ La CI joue ces mêmes commandes à chaque PR qui touche la copie ou le banc, sur
   `src/obrain/refus_muets.rs`, `a_stop_before_a_new_page_of_texts_loses_nothing_that_comes_after`.
 
 `obrain::chat::tests::c5_empreinte_publie_le_updated_at_ecrit` attendait 5 ms que l'horloge avance : il part
-maintenant d'une date passée. Reste à mesurer les suites en boucle : une porte instable ne prouve rien.
+maintenant d'une date passée.
+
+**La mesure.** `scripts/boucle-obrain.sh` joue toutes les suites d'Obrain plusieurs fois de suite (celles de `tests/`, la
+part d'Obrain de `tests/store_conformance.rs`, les tests de la bibliothèque), et dit quel test a échoué et combien de
+fois. Le workflow `Stabilité des suites Obrain` en fait vingt passages. Il prend des heures : il part quand on pose
+l'étiquette `boucle-obrain` sur une PR.
+@@BOUCLE@@
 
 Le job Obrain backend exécute `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou`
 avec une horloge déterministe. Le test vérifie la prise du verrou au moment de lire l'heure ainsi que

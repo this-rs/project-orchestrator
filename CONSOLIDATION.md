@@ -119,7 +119,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 2. **Rejouer le migrateur sur la copie complète** (G7).
 3. **Tenir la barre de performance de `SearchStore`** (G8) : ouverture, filtre par projet, suppression.
 4. **Jouer sur la copie complète** ce que la CI joue sur la petite : un jour de vrai trafic sur les deux bases (G9), et le **retour arrière** (G10).
-5. **Étendre la conformité transversale** : 17 contrôles sur 30 sans jambe obrain (G4) ; stabiliser G11.
+5. **Étendre la conformité transversale** : 17 contrôles sur 30 sans jambe obrain (G4) ; G11 se mesure en boucle (`scripts/boucle-obrain.sh`).
 6. **Épingles** : `pins.toml` pointe `this` à `61040a2c` et `obrain` à `82467ff1` ; au 23/11 le `main` de this est à `eec7a96b` et celui d'obrain à `bd9b3b4f`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.
 7. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).
 8. **O-CLONE → O-SOAK → O-FLIP** : pas commencés ; aucune bascule avant que G4 et G6 à G11 soient verts (`docs/migration/GATES.md`, fin).
