@@ -151,7 +151,7 @@ use obrain_core::index::text::{SimpleTokenizer, Tokenizer};
 use obrain_engine::ObrainDB;
 use serde::{de::DeserializeOwned, Serialize};
 
-use super::{Ecriture, Interne, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, Interne, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::meilisearch::indexes::{
     CodeDocument, DecisionDocument, IndexStats, NoteDocument, SearchHit,
 };
@@ -417,10 +417,9 @@ impl IndexRecherche {
     /// the text indexes from the documents (module doc). Runs at open, before any
     /// writer.
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
-        let store = db.store();
         // Every lot node still there is a batch that never reached its commit point.
         let mut lots_ouverts: HashSet<String> = HashSet::new();
-        let noeuds_lots = store.nodes_by_label(LABEL_LOT);
+        let noeuds_lots = etiquettes::noeuds(db, LABEL_LOT);
         for noeud in &noeuds_lots {
             if let Some(id) = db.get_node(*noeud).and_then(|n| {
                 n.get_property(ID)
@@ -454,7 +453,7 @@ fn reconstruire_genre<D: Document>(
 ) {
     let label = D::GENRE.label();
     let store = db.store();
-    for noeud in store.nodes_by_label(label) {
+    for noeud in etiquettes::noeuds(db, label) {
         let Some(n) = db.get_node(noeud) else {
             rapport
                 .en_quarantaine
@@ -631,7 +630,7 @@ impl ObrainSearchStore {
                     }
                     let nouveaux = existants.iter().any(Option::is_none);
                     let lot = if nouveaux {
-                        let lot = w.db.create_node(&[LABEL_LOT]);
+                        let lot = etiquettes::creer(w.db, LABEL_LOT);
                         let id_lot = uuid::Uuid::new_v4().to_string();
                         w.poser(lot, ID, Value::from(id_lot.clone()));
                         Some((lot, id_lot))
@@ -652,7 +651,7 @@ impl ObrainSearchStore {
                             }
                             None => {
                                 let (_, id_lot) = lot.as_ref().expect("lot créé");
-                                let noeud = w.db.create_node(&[g.label()]);
+                                let noeud = etiquettes::creer(w.db, g.label());
                                 w.poser(noeud, LOT, Value::from(id_lot.clone()));
                                 w.poser(noeud, ID, Value::from(p.id.clone()));
                                 w.poser(noeud, DOC, Value::from(p.json.clone()));
@@ -835,7 +834,7 @@ impl ObrainSearchStore {
     #[cfg(any(test, feature = "mock-store"))]
     #[doc(hidden)]
     pub fn noeuds_du_label(&self, label: &str) -> usize {
-        self.interne.db.store().nodes_by_label(label).len()
+        etiquettes::noeuds(&self.interne.db, label).len()
     }
 
     /// Test hook: how many nodes the RAW text index of `label` returns for `requete`

@@ -106,7 +106,7 @@ use uuid::Uuid;
 
 use super::liens::{self, Lie, Porteur};
 use super::project::{self, IndexProjets};
-use super::{task, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::{
     ComponentDependency, ComponentNode, ComponentType, ComponentUpdate, CouplingMatrix,
@@ -275,7 +275,7 @@ impl IndexEspaces {
         // marker. The children its edges reach, then the workspace, are deleted now,
         // before anything is read.
         let mut espace_supprime = false;
-        for noeud in db.store().nodes_by_label(ESPACE) {
+        for noeud in etiquettes::noeuds(db, ESPACE) {
             let marque = db.get_node(noeud).is_some_and(|n| {
                 n.get_property(SUPPRESSION)
                     .is_some_and(|v| !matches!(v, Value::Null))
@@ -496,7 +496,7 @@ fn charger<T>(
 ) -> Result<Vec<(NodeId, Uuid, T)>> {
     let store = db.store();
     let mut out = Vec::new();
-    for noeud in store.nodes_by_label(etiquette) {
+    for noeud in etiquettes::noeuds(db, etiquette) {
         let Some(n) = db.get_node(noeud) else {
             quarantaine(rapport, etiquette, noeud, "illisible");
             continue;
@@ -743,7 +743,7 @@ fn creer_noeud(
     liens: impl FnOnce(&ObrainDB, NodeId),
 ) -> Result<NodeId> {
     let db = w.db;
-    let noeud = db.create_node(&[etiquette]);
+    let noeud = etiquettes::creer(db, etiquette);
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
         w.poser(noeud, cle, valeur);

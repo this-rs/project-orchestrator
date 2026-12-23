@@ -63,7 +63,7 @@ use uuid::Uuid;
 
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, ObrainGraphStore};
+use super::{etiquettes, Ecriture, ObrainGraphStore};
 use crate::neo4j::models::{McpServerNode, McpToolNode};
 use crate::neo4j::traits::FederationStore;
 
@@ -184,11 +184,7 @@ impl IndexFederation {
         let mut brouillons = 0usize;
         let mut quarantaine = Vec::new();
 
-        let serveurs: Vec<NodeId> = store
-            .nodes_by_label(ETIQUETTE_SERVEUR)
-            .into_iter()
-            .collect();
-        for noeud in serveurs {
+        for noeud in etiquettes::noeuds(db, ETIQUETTE_SERVEUR) {
             let Some(n) = db.get_node(noeud) else {
                 quarantaine.push(format!("nœud McpServer {noeud:?} : illisible"));
                 continue;
@@ -217,8 +213,7 @@ impl IndexFederation {
             }
         }
 
-        let outils: Vec<NodeId> = store.nodes_by_label(ETIQUETTE_OUTIL).into_iter().collect();
-        for noeud in outils {
+        for noeud in etiquettes::noeuds(db, ETIQUETTE_OUTIL) {
             let Some(n) = db.get_node(noeud) else {
                 quarantaine.push(format!("nœud McpTool {noeud:?} : illisible"));
                 continue;
@@ -399,7 +394,7 @@ fn creer_noeud(
     etiquette: &'static str,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = w.db.create_node(&[etiquette]);
+    let noeud = etiquettes::creer(w.db, etiquette);
     #[cfg(any(test, feature = "mock-store"))]
     w.point(Interruption::ApresLeNoeud)?;
     w.poser(noeud, BROUILLON, Value::from(true));

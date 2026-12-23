@@ -105,7 +105,7 @@ use super::protocol::{
     facultative, json_attendu, marques, non_signe, relire, requise, supprimer, supprimer_detache,
     texte_attendu, texte_de, uuid_facultatif, uuid_requis, Fiche, Lecteur,
 };
-use super::{task, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::protocol::ProducedArtefact;
 use crate::neo4j::traits::ProtocolRunStore;
 use crate::protocol::{ProtocolRun, RunStatus, RuntimeState, StateVisit};
@@ -139,7 +139,7 @@ pub(super) fn supprimer_a_l_ouverture(db: &ObrainDB, runs: &[NodeId]) {
         return;
     }
     let ids: HashSet<String> = runs.iter().filter_map(|n| texte_de(db, *n, "id")).collect();
-    for etat in db.store().nodes_by_label(ETAT_RUNTIME) {
+    for etat in etiquettes::noeuds(db, ETAT_RUNTIME) {
         if texte_de(db, etat, "run_id").is_some_and(|run| ids.contains(&run)) {
             task::supprimer_a_l_ouverture(db, etat);
         }
@@ -361,7 +361,7 @@ fn decoder_maj(brut: &str) -> Result<Vec<(String, Value)>> {
 /// many; a marker that does not read is left, and its run is quarantined.
 fn achever_les_mises_a_jour(db: &ObrainDB) -> usize {
     let mut achevees = 0;
-    for noeud in db.store().nodes_by_label(RUN) {
+    for noeud in etiquettes::noeuds(db, RUN) {
         let Some(n) = db.get_node(noeud) else {
             continue;
         };
@@ -458,7 +458,7 @@ impl IndexRuns {
         // not there, its id is taken): kept by raw id, so a delete still reaches it
         // and the root-run guard still counts it (module doc).
         let servis: HashSet<NodeId> = index.runs.values().map(|f| f.noeud).collect();
-        for noeud in db.store().nodes_by_label(RUN) {
+        for noeud in etiquettes::noeuds(db, RUN) {
             if servis.contains(&noeud) {
                 continue;
             }
@@ -482,7 +482,7 @@ impl IndexRuns {
                 });
         }
         let servis: HashSet<NodeId> = index.etats.values().map(|f| f.noeud).collect();
-        for noeud in db.store().nodes_by_label(ETAT_RUNTIME) {
+        for noeud in etiquettes::noeuds(db, ETAT_RUNTIME) {
             if servis.contains(&noeud) {
                 continue;
             }
@@ -999,8 +999,7 @@ impl ProtocolRunStore for ObrainGraphStore {
                     n.get_property("id")
                         .and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()))
                 });
-                let etiquettes = db.get_node_labels(source).unwrap_or_default();
-                let est = |label: &str| etiquettes.iter().any(|e| *e == *label);
+                let est = |label: &str| etiquettes::porte(db, source, label);
                 let lu = if est("Note") {
                     let note = id.and_then(|id| etat.notes.consulter(id));
                     note.filter(|(_, noeud, _)| *noeud == source)
@@ -1593,8 +1592,9 @@ mod tests {
             let db = &store.interne.db;
             // A state of p, unreadable (no `name`).
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
-            db.create_node_with_props(
-                &["ProtocolState"],
+            etiquettes::creer_avec(
+                db,
+                "ProtocolState",
                 vec![
                     ("id", Value::from(Uuid::new_v4().to_string())),
                     ("protocol_id", Value::from(p.id.to_string())),
@@ -1602,8 +1602,9 @@ mod tests {
             );
             // A transition whose property names another protocol, linked to p by edge.
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
-            let t = db.create_node_with_props(
-                &["ProtocolTransition"],
+            let t = etiquettes::creer_avec(
+                db,
+                "ProtocolTransition",
                 vec![
                     ("id", Value::from(Uuid::new_v4().to_string())),
                     ("protocol_id", Value::from(Uuid::new_v4().to_string())),

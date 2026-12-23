@@ -27,7 +27,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Result};
 use obrain_common::types::{NodeId, Value};
 
-use super::{Creation, Durabilite, Ecriture, Interruption, ObrainGraphStore};
+use super::{etiquettes, Creation, Durabilite, Ecriture, Interruption, ObrainGraphStore};
 
 const LABEL: &str = "AdmissionTour";
 const NOM_WAL: &str = "substrate.wal";
@@ -98,7 +98,7 @@ pub(super) fn valider(cle: &Cle) -> Result<()> {
 /// Lit, sous le verrou d'écriture, la réservation portant ce tuple exact.
 /// Un nœud qui n'a pas les trois clés ne compte pas : il est lu comme partiel.
 fn trouver(w: &Ecriture<'_>, cle: &Cle) -> Option<Trouve> {
-    for noeud in w.db.store().nodes_by_label(LABEL) {
+    for noeud in etiquettes::noeuds(w.db, LABEL) {
         let Some(n) = w.db.get_node(noeud) else {
             continue;
         };
@@ -127,8 +127,7 @@ fn trouver(w: &Ecriture<'_>, cle: &Cle) -> Option<Trouve> {
 /// Prochain identifiant de tour : strictement supérieur à tout tour déjà inscrit,
 /// y compris après réouverture (il est relu dans la base, pas gardé en mémoire).
 fn prochain_tour(w: &Ecriture<'_>) -> i64 {
-    w.db.store()
-        .nodes_by_label(LABEL)
+    etiquettes::noeuds(w.db, LABEL)
         .into_iter()
         .filter_map(|noeud| {
             w.db.get_node(noeud)
@@ -170,7 +169,7 @@ pub(super) async fn reserver_jusqu_au_pending(
                 return Ok(Lecture::Existante(existante));
             }
             let tour = prochain_tour(w);
-            let noeud = w.db.create_node(&[LABEL]);
+            let noeud = etiquettes::creer(w.db, LABEL);
             // Chaque champ est une écriture séparée. Un crash avant le n-ième laisse
             // un nœud partiel : `trouver` le lit comme `Unknown`, jamais comme admis.
             w.point(Interruption::AvantEtape(1))?;
@@ -311,7 +310,7 @@ mod tests {
     }
 
     fn compte_tours(store: &ObrainGraphStore) -> usize {
-        store.interne.db.store().nodes_by_label(LABEL).len()
+        etiquettes::noeuds(&store.interne.db, LABEL).len()
     }
 
     /// Variable d'environnement qui fait de ce test un ENFANT. Le même test est le

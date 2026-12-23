@@ -201,7 +201,10 @@ fn mesurer_profil(noeuds: u32, profil: &str) -> Result<()> {
                 .add(node_print(etiquette(i), u64::from(i) + 1, &props));
             props
         },
-        |slot, props| cible.node_props(slot, props),
+        |slot, props| {
+            let siennes = &labels[slot as usize - 1..][..props.len()];
+            cible.node_props(slot, siennes, props.to_vec())
+        },
     )?;
     let (proprietes_aretes, duree_aretes) = ecrire_lots(
         aretes,

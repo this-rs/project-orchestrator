@@ -62,7 +62,7 @@ use uuid::Uuid;
 use super::plan::Entree as EntreePlan;
 use super::task::{self, ecritures, EntreeTache, SUPPRESSION};
 use super::vues::noeud_de_cet_id;
-use super::{step, Ecriture, Etat, ObrainGraphStore};
+use super::{etiquettes, step, Ecriture, Etat, ObrainGraphStore};
 use crate::neo4j::client::{pascal_to_snake_case, snake_to_pascal_case};
 use crate::neo4j::models::*;
 
@@ -413,7 +413,7 @@ pub(super) fn achever_les_suppressions(db: &ObrainDB, etiquettes: &[&str]) -> us
                 .is_some_and(|v| !matches!(v, Value::Null))
         })
     };
-    let noeuds = etiquettes.iter().flat_map(|e| db.store().nodes_by_label(e));
+    let noeuds = etiquettes.iter().flat_map(|e| etiquettes::noeuds(db, e));
     let marques: Vec<NodeId> = noeuds.filter(marque).collect();
     marques.into_iter().filter(|n| db.delete_node(*n)).count()
 }

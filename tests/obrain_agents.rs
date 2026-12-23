@@ -24,7 +24,7 @@ use project_orchestrator::notes::models::{
 };
 use project_orchestrator::notes::Note;
 use project_orchestrator::obrain::{
-    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::models::Protocol;
 use uuid::Uuid;
@@ -57,8 +57,7 @@ async fn with_engine<T: Send + 'static>(
 
 fn node_of(db: &ObrainDB, label: &str, id: Uuid) -> NodeId {
     let voulu = id.to_string();
-    db.store()
-        .nodes_by_label(label)
+    etiquettes::noeuds(db, label)
         .into_iter()
         .find(|n| {
             db.get_node(*n)
@@ -83,7 +82,7 @@ fn edges_out(db: &ObrainDB, label: &str, id: Uuid, type_: &str) -> usize {
 }
 
 fn count_label(db: &ObrainDB, label: &str) -> usize {
-    db.store().nodes_by_label(label).len()
+    etiquettes::noeuds(db, label).len()
 }
 
 fn prov(rule: &str, score: Option<f64>, at: &str) -> AccountableProvenance {
@@ -260,8 +259,7 @@ async fn ensure_agent_makes_the_self_once_and_a_facet_per_model() {
     let (agents, facet_edges) = with_engine(&base, move |db| {
         (
             count_label(db, "Agent"),
-            db.store()
-                .nodes_by_label("Agent")
+            etiquettes::noeuds(db, "Agent")
                 .into_iter()
                 .map(|n| {
                     db.store()
@@ -319,8 +317,7 @@ async fn ensure_agent_cut_at_every_write_converges_on_retry() {
         let (agents, edges) = with_engine(&base, move |db| {
             (
                 count_label(db, "Agent"),
-                db.store()
-                    .nodes_by_label("Agent")
+                etiquettes::noeuds(db, "Agent")
                     .into_iter()
                     .map(|n| db.store().edges_from(n, Direction::Outgoing).len())
                     .sum::<usize>(),
@@ -703,7 +700,7 @@ async fn an_unreadable_agent_is_quarantined_and_its_id_is_reserved() {
     store.close().await.unwrap();
     drop(store);
     with_engine(&base, move |db| {
-        let n = db.create_node(&["Agent"]);
+        let n = etiquettes::creer(db, "Agent");
         db.set_node_property(n, "id", Value::from(root.to_string()));
         db.set_node_property(n, "kind", Value::from("bogus"));
         db.set_node_property(n, "created_at", Value::from("2026-01-01T00:00:00Z"));
@@ -740,7 +737,7 @@ async fn an_agent_with_a_zoned_creation_date_is_served() {
     store.close().await.unwrap();
     drop(store);
     with_engine(&base, move |db| {
-        let n = db.create_node(&["Agent"]);
+        let n = etiquettes::creer(db, "Agent");
         db.set_node_property(n, "id", Value::from(root.to_string()));
         db.set_node_property(n, "kind", Value::from("self"));
         db.set_node_property(
@@ -1629,7 +1626,7 @@ async fn a_quarantined_milestone_of_the_project_refuses_the_pm_graph() {
     drop(store);
     let (pid, mid) = (p.id, Uuid::new_v4());
     with_engine(&base, move |db| {
-        let n = db.create_node(&["Milestone"]);
+        let n = etiquettes::creer(db, "Milestone");
         db.set_node_property(n, "id", Value::from(mid.to_string()));
         db.set_node_property(n, "project_id", Value::from(pid.to_string()));
         // No title: quarantined.
@@ -1657,7 +1654,7 @@ async fn a_quarantined_release_of_the_project_refuses_the_pm_graph() {
     drop(store);
     let (pid, rid) = (p.id, Uuid::new_v4());
     with_engine(&base, move |db| {
-        let n = db.create_node(&["Release"]);
+        let n = etiquettes::creer(db, "Release");
         db.set_node_property(n, "id", Value::from(rid.to_string()));
         db.set_node_property(n, "project_id", Value::from(pid.to_string()));
         // No version: quarantined.

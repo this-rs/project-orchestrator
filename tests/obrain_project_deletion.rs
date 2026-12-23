@@ -17,7 +17,7 @@ use obrain_engine::ObrainDB;
 use project_orchestrator::neo4j::models::{MilestoneNode, ProjectNode};
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, Note, NoteStatus, NoteType};
-use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
+use project_orchestrator::obrain::{etiquettes, Interruption, ObrainGraphStore};
 use uuid::Uuid;
 
 /// A project with one entity of each kind, a decision of its task, a note, and the code of another base
@@ -102,7 +102,7 @@ impl World {
 /// How many nodes of each label the base has.
 fn labels(db: &ObrainDB) -> Vec<(String, usize)> {
     let labels = db.store().all_labels().into_iter();
-    let counted = labels.map(|label| (label.clone(), db.store().nodes_by_label(&label).len()));
+    let counted = labels.map(|label| (label.clone(), etiquettes::noeuds(db, &label).len()));
     let mut counted: Vec<_> = counted.filter(|(_, n)| *n > 0).collect();
     counted.sort();
     counted

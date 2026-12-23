@@ -52,7 +52,7 @@ use super::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use super::trigger::creer_noeud;
 use super::vecteur::{self, Embedding};
 use super::vues::{en_nombre, texte, voisins};
-use super::{trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::graph::models::DistributionSummary;
 use crate::neo4j::unsigned::unsigned;
 
@@ -280,7 +280,7 @@ impl IndexTrajectoires {
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Self {
         let store = db.store();
         let mut index = Self::default();
-        for noeud in store.nodes_by_label(TRAJECTOIRE) {
+        for noeud in etiquettes::noeuds(db, TRAJECTOIRE) {
             let n = db.get_node(noeud);
             let porte = |cle| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
             let vide = n.as_ref().is_some_and(|n| n.properties.is_empty());
@@ -307,7 +307,7 @@ impl IndexTrajectoires {
             }
         }
         for genre in [Genre::Outil, Genre::Entite] {
-            for noeud in store.nodes_by_label(genre.forme().0) {
+            for noeud in etiquettes::noeuds(db, genre.forme().0) {
                 let n = db.get_node(noeud);
                 if n.is_none_or(|n| n.properties.is_empty() || n.get_property(BROUILLON).is_some())
                 {
@@ -321,7 +321,7 @@ impl IndexTrajectoires {
         }
         // A decision is linked before it says anything, and a deletion takes this link first: one that has
         // none is what a stop left, or what a trajectory that went above held.
-        for noeud in store.nodes_by_label(DECISION) {
+        for noeud in etiquettes::noeuds(db, DECISION) {
             if voisins(db, noeud, Direction::Incoming, CONTIENT).is_empty() {
                 supprimer_a_l_ouverture(db, noeud);
                 continue;
@@ -338,7 +338,7 @@ impl IndexTrajectoires {
 /// Writes a trajectory: its node, a draft, then its decisions in their order, each whole with its link.
 fn ecrire_une_trajectoire(w: &mut Ecriture<'_>, t: &Trajectory) -> Result<Ecrite> {
     w.etape()?;
-    let noeud = w.db.create_node(&[TRAJECTOIRE]);
+    let noeud = etiquettes::creer(w.db, TRAJECTOIRE);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes(t) {
@@ -350,7 +350,7 @@ fn ecrire_une_trajectoire(w: &mut Ecriture<'_>, t: &Trajectory) -> Result<Ecrite
     let mut decisions: Vec<(Uuid, NodeId)> = Vec::with_capacity(ordonnees.len());
     for d in ordonnees {
         w.etape()?;
-        let decision = w.db.create_node(&[DECISION]);
+        let decision = etiquettes::creer(w.db, DECISION);
         w.etape()?;
         w.db.create_edge(noeud, decision, CONTIENT);
         if let Some((_, precedente)) = decisions.last() {

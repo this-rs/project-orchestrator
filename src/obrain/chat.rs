@@ -94,7 +94,7 @@ mod effort;
 use super::code::plus_proches;
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
 use super::vecteur::{Embedding, VecteurStocke};
-use super::{conversations, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{conversations, etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::chat::anchor::{
     self, Anchor, AnchorActor, AnchorError, AnchorEvent, AnchorEventKind, AnchorOp, AnchorPage,
     AnchorRole, AnchorSet, AnchorSetChange, AnchorState, AnchorTargetType, BackfillReport,
@@ -1011,7 +1011,7 @@ impl IndexChat {
         let mut supprimees: HashMap<Uuid, NodeId> = HashMap::new();
 
         // Sessions, then their edges.
-        for noeud in store.nodes_by_label(SESSION) {
+        for noeud in etiquettes::noeuds(db, SESSION) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -1121,7 +1121,7 @@ impl IndexChat {
 
         // Events.
         let mut evenements: Vec<(Uuid, EntreeEvenement)> = Vec::new();
-        for noeud in store.nodes_by_label(EVENEMENT) {
+        for noeud in etiquettes::noeuds(db, EVENEMENT) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1178,7 +1178,7 @@ impl IndexChat {
         }
 
         // LlmSetting.
-        for noeud in store.nodes_by_label(REGLAGE) {
+        for noeud in etiquettes::noeuds(db, REGLAGE) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1207,7 +1207,7 @@ impl IndexChat {
         }
 
         // Episodes.
-        for noeud in store.nodes_by_label(EPISODE) {
+        for noeud in etiquettes::noeuds(db, EPISODE) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1261,7 +1261,7 @@ impl IndexChat {
 
         // Anchors.
         let mut ancres: Vec<EntreeAncre> = Vec::new();
-        for noeud in store.nodes_by_label(ANCRE) {
+        for noeud in etiquettes::noeuds(db, ANCRE) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1304,7 +1304,7 @@ impl IndexChat {
 
         // Anchor journal.
         let mut evt_ancres: Vec<EntreeEvenementAncre> = Vec::new();
-        for noeud in store.nodes_by_label(EVENEMENT_ANCRE) {
+        for noeud in etiquettes::noeuds(db, EVENEMENT_ANCRE) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1348,7 +1348,7 @@ impl IndexChat {
 
         // Execution-place events.
         let mut lieux: Vec<EntreeLieu> = Vec::new();
-        for noeud in store.nodes_by_label(LIEU) {
+        for noeud in etiquettes::noeuds(db, LIEU) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1378,7 +1378,7 @@ impl IndexChat {
         }
 
         // Segments.
-        for noeud in store.nodes_by_label(SEGMENT) {
+        for noeud in etiquettes::noeuds(db, SEGMENT) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1425,7 +1425,7 @@ impl IndexChat {
         }
 
         // Boundaries.
-        for noeud in store.nodes_by_label(FRONTIERE) {
+        for noeud in etiquettes::noeuds(db, FRONTIERE) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1470,7 +1470,7 @@ impl IndexChat {
         }
 
         // Agent identity root.
-        for noeud in store.nodes_by_label(RACINE_AGENT) {
+        for noeud in etiquettes::noeuds(db, RACINE_AGENT) {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
@@ -1524,7 +1524,7 @@ fn creer_noeud(
     etiquette: &'static str,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = w.db.create_node(&[etiquette]);
+    let noeud = etiquettes::creer(w.db, etiquette);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
@@ -1624,7 +1624,7 @@ impl ChatStore for ObrainGraphStore {
                     }
                 }
                 let proprietes = proprietes_session(&n);
-                let noeud = w.db.create_node(&[SESSION]);
+                let noeud = etiquettes::creer(w.db, SESSION);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {
@@ -4059,7 +4059,7 @@ mod tests {
     }
 
     fn noeuds(store: &ObrainGraphStore, etiquette: &str) -> usize {
-        store.interne.db.store().nodes_by_label(etiquette).len()
+        etiquettes::noeuds(&store.interne.db, etiquette).len()
     }
 
     fn segmentation() -> Segmenter {
@@ -4546,14 +4546,14 @@ mod tests {
         // What a corruption leaves: a node of the conversation whose JSON is unreadable.
         {
             let db = &store.interne.db;
-            let n = db.create_node(&[SEGMENT]);
+            let n = etiquettes::creer(db, SEGMENT);
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, "conversation", Value::from("conv"));
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, "id", Value::from("abime"));
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(n, "json", Value::from("{pas du json"));
-            let f = db.create_node(&[FRONTIERE]);
+            let f = etiquettes::creer(db, FRONTIERE);
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
             db.set_node_property(f, "conversation", Value::from("conv"));
             // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
@@ -4879,11 +4879,7 @@ mod tests {
             .with_timezone(&Utc);
         let publie = store.list_execution_place_events(e.task_id).await.unwrap();
         assert_eq!(publie[0].at, attendu);
-        let brut = store
-            .interne
-            .db
-            .store()
-            .nodes_by_label(LIEU)
+        let brut = etiquettes::noeuds(&store.interne.db, LIEU)
             .into_iter()
             .next()
             .and_then(|n| store.interne.db.get_node(n))

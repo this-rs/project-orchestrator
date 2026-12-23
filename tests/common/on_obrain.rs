@@ -5,7 +5,9 @@ use std::path::Path;
 
 use obrain_common::types::NodeId;
 use obrain_engine::ObrainDB;
-use project_orchestrator::obrain::{Creation, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO};
+use project_orchestrator::obrain::{
+    etiquettes, Creation, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+};
 
 use super::code_graph::CodeBase;
 
@@ -51,7 +53,7 @@ pub fn node_of(db: &ObrainDB, label: &str, key: &str, value: &str) -> NodeId {
         let found = db.get_node(*n).and_then(|n| n.get_property(key).cloned());
         found.is_some_and(|v| v.as_str() == Some(value))
     };
-    let mut nodes = db.store().nodes_by_label(label).into_iter();
+    let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
 }
 

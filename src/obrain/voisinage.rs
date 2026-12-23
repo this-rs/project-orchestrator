@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::entites::{etiquette, noeud_de};
 use super::vues::{en_nombre, texte, voisins};
-use super::{lire_l_etat, Etat, ObrainGraphStore};
+use super::{etiquettes, lire_l_etat, Etat, ObrainGraphStore};
 use crate::episodes::distill_models::SharingConsent;
 use crate::graph::neighborhood::{
     edge_weight, entity_kind, kind_for_labels, rel_types_for, EntityKind, Layer, Met,
@@ -141,10 +141,6 @@ fn consentement(n: &Node) -> SharingConsent {
     lu.unwrap_or_default()
 }
 
-fn etiquettes(n: &Node) -> Vec<String> {
-    n.labels.iter().map(|l| l.to_string()).collect()
-}
-
 /// The project that a node says that it is of: by its property, or through the plan that it hangs from,
 /// which says it by a property or by an edge. `None` when nothing says it.
 fn proprietaire(db: &ObrainDB, noeud: NodeId, n: &Node) -> Option<String> {
@@ -154,7 +150,7 @@ fn proprietaire(db: &ObrainDB, noeud: NodeId, n: &Node) -> Option<String> {
         ("Plan", "HAS_PLAN"),
     ];
     let dit = |noeud| texte(db, noeud, "project_id").filter(|dit| !dit.is_empty());
-    let (mut dite, mut noeud) = (etiquettes(n).into_iter().next()?, noeud);
+    let (mut dite, mut noeud) = (etiquettes::du_lu(n)?, noeud);
     let mut projet = dit(noeud);
     for (genre, relation) in AU_DESSUS {
         if projet.is_none() && dite == genre {
@@ -276,8 +272,8 @@ fn autour(
     au_plus: usize,
 ) -> Vec<Met<NodeId>> {
     let store = db.store();
-    let genre = store.get_node(noeud).map(|n| etiquettes(&n));
-    let Some(genre) = genre.as_deref().and_then(kind_for_labels) else {
+    let genre = etiquette(db, noeud);
+    let Some(genre) = genre.and_then(|dite| kind_for_labels(&[dite])) else {
         return Vec::new();
     };
     // The other end, the relation, whether it leaves this node, its weight.
@@ -311,7 +307,7 @@ fn autour(
     for (autre, relation, sort, poids) in liens {
         let lu = lus.entry(autre).or_insert_with(|| {
             let n = db.get_node(autre)?;
-            let genre = kind_for_labels(&etiquettes(&n))?;
+            let genre = kind_for_labels(&[etiquettes::du_lu(&n)?])?;
             let texte = |cle: &str| n.get_property(cle)?.as_str().map(str::to_string);
             let id = texte("id")
                 .or_else(|| texte("path"))

@@ -84,7 +84,7 @@ use uuid::Uuid;
 use super::task::{supprimer_a_l_ouverture, SUPPRESSION};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::file_uid::{
     canonical_path_update, canonical_root, declared_root_of, try_canonical_root, PathPolicy,
 };
@@ -192,7 +192,7 @@ impl IndexProjets {
         let store = db.store();
         let mut index = Self::default();
         let mut rapport = RapportOuverture::default();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -374,7 +374,7 @@ impl ObrainGraphStore {
                 let mut scannes = 0usize;
                 {
                     let etat = w.index()?;
-                    let sur_disque = w.db.store().nodes_by_label(LABEL).len();
+                    let sur_disque = etiquettes::noeuds(w.db, LABEL).len();
                     if sur_disque != etat.projets.par_id.len() {
                         bail!(
                             "ensure_project_canonical_paths : {} nœud(s) Project que ce backend \
@@ -507,7 +507,7 @@ impl ProjectStore for ObrainGraphStore {
                         );
                     }
                 }
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeNoeud)?;
                 w.poser(noeud, BROUILLON, Value::from(true));

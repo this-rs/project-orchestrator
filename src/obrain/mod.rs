@@ -127,6 +127,8 @@ mod document;
 mod enrichissement;
 mod entites;
 mod epistemique;
+#[doc(hidden)]
+pub mod etiquettes;
 mod featuregraph;
 mod federation;
 mod liens;
@@ -385,8 +387,9 @@ pub enum Durabilite {
 /// `substrate.meta` is an obrain base; only one with this file is a PO base.
 pub const MARQUEUR_PO: &str = "po-obrain-base";
 /// Its content: the schema of what PO writes in the base. Bumped by a lot that
-/// changes the shape of a node this backend writes.
-pub const SCHEMA_PO: &str = "schema = 1\n";
+/// changes the shape of a node this backend writes. 2: the labels that a base holds in
+/// small numbers share one (`etiquettes.rs`).
+pub const SCHEMA_PO: &str = "schema = 2\n";
 
 /// Flush the directory entry of `dir` (a rename is durable only once its
 /// directory is).
@@ -959,11 +962,15 @@ impl ObrainGraphStore {
         }
         if chemin.join("substrate.meta").is_file() {
             if !base_marker_valid(chemin) {
+                let dit = std::fs::read_to_string(chemin.join(MARQUEUR_PO));
                 bail!(
                     "{} est une base obrain mais pas une base PO : le marqueur `{MARQUEUR_PO}` \
-                     manque ou est invalide. Une base d'un autre outil ne s'ouvre pas ici ; une \
-                     base migrée le porte. Rien n'a été touché",
-                    chemin.display()
+                     manque ou est invalide (attendu : « {} », lu : « {} »). Une base d'un autre \
+                     outil ou d'une autre version de PO ne s'ouvre pas ici ; une base migrée le \
+                     porte. Rien n'a été touché",
+                    chemin.display(),
+                    SCHEMA_PO.trim(),
+                    dit.unwrap_or_default().trim()
                 );
             }
             return Ok(false);
@@ -1050,10 +1057,12 @@ impl ObrainGraphStore {
             )
         };
         let mut inacheves = RapportOuverture::default();
+        etiquettes::achever(&db, &mut inacheves);
         // Before the projects: what they were being given is written on them.
         code::changements::achever(&db, &mut inacheves);
         let (projets, mut rapport) =
             project::IndexProjets::reconstruire(&db).with_context(contexte)?;
+        rapport.brouillons_supprimes += inacheves.brouillons_supprimes;
         rapport.mises_a_jour_achevees += inacheves.mises_a_jour_achevees;
         rapport.suppressions_achevees += inacheves.suppressions_achevees;
         rapport.en_quarantaine.extend(inacheves.en_quarantaine);
@@ -1491,40 +1500,61 @@ mod tests {
     /// on the line above, with their reason.
     #[test]
     fn every_property_write_goes_through_the_single_pass_point() {
+        let appels = ["set_node_property(", "set_edge_property(", "_with_props("];
+        // `mod.rs` holds the pass point; `mesure.rs` is the test-only bulk loader.
+        let fautes = appels_sans_excuse(&appels, &["mod.rs", "mesure.rs"], "// hors-poser:");
+        assert!(
+            fautes.is_empty(),
+            "property writes outside `Ecriture::poser`: {fautes:#?}"
+        );
+    }
+
+    /// A label named to the engine takes one of its 64 bits: `etiquettes.rs` alone does it. The nodes
+    /// that a test makes by hand are excused by the same line as above.
+    #[test]
+    fn no_other_module_names_a_label_to_the_engine() {
+        // Without their dot, or this list would be found too.
+        let appels = [
+            "create_node(",
+            "create_node_with_props(",
+            "nodes_by_label",
+            "get_node_labels(",
+            "node_has_label(",
+            "all_labels(",
+            "labels",
+        ];
+        let appels = appels.map(|appel| format!(".{appel}"));
+        let fautes = appels_sans_excuse(&appels, &["etiquettes.rs", "mesure.rs"], "// hors-poser:");
+        assert!(fautes.is_empty(), "{fautes:#?}");
+    }
+
+    /// The lines of this directory that make one of these calls, but for these files and for the lines
+    /// that follow this excuse.
+    fn appels_sans_excuse(appels: &[impl AsRef<str>], sauf: &[&str], excuse: &str) -> Vec<String> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/obrain");
         let mut fautes = Vec::new();
         let mut a_lire = vec![dir];
         while let Some(chemin) = a_lire.pop() {
             if chemin.is_dir() {
-                a_lire.extend(
-                    std::fs::read_dir(&chemin)
-                        .unwrap()
-                        .map(|e| e.unwrap().path()),
-                );
+                let contenu = std::fs::read_dir(&chemin).unwrap();
+                a_lire.extend(contenu.map(|e| e.unwrap().path()));
                 continue;
             }
             let nom = chemin.file_name().unwrap().to_string_lossy().into_owned();
-            // `mod.rs` holds the pass point; `mesure.rs` is the test-only bulk loader.
-            if !nom.ends_with(".rs") || nom == "mod.rs" || nom == "mesure.rs" {
+            if !nom.ends_with(".rs") || sauf.contains(&nom.as_str()) {
                 continue;
             }
             let texte = std::fs::read_to_string(&chemin).unwrap();
             let lignes: Vec<&str> = texte.lines().collect();
             for (i, ligne) in lignes.iter().enumerate() {
                 let code = ligne.split("//").next().unwrap_or("");
-                let ecrit = ["set_node_property(", "set_edge_property(", "_with_props("]
-                    .iter()
-                    .any(|m| code.contains(m));
-                let excuse = i > 0 && lignes[i - 1].trim_start().starts_with("// hors-poser:");
-                if ecrit && !excuse {
+                let excusee = i > 0 && lignes[i - 1].trim_start().starts_with(excuse);
+                if appels.iter().any(|appel| code.contains(appel.as_ref())) && !excusee {
                     fautes.push(format!("{nom}:{} {}", i + 1, ligne.trim()));
                 }
             }
         }
-        assert!(
-            fautes.is_empty(),
-            "property writes outside `Ecriture::poser`: {fautes:#?}"
-        );
+        fautes
     }
 
     #[test]

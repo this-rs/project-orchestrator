@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
+use crate::obrain::etiquettes;
+
 pub type Props = Vec<(&'static str, Value)>;
 
 /// Content fingerprint of one label (nodes) or one type (relationships).
@@ -258,7 +260,8 @@ impl TargetWriter {
         })
     }
 
-    /// Nodes (one label each, slot = rank + 1) and links (slots of their ends).
+    /// Nodes (one label each, slot = rank + 1) and links (slots of their ends). A base has 64 labels at
+    /// most: see [`crate::obrain::etiquettes`].
     pub fn structure(
         &self,
         labels: &[&str],
@@ -266,15 +269,19 @@ impl TargetWriter {
         dst: &[u32],
         types: &[&str],
     ) -> Result<(u32, u64)> {
+        let given: Vec<&str> = labels.iter().map(|l| etiquettes::ecrite(l).0).collect();
         self.db
-            .bulk_import_refs(labels, src, dst, types)
+            .bulk_import_refs(&given, src, dst, types)
             .map_err(|e| anyhow::anyhow!("bulk_import_refs: {e}"))
     }
 
-    /// Properties of the nodes of slots `first..first + batch.len()`.
-    pub fn node_props(&self, first: u32, batch: &[Props]) -> Result<u64> {
+    /// Properties of the nodes of slots `first..first + batch.len()`, whose labels are these.
+    pub fn node_props(&self, first: u32, labels: &[&str], mut batch: Vec<Props>) -> Result<u64> {
+        for (label, props) in labels.iter().zip(&mut batch) {
+            props.extend(etiquettes::ecrite(label).1);
+        }
         self.db
-            .bulk_import_props(first, batch)
+            .bulk_import_props(first, &batch)
             .map_err(|e| anyhow::anyhow!("bulk_import_props(slot {first}): {e}"))
     }
 
@@ -326,22 +333,15 @@ pub fn read_back(dest: &Path, nodes: u64, links: u64) -> Result<Prints> {
             "node slot {slot} carries {} labels in the target",
             node.labels.len()
         );
-        let props = read_props(&node.properties);
-        let (properties, hash) = entity_hash(
-            node.labels[0].as_str(),
-            None,
-            Some(slot),
-            props.iter().map(|(k, v)| (*k, *v)),
-        );
-        prints
-            .nodes
-            .entry(node.labels[0].to_string())
-            .or_default()
-            .add(Print {
-                entities: 1,
-                properties,
-                hash,
-            });
+        let label = etiquettes::du_lu(&node)
+            .with_context(|| format!("node slot {slot} does not say its label"))?;
+        let (properties, hash) =
+            entity_hash(&label, None, Some(slot), etiquettes::proprietes(&node));
+        prints.nodes.entry(label).or_default().add(Print {
+            entities: 1,
+            properties,
+            hash,
+        });
     }
     for slot in 1..=links {
         if slot % 300_000 == 0 {
@@ -383,16 +383,13 @@ pub fn opening_report(dest: &Path) -> Result<crate::obrain::RapportOuverture> {
     Ok(report)
 }
 
-/// The engine's own per-label and per-type counters, read-only (O(1): they do
-/// not scan). Labels and types holding nothing are left out.
+/// The engine's own per-label and per-type counters, read-only: they do not
+/// scan, but for the nodes that share a label. Labels and types holding nothing
+/// are left out.
 pub fn engine_counts(dest: &Path) -> Result<(BTreeMap<String, u64>, BTreeMap<String, u64>)> {
     let db = ObrainDB::open_read_only(dest)
         .map_err(|e| anyhow::anyhow!("opening the target read-only: {e}"))?;
-    let nodes = db
-        .label_counts()
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
-        .collect();
+    let nodes = etiquettes::comptes(&db);
     let mut links = BTreeMap::new();
     for name in db.store().all_edge_types() {
         let n = db.edge_count_by_type(&name).unwrap_or(0);
@@ -416,7 +413,7 @@ mod tests {
 
     fn sample() -> (Vec<&'static str>, Vec<u32>, Vec<u32>, Vec<&'static str>) {
         (
-            vec!["Project", "Project", "Task"],
+            vec!["Project", "Project", "Task", "Forgotten"],
             vec![1, 3],
             vec![3, 2],
             vec!["HAS_TASK", "HAS_TASK"],
@@ -429,11 +426,12 @@ mod tests {
             vec![("name", Value::String("a".into())), ("n", Value::Int64(-1))],
             vec![("name", Value::String("b".into()))],
             vec![("t", Value::Float64(0.5))],
+            vec![("kept", Value::Bool(true))],
         ];
         let edge_props: Vec<Props> = vec![vec![("w", Value::Int64(-7))], vec![]];
         let w = TargetWriter::create(dest).unwrap();
         w.structure(&labels, &src, &dst, &types).unwrap();
-        w.node_props(1, &node_props).unwrap();
+        w.node_props(1, &labels, node_props.clone()).unwrap();
         w.edge_props(1, &edge_props).unwrap();
         w.finish().unwrap();
         let mut p = Prints::default();
@@ -457,7 +455,7 @@ mod tests {
         let d = dir();
         let dest = d.path().join("base");
         let expected = write(&dest);
-        let got = read_back(&dest, 3, 2).unwrap();
+        let got = read_back(&dest, 4, 2).unwrap();
         assert_eq!(expected.first_difference(&got), None);
         assert_eq!(got.nodes["Project"].entities, 2);
         assert_eq!(got.nodes["Project"].properties, 3);
@@ -499,7 +497,7 @@ mod tests {
         );
         let p = expected.nodes.get_mut("Project").unwrap();
         p.hash = p.hash.wrapping_sub(honest.hash).wrapping_add(altered.hash);
-        let got = read_back(&dest, 3, 2).unwrap();
+        let got = read_back(&dest, 4, 2).unwrap();
         let why = expected.first_difference(&got).unwrap();
         assert!(
             why.contains("label 'Project'") && why.contains("fingerprint"),
@@ -513,7 +511,7 @@ mod tests {
         let dest = d.path().join("base");
         let mut expected = write(&dest);
         expected.nodes.get_mut("Task").unwrap().entities += 1;
-        let got = read_back(&dest, 3, 2).unwrap();
+        let got = read_back(&dest, 4, 2).unwrap();
         let why = expected.first_difference(&got).unwrap();
         assert!(
             why.contains("'Task'") && why.contains("2 in the source, 1"),

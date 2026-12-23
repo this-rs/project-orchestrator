@@ -121,8 +121,8 @@ use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
 use super::note::ancres;
 use super::{
-    code, commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
-    RapportOuverture,
+    code, commit, decision, etiquettes, plan, project, step, Ecriture, Etat, NonPorte,
+    ObrainGraphStore, RapportOuverture,
 };
 use crate::neo4j::models::*;
 use crate::neo4j::plan::{compute_waves_from_graph, WaveComputationResult};
@@ -687,14 +687,10 @@ impl IndexTaches {
         let mut etape_de_noeud: HashMap<NodeId, Uuid> = HashMap::new();
 
         let type_de = |a: EdgeId| db.get_edge(a).map(|e| e.edge_type.to_string());
-        let etiquette = |n: NodeId| {
-            db.get_node_labels(n)
-                .and_then(|l| l.into_iter().next())
-                .unwrap_or_default()
-        };
+        let etiquette = |n: NodeId| etiquettes::de(db, n).unwrap_or_default();
 
         // ---- Tasks ----
-        for noeud in store.nodes_by_label(LABEL_TACHE) {
+        for noeud in etiquettes::noeuds(db, LABEL_TACHE) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -812,7 +808,7 @@ impl IndexTaches {
         // A plan quarantined by `plan.rs` (unreadable, or a second node of a taken
         // id): its tasks cannot be read, so its plan-level reads refuse rather than
         // answer "no task".
-        for noeud in store.nodes_by_label("Plan") {
+        for noeud in etiquettes::noeuds(db, "Plan") {
             if plan_de_noeud.contains_key(&noeud) {
                 continue;
             }
@@ -826,7 +822,7 @@ impl IndexTaches {
         }
 
         // ---- Steps ----
-        for noeud in store.nodes_by_label(LABEL_ETAPE) {
+        for noeud in etiquettes::noeuds(db, LABEL_ETAPE) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -900,7 +896,7 @@ impl IndexTaches {
         }
 
         // ---- Day plans ----
-        for noeud in store.nodes_by_label(LABEL_JOUR) {
+        for noeud in etiquettes::noeuds(db, LABEL_JOUR) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -1140,7 +1136,7 @@ pub(super) fn creer_sous_brouillon(
     parent: Option<(NodeId, &str)>,
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = w.db.create_node(&[etiquette]);
+    let noeud = etiquettes::creer(w.db, etiquette);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {

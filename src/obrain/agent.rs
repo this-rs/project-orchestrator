@@ -87,7 +87,7 @@ use super::trigger::{
     charger, cle_reservee, creer_noeud, indexer, instant, refus_reserve, requise, texte,
     uuid_requis, Lecteur,
 };
-use super::{lire_l_etat, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, lire_l_etat, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::graph::rules::{
     rank_foundation, AccountableProvenance, AgentKnowledge, FoundationCandidate, KnowledgeScope,
     FOUNDATION_CANDIDATE_BOUND, FOUNDATION_ENERGY, STRONG_LINK_MIN_WEIGHT, USABLE_LABELS,
@@ -259,18 +259,16 @@ fn resoudre(w: &Ecriture<'_>, cible: &Cible) -> Result<Option<NodeId>> {
         Cible::Episode(id) => Ok(w.index()?.chat.noeud_d_episode(*id)),
         Cible::Etiquette(label, id) => {
             let voulu = id.to_string();
-            let trouves: Vec<NodeId> =
-                w.db.store()
-                    .nodes_by_label(label)
-                    .into_iter()
-                    .filter(|n| {
-                        w.db.get_node(*n).is_some_and(|nd| {
-                            nd.get_property("id")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| s == voulu)
-                        })
+            let trouves: Vec<NodeId> = etiquettes::noeuds(w.db, label)
+                .into_iter()
+                .filter(|n| {
+                    w.db.get_node(*n).is_some_and(|nd| {
+                        nd.get_property("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s == voulu)
                     })
-                    .collect();
+                })
+                .collect();
             match trouves.as_slice() {
                 [] => Ok(None),
                 [n] => Ok(Some(*n)),
@@ -281,10 +279,6 @@ fn resoudre(w: &Ecriture<'_>, cible: &Cible) -> Result<Option<NodeId>> {
             }
         }
     }
-}
-
-fn etiquettes(db: &ObrainDB, noeud: NodeId) -> Vec<String> {
-    db.get_node_labels(noeud).unwrap_or_default()
 }
 
 fn propriete_texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
@@ -596,7 +590,7 @@ impl ObrainGraphStore {
                     };
                     if &*e.edge_type != SAIT
                         || e.get_property("rule").and_then(|v| v.as_str()) != Some(regle.as_str())
-                        || !etiquettes(w.db, cible).iter().any(|l| l == "Note")
+                        || !etiquettes::porte(w.db, cible, "Note")
                     {
                         continue;
                     }
@@ -718,7 +712,7 @@ impl ObrainGraphStore {
                 let Some(e) = db.get_edge(arete) else {
                     continue;
                 };
-                if &*e.edge_type != SAIT || !etiquettes(db, cible).iter().any(|l| l == "Note") {
+                if &*e.edge_type != SAIT || !etiquettes::porte(db, cible, "Note") {
                     continue;
                 }
                 let quoi = format!("arête KNOWS de l'agent {agent_id}");

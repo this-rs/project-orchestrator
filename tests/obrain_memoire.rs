@@ -28,7 +28,7 @@ use project_orchestrator::neurons::synaptic_shadow::{
 };
 use project_orchestrator::notes::{EntityType, MemoryHorizon, Note, NoteStatus, NoteType};
 use project_orchestrator::obrain::{
-    Creation, Durabilite, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Durabilite, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::Protocol;
 use uuid::Uuid;
@@ -64,8 +64,7 @@ async fn base_brute<R: Send + 'static>(
 }
 
 fn noeud(db: &ObrainDB, label: &str, id: Uuid) -> obrain_common::types::NodeId {
-    db.store()
-        .nodes_by_label(label)
+    etiquettes::noeuds(db, label)
         .into_iter()
         .find(|n| {
             db.get_node(*n).and_then(|x| {
@@ -2542,8 +2541,7 @@ async fn the_audit_finds_the_four_kinds_of_gap_and_counts_every_relationship() {
     }
     let (pid, qid, n2i, n1i) = (p.id.to_string(), q.id.to_string(), n2.id, n1.id);
     let recensement = base_brute(&base, move |db| {
-        let mk =
-            |label: &str, props: Vec<(&str, Value)>| db.create_node_with_props(&[label], props);
+        let mk = |label: &str, props: Vec<(&str, Value)>| etiquettes::creer_avec(db, label, props);
         let (d1, d2) = (Uuid::new_v4(), Uuid::new_v4());
         let decision = |id: Uuid, projet: &str, desc: &str| {
             mk(

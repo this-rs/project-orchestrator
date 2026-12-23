@@ -94,7 +94,7 @@ use super::trigger::{
     booleen, charger, cle_reservee, creer, entier, facultative, flottant, indexer, json_facultatif,
     refus_reserve, relire, requise, supprimer, texte, uuid_requis, Fiche, Lecteur,
 };
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::chat::provider::cognitive::decision::{CognitiveDecision, DecisionOutcome};
 use crate::chat::provider::cognitive::store::{ArmKey, ArmObservation, ArmStats, DecisionFilter};
 use crate::graph::models::{
@@ -454,7 +454,7 @@ pub(super) fn poser_par_marqueur(
 /// read is left in place and its node stays unreadable (`lire_*` refuse a node that
 /// still carries one).
 pub(super) fn achever_les_mises_a_jour(db: &ObrainDB, label: &str) -> usize {
-    let noeuds = db.store().nodes_by_label(label).into_iter();
+    let noeuds = etiquettes::noeuds(db, label).into_iter();
     noeuds.filter(|n| achever_la_mise_a_jour(db, *n)).count()
 }
 

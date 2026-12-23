@@ -31,7 +31,7 @@ use super::{IndexCode, CONTIENT, ETIQUETTE_FICHIER};
 use crate::neo4j::traits::FeatureGraphStore;
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use crate::obrain::vues::texte;
-use crate::obrain::{Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::parser::noise_filter::builtin_names;
 
 /// On a file: it is being deleted, with what it holds.
@@ -361,9 +361,8 @@ impl ObrainGraphStore {
         loop {
             let emporte = self
                 .ecrire_le_code(|w: &mut Ecriture<'_>| {
-                    let store = w.db.store();
                     let fichiers =
-                        store.nodes_by_label_capped(ETIQUETTE_FICHIER, FICHIERS_PAR_SECTION);
+                        etiquettes::au_plus(w.db, ETIQUETTE_FICHIER, FICHIERS_PAR_SECTION);
                     if fichiers.is_empty() {
                         return Ok(None);
                     }
@@ -389,7 +388,7 @@ impl ObrainGraphStore {
             loop {
                 let section = self
                     .ecrire_le_code(move |w: &mut Ecriture<'_>| {
-                        let seuls = w.db.store().nodes_by_label_capped(etiquette, PAR_SECTION);
+                        let seuls = etiquettes::au_plus(w.db, etiquette, PAR_SECTION);
                         let mut partis = 0;
                         ecritures(w, |w| {
                             for noeud in &seuls {

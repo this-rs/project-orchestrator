@@ -91,7 +91,8 @@ use uuid::Uuid;
 
 use super::vues::texte;
 use super::{
-    decision, liens, note, task, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+    decision, etiquettes, liens, note, task, Ecriture, Etat, NonPorte, ObrainGraphStore,
+    RapportOuverture,
 };
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neo4j::models::DecisionNode;
@@ -659,7 +660,7 @@ impl IndexSkills {
         rapport: &mut RapportOuverture,
     ) -> Result<Self> {
         let mut index = Self::default();
-        for noeud in db.store().nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let Some(get) = lecture_ou_brouillon(db, noeud, "Skill", rapport) else {
                 continue;
             };
@@ -690,7 +691,7 @@ impl IndexSkills {
                 }
             }
         }
-        for noeud in db.store().nodes_by_label(PUBLIEE) {
+        for noeud in etiquettes::noeuds(db, PUBLIEE) {
             let Some(get) = lecture_ou_brouillon(db, noeud, "PublishedSkill", rapport) else {
                 continue;
             };
@@ -863,10 +864,8 @@ fn aretes_entrantes(
         .into_iter()
         .filter_map(|(_, a)| {
             let e = db.get_edge(a)?;
-            let porte = db
-                .get_node_labels(e.src)
-                .is_some_and(|l| l.iter().any(|x| x == etiquette));
-            (&*e.edge_type == type_ && porte).then_some((e.src, a))
+            let porte = || etiquettes::porte(db, e.src, etiquette);
+            (&*e.edge_type == type_ && porte()).then_some((e.src, a))
         })
         .collect()
 }
@@ -979,7 +978,7 @@ impl SkillStore for ObrainGraphStore {
                         None => None,
                     }
                 };
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {
@@ -1072,9 +1071,7 @@ impl SkillStore for ObrainGraphStore {
                         .filter(|(dst, a)| {
                             w.db.get_edge(*a)
                                 .is_some_and(|e| &*e.edge_type == APPARTIENT)
-                                && w.db
-                                    .get_node_labels(*dst)
-                                    .is_some_and(|l| l.iter().any(|x| x == "Project"))
+                                && etiquettes::porte(w.db, *dst, "Project")
                         })
                         .map(|(_, a)| a)
                         .collect();
@@ -1356,17 +1353,15 @@ impl SkillStore for ObrainGraphStore {
                 }
                 // `NOT EXISTS { (pr:Protocol) WHERE pr.skill_id = s.id }`: read on the
                 // Protocol nodes themselves, whatever domain owns them.
-                let par_protocole: HashSet<String> =
-                    w.db.store()
-                        .nodes_by_label("Protocol")
-                        .into_iter()
-                        .filter_map(|p| {
-                            w.db.get_node(p).and_then(|n| {
-                                n.get_property("skill_id")
-                                    .and_then(|v| v.as_str().map(str::to_string))
-                            })
+                let par_protocole: HashSet<String> = etiquettes::noeuds(w.db, "Protocol")
+                    .into_iter()
+                    .filter_map(|p| {
+                        w.db.get_node(p).and_then(|n| {
+                            n.get_property("skill_id")
+                                .and_then(|v| v.as_str().map(str::to_string))
                         })
-                        .collect();
+                    })
+                    .collect();
                 let mut supprimes = Vec::new();
                 for (id, noeud) in candidats {
                     // Strict: ANY incoming edge keeps the skill (Neo4j: the member and
@@ -1605,7 +1600,7 @@ impl SkillStore for ObrainGraphStore {
                         n
                     }
                     None => {
-                        let n = w.db.create_node(&[PUBLIEE]);
+                        let n = etiquettes::creer(w.db, PUBLIEE);
                         w.etape()?;
                         w.poser(n, BROUILLON, Value::from(true));
                         for (cle, valeur) in proprietes {

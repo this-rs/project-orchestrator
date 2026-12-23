@@ -77,7 +77,7 @@ use uuid::Uuid;
 use super::liens::{self, Filtre, Lie, Page, Portee, Porteur};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::ReleaseStore;
@@ -262,7 +262,7 @@ fn charger_avec_quarantaine<T>(
     let mut quarantaine = Vec::new();
     let mut lus = Vec::new();
     let store = db.store();
-    for noeud in store.nodes_by_label(etiquette) {
+    for noeud in etiquettes::noeuds(db, etiquette) {
         let Some(n) = db.get_node(noeud) else {
             rapport
                 .en_quarantaine
@@ -310,7 +310,7 @@ fn environnement_de(db: &ObrainDB, noeud: NodeId) -> Option<Uuid> {
 /// number of deletions finished.
 fn achever_suppressions(db: &ObrainDB, budget: usize) -> usize {
     let mut marques: Vec<(NodeId, Option<Uuid>)> = Vec::new();
-    for noeud in db.store().nodes_by_label(ETIQUETTE_ENVIRONNEMENT) {
+    for noeud in etiquettes::noeuds(db, ETIQUETTE_ENVIRONNEMENT) {
         let Some(n) = db.get_node(noeud) else {
             continue;
         };
@@ -329,7 +329,7 @@ fn achever_suppressions(db: &ObrainDB, budget: usize) -> usize {
     }
     let ids: HashSet<Uuid> = marques.iter().filter_map(|(_, id)| *id).collect();
     let mut reste = budget;
-    for noeud in db.store().nodes_by_label(ETIQUETTE_DEPLOIEMENT) {
+    for noeud in etiquettes::noeuds(db, ETIQUETTE_DEPLOIEMENT) {
         if environnement_de(db, noeud).is_some_and(|e| ids.contains(&e)) {
             if reste == 0 {
                 return 0;
@@ -698,7 +698,7 @@ fn creer_noeud(
     etiquette: &str,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = w.db.create_node(&[etiquette]);
+    let noeud = etiquettes::creer(w.db, etiquette);
     #[cfg(any(test, feature = "mock-store"))]
     w.point(Interruption::ApresLeNoeud)?;
     w.poser(noeud, BROUILLON, Value::from(true));

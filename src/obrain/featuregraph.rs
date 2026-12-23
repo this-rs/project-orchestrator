@@ -43,7 +43,7 @@ use self::contenu::Contenu;
 use super::code::Etendue;
 use super::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use super::vues::degre;
-use super::{trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{
     FeatureGraphComparison, FeatureGraphDetail, FeatureGraphNode, FeatureGraphOverlap,
     FeatureGraphStatistics,
@@ -217,7 +217,7 @@ impl IndexGraphes {
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Self {
         let store = db.store();
         let mut index = Self::default();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let porte = |cle: &str| {
                 let n = db.get_node(noeud);
                 n.is_some_and(|n| n.get_property(cle).is_some())
@@ -291,7 +291,7 @@ impl ObrainGraphStore {
         };
         let noeud = ecritures(w, |w| {
             w.etape()?;
-            let noeud = w.db.create_node(&[LABEL]);
+            let noeud = etiquettes::creer(w.db, LABEL);
             w.etape()?;
             w.poser(noeud, BROUILLON, Value::from(true));
             for (cle, valeur) in proprietes_de_creation(&g) {

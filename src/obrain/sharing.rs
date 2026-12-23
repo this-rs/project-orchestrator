@@ -66,7 +66,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{decision, note, project, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{decision, etiquettes, note, project, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::episodes::distill_models::{
     ConsentCounts, PrivacyMode, SharingConsent, SharingEvent, SharingPolicy,
 };
@@ -294,7 +294,7 @@ impl IndexPartage {
     /// Rebuild from the persisted nodes at open.
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
         let mut index = Self::default();
-        for noeud in db.store().nodes_by_label(EVENEMENT) {
+        for noeud in etiquettes::noeuds(db, EVENEMENT) {
             let Some(get) = lecture_ou_brouillon(db, noeud, EVENEMENT, rapport) else {
                 continue;
             };
@@ -317,7 +317,7 @@ impl IndexPartage {
                 }
             }
         }
-        for noeud in db.store().nodes_by_label(TOMBE) {
+        for noeud in etiquettes::noeuds(db, TOMBE) {
             let Some(get) = lecture_ou_brouillon(db, noeud, TOMBE, rapport) else {
                 continue;
             };
@@ -489,7 +489,7 @@ impl SharingStore for ObrainGraphStore {
                         );
                     }
                 }
-                let noeud = w.db.create_node(&[EVENEMENT]);
+                let noeud = etiquettes::creer(w.db, EVENEMENT);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {
@@ -560,7 +560,7 @@ impl SharingStore for ObrainGraphStore {
                         n
                     }
                     None => {
-                        let n = w.db.create_node(&[TOMBE]);
+                        let n = etiquettes::creer(w.db, TOMBE);
                         w.etape()?;
                         w.poser(n, BROUILLON, Value::from(true));
                         for (cle, valeur) in proprietes {

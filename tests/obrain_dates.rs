@@ -17,7 +17,9 @@ use std::path::Path;
 use chrono::{TimeZone, Utc};
 use obrain_common::types::{Timestamp, Value, ZonedDatetime};
 use project_orchestrator::neo4j::traits::*;
-use project_orchestrator::obrain::{Creation, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO};
+use project_orchestrator::obrain::{
+    etiquettes, Creation, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+};
 use uuid::Uuid;
 
 async fn open(path: &Path) -> ObrainGraphStore {
@@ -122,8 +124,9 @@ async fn an_unreadable_optional_date_is_read_absent_and_the_node_stays_served() 
                 ("last_synced", illisible()),
             ],
         );
-        db.create_node_with_props(
-            &["Persona"],
+        etiquettes::creer_avec(
+            db,
+            "Persona",
             vec![
                 ("id", Value::from(tid.to_string())),
                 ("name", Value::from("pe")),
@@ -185,8 +188,9 @@ async fn a_tombstone_with_an_unreadable_issued_at_stays_a_revocation() {
     let base = dir.path().join("base");
     open(&base).await.close().await.unwrap();
     write_foreign(&base, move |db| {
-        db.create_node_with_props(
-            &["Tombstone"],
+        etiquettes::creer_avec(
+            db,
+            "Tombstone",
             vec![
                 ("content_hash", Value::from("h-revoque")),
                 ("issuer_did", Value::from("did:key:abc")),
@@ -216,8 +220,9 @@ async fn update_persona_keeps_an_unreadable_last_activated_as_stored() {
     open(&base).await.close().await.unwrap();
     let id = Uuid::new_v4();
     write_foreign(&base, move |db| {
-        db.create_node_with_props(
-            &["Persona"],
+        etiquettes::creer_avec(
+            db,
+            "Persona",
             vec![
                 ("id", Value::from(id.to_string())),
                 ("name", Value::from("pe")),
@@ -239,7 +244,7 @@ async fn update_persona_keeps_an_unreadable_last_activated_as_stored() {
     let base2 = base.clone();
     let brut = tokio::task::spawn_blocking(move || {
         let db = obrain_engine::ObrainDB::open(&base2).unwrap();
-        let n = db.store().nodes_by_label("Persona")[0];
+        let n = etiquettes::noeuds(&db, "Persona")[0];
         let v = db
             .get_node(n)
             .unwrap()

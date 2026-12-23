@@ -20,14 +20,14 @@ use project_orchestrator::neo4j::document::{Document, DocumentChunk};
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::EntityType;
-use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
+use project_orchestrator::obrain::{etiquettes, Interruption, ObrainGraphStore};
 use uuid::Uuid;
 
 /// How many documents and pieces the base holds, whatever the index says of them.
 async fn on_disk(s: ObrainGraphStore, path: &Path) -> (ObrainGraphStore, [usize; 2]) {
     let (told, counts) = std::sync::mpsc::channel();
     let s = hurt(s, path, move |db| {
-        let of = |label: &str| db.store().nodes_by_label(label).len();
+        let of = |label: &str| etiquettes::noeuds(db, label).len();
         told.send(["Document", "DocumentChunk"].map(of)).unwrap();
     })
     .await;
@@ -435,7 +435,7 @@ async fn a_base_from_neo4j_reads() {
     let ids = [first.id, second.id].map(|id| id.to_string());
     let s = hurt(s, &path, move |db| {
         // hors-poser: what a migration writes.
-        let node = db.create_node(&["Document"]);
+        let node = etiquettes::creer(db, "Document");
         let set = |node, key: &str, value: Value| db.set_node_property(node, key, value);
         set(node, "id", Value::from(document.id.to_string()));
         set(node, "filename", Value::from(document.filename));

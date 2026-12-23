@@ -11,7 +11,7 @@
 use anyhow::{anyhow, Result};
 use obrain_common::types::Value;
 
-use super::ObrainGraphStore;
+use super::{etiquettes, ObrainGraphStore};
 
 /// Where a write can be interrupted, for the tests of the write ORDER: the
 /// write stops right there with an error, as a crash would, and the test then
@@ -192,7 +192,7 @@ impl ObrainGraphStore {
     fn noeud_brut(&self, etiquette: &str, id: uuid::Uuid) -> Option<obrain_common::types::NodeId> {
         let db = &self.interne.db;
         let id = id.to_string();
-        db.store().nodes_by_label(etiquette).into_iter().find(|n| {
+        etiquettes::noeuds(db, etiquette).into_iter().find(|n| {
             db.get_node(*n).is_some_and(|node| {
                 node.get_property("id")
                     .and_then(|v| v.as_str())
@@ -211,7 +211,7 @@ impl ObrainGraphStore {
         proprietes: &[(&str, ValeurBrute<'_>)],
     ) {
         let db = &self.interne.db;
-        let n = db.create_node(&[etiquette]);
+        let n = etiquettes::creer(db, etiquette);
         for (cle, valeur) in proprietes {
             db.set_node_property(n, cle, Value::from(*valeur));
         }
@@ -276,7 +276,7 @@ impl ObrainGraphStore {
     /// How many live nodes carry `etiquette`, as the engine sees them.
     #[doc(hidden)]
     pub fn noeuds_de_label_pour_test(&self, etiquette: &str) -> usize {
-        self.interne.db.store().nodes_by_label(etiquette).len()
+        etiquettes::noeuds(&self.interne.db, etiquette).len()
     }
 
     /// Live nodes of the base, all labels.

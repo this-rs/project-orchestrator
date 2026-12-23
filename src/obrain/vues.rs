@@ -50,7 +50,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::decision::effets::effets;
-use super::{NonPorte, ObrainGraphStore};
+use super::{etiquettes, NonPorte, ObrainGraphStore};
 use crate::neo4j::models::{
     AffectsRelation, ConstraintNode, DecisionNode, PmGraphEdge, PmGraphNode,
 };
@@ -63,7 +63,7 @@ fn refus_contextuel<T>(methode: &'static str, raison: String) -> Result<T> {
 /// then the node was quarantined at open.
 pub(super) fn noeud_de_cet_id(db: &ObrainDB, etiquette: &str, id: Uuid) -> bool {
     let voulu = id.to_string();
-    db.store().nodes_by_label(etiquette).into_iter().any(|n| {
+    etiquettes::noeuds(db, etiquette).into_iter().any(|n| {
         db.get_node(n).is_some_and(|nd| {
             nd.get_property("id")
                 .and_then(|v| v.as_str())
@@ -193,12 +193,7 @@ impl ObrainGraphStore {
             for (source, arete) in
                 aretes_de_type(db, projet, Direction::Incoming, "BELONGS_TO_PROJECT")
             {
-                if !db
-                    .get_node_labels(source)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|l| l == "Plan")
-                {
+                if !etiquettes::porte(db, source, "Plan") {
                     continue;
                 }
                 let plan = db
@@ -389,12 +384,7 @@ impl ObrainGraphStore {
             let from_commit = |cible: NodeId, type_: &str| -> bool {
                 aretes_de_type(db, cible, Direction::Incoming, type_)
                     .into_iter()
-                    .any(|(source, _)| {
-                        db.get_node_labels(source)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|l| l == "Commit")
-                    })
+                    .any(|(source, _)| etiquettes::porte(db, source, "Commit"))
             };
             if plans
                 .iter()
@@ -521,12 +511,7 @@ impl ObrainGraphStore {
             let mut dependances: Vec<(String, String)> = Vec::new();
             for t in &taches {
                 for (cible, _) in aretes_de_type(db, t.noeud, Direction::Outgoing, "DEPENDS_ON") {
-                    if !db
-                        .get_node_labels(cible)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|l| l == "Task")
-                    {
+                    if !etiquettes::porte(db, cible, "Task") {
                         continue;
                     }
                     let id = texte_brut(db, cible, "id")?.ok_or_else(|| {

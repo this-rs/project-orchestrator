@@ -1681,6 +1681,7 @@ impl PlanRunStore for ObrainGraphStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::etiquettes;
     use super::*;
     use crate::neo4j::models::{PlanNode, PlanStatus};
     use crate::neo4j::traits::PlanStore;
@@ -2072,7 +2073,7 @@ mod tests {
             store.create_trigger(&bon).await.unwrap();
             mauvais = declencheur(p.id, TriggerType::Chat, 1);
             let db = &store.interne.db;
-            let n = db.create_node(&[DECLENCHEUR]);
+            let n = etiquettes::creer(db, DECLENCHEUR);
             for (k, v) in proprietes_declencheur(&mauvais, None).unwrap() {
                 // hors-poser: test fixture writing a raw node on purpose (hostile or hand-made data)
                 db.set_node_property(n, k, v);

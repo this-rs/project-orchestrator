@@ -25,8 +25,8 @@ use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::models::NoteType;
 use project_orchestrator::notes::{EntityType, Note};
 use project_orchestrator::obrain::{
-    methodes_qui_servent, Creation, Durabilite, Interruption, ObrainGraphStore, RapportOuverture,
-    ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, methodes_qui_servent, Creation, Durabilite, Interruption, ObrainGraphStore,
+    RapportOuverture, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolRun};
 use project_orchestrator::reasoning::ReasoningTree;
@@ -64,8 +64,7 @@ async fn with_engine<T: Send + 'static>(
 
 fn node_of(db: &ObrainDB, label: &str, id: Uuid) -> NodeId {
     let voulu = id.to_string();
-    db.store()
-        .nodes_by_label(label)
+    etiquettes::noeuds(db, label)
         .into_iter()
         .find(|n| {
             db.get_node(*n)
@@ -644,7 +643,7 @@ async fn a_base_with_the_dates_of_the_migrator_reads_the_same() {
     let labels: Vec<&str> = written.nodes.iter().map(|(l, _)| *l).collect();
     let turned = with_engine(&base, move |db| {
         let mut turned = 0;
-        for n in labels.iter().flat_map(|l| db.store().nodes_by_label(l)) {
+        for n in labels.iter().flat_map(|l| etiquettes::noeuds(db, l)) {
             for key in [
                 "retrieved_at",
                 "at",
@@ -1181,7 +1180,7 @@ async fn scopes(base: &Path) -> Scopes {
     };
     with_engine(base, move |db| {
         let code = |label: &str, project: Uuid| {
-            let n = db.create_node(&[label]);
+            let n = etiquettes::creer(db, label);
             db.set_node_property(n, "project_id", Value::from(project.to_string()));
             n
         };
@@ -1446,7 +1445,7 @@ async fn an_excluded_project_excludes_from_quarantine_too() {
             }
             let broken = match label {
                 "Project" => vec![project_b],
-                _ => db.store().nodes_by_label(label),
+                _ => etiquettes::noeuds(db, label),
             };
             for n in broken {
                 db.set_node_property(n, property, Value::from(7i64));

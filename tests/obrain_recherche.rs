@@ -19,7 +19,7 @@ use project_orchestrator::meilisearch::indexes::{CodeDocument, DecisionDocument,
 use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::{MeiliClient, SearchStore};
 use project_orchestrator::obrain::{
-    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 
 async fn open(path: &Path) -> ObrainGraphStore {
@@ -863,7 +863,7 @@ async fn quarantined_nodes_are_deleted_and_replaced() {
     drop(g);
     write_raw(&base, |db| {
         let poser = |label: &str, id: &str, doc: &str| {
-            let n = db.create_node(&[label]);
+            let n = etiquettes::creer(db, label);
             db.set_node_property(n, "id", Value::from(id.to_string()));
             db.set_node_property(n, "doc", Value::from(doc.to_string()));
         };

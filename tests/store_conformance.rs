@@ -12222,10 +12222,9 @@ impl StoreFactory for Neo4jFactory {
     }
 }
 
-/// A fresh obrain base per check, in a temporary directory removed with the
-/// store (never a configured path: a conformance run opens nothing that
-/// exists). Only the ported domains are instantiated for it — see
-/// `project_checks!` below.
+/// One obrain base for all the checks, as the Neo4j above is: they run together, each on
+/// its own entities, and the base ends up holding something of every domain. It is in the
+/// target directory (never a configured path), and each run starts by emptying it.
 #[cfg(feature = "obrain-backend")]
 pub struct ObrainFactory;
 
@@ -12236,13 +12235,19 @@ impl StoreFactory for ObrainFactory {
         "obrain"
     }
     async fn open(&self) -> Option<Arc<dyn GraphStore>> {
-        let store = tokio::task::spawn_blocking(
-            project_orchestrator::obrain::ObrainGraphStore::open_temporary,
-        )
-        .await
-        .expect("the blocking open ran")
-        .expect("a temporary obrain base opens");
-        Some(Arc::new(store))
+        use project_orchestrator::obrain::{Creation, ObrainGraphStore};
+        static BASE: tokio::sync::OnceCell<Arc<ObrainGraphStore>> =
+            tokio::sync::OnceCell::const_new();
+        let open = || {
+            let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("conformance-obrain");
+            let _ = std::fs::remove_dir_all(&path);
+            Arc::new(ObrainGraphStore::open(path, Creation::Permise).expect("a new base opens"))
+        };
+        let base = BASE.get_or_init(|| async move {
+            let opened = tokio::task::spawn_blocking(open);
+            opened.await.expect("the blocking open ran")
+        });
+        Some(base.await.clone())
     }
 }
 

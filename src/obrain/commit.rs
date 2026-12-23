@@ -57,7 +57,7 @@ use super::code::Demande;
 use super::liens::Lie;
 use super::project::CO_CHANGEMENTS_CALCULES;
 use super::vues::voisins;
-use super::{task, trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, task, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CommitStore;
 
@@ -209,7 +209,7 @@ impl IndexCommits {
         let mut index = Self::default();
 
         // Commits.
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -294,7 +294,7 @@ impl IndexCommits {
             }
         }
         // What is linked to a node that is not served would miss it.
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             if index.par_noeud.contains_key(&noeud) {
                 continue;
             }
@@ -455,7 +455,7 @@ impl CommitStore for ObrainGraphStore {
                     .insert(c.hash.clone(), entree);
                 return Ok(());
             }
-            let noeud = w.db.create_node(&[LABEL]);
+            let noeud = etiquettes::creer(w.db, LABEL);
             w.poser(noeud, BROUILLON, Value::from(true));
             for (cle, valeur) in proprietes {
                 w.poser(noeud, cle, valeur);
@@ -784,7 +784,7 @@ mod tests {
                 .ecrire(
                     || (),
                     |(), w: &mut Ecriture<'_>| {
-                        let n = w.db.create_node(&[LABEL]);
+                        let n = etiquettes::creer(w.db, LABEL);
                         for (cle, valeur) in [
                             ("hash", "q"),
                             ("message", "m"),
@@ -825,7 +825,7 @@ mod tests {
             .expect_err("lien d'un hash réservé");
         assert!(format!("{erreur:#}").contains("réservé"), "{erreur:#}");
         assert_eq!(
-            store.interne.db.store().nodes_by_label(LABEL).len(),
+            etiquettes::noeuds(&store.interne.db, LABEL).len(),
             1,
             "aucun second nœud Commit pour le hash réservé"
         );

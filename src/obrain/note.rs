@@ -61,7 +61,8 @@ use super::vues::voisins;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{
-    decision, synapse, trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+    decision, etiquettes, synapse, trace, Ecriture, Etat, NonPorte, ObrainGraphStore,
+    RapportOuverture,
 };
 use crate::epistemic::model::{
     ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
@@ -582,7 +583,7 @@ impl IndexNotes {
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
         let store = db.store();
         let mut index = Self::default();
-        for noeud in store.nodes_by_label(LABEL) {
+        for noeud in etiquettes::noeuds(db, LABEL) {
             let mut n = db.get_node(noeud);
             let porte = |cle: &str| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
             if porte(SUPPRESSION) {
@@ -976,7 +977,7 @@ impl NoteStore for ObrainGraphStore {
                     };
                     (projet, proprietes_de_creation(&n)?)
                 };
-                let noeud = w.db.create_node(&[LABEL]);
+                let noeud = etiquettes::creer(w.db, LABEL);
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeNoeud)?;
                 w.etape()?;

@@ -24,7 +24,7 @@ use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, Note, NoteManager, NoteStatus, NoteType};
 use project_orchestrator::obrain::{
-    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::orchestrator::ContextBuilder;
 use project_orchestrator::plan::{AgentContext, ContextNote, PlanManager};
@@ -67,7 +67,7 @@ fn node_of(db: &ObrainDB, label: &str, key: &str, id: &str) -> NodeId {
         let value = db.get_node(*n).and_then(|n| n.get_property(key).cloned());
         value.is_some_and(|v| v.as_str() == Some(id))
     };
-    let mut nodes = db.store().nodes_by_label(label).into_iter();
+    let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
 }
 
@@ -341,7 +341,7 @@ async fn a_protocol_deleted_half_way_goes_whole() {
                 ("ProtocolState", "HAS_STATE"),
                 ("ProtocolRun", "INSTANCE_OF"),
             ] {
-                let stray = db.create_node(&[label]);
+                let stray = etiquettes::creer(db, label);
                 db.set_node_property(stray, "name", Value::from("stray"));
                 match relation {
                     "HAS_STATE" => db.create_edge(protocol, stray, relation),

@@ -13,7 +13,7 @@ use obrain_common::types::Value;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::plan::models::UpdateTaskRequest;
 use uuid::Uuid;
@@ -370,10 +370,8 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
     let illisible = Uuid::new_v4();
     let (plan_id, cible, bonne) = (plan.id, etrangere.id, saine.id);
     write_foreign(&base, move |db| {
-        let store = db.store();
         let trouver = |label: &str, id: Uuid| {
-            store
-                .nodes_by_label(label)
+            etiquettes::noeuds(db, label)
                 .into_iter()
                 .find(|n| {
                     db.get_node(*n).is_some_and(|x| {
@@ -396,7 +394,7 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
         );
         db.create_edge(p, t, "HAS_TASK");
         // An assignment: the agents and their tasks are not ported.
-        let elsewhere = db.create_node(&["Elsewhere"]);
+        let elsewhere = etiquettes::creer(db, "Elsewhere");
         db.create_edge(elsewhere, trouver("Task", cible), "WORKING_ON");
         // A file that the healthy task modifies is a link like another.
         let f = db.create_node_with_props(
