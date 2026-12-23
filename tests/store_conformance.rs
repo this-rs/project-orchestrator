@@ -6576,8 +6576,8 @@ pub mod conformance {
 
     /// The constraints of a plan: created under an existing plan only, one id
     /// once, read back by id and by plan, updated field by field (nothing to set
-    /// and a missing constraint are no-ops), deleted. `get_plan_constraints`
-    /// states no order: compared as sets.
+    /// and a missing constraint are no-ops), deleted. Those of a plan are listed
+    /// by type then by description, whatever order they came in.
     pub async fn check_plan_constraints(store: &dyn GraphStore) {
         let p = a_project("constraints");
         store.create_project(&p).await.unwrap();
@@ -6597,9 +6597,11 @@ pub mod conformance {
             Some("review"),
         );
         let b = c(ConstraintType::Performance, "p99 under 50 ms", None);
+        let d = c(ConstraintType::Security, "a key per user", None);
         let o = c(ConstraintType::Style, "other plan", None);
-        store.create_constraint(plan.id, &a).await.unwrap();
-        store.create_constraint(plan.id, &b).await.unwrap();
+        for of_the_plan in [&a, &b, &d] {
+            store.create_constraint(plan.id, of_the_plan).await.unwrap();
+        }
         store.create_constraint(other.id, &o).await.unwrap();
 
         assert!(
@@ -6633,13 +6635,8 @@ pub mod conformance {
             None,
             "an absent enforced_by reads back None"
         );
-        let mut of_plan = ids(&store.get_plan_constraints(plan.id).await.unwrap(), |x| {
-            x.id
-        });
-        of_plan.sort();
-        let mut want = vec![a.id, b.id];
-        want.sort();
-        assert_eq!(of_plan, want);
+        let of_plan = store.get_plan_constraints(plan.id).await.unwrap();
+        assert_eq!(ids(&of_plan, |x| x.id), [b.id, d.id, a.id]);
         assert!(store
             .get_plan_constraints(Uuid::new_v4())
             .await
@@ -6671,13 +6668,10 @@ pub mod conformance {
         store.delete_constraint(a.id).await.unwrap();
         store.delete_constraint(a.id).await.unwrap();
         assert!(store.get_constraint(a.id).await.unwrap().is_none());
-        assert_eq!(
-            ids(&store.get_plan_constraints(plan.id).await.unwrap(), |x| x
-                .id),
-            vec![b.id]
-        );
+        let of_plan = store.get_plan_constraints(plan.id).await.unwrap();
+        assert_eq!(ids(&of_plan, |x| x.id), [d.id, b.id]);
 
-        for x in [b.id, o.id] {
+        for x in [b.id, d.id, o.id] {
             store.delete_constraint(x).await.unwrap();
         }
         for x in [plan.id, other.id] {

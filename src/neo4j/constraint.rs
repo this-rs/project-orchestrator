@@ -57,6 +57,7 @@ impl Neo4jClient {
             r#"
             MATCH (p:Plan {id: $plan_id})-[:CONSTRAINED_BY]->(c:Constraint)
             RETURN c
+            ORDER BY c.constraint_type, c.description, c.id
             "#,
         )
         .param("plan_id", plan_id.to_string());

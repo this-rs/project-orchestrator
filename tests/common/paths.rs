@@ -135,7 +135,8 @@ pub async fn check_what_is_around_an_entity(store: &dyn GraphStore) {
     assert!(unknown.unwrap_err().to_string().contains("banana"));
 }
 
-/// Of a node that has many links, the strongest are followed: then the most alive end, then the least identifier.
+/// Of a node that has many links, the strongest are followed: then the most alive end, then the least identifier, then
+/// the one that leaves the node.
 pub async fn check_the_strongest_links_are_followed(store: &dyn GraphStore) {
     let c = CodeBase::new();
     c.create(store).await.unwrap();
@@ -169,6 +170,9 @@ pub async fn check_the_strongest_links_are_followed(store: &dyn GraphStore) {
             .map(|id| id.as_str())
             .collect();
         assert_eq!(around(&found), expected, "{count}");
+        let hub = hub.id.to_string();
+        let leaving = found.edges.iter().filter(|edge| edge.source == hub);
+        assert_eq!(leaving.count(), count.div_ceil(2), "{count}");
     }
 }
 

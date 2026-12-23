@@ -10841,10 +10841,10 @@ impl PlanStore for MockGraphStore {
         let pc = self.plan_constraints.read().await;
         let constraints = self.constraints.read().await;
         let ids = pc.get(&plan_id).cloned().unwrap_or_default();
-        Ok(ids
-            .iter()
-            .filter_map(|id| constraints.get(id).cloned())
-            .collect())
+        let theirs = ids.iter().filter_map(|id| constraints.get(id).cloned());
+        let mut theirs: Vec<_> = theirs.collect();
+        theirs.sort_by_cached_key(ConstraintNode::rank);
+        Ok(theirs)
     }
 
     async fn get_constraint(&self, constraint_id: Uuid) -> Result<Option<ConstraintNode>> {

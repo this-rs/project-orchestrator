@@ -3191,7 +3191,8 @@ impl Neo4jClient {
         Ok(imports)
     }
 
-    /// Find references to a symbol (function callers, struct importers, file importers).
+    /// Find references to a symbol (function callers, struct importers, file importers), each once and by
+    /// file then by line: who ranks them gives the same rank to the same one each time.
     /// When project_id is provided, results are scoped to the same project.
     pub async fn find_symbol_references(
         &self,
@@ -3210,10 +3211,11 @@ impl Neo4jClient {
                 OPTIONAL MATCH (caller:Function)-[:CALLS]->(f)
                 WHERE caller IS NOT NULL
                   AND EXISTS { MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }
-                RETURN 'call' AS ref_type,
+                RETURN DISTINCT 'call' AS ref_type,
                        caller.file_path AS file_path,
                        caller.line_start AS line,
                        caller.name AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3225,10 +3227,11 @@ impl Neo4jClient {
                 MATCH (f:Function {name: $name})
                 OPTIONAL MATCH (caller:Function)-[:CALLS]->(f)
                 WHERE caller IS NOT NULL
-                RETURN 'call' AS ref_type,
+                RETURN DISTINCT 'call' AS ref_type,
                        caller.file_path AS file_path,
                        caller.line_start AS line,
                        caller.name AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3260,10 +3263,11 @@ impl Neo4jClient {
                 OPTIONAL MATCH (i:Import)-[:IMPORTS_SYMBOL]->(s)
                 WHERE i IS NOT NULL
                   AND EXISTS { MATCH (:File {path: i.file_path})<-[:CONTAINS]-(p) }
-                RETURN 'import' AS ref_type,
+                RETURN DISTINCT 'import' AS ref_type,
                        i.file_path AS file_path,
                        i.line AS line,
                        i.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3275,10 +3279,11 @@ impl Neo4jClient {
                 MATCH (s:Struct {name: $name})
                 OPTIONAL MATCH (i:Import)-[:IMPORTS_SYMBOL]->(s)
                 WHERE i IS NOT NULL
-                RETURN 'import' AS ref_type,
+                RETURN DISTINCT 'import' AS ref_type,
                        i.file_path AS file_path,
                        i.line AS line,
                        i.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3312,10 +3317,11 @@ impl Neo4jClient {
                 OPTIONAL MATCH (importer:File)-[:IMPORTS]->(f)
                 WHERE importer IS NOT NULL
                   AND EXISTS { MATCH (importer)<-[:CONTAINS]-(p) }
-                RETURN 'file_import' AS ref_type,
+                RETURN DISTINCT 'file_import' AS ref_type,
                        importer.path AS file_path,
                        0 AS line,
                        f.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3329,10 +3335,11 @@ impl Neo4jClient {
                 MATCH (f:File {path: s.file_path})
                 OPTIONAL MATCH (importer:File)-[:IMPORTS]->(f)
                 WHERE importer IS NOT NULL
-                RETURN 'file_import' AS ref_type,
+                RETURN DISTINCT 'file_import' AS ref_type,
                        importer.path AS file_path,
                        0 AS line,
                        f.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3976,7 +3983,8 @@ impl Neo4jClient {
     /// 1. **IMPORTS** — files that import (directly or transitively) the target file
     /// 2. **CALLS**  — files whose functions call functions defined in the target file
     ///
-    /// Returns a deduplicated list of file paths (excluding the target itself).
+    /// Returns a deduplicated list of file paths (excluding the target itself), in order: who ranks them
+    /// gives the same rank to the same file each time.
     pub async fn find_impacted_files(
         &self,
         file_path: &str,
@@ -3999,7 +4007,7 @@ impl Neo4jClient {
                 WITH import_paths + call_paths AS all_paths
                 UNWIND all_paths AS path
                 WITH path WHERE path IS NOT NULL
-                RETURN DISTINCT path
+                RETURN DISTINCT path ORDER BY path
                 "#,
                 depth
             ))
@@ -4019,7 +4027,7 @@ impl Neo4jClient {
                 WITH import_paths + call_paths AS all_paths
                 UNWIND all_paths AS path
                 WITH path WHERE path IS NOT NULL
-                RETURN DISTINCT path
+                RETURN DISTINCT path ORDER BY path
                 "#,
                 depth
             ))
