@@ -378,8 +378,9 @@ impl ObrainGraphStore {
     ) -> Result<Option<NodeAnalyticsRow>> {
         let (nom, est_une_fonction) = (nom.to_string(), genre == "function");
         self.lire_le_graphe_indexe(move |db, etat| {
+            let noms = &etat.code.noms;
             let noeud = match est_une_fonction {
-                true => la_plus_centrale(db, fonctions_nommees(db, &nom, &None)),
+                true => la_plus_centrale(db, fonctions_nommees(db, noms, &nom, &None)),
                 false => etat.code.noeud_de(&nom),
             };
             Ok(noeud.map(|noeud| {
@@ -405,9 +406,11 @@ impl ObrainGraphStore {
     ) -> Result<Option<NodeGdsMetrics>> {
         let (nom, genre) = (nom.to_string(), genre.to_string());
         self.lire_le_graphe_indexe(move |db, etat| {
-            let contenus = etat.code.contenus_de(projet);
+            let (contenus, noms) = (etat.code.contenus_de(projet), &etat.code.noms);
             let noeud = match genre.as_str() {
-                "function" => la_plus_centrale(db, fonctions_nommees(db, &nom, &Some(contenus))),
+                "function" => {
+                    la_plus_centrale(db, fonctions_nommees(db, noms, &nom, &Some(contenus)))
+                }
                 _ => etat.code.noeud_de(&nom).filter(|_| contenus.contains(&nom)),
             };
             let autres = |noeud, sens| {

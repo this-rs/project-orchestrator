@@ -534,6 +534,8 @@ struct Interne {
     /// How many writes of the code graph have started or ended: odd while one is under way
     /// ([`ObrainGraphStore::lire_le_graphe`]).
     version_du_code: AtomicU64,
+    /// Those of [`code::IndexCode`], for the writes to note the names in.
+    noms: Arc<code::Noms>,
     ecritures: AtomicU64,
     /// Bytes of property values written since the last full flush
     /// ([`FLUSH_COMPLET_APRES_OCTETS`]).
@@ -835,6 +837,9 @@ impl Ecriture<'_> {
     /// (`refus_muets.rs`).
     fn poser(&mut self, noeud: NodeId, cle: &str, valeur: Value) {
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
+        if let (code::NOM, Value::String(nom)) = (cle, &valeur) {
+            self.interne.noms.noter(noeud, nom);
+        }
         if !self.valeur_refusee() {
             self.db.set_node_property(noeud, cle, valeur.clone());
         }
@@ -1249,6 +1254,7 @@ impl ObrainGraphStore {
                 db,
                 chemin,
                 ecrivain: Mutex::new(()),
+                noms: etat.code.noms.clone(),
                 etat: RwLock::new(etat),
                 ferme: AtomicBool::new(false),
                 indetermine: AtomicBool::new(false),
@@ -1590,6 +1596,15 @@ mod tests {
         ];
         let appels = appels.map(|appel| format!(".{appel}"));
         let fautes = appels_sans_excuse(&appels, &["etiquettes.rs", "mesure.rs"], "// hors-poser:");
+        assert!(fautes.is_empty(), "{fautes:#?}");
+    }
+
+    /// Asked for the nodes that hold a value, the engine declares an index on the property, and from then on
+    /// keeps in memory all that is written (`code/noms.rs`).
+    #[test]
+    fn no_module_asks_the_engine_who_holds_a_value() {
+        let appels = ["find_nodes", "create_property_index"].map(|appel| format!(".{appel}"));
+        let fautes = appels_sans_excuse(&appels, &[], "// hors-poser:");
         assert!(fautes.is_empty(), "{fautes:#?}");
     }
 

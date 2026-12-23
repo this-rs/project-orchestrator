@@ -25,7 +25,7 @@
 //! (`link_file_to_project` adds an edge and leaves the property alone). The reads of the files are
 //! served from an in-memory index (path → file, project → paths) rebuilt at open by one
 //! scan of the `File` label and one read of each project's `CONTAINS` edges. The symbols are not in
-//! it: they are read from the engine.
+//! it: they are read from the engine. What finds one by its name is in `code/noms.rs`.
 //!
 //! Writes follow the pattern of the other domains: one writer, the draft marker
 //! `_brouillon` removed last (a creation killed half-way is deleted at open, with its
@@ -81,6 +81,7 @@ mod fonctionnalite;
 mod lectures;
 mod mesures;
 mod nettoyage;
+mod noms;
 mod processus;
 mod symboles;
 mod topologie;
@@ -106,6 +107,7 @@ pub(super) use self::vecteurs::plus_proches;
 
 use self::aretes::Portee;
 use self::nettoyage::SUPPRESSION;
+pub(super) use self::noms::{Noms, NOM};
 use self::processus::IndexProcessus;
 use self::symboles::{Symbole, EN_COURS};
 use super::project::IndexProjets;
@@ -178,6 +180,7 @@ pub(super) struct IndexCode {
     /// see in `contenus` and must not silently leave behind).
     quarantaine_contenue: HashMap<Uuid, BTreeSet<String>>,
     processus: IndexProcessus,
+    pub(super) noms: Arc<Noms>,
 }
 
 impl IndexCode {

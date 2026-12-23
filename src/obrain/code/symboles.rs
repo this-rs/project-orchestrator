@@ -12,9 +12,8 @@
 //!
 //! # A symbol is found through its file
 //!
-//! No index of the symbols is held here: the real base has a million of them. A symbol is looked for
-//! among those of its file, which the engine lists; by name, through the engine's own index
-//! ([`Regard::homonymes`]). Opening a base reads no symbol.
+//! No symbol is held in memory: the real base has a million of them. One is looked for among those of its
+//! file, which the engine lists; by name, through `noms.rs`. Opening a base reads no symbol.
 //!
 //! # Identity
 //!
@@ -48,6 +47,7 @@ use obrain_common::types::{NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 
+use super::noms::{Homonyme, Noms};
 use super::Etat;
 use crate::neo4j::client::Neo4jClient;
 use crate::neo4j::models::*;
@@ -352,26 +352,19 @@ impl Contenu {
     }
 }
 
-/// A symbol found by its name.
-#[derive(Clone)]
-pub(super) struct Homonyme {
-    pub(super) noeud: NodeId,
-    pub(super) genre: Genre,
-    pub(super) fichier: String,
-    pub(super) projet: String,
-}
-
 /// What a section reads of the graph, each thing once.
 pub(super) struct Regard<'a> {
     pub(super) db: &'a ObrainDB,
+    noms: &'a Noms,
     contenus: HashMap<NodeId, Rc<Contenu>>,
     homonymes: HashMap<String, Rc<Vec<Homonyme>>>,
 }
 
 impl<'a> Regard<'a> {
-    pub(super) fn sur(db: &'a ObrainDB) -> Self {
+    pub(super) fn sur(db: &'a ObrainDB, etat: &'a Etat) -> Self {
         Self {
             db,
+            noms: &etat.code.noms,
             contenus: HashMap::new(),
             homonymes: HashMap::new(),
         }
@@ -383,31 +376,15 @@ impl<'a> Regard<'a> {
         self.contenus.entry(fichier).or_insert_with(lu).clone()
     }
 
-    /// The functions, structs, traits and enums of this name in the whole base, the oldest first. The
-    /// engine keeps the names indexed; the first search after a stop builds that index again.
+    /// See [`Noms::homonymes`].
     pub(super) fn homonymes(&mut self, nom: &str) -> Rc<Vec<Homonyme>> {
         if let Some(connus) = self.homonymes.get(nom) {
             return connus.clone();
         }
-        let trouves = Rc::new(homonymes(self.db, nom));
+        let trouves = Rc::new(self.noms.homonymes(self.db, nom));
         self.homonymes.insert(nom.to_string(), trouves.clone());
         trouves
     }
-}
-
-/// See [`Regard::homonymes`].
-pub(super) fn homonymes(db: &ObrainDB, nom: &str) -> Vec<Homonyme> {
-    let mut noeuds = db.find_nodes_by_property("name", &Value::from(nom.to_string()));
-    noeuds.sort_unstable();
-    let decrire = |noeud| {
-        Some(Homonyme {
-            noeud,
-            genre: Genre::du_noeud(db, noeud)?,
-            fichier: texte(db, noeud, "file_path").unwrap_or_default(),
-            projet: texte(db, noeud, "project_id").unwrap_or_default(),
-        })
-    };
-    noeuds.into_iter().filter_map(decrire).collect()
 }
 
 /// The edges of one type that leave a node, by where they lead.
@@ -625,7 +602,7 @@ fn ecrire_la_section(
             let groupe = par_fichier.entry(symbole.fichier.clone()).or_default();
             groupe.push(symbole);
         }
-        let mut regard = Regard::sur(w.db);
+        let mut regard = Regard::sur(w.db, &etat);
         let preparer = |(chemin, symboles): (String, Vec<Symbole>)| {
             preparer(&etat, &mut regard, vises[&chemin].clone(), symboles)
         };

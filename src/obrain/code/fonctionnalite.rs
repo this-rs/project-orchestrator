@@ -79,7 +79,7 @@ pub(in crate::obrain) fn autour_de(
         let chemin = texte(db, noeud, cle);
         chemin.is_some_and(|chemin| contenus.contains(&chemin))
     };
-    let entrees = fonctions_nommees(db, nom, &Some(contenus.clone()));
+    let entrees = fonctions_nommees(db, &etat.code.noms, nom, &Some(contenus.clone()));
 
     // The functions.
     let liees = |pas: u32| -> BTreeSet<NodeId> {
