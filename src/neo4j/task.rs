@@ -38,6 +38,7 @@ impl Neo4jClient {
                 updated_at: datetime($updated_at)
             })
             CREATE (p)-[:HAS_TASK]->(t)
+            RETURN t.id AS created_id
             "#,
         )
         .param("plan_id", plan_id.to_string())
@@ -66,7 +67,10 @@ impl Neo4jClient {
         .param("created_at", now.clone())
         .param("updated_at", now);
 
-        self.graph.run(q).await?;
+        let mut result = self.graph.execute(q).await?;
+        if result.next().await?.is_none() {
+            anyhow::bail!("Failed to create task: Plan {plan_id} not found in Neo4j");
+        }
         Ok(())
     }
 
@@ -939,8 +943,12 @@ impl Neo4jClient {
             "" // Default ordering already includes direction
         };
 
-        // Count query
-        let count_cypher = format!("{} {} RETURN count(t) AS total", plan_match, where_clause);
+        // Count query. DISTINCT, here and below: a plan linked to two projects of the
+        // workspace matches twice.
+        let count_cypher = format!(
+            "{} {} RETURN count(DISTINCT t) AS total",
+            plan_match, where_clause
+        );
         let scope = |q: neo4rs::Query| {
             let q = where_builder.bind(q);
             if let Some(pid) = plan_id {
@@ -966,7 +974,7 @@ impl Neo4jClient {
             r#"
             {}
             {}
-            RETURN t, p.id AS plan_id, p.title AS plan_title,
+            RETURN DISTINCT t, p.id AS plan_id, p.title AS plan_title,
                    COALESCE(p.status, '') AS plan_status
             ORDER BY {} {}
             SKIP {}

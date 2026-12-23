@@ -2590,7 +2590,7 @@ impl SessionWorkLog {
             "Bash" => {
                 // Track bash commands as decisions for context
                 if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
-                    let short = if cmd.len() > 80 { &cmd[..80] } else { cmd };
+                    let short = &cmd[..crate::utils::floor_char_boundary(cmd, 80)];
                     self.decisions_summary.push(format!("bash: {}", short));
                     // Cap decisions to avoid unbounded growth
                     if self.decisions_summary.len() > 20 {
@@ -4133,6 +4133,19 @@ mod tests {
         log.record_tool_use("Read", &serde_json::json!({"file_path": "/src/types.rs"}));
         assert!(log.files_read.contains("/src/types.rs"));
         assert_eq!(log.tool_use_count, 3);
+    }
+
+    /// The 80th byte of this command falls inside an `é`: the byte slice panicked,
+    /// in the task that streams the reply.
+    #[test]
+    fn a_shell_command_is_cut_between_two_characters() {
+        let mut log = SessionWorkLog::default();
+        let command = format!("echo {}", "é".repeat(60));
+        log.record_tool_use("Bash", &serde_json::json!({ "command": command }));
+        assert_eq!(
+            log.decisions_summary,
+            [format!("bash: echo {}", "é".repeat(37))]
+        );
     }
 
     #[test]

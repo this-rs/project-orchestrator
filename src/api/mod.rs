@@ -24,6 +24,8 @@ pub mod graph_handlers;
 pub mod graph_sync;
 pub mod graph_types;
 pub mod handlers;
+#[cfg(test)]
+mod health_preview_tests;
 pub mod hook_handlers;
 pub mod ingress_handlers;
 #[cfg(test)]
@@ -51,6 +53,8 @@ pub mod registry_handlers;
 #[cfg(test)]
 mod retrieval_ledger_tests;
 pub mod rfc_handlers;
+#[cfg(test)]
+mod roadmap_tests;
 pub mod routes;
 pub mod routing_handlers;
 pub mod sharing_handlers;

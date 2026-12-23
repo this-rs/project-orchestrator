@@ -663,7 +663,10 @@ pub async fn process_rfc_observation(
             // Emit WS event: observation_captured
             if let Some(emitter) = event_emitter {
                 let content_preview = if note.content.len() > 100 {
-                    format!("{}...", &note.content[..100])
+                    format!(
+                        "{}...",
+                        &note.content[..crate::utils::floor_char_boundary(&note.content, 100)]
+                    )
                 } else {
                     note.content.clone()
                 };
@@ -1489,6 +1492,38 @@ mod tests {
         let notes = mock_graph.notes.read().await;
         let note = notes.values().next().unwrap();
         assert_eq!(note.project_id, Some(project_id));
+    }
+
+    /// The event quotes the note's first 100 bytes. One of the two shifts puts the 100th
+    /// inside an `é`.
+    #[tokio::test]
+    async fn the_event_of_an_accented_note_is_cut_between_two_characters() {
+        for shift in ["", "a"] {
+            let graph: Arc<dyn GraphStore> = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+            let search: Arc<dyn SearchStore> =
+                Arc::new(crate::meilisearch::mock::MockSearchStore::new());
+            let accumulator = Arc::new(Mutex::new(RfcAccumulator::new()));
+            let bus = crate::events::EventBus::default();
+            let mut events = bus.subscribe();
+            let emitter: Arc<dyn EventEmitter> = Arc::new(bus);
+            let obs = make_rfc_observation(&format!("{shift}{}", "é".repeat(150)));
+            let mut created = false;
+            for _ in 0..2 {
+                created = process_rfc_observation(
+                    Some(&obs),
+                    &accumulator,
+                    &graph,
+                    &search,
+                    None,
+                    None,
+                    Some(&emitter),
+                )
+                .await;
+            }
+            assert!(created);
+            let payload = events.recv().await.unwrap().payload.to_string();
+            assert!(payload.contains("é..."), "{payload}");
+        }
     }
 
     /// E2E: Full pipeline — RFC text detected, accumulated, note created

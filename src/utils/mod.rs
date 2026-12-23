@@ -20,6 +20,29 @@ pub(crate) fn floor_char_boundary(s: &str, index: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// The instant of a date given as text, as Cypher's `datetime()` reads it, for the
+/// stores that have no Cypher: RFC 3339; without an offset it is UTC; a date alone is
+/// midnight. The other spellings Cypher accepts (a week, an ordinal day…) are an error.
+#[cfg(any(test, feature = "mock-store"))]
+pub(crate) fn parse_cypher_datetime(text: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+    let text = text.trim();
+    if let Ok(instant) = text.parse() {
+        return Ok(instant);
+    }
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+        .or_else(|| {
+            let day = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+            Some(day.and_time(NaiveTime::MIN))
+        })
+        .map(|naive| naive.and_utc())
+        .ok_or_else(|| {
+            anyhow::anyhow!("`{text}` is not a date (expected 2026-12-22 or 2026-12-22T14:00:00Z)")
+        })
+}
+
 /// Smoothing constant of Reciprocal Rank Fusion (`1 / (RRF_K + rank)`).
 ///
 /// Cormack, Clarke & Buttcher (2009) use 60 and report that the result is
@@ -104,6 +127,22 @@ mod tests {
         assert!(reciprocal_rank_fusion(&[], 1.0).is_empty());
         let empty: Vec<String> = vec![];
         assert!(reciprocal_rank_fusion(&[&empty, &empty], 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_date_is_read_as_cypher_reads_it() {
+        let read = |text| parse_cypher_datetime(text).map(|d| d.to_rfc3339());
+        for (text, instant) in [
+            ("2026-12-22", "2026-12-22T00:00:00+00:00"),
+            ("2026-12-22T14:05", "2026-12-22T14:05:00+00:00"),
+            ("2026-12-22T14:05:06.5", "2026-12-22T14:05:06.500+00:00"),
+            ("2026-12-22T14:05:06Z", "2026-12-22T14:05:06+00:00"),
+            ("2026-12-22T14:05:06+02:00", "2026-12-22T12:05:06+00:00"),
+        ] {
+            assert_eq!(read(text).unwrap(), instant);
+        }
+        let refused = read("last week").unwrap_err().to_string();
+        assert!(refused.contains("last week"), "{refused}");
     }
 
     #[test]

@@ -69,16 +69,12 @@ impl TriggerProvider for ScheduleProvider {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(tick));
             info!("ScheduleProvider started (tick interval: {}s)", tick);
 
-            // End of the window evaluated by the previous tick.
+            // End of the last window that was evaluated.
             let mut since: Option<DateTime<Utc>> = None;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let now = Utc::now();
-                        if let Err(e) = evaluate_schedule_triggers(&graph, &dispatcher, since, now).await {
-                            error!("ScheduleProvider tick error: {}", e);
-                        }
-                        since = Some(now);
+                        since = Some(evaluate_window(&graph, &dispatcher, since, Utc::now()).await);
                     }
                     _ = shutdown_rx.changed() => {
                         info!("ScheduleProvider shutting down");
@@ -105,6 +101,27 @@ impl TriggerProvider for ScheduleProvider {
 /// Longest catch-up of a tick, in minutes (after a sleep or a stall, the
 /// latest due minute in this window fires once; older ones are not replayed).
 const MAX_CATCH_UP_MINUTES: i64 = 10;
+
+/// One tick over `(since, now]`: where the window of the next one starts.
+///
+/// When the triggers could not be read, nothing was dispatched and the window is not over: the next
+/// tick evaluates its minutes too, [`MAX_CATCH_UP_MINUTES`] at most. The dispatcher starts a minute
+/// once, however many ticks look at it.
+async fn evaluate_window(
+    graph: &Arc<dyn GraphStore>,
+    dispatcher: &TriggerDispatcher,
+    since: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    match evaluate_schedule_triggers(graph, dispatcher, since, now).await {
+        Ok(()) => now,
+        Err(e) => {
+            error!("ScheduleProvider tick error: {:#}", e);
+            // The first tick looks at the minute of `now` only.
+            since.unwrap_or(now - Duration::minutes(1))
+        }
+    }
+}
 
 /// Evaluate all Schedule triggers over the minutes in `(since, now]`.
 ///
@@ -397,6 +414,33 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The triggers could not be read in the minute one was due: the next tick starts it, once.
+    #[tokio::test]
+    async fn a_minute_that_could_not_be_read_is_not_skipped() {
+        for first in [None, Some(utc(3, 29, 5))] {
+            let mock = Arc::new(MockGraphStore::new());
+            let dir = tempfile::tempdir().unwrap();
+            let plan_id = runnable_plan(&mock, dir.path()).await;
+            let trigger = schedule_trigger(plan_id, "30 3 * * *");
+            mock.create_trigger(&trigger).await.unwrap();
+            let (dispatcher, starter) = dispatcher_on(&mock);
+            let graph = mock.clone() as Arc<dyn GraphStore>;
+
+            let unread = "list_all_triggers";
+            mock.fail_reads.lock().unwrap().insert(unread);
+            let since = evaluate_window(&graph, &dispatcher, first, utc(3, 30, 5)).await;
+            assert!(starter.calls.lock().await.is_empty());
+            mock.fail_reads.lock().unwrap().remove(unread);
+
+            let since = evaluate_window(&graph, &dispatcher, Some(since), utc(3, 31, 5)).await;
+            assert_eq!(starter.calls.lock().await.len(), 1, "{first:?}");
+            assert_eq!(since, utc(3, 31, 5));
+            crate::runner::dispatch::tests::finish_all_runs(&mock).await;
+            evaluate_window(&graph, &dispatcher, Some(since), utc(3, 32, 5)).await;
+            assert_eq!(starter.calls.lock().await.len(), 1, "{first:?}: once");
+        }
     }
 
     #[tokio::test]

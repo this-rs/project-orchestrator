@@ -693,6 +693,15 @@ pub async fn add_task(
     Path(plan_id): Path<Uuid>,
     Json(req): Json<CreateTaskRequest>,
 ) -> Result<Json<TaskNode>, AppError> {
+    if state
+        .orchestrator
+        .neo4j()
+        .get_plan(plan_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound(format!("Plan {plan_id} not found")));
+    }
     let task = state
         .orchestrator
         .plan_manager()
@@ -4441,8 +4450,12 @@ pub async fn add_step(
     Path(task_id): Path<Uuid>,
     Json(req): Json<AddStepRequest>,
 ) -> Result<Json<StepNode>, AppError> {
+    let graph = state.orchestrator.neo4j();
+    if graph.get_task(task_id).await?.is_none() {
+        return Err(AppError::NotFound(format!("Task {task_id} not found")));
+    }
     // Get current step count to determine order
-    let steps = state.orchestrator.neo4j().get_task_steps(task_id).await?;
+    let steps = graph.get_task_steps(task_id).await?;
     let order = steps.len() as u32;
 
     let step = StepNode::new(order, req.description, req.verification);
@@ -8898,12 +8911,21 @@ pub struct RoadmapResponse {
     pub dependency_graph: DependencyGraphResponse,
 }
 
-/// Get project roadmap
+/// Get project roadmap. `project` is its id, or its slug: what the MCP tool
+/// `project(get_roadmap)` sends.
 pub async fn get_project_roadmap(
     State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
+    Path(project): Path<String>,
 ) -> Result<Json<RoadmapResponse>, AppError> {
     let neo4j = state.orchestrator.neo4j();
+    let project_id = match Uuid::parse_str(&project) {
+        Ok(id) => id,
+        Err(_) => {
+            let found = neo4j.get_project_by_slug(&project).await?;
+            let missing = || AppError::NotFound(format!("Project '{project}' not found"));
+            found.ok_or_else(missing)?.id
+        }
+    };
 
     // Get milestones with their tasks and progress
     let milestone_nodes = neo4j.list_project_milestones(project_id).await?;
@@ -16381,6 +16403,40 @@ pub(crate) mod tests {
             .unwrap();
         assert!(resp.status().is_success(), "POST {uri}: {}", resp.status());
         resp_json(resp).await["id"].as_str().unwrap().to_string()
+    }
+
+    /// A task posted to a plan that does not exist, or a step to a task that does not, used to be
+    /// answered with its new id, and was never written. So a mistyped id lost the work in silence.
+    #[tokio::test]
+    async fn what_hangs_on_an_unknown_item_is_a_404_and_is_not_written() {
+        let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let (app, _bus) = test_app_parts(graph.clone()).await;
+        let ghost = Uuid::new_v4();
+        for (uri, body) in [
+            (
+                format!("/api/plans/{ghost}/tasks"),
+                serde_json::json!({ "description": "never written" }),
+            ),
+            (
+                format!("/api/plans/{ghost}/constraints"),
+                serde_json::json!({ "constraint_type": "style", "description": "never written" }),
+            ),
+            (
+                format!("/api/tasks/{ghost}/steps"),
+                serde_json::json!({ "description": "never written" }),
+            ),
+            (
+                format!("/api/tasks/{ghost}/decisions"),
+                serde_json::json!({ "description": "never written", "rationale": "none" }),
+            ),
+        ] {
+            let resp = app.clone().oneshot(auth_post_json(&uri, body)).await;
+            assert_eq!(resp.unwrap().status(), StatusCode::NOT_FOUND, "POST {uri}");
+        }
+        assert!(graph.tasks.read().await.is_empty());
+        assert!(graph.steps.read().await.is_empty());
+        assert!(graph.constraints.read().await.is_empty());
+        assert!(graph.decisions.read().await.is_empty());
     }
 
     /// PATCH /api/steps/{id} on an id that names no step used to answer 204,
