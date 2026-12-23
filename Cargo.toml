@@ -201,6 +201,8 @@ nexus-tools = { git = "https://github.com/this-rs/nexus.git", rev = "49d2d218ccb
 # direct because the adapter names its types (`Value`, `NodeId`).
 obrain-engine = { git = "https://github.com/obrain-db/obrain.git", rev = "7bf000f71b78cd0ef30b89b2b84ceb4270c1fc50", features = ["text-index"], optional = true }
 obrain-common = { git = "https://github.com/obrain-db/obrain.git", rev = "7bf000f71b78cd0ef30b89b2b84ceb4270c1fc50", optional = true }
+# `obrain-substrate`, for what the engine keeps of a value that its files refused (refus_muets.rs).
+obrain-substrate = { git = "https://github.com/obrain-db/obrain.git", rev = "7bf000f71b78cd0ef30b89b2b84ceb4270c1fc50", optional = true }
 # `obrain-core` is direct for ONE name the engine does not re-export: `graph::Direction`, the
 # argument of `GraphStore::edges_from` (note.rs enumerates the edges of a node). Same rev as above.
 this-rs = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", default-features = false, features = ["in-memory"], optional = true }
@@ -359,7 +361,7 @@ mock-store = []
 # it, asking for `obrain` is a startup error that says so. The build-dependencies are the generator
 # of the refusals (build.rs reads the store contracts and writes, for every method no domain has
 # ported yet, an implementation that returns a named error).
-obrain-backend = ["dep:obrain-engine", "dep:obrain-common", "dep:obrain-core", "dep:syn", "dep:quote", "dep:proc-macro2"]
+obrain-backend = ["dep:obrain-engine", "dep:obrain-common", "dep:obrain-core", "dep:obrain-substrate", "dep:syn", "dep:quote", "dep:proc-macro2"]
 
 [build-dependencies]
 # Only for the `obrain-backend` feature (see above): build.rs parses the store contracts.

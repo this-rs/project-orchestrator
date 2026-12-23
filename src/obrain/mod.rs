@@ -81,6 +81,9 @@
 //!   next fsync to return (obrain-db/obrain#161). The fsync itself is
 //!   proved by obrain's own counter (`wal_fsyncs`); what a power cut does to an
 //!   acknowledged write is obrain's guarantee, not re-proved here.
+//! - What the files of the engine refuse, it keeps in memory, and says in its log alone:
+//!   `Ecriture::poser` looks for each value where the next start will, and a write that misses one is
+//!   not acknowledged (`refus_muets.rs`).
 //! - obrain addresses a node by an internal `NodeId`; the domain addresses it
 //!   by `Uuid`. The index between the two lives in memory and is **rebuilt
 //!   from the persisted nodes at every open** (a scan of the node zone: O(nodes),
@@ -144,6 +147,7 @@ mod project;
 mod propagation;
 mod protocol;
 mod protocolrun;
+mod refus_muets;
 mod release;
 mod search;
 mod shadow;
@@ -631,9 +635,9 @@ struct Ecriture<'a> {
     db: &'a ObrainDB,
     interne: &'a Interne,
     rendu_durable: bool,
-    /// The full flush run right after a value the WAL does not recover failed:
+    /// A value that the engine did not take, or whose full flush failed when the WAL does not recover it:
     /// [`Ecriture::rendre_durable`] returns it, so the write is not acknowledged.
-    echec_flush_immediat: Option<String>,
+    echec_d_une_pose: Option<String>,
     /// How many engine writes of this closure have been made (the test hook
     /// `Interruption::AvantEtape` counts them).
     #[cfg_attr(not(any(test, feature = "mock-store")), allow(dead_code))]
@@ -673,11 +677,17 @@ impl Ecriture<'_> {
         Ok(())
     }
 
+    /// Between two writes: a closure whose last value was refused stops here, before its commit point, and
+    /// opening repairs what it leaves as it does after a stop.
+    ///
     /// A test hook at each `etape()` call: a crash simulation at the k-th call. Where that
     /// is relative to the write depends on the call site: `note.rs` calls it BEFORE each
     /// write (the k-th write not yet made), `workspace.rs` and `release.rs` AFTER each
     /// delete. The variant name keeps the note convention. Nothing in production.
     fn etape(&mut self) -> Result<()> {
+        if let Some(echec) = &self.echec_d_une_pose {
+            return Err(self.non_durable(echec));
+        }
         #[cfg(any(test, feature = "mock-store"))]
         {
             self.etapes += 1;
@@ -724,6 +734,28 @@ impl Ecriture<'_> {
 
     #[cfg(not(any(test, feature = "mock-store")))]
     fn suppression_de_noeud_refusee(&mut self) -> bool {
+        false
+    }
+
+    /// `Interruption::ValeurRefusee` armed: whether it is this value that the engine is not given.
+    #[cfg(any(test, feature = "mock-store"))]
+    fn valeur_refusee(&mut self) -> bool {
+        let Ok(mut arme) = self.interne.interruption.lock() else {
+            return false;
+        };
+        let Some(Interruption::ValeurRefusee(reste)) = &mut *arme else {
+            return false;
+        };
+        *reste -= 1;
+        let refusee = *reste == 0;
+        if refusee {
+            *arme = None;
+        }
+        refusee
+    }
+
+    #[cfg(not(any(test, feature = "mock-store")))]
+    fn valeur_refusee(&mut self) -> bool {
         false
     }
 
@@ -798,24 +830,43 @@ impl Ecriture<'_> {
     /// module's tests refuses it): this is where a value obrain's WAL does not
     /// recover ([`hors_du_wal`]) is made durable by a full flush at once, and
     /// where the bytes for [`FLUSH_COMPLET_APRES_OCTETS`] are counted.
+    /// And each value is read back from the files: the engine does not say what they refuse
+    /// (`refus_muets.rs`).
     fn poser(&mut self, noeud: NodeId, cle: &str, valeur: Value) {
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
-        self.db.set_node_property(noeud, cle, valeur);
+        if !self.valeur_refusee() {
+            self.db.set_node_property(noeud, cle, valeur.clone());
+        }
+        if !refus_muets::noeud_tient(self.db, noeud, cle, &valeur) {
+            self.refuser_la_pose(format!("`{cle}` du nœud {noeud:?}"));
+        }
         self.apres_pose(octets, hors);
     }
 
     /// [`Ecriture::poser`] for an edge property.
     fn poser_arete(&mut self, arete: EdgeId, cle: &str, valeur: Value) {
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
-        self.db.set_edge_property(arete, cle, valeur);
+        if !self.valeur_refusee() {
+            self.db.set_edge_property(arete, cle, valeur.clone());
+        }
+        if !refus_muets::arete_tient(self.db, arete, cle, &valeur) {
+            self.refuser_la_pose(format!("`{cle}` de l'arête {arete:?}"));
+        }
         self.apres_pose(octets, hors);
+    }
+
+    fn refuser_la_pose(&mut self, quoi: String) {
+        self.interne.indetermine.store(true, Ordering::Release);
+        self.echec_d_une_pose.get_or_insert(format!(
+            "obrain ne garde {quoi} qu'en mémoire, ses fichiers l'ont refusé"
+        ));
     }
 
     fn apres_pose(&mut self, octets: usize, hors_du_wal: bool) {
         self.interne
             .octets_depuis_flush
             .fetch_add(octets as u64, Ordering::Relaxed);
-        if !hors_du_wal || self.echec_flush_immediat.is_some() {
+        if !hors_du_wal || self.echec_d_une_pose.is_some() {
             return;
         }
         let resultat = match self.interne.durabilite {
@@ -830,10 +881,10 @@ impl Ecriture<'_> {
             )),
         };
         if let Err(e) = resultat {
-            // The store is indeterminate from now on; the closure goes on (it has no
-            // rollback either way) and `rendre_durable` refuses to acknowledge.
+            // The store is indeterminate from now on; the closure stops at its next step
+            // (it has no rollback), or `rendre_durable` refuses to acknowledge.
             self.interne.indetermine.store(true, Ordering::Release);
-            self.echec_flush_immediat = Some(format!(
+            self.echec_d_une_pose = Some(format!(
                 "flush complet d'une valeur hors du WAL d'obrain : {e}"
             ));
         }
@@ -865,9 +916,9 @@ impl Ecriture<'_> {
         self.rendu_durable = true;
         let n = self.interne.ecritures.fetch_add(1, Ordering::Relaxed) + 1;
         let resultat = match self.interne.durabilite {
-            _ if self.echec_flush_immediat.is_some() => {
+            _ if self.echec_d_une_pose.is_some() => {
                 Err(obrain_common::utils::error::Error::Internal(
-                    self.echec_flush_immediat.clone().unwrap_or_default(),
+                    self.echec_d_une_pose.clone().unwrap_or_default(),
                 ))
             }
             Durabilite::Wal => {
@@ -897,16 +948,18 @@ impl Ecriture<'_> {
                 "échec injecté par le test".into(),
             )),
         };
-        resultat.map_err(|e| {
-            self.interne.indetermine.store(true, Ordering::Release);
-            anyhow!(
-                "base obrain {} : la durabilité de la dernière écriture n'est pas assurée ({e}). \
-                 L'écriture est appliquée en mémoire ; l'état sur disque est INDÉTERMINÉ. \
-                 Toute écriture et toute lecture sont refusées jusqu'au redémarrage, qui rejoue \
-                 le journal",
-                self.interne.chemin.display()
-            )
-        })
+        resultat.map_err(|e| self.non_durable(e))
+    }
+
+    fn non_durable(&self, cause: impl std::fmt::Display) -> anyhow::Error {
+        self.interne.indetermine.store(true, Ordering::Release);
+        anyhow!(
+            "base obrain {} : la durabilité de la dernière écriture n'est pas assurée ({cause}). \
+             L'écriture est appliquée en mémoire ; l'état sur disque est INDÉTERMINÉ. \
+             Toute écriture et toute lecture sont refusées jusqu'au redémarrage, qui rejoue \
+             le journal",
+            self.interne.chemin.display()
+        )
     }
 }
 
@@ -1039,12 +1092,24 @@ impl ObrainGraphStore {
         } else {
             false
         };
-        let db = if creer {
-            ObrainDB::open(&chemin)
-        } else {
-            ObrainDB::open_existing_current_format(&chemin)
+        let ouvrir_le_moteur = |creer: bool| {
+            let db = if creer {
+                ObrainDB::open(&chemin)
+            } else {
+                ObrainDB::open_existing_current_format(&chemin)
+            };
+            db.map_err(|e| anyhow!("ouverture de la base obrain {} : {e}", chemin.display()))
+        };
+        let mut db = ouvrir_le_moteur(creer)?;
+        // Under the lock that opening took.
+        let agrandie = refus_muets::ecrire_les_pages_prises(&chemin)
+            .with_context(|| format!("pages de textes de la base obrain {}", chemin.display()))?;
+        if agrandie {
+            let ferme = db.close();
+            ferme.map_err(|e| anyhow!("fermeture de la base obrain {} : {e}", chemin.display()))?;
+            drop(db);
+            db = ouvrir_le_moteur(false)?;
         }
-        .map_err(|e| anyhow!("ouverture de la base obrain {} : {e}", chemin.display()))?;
         if creer {
             // The base is PO's from its first instant: the marker is written before
             // anything else, and a failure here is an open failure.
@@ -1451,7 +1516,7 @@ impl ObrainGraphStore {
                 db: &interne.db,
                 interne: &interne,
                 rendu_durable: false,
-                echec_flush_immediat: None,
+                echec_d_une_pose: None,
                 etapes: 0,
             };
             let rendu = f(prepare, &mut ecriture)?;

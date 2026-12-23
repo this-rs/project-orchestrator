@@ -48,6 +48,9 @@ pub enum Interruption {
     /// The next note deletion answers "not deleted" without the engine call (the branch of
     /// a refused deletion, after its edges are gone). See `Ecriture::suppression_echouee`.
     SuppressionEchouee,
+    /// The engine is not given the n-th value that is set from now on (1-based), as if its files had
+    /// refused it.
+    ValeurRefusee(usize),
     /// The next edge deletion of a note write (`delete_note`, `unlink_note_from_entity`)
     /// answers "not deleted" without the engine call. See `Ecriture::refus_simule`.
     SuppressionDAreteEchouee,

@@ -460,6 +460,7 @@ impl CommitStore for ObrainGraphStore {
             for (cle, valeur) in proprietes {
                 w.poser(noeud, cle, valeur);
             }
+            w.etape()?;
             w.db.remove_node_property(noeud, BROUILLON);
             let entree = w.apres_ecriture(EntreeCommit::decoder(w.db, noeud))?;
             w.rendre_durable()?;

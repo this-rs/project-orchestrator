@@ -749,6 +749,7 @@ fn creer_noeud(
         w.poser(noeud, cle, valeur);
     }
     liens(db, noeud);
+    w.etape()?;
     db.remove_node_property(noeud, BROUILLON);
     Ok(noeud)
 }

@@ -52,7 +52,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** sur SearchStore (#1251) : ouverture, filtre par projet, suppression |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
 | G10 | retour arrière | une bascule qui ne perd aucune écriture en silence : le rollback rejoue ce qui a un inverse prouvé, refuse le reste par son nom et désigne le repli (restauration de sauvegarde) | tests de `storage::migrate` et `storage::mod` (fusionnés par #1248) | **rouge, conception arrêtée le 24/11 (`9bbbbbb1`)** : journal des écritures au point d'écriture unique + **refus nommé par domaine** + détection des écrivains inconnus (#1270, écrite non branchée) livrés en premier — le vert signifie « aucune perte silencieuse », pas « retour arrière à chaud dans tous les cas » ; rejeu des domaines à inverse prouvé ensuite |
-| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **ouvert** : `kill9_during_creations…` instable (tâche `TEST-KILL9-INSTABLE`) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 ; `obrain::chat::tests::c5_empreinte_publie_le_updated_at_ecrit` dépend d'un `sleep` de 5 ms (horloge), non exclu |
+| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
 
 ## Détail des portes automatisées
 
@@ -381,14 +381,17 @@ se lire avec cette réserve : tant que les domaines ne sont pas recopiés, reven
 restauration, pas un basculement de variable, et la décision de basculer se prend en le sachant.
 
 ### G11 — stabilité des tests
-`kill9_during_creations…` échoue au hasard, de deux façons mesurées : le garde-fou de timing
-(« no kill landed inside a creation over 12 rounds ») et un `unwrap()` sur une ligne de
-journal tronquée par le SIGKILL. #1222 (manche « suspendue ») est close sans fusion, mais son
-résidu a été porté par **#1257** (`987480e2`, ancêtre de la consolidation, relu le 24/11/2026) :
-`tests/obrain_backend.rs` arme le kill dans une création par construction (`suspendu`, tour 0)
-et écarte la ligne de journal tronquée avant de la lire. Ce que cela ne prouve pas : que le test
-soit devenu stable — il n'a pas été re-mesuré en boucle depuis ; le statut « ouvert » tient
-jusqu'à cette mesure. Une porte instable ne prouve rien.
+`kill9_during_creations…` échouait au hasard, de trois façons :
+- le garde-fou de timing (« no kill landed inside a creation over 12 rounds ») et un `unwrap()` sur une ligne
+  de journal tronquée par le SIGKILL : **#1257** (`987480e2`) arme le kill dans une création par construction
+  (`suspendu`, tour 0) et écarte la ligne tronquée avant de la lire ;
+- « id/name/slug/created_at illisibles », une fois sur quelques centaines (run 51356528192, 23/12) : ce n'était
+  pas le test. Un arrêt entre la prise d'une page de textes et son écriture rendait la base incapable d'en
+  garder un seul ensuite, et PO acquittait quand même. Refait à la main, puis corrigé le 23/12 :
+  `src/obrain/refus_muets.rs`, `a_stop_before_a_new_page_of_texts_loses_nothing_that_comes_after`.
+
+`obrain::chat::tests::c5_empreinte_publie_le_updated_at_ecrit` attendait 5 ms que l'horloge avance : il part
+maintenant d'une date passée. Reste à mesurer les suites en boucle : une porte instable ne prouve rien.
 
 Le job Obrain backend exécute `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou`
 avec une horloge déterministe. Le test vérifie la prise du verrou au moment de lire l'heure ainsi que

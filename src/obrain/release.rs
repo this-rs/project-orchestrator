@@ -714,6 +714,7 @@ fn creer_noeud(
     }
     #[cfg(any(test, feature = "mock-store"))]
     w.point(Interruption::AvantLeRetraitDuMarqueur)?;
+    w.etape()?;
     w.db.remove_node_property(noeud, BROUILLON);
     #[cfg(any(test, feature = "mock-store"))]
     w.point(Interruption::ApresLeRetraitDuMarqueur)?;
