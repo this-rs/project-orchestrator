@@ -539,6 +539,9 @@ diagrams:
       - "backend:docs/storage/**"
       - "backend:src/neo4j/graph_sampler.rs"
       - "backend:src/obrain/**"
+      # Ce qu'on conclut de ce qu'un magasin a lu, ecrit une fois pour tous les adaptateurs. Le reste de
+      # src/graph/ est a po-code-intelligence (planned) et a po-self-graph.
+      - "backend:src/graph/{features,health,neighborhood,scores,topology}.rs"
       # Les entrees Bolt des tests du migrateur : fabriquees cote adaptateur (frontiere
       # de stockage, `xtask storage-boundary`), elles n'existent que pour la copie
       # Neo4j -> obrain que ce diagramme porte. Aucune autre entree ne les revendique.

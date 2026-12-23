@@ -60,6 +60,14 @@ pub const CAUSAL_ANCHORS: &[&str] = &[
     "TrajectoryNode",
 ];
 
+/// How many steps a walk tells.
+pub const CAUSAL_STEPS: usize = 200;
+
+/// How far a walk goes, of what is asked for.
+pub fn causal_depth(asked: u32) -> u32 {
+    asked.clamp(1, 4)
+}
+
 /// One way a relationship is used: which label it leaves and which it reaches. The volume
 /// lives in [`SchemaCatalog::volumes`], per TYPE, because per-pair counts are not exact in
 /// any source the graph offers.

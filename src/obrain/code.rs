@@ -1,39 +1,19 @@
-//! `CodeStore` on obrain — the core of the code domain: the `File` nodes, their
-//! membership of a project, and the three project switches the contract keeps here.
+//! `CodeStore` on obrain — the code graph: the files, their symbols, what links them, and the three
+//! project switches the contract keeps here.
 //!
-//! What is ported (6 of the 85 methods): `link_file_to_project`, `delete_file`,
-//! `delete_stale_files`, and `set_scaffolding_override` / `set_watch_enabled` /
-//! `set_default_note_energy` (they write a property of the `Project` node, owned by
-//! `project.rs`). What is refused by name ([`REFUSEES`], 79 methods): everything that
-//! writes or reads a symbol (`Function`, `Struct`, `Trait`, `Enum`, `Impl`, `Import`),
-//! an `IMPORTS` / `CALLS` / `EXTENDS` / … edge, a process, a graph-analytics metric, the
-//! `CO_CHANGED` edges — and the FILE DOMAIN itself: its two writes (`upsert_file`,
-//! `batch_upsert_files`) and its eight reads (`get_file`, `get_file_language`,
-//! `find_files_by_path_suffix`, `list_project_files`, `count_project_files`,
-//! `get_project_file_paths`, the two language statistics). Each refusal carries its
-//! reason, and `mod.rs` keeps the list apart from the methods that serve
-//! (`methodes_qui_servent`). A port that answered those with an empty list would be a
-//! false success.
+//! Reference: `src/neo4j/code.rs`. The files and what they belong to are below; the symbols are in
+//! `code/symboles.rs`, the calls, imports and inheritance in `code/aretes.rs`, the reads of all this in
+//! `code/lectures.rs`, the deletions and the cleanings in `code/nettoyage.rs`, and what the commits and
+//! the tasks say of the files (`CommitStore`, `PlanStore`) in `code/changements.rs`. What the analysis of
+//! the code takes and writes is in `code/analyse.rs`, the scores in `code/mesures.rs`, the context cards
+//! in `code/cartes.rs`, the processes in `code/processus.rs`.
 //!
-//! # Why the file domain is refused whole while the symbols are
+//! # A sync that stops
 //!
-//! The sync (`src/orchestrator/runner.rs`, `store_parsed_file_for_project_with_ctx` and
-//! the batched store) writes the `File` WITH ITS HASH first, then its symbols. If the
-//! file write served and the symbol writes refused, the sync would fail after the hash
-//! is stored, and every later sync would skip the file as unchanged (`get_file` → same
-//! hash): it would never be parsed again, even once the symbols are ported. So the file
-//! writes refuse; the sync stops on that refusal, by name, before it indexes anything
-//! in Meilisearch (`runner.rs`, `est_un_refus_du_backend`).
-//!
-//! With the writes refused, nothing can put a `File` in a production base, so every
-//! file read would answer empty — indistinguishable from "a project with no files", the
-//! false success above. The reads refuse too. What still serves is honest on an empty
-//! base: a link or a deletion of a file that is not there is the no-op Neo4j makes of it.
-//!
-//! The whole domain is written and tested: a test build can open it on one store
-//! ([`ObrainGraphStore::ouvrir_les_fichiers_pour_essai`]), and every method then serves
-//! with the code that is plugged in, unchanged, when the symbol writes are ported. In
-//! a production build that switch does not exist and the gate always refuses.
+//! The sync (`src/orchestrator/runner.rs`) writes a file with an empty hash, then its symbols and what
+//! links them, then the file again with its hash. A sync cut anywhere leaves a file that the next one
+//! reads again: that hash is what says that a file is done. Opening keeps that promise
+//! (`symboles.rs`): a file whose symbols were being written loses its hash.
 //!
 //! # Storage
 //!
@@ -42,14 +22,16 @@
 //! Neo4j: `list_project_files`, `count_project_files` and `delete_stale_files` read it,
 //! while the `project_id` PROPERTY (what `get_file`, `find_files_by_path_suffix` and the
 //! per-project language statistics read) can differ from it, exactly as in Neo4j
-//! (`link_file_to_project` adds an edge and leaves the property alone). Reads are
+//! (`link_file_to_project` adds an edge and leaves the property alone). The reads of the files are
 //! served from an in-memory index (path → file, project → paths) rebuilt at open by one
-//! scan of the `File` label and one read of each project's `CONTAINS` edges.
+//! scan of the `File` label and one read of each project's `CONTAINS` edges. The symbols are not in
+//! it: they are read from the engine.
 //!
 //! Writes follow the pattern of the other domains: one writer, the draft marker
 //! `_brouillon` removed last (a creation killed half-way is deleted at open, with its
-//! edge), one WAL fsync per call (a value the WAL does not recover is flushed by
-//! `Ecriture::poser`, see `mod.rs`), publication to the index only after durability. A batch is ONE writer section and ONE fsync.
+//! edge), one WAL fsync per section (a value the WAL does not recover is flushed by
+//! `Ecriture::poser`, see `mod.rs`), publication to the index only after durability. A batch of files
+//! is ONE writer section and ONE fsync.
 //!
 //! # Differences with the Neo4j adapter (`src/neo4j/code.rs`), all named
 //!
@@ -64,27 +46,20 @@
 //! - **A stored node that does not decode is quarantined** (`last_parsed` unreadable, a
 //!   missing property) instead of being read with "now" as its date, and so is a second
 //!   node at a path already taken. It then counts in no read. Its PATH (when it has a
-//!   readable one) stays known to the index: every write and every deletion that touches
-//!   a quarantined path refuses by name (`CodeStore::<method> (quarantaine)`), before
-//!   writing anything. Otherwise a write would create a second `File` beside the
-//!   quarantined one, and deleting the indexed node of a duplicated path would let the
-//!   duplicate come back as the file at the next open. `delete_stale_files` refuses as
-//!   well when the project CONTAINS a quarantined path it would have to delete. The
-//!   quarantine is lifted by repairing the base by hand, then reopening.
-//! - **A deletion the engine refuses leaves the store indeterminate.** obrain's
-//!   `delete_node` detaches the node's edges BEFORE it deletes the node, so a `false`
-//!   may come after a write; and in `delete_stale_files` the earlier files of the call
-//!   are already gone. As everywhere in this backend (`note.rs`, `delete_note`), the
+//!   readable one) stays known to the index. Writing the file again repairs a node that did not decode:
+//!   it is given every property, and served. A DUPLICATE is not repaired by a write: every write and
+//!   every deletion that touches its path refuses by name (`CodeStore::<method> (quarantaine)`), before
+//!   writing anything, for deleting the node that is served would let the
+//!   duplicate come back as the file at the next open. So does a deletion of a path that did not
+//!   decode, and `delete_stale_files` when the project CONTAINS one that it would have to delete. The
+//!   quarantine of a duplicate is lifted by repairing the base by hand, then reopening.
+//! - **A deletion the engine refuses leaves the store indeterminate**, as everywhere in this backend:
+//!   obrain's `delete_node` detaches the node's edges BEFORE it deletes the node. The
 //!   store then refuses everything until a restart rebuilds the index from the base.
 //! - **A batch is not atomic against a crash.** Neo4j runs a chunk in one transaction;
 //!   here the nodes are written one by one then made durable once. A creation killed
 //!   half-way is deleted at open (draft marker), but an UPDATE killed half-way may leave a
 //!   file with its new `hash` and its old `last_parsed`. The next sync rewrites it.
-//!   `delete_stale_files` likewise may stop half-way; the next call finishes it.
-//! - **A file that has symbols is not deleted.** Neo4j deletes the file AND its
-//!   `CONTAINS` children. Symbols are not ported, so a base that holds some (written
-//!   elsewhere) would be left with orphans: `delete_file` and `delete_stale_files` then
-//!   refuse by name (`CodeStore::delete_file (symboles)`), before writing anything.
 //! - **Order.** `find_files_by_path_suffix`, `get_project_file_paths` and the stale paths
 //!   are sorted by path (Neo4j leaves them unordered); `list_project_files` is sorted by
 //!   path as the query says; the statistics are sorted by count descending then language.
@@ -92,128 +67,75 @@
 //!   exists (the cascade over files is not ported): that refusal is already there, it
 //!   counts every node of the base.
 //!
-//! Costs: a get is a hash lookup; `list_project_files` is O(k) in the project's files;
-//! `find_files_by_path_suffix` and the global statistics are O(F log F) over all files
-//! (they scan the index, as the Neo4j query scans the label); a batch of n files is O(n)
-//! engine writes and one fsync. Open adds one scan of the `File` label.
+//! Costs: a get is a hash lookup; `list_project_files` is O(k) in the project's files; a file is found
+//! by the end of its path among those of its name (among the names, when that end has no `/`); the
+//! global statistics scan the index, as the Neo4j query scans the label; a batch of n files is O(n)
+//! engine writes and one fsync. Open adds one scan of the `File` label, and none of the symbols. A
+//! symbol is found among those of its file, or by its name through the engine's index: the first search
+//! by name after a stop builds that index again, one pass over the names of the base (about 1 µs per
+//! node, measured).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+mod affirmations;
+mod analyse;
+mod aretes;
+mod cartes;
+pub(super) mod changements;
+mod fonctionnalite;
+mod lectures;
+mod mesures;
+mod nettoyage;
+mod processus;
+mod symboles;
+mod topologie;
+mod vecteurs;
 
-use anyhow::{anyhow, bail, Result};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use obrain_common::types::{NodeId, Value};
+use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
+use serde_json::json;
 use uuid::Uuid;
 
+pub(super) use self::aretes::{Demande, APPELLE, IMPORTE, MODIFIE, RELATIONS_DU_CODE, TOUCHE};
+pub(super) use self::changements::CO_CHANGE;
+pub(super) use self::fonctionnalite::{autour_de, Etendue};
+pub(super) use self::lectures::{est_orphelin, fonctions_de, Lu};
+pub(super) use self::mesures::forme;
+pub(super) use self::vecteurs::plus_proches;
+
+use self::aretes::Portee;
+use self::nettoyage::SUPPRESSION;
+use self::processus::IndexProcessus;
+use self::symboles::{Symbole, EN_COURS};
 use super::project::IndexProjets;
-use super::{Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::vecteur::VecteurStocke;
+use super::{trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CodeStore;
 use crate::parser::FunctionCall;
 
 const ETIQUETTE_FICHIER: &str = "File";
-/// The edge from a project to a file it contains.
+/// The labels this domain writes (`project.rs`, `LABELS_PAR_DOMAINE`).
+pub(super) const LABELS: &[&str] = &[
+    ETIQUETTE_FICHIER,
+    "Function",
+    "Struct",
+    "Trait",
+    "Enum",
+    "Impl",
+    "Import",
+];
+/// The edge from a project to a file it contains, and from a file to a symbol.
 const CONTIENT: &str = "CONTAINS";
 /// The draft marker: present from the first record of a creation to the last.
 const BROUILLON: &str = "_brouillon";
 
-/// The methods this domain refuses by name, as `CodeStore::<method>`. They are
-/// written (so the build sees them as implemented) but they answer [`NonPorte`].
-pub const REFUSEES: &[&str] = &[
-    "CodeStore::upsert_file",
-    "CodeStore::batch_upsert_files",
-    "CodeStore::get_file",
-    "CodeStore::get_file_language",
-    "CodeStore::find_files_by_path_suffix",
-    "CodeStore::list_project_files",
-    "CodeStore::count_project_files",
-    "CodeStore::get_project_file_paths",
-    "CodeStore::get_language_stats",
-    "CodeStore::get_language_stats_for_project",
-    "CodeStore::count_orphan_files",
-    "CodeStore::count_co_change_pairs",
-    "CodeStore::count_protocol_states_transitions",
-    "CodeStore::invalidate_computed_properties",
-    "CodeStore::upsert_function",
-    "CodeStore::upsert_struct",
-    "CodeStore::upsert_trait",
-    "CodeStore::find_trait_by_name",
-    "CodeStore::upsert_enum",
-    "CodeStore::upsert_impl",
-    "CodeStore::create_import_relationship",
-    "CodeStore::upsert_import",
-    "CodeStore::create_imports_symbol_relationship",
-    "CodeStore::create_call_relationship",
-    "CodeStore::batch_upsert_functions",
-    "CodeStore::batch_upsert_structs",
-    "CodeStore::batch_upsert_traits",
-    "CodeStore::batch_upsert_enums",
-    "CodeStore::batch_upsert_impls",
-    "CodeStore::batch_upsert_imports",
-    "CodeStore::batch_create_import_relationships",
-    "CodeStore::batch_create_imports_symbol_relationships",
-    "CodeStore::batch_create_call_relationships",
-    "CodeStore::batch_create_extends_relationships",
-    "CodeStore::batch_create_implements_relationships",
-    "CodeStore::cleanup_cross_project_calls",
-    "CodeStore::cleanup_builtin_calls",
-    "CodeStore::migrate_calls_confidence",
-    "CodeStore::cleanup_sync_data",
-    "CodeStore::get_callees",
-    "CodeStore::create_uses_type_relationship",
-    "CodeStore::find_trait_implementors",
-    "CodeStore::get_type_traits",
-    "CodeStore::get_impl_blocks",
-    "CodeStore::get_class_hierarchy",
-    "CodeStore::find_subclasses",
-    "CodeStore::find_interface_implementors",
-    "CodeStore::list_processes",
-    "CodeStore::get_process_detail",
-    "CodeStore::get_entry_points",
-    "CodeStore::get_file_functions_summary",
-    "CodeStore::get_file_structs_summary",
-    "CodeStore::get_file_import_paths_list",
-    "CodeStore::find_symbol_references",
-    "CodeStore::get_file_direct_imports",
-    "CodeStore::get_function_callers_by_name",
-    "CodeStore::get_function_callees_by_name",
-    "CodeStore::get_callers_with_confidence",
-    "CodeStore::get_callees_with_confidence",
-    "CodeStore::get_most_connected_files",
-    "CodeStore::get_most_connected_files_detailed",
-    "CodeStore::get_most_connected_files_for_project",
-    "CodeStore::get_project_communities",
-    "CodeStore::get_node_analytics",
-    "CodeStore::get_affected_communities",
-    "CodeStore::get_code_health_report",
-    "CodeStore::compute_maintenance_snapshot",
-    "CodeStore::compute_scaffolding_level",
-    "CodeStore::detect_global_stagnation",
-    "CodeStore::get_circular_dependencies",
-    "CodeStore::get_node_gds_metrics",
-    "CodeStore::get_project_percentiles",
-    "CodeStore::get_top_bridges_by_betweenness",
-    "CodeStore::get_file_symbol_names",
-    "CodeStore::get_function_caller_count",
-    "CodeStore::get_trait_info",
-    "CodeStore::get_trait_implementors_detailed",
-    "CodeStore::get_type_trait_implementations",
-    "CodeStore::get_type_impl_blocks_detailed",
-];
-
-/// Why the file domain refuses (see the module header).
-const RAISON_DOMAINE_FICHIERS: &str = "domaine des fichiers fermé tant que les écritures de \
-     symboles refusent : la synchro écrit le File avec son hash PUIS ses symboles, un hash écrit \
-     ferait sauter ce fichier à toutes les synchros suivantes ; et sans écriture, une lecture de \
-     fichiers répondrait vide, indiscernable d'un projet sans fichiers";
-
 /// A property lookup over one node: `None` for an absent or null property.
 type Lecture<'a> = &'a dyn Fn(&str) -> Option<Value>;
-
-/// A refusal, by name, with the reason it is not ported.
-fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(raison))
-}
 
 // ============================================================================
 // Index
@@ -223,45 +145,51 @@ fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
 struct Fichier {
     noeud: NodeId,
     valeur: FileNode,
+    /// Read by the first search that looks at it (`vecteurs.rs`).
+    vecteur: OnceLock<VecteurStocke>,
+}
+
+impl Fichier {
+    fn nouveau(noeud: NodeId, valeur: FileNode) -> Self {
+        Self {
+            noeud,
+            valeur,
+            vecteur: OnceLock::new(),
+        }
+    }
 }
 
 /// The files of the base, rebuilt at open.
 #[derive(Default)]
 pub(super) struct IndexCode {
-    /// `path → file`.
-    fichiers: HashMap<String, Fichier>,
-    /// `project → paths it CONTAINS` (sorted: the order of `list_project_files`).
-    contenus: HashMap<Uuid, BTreeSet<String>>,
+    /// `path → file`: the files of a directory follow one another.
+    fichiers: BTreeMap<String, Fichier>,
+    /// `project → paths it CONTAINS` (sorted: the order of `list_project_files`). Shared with the reads
+    /// of the graph, which keep it while they walk the engine.
+    contenus: HashMap<Uuid, Arc<BTreeSet<String>>>,
+    /// `project → paths of the files that name it`: their `project_id`, whatever contains them.
+    nommes: HashMap<Uuid, BTreeSet<String>>,
+    /// `name of a file → paths of the files that have it`: a path is found by its end.
+    par_nom: HashMap<String, BTreeSet<String>>,
     /// The paths of the quarantined nodes (a duplicate, or a node that does not
-    /// decode but has a readable path). Every write and deletion on them refuses.
+    /// decode but has a readable path). Every deletion on them refuses, and every write on a duplicate.
     quarantaine: HashSet<String>,
+    /// Among them, those of ONE node, which does not decode: writing the file repairs it.
+    reparables: HashMap<String, NodeId>,
     /// `project → quarantined paths it CONTAINS` (what `delete_stale_files` cannot
     /// see in `contenus` and must not silently leave behind).
     quarantaine_contenue: HashMap<Uuid, BTreeSet<String>>,
-    /// Test builds only: the file domain is open on this store (see the module
-    /// header). Never set in production, where the field does not exist.
-    #[cfg(any(test, feature = "mock-store"))]
-    ouvert: bool,
+    processus: IndexProcessus,
 }
 
 impl IndexCode {
-    /// The gate of the file domain: refuses `methode` by name, unless a test build
-    /// opened the domain on this store.
-    fn ferme(&self, methode: &'static str) -> Result<()> {
-        #[cfg(any(test, feature = "mock-store"))]
-        if self.ouvert {
-            return Ok(());
-        }
-        refus(methode, RAISON_DOMAINE_FICHIERS)
-    }
-
     /// Refuse by name when one of `paths` is in quarantine: nothing is written.
     fn refus_si_quarantaine<'a>(
         &self,
         methode: &'static str,
-        mut paths: impl Iterator<Item = &'a String>,
+        paths: impl IntoIterator<Item = &'a String>,
     ) -> Result<()> {
-        if let Some(p) = paths.find(|p| self.quarantaine.contains(*p)) {
+        if let Some(p) = paths.into_iter().find(|p| self.quarantaine.contains(*p)) {
             return Err(anyhow::Error::new(NonPorte(methode)).context(format!(
                 "le chemin {p} a un nœud File en quarantaine (doublon ou nœud illisible) : \
                  y écrire créerait un second File, y supprimer laisserait le doublon revenir \
@@ -270,21 +198,166 @@ impl IndexCode {
         }
         Ok(())
     }
+
+    /// The files of each project that contains this one.
+    fn projets_du_fichier(&self, chemin: &str) -> Vec<Arc<BTreeSet<String>>> {
+        let contenus = self.contenus.values().filter(|c| c.contains(chemin));
+        contenus.cloned().collect()
+    }
+
+    /// Publishes a file, in the place of what was at its path.
+    fn inscrire(&mut self, fichier: Fichier) {
+        let (chemin, projet) = (fichier.valeur.path.clone(), fichier.valeur.project_id);
+        self.desinscrire(&chemin);
+        self.fichiers.insert(chemin.clone(), fichier);
+        let du_nom = self.par_nom.entry(nom_du_chemin(&chemin).to_string());
+        du_nom.or_default().insert(chemin.clone());
+        if let Some(projet) = projet {
+            self.nommes.entry(projet).or_default().insert(chemin);
+        }
+    }
+
+    fn desinscrire(&mut self, chemin: &str) {
+        let Some(fichier) = self.fichiers.remove(chemin) else {
+            return;
+        };
+        let nom = nom_du_chemin(chemin);
+        if let Some(du_nom) = self.par_nom.get_mut(nom) {
+            du_nom.remove(chemin);
+            if du_nom.is_empty() {
+                self.par_nom.remove(nom);
+            }
+        }
+        let projet = fichier.valeur.project_id;
+        if let Some(nommes) = projet.and_then(|p| self.nommes.get_mut(&p)) {
+            nommes.remove(chemin);
+        }
+    }
+
+    pub(super) fn processus_de(&self, id: &str) -> Option<NodeId> {
+        self.processus.noeud_de(id)
+    }
+
+    /// The paths that end with this, in order. Those of one name of file, when there is a `/` in it.
+    pub(super) fn finissant_par(&self, fin: &str) -> Vec<String> {
+        let mut trouves: Vec<&String> = match fin.contains('/') {
+            true => {
+                let du_nom = self.par_nom.get(nom_du_chemin(fin));
+                du_nom.into_iter().flatten().collect()
+            }
+            false => {
+                let noms = self.par_nom.iter().filter(|(nom, _)| nom.ends_with(fin));
+                noms.flat_map(|(_, chemins)| chemins).collect()
+            }
+        };
+        trouves.retain(|chemin| chemin.ends_with(fin));
+        trouves.sort_unstable();
+        trouves.into_iter().cloned().collect()
+    }
+
+    /// Whether one of these projects contains this file.
+    pub(super) fn est_d_un_de(&self, projets: &[Uuid], chemin: &str) -> bool {
+        let mut contenus = projets.iter().filter_map(|p| self.contenus.get(p));
+        contenus.any(|c| c.contains(chemin))
+    }
+
+    pub(super) fn noeud_de(&self, chemin: &str) -> Option<NodeId> {
+        self.fichiers.get(chemin).map(|f| f.noeud)
+    }
+
+    /// The project that a file names.
+    pub(super) fn projet_de(&self, chemin: &str) -> Option<Uuid> {
+        self.fichiers.get(chemin)?.valeur.project_id
+    }
+
+    /// The other files of the directory of this path, those of its subdirectories apart.
+    pub(super) fn du_meme_dossier(&self, chemin: &str) -> Vec<NodeId> {
+        let Some((dossier, _)) = chemin.rsplit_once('/') else {
+            return Vec::new();
+        };
+        let dossier = format!("{dossier}/");
+        let mut trouves = Vec::new();
+        let mut suite = dossier.clone();
+        while let Some((autre, fichier)) = self.fichiers.range(suite..).next() {
+            let Some(reste) = autre.strip_prefix(&dossier) else {
+                break;
+            };
+            suite = match reste.split_once('/') {
+                // Past all the subdirectory at once: `0` comes right after `/`.
+                Some((sous_dossier, _)) => format!("{dossier}{sous_dossier}0"),
+                None => {
+                    trouves.extend((autre != chemin).then_some(fichier.noeud));
+                    format!("{autre}\0")
+                }
+            };
+        }
+        trouves
+    }
+
+    /// A path in quarantine that ends with this.
+    pub(super) fn ecarte_finissant_par(&self, fin: &str) -> Option<&String> {
+        self.quarantaine.iter().find(|c| c.ends_with(fin))
+    }
+
+    /// Whether a node of this path is in quarantine.
+    pub(super) fn est_ecarte(&self, chemin: &str) -> bool {
+        self.quarantaine.contains(chemin)
+    }
+
+    /// The files that this project contains.
+    pub(super) fn contenus_de(&self, projet: Uuid) -> Arc<BTreeSet<String>> {
+        self.contenus.get(&projet).cloned().unwrap_or_default()
+    }
+
+    /// The same with their nodes, by path.
+    pub(super) fn fichiers_de(&self, projet: Uuid) -> Vec<(String, NodeId)> {
+        let chemins = self
+            .contenus
+            .get(&projet)
+            .into_iter()
+            .flat_map(|c| c.iter());
+        let fichiers = chemins.filter_map(|c| Some((c.clone(), self.noeud_de(c)?)));
+        fichiers.collect()
+    }
+
+    /// The files that name this project, in path order.
+    fn du_projet(&self, projet: Uuid) -> impl Iterator<Item = &Fichier> {
+        let chemins = self.nommes.get(&projet).into_iter().flatten();
+        chemins.filter_map(|chemin| self.fichiers.get(chemin))
+    }
+
+    fn contient(&mut self, projet: Uuid, chemin: String) {
+        Arc::make_mut(self.contenus.entry(projet).or_default()).insert(chemin);
+    }
+
+    /// These paths have no quarantined node any more: repaired, or deleted.
+    fn oublier_les_ecartes(&mut self, chemins: &[String]) {
+        for chemin in chemins {
+            self.quarantaine.remove(chemin);
+            self.reparables.remove(chemin);
+            for contenus in self.quarantaine_contenue.values_mut() {
+                contenus.remove(chemin);
+            }
+        }
+    }
 }
 
 impl IndexCode {
-    /// Rebuild the index: a scan of the `File` label (drafts deleted, what does not
-    /// decode quarantined), then each project's `CONTAINS` edges.
+    /// Rebuild the index: a scan of the `File` label (drafts deleted, what a stop cut finished, what
+    /// does not decode quarantined), then each project's `CONTAINS` edges.
     pub(super) fn reconstruire(
         db: &ObrainDB,
         projets: &IndexProjets,
         rapport: &mut RapportOuverture,
     ) -> Self {
-        let mut idx = Self::default();
+        Self::reprendre(db, rapport);
+        let mut idx = Self {
+            processus: IndexProcessus::reconstruire(db, rapport),
+            ..Self::default()
+        };
         let mut chemin_de: HashMap<NodeId, String> = HashMap::new();
         let mut chemin_en_quarantaine: HashMap<NodeId, String> = HashMap::new();
-        let store = db.store();
-        for noeud in store.nodes_by_label(ETIQUETTE_FICHIER) {
+        for noeud in db.store().nodes_by_label(ETIQUETTE_FICHIER) {
             let Some(n) = db.get_node(noeud) else {
                 rapport
                     .en_quarantaine
@@ -296,17 +369,11 @@ impl IndexCode {
                     .filter(|v| !matches!(v, Value::Null))
                     .cloned()
             };
-            if get(BROUILLON).is_some() || (n.properties.is_empty() && store.out_degree(noeud) == 0)
-            {
-                if db.delete_node(noeud) {
-                    rapport.brouillons_supprimes += 1;
-                } else {
-                    // Not deleted: it is still there, and it is not a file. Said, not
-                    // counted as repaired.
-                    rapport.en_quarantaine.push(format!(
-                        "nœud File {noeud:?} : brouillon que le moteur refuse de supprimer"
-                    ));
-                }
+            if get(BROUILLON).is_some() {
+                // `reprendre` could not delete it: it is still there, and it is not a file.
+                rapport.en_quarantaine.push(format!(
+                    "nœud File {noeud:?} : brouillon que le moteur refuse de supprimer"
+                ));
                 continue;
             }
             match lire_fichier(&get) {
@@ -320,27 +387,31 @@ impl IndexCode {
                 }
                 Ok(valeur) => {
                     chemin_de.insert(noeud, valeur.path.clone());
-                    idx.fichiers
-                        .insert(valeur.path.clone(), Fichier { noeud, valeur });
+                    idx.inscrire(Fichier::nouveau(noeud, valeur));
                 }
                 Err(e) => {
                     rapport
                         .en_quarantaine
                         .push(format!("nœud File {noeud:?} : {e}"));
                     if let Some(path) = chaine(&get, "path") {
-                        idx.quarantaine.insert(path.clone());
+                        // Two nodes that do not decode at one path: neither is the one to repair.
+                        if idx.quarantaine.insert(path.clone()) {
+                            idx.reparables.insert(path.clone(), noeud);
+                        } else {
+                            idx.reparables.remove(&path);
+                        }
                         chemin_en_quarantaine.insert(noeud, path);
                     }
                 }
             }
         }
+        // Nor is it when a file is served at that path.
+        let servis = &idx.fichiers;
+        idx.reparables.retain(|path, _| !servis.contains_key(path));
         for (projet, noeud_projet) in projets.entrees() {
-            for (cible, _) in voisins(db, noeud_projet, CONTIENT) {
+            for cible in cibles(db, noeud_projet, CONTIENT) {
                 if let Some(chemin) = chemin_de.get(&cible) {
-                    idx.contenus
-                        .entry(projet)
-                        .or_default()
-                        .insert(chemin.clone());
+                    idx.contient(projet, chemin.clone());
                 } else if let Some(chemin) = chemin_en_quarantaine.get(&cible) {
                     idx.quarantaine_contenue
                         .entry(projet)
@@ -351,15 +422,60 @@ impl IndexCode {
         }
         idx
     }
+
+    /// Deletes the drafts, and finishes what a stop cut in the files and their symbols.
+    fn reprendre(db: &ObrainDB, rapport: &mut RapportOuverture) {
+        let store = db.store();
+        let (mut en_cours, mut supprimes) = (Vec::new(), Vec::new());
+        for noeud in store.nodes_by_label(ETIQUETTE_FICHIER) {
+            let Some(n) = db.get_node(noeud) else {
+                continue;
+            };
+            let porte = |cle: &str| {
+                n.get_property(cle)
+                    .is_some_and(|v| !matches!(v, Value::Null))
+            };
+            if porte(BROUILLON) || (n.properties.is_empty() && store.out_degree(noeud) == 0) {
+                if db.delete_node(noeud) {
+                    rapport.brouillons_supprimes += 1;
+                }
+                continue;
+            }
+            if porte(trace::COMMENCE) {
+                trace::achever(db, noeud, rapport);
+            }
+            if porte(SUPPRESSION) {
+                supprimes.push(noeud);
+            } else if porte(EN_COURS) {
+                en_cours.push(noeud);
+            }
+        }
+        let touches: Vec<NodeId> = en_cours.iter().chain(&supprimes).copied().collect();
+        symboles::reprendre(db, &touches, rapport);
+        nettoyage::achever(db, &supprimes, rapport);
+        for fichier in en_cours {
+            // Some of its symbols may be new, and others not yet: the next sync reads it again.
+            // hors-poser: at open, before any write; opening makes it durable
+            db.set_node_property(fichier, "hash", Value::from(""));
+            db.remove_node_property(fichier, EN_COURS);
+            rapport.fichiers_a_relire += 1;
+        }
+    }
 }
 
-/// Outgoing neighbours of `noeud` through edges of `type_`, read by the engine.
-fn voisins(
-    db: &ObrainDB,
-    noeud: NodeId,
-    type_: &str,
-) -> Vec<(NodeId, obrain_common::types::EdgeId)> {
-    db.session().get_neighbors_outgoing_by_type(noeud, type_)
+fn nom_du_chemin(chemin: &str) -> &str {
+    chemin.rsplit('/').next().unwrap_or(chemin)
+}
+
+/// Where the edges of this type that leave a node lead.
+fn cibles(db: &ObrainDB, noeud: NodeId, relation: &str) -> Vec<NodeId> {
+    let store = db.store();
+    store
+        .edges_from(noeud, Direction::Outgoing)
+        .into_iter()
+        .filter(|(_, arete)| store.edge_type(*arete).as_deref() == Some(relation))
+        .map(|(cible, _)| cible)
+        .collect()
 }
 
 // ============================================================================
@@ -422,128 +538,132 @@ impl ObrainGraphStore {
     /// Create or update `files` (last one wins on a repeated path), link each to its
     /// project when that project exists, and make it all durable ONCE.
     ///
-    /// Behind the gate of the file domain (refused in production, see the module
-    /// header). Each engine write is preceded by a crash point
-    /// (`Interruption::AvantEtape`).
+    /// Each engine write is preceded by a crash point (`Interruption::AvantEtape`).
     async fn ecrire_fichiers(
         &self,
-        methode: &'static str,
         en_quarantaine: &'static str,
         files: Vec<FileNode>,
     ) -> Result<()> {
-        self.lire(|_, etat| etat.code.ferme(methode))?;
         if files.is_empty() {
             return Ok(());
         }
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                // What the index says now: the existing nodes, the project nodes, the
-                // memberships already there.
-                let (existants, projets, membres) = {
-                    let etat = w.index()?;
-                    // A quarantined path would get a SECOND File beside the one held
-                    // back: refused before anything is written.
-                    etat.code
-                        .refus_si_quarantaine(en_quarantaine, files.iter().map(|f| &f.path))?;
-                    let mut existants: HashMap<String, NodeId> = HashMap::new();
-                    let mut projets: HashMap<Uuid, NodeId> = HashMap::new();
-                    let mut membres: HashSet<(Uuid, String)> = HashSet::new();
-                    for f in &files {
-                        if let Some(e) = etat.code.fichiers.get(&f.path) {
-                            existants.insert(f.path.clone(), e.noeud);
-                        }
-                        if let Some(p) = f.project_id {
-                            if let Some(n) = etat.projets.noeud_de(p) {
-                                projets.insert(p, n);
-                            }
-                            if etat
-                                .code
-                                .contenus
-                                .get(&p)
-                                .is_some_and(|s| s.contains(&f.path))
-                            {
-                                membres.insert((p, f.path.clone()));
-                            }
-                        }
-                    }
-                    (existants, projets, membres)
-                };
-
-                let mut noeuds: HashMap<String, NodeId> = HashMap::new();
-                let mut crees: Vec<NodeId> = Vec::new();
-                let mut ajoutes: Vec<(Uuid, String)> = Vec::new();
-                let mut dernier: HashMap<String, FileNode> = HashMap::new();
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            // What the index says now: the existing nodes, the project nodes, the
+            // memberships already there.
+            let (existants, projets, membres) = {
+                let etat = w.index()?;
+                // A quarantined path would get a SECOND File beside the one held
+                // back: refused before anything is written. The write repairs the one that is alone
+                // there, and that did not decode.
+                let reparables = &etat.code.reparables;
+                let bloques = files.iter().map(|f| &f.path);
+                etat.code.refus_si_quarantaine(
+                    en_quarantaine,
+                    bloques.filter(|p| !reparables.contains_key(*p)),
+                )?;
+                let mut existants: HashMap<String, NodeId> = HashMap::new();
+                let mut projets: HashMap<Uuid, NodeId> = HashMap::new();
+                let mut membres: HashSet<(Uuid, String)> = HashSet::new();
                 for f in &files {
-                    let noeud = match noeuds.get(&f.path).copied() {
-                        Some(n) => n,
-                        None => match existants.get(&f.path) {
-                            Some(n) => *n,
-                            None => {
-                                w.etape()?;
-                                let n = w.db.create_node(&[ETIQUETTE_FICHIER]);
-                                w.etape()?;
-                                w.poser(n, BROUILLON, Value::from(true));
-                                crees.push(n);
-                                n
-                            }
-                        },
-                    };
-                    for (cle, valeur) in props_fichier(f) {
-                        w.etape()?;
-                        w.poser(noeud, cle, valeur);
+                    let servi = etat.code.fichiers.get(&f.path).map(|e| e.noeud);
+                    if let Some(noeud) = servi.or_else(|| reparables.get(&f.path).copied()) {
+                        existants.insert(f.path.clone(), noeud);
                     }
-                    noeuds.insert(f.path.clone(), noeud);
                     if let Some(p) = f.project_id {
-                        let cle = (p, f.path.clone());
-                        if let Some(pn) = projets.get(&p) {
-                            if !membres.contains(&cle) && !ajoutes.contains(&cle) {
-                                // MERGE: a membership is not written twice.
-                                w.etape()?;
-                                let _ = w.db.create_edge(*pn, noeud, CONTIENT);
-                                ajoutes.push(cle);
-                            }
+                        if let Some(n) = etat.projets.noeud_de(p) {
+                            projets.insert(p, n);
+                        }
+                        let tenu = |c: Option<bool>| c.unwrap_or(false);
+                        let code = &etat.code;
+                        if tenu(code.contenus.get(&p).map(|s| s.contains(&f.path)))
+                            || tenu(
+                                code.quarantaine_contenue
+                                    .get(&p)
+                                    .map(|s| s.contains(&f.path)),
+                            )
+                        {
+                            membres.insert((p, f.path.clone()));
                         }
                     }
-                    dernier.insert(f.path.clone(), f.clone());
                 }
-                for n in &crees {
+                (existants, projets, membres)
+            };
+
+            let mut noeuds: HashMap<String, NodeId> = HashMap::new();
+            let mut crees: Vec<NodeId> = Vec::new();
+            let mut ajoutes: Vec<(Uuid, String)> = Vec::new();
+            let mut dernier: HashMap<String, FileNode> = HashMap::new();
+            for f in &files {
+                let noeud = match noeuds.get(&f.path).copied() {
+                    Some(n) => n,
+                    None => match existants.get(&f.path) {
+                        Some(n) => *n,
+                        None => {
+                            w.etape()?;
+                            let n = w.db.create_node(&[ETIQUETTE_FICHIER]);
+                            w.etape()?;
+                            w.poser(n, BROUILLON, Value::from(true));
+                            crees.push(n);
+                            n
+                        }
+                    },
+                };
+                for (cle, valeur) in props_fichier(f) {
                     w.etape()?;
-                    w.db.remove_node_property(*n, BROUILLON);
+                    w.poser(noeud, cle, valeur);
                 }
-                let mut publies: Vec<(String, Fichier)> = Vec::with_capacity(dernier.len());
-                for path in dernier.keys() {
-                    let noeud = noeuds[path];
-                    let valeur = w.apres_ecriture(relire(w.db, noeud))?;
-                    publies.push((path.clone(), Fichier { noeud, valeur }));
+                noeuds.insert(f.path.clone(), noeud);
+                if let Some(p) = f.project_id {
+                    let cle = (p, f.path.clone());
+                    if let Some(pn) = projets.get(&p) {
+                        if !membres.contains(&cle) && !ajoutes.contains(&cle) {
+                            // MERGE: a membership is not written twice.
+                            w.etape()?;
+                            let _ = w.db.create_edge(*pn, noeud, CONTIENT);
+                            ajoutes.push(cle);
+                        }
+                    }
                 }
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                for (path, f) in publies {
-                    etat.code.fichiers.insert(path, f);
+                dernier.insert(f.path.clone(), f.clone());
+            }
+            for n in &crees {
+                w.etape()?;
+                w.db.remove_node_property(*n, BROUILLON);
+            }
+            let mut publies: Vec<(String, Fichier)> = Vec::with_capacity(dernier.len());
+            for path in dernier.keys() {
+                let noeud = noeuds[path];
+                let valeur = w.apres_ecriture(relire(w.db, noeud))?;
+                publies.push((path.clone(), Fichier::nouveau(noeud, valeur)));
+            }
+            w.rendre_durable()?;
+            let mut etat = w.index_mut()?;
+            for (path, f) in publies {
+                // Repaired: it was contained already, and out of sight.
+                if etat.code.reparables.contains_key(&path) {
+                    let contenue = etat.code.quarantaine_contenue.iter();
+                    let contenue: Vec<Uuid> = contenue
+                        .filter(|(_, c)| c.contains(&path))
+                        .map(|(p, _)| *p)
+                        .collect();
+                    for projet in contenue {
+                        etat.code.contient(projet, path.clone());
+                    }
+                    etat.code.oublier_les_ecartes(std::slice::from_ref(&path));
                 }
-                for (p, path) in ajoutes {
-                    etat.code.contenus.entry(p).or_default().insert(path);
-                }
-                Ok(())
-            },
-        )
+                etat.code.inscrire(f);
+            }
+            for (p, path) in ajoutes {
+                etat.code.contient(p, path);
+            }
+            Ok(())
+        })
         .await
     }
 }
 
 #[cfg(any(test, feature = "mock-store"))]
 impl ObrainGraphStore {
-    /// Open the file domain on THIS store: its writes and reads then serve, with the
-    /// code production will plug in (see the module header). Test builds only; the
-    /// switch lives in the index, so a reopened store starts closed again.
-    #[doc(hidden)]
-    pub fn ouvrir_les_fichiers_pour_essai(&self) {
-        if let Ok(mut etat) = self.interne.etat.write() {
-            etat.code.ouvert = true;
-        }
-    }
-
     /// Outgoing edges of a project's node as the ENGINE counts them (a draft deleted
     /// at open must take its `CONTAINS` edge with it). Test builds only.
     #[doc(hidden)]
@@ -552,8 +672,7 @@ impl ObrainGraphStore {
         Some(self.interne.db.store().out_degree(noeud))
     }
 
-    /// Delete a file's node in the ENGINE behind the index, so that the next
-    /// `delete_node` of it answers `false` (an index that disagrees with the base).
+    /// Delete a file's node in the ENGINE behind the index: an index that disagrees with the base.
     /// Test builds only.
     #[doc(hidden)]
     pub fn retirer_du_moteur_pour_essai(&self, path: &str) -> bool {
@@ -568,38 +687,79 @@ impl ObrainGraphStore {
         };
         self.interne.db.delete_node(noeud)
     }
+
+    /// Everything the engine holds of the code graph, in words: a node per line with its properties, an
+    /// edge per line with its own, those from the projects, the commits and the tasks included. Two bases
+    /// that say the same hold the same. Test builds only.
+    ///
+    /// Panics when the count that the engine keeps of the edges of a node, by type, is not what the walk
+    /// of its edges gives: the reads trust it (`vues::aretes_de_type`).
+    #[doc(hidden)]
+    pub fn graphe_de_code_pour_essai(&self) -> Vec<String> {
+        let db = &self.interne.db;
+        let store = db.store();
+        let du_code = |etiquette: &&str| LABELS.contains(etiquette);
+        let autour = ["Project", "Commit", "Task"];
+        let mut noms: HashMap<NodeId, String> = HashMap::new();
+        let mut lignes = Vec::new();
+        for etiquette in LABELS.iter().copied().chain(autour) {
+            for noeud in store.nodes_by_label(etiquette) {
+                let lu = db.get_node(noeud);
+                let texte = |cle: &str| {
+                    let valeur = lu.as_ref()?.get_property(cle)?;
+                    valeur.as_str().map(str::to_string)
+                };
+                let nom = texte("id").or_else(|| texte("path").or_else(|| texte("hash")));
+                let nom = format!("{etiquette} {}", nom.unwrap_or_else(|| "?".to_string()));
+                if du_code(&etiquette) {
+                    let proprietes = lu.iter().flat_map(|n| n.properties.iter());
+                    let mut proprietes: Vec<String> = proprietes
+                        .filter(|(_, v)| !matches!(v, Value::Null))
+                        .map(|(c, v)| format!("{}={v:?}", c.as_str()))
+                        .collect();
+                    proprietes.sort();
+                    lignes.push(format!("({nom}) {}", proprietes.join(" ")));
+                }
+                noms.insert(noeud, nom);
+            }
+        }
+        for (noeud, nom) in &noms {
+            for sens in [Direction::Outgoing, Direction::Incoming] {
+                let mut comptes: HashMap<String, usize> = HashMap::new();
+                for (_, arete) in store.edges_from(*noeud, sens) {
+                    let relation = store.edge_type(arete).unwrap_or_default();
+                    *comptes.entry(relation.to_string()).or_default() += 1;
+                }
+                for (relation, compte) in comptes {
+                    let lues = super::vues::aretes_de_type(db, *noeud, sens, &relation).len();
+                    assert_eq!(lues, compte, "{nom} : arêtes {relation} ({sens:?})");
+                }
+            }
+            for (cible, arete) in store.edges_from(*noeud, Direction::Outgoing) {
+                let Some(cible) = noms.get(&cible) else {
+                    continue;
+                };
+                let lue = db.get_edge(arete);
+                let relation = store.edge_type(arete).unwrap_or_default();
+                let proprietes = lue.iter().flat_map(|a| a.properties.iter());
+                let mut proprietes: Vec<String> = proprietes
+                    .map(|(c, v)| format!("{}={v:?}", c.as_str()))
+                    .collect();
+                proprietes.sort();
+                lignes.push(format!(
+                    "({nom})-[{relation} {}]->({cible})",
+                    proprietes.join(" ")
+                ));
+            }
+        }
+        lignes.sort();
+        lignes
+    }
 }
 
-/// Delete a file's node. obrain detaches the edges BEFORE it deletes the node
-/// (`ObrainDB::delete_node`), so a `false` can come after a write — and in a
-/// multi-delete, the earlier nodes are gone: the store is then indeterminate (as
-/// `note.rs` does for `delete_note`), and refuses everything until a restart rebuilds
-/// the index from the base.
-fn supprimer_fichier(w: &mut Ecriture<'_>, noeud: NodeId, path: &str) -> Result<()> {
-    w.etape()?;
-    if !w.db.delete_node(noeud) {
-        w.interne
-            .indetermine
-            .store(true, std::sync::atomic::Ordering::Release);
-        bail!(
-            "obrain a refusé la suppression du nœud {noeud:?} (fichier {path}) : ses arêtes, \
-             et les fichiers supprimés avant lui dans cet appel, peuvent être déjà partis. \
-             Base INDÉTERMINÉE, tout est refusé jusqu'au redémarrage"
-        );
-    }
-    Ok(())
-}
-
-/// The stale files of a project, and the refusal when one has symbols.
-fn refus_si_symboles(db: &ObrainDB, noeuds: &[NodeId]) -> Result<()> {
-    if noeuds.iter().any(|n| !voisins(db, *n, CONTIENT).is_empty()) {
-        return Err(anyhow::Error::new(NonPorte("CodeStore::delete_file (symboles)")).context(
-            "un fichier à supprimer porte des symboles (arêtes CONTAINS sortantes) que ce backend \
-             n'adresse pas : les supprimer avec lui, ou les laisser orphelins, est une décision \
-             qui attend le portage des symboles",
-        ));
-    }
-    Ok(())
+/// The symbols of a batch, as they are written.
+fn chacun<T>(lot: &[T], symbole: fn(&T) -> Symbole) -> Vec<Symbole> {
+    lot.iter().map(symbole).collect()
 }
 
 #[async_trait]
@@ -610,7 +770,6 @@ impl CodeStore for ObrainGraphStore {
 
     async fn get_project_file_paths(&self, project_id: Uuid) -> Result<Vec<String>> {
         self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::get_project_file_paths")?;
             if !etat.projets.contient(project_id) {
                 return Ok(Vec::new());
             }
@@ -624,33 +783,7 @@ impl CodeStore for ObrainGraphStore {
     }
 
     async fn delete_file(&self, path: &str) -> Result<()> {
-        let path = path.to_string();
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let noeud = {
-                    let etat = w.index()?;
-                    etat.code.refus_si_quarantaine(
-                        "CodeStore::delete_file (quarantaine)",
-                        [&path].into_iter(),
-                    )?;
-                    let Some(noeud) = etat.code.fichiers.get(&path).map(|f| f.noeud) else {
-                        return Ok(());
-                    };
-                    noeud
-                };
-                refus_si_symboles(w.db, &[noeud])?;
-                supprimer_fichier(w, noeud, &path)?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.code.fichiers.remove(&path);
-                for membres in etat.code.contenus.values_mut() {
-                    membres.remove(&path);
-                }
-                Ok(())
-            },
-        )
-        .await
+        self.supprimer_un_fichier(path).await
     }
 
     async fn delete_stale_files(
@@ -658,125 +791,47 @@ impl CodeStore for ObrainGraphStore {
         project_id: Uuid,
         valid_paths: &[String],
     ) -> Result<(usize, usize, Vec<String>)> {
-        let valides: HashSet<String> = valid_paths.iter().cloned().collect();
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let perimees: Vec<(String, NodeId)> = {
-                    let etat = w.index()?;
-                    if !etat.projets.contient(project_id) {
-                        return Ok((0, 0, Vec::new()));
-                    }
-                    // A quarantined path the project contains and that is stale, or a
-                    // stale path that has a quarantined duplicate: refused, nothing
-                    // written.
-                    let perimes_en_quarantaine = etat
-                        .code
-                        .quarantaine_contenue
-                        .get(&project_id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|p| !valides.contains(*p));
-                    etat.code.refus_si_quarantaine(
-                        "CodeStore::delete_stale_files (quarantaine)",
-                        perimes_en_quarantaine.chain(
-                            etat.code
-                                .contenus
-                                .get(&project_id)
-                                .into_iter()
-                                .flatten()
-                                .filter(|p| !valides.contains(*p)),
-                        ),
-                    )?;
-                    etat.code
-                        .contenus
-                        .get(&project_id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|p| !valides.contains(*p))
-                        .filter_map(|p| etat.code.fichiers.get(p).map(|f| (p.clone(), f.noeud)))
-                        .collect()
-                };
-                if perimees.is_empty() {
-                    return Ok((0, 0, Vec::new()));
-                }
-                let noeuds: Vec<NodeId> = perimees.iter().map(|(_, n)| *n).collect();
-                // Everything is checked BEFORE the first deletion.
-                refus_si_symboles(w.db, &noeuds)?;
-                for (path, noeud) in &perimees {
-                    supprimer_fichier(w, *noeud, path)?;
-                }
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                let mut chemins = Vec::with_capacity(perimees.len());
-                for (path, _) in perimees {
-                    etat.code.fichiers.remove(&path);
-                    for membres in etat.code.contenus.values_mut() {
-                        membres.remove(&path);
-                    }
-                    chemins.push(path);
-                }
-                // Symbols are refused above when present: none was deleted with them.
-                Ok((chemins.len(), 0, chemins))
-            },
-        )
-        .await
+        self.supprimer_les_perimes(project_id, valid_paths.iter().cloned().collect())
+            .await
     }
 
     async fn link_file_to_project(&self, file_path: &str, project_id: Uuid) -> Result<()> {
         let path = file_path.to_string();
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let (fichier, projet) = {
-                    let etat = w.index()?;
-                    etat.code.refus_si_quarantaine(
-                        "CodeStore::link_file_to_project (quarantaine)",
-                        [&path].into_iter(),
-                    )?;
-                    let (Some(f), Some(p)) = (
-                        etat.code.fichiers.get(&path).map(|f| f.noeud),
-                        etat.projets.noeud_de(project_id),
-                    ) else {
-                        return Ok(());
-                    };
-                    if etat
-                        .code
-                        .contenus
-                        .get(&project_id)
-                        .is_some_and(|s| s.contains(&path))
-                    {
-                        return Ok(());
-                    }
-                    (f, p)
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let (fichier, projet) = {
+                let etat = w.index()?;
+                etat.code.refus_si_quarantaine(
+                    "CodeStore::link_file_to_project (quarantaine)",
+                    [&path],
+                )?;
+                let (Some(f), Some(p)) = (
+                    etat.code.fichiers.get(&path).map(|f| f.noeud),
+                    etat.projets.noeud_de(project_id),
+                ) else {
+                    return Ok(());
                 };
-                w.etape()?;
-                let _ = w.db.create_edge(projet, fichier, CONTIENT);
-                w.rendre_durable()?;
-                w.index_mut()?
-                    .code
-                    .contenus
-                    .entry(project_id)
-                    .or_default()
-                    .insert(path);
-                Ok(())
-            },
-        )
+                let contenus = etat.code.contenus.get(&project_id);
+                if contenus.is_some_and(|s| s.contains(&path)) {
+                    return Ok(());
+                }
+                (f, p)
+            };
+            w.etape()?;
+            let _ = w.db.create_edge(projet, fichier, CONTIENT);
+            w.rendre_durable()?;
+            w.index_mut()?.code.contient(project_id, path);
+            Ok(())
+        })
         .await
     }
 
     async fn upsert_file(&self, file: &FileNode) -> Result<()> {
-        self.ecrire_fichiers(
-            "CodeStore::upsert_file",
-            "CodeStore::upsert_file (quarantaine)",
-            vec![file.clone()],
-        )
-        .await
+        self.ecrire_fichiers("CodeStore::upsert_file (quarantaine)", vec![file.clone()])
+            .await
     }
 
     async fn batch_upsert_files(&self, files: &[FileNode]) -> Result<()> {
         self.ecrire_fichiers(
-            "CodeStore::batch_upsert_files",
             "CodeStore::batch_upsert_files (quarantaine)",
             files.to_vec(),
         )
@@ -784,10 +839,7 @@ impl CodeStore for ObrainGraphStore {
     }
 
     async fn get_file(&self, path: &str) -> Result<Option<FileNode>> {
-        self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::get_file")?;
-            Ok(etat.code.fichiers.get(path).map(|f| f.valeur.clone()))
-        })
+        self.lire(|_, etat| Ok(etat.code.fichiers.get(path).map(|f| f.valeur.clone())))
     }
 
     async fn find_files_by_path_suffix(
@@ -796,17 +848,9 @@ impl CodeStore for ObrainGraphStore {
         limit: usize,
     ) -> Result<Vec<(String, Option<Uuid>)>> {
         self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::find_files_by_path_suffix")?;
-            let mut v: Vec<(String, Option<Uuid>)> = etat
-                .code
-                .fichiers
-                .values()
-                .filter(|f| f.valeur.path.ends_with(suffix))
-                .map(|f| (f.valeur.path.clone(), f.valeur.project_id))
-                .collect();
-            v.sort();
-            v.truncate(limit);
-            Ok(v)
+            let trouves = etat.code.finissant_par(suffix).into_iter().take(limit);
+            let projet = |chemin: &String| etat.code.fichiers.get(chemin)?.valeur.project_id;
+            Ok(trouves.map(|c| (c.clone(), projet(&c))).collect())
         })
     }
 
@@ -820,29 +864,17 @@ impl CodeStore for ObrainGraphStore {
         // property of the file, and the project filter comes before the limit
         // (#1189): the same rule as Neo4j and the mock.
         self.lire(|_, etat| {
-            etat.code
-                .ferme("CodeStore::find_project_files_by_path_suffix")?;
             if !etat.projets.contient(project_id) {
                 return Ok(Vec::new());
             }
-            let mut v: Vec<String> = etat
-                .code
-                .contenus
-                .get(&project_id)
-                .into_iter()
-                .flatten()
-                .filter(|p| p.ends_with(suffix))
-                .cloned()
-                .collect();
-            v.sort();
-            v.truncate(limit);
-            Ok(v)
+            let trouves = etat.code.finissant_par(suffix).into_iter();
+            let du_projet = trouves.filter(|c| etat.code.est_d_un_de(&[project_id], c));
+            Ok(du_projet.take(limit).collect())
         })
     }
 
     async fn project_contains_file(&self, project_id: Uuid, path: &str) -> Result<bool> {
         self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::project_contains_file")?;
             if !etat.projets.contient(project_id) {
                 return Ok(false);
             }
@@ -856,16 +888,13 @@ impl CodeStore for ObrainGraphStore {
 
     async fn list_project_files(&self, project_id: Uuid) -> Result<Vec<FileNode>> {
         self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::list_project_files")?;
             if !etat.projets.contient(project_id) {
                 return Ok(Vec::new());
             }
-            Ok(etat
-                .code
-                .contenus
-                .get(&project_id)
-                .into_iter()
-                .flatten()
+            let contenus = etat.code.contenus.get(&project_id);
+            Ok(contenus
+                .iter()
+                .flat_map(|s| s.iter())
                 .filter_map(|p| etat.code.fichiers.get(p))
                 .map(|f| FileNode {
                     // The query returns the project it was asked for, not the property.
@@ -878,34 +907,23 @@ impl CodeStore for ObrainGraphStore {
 
     async fn count_project_files(&self, project_id: Uuid) -> Result<i64> {
         self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::count_project_files")?;
             if !etat.projets.contient(project_id) {
                 return Ok(0);
             }
-            Ok(etat
-                .code
-                .contenus
-                .get(&project_id)
-                .map_or(0, |s| s.len() as i64))
+            let contenus = etat.code.contenus.get(&project_id);
+            Ok(contenus.map_or(0, |s| s.len() as i64))
         })
     }
 
     async fn get_file_language(&self, path: &str) -> Result<Option<String>> {
         self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::get_file_language")?;
-            Ok(etat
-                .code
-                .fichiers
-                .get(path)
-                .map(|f| f.valeur.language.clone()))
+            let fichier = etat.code.fichiers.get(path);
+            Ok(fichier.map(|f| f.valeur.language.clone()))
         })
     }
 
     async fn get_language_stats(&self) -> Result<Vec<LanguageStatsNode>> {
-        self.lire(|_, etat| {
-            etat.code.ferme("CodeStore::get_language_stats")?;
-            Ok(stats_de(etat.code.fichiers.values().map(|f| &f.valeur)))
-        })
+        self.lire(|_, etat| Ok(stats_de(etat.code.fichiers.values().map(|f| &f.valeur))))
     }
 
     async fn get_language_stats_for_project(
@@ -913,17 +931,36 @@ impl CodeStore for ObrainGraphStore {
         project_id: Uuid,
     ) -> Result<Vec<LanguageStatsNode>> {
         self.lire(|_, etat| {
-            etat.code
-                .ferme("CodeStore::get_language_stats_for_project")?;
             // By the `project_id` PROPERTY, as the query does (not by the edge).
-            Ok(stats_de(
-                etat.code
-                    .fichiers
-                    .values()
-                    .map(|f| &f.valeur)
-                    .filter(|f| f.project_id == Some(project_id)),
-            ))
+            Ok(stats_de(etat.code.du_projet(project_id).map(|f| &f.valeur)))
         })
+    }
+
+    async fn count_orphan_files(&self, project_id: Uuid) -> Result<i64> {
+        self.compter_les_orphelins(project_id).await
+    }
+
+    async fn get_most_connected_files(&self, limit: usize) -> Result<Vec<String>> {
+        self.plus_importes(limit).await
+    }
+
+    async fn get_most_connected_files_detailed(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ConnectedFileNode>> {
+        self.plus_connectes(None, limit).await
+    }
+
+    async fn get_most_connected_files_for_project(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<ConnectedFileNode>> {
+        self.plus_connectes(Some(project_id), limit).await
+    }
+
+    async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>> {
+        self.cycles_d_imports(project_id).await
     }
 
     // ------------------------------------------------------------------------
@@ -953,614 +990,500 @@ impl CodeStore for ObrainGraphStore {
         .await
     }
 
+    async fn count_protocol_states_transitions(&self, project_id: Uuid) -> Result<(i64, i64)> {
+        self.lire(|_, etat| etat.protocoles.etats_et_transitions_du_projet(project_id))
+    }
+
     // ------------------------------------------------------------------------
-    // Refused by name (see `REFUSEES`)
+    // Symbols
     // ------------------------------------------------------------------------
 
-    async fn count_orphan_files(&self, _project_id: Uuid) -> Result<i64> {
-        refus(
-            "CodeStore::count_orphan_files",
-            "compte les fichiers sans arête IMPORTS ni enfant Function : ces arêtes et ces nœuds ne sont pas portés, tous les fichiers sembleraient orphelins",
-        )
+    async fn upsert_function(&self, func: &FunctionNode) -> Result<()> {
+        self.ecrire_symboles("CodeStore::upsert_function", vec![Symbole::fonction(func)?])
+            .await
     }
 
-    async fn count_co_change_pairs(&self, _project_id: Uuid, _min_count: i64) -> Result<i64> {
-        refus(
-            "CodeStore::count_co_change_pairs",
-            "lit les arêtes CO_CHANGED, écrites par CommitStore::compute_co_changed (commits non portés) avec des propriétés (project_id, count) dont le schéma obrain est à décider ; un 0 serait indiscernable d'un calcul jamais fait",
-        )
+    async fn upsert_struct(&self, s: &StructNode) -> Result<()> {
+        self.ecrire_symboles("CodeStore::upsert_struct", vec![Symbole::structure(s)])
+            .await
     }
 
-    async fn count_protocol_states_transitions(&self, _project_id: Uuid) -> Result<(i64, i64)> {
-        refus(
-            "CodeStore::count_protocol_states_transitions",
-            "lit les Protocol, ProtocolState et ProtocolTransition : domaine protocole non porté",
-        )
+    async fn upsert_trait(&self, t: &TraitNode) -> Result<()> {
+        self.ecrire_symboles("CodeStore::upsert_trait", vec![Symbole::un_trait(t)])
+            .await
     }
 
-    async fn invalidate_computed_properties(
-        &self,
-        _project_id: Uuid,
-        _paths: &[String],
-    ) -> Result<u64> {
-        refus(
-            "CodeStore::invalidate_computed_properties",
-            "marque `*_version = -1` sur les fichiers et leurs voisins 1-2 sauts par IMPORTS : arêtes et propriétés calculées non portées",
-        )
+    async fn upsert_enum(&self, e: &EnumNode) -> Result<()> {
+        self.ecrire_symboles("CodeStore::upsert_enum", vec![Symbole::enumeration(e)])
+            .await
     }
 
-    async fn upsert_function(&self, _func: &FunctionNode) -> Result<()> {
-        refus(
-            "CodeStore::upsert_function",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn upsert_struct(&self, _s: &StructNode) -> Result<()> {
-        refus(
-            "CodeStore::upsert_struct",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn upsert_trait(&self, _t: &TraitNode) -> Result<()> {
-        refus(
-            "CodeStore::upsert_trait",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn find_trait_by_name(&self, _name: &str) -> Result<Option<String>> {
-        refus(
-            "CodeStore::find_trait_by_name",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn upsert_enum(&self, _e: &EnumNode) -> Result<()> {
-        refus(
-            "CodeStore::upsert_enum",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn upsert_impl(&self, _impl_node: &ImplNode) -> Result<()> {
-        refus(
+    async fn upsert_impl(&self, impl_node: &ImplNode) -> Result<()> {
+        self.ecrire_symboles(
             "CodeStore::upsert_impl",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
+            vec![Symbole::bloc_impl(impl_node)],
         )
+        .await
     }
+
+    async fn upsert_import(&self, import: &ImportNode) -> Result<()> {
+        self.ecrire_symboles("CodeStore::upsert_import", vec![Symbole::import(import)])
+            .await
+    }
+
+    async fn batch_upsert_functions(&self, functions: &[FunctionNode]) -> Result<()> {
+        let functions = functions.iter().map(Symbole::fonction);
+        let functions = functions.collect::<Result<Vec<_>>>()?;
+        self.ecrire_symboles("CodeStore::batch_upsert_functions", functions)
+            .await
+    }
+
+    async fn batch_upsert_structs(&self, structs: &[StructNode]) -> Result<()> {
+        self.ecrire_symboles(
+            "CodeStore::batch_upsert_structs",
+            chacun(structs, Symbole::structure),
+        )
+        .await
+    }
+
+    async fn batch_upsert_traits(&self, traits: &[TraitNode]) -> Result<()> {
+        self.ecrire_symboles(
+            "CodeStore::batch_upsert_traits",
+            chacun(traits, Symbole::un_trait),
+        )
+        .await
+    }
+
+    async fn batch_upsert_enums(&self, enums: &[EnumNode]) -> Result<()> {
+        self.ecrire_symboles(
+            "CodeStore::batch_upsert_enums",
+            chacun(enums, Symbole::enumeration),
+        )
+        .await
+    }
+
+    async fn batch_upsert_impls(&self, impls: &[ImplNode]) -> Result<()> {
+        self.ecrire_symboles(
+            "CodeStore::batch_upsert_impls",
+            chacun(impls, Symbole::bloc_impl),
+        )
+        .await
+    }
+
+    async fn batch_upsert_imports(&self, imports: &[ImportNode]) -> Result<()> {
+        self.ecrire_symboles(
+            "CodeStore::batch_upsert_imports",
+            chacun(imports, Symbole::import),
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------------
+    // What links them
+    // ------------------------------------------------------------------------
 
     async fn create_import_relationship(
         &self,
-        _from_file: &str,
-        _to_file: &str,
-        _import_path: &str,
+        from_file: &str,
+        to_file: &str,
+        import_path: &str,
     ) -> Result<()> {
-        refus(
-            "CodeStore::create_import_relationship",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
-    }
-
-    async fn upsert_import(&self, _import: &ImportNode) -> Result<()> {
-        refus(
-            "CodeStore::upsert_import",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn create_imports_symbol_relationship(
-        &self,
-        _import_id: &str,
-        _symbol_name: &str,
-        _project_id: Option<Uuid>,
-    ) -> Result<()> {
-        refus(
-            "CodeStore::create_imports_symbol_relationship",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
-    }
-
-    async fn create_call_relationship(
-        &self,
-        _caller_id: &str,
-        _callee_name: &str,
-        _project_id: Option<Uuid>,
-        _confidence: f64,
-        _reason: &str,
-    ) -> Result<()> {
-        refus(
-            "CodeStore::create_call_relationship",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
-    }
-
-    async fn batch_upsert_functions(&self, _functions: &[FunctionNode]) -> Result<()> {
-        refus(
-            "CodeStore::batch_upsert_functions",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn batch_upsert_structs(&self, _structs: &[StructNode]) -> Result<()> {
-        refus(
-            "CodeStore::batch_upsert_structs",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn batch_upsert_traits(&self, _traits: &[TraitNode]) -> Result<()> {
-        refus(
-            "CodeStore::batch_upsert_traits",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn batch_upsert_enums(&self, _enums: &[EnumNode]) -> Result<()> {
-        refus(
-            "CodeStore::batch_upsert_enums",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn batch_upsert_impls(&self, _impls: &[ImplNode]) -> Result<()> {
-        refus(
-            "CodeStore::batch_upsert_impls",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
-    }
-
-    async fn batch_upsert_imports(&self, _imports: &[ImportNode]) -> Result<()> {
-        refus(
-            "CodeStore::batch_upsert_imports",
-            "les nœuds Function/Struct/Trait/Enum/Impl/Import ne sont pas portés : leur clé d'identité (id de fonction, chemin+nom), leur arête CONTAINS depuis le fichier et le sort des symboles d'un fichier supprimé sont à décider",
-        )
+        self.batch_create_import_relationships(&[(
+            from_file.to_string(),
+            to_file.to_string(),
+            import_path.to_string(),
+        )])
+        .await
     }
 
     async fn batch_create_import_relationships(
         &self,
-        _relationships: &[(String, String, String)],
+        relationships: &[(String, String, String)],
     ) -> Result<()> {
-        refus(
-            "CodeStore::batch_create_import_relationships",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
+        let demandes = relationships
+            .iter()
+            .map(|(de, vers, chemin)| Demande::Import {
+                de: de.clone(),
+                vers: vers.clone(),
+                chemin: chemin.clone(),
+            });
+        self.lier_le_code(demandes.collect()).await
+    }
+
+    async fn create_imports_symbol_relationship(
+        &self,
+        import_id: &str,
+        symbol_name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<()> {
+        self.lier_le_code(vec![Demande::SymboleImporte {
+            import: import_id.to_string(),
+            nom: symbol_name.to_string(),
+            portee: project_id.map_or(Portee::Partout, Portee::FichiersDe),
+        }])
+        .await
     }
 
     async fn batch_create_imports_symbol_relationships(
         &self,
-        _relationships: &[(String, String, Option<Uuid>)],
+        relationships: &[(String, String, Option<Uuid>)],
     ) -> Result<()> {
-        refus(
-            "CodeStore::batch_create_imports_symbol_relationships",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
+        let demandes = relationships
+            .iter()
+            .map(|(import, nom, projet)| Demande::SymboleImporte {
+                import: import.clone(),
+                nom: nom.clone(),
+                portee: projet.map_or(Portee::Partout, Portee::Projet),
+            });
+        self.lier_le_code(demandes.collect()).await
+    }
+
+    async fn create_call_relationship(
+        &self,
+        caller_id: &str,
+        callee_name: &str,
+        project_id: Option<Uuid>,
+        confidence: f64,
+        reason: &str,
+    ) -> Result<()> {
+        self.lier_le_code(vec![Demande::Appel {
+            appelant: caller_id.to_string(),
+            appelee: callee_name.to_string(),
+            portee: project_id.map_or(Portee::Partout, Portee::FichiersDe),
+            confiance: confidence,
+            raison: reason.to_string(),
+        }])
+        .await
     }
 
     async fn batch_create_call_relationships(
         &self,
-        _calls: &[FunctionCall],
-        _project_id: Option<Uuid>,
+        calls: &[FunctionCall],
+        project_id: Option<Uuid>,
     ) -> Result<()> {
-        refus(
-            "CodeStore::batch_create_call_relationships",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
+        let demandes = calls.iter().map(|a| Demande::appel(a, project_id));
+        self.lier_le_code(demandes.collect()).await
     }
 
     async fn batch_create_extends_relationships(
         &self,
-        _rels: &[(String, String, String, String)],
+        rels: &[(String, String, String, String)],
     ) -> Result<()> {
-        refus(
-            "CodeStore::batch_create_extends_relationships",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
+        let demandes = rels
+            .iter()
+            .map(|(classe, fichier, parente, projet)| Demande::Heritage {
+                classe: classe.clone(),
+                fichier: fichier.clone(),
+                parente: parente.clone(),
+                projet: projet.clone(),
+            });
+        self.lier_le_code(demandes.collect()).await
     }
 
     async fn batch_create_implements_relationships(
         &self,
-        _rels: &[(String, String, String, String)],
+        rels: &[(String, String, String, String)],
     ) -> Result<()> {
-        refus(
-            "CodeStore::batch_create_implements_relationships",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
-    }
-
-    async fn cleanup_cross_project_calls(&self) -> Result<i64> {
-        refus(
-            "CodeStore::cleanup_cross_project_calls",
-            "nettoyage ou migration d'arêtes CALLS / de données de synchronisation : balaie des symboles et des arêtes non portés",
-        )
-    }
-
-    async fn cleanup_builtin_calls(&self) -> Result<i64> {
-        refus(
-            "CodeStore::cleanup_builtin_calls",
-            "nettoyage ou migration d'arêtes CALLS / de données de synchronisation : balaie des symboles et des arêtes non portés",
-        )
-    }
-
-    async fn migrate_calls_confidence(&self) -> Result<i64> {
-        refus(
-            "CodeStore::migrate_calls_confidence",
-            "nettoyage ou migration d'arêtes CALLS / de données de synchronisation : balaie des symboles et des arêtes non portés",
-        )
-    }
-
-    async fn cleanup_sync_data(&self) -> Result<i64> {
-        refus(
-            "CodeStore::cleanup_sync_data",
-            "nettoyage ou migration d'arêtes CALLS / de données de synchronisation : balaie des symboles et des arêtes non portés",
-        )
-    }
-
-    async fn get_callees(&self, _function_id: &str, _depth: u32) -> Result<Vec<FunctionNode>> {
-        refus(
-            "CodeStore::get_callees",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        let demandes =
+            rels.iter().map(
+                |(classe, fichier, interface, projet)| Demande::Implementation {
+                    classe: classe.clone(),
+                    fichier: fichier.clone(),
+                    interface: interface.clone(),
+                    projet: projet.clone(),
+                },
+            );
+        self.lier_le_code(demandes.collect()).await
     }
 
     async fn create_uses_type_relationship(
         &self,
-        _function_id: &str,
-        _type_name: &str,
+        function_id: &str,
+        type_name: &str,
     ) -> Result<()> {
-        refus(
-            "CodeStore::create_uses_type_relationship",
-            "les arêtes IMPORTS / IMPORTS_SYMBOL / CALLS / USES_TYPE / EXTENDS / IMPLEMENTS joignent des symboles qui ne sont pas portés ; sans leur cible, une écriture serait un succès fantôme",
-        )
+        self.lier_le_code(vec![Demande::TypeUtilise {
+            fonction: function_id.to_string(),
+            nom: type_name.to_string(),
+        }])
+        .await
     }
 
-    async fn find_trait_implementors(&self, _trait_name: &str) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::find_trait_implementors",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    // ------------------------------------------------------------------------
+    // Cleanings
+    // ------------------------------------------------------------------------
+
+    async fn cleanup_cross_project_calls(&self) -> Result<i64> {
+        self.supprimer_les_appels_entre_projets().await
     }
 
-    async fn get_type_traits(&self, _type_name: &str) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::get_type_traits",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    async fn cleanup_builtin_calls(&self) -> Result<i64> {
+        self.supprimer_les_appels_du_langage().await
     }
 
-    async fn get_impl_blocks(&self, _type_name: &str) -> Result<Vec<serde_json::Value>> {
-        refus(
-            "CodeStore::get_impl_blocks",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    async fn migrate_calls_confidence(&self) -> Result<i64> {
+        self.donner_une_confiance_aux_appels().await
     }
 
-    async fn get_class_hierarchy(
-        &self,
-        _type_name: &str,
-        _max_depth: u32,
-    ) -> Result<serde_json::Value> {
-        refus(
-            "CodeStore::get_class_hierarchy",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    async fn cleanup_sync_data(&self) -> Result<i64> {
+        self.tout_supprimer().await
     }
 
-    async fn find_subclasses(&self, _class_name: &str) -> Result<Vec<serde_json::Value>> {
-        refus(
-            "CodeStore::find_subclasses",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    // ------------------------------------------------------------------------
+    // Reads
+    // ------------------------------------------------------------------------
+
+    async fn get_file_symbol_names(&self, path: &str) -> Result<FileSymbolNamesNode> {
+        self.noms_du_fichier(path).await
     }
 
-    async fn find_interface_implementors(
-        &self,
-        _interface_name: &str,
-    ) -> Result<Vec<serde_json::Value>> {
-        refus(
-            "CodeStore::find_interface_implementors",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    async fn get_file_functions_summary(&self, path: &str) -> Result<Vec<FunctionSummaryNode>> {
+        self.fonctions_du_fichier(path).await
     }
 
-    async fn list_processes(&self, _project_id: uuid::Uuid) -> Result<Vec<serde_json::Value>> {
-        refus(
-            "CodeStore::list_processes",
-            "les processus (Process, STEP_IN_PROCESS) sont écrits par l'analyse, domaine non porté",
-        )
+    async fn get_file_structs_summary(&self, path: &str) -> Result<Vec<StructSummaryNode>> {
+        self.structures_du_fichier(path).await
     }
 
-    async fn get_process_detail(&self, _process_id: &str) -> Result<Option<serde_json::Value>> {
-        refus(
-            "CodeStore::get_process_detail",
-            "les processus (Process, STEP_IN_PROCESS) sont écrits par l'analyse, domaine non porté",
-        )
+    async fn get_file_import_paths_list(&self, path: &str) -> Result<Vec<String>> {
+        self.imports_du_fichier(path).await
     }
 
-    async fn get_entry_points(
-        &self,
-        _project_id: uuid::Uuid,
-        _limit: usize,
-    ) -> Result<Vec<serde_json::Value>> {
-        refus(
-            "CodeStore::get_entry_points",
-            "les processus (Process, STEP_IN_PROCESS) sont écrits par l'analyse, domaine non porté",
-        )
+    async fn get_file_direct_imports(&self, path: &str) -> Result<Vec<FileImportNode>> {
+        self.fichiers_importes(path).await
     }
 
-    async fn get_file_functions_summary(&self, _path: &str) -> Result<Vec<FunctionSummaryNode>> {
-        refus(
-            "CodeStore::get_file_functions_summary",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
-    }
-
-    async fn get_file_structs_summary(&self, _path: &str) -> Result<Vec<StructSummaryNode>> {
-        refus(
-            "CodeStore::get_file_structs_summary",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
-    }
-
-    async fn get_file_import_paths_list(&self, _path: &str) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::get_file_import_paths_list",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
-    }
-
-    async fn find_symbol_references(
-        &self,
-        _symbol: &str,
-        _limit: usize,
-        _project_id: Option<Uuid>,
-    ) -> Result<Vec<SymbolReferenceNode>> {
-        refus(
-            "CodeStore::find_symbol_references",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
-    }
-
-    async fn get_file_direct_imports(&self, _path: &str) -> Result<Vec<FileImportNode>> {
-        refus(
-            "CodeStore::get_file_direct_imports",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    async fn get_callees(&self, function_id: &str, depth: u32) -> Result<Vec<FunctionNode>> {
+        self.appelees(function_id, depth).await
     }
 
     async fn get_function_callers_by_name(
         &self,
-        _function_name: &str,
-        _depth: u32,
-        _project_id: Option<Uuid>,
+        function_name: &str,
+        depth: u32,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::get_function_callers_by_name",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.appels_par_nom(function_name, Direction::Incoming, depth, project_id)
+            .await
     }
 
     async fn get_function_callees_by_name(
         &self,
-        _function_name: &str,
-        _depth: u32,
-        _project_id: Option<Uuid>,
+        function_name: &str,
+        depth: u32,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::get_function_callees_by_name",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.appels_par_nom(function_name, Direction::Outgoing, depth, project_id)
+            .await
     }
 
     async fn get_callers_with_confidence(
         &self,
-        _function_name: &str,
-        _project_id: Option<Uuid>,
+        function_name: &str,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>> {
-        refus(
-            "CodeStore::get_callers_with_confidence",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.appels_directs(function_name, Direction::Incoming, project_id)
+            .await
     }
 
     async fn get_callees_with_confidence(
         &self,
-        _function_name: &str,
-        _project_id: Option<Uuid>,
+        function_name: &str,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>> {
-        refus(
-            "CodeStore::get_callees_with_confidence",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
-    }
-
-    async fn get_most_connected_files(&self, _limit: usize) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::get_most_connected_files",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_most_connected_files_detailed(
-        &self,
-        _limit: usize,
-    ) -> Result<Vec<ConnectedFileNode>> {
-        refus(
-            "CodeStore::get_most_connected_files_detailed",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_most_connected_files_for_project(
-        &self,
-        _project_id: Uuid,
-        _limit: usize,
-    ) -> Result<Vec<ConnectedFileNode>> {
-        refus(
-            "CodeStore::get_most_connected_files_for_project",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_project_communities(&self, _project_id: Uuid) -> Result<Vec<CommunityRow>> {
-        refus(
-            "CodeStore::get_project_communities",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_node_analytics(
-        &self,
-        _identifier: &str,
-        _node_type: &str,
-    ) -> Result<Option<NodeAnalyticsRow>> {
-        refus(
-            "CodeStore::get_node_analytics",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_affected_communities(&self, _file_paths: &[String]) -> Result<Vec<String>> {
-        refus(
-            "CodeStore::get_affected_communities",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_code_health_report(
-        &self,
-        _project_id: Uuid,
-        _god_function_threshold: usize,
-    ) -> Result<crate::neo4j::models::CodeHealthReport> {
-        refus(
-            "CodeStore::get_code_health_report",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn compute_maintenance_snapshot(
-        &self,
-        _project_id: Uuid,
-    ) -> Result<crate::neo4j::models::MaintenanceSnapshot> {
-        refus(
-            "CodeStore::compute_maintenance_snapshot",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn compute_scaffolding_level(
-        &self,
-        _project_id: Uuid,
-        _scaffolding_override: Option<u8>,
-    ) -> Result<crate::neo4j::models::ScaffoldingLevel> {
-        refus(
-            "CodeStore::compute_scaffolding_level",
-            "agrège des notes, décisions, fichiers et symboles de plusieurs domaines (niveau d'échafaudage calculé) : domaines non portés",
-        )
-    }
-
-    async fn detect_global_stagnation(
-        &self,
-        _project_id: Uuid,
-    ) -> Result<crate::neo4j::models::StagnationReport> {
-        refus(
-            "CodeStore::detect_global_stagnation",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_circular_dependencies(&self, _project_id: Uuid) -> Result<Vec<Vec<String>>> {
-        refus(
-            "CodeStore::get_circular_dependencies",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_node_gds_metrics(
-        &self,
-        _node_path: &str,
-        _node_type: &str,
-        _project_id: Uuid,
-    ) -> Result<Option<NodeGdsMetrics>> {
-        refus(
-            "CodeStore::get_node_gds_metrics",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_project_percentiles(&self, _project_id: Uuid) -> Result<ProjectPercentiles> {
-        refus(
-            "CodeStore::get_project_percentiles",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_top_bridges_by_betweenness(
-        &self,
-        _project_id: Uuid,
-        _limit: usize,
-    ) -> Result<Vec<BridgeFile>> {
-        refus(
-            "CodeStore::get_top_bridges_by_betweenness",
-            "métrique d'analyse de graphe (GDS : pagerank, betweenness, communautés, santé) calculée sur IMPORTS/CALLS et écrite sur les nœuds par l'analyse : ni les arêtes ni l'écrivain ne sont portés",
-        )
-    }
-
-    async fn get_file_symbol_names(&self, _path: &str) -> Result<FileSymbolNamesNode> {
-        refus(
-            "CodeStore::get_file_symbol_names",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.appels_directs(function_name, Direction::Outgoing, project_id)
+            .await
     }
 
     async fn get_function_caller_count(
         &self,
-        _function_name: &str,
-        _project_id: Option<Uuid>,
+        function_name: &str,
+        project_id: Option<Uuid>,
     ) -> Result<i64> {
-        refus(
-            "CodeStore::get_function_caller_count",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.compter_les_appelants(function_name, project_id).await
     }
 
-    async fn get_trait_info(&self, _trait_name: &str) -> Result<Option<TraitInfoNode>> {
-        refus(
-            "CodeStore::get_trait_info",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+    async fn get_entry_points(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.points_d_entree(project_id, limit).await
+    }
+
+    async fn find_symbol_references(
+        &self,
+        symbol: &str,
+        limit: usize,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<SymbolReferenceNode>> {
+        self.references(symbol, limit, project_id).await
+    }
+
+    async fn find_trait_by_name(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.un_trait_nomme(name).await?.map(|(id, _)| id))
+    }
+
+    async fn get_trait_info(&self, trait_name: &str) -> Result<Option<TraitInfoNode>> {
+        Ok(self.un_trait_nomme(trait_name).await?.map(|(_, dit)| dit))
+    }
+
+    async fn find_trait_implementors(&self, trait_name: &str) -> Result<Vec<String>> {
+        let blocs = self.implementeurs(trait_name).await?;
+        let types: BTreeSet<String> = blocs.into_iter().map(|b| b.type_name).collect();
+        Ok(types.into_iter().collect())
     }
 
     async fn get_trait_implementors_detailed(
         &self,
-        _trait_name: &str,
+        trait_name: &str,
     ) -> Result<Vec<TraitImplementorNode>> {
-        refus(
-            "CodeStore::get_trait_implementors_detailed",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.implementeurs(trait_name).await
+    }
+
+    async fn get_type_traits(&self, type_name: &str) -> Result<Vec<String>> {
+        self.traits_du_type(type_name).await
     }
 
     async fn get_type_trait_implementations(
         &self,
-        _type_name: &str,
+        type_name: &str,
     ) -> Result<Vec<TypeTraitInfoNode>> {
-        refus(
-            "CodeStore::get_type_trait_implementations",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.traits_du_type_en_detail(type_name).await
+    }
+
+    async fn get_impl_blocks(&self, type_name: &str) -> Result<Vec<serde_json::Value>> {
+        self.blocs_impl(type_name).await
     }
 
     async fn get_type_impl_blocks_detailed(
         &self,
-        _type_name: &str,
+        type_name: &str,
     ) -> Result<Vec<ImplBlockDetailNode>> {
-        refus(
-            "CodeStore::get_type_impl_blocks_detailed",
-            "lit des symboles (Function/Struct/Trait/Enum/Impl) ou leurs arêtes, qui ne sont pas portés : une liste vide serait un faux résultat",
-        )
+        self.blocs_impl_en_detail(type_name).await
     }
+
+    async fn get_class_hierarchy(
+        &self,
+        type_name: &str,
+        max_depth: u32,
+    ) -> Result<serde_json::Value> {
+        let parents = self.lignee_du_type(type_name, Direction::Outgoing, max_depth);
+        let parents = dire_la_lignee(parents.await?);
+        let children = self.lignee_du_type(type_name, Direction::Incoming, max_depth);
+        let children = dire_la_lignee(children.await?);
+        Ok(json!({"type_name": type_name, "parents": parents, "children": children}))
+    }
+
+    async fn find_subclasses(&self, class_name: &str) -> Result<Vec<serde_json::Value>> {
+        let lignee = self
+            .lignee_du_type(class_name, Direction::Incoming, 10)
+            .await?;
+        // By distance, then by name.
+        let mut lignee: Vec<_> = lignee.into_iter().map(|(d, f, n)| (d, n, f)).collect();
+        lignee.sort_unstable();
+        let dire = |(distance, nom, fichier): (u32, String, String)| json!({"name": nom, "path": fichier, "depth": distance, "direct": distance == 1});
+        Ok(lignee.into_iter().map(dire).collect())
+    }
+
+    async fn find_interface_implementors(
+        &self,
+        interface_name: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let types = self.implementeurs_de_l_interface(interface_name).await?;
+        let dire = |(nom, fichier)| json!({"name": nom, "path": fichier});
+        Ok(types.into_iter().map(dire).collect())
+    }
+
+    // ------------------------------------------------------------------------
+    // What the analysis says
+    // ------------------------------------------------------------------------
+
+    async fn count_co_change_pairs(&self, project_id: Uuid, min_count: i64) -> Result<i64> {
+        self.compter_les_co_changements(project_id, min_count).await
+    }
+
+    async fn invalidate_computed_properties(
+        &self,
+        project_id: Uuid,
+        paths: &[String],
+    ) -> Result<u64> {
+        self.perimer_ce_qui_est_calcule(paths, project_id).await
+    }
+
+    async fn list_processes(&self, project_id: Uuid) -> Result<Vec<serde_json::Value>> {
+        self.processus_du_projet(project_id).await
+    }
+
+    async fn get_process_detail(&self, process_id: &str) -> Result<Option<serde_json::Value>> {
+        self.detail_du_processus(process_id).await
+    }
+
+    async fn get_project_communities(&self, project_id: Uuid) -> Result<Vec<CommunityRow>> {
+        self.communautes_du_projet(project_id).await
+    }
+
+    async fn get_node_analytics(
+        &self,
+        identifier: &str,
+        node_type: &str,
+    ) -> Result<Option<NodeAnalyticsRow>> {
+        self.analyse_du_noeud(identifier, node_type).await
+    }
+
+    async fn get_affected_communities(&self, file_paths: &[String]) -> Result<Vec<String>> {
+        self.communautes_de(file_paths).await
+    }
+
+    async fn get_code_health_report(
+        &self,
+        project_id: Uuid,
+        god_function_threshold: usize,
+    ) -> Result<CodeHealthReport> {
+        self.sante_du_code(project_id, god_function_threshold).await
+    }
+
+    async fn compute_maintenance_snapshot(&self, project_id: Uuid) -> Result<MaintenanceSnapshot> {
+        self.etat_avant_maintenance(project_id).await
+    }
+
+    async fn compute_scaffolding_level(
+        &self,
+        project_id: Uuid,
+        scaffolding_override: Option<u8>,
+    ) -> Result<ScaffoldingLevel> {
+        self.niveau_d_aide(project_id, scaffolding_override).await
+    }
+
+    async fn detect_global_stagnation(&self, project_id: Uuid) -> Result<StagnationReport> {
+        self.stagnation_du_projet(project_id).await
+    }
+
+    async fn get_node_gds_metrics(
+        &self,
+        node_path: &str,
+        node_type: &str,
+        project_id: Uuid,
+    ) -> Result<Option<NodeGdsMetrics>> {
+        self.mesures_du_noeud(node_path, node_type, project_id)
+            .await
+    }
+
+    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
+        self.rangs_en_chiffres(project_id).await
+    }
+
+    async fn get_top_bridges_by_betweenness(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<BridgeFile>> {
+        self.plus_traverses(project_id, limit).await
+    }
+}
+
+fn dire_la_lignee(lignee: BTreeSet<(u32, String, String)>) -> Vec<serde_json::Value> {
+    let dire = |(distance, fichier, nom)| json!({"name": nom, "path": fichier, "depth": distance});
+    lignee.into_iter().map(dire).collect()
 }
 
 /// Files per language, most numerous first then by language (the query's order).

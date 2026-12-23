@@ -23,7 +23,9 @@
 //! - the pass that ages the notes (`update_staleness_scores`) refuses when a note
 //!   could not be read at open, as the other passes over the notes do.
 //!
-//! What a note is linked to, and what comes back from it, is in `note/ancres.rs`.
+//! What a note is linked to is in `note/ancres.rs`, what reaches an entity through the graph in
+//! `note/parcours.rs`, and the links that a propagation draws in `note/propagation.rs`. The documents are
+//! in `document.rs`.
 //!
 //! # Reads are served from memory, a write is visible once durable
 //!
@@ -62,6 +64,7 @@ use crate::epistemic::model::{
     ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
 };
 use crate::epistemic::{Deduction, Ingestion, Observation, RevisionRecord, Source, Standing};
+use crate::neo4j::client::Neo4jClient;
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::traits::NoteStore;
 use crate::notes::provenance;
@@ -71,39 +74,14 @@ use crate::notes::{
 };
 
 pub(super) mod ancres;
+mod parcours;
+mod propagation;
 mod vecteur;
 
 const LABEL: &str = "Note";
 const BROUILLON: &str = "_brouillon";
 const APPARTIENT: &str = "HAS_NOTE";
 const SUCCEDE: &str = "SUPERSEDES";
-
-/// The methods of `NoteStore` refused on every call, by name. Listed here so the
-/// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
-/// refusal from a port. Those that write or read a link, and `get_propagated_notes`, are
-/// ported and refuse for a code entity (`ancres.rs`); they are not listed.
-pub const REFUSEES: &[&str] = &[
-    "NoteStore::create_document",
-    "NoteStore::get_document",
-    "NoteStore::find_document_by_sha256",
-    "NoteStore::list_project_documents",
-    "NoteStore::get_document_chunks",
-    "NoteStore::upsert_document_chunks",
-    "NoteStore::set_document_chunk_embeddings",
-    "NoteStore::vector_search_document_chunks",
-    "NoteStore::delete_document",
-    "NoteStore::link_document_to_entity",
-    "NoteStore::unlink_document_from_entity",
-    "NoteStore::get_documents_for_entity",
-    "NoteStore::link_note_to_document",
-    "NoteStore::propagate_structural_links",
-    "NoteStore::propagate_high_level_links",
-    "NoteStore::propagate_note_via_feature_graph",
-    "NoteStore::propagate_note_via_skill",
-    "NoteStore::propagate_note_via_protocol",
-    "NoteStore::propagate_semantic_links",
-    "NoteStore::semantic_anchor_note",
-];
 
 /// Delete one edge of a note write. The engine refusing it means the index named an edge
 /// the base does not delete: base and index disagree, so the store is indeterminate until a
@@ -461,10 +439,12 @@ pub(super) struct IndexNotes {
     par_projet: HashMap<Uuid, BTreeSet<Uuid>>,
     /// Notes with no project (`project_id` absent).
     globales: BTreeSet<Uuid>,
-    /// The notes linked to a node.
-    par_cible: HashMap<NodeId, BTreeSet<Uuid>>,
+    /// The notes linked to a node, in their [`ancres::Rang`].
+    par_cible: HashMap<NodeId, BTreeSet<ancres::Rang>>,
     /// The nodes linked by a note that could not be read at open.
     cibles_illisibles: HashSet<NodeId>,
+    /// The nodes that a note is linked to, and that no domain served at open.
+    cibles_non_servies: HashSet<NodeId>,
     /// The links met while the notes are read at open, until [`ancres::resoudre`] takes them.
     aretes: Vec<ancres::Arete>,
     /// `Note` nodes left on disk at open because they could not be read (quarantined):
@@ -522,8 +502,9 @@ impl IndexNotes {
                 self.globales.insert(id);
             }
         }
+        let rang = ancres::Rang::de(&e);
         for l in &e.liens {
-            self.par_cible.entry(l.cible).or_default().insert(id);
+            self.par_cible.entry(l.cible).or_default().insert(rang);
         }
         self.par_id.insert(id, e);
     }
@@ -544,9 +525,10 @@ impl IndexNotes {
                 self.globales.remove(&id);
             }
         }
+        let rang = ancres::Rang::de(&e);
         for l in &e.liens {
             if let Some(s) = self.par_cible.get_mut(&l.cible) {
-                s.remove(&id);
+                s.remove(&rang);
                 if s.is_empty() {
                     self.par_cible.remove(&l.cible);
                 }
@@ -576,7 +558,7 @@ impl IndexNotes {
     fn oublier(&mut self, id: Uuid, noeud: NodeId) {
         self.desinscrire(id);
         for source in self.par_cible.remove(&noeud).unwrap_or_default() {
-            if let Some(e) = self.par_id.get_mut(&source) {
+            if let Some(e) = self.par_id.get_mut(&source.note()) {
                 e.liens.retain(|l| l.cible != noeud);
                 e.non_resolus -= e.doublons.remove(&noeud).unwrap_or(0);
             }
@@ -820,122 +802,98 @@ impl ObrainGraphStore {
 #[async_trait]
 impl NoteStore for ObrainGraphStore {
     // ------------------------------------------------------------------
-    // Documents: not ported (their own domain, and their chunks carry the
-    // vector index).
+    // The documents: written in `document.rs`.
     // ------------------------------------------------------------------
 
-    async fn create_document(&self, _document: &Document, _chunks: &[DocumentChunk]) -> Result<()> {
-        refus("NoteStore::create_document", "domaine Document non porté")
+    async fn create_document(&self, document: &Document, chunks: &[DocumentChunk]) -> Result<()> {
+        self.creer_le_document(document, chunks).await
     }
 
-    async fn get_document(&self, _id: Uuid) -> Result<Option<Document>> {
-        refus("NoteStore::get_document", "domaine Document non porté")
+    async fn get_document(&self, id: Uuid) -> Result<Option<Document>> {
+        self.document(id)
     }
 
     async fn find_document_by_sha256(
         &self,
-        _sha256: &str,
-        _project_id: Option<Uuid>,
+        sha256: &str,
+        project_id: Option<Uuid>,
     ) -> Result<Option<Document>> {
-        refus(
-            "NoteStore::find_document_by_sha256",
-            "domaine Document non porté",
-        )
+        self.document_de_l_empreinte(sha256, project_id)
     }
 
-    async fn list_project_documents(&self, _project_id: Uuid) -> Result<Vec<Document>> {
-        refus(
-            "NoteStore::list_project_documents",
-            "domaine Document non porté",
-        )
+    async fn list_project_documents(&self, project_id: Uuid) -> Result<Vec<Document>> {
+        self.documents_du_projet(project_id)
     }
 
-    async fn get_document_chunks(&self, _document_id: Uuid) -> Result<Vec<DocumentChunk>> {
-        refus(
-            "NoteStore::get_document_chunks",
-            "domaine Document non porté",
-        )
+    async fn get_document_chunks(&self, document_id: Uuid) -> Result<Vec<DocumentChunk>> {
+        self.morceaux_du_document(document_id).await
     }
 
     async fn upsert_document_chunks(
         &self,
-        _document_id: Uuid,
-        _chunks: &[DocumentChunk],
+        document_id: Uuid,
+        chunks: &[DocumentChunk],
     ) -> Result<usize> {
-        refus(
-            "NoteStore::upsert_document_chunks",
-            "domaine Document non porté",
-        )
+        self.ecrire_les_morceaux_du_document(document_id, chunks)
+            .await
     }
 
     async fn set_document_chunk_embeddings(
         &self,
-        _embeddings: &[(Uuid, Vec<f32>)],
-        _model: &str,
+        embeddings: &[(Uuid, Vec<f32>)],
+        model: &str,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::set_document_chunk_embeddings",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+        self.ecrire_les_vecteurs_des_morceaux(embeddings, model)
+            .await
     }
 
     async fn vector_search_document_chunks(
         &self,
-        _embedding: &[f32],
-        _limit: usize,
-        _project_id: Option<Uuid>,
-        _min_similarity: Option<f64>,
+        embedding: &[f32],
+        limit: usize,
+        project_id: Option<Uuid>,
+        min_similarity: Option<f64>,
     ) -> Result<Vec<DocumentChunkHit>> {
-        refus(
-            "NoteStore::vector_search_document_chunks",
-            "recherche vectorielle : SearchStore, hors de ce lot",
-        )
+        self.morceaux_proches(embedding, limit, project_id, min_similarity)
+            .await
     }
 
-    async fn delete_document(&self, _id: Uuid) -> Result<bool> {
-        refus("NoteStore::delete_document", "domaine Document non porté")
+    async fn delete_document(&self, id: Uuid) -> Result<bool> {
+        self.supprimer_le_document(id).await
     }
 
     async fn link_document_to_entity(
         &self,
-        _document_id: Uuid,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        document_id: Uuid,
+        entity_type: &EntityType,
+        entity_id: &str,
     ) -> Result<()> {
-        refus(
-            "NoteStore::link_document_to_entity",
-            "domaine Document non porté",
-        )
+        self.lier_le_document(document_id, entity_type, entity_id)
+            .await
     }
 
     async fn unlink_document_from_entity(
         &self,
-        _document_id: Uuid,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        document_id: Uuid,
+        entity_type: &EntityType,
+        entity_id: &str,
     ) -> Result<()> {
-        refus(
-            "NoteStore::unlink_document_from_entity",
-            "domaine Document non porté",
-        )
+        self.delier_le_document(document_id, entity_type, entity_id)
+            .await
     }
 
     async fn get_documents_for_entity(
         &self,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        entity_type: &EntityType,
+        entity_id: &str,
     ) -> Result<Vec<Document>> {
-        refus(
-            "NoteStore::get_documents_for_entity",
-            "domaine Document non porté",
-        )
+        self.documents_de_l_entite(entity_type, entity_id).await
     }
 
-    async fn link_note_to_document(&self, _note_id: Uuid, _document_id: Uuid) -> Result<()> {
-        refus(
-            "NoteStore::link_note_to_document",
-            "domaine Document non porté",
-        )
+    async fn link_note_to_document(&self, note_id: Uuid, document_id: Uuid) -> Result<()> {
+        let document = document_id.to_string();
+        self.lier_la_note(note_id, &EntityType::Document, &document, None, None)
+            .await
     }
 
     // ------------------------------------------------------------------
@@ -1132,53 +1090,47 @@ impl NoteStore for ObrainGraphStore {
     }
 
     async fn delete_note(&self, id: Uuid) -> Result<bool> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(e) = Self::entree_de(w, id)? else {
-                    return Ok(false);
-                };
-                let noeud = e.noeud;
-                // The marker first: from there, opening finishes a deletion that was cut, and
-                // never serves a note with part of its edges.
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let Some(e) = Self::entree_de(w, id)? else {
+                return Ok(false);
+            };
+            let noeud = e.noeud;
+            // The marker first: from there, opening finishes a deletion that was cut, and
+            // never serves a note with part of its edges.
+            w.etape()?;
+            w.poser(noeud, SUPPRESSION, Value::from(true));
+            // DETACH DELETE: every edge of the note goes with it, in both directions.
+            let aretes: Vec<EdgeId> =
+                w.db.store()
+                    .edges_from(noeud, Direction::Outgoing)
+                    .into_iter()
+                    .chain(w.db.store().edges_from(noeud, Direction::Incoming))
+                    .map(|(_, a)| a)
+                    .collect();
+            for a in aretes {
                 w.etape()?;
-                w.poser(noeud, SUPPRESSION, Value::from(true));
-                // DETACH DELETE: every edge of the note goes with it, in both directions.
-                let aretes: Vec<EdgeId> =
-                    w.db.store()
-                        .edges_from(noeud, Direction::Outgoing)
-                        .into_iter()
-                        .chain(w.db.store().edges_from(noeud, Direction::Incoming))
-                        .map(|(_, a)| a)
-                        .collect();
-                for a in aretes {
-                    w.etape()?;
-                    supprimer_arete(w, a, "delete_note")?;
-                }
-                w.etape()?;
-                let supprime = !w.suppression_de_noeud_refusee() && w.db.delete_node(noeud);
-                if !supprime {
-                    // The edges are already gone: what is on disk is no longer the state
-                    // before this call. Same contract as `apres_ecriture`: everything is
-                    // refused until a restart rebuilds the index from the base.
-                    w.interne
-                        .indetermine
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    bail!(
-                        "obrain a refusé la suppression du nœud {noeud:?} (note {id}) APRÈS la \
-                         suppression de ses arêtes : base indéterminée, redémarrer"
-                    );
-                }
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLaSuppression)?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.notes.oublier(id, noeud);
-                // The personas that USED this note lost that edge too (`persona.rs`).
-                etat.personas.oublier_note(id);
-                Ok(true)
-            },
-        )
+                supprimer_arete(w, a, "delete_note")?;
+            }
+            w.etape()?;
+            let supprime = !w.suppression_de_noeud_refusee() && w.db.delete_node(noeud);
+            if !supprime {
+                // The edges are already gone: what is on disk is no longer the state
+                // before this call. Same contract as `apres_ecriture`: everything is
+                // refused until a restart rebuilds the index from the base.
+                w.interne
+                    .indetermine
+                    .store(true, std::sync::atomic::Ordering::Release);
+                bail!(
+                    "obrain a refusé la suppression du nœud {noeud:?} (note {id}) APRÈS la \
+                     suppression de ses arêtes : base indéterminée, redémarrer"
+                );
+            }
+            #[cfg(any(test, feature = "mock-store"))]
+            w.point(Interruption::ApresLaSuppression)?;
+            w.rendre_durable()?;
+            w.index_mut()?.notes.oublier(id, noeud);
+            Ok(true)
+        })
         .await
     }
 
@@ -1240,70 +1192,50 @@ impl NoteStore for ObrainGraphStore {
             .await
     }
 
-    async fn propagate_structural_links(&self, _project_id: Uuid) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_structural_links",
-            "propagation : parcourt IMPORTS/CALLS/CO_CHANGED, domaine code non porté",
-        )
+    async fn propagate_structural_links(&self, project_id: Uuid) -> Result<usize> {
+        self.propager_par_le_code(project_id).await
     }
 
-    async fn propagate_high_level_links(&self, _project_id: Uuid) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_high_level_links",
-            "propagation : FeatureGraph/Skill/Protocol, domaines non portés",
-        )
+    async fn propagate_high_level_links(&self, project_id: Uuid) -> Result<usize> {
+        self.propager_par_les_ensembles(project_id).await
     }
 
     async fn propagate_note_via_feature_graph(
         &self,
-        _note_id: Uuid,
-        _feature_graph_id: &str,
+        note_id: Uuid,
+        feature_graph_id: &str,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_note_via_feature_graph",
-            "propagation : domaine FeatureGraph non porté",
-        )
+        self.propager_la_note(note_id, EntityType::FeatureGraph, feature_graph_id)
+            .await
     }
 
-    async fn propagate_note_via_skill(&self, _note_id: Uuid, _skill_id: &str) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_note_via_skill",
-            "propagation : domaine Skill non porté",
-        )
+    async fn propagate_note_via_skill(&self, note_id: Uuid, skill_id: &str) -> Result<usize> {
+        self.propager_la_note(note_id, EntityType::Skill, skill_id)
+            .await
     }
 
-    async fn propagate_note_via_protocol(
-        &self,
-        _note_id: Uuid,
-        _protocol_id: &str,
-    ) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_note_via_protocol",
-            "propagation : domaine Protocol non porté",
-        )
+    async fn propagate_note_via_protocol(&self, note_id: Uuid, protocol_id: &str) -> Result<usize> {
+        self.propager_la_note(note_id, EntityType::Protocol, protocol_id)
+            .await
     }
 
     async fn propagate_semantic_links(
         &self,
-        _project_id: Uuid,
-        _min_similarity: f64,
+        project_id: Uuid,
+        min_similarity: f64,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_semantic_links",
-            "similarité : recherche vectorielle, SearchStore hors de ce lot",
-        )
+        self.propager_par_les_vecteurs(project_id, min_similarity)
+            .await
     }
 
     async fn semantic_anchor_note(
         &self,
-        _note_id: Uuid,
-        _project_id: Uuid,
-        _min_similarity: f64,
+        note_id: Uuid,
+        project_id: Uuid,
+        min_similarity: f64,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::semantic_anchor_note",
-            "similarité : recherche vectorielle, SearchStore hors de ce lot",
-        )
+        self.ancrer_par_les_vecteurs(note_id, project_id, min_similarity)
+            .await
     }
 
     async fn anchor_orphan_notes_to_project(&self, project_id: Uuid) -> Result<usize> {
@@ -1324,21 +1256,30 @@ impl NoteStore for ObrainGraphStore {
         entity_type: &EntityType,
         entity_id: &str,
     ) -> Result<Vec<Note>> {
-        self.notes_de_l_entite(entity_type, entity_id)
+        self.notes_de_l_entite(entity_type, entity_id).await
     }
 
     async fn get_propagated_notes(
         &self,
         entity_type: &EntityType,
         entity_id: &str,
-        _max_depth: u32,
+        max_depth: u32,
         min_score: f64,
         relation_types: Option<&[String]>,
         source_project_id: Option<Uuid>,
         force_cross_project: bool,
     ) -> Result<Vec<PropagatedNote>> {
         let perimetre = PropagationScope::from_params(source_project_id, force_cross_project);
-        self.notes_propagees(entity_type, entity_id, min_score, relation_types, perimetre)
+        let relations = Neo4jClient::propagation_relations(relation_types);
+        self.notes_propagees(
+            entity_type,
+            entity_id,
+            max_depth,
+            min_score,
+            relations,
+            perimetre,
+        )
+        .await
     }
 
     async fn get_workspace_notes_for_project(
@@ -1532,7 +1473,7 @@ impl NoteStore for ObrainGraphStore {
     }
 
     async fn get_note_anchors(&self, note_id: Uuid) -> Result<Vec<NoteAnchor>> {
-        self.ancres_de_la_note(note_id)
+        self.ancres_de_la_note(note_id).await
     }
 
     async fn set_note_embedding(

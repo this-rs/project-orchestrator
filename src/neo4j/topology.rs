@@ -7,8 +7,9 @@
 use crate::neo4j::traits::*;
 
 use super::client::Neo4jClient;
-use crate::graph::models::{
-    glob_to_regex, TopologyRule, TopologyRuleType, TopologySeverity, TopologyViolation,
+use crate::graph::models::{TopologyRule, TopologyRuleType, TopologySeverity, TopologyViolation};
+use crate::graph::topology::{
+    self, Forbidden, CYCLES_TOLD, FARTHEST, LONGEST_CYCLE, NEIGHBOURS_TOLD, TOLD,
 };
 use anyhow::Result;
 use neo4rs::query;
@@ -121,314 +122,192 @@ impl Neo4jClient {
     }
 
     // ========================================================================
-    // Violation checking
+    // Violation checking: the queries find the links, `graph::topology` judges them
     // ========================================================================
 
-    /// Check all topology rules for a project and return violations.
-    ///
-    /// Dispatches to rule-type-specific Cypher queries.
-    /// All queries are scoped by project_id.
+    /// Check all topology rules of a project, the worst breaches first.
     pub async fn check_topology_rules(&self, project_id: &str) -> Result<Vec<TopologyViolation>> {
         let rules = self.list_topology_rules(project_id).await?;
-        let mut all_violations = Vec::new();
-
+        let root = self.root_of(project_id).await?;
+        let mut breaches = Vec::new();
         for rule in &rules {
-            let violations = match rule.rule_type {
+            let of_rule = match rule.rule_type {
                 TopologyRuleType::MustNotImport => {
-                    self.check_must_not_traverse(rule, project_id, "IMPORTS")
+                    self.forbidden_imports(rule, project_id, root.as_deref())
                         .await?
                 }
                 TopologyRuleType::MustNotCall => {
-                    self.check_must_not_traverse(rule, project_id, "CALLS")
+                    self.forbidden_calls(rule, project_id, root.as_deref())
                         .await?
                 }
-                TopologyRuleType::MaxFanOut => self.check_max_fan_out(rule, project_id).await?,
-                TopologyRuleType::NoCircular => self.check_no_circular(rule, project_id).await?,
-                TopologyRuleType::MaxDistance => self.check_max_distance(rule, project_id).await?,
+                TopologyRuleType::MaxFanOut => {
+                    self.too_many_imports(rule, project_id, root.as_deref())
+                        .await?
+                }
+                TopologyRuleType::NoCircular => {
+                    self.circular_imports(rule, project_id, root.as_deref())
+                        .await?
+                }
+                TopologyRuleType::MaxDistance => {
+                    self.too_near(rule, project_id, root.as_deref()).await?
+                }
             };
-            all_violations.extend(violations);
+            breaches.extend(of_rule);
         }
-
-        // Sort by violation_score descending (most dangerous first)
-        all_violations.sort_by(|a, b| {
-            b.violation_score
-                .partial_cmp(&a.violation_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        Ok(all_violations)
+        Ok(topology::worst_first(breaches))
     }
 
-    /// Check MUST_NOT_IMPORT / MUST_NOT_CALL violations.
-    ///
-    /// Finds files/functions matching source_pattern that have a relationship
-    /// of the given type to files/functions matching target_pattern.
-    async fn check_must_not_traverse(
-        &self,
+    /// The root of a project: what the patterns of its rules start from.
+    async fn root_of(&self, project_id: &str) -> Result<Option<String>> {
+        let Ok(id) = project_id.parse() else {
+            return Ok(None);
+        };
+        let project = self.get_project(id).await?;
+        Ok(project.and_then(|p| p.expanded_root_path()))
+    }
+
+    /// The query of a rule, with its project and its two patterns.
+    fn query_of(
+        statement: &str,
         rule: &TopologyRule,
         project_id: &str,
-        rel_type: &str,
-    ) -> Result<Vec<TopologyViolation>> {
-        let source_regex = glob_to_regex(&rule.source_pattern);
-        let target_pattern = rule.target_pattern.as_deref().unwrap_or("**");
-        let target_regex = glob_to_regex(target_pattern);
-
-        // Whitelist the relationship type to prevent injection
-        let safe_rel_type = match rel_type {
-            "IMPORTS" => "IMPORTS",
-            "CALLS" => "CALLS",
-            _ => return Ok(Vec::new()),
-        };
-
-        // We use two separate queries for IMPORTS and CALLS since
-        // dynamic relationship types in Cypher require APOC or string interpolation.
-        // Since we whitelist above, this is safe.
-        let cypher = if safe_rel_type == "IMPORTS" {
-            r#"
-            MATCH (s:File {project_id: $project_id})-[:IMPORTS]->(t:File {project_id: $project_id})
-            WHERE s.path =~ $source_regex AND t.path =~ $target_regex
-            RETURN s.path AS violator, t.path AS target
-            LIMIT 100
-            "#
-        } else {
-            r#"
-            MATCH (s:Function {project_id: $project_id})-[:CALLS]->(t:Function {project_id: $project_id})
-            WHERE s.path =~ $source_regex AND t.path =~ $target_regex
-            RETURN s.path AS violator, t.path AS target
-            LIMIT 100
-            "#
-        };
-
-        let q = query(cypher)
+        root: Option<&str>,
+    ) -> neo4rs::Query {
+        let target = topology::target_of(rule);
+        query(statement)
             .param("project_id", project_id.to_string())
-            .param("source_regex", source_regex)
-            .param("target_regex", target_regex);
-
-        let mut result = self.graph.execute(q).await?;
-        let mut violations = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let violator: String = row.get("violator")?;
-            let target: String = row.get("target")?;
-
-            // Compute violation_score: for forbidden edges, structural plausibility
-            // is approximated by the fact that the edge exists (= 1.0).
-            // severity_weight: error = 1.0, warning = 0.5
-            let severity_weight = match rule.severity {
-                TopologySeverity::Error => 1.0,
-                TopologySeverity::Warning => 0.5,
-            };
-            let violation_score = severity_weight; // existing edge → plausibility = 1.0
-
-            violations.push(TopologyViolation {
-                rule_id: rule.id.clone(),
-                rule_description: rule.description.clone(),
-                rule_type: rule.rule_type.clone(),
-                violator_path: violator.clone(),
-                target_path: Some(target.clone()),
-                severity: rule.severity.clone(),
-                details: format!(
-                    "{} {} {} (forbidden by rule)",
-                    violator, safe_rel_type, target
-                ),
-                violation_score,
-            });
-        }
-
-        Ok(violations)
+            .param("source", topology::pattern_in(root, &rule.source_pattern))
+            .param("target", topology::pattern_in(root, target))
+            .param("threshold", topology::threshold_of(rule))
     }
 
-    /// Check MAX_FAN_OUT violations.
-    ///
-    /// Counts outgoing IMPORTS for each file matching source_pattern
-    /// and flags those exceeding the threshold.
-    async fn check_max_fan_out(
+    async fn forbidden_imports(
         &self,
         rule: &TopologyRule,
         project_id: &str,
+        root: Option<&str>,
     ) -> Result<Vec<TopologyViolation>> {
-        let source_regex = glob_to_regex(&rule.source_pattern);
-        let threshold = rule.threshold.unwrap_or(20) as i64;
-
-        let q = query(
-            r#"
-            MATCH (f:File {project_id: $project_id})
-            WHERE f.path =~ $source_regex
-            WITH f, size([(f)-[:IMPORTS]->(x:File) | x]) AS fan_out
-            WHERE fan_out > $threshold
-            RETURN f.path AS violator, fan_out
-            ORDER BY fan_out DESC, f.path DESC
-            LIMIT 100
-            "#,
-        )
-        .param("project_id", project_id.to_string())
-        .param("source_regex", source_regex)
-        .param("threshold", threshold);
-
-        let mut result = self.graph.execute(q).await?;
-        let mut violations = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let violator: String = row.get("violator")?;
-            let fan_out: i64 = row.get("fan_out")?;
-
-            // Score: how much over the limit (normalized)
-            let overshoot = (fan_out - threshold) as f64 / threshold as f64;
-            let severity_weight = match rule.severity {
-                TopologySeverity::Error => 1.0,
-                TopologySeverity::Warning => 0.5,
+        let statement = format!(
+            "MATCH (s:File {{project_id: $project_id}})-[:IMPORTS]->(t:File {{project_id: $project_id}}) \
+             WHERE s.path =~ $source AND t.path =~ $target \
+             RETURN s.path AS violator, t.path AS target \
+             ORDER BY violator, target LIMIT {TOLD}"
+        );
+        let q = Self::query_of(&statement, rule, project_id, root);
+        let mut breaches = Vec::new();
+        for row in self.execute_with_params(q).await? {
+            let (violator, target): (String, String) = (row.get("violator")?, row.get("target")?);
+            let link = Forbidden {
+                relation: "IMPORTS",
+                violator: &violator,
+                target: &target,
+                functions: None,
             };
-            let violation_score = (overshoot.min(2.0) / 2.0) * severity_weight;
-
-            violations.push(TopologyViolation {
-                rule_id: rule.id.clone(),
-                rule_description: rule.description.clone(),
-                rule_type: rule.rule_type.clone(),
-                violator_path: violator.clone(),
-                target_path: None,
-                severity: rule.severity.clone(),
-                details: format!(
-                    "{} has {} imports (threshold: {})",
-                    violator, fan_out, threshold
-                ),
-                violation_score,
-            });
+            breaches.push(topology::forbidden(rule, link));
         }
-
-        Ok(violations)
+        Ok(breaches)
     }
 
-    /// Check NO_CIRCULAR violations.
-    ///
-    /// Detects circular import chains (depth 2..6) among files matching
-    /// source_pattern. Limited to 10 results for performance.
-    async fn check_no_circular(
+    async fn forbidden_calls(
         &self,
         rule: &TopologyRule,
         project_id: &str,
+        root: Option<&str>,
     ) -> Result<Vec<TopologyViolation>> {
-        let source_regex = glob_to_regex(&rule.source_pattern);
-
-        let q = query(
-            r#"
-            MATCH path = (f:File {project_id: $project_id})-[:IMPORTS*2..6]->(f)
-            WHERE f.path =~ $source_regex
-            WITH f, length(path) AS cycle_len
-            RETURN DISTINCT f.path AS violator, min(cycle_len) AS shortest_cycle
-            ORDER BY shortest_cycle ASC, f.path ASC
-            LIMIT 10
-            "#,
-        )
-        .param("project_id", project_id.to_string())
-        .param("source_regex", source_regex);
-
-        let mut result = self.graph.execute(q).await?;
-        let mut violations = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let violator: String = row.get("violator")?;
-            let shortest_cycle: i64 = row.get("shortest_cycle")?;
-
-            // Shorter cycles are more dangerous
-            let severity_weight = match rule.severity {
-                TopologySeverity::Error => 1.0,
-                TopologySeverity::Warning => 0.5,
+        let statement = format!(
+            "MATCH (s:Function {{project_id: $project_id}})-[:CALLS]->(t:Function {{project_id: $project_id}}) \
+             WHERE s.file_path =~ $source AND t.file_path =~ $target \
+             RETURN s.file_path AS violator, t.file_path AS target, s.name AS caller, t.name AS callee \
+             ORDER BY violator, target, s.id, t.id LIMIT {TOLD}"
+        );
+        let q = Self::query_of(&statement, rule, project_id, root);
+        let mut breaches = Vec::new();
+        for row in self.execute_with_params(q).await? {
+            let (violator, target): (String, String) = (row.get("violator")?, row.get("target")?);
+            let (caller, callee): (String, String) = (row.get("caller")?, row.get("callee")?);
+            let link = Forbidden {
+                relation: "CALLS",
+                violator: &violator,
+                target: &target,
+                functions: Some((&caller, &callee)),
             };
-            let cycle_danger = 1.0 / shortest_cycle as f64; // cycle of 2 → 0.5, cycle of 6 → 0.17
-            let violation_score = cycle_danger * severity_weight;
-
-            violations.push(TopologyViolation {
-                rule_id: rule.id.clone(),
-                rule_description: rule.description.clone(),
-                rule_type: rule.rule_type.clone(),
-                violator_path: violator.clone(),
-                target_path: None,
-                severity: rule.severity.clone(),
-                details: format!(
-                    "{} is part of a circular import chain (shortest cycle: {} hops)",
-                    violator, shortest_cycle
-                ),
-                violation_score,
-            });
+            breaches.push(topology::forbidden(rule, link));
         }
-
-        Ok(violations)
+        Ok(breaches)
     }
 
-    /// Check MAX_DISTANCE violations.
-    ///
-    /// Verifies that the shortest path between any file matching source_pattern
-    /// and any file matching target_pattern is >= threshold.
-    /// Violations are pairs where the distance is < threshold.
-    async fn check_max_distance(
+    async fn too_many_imports(
         &self,
         rule: &TopologyRule,
         project_id: &str,
+        root: Option<&str>,
     ) -> Result<Vec<TopologyViolation>> {
-        let source_regex = glob_to_regex(&rule.source_pattern);
-        let target_pattern = rule.target_pattern.as_deref().unwrap_or("**");
-        let target_regex = glob_to_regex(target_pattern);
-        let threshold = rule.threshold.unwrap_or(2) as i64;
-
-        let q = query(
-            r#"
-            MATCH (s:File {project_id: $project_id}), (t:File {project_id: $project_id})
-            WHERE s.path =~ $source_regex AND t.path =~ $target_regex AND s <> t
-            WITH s, t
-            MATCH p = shortestPath((s)-[:IMPORTS*..10]->(t))
-            WITH s.path AS source_path, t.path AS target_path, length(p) AS dist
-            WHERE dist < $threshold
-            RETURN source_path, target_path, dist
-            ORDER BY dist ASC, source_path ASC, target_path ASC
-            LIMIT 50
-            "#,
-        )
-        .param("project_id", project_id.to_string())
-        .param("source_regex", source_regex)
-        .param("target_regex", target_regex)
-        .param("threshold", threshold);
-
-        let mut result = self.graph.execute(q).await?;
-        let mut violations = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let source_path: String = row.get("source_path")?;
-            let target_path: String = row.get("target_path")?;
-            let dist: i64 = row.get("dist")?;
-
-            let severity_weight = match rule.severity {
-                TopologySeverity::Error => 1.0,
-                TopologySeverity::Warning => 0.5,
-            };
-            // Closer = more dangerous
-            let closeness = 1.0 - (dist as f64 / threshold as f64);
-            let violation_score = closeness.max(0.0) * severity_weight;
-
-            violations.push(TopologyViolation {
-                rule_id: rule.id.clone(),
-                rule_description: rule.description.clone(),
-                rule_type: rule.rule_type.clone(),
-                violator_path: source_path.clone(),
-                target_path: Some(target_path.clone()),
-                severity: rule.severity.clone(),
-                details: format!(
-                    "Distance from {} to {} is {} (minimum required: {})",
-                    source_path, target_path, dist, threshold
-                ),
-                violation_score,
-            });
+        let statement = format!(
+            "MATCH (f:File {{project_id: $project_id}}) \
+             WHERE f.path =~ $source \
+             WITH f, size([(f)-[:IMPORTS]->(x:File) | x]) AS imports \
+             WHERE imports > $threshold \
+             RETURN f.path AS violator, imports \
+             ORDER BY imports DESC, violator DESC LIMIT {TOLD}"
+        );
+        let q = Self::query_of(&statement, rule, project_id, root);
+        let mut breaches = Vec::new();
+        for row in self.execute_with_params(q).await? {
+            let violator: String = row.get("violator")?;
+            let breach = topology::too_many_imports(rule, &violator, row.get("imports")?);
+            breaches.push(breach);
         }
-
-        Ok(violations)
+        Ok(breaches)
     }
 
-    /// Check if a specific file's new imports would violate any MustNotImport rules.
-    ///
-    /// **Performance target: <50ms** — Only fetches rules from Neo4j (1 query),
-    /// then checks patterns in-memory using Rust regex. No Cypher graph traversal.
-    ///
-    /// Returns violations for each new_import that matches a forbidden target pattern
-    /// where file_path matches the source pattern of a MustNotImport rule.
+    async fn circular_imports(
+        &self,
+        rule: &TopologyRule,
+        project_id: &str,
+        root: Option<&str>,
+    ) -> Result<Vec<TopologyViolation>> {
+        let statement = format!(
+            "MATCH path = (f:File {{project_id: $project_id}})-[:IMPORTS*2..{LONGEST_CYCLE}]->(f) \
+             WHERE f.path =~ $source \
+             RETURN f.path AS violator, min(length(path)) AS shortest \
+             ORDER BY shortest, violator LIMIT {CYCLES_TOLD}"
+        );
+        let q = Self::query_of(&statement, rule, project_id, root);
+        let mut breaches = Vec::new();
+        for row in self.execute_with_params(q).await? {
+            let violator: String = row.get("violator")?;
+            breaches.push(topology::circular(rule, &violator, row.get("shortest")?));
+        }
+        Ok(breaches)
+    }
+
+    async fn too_near(
+        &self,
+        rule: &TopologyRule,
+        project_id: &str,
+        root: Option<&str>,
+    ) -> Result<Vec<TopologyViolation>> {
+        let statement = format!(
+            "MATCH (s:File {{project_id: $project_id}}), (t:File {{project_id: $project_id}}) \
+             WHERE s.path =~ $source AND t.path =~ $target AND s <> t \
+             MATCH p = shortestPath((s)-[:IMPORTS*..{FARTHEST}]->(t)) \
+             WITH s.path AS violator, t.path AS target, length(p) AS distance \
+             WHERE distance < $threshold \
+             RETURN violator, target, distance \
+             ORDER BY distance, violator, target LIMIT {NEIGHBOURS_TOLD}"
+        );
+        let q = Self::query_of(&statement, rule, project_id, root);
+        let mut breaches = Vec::new();
+        for row in self.execute_with_params(q).await? {
+            let (violator, target): (String, String) = (row.get("violator")?, row.get("target")?);
+            let distance = row.get("distance")?;
+            breaches.push(topology::too_near(rule, &violator, &target, distance));
+        }
+        Ok(breaches)
+    }
+
+    /// Check if new imports of a file would break a rule: see [`topology::new_imports`]. Only the rules are
+    /// read (target: under 50 ms).
     pub async fn check_file_topology(
         &self,
         project_id: &str,
@@ -438,84 +317,9 @@ impl Neo4jClient {
         if new_imports.is_empty() {
             return Ok(vec![]);
         }
-
-        // 1. Fetch MustNotImport and MustNotCall rules for this project (single query)
         let rules = self.list_topology_rules(project_id).await?;
-        let relevant_rules: Vec<&TopologyRule> = rules
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.rule_type,
-                    TopologyRuleType::MustNotImport | TopologyRuleType::MustNotCall
-                )
-            })
-            .collect();
-
-        if relevant_rules.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // 2. Check each rule in-memory using regex
-        let mut violations = Vec::new();
-
-        for rule in &relevant_rules {
-            let source_regex_str = glob_to_regex(&rule.source_pattern);
-            let source_re = match regex::Regex::new(&source_regex_str) {
-                Ok(re) => re,
-                Err(e) => {
-                    warn!("Invalid source regex for rule {}: {}", rule.id, e);
-                    continue;
-                }
-            };
-
-            // Does file_path match the source pattern?
-            if !source_re.is_match(file_path) {
-                continue;
-            }
-
-            // Build target regex
-            let target_pattern = rule.target_pattern.as_deref().unwrap_or("**");
-            let target_regex_str = glob_to_regex(target_pattern);
-            let target_re = match regex::Regex::new(&target_regex_str) {
-                Ok(re) => re,
-                Err(e) => {
-                    warn!("Invalid target regex for rule {}: {}", rule.id, e);
-                    continue;
-                }
-            };
-
-            // Check each new import against the target pattern
-            for import_path in new_imports {
-                if target_re.is_match(import_path) {
-                    let severity_weight = match rule.severity {
-                        TopologySeverity::Error => 1.0,
-                        TopologySeverity::Warning => 0.5,
-                    };
-
-                    violations.push(TopologyViolation {
-                        rule_id: rule.id.clone(),
-                        rule_description: rule.description.clone(),
-                        rule_type: rule.rule_type.clone(),
-                        violator_path: file_path.to_string(),
-                        target_path: Some(import_path.clone()),
-                        severity: rule.severity.clone(),
-                        details: format!(
-                            "{} would import {} which violates rule: {}",
-                            file_path, import_path, rule.description
-                        ),
-                        violation_score: severity_weight,
-                    });
-                }
-            }
-        }
-
-        // Sort by score descending
-        violations.sort_by(|a, b| {
-            b.violation_score
-                .partial_cmp(&a.violation_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        Ok(violations)
+        let root = self.root_of(project_id).await?;
+        let root = root.as_deref();
+        Ok(topology::new_imports(&rules, root, file_path, new_imports))
     }
 }

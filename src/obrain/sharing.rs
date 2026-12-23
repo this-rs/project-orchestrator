@@ -1,8 +1,5 @@
 //! `SharingStore` on obrain — the sharing policy of a project, the consent of a
-//! note, the audit trail of sharing events, and the signed tombstones. Every
-//! method of the contract is written here: it serves, or it refuses by name
-//! (`NonPorte`). Nothing is answered with an empty or default value in place of
-//! a refusal.
+//! note, the audit trail of sharing events, and the signed tombstones.
 //!
 //! Where it lives, as in the Neo4j adapter (`src/neo4j/sharing.rs`, the
 //! reference):
@@ -16,18 +13,6 @@
 //! - an event is a `SharingEvent` node, a tombstone a `Tombstone` node keyed by
 //!   `content_hash` (Neo4j's `MERGE`).
 //!
-//! # Refused by name
-//!
-//! Listed in [`REFUSEES`]:
-//!
-//! - `list_sharing_events`: an event carries no link to its project, so the
-//!   events "of a project" cannot be told apart. Neo4j ignores `project_id` and
-//!   lists every project's events, and the history handler checks no owner:
-//!   reproducing it would leak one project's audit trail into another's
-//!   (reasoning taken from an earlier, uncommitted port, branch
-//!   `sauvegarde/sharing-session-af008d00`). Events are WRITTEN (and read back
-//!   at each write and at open), so nothing is lost until they can be served.
-//!
 //! # Differences with Neo4j, all on the strict side or named
 //!
 //! - an event whose id is taken is refused (Neo4j `CREATE`s a second node);
@@ -36,7 +21,7 @@
 //!   `timestamp` as "now");
 //! - an event `consent` / `privacy_mode` that is not one of the known values is
 //!   quarantined (Neo4j: the default, silently);
-//! - `count_notes_by_consent` refuses (an error, not `NonPorte`) when notes were
+//! - `count_notes_by_consent` refuses when notes were
 //!   quarantined at open: Neo4j counts every `Note` node, and this backend
 //!   cannot place an unreadable one;
 //! - `get_sharing_consent` / `update_sharing_consent` of a note that is on disk
@@ -73,17 +58,18 @@
 //! values (#1190). The policy and consent writes go through the helpers of
 //! `project.rs` / `note.rs`, which apply the same rule.
 
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat};
+use chrono::{DateTime, SecondsFormat, Utc};
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{decision, note, project, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{decision, note, project, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::episodes::distill_models::{
     ConsentCounts, PrivacyMode, SharingConsent, SharingEvent, SharingPolicy,
 };
@@ -93,12 +79,6 @@ use crate::reception::anchor::SignedTombstone;
 const EVENEMENT: &str = "SharingEvent";
 const TOMBE: &str = "Tombstone";
 const BROUILLON: &str = "_brouillon";
-
-/// The methods of `SharingStore` refused on every call, by name.
-pub const REFUSEES: &[&str] = &[
-    // An event carries no project: see the method.
-    "SharingStore::list_sharing_events",
-];
 
 // ============================================================================
 // Encoding and decoding
@@ -141,7 +121,8 @@ fn proprietes_evenement(ev: &SharingEvent) -> Result<Vec<(&'static str, Value)>>
     if ev.id.is_empty() {
         bail!("événement de partage sans id refusé : il ne pourrait pas être adressé");
     }
-    Ok(vec![
+    let projet = ev.project_id.map(|p| Value::from(p.to_string()));
+    let proprietes = projet.map(|p| ("project_id", p)).into_iter().chain([
         ("id", Value::from(ev.id.clone())),
         ("content_hash", Value::from(ev.content_hash.clone())),
         ("artifact_type", Value::from(ev.artifact_type.clone())),
@@ -155,7 +136,8 @@ fn proprietes_evenement(ev: &SharingEvent) -> Result<Vec<(&'static str, Value)>>
         ("consent", Value::from(ev.consent.as_db_str())),
         ("privacy_mode", Value::from(chaine_serde(&ev.privacy_mode)?)),
         ("reason", Value::from(ev.reason.clone().unwrap_or_default())),
-    ])
+    ]);
+    Ok(proprietes.collect())
 }
 
 fn lire_evenement(get: &dyn Fn(&str) -> Option<Value>) -> Result<SharingEvent> {
@@ -168,7 +150,12 @@ fn lire_evenement(get: &dyn Fn(&str) -> Option<Value>) -> Result<SharingEvent> {
         .ok_or_else(|| anyhow!("{quoi} sans `timestamp`"))?;
     let consent: SharingConsent = enumere(get, &quoi, "consent")?;
     let privacy_mode: PrivacyMode = enumere(get, &quoi, "privacy_mode")?;
+    let projet = chaine(get, &quoi, "project_id")?.map(|p| p.parse());
+    let project_id = projet
+        .transpose()
+        .map_err(|e| anyhow!("{quoi} : `project_id` : {e}"))?;
     Ok(SharingEvent {
+        project_id,
         content_hash: texte("content_hash")?,
         artifact_type: texte("artifact_type")?,
         action: texte("action")?,
@@ -233,14 +220,18 @@ struct EntreeTombe {
     tombe: SignedTombstone,
 }
 
+/// The nodes of the events that say one project, newest first.
+type Histoire = BTreeMap<Reverse<(DateTime<Utc>, String)>, NodeId>;
+
 /// The index of the sharing domain (events and tombstones; the policy and the
 /// consent live in the project and note indexes).
 #[derive(Default)]
 pub(super) struct IndexPartage {
     /// Ids of the events this backend holds (decoded at open and after each write:
-    /// what is written is readable). The events themselves are not served — see
-    /// `list_sharing_events`.
+    /// what is written is readable).
     evenements: HashSet<String>,
+    /// By the project that the events say.
+    histoires: HashMap<Option<Uuid>, Histoire>,
     /// Event ids of nodes quarantined at open: not reusable.
     evenements_reserves: HashSet<String>,
     tombes: BTreeMap<String, EntreeTombe>,
@@ -297,6 +288,12 @@ fn lecteur(db: &ObrainDB, noeud: NodeId) -> Result<impl Fn(&str) -> Option<Value
 }
 
 impl IndexPartage {
+    fn inscrire(&mut self, noeud: NodeId, evenement: SharingEvent) {
+        self.evenements.insert(evenement.id.clone());
+        let histoire = self.histoires.entry(evenement.project_id).or_default();
+        histoire.insert(Reverse((evenement.timestamp, evenement.id)), noeud);
+    }
+
     /// Rebuild from the persisted nodes at open.
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
         let mut index = Self::default();
@@ -312,9 +309,7 @@ impl IndexPartage {
                         ev.id
                     ));
                 }
-                Ok(ev) => {
-                    index.evenements.insert(ev.id);
-                }
+                Ok(ev) => index.inscrire(noeud, ev),
                 Err(e) => {
                     if let Some(id) = get("id").and_then(|v| v.as_str().map(str::to_string)) {
                         index.evenements_reserves.insert(id);
@@ -509,26 +504,33 @@ impl SharingStore for ObrainGraphStore {
                 let lu = lecteur(w.db, noeud).and_then(|get| lire_evenement(&get));
                 let evenement = w.apres_ecriture(lu)?;
                 w.rendre_durable()?;
-                w.index_mut()?.partage.evenements.insert(evenement.id);
+                w.index_mut()?.partage.inscrire(noeud, evenement);
                 Ok(())
             },
         )
         .await
     }
 
-    /// Refused by name: an event carries no project, so "the events of this
-    /// project" cannot be answered. Neo4j ignores `project_id` and returns the
-    /// events of EVERY project, and `get_sharing_history` checks no ownership:
-    /// reproducing it would show one project the audit trail of the others.
     async fn list_sharing_events(
         &self,
-        _project_id: Uuid,
-        _limit: i64,
-        _offset: i64,
+        project_id: Uuid,
+        limit: i64,
+        offset: i64,
     ) -> Result<Vec<SharingEvent>> {
-        Err(anyhow::Error::new(NonPorte("SharingStore::list_sharing_events")).context(
-            "un SharingEvent ne porte pas son projet : la liste « du projet » serait celle de              tous les projets (ce que fait Neo4j, sans contrôle de propriétaire). Refusé jusqu'à              ce que l'événement soit rattaché à son projet",
-        ))
+        let (Ok(limite), Ok(debut)) = (usize::try_from(limit), usize::try_from(offset)) else {
+            bail!("page d'événements négative : limit {limit}, offset {offset}");
+        };
+        self.lire(move |db, etat| {
+            let mut page = Vec::new();
+            for projet in [Some(project_id), None] {
+                let histoire = etat.partage.histoires.get(&projet).into_iter().flatten();
+                page.extend(histoire.take(debut.saturating_add(limite)));
+            }
+            page.sort_unstable();
+            let page = page.into_iter().skip(debut).take(limite);
+            page.map(|(_, noeud)| lire_evenement(&lecteur(db, *noeud)?))
+                .collect()
+        })
     }
 
     async fn persist_tombstone(&self, tombstone: &SignedTombstone) -> Result<()> {
@@ -638,6 +640,7 @@ mod tests {
     fn evenement() -> SharingEvent {
         SharingEvent {
             id: "ev-1".into(),
+            project_id: Some(Uuid::from_u128(7)),
             content_hash: "h".into(),
             artifact_type: "note".into(),
             action: "shared".into(),
@@ -668,6 +671,7 @@ mod tests {
             ("timestamp", None),
             ("consent", Some(Value::from("peut-etre"))),
             ("privacy_mode", Some(Value::from("paranoia"))),
+            ("project_id", Some(Value::from("mine"))),
             ("id", None),
         ] {
             let mut p: Vec<(&'static str, Value)> =

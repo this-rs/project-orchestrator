@@ -17,8 +17,7 @@ use project_orchestrator::graph::models::{
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_analytics, Creation, Interruption, NonPorte, ObrainGraphStore,
-    MARQUEUR_PO, SCHEMA_PO,
+    methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use uuid::Uuid;
 
@@ -929,57 +928,13 @@ async fn note_embedding_projection_preserves_the_project_sample_after_reopen() {
     store.close().await.unwrap();
 }
 
-/// Other sub-lots still refuse by name and are excluded from the served methods.
+/// Every method of the trait serves.
 #[tokio::test]
-async fn the_other_sub_lots_refuse_by_name() {
+async fn every_method_serves() {
     let store = ObrainGraphStore::open_temporary().unwrap();
-    let id = Uuid::new_v4();
-    macro_rules! refuse {
-        ($call:expr, $name:literal) => {{
-            let e = $call.await.unwrap_err();
-            assert_eq!(
-                e.downcast_ref::<NonPorte>(),
-                Some(&NonPorte($name)),
-                "{e:#}"
-            );
-            assert!(refusees_analytics().contains(&$name));
-        }};
-    }
-    refuse!(
-        store.get_project_import_edges(id),
-        "AnalyticsStore::get_project_import_edges"
-    );
-    refuse!(
-        store.compute_churn_scores(id),
-        "AnalyticsStore::compute_churn_scores"
-    );
-    refuse!(
-        store.shadow_trace_closures(chrono::Utc::now(), 10),
-        "AnalyticsStore::shadow_trace_closures"
-    );
-    refuse!(
-        store.has_context_cards("p"),
-        "AnalyticsStore::has_context_cards"
-    );
-    refuse!(store.schema_catalog(), "AnalyticsStore::schema_catalog");
-    refuse!(
-        store.causal_walk("Note", "x", 2),
-        "AnalyticsStore::causal_walk"
-    );
-    assert_eq!(refusees_analytics().len(), 65);
-    assert!(refusees_analytics()
-        .iter()
-        .all(|m| m.starts_with("AnalyticsStore::")));
     let servent = methodes_qui_servent();
-    assert!(refusees_analytics().iter().all(|m| !servent.contains(m)));
-    let n = servent
-        .iter()
-        .filter(|m| m.starts_with("AnalyticsStore::"))
-        .count();
-    assert_eq!(
-        n, 82,
-        "the previous 80 methods plus the count and the archive of the dead ends"
-    );
+    let siennes = servent.iter().filter(|m| m.starts_with("AnalyticsStore::"));
+    assert_eq!(siennes.count(), 147);
     // The one that cannot refuse says what it is.
     assert!(store.run_data_migrations().await.is_empty());
     assert!(store.health_check().await.unwrap());

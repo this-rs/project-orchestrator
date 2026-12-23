@@ -93,12 +93,7 @@
 //!
 //! What a milestone links (tasks, plans) and what is read through it is in
 //! `liens.rs`, which its methods call; `delete_workspace_milestone` marks the
-//! milestone too.
-//!
-//! # Refused by name (not ported)
-//!
-//! - `compute_coupling_matrix`: it aggregates over the file, skill, note and
-//!   project domains, and no file is written on obrain.
+//! milestone too. What couples the projects of a workspace is in `bilans.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -111,7 +106,7 @@ use uuid::Uuid;
 
 use super::liens::{self, Lie, Porteur};
 use super::project::{self, IndexProjets};
-use super::{task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::{
     ComponentDependency, ComponentNode, ComponentType, ComponentUpdate, CouplingMatrix,
@@ -782,13 +777,6 @@ fn valider_slug(slug: &str) -> Result<()> {
     Ok(())
 }
 
-/// A refusal of a method whose domain is not ported. The message is the one every
-/// refusal of the backend has (`NonPorte`); `_raison` is the reason, kept at the
-/// call site where it is read.
-fn non_porte<T>(methode: &'static str, _raison: &'static str) -> Result<T> {
-    Err(NonPorte(methode).into())
-}
-
 // ============================================================================
 // The contract
 // ============================================================================
@@ -1150,12 +1138,9 @@ impl WorkspaceStore for ObrainGraphStore {
         })
     }
 
-    async fn compute_coupling_matrix(&self, _workspace_id: Uuid) -> Result<CouplingMatrix> {
-        non_porte(
-            "WorkspaceStore::compute_coupling_matrix",
-            "la matrice de couplage agrège fichiers, skills, notes et projets : ces domaines ne \
-             sont pas portés",
-        )
+    async fn compute_coupling_matrix(&self, workspace_id: Uuid) -> Result<CouplingMatrix> {
+        let projets = self.list_workspace_projects(workspace_id).await?;
+        self.couplages(workspace_id, projets).await
     }
 
     // ----- workspace milestones ---------------------------------------------

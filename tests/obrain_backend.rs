@@ -14,6 +14,9 @@
 //! overridden by the environment FAILS naming the variable (it never passes
 //! without having checked).
 
+#[cfg(feature = "obrain-backend")]
+mod common;
+
 use project_orchestrator::storage::migrate::{Migrator, PerTypeCounts, ReadOnlyGate, DONE_MARKER};
 use project_orchestrator::storage::StorageBackend;
 use project_orchestrator::Config;
@@ -98,15 +101,14 @@ mod with_the_feature {
     use chrono::Utc;
     use obrain_common::types::Value;
     use project_orchestrator::neo4j::models::{
-        CommitNode, FileChangedInfo, FileNode, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
+        CommitNode, FileNode, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
     };
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
-        defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees,
-        refusees_code, refusees_ecrites, refusees_featuregraph, refusees_persona, refusees_planrun,
-        refusees_protocolrun, refusees_sharing, refusees_skill, Creation, Durabilite, Interruption,
-        NonPorte, ObrainGraphStore, RapportOuverture, FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO,
-        PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN, SCHEMA_PO,
+        defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees, Creation,
+        Durabilite, Interruption, NonPorte, ObrainGraphStore, RapportOuverture,
+        FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO, PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN,
+        SCHEMA_PO,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -301,12 +303,6 @@ mod with_the_feature {
             fields(&backend.graph.get_project(p.id).await.unwrap().unwrap()),
             fields(&p)
         );
-        // …and the rest of the storage refuses by name, graph and
-        // trajectories alike.
-        assert_eq!(
-            not_ported(backend.graph.compute_coupling_matrix(Uuid::new_v4()).await),
-            NonPorte("WorkspaceStore::compute_coupling_matrix")
-        );
         // …the search store is the obrain one: ported, it answers (an empty index
         // says so with a count, not with a refusal).
         assert!(backend.search.health_check().await.unwrap());
@@ -319,13 +315,8 @@ mod with_the_feature {
                 .total_documents,
             0
         );
-        let trajectories = backend.trajectories.count().await.unwrap_err();
-        assert!(
-            trajectories
-                .to_string()
-                .contains("non porté sur le backend obrain : TrajectoryStore::count"),
-            "{trajectories}"
-        );
+        // …and so are the trajectories.
+        assert_eq!(backend.trajectories.count().await.unwrap(), 0);
         // Nothing is claimed that no lot has proven.
         assert_eq!(backend.capabilities, StoreCapabilities::default());
     }
@@ -2322,46 +2313,6 @@ mod with_the_feature {
         );
     }
 
-    // ------------------------------------------------------------------
-    // The rest of the contract refuses by name
-    // ------------------------------------------------------------------
-
-    /// One method per kind of signature and per corner of the contract: first
-    /// and last trait of `GraphStore`, a method the contract defaults to a
-    /// silent `Ok`, and the search store.
-    #[tokio::test]
-    async fn what_is_not_ported_refuses_by_name_and_never_answers_empty() {
-        let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
-
-        assert_eq!(
-            not_ported(store.compute_coupling_matrix(id).await),
-            NonPorte("WorkspaceStore::compute_coupling_matrix")
-        );
-        assert_eq!(
-            not_ported(store.analyze_task_impact(id).await),
-            NonPorte("PlanStore::analyze_task_impact")
-        );
-        assert_eq!(
-            not_ported(store.count_co_change_pairs(id, 1).await),
-            NonPorte("CodeStore::count_co_change_pairs")
-        );
-        assert_eq!(
-            not_ported(store.propagate_structural_links(id).await),
-            NonPorte("NoteStore::propagate_structural_links")
-        );
-        // The message is the stated one.
-        let msg = store
-            .compute_coupling_matrix(Uuid::new_v4())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            msg,
-            "non porté sur le backend obrain : WorkspaceStore::compute_coupling_matrix"
-        );
-    }
-
     /// A protocol is started, a run walks it from state to state, a runtime state is
     /// generated: all of it — the protocol, its states and transition, the run at its
     /// current state with its history and version, the runtime state — survives a
@@ -2533,99 +2484,12 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// The two protocol traits refuse nothing.
-    #[test]
-    fn the_protocol_stores_refuse_nothing() {
-        assert!(refusees_protocolrun().is_empty());
-        assert!(!methodes_refusees()
-            .iter()
-            .any(|m| m.starts_with("ProtocolStore::") || m.starts_with("ProtocolRunStore::")));
-    }
-
-    /// The commit methods that are not ported refuse by name, with their reason.
-    #[tokio::test]
-    async fn commit_refusals_are_named() {
-        let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
-        assert_eq!(
-            not_ported(store.find_dependent_files("a.rs", 3, None).await),
-            NonPorte("CommitStore::find_dependent_files")
-        );
-        assert_eq!(
-            not_ported(store.find_impacted_files("a.rs", 3, None).await),
-            NonPorte("CommitStore::find_impacted_files")
-        );
-        assert_eq!(
-            not_ported(store.find_callers("a.rs::f", None).await),
-            NonPorte("CommitStore::find_callers")
-        );
-        assert_eq!(
-            not_ported(store.link_task_to_files(id, &[]).await),
-            NonPorte("CommitStore::link_task_to_files")
-        );
-        assert_eq!(
-            not_ported(store.ping_freshness_for_files(&[]).await),
-            NonPorte("CommitStore::ping_freshness_for_files")
-        );
-        // The TOUCHES / CO_CHANGED machinery: no production code writes `File`
-        // on obrain, so served it would answer Ok while dropping every file.
-        let p = Uuid::new_v4();
-        assert_eq!(
-            not_ported(
-                store
-                    .create_commit_touches("h", &[touche("a.rs", Some(1), Some(1))])
-                    .await
-            ),
-            NonPorte("CommitStore::create_commit_touches")
-        );
-        assert_eq!(
-            not_ported(store.get_commit_files("h").await),
-            NonPorte("CommitStore::get_commit_files")
-        );
-        assert_eq!(
-            not_ported(store.get_file_history("a.rs", None).await),
-            NonPorte("CommitStore::get_file_history")
-        );
-        assert_eq!(
-            not_ported(store.compute_co_changed(p, None, 1, 100).await),
-            NonPorte("CommitStore::compute_co_changed")
-        );
-        assert_eq!(
-            not_ported(store.get_co_change_graph(p, 1, 100).await),
-            NonPorte("CommitStore::get_co_change_graph")
-        );
-        assert_eq!(
-            not_ported(store.get_file_co_changers("a.rs", 1, 100).await),
-            NonPorte("CommitStore::get_file_co_changers")
-        );
-        assert_eq!(
-            not_ported(store.compute_co_changed_transitive(p, 2, 0.1).await),
-            NonPorte("CommitStore::compute_co_changed_transitive")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .get_file_transitive_co_changers("a.rs", 0.1, 100)
-                    .await
-            ),
-            NonPorte("CommitStore::get_file_transitive_co_changers")
-        );
-    }
-
     fn commit(hash: &str, secs: i64) -> CommitNode {
         CommitNode {
             hash: hash.to_string(),
             message: format!("message {hash}"),
             author: "e2e".to_string(),
             timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap(),
-        }
-    }
-
-    fn touche(path: &str, additions: Option<i64>, deletions: Option<i64>) -> FileChangedInfo {
-        FileChangedInfo {
-            path: path.to_string(),
-            additions,
-            deletions,
         }
     }
 
@@ -3187,8 +3051,8 @@ mod with_the_feature {
             .is_err());
     }
 
-    /// What the note domain refuses, refuses by name and before any write: a link to a
-    /// code entity, and what its notes are.
+    /// What the note domain refuses, refuses by name and before any write: a link to an entity whose
+    /// domain is not ported, and what its notes are.
     #[tokio::test]
     async fn note_refusals_are_named_and_write_nothing() {
         use project_orchestrator::neo4j::traits::NoteStore;
@@ -3198,17 +3062,13 @@ mod with_the_feature {
         store.create_project(&p).await.unwrap();
 
         assert_eq!(
-            not_ported(
-                store
-                    .get_notes_for_entity(&EntityType::File, "src/lib.rs")
-                    .await
-            ),
+            not_ported(store.get_notes_for_entity(&EntityType::Module, "m").await),
             NonPorte("NoteStore::get_notes_for_entity")
         );
         assert_eq!(
             not_ported(
                 store
-                    .get_propagated_notes(&EntityType::File, "a.rs", 2, 0.0, None, None, false)
+                    .get_propagated_notes(&EntityType::Module, "m", 2, 0.0, None, None, false)
                     .await
             ),
             NonPorte("NoteStore::get_propagated_notes")
@@ -3223,7 +3083,7 @@ mod with_the_feature {
         assert_eq!(
             not_ported(
                 store
-                    .link_note_to_entity(n.id, &EntityType::File, "src/lib.rs", None, None)
+                    .link_note_to_entity(n.id, &EntityType::Module, "m", None, None)
                     .await
             ),
             NonPorte("NoteStore::link_note_to_entity")
@@ -3912,71 +3772,6 @@ mod with_the_feature {
             .is_empty());
     }
 
-    /// Les méthodes non portées de `DecisionStore` refusent par leur nom.
-    #[tokio::test]
-    async fn decision_refusals_are_named_and_write_nothing() {
-        use project_orchestrator::neo4j::models::{DecisionNode, DecisionStatus};
-        use project_orchestrator::neo4j::traits::DecisionStore;
-        let store = temporary(Durabilite::Wal).await;
-        // A project and a decision already there: the count below is not trivially 0.
-        let p = a_project("decision-refus");
-        store.create_project(&p).await.unwrap();
-        store
-            .create_decision_global(&a_decision("déjà là"), Some(p.id))
-            .await
-            .unwrap();
-        let avant = store.noeuds_pour_mesure();
-        let d = DecisionNode {
-            id: Uuid::new_v4(),
-            description: "x".to_string(),
-            rationale: "y".to_string(),
-            alternatives: vec![],
-            chosen_option: None,
-            decided_by: "alice".to_string(),
-            decided_at: Utc::now(),
-            status: DecisionStatus::Proposed,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        };
-        assert_eq!(
-            not_ported(store.get_decisions_for_entity("File", "src/x.rs", 5).await),
-            NonPorte("DecisionStore::get_decisions_for_entity")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .get_decisions_affecting("File", "src/x.rs", None)
-                    .await
-            ),
-            NonPorte("DecisionStore::get_decisions_affecting")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .add_decision_affects(d.id, "File", "src/x.rs", None)
-                    .await
-            ),
-            NonPorte("DecisionStore::add_decision_affects")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .remove_decision_affects(d.id, "File", "src/x.rs")
-                    .await
-            ),
-            NonPorte("DecisionStore::remove_decision_affects")
-        );
-        assert_eq!(
-            not_ported(store.list_decision_affects(d.id).await),
-            NonPorte("DecisionStore::list_decision_affects")
-        );
-        // Les refus n'ont rien écrit : ni la décision, ni aucun autre nœud.
-        assert!(store.get_decision(d.id).await.unwrap().is_none());
-        assert_eq!(store.noeuds_pour_mesure(), avant);
-    }
-
     /// A decision creation interrupted at each of its points reopens to no decision
     /// (the draft is deleted at open), except past the commit point; the creation can
     /// then be made again.
@@ -4586,13 +4381,6 @@ mod with_the_feature {
     // CodeStore: the files, their membership, the project switches
     // ------------------------------------------------------------------
 
-    /// The file domain opened on `store` (test builds only): its writes and reads are
-    /// refused in production until the symbol writes are ported (see `code.rs`).
-    fn ouvert(store: ObrainGraphStore) -> ObrainGraphStore {
-        store.ouvrir_les_fichiers_pour_essai();
-        store
-    }
-
     fn a_file(path: &str, language: &str, project: Option<Uuid>) -> FileNode {
         FileNode {
             path: path.to_string(),
@@ -4609,14 +4397,13 @@ mod with_the_feature {
     /// by the CONTAINS edge BEFORE its limit, and membership is that edge, never the
     /// `project_id` property — the two conformance checks
     /// `check_project_scoped_suffix_lookup_filters_before_limit` and
-    /// `check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path`, here
-    /// because the file domain is closed outside test builds. Checked again after a
-    /// close and a reopen: the answer comes from the edges on disk.
+    /// `check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path`, checked again here after
+    /// a close and a reopen: the answer comes from the edges on disk.
     #[tokio::test]
     async fn project_file_membership_is_the_contains_edge_and_filters_before_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let suffix = "/tag/src/lib.rs";
         let wanted = a_project("suffix wanted");
         store.create_project(&wanted).await.unwrap();
@@ -4693,7 +4480,7 @@ mod with_the_feature {
         let store = check(store).await;
         store.close().await.unwrap();
         drop(store);
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         check(store).await;
     }
 
@@ -4705,7 +4492,7 @@ mod with_the_feature {
     async fn files_and_project_switches_survive_a_close_and_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let (p1, p2) = (a_project("code one"), a_project("code two"));
         store.create_project(&p1).await.unwrap();
         store.create_project(&p2).await.unwrap();
@@ -4806,7 +4593,7 @@ mod with_the_feature {
         store.close().await.unwrap();
         drop(store);
 
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         assert_eq!(
             *store.rapport_d_ouverture(),
             RapportOuverture::default(),
@@ -4889,7 +4676,7 @@ mod with_the_feature {
 
     /// A base written by something else: files linked by an edge, a file that does not
     /// decode, a draft, a file that holds a symbol. Open indexes what it can read, says
-    /// what it could not, and refuses to delete a file that would orphan a symbol.
+    /// what it could not, and deletes a file with its symbol.
     #[tokio::test]
     async fn a_foreign_base_is_indexed_quarantined_and_never_orphans_a_symbol() {
         let dir = tempfile::tempdir().unwrap();
@@ -4925,8 +4712,14 @@ mod with_the_feature {
                 db.create_edge(projet, good, "CONTAINS");
                 db.create_edge(projet, with_symbol, "CONTAINS");
                 db.create_edge(projet, bad, "CONTAINS");
-                let function =
-                    db.create_node_with_props(&["Function"], vec![("name", Value::from("f"))]);
+                let function = db.create_node_with_props(
+                    &["Function"],
+                    vec![
+                        ("id", Value::from("src/sym.rs:f:1")),
+                        ("name", Value::from("f")),
+                        ("file_path", Value::from("src/sym.rs")),
+                    ],
+                );
                 db.create_edge(with_symbol, function, "CONTAINS");
                 // A draft: a creation killed before its marker went.
                 let draft = file("src/draft.rs", "2026-03-04T05:06:07+00:00");
@@ -4934,7 +4727,7 @@ mod with_the_feature {
             })
             .await;
         }
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let rapport = store.rapport_d_ouverture();
         assert_eq!(rapport.brouillons_supprimes, 1, "{rapport:?}");
         assert_eq!(rapport.en_quarantaine.len(), 1, "{rapport:?}");
@@ -4949,119 +4742,46 @@ mod with_the_feature {
         );
         assert!(store.get_file("src/draft.rs").await.unwrap().is_none());
 
-        // Nothing is deleted when one of the files holds a symbol.
-        let refused = not_ported(store.delete_file("src/sym.rs").await);
-        assert_eq!(refused, NonPorte("CodeStore::delete_file (symboles)"));
-        // The quarantined src/bad.rs is contained and stale: refused by that name first.
+        // The quarantined src/bad.rs is contained and stale: nothing is deleted, not even the others.
         let refused = not_ported(store.delete_stale_files(pid, &[]).await);
         assert_eq!(
             refused,
             NonPorte("CodeStore::delete_stale_files (quarantaine)")
         );
-        let refused = not_ported(
-            store
-                .delete_stale_files(pid, &["src/bad.rs".to_string()])
-                .await,
-        );
-        assert_eq!(refused, NonPorte("CodeStore::delete_file (symboles)"));
         assert_eq!(store.count_project_files(pid).await.unwrap(), 2);
-        // A file with no symbol is deleted.
-        store.delete_file("src/good.rs").await.unwrap();
+        let names = store.get_file_symbol_names("src/sym.rs").await.unwrap();
+        assert_eq!(names.functions, ["f"]);
+        // A file goes with its symbol: nothing of it is left in the engine.
+        let nodes = store.noeuds_pour_mesure();
+        store.delete_file("src/sym.rs").await.unwrap();
+        assert_eq!(
+            store.noeuds_pour_mesure(),
+            nodes - 2,
+            "the file and its function"
+        );
         assert_eq!(
             store.get_project_file_paths(pid).await.unwrap(),
-            ["src/sym.rs"]
+            ["src/good.rs"]
         );
-        store.close().await.unwrap();
-    }
-
-    /// Findings 1 of both reviews: the sync writes the File WITH ITS HASH, then its
-    /// symbols. With the symbols refused, a served file write would store the hash and
-    /// the next sync would skip the file as unchanged, forever; and with no write, a
-    /// served read would answer empty on a base nothing can fill. So the whole file
-    /// domain refuses by name — two writes, eight reads — and nothing is written.
-    #[tokio::test]
-    async fn the_file_domain_refuses_whole_while_the_symbol_writes_do() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let p = a_project("sync");
-        store.create_project(&p).await.unwrap();
-        let noeuds = store.noeuds_pour_mesure();
-        let f = a_file("src/main.rs", "rust", Some(p.id));
-        assert_eq!(
-            not_ported(store.upsert_file(&f).await),
-            NonPorte("CodeStore::upsert_file")
-        );
-        assert_eq!(
-            not_ported(store.batch_upsert_files(std::slice::from_ref(&f)).await),
-            NonPorte("CodeStore::batch_upsert_files")
-        );
-        assert_eq!(
-            not_ported(store.batch_upsert_files(&[]).await),
-            NonPorte("CodeStore::batch_upsert_files"),
-            "even an empty batch: the refusal does not depend on the input"
-        );
-        // The symbol write the sync makes next refuses too: the pair is consistent.
-        assert_eq!(
-            not_ported(store.batch_upsert_functions(&[]).await),
-            NonPorte("CodeStore::batch_upsert_functions")
-        );
-        // The reads: never an empty answer that looks like "no files".
-        assert_eq!(
-            not_ported(store.get_file("src/main.rs").await),
-            NonPorte("CodeStore::get_file")
-        );
-        assert_eq!(
-            not_ported(store.get_file_language("src/main.rs").await),
-            NonPorte("CodeStore::get_file_language")
-        );
-        assert_eq!(
-            not_ported(store.find_files_by_path_suffix(".rs", 10).await),
-            NonPorte("CodeStore::find_files_by_path_suffix")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .find_project_files_by_path_suffix(p.id, ".rs", 10)
-                    .await
-            ),
-            NonPorte("CodeStore::find_project_files_by_path_suffix")
-        );
-        assert_eq!(
-            not_ported(store.project_contains_file(p.id, "src/main.rs").await),
-            NonPorte("CodeStore::project_contains_file"),
-            "never a `false` that looks like \"not in the project\""
-        );
-        assert_eq!(
-            not_ported(store.list_project_files(p.id).await),
-            NonPorte("CodeStore::list_project_files")
-        );
-        assert_eq!(
-            not_ported(store.count_project_files(p.id).await),
-            NonPorte("CodeStore::count_project_files")
-        );
-        assert_eq!(
-            not_ported(store.get_project_file_paths(p.id).await),
-            NonPorte("CodeStore::get_project_file_paths")
-        );
-        assert_eq!(
-            not_ported(store.get_language_stats().await),
-            NonPorte("CodeStore::get_language_stats")
-        );
-        assert_eq!(
-            not_ported(store.get_language_stats_for_project(p.id).await),
-            NonPorte("CodeStore::get_language_stats_for_project")
-        );
-        assert_eq!(store.noeuds_pour_mesure(), noeuds, "nothing written");
-        // What still serves is honest on a base with no files.
+        // Writing the file that did not decode repairs it: the same node, under the same project.
+        let nodes = store.noeuds_pour_mesure();
         store
-            .link_file_to_project("src/main.rs", p.id)
+            .upsert_file(&a_file("src/bad.rs", "rust", Some(pid)))
             .await
             .unwrap();
-        store.delete_file("src/main.rs").await.unwrap();
+        assert_eq!(store.noeuds_pour_mesure(), nodes, "repaired, not doubled");
+        assert_eq!(store.aretes_sortantes_du_projet_pour_essai(pid), Some(2));
         assert_eq!(
-            store.delete_stale_files(p.id, &[]).await.unwrap(),
-            (0, 0, vec![])
+            store.get_project_file_paths(pid).await.unwrap(),
+            ["src/bad.rs", "src/good.rs"]
         );
-        assert_eq!(store.noeuds_pour_mesure(), noeuds, "nothing written");
+        let (files, _, _) = store.delete_stale_files(pid, &[]).await.unwrap();
+        assert_eq!(files, 2);
+        store.close().await.unwrap();
+        drop(store);
+        let store = open(&base).await;
+        assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+        assert!(store.get_project_file_paths(pid).await.unwrap().is_empty());
         store.close().await.unwrap();
     }
 
@@ -5071,7 +4791,7 @@ mod with_the_feature {
     async fn a_link_crashed_before_its_edge_leaves_no_edge() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let (p1, p2) = (a_project("link one"), a_project("link two"));
         store.create_project(&p1).await.unwrap();
         store.create_project(&p2).await.unwrap();
@@ -5087,7 +4807,7 @@ mod with_the_feature {
         );
         store.close().await.unwrap();
         drop(store);
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         assert_eq!(store.aretes_sortantes_du_projet_pour_essai(p2.id), Some(0));
         assert!(store.list_project_files(p2.id).await.unwrap().is_empty());
         store.link_file_to_project("src/a.rs", p2.id).await.unwrap();
@@ -5095,54 +4815,80 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// Finding 2 of the review: obrain's `delete_node` detaches the edges BEFORE it
-    /// deletes the node, and `delete_stale_files` deletes several. A `false` is
-    /// therefore not "nothing written": the store goes indeterminate and refuses
-    /// everything, instead of answering an `Err` while the index still lists files
-    /// the base no longer holds.
+    /// A file that the index holds and the engine does not have (they disagree) is not deleted, nor is
+    /// any other of the same call. A deletion that stops once it has started leaves the store
+    /// indeterminate: it refuses everything, instead of serving a file the base no longer holds whole.
     #[tokio::test]
-    async fn a_deletion_the_engine_refuses_leaves_the_store_indeterminate() {
-        // delete_stale_files: the first file goes, the engine refuses the second.
-        let store = ouvert(ObrainGraphStore::open_temporary().unwrap());
+    async fn a_deletion_starts_only_if_it_can_end_and_a_cut_one_stops_the_store() {
+        let store = ObrainGraphStore::open_temporary().unwrap();
         let p = a_project("stale");
         store.create_project(&p).await.unwrap();
-        store
-            .batch_upsert_files(&[
-                a_file("src/a.rs", "rust", Some(p.id)),
-                a_file("src/b.rs", "rust", Some(p.id)),
-            ])
-            .await
-            .unwrap();
+        let files = ["src/a.rs", "src/b.rs"].map(|path| a_file(path, "rust", Some(p.id)));
+        store.batch_upsert_files(&files).await.unwrap();
         assert!(store.retirer_du_moteur_pour_essai("src/b.rs"));
-        let err = store.delete_stale_files(p.id, &[]).await.unwrap_err();
-        assert!(format!("{err:#}").contains("INDÉTERMINÉE"), "{err:#}");
-        // src/a.rs is gone from the base: the index must not keep serving it.
-        let lu = store.get_file("src/a.rs").await;
-        assert!(
-            lu.is_err(),
-            "the store still serves after a partial delete: {lu:?}"
-        );
-        assert!(store.count_project_files(p.id).await.is_err());
+        for err in [
+            store.delete_stale_files(p.id, &[]).await.unwrap_err(),
+            store.delete_file("src/b.rs").await.unwrap_err(),
+        ] {
+            assert!(
+                format!("{err:#}").contains("rien n'a été supprimé"),
+                "{err:#}"
+            );
+        }
+        assert!(store.get_file("src/a.rs").await.unwrap().is_some());
+        assert_eq!(store.count_project_files(p.id).await.unwrap(), 2);
 
-        // delete_file: one node, but its edges went before the refusal.
-        let store = ouvert(ObrainGraphStore::open_temporary().unwrap());
-        let p = a_project("one");
-        store.create_project(&p).await.unwrap();
-        store
-            .batch_upsert_files(&[a_file("src/a.rs", "rust", Some(p.id))])
-            .await
-            .unwrap();
-        assert!(store.retirer_du_moteur_pour_essai("src/a.rs"));
+        // The mark is on the file, its edges are not gone yet.
+        store.interrompre_au_prochain(Interruption::AvantEtape(2));
         let err = store.delete_file("src/a.rs").await.unwrap_err();
-        assert!(format!("{err:#}").contains("INDÉTERMINÉE"), "{err:#}");
-        let lu = store.list_project_files(p.id).await;
-        assert!(lu.is_err(), "the store still serves: {lu:?}");
+        assert!(
+            format!("{err:#}").contains("interruption injectée"),
+            "{err:#}"
+        );
+        let read = store.get_file("src/a.rs").await;
+        assert!(read.is_err(), "the store still serves: {read:?}");
+        assert!(store.count_project_files(p.id).await.is_err());
     }
 
-    /// Finding 3 of the review: a quarantined node's path stays known to the index.
-    /// A write on it would create a second File; deleting the indexed node of a
-    /// duplicated path would bring the duplicate back at the next open. Every write and
-    /// deletion on such a path refuses by name, writing nothing.
+    /// A node that does not decode, at the path of a file that does: a write would not know which one it
+    /// repairs. It refuses, whichever of the two was written first.
+    #[tokio::test]
+    async fn a_file_that_an_unreadable_node_doubles_is_not_written() {
+        for dates in [
+            ["yesterday", "2026-03-04T05:06:07+00:00"],
+            ["2026-03-04T05:06:07+00:00", "yesterday"],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            write_foreign(&base, move |db| {
+                for parsed in dates {
+                    db.create_node_with_props(
+                        &["File"],
+                        vec![
+                            ("path", Value::from("src/two.rs")),
+                            ("language", Value::from("rust")),
+                            ("hash", Value::from("h")),
+                            ("last_parsed", Value::from(parsed)),
+                        ],
+                    );
+                }
+            })
+            .await;
+            let store = open(&base).await;
+            assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
+            assert!(store.get_file("src/two.rs").await.unwrap().is_some());
+            assert_eq!(
+                not_ported(store.upsert_file(&a_file("src/two.rs", "rust", None)).await),
+                NonPorte("CodeStore::upsert_file (quarantaine)")
+            );
+        }
+    }
+
+    /// Finding 3 of the review: a quarantined node's path stays known to the index. Deleting the
+    /// indexed node of a duplicated path would bring the duplicate back at the next open, and a write
+    /// would have to choose one. Every write on such a path, and every deletion on a quarantined one,
+    /// refuses by name, writing nothing. (A write on the path of ONE node that does not decode repairs
+    /// it: `a_foreign_base_is_indexed_quarantined_and_never_orphans_a_symbol`.)
     #[tokio::test]
     async fn a_quarantined_path_refuses_every_write_and_deletion_and_nothing_comes_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -5178,6 +4924,11 @@ mod with_the_feature {
                 let dup2 = file("src/dup.rs", "dup-2", "2026-03-04T05:06:07+00:00");
                 // A file that does not decode, contained by the project.
                 let bad = file("src/bad.rs", "h", "yesterday");
+                // Two that do not at one path: neither is the one to repair.
+                for parsed in ["yesterday", "tomorrow"] {
+                    let worse = file("src/worse.rs", "h", parsed);
+                    db.create_edge(projet, worse, "CONTAINS");
+                }
                 db.create_edge(projet, ok, "CONTAINS");
                 db.create_edge(projet, dup1, "CONTAINS");
                 db.create_edge(projet, dup2, "CONTAINS");
@@ -5185,17 +4936,17 @@ mod with_the_feature {
             })
             .await;
         }
-        let store = ouvert(open(&base).await);
-        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 2);
+        let store = open(&base).await;
+        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 4);
         let indexed = store.get_file("src/dup.rs").await.unwrap().unwrap().hash;
         let noeuds = store.noeuds_pour_mesure();
         let degre = store.aretes_sortantes_du_projet_pour_essai(pid);
 
-        // A write on a quarantined path: no second File.
+        // A write on a path that several nodes have: no third File, no choice between them.
         assert_eq!(
             not_ported(
                 store
-                    .batch_upsert_files(&[a_file("src/bad.rs", "rust", Some(pid))])
+                    .batch_upsert_files(&[a_file("src/worse.rs", "rust", Some(pid))])
                     .await
             ),
             NonPorte("CodeStore::batch_upsert_files (quarantaine)")
@@ -5225,11 +4976,29 @@ mod with_the_feature {
             not_ported(store.link_file_to_project("src/bad.rs", pid).await),
             NonPorte("CodeStore::link_file_to_project (quarantaine)")
         );
+        // An import would go to one of the two.
+        for (from, to) in [("src/ok.rs", "src/dup.rs"), ("src/dup.rs", "src/ok.rs")] {
+            assert_eq!(
+                not_ported(store.create_import_relationship(from, to, "x").await),
+                NonPorte("CodeStore::create_import_relationship (quarantaine)")
+            );
+        }
+        // So would a function.
+        let function = crate::common::code_graph::a_function("src/dup.rs", "f", (1, 2));
+        let refused = store.upsert_function(&function).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("en quarantaine"));
         // Stale: src/bad.rs is contained and not valid; src/dup.rs is stale too.
         assert_eq!(
             not_ported(
                 store
-                    .delete_stale_files(pid, &["src/ok.rs".into(), "src/dup.rs".into()])
+                    .delete_stale_files(
+                        pid,
+                        &[
+                            "src/ok.rs".into(),
+                            "src/dup.rs".into(),
+                            "src/worse.rs".into()
+                        ]
+                    )
                     .await
             ),
             NonPorte("CodeStore::delete_stale_files (quarantaine)")
@@ -5237,7 +5006,14 @@ mod with_the_feature {
         assert_eq!(
             not_ported(
                 store
-                    .delete_stale_files(pid, &["src/ok.rs".into(), "src/bad.rs".into()])
+                    .delete_stale_files(
+                        pid,
+                        &[
+                            "src/ok.rs".into(),
+                            "src/bad.rs".into(),
+                            "src/worse.rs".into()
+                        ]
+                    )
                     .await
             ),
             NonPorte("CodeStore::delete_stale_files (quarantaine)")
@@ -5247,7 +5023,7 @@ mod with_the_feature {
             store
                 .delete_stale_files(
                     pid,
-                    &["src/ok.rs".into(), "src/bad.rs".into(), "src/dup.rs".into()]
+                    &["src/ok.rs", "src/bad.rs", "src/dup.rs", "src/worse.rs"].map(String::from)
                 )
                 .await
                 .unwrap(),
@@ -5258,8 +5034,8 @@ mod with_the_feature {
         assert_eq!(store.aretes_sortantes_du_projet_pour_essai(pid), degre);
         store.close().await.unwrap();
         drop(store);
-        let store = ouvert(open(&base).await);
-        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 2);
+        let store = open(&base).await;
+        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 4);
         assert_eq!(store.noeuds_pour_mesure(), noeuds);
         assert_eq!(
             store.get_file("src/dup.rs").await.unwrap().unwrap().hash,
@@ -5283,7 +5059,7 @@ mod with_the_feature {
         let mut atteints = 0;
         for k in 1..=20 {
             let base = dir.path().join(format!("base-{k}"));
-            let store = ouvert(open(&base).await);
+            let store = open(&base).await;
             let p = a_project("crash");
             store.create_project(&p).await.unwrap();
             let f = a_file("src/lib.rs", "rust", Some(p.id));
@@ -5302,7 +5078,7 @@ mod with_the_feature {
             store.close().await.unwrap();
             drop(store);
 
-            let store = ouvert(open(&base).await);
+            let store = open(&base).await;
             let rapport = store.rapport_d_ouverture().clone();
             assert!(rapport.en_quarantaine.is_empty(), "k={k}: {rapport:?}");
             assert_eq!(
@@ -5363,7 +5139,6 @@ mod with_the_feature {
                 .unwrap()
                 .unwrap()
             };
-            store.ouvrir_les_fichiers_pour_essai();
             let mut log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -5430,7 +5205,7 @@ mod with_the_feature {
             child.kill().unwrap();
             child.wait().unwrap();
 
-            let store = ouvert(open(&base).await);
+            let store = open(&base).await;
             let rapport = store.rapport_d_ouverture().clone();
             assert!(
                 rapport.en_quarantaine.is_empty(),
@@ -5484,45 +5259,6 @@ mod with_the_feature {
             store.close().await.unwrap();
         }
         assert!(vus >= 6, "files checked: {vus}");
-    }
-
-    /// What the code domain does not port refuses by name, with a reason, and never
-    /// answers an empty list.
-    #[tokio::test]
-    async fn the_unported_code_methods_refuse_by_name() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let p = Uuid::new_v4();
-        assert_eq!(
-            not_ported(store.count_co_change_pairs(p, 1).await),
-            NonPorte("CodeStore::count_co_change_pairs")
-        );
-        assert_eq!(
-            not_ported(store.count_orphan_files(p).await),
-            NonPorte("CodeStore::count_orphan_files")
-        );
-        assert_eq!(
-            not_ported(store.get_class_hierarchy("T", 2).await),
-            NonPorte("CodeStore::get_class_hierarchy")
-        );
-        assert_eq!(
-            not_ported(store.list_processes(p).await),
-            NonPorte("CodeStore::list_processes")
-        );
-        assert_eq!(
-            not_ported(store.get_function_caller_count("f", None).await),
-            NonPorte("CodeStore::get_function_caller_count")
-        );
-        assert_eq!(
-            not_ported(store.cleanup_builtin_calls().await),
-            NonPorte("CodeStore::cleanup_builtin_calls")
-        );
-        let err = store.count_co_change_pairs(p, 1).await.unwrap_err();
-        assert!(format!("{err:#}").contains("CommitStore::compute_co_changed"));
-        assert_eq!(refusees_code().len(), 79);
-        assert!(refusees_code().iter().all(|m| m.starts_with("CodeStore::")));
-        assert!(refusees_code()
-            .iter()
-            .all(|m| methodes_portees().contains(m)));
     }
 
     /// The generator skips nothing: every `async fn` of the two contracts is
@@ -5600,34 +5336,13 @@ mod with_the_feature {
                 fichier.display()
             );
         }
-        // The written refusals are written, and are not counted as serving. Every list that
-        // `src/obrain/` declares is in the account: four refusals of `task.rs` once were not.
-        let ecrits: Vec<&str> = refusees_ecrites().collect();
-        for m in &ecrits {
+        // The written refusals are written.
+        for m in REFUS_ECRITS_A_LA_MAIN {
             assert!(written.contains(m), "{m} is refused, and not written");
-            assert!(
-                !servent.contains(m),
-                "{m} is refused, and counted as serving"
-            );
         }
-        for module in std::fs::read_dir(root.join("src/obrain")).unwrap() {
-            let source = std::fs::read_to_string(module.unwrap().path()).unwrap_or_default();
-            for liste in [
-                "const REFUSEES: &[&str] = &[",
-                "const REFUS: &[(&str, &str)] = &[",
-            ] {
-                let Some((_, liste)) = source.split_once(liste) else {
-                    continue;
-                };
-                let liste = liste.split("];").next().unwrap();
-                for nom in liste.split('"').filter(|t| t.contains("Store::")) {
-                    assert!(
-                        ecrits.contains(&nom),
-                        "{nom} is refused, and not in the account"
-                    );
-                }
-            }
-        }
+        // The two contracts are served whole. A method that comes down from `main` is named here until it
+        // is ported.
+        assert!(refused.is_empty() && REFUS_ECRITS_A_LA_MAIN.is_empty());
         // What keeps a default is known and justified where it is declared.
         // `run_data_migrations` was the one: `analytics.rs` now writes it (an empty list,
         // the contract's own "no migration"), so nothing inherits a default any more.
@@ -6352,20 +6067,6 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// Every method of `PlanRunStore` listed as refused refuses BY NAME.
-    #[tokio::test]
-    async fn plan_run_refusals_are_named() {
-        let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
-        let names: Vec<NonPorte> = vec![
-            not_ported(store.get_all_pagerank_values(id).await),
-            not_ported(store.get_community_risk_vectors(id).await),
-            not_ported(store.get_all_risk_score_values(id).await),
-        ];
-        let expected: Vec<NonPorte> = refusees_planrun().iter().map(|m| NonPorte(m)).collect();
-        assert_eq!(names, expected);
-    }
-
     /// The guards under contention: eight concurrent reservations of one signal,
     /// one wins; eight concurrent observations of one alert condition, one node
     /// counting eight.
@@ -6866,73 +6567,50 @@ mod with_the_feature {
         assert!(store.get_feature_graph(fg.id).await.unwrap().is_none());
     }
 
-    /// A persona creation, and a feature-graph creation, interrupted at every step
-    /// reopen to a consistent base: the draft is deleted with its edges, or the node
-    /// is whole when the commit point was passed.
+    /// A persona creation, and a feature-graph creation, cut before each of their engine writes: once
+    /// reopened nothing is left of it, and its id is free again.
     #[tokio::test]
     async fn an_interrupted_persona_or_feature_graph_creation_reopens_consistently() {
         let dir = tempfile::tempdir().unwrap();
-        let mut points = vec![Interruption::ApresLeNoeud, Interruption::ApresLeMarqueur];
-        points.extend((1..=25).map(Interruption::ApresLaPropriete));
-        points.extend([
-            Interruption::AvantLeRetraitDuMarqueur,
-            Interruption::ApresLeRetraitDuMarqueur,
-        ]);
-        let mut touches = 0;
-        for (k, point) in points.iter().copied().enumerate() {
-            for graphe in [false, true] {
-                let base = dir.path().join(format!("p-{k}-{graphe}"));
-                let store = open(&base).await;
-                let p = a_project("interrupted");
-                store.create_project(&p).await.unwrap();
-                let persona = a_persona(Some(p.id), "draft", 0.5);
-                let fg = a_feature_graph(p.id, "draft");
-                store.interrompre_au_prochain(point);
-                let issue = if graphe {
-                    store.create_feature_graph(&fg).await
-                } else {
-                    store.create_persona(&persona).await
+        let mut writes = Vec::new();
+        for graph in [false, true] {
+            let base = dir.path().join(format!("base-{graph}"));
+            let mut store = open(&base).await;
+            let p = a_project("interrupted");
+            store.create_project(&p).await.unwrap();
+            let persona = a_persona(Some(p.id), "draft", 0.5);
+            let fg = a_feature_graph(p.id, "draft");
+            for k in 1.. {
+                store.interrompre_au_prochain(Interruption::AvantEtape(k));
+                let created = match graph {
+                    true => store.create_feature_graph(&fg).await,
+                    false => store.create_persona(&persona).await,
                 };
-                if issue.is_ok() {
-                    store.close().await.unwrap();
-                    continue;
+                if created.is_ok() {
+                    writes.push(k - 1);
+                    break;
                 }
-                touches += 1;
-                assert!(store.get_persona(persona.id).await.unwrap().is_none());
-                assert!(store.get_feature_graph(fg.id).await.unwrap().is_none());
                 store.close().await.unwrap();
                 drop(store);
-
-                let store = open(&base).await;
-                let rapport = store.rapport_d_ouverture().clone();
-                assert!(rapport.en_quarantaine.is_empty(), "{point:?}: {rapport:?}");
-                let present = if graphe {
-                    store.get_feature_graph(fg.id).await.unwrap().is_some()
-                } else {
-                    store.get_persona(persona.id).await.unwrap().is_some()
+                store = open(&base).await;
+                let expected = RapportOuverture {
+                    brouillons_supprimes: usize::from(k > 1),
+                    ..Default::default()
                 };
-                if point == Interruption::ApresLeRetraitDuMarqueur {
-                    assert!(present, "{point:?}");
-                } else {
-                    assert_eq!(rapport.brouillons_supprimes, 1, "{point:?}: {rapport:?}");
-                    assert!(!present, "{point:?}");
-                    // The draft and its BELONGS_TO edge are gone: the id is free again.
-                    if graphe {
-                        store.create_feature_graph(&fg).await.unwrap();
-                    } else {
-                        store.create_persona(&persona).await.unwrap();
-                    }
-                }
-                store.close().await.unwrap();
+                assert_eq!(*store.rapport_d_ouverture(), expected, "{k}");
+                let (personas, _) = store.list_personas(p.id, None, 10, 0).await.unwrap();
+                let graphs = store.list_feature_graphs(None).await.unwrap();
+                assert!(personas.is_empty() && graphs.is_empty(), "{k}");
             }
+            store.close().await.unwrap();
         }
-        // Persona: 16 properties written here; feature graph: 9.
-        assert!(touches >= 30, "the points were reached: {touches}");
+        // The node, its marker, its properties, the edge to its project, the marker.
+        assert_eq!(writes, [2 + 16 + 2, 2 + 9 + 2]);
     }
 
-    /// A foreign base: unreadable Persona and FeatureGraph nodes are quarantined (named,
-    /// left untouched, their ids reserved); a persona that KNOWS a file and a graph that
-    /// INCLUDES an entity are served as nodes, and their code-dependent views refuse by name.
+    /// A foreign base: unreadable Persona and FeatureGraph nodes are quarantined (named, left untouched,
+    /// their ids reserved), and so is a file. A persona that knows this one is not told in part; a graph
+    /// that includes it says all that it reads of it.
     #[tokio::test]
     async fn foreign_persona_and_feature_graph_nodes_are_quarantined_or_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -6993,222 +6671,32 @@ mod with_the_feature {
         let err = store.create_feature_graph(&again).await.unwrap_err();
         assert!(format!("{err:#}").contains("réservé"), "{err:#}");
 
-        // The nodes are served; what would need the code graph refuses by name.
         assert!(store.get_persona(knows.id).await.unwrap().is_some());
+        let err = store.get_persona_subgraph(knows.id).await.unwrap_err();
+        assert!(format!("{err:#}").contains("partiel"), "{err:#}");
+        let listed = store.list_feature_graphs(Some(p.id)).await.unwrap();
+        assert_eq!(listed[0].entity_count, Some(1));
+        let detail = store.get_feature_graph_detail(fg.id).await.unwrap();
+        let entities = detail.unwrap().entities;
         assert_eq!(
-            not_ported(store.get_persona_subgraph(knows.id).await),
-            NonPorte("PersonaStore::get_persona_subgraph")
-        );
-        assert_eq!(
-            store.list_feature_graphs(Some(p.id)).await.unwrap()[0].entity_count,
-            Some(1)
-        );
-        assert_eq!(
-            not_ported(store.get_feature_graph_detail(fg.id).await),
-            NonPorte("FeatureGraphStore::get_feature_graph_detail")
+            (entities.len(), &*entities[0].entity_id),
+            (1, "/src/lib.rs")
         );
         // Deleting detaches every edge, the foreign ones included.
         assert!(store.delete_persona(knows.id).await.unwrap());
         assert!(store.delete_feature_graph(fg.id).await.unwrap());
     }
 
-    /// Every method of `persona::REFUSEES` and `featuregraph::REFUSEES` refuses by its
-    /// own name, and writes nothing.
-    #[tokio::test]
-    async fn persona_and_feature_graph_refusals_are_named() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("base");
-        let store = open(&base).await;
-        let p = a_project("refus");
-        store.create_project(&p).await.unwrap();
-        let a = a_persona(Some(p.id), "a", 0.5);
-        store.create_persona(&a).await.unwrap();
-        let fg = a_feature_graph(p.id, "fg");
-        store.create_feature_graph(&fg).await.unwrap();
-        let (id, x) = (a.id, Uuid::new_v4());
-        let cas: Vec<(NonPorte, &str)> = vec![
-            (
-                not_ported(store.add_persona_skill(id, x).await),
-                "PersonaStore::add_persona_skill",
-            ),
-            (
-                not_ported(store.remove_persona_skill(id, x).await),
-                "PersonaStore::remove_persona_skill",
-            ),
-            (
-                not_ported(store.add_persona_protocol(id, x).await),
-                "PersonaStore::add_persona_protocol",
-            ),
-            (
-                not_ported(store.remove_persona_protocol(id, x).await),
-                "PersonaStore::remove_persona_protocol",
-            ),
-            (
-                not_ported(store.add_persona_file(id, "src/a.rs", 0.5).await),
-                "PersonaStore::add_persona_file",
-            ),
-            (
-                not_ported(store.remove_persona_file(id, "src/a.rs").await),
-                "PersonaStore::remove_persona_file",
-            ),
-            (
-                not_ported(store.add_persona_function(id, "f", 0.5).await),
-                "PersonaStore::add_persona_function",
-            ),
-            (
-                not_ported(store.remove_persona_function(id, "f").await),
-                "PersonaStore::remove_persona_function",
-            ),
-            (
-                not_ported(store.add_persona_decision(id, x, 0.5).await),
-                "PersonaStore::add_persona_decision",
-            ),
-            (
-                not_ported(store.remove_persona_decision(id, x).await),
-                "PersonaStore::remove_persona_decision",
-            ),
-            (
-                not_ported(store.find_personas_for_file("src/a.rs", p.id).await),
-                "PersonaStore::find_personas_for_file",
-            ),
-            (
-                not_ported(store.get_all_persona_knows(p.id).await),
-                "PersonaStore::get_all_persona_knows",
-            ),
-            (
-                not_ported(store.maintain_personas(p.id).await),
-                "PersonaStore::maintain_personas",
-            ),
-            (
-                not_ported(store.detect_personas(p.id).await),
-                "PersonaStore::detect_personas",
-            ),
-            (
-                not_ported(store.find_adjacent_personas("src/a.rs", p.id).await),
-                "PersonaStore::find_adjacent_personas",
-            ),
-            (
-                not_ported(
-                    store
-                        .find_relevant_personas_for_note(&["src/a.rs".to_string()], p.id)
-                        .await,
-                ),
-                "PersonaStore::find_relevant_personas_for_note",
-            ),
-            (
-                not_ported(store.find_relevant_personas_for_decision(x, p.id).await),
-                "PersonaStore::find_relevant_personas_for_decision",
-            ),
-            (
-                not_ported(store.auto_link_decision_to_persona(id, x, 0.5).await),
-                "PersonaStore::auto_link_decision_to_persona",
-            ),
-            (
-                not_ported(store.auto_link_file_to_persona(id, "src/a.rs", 0.5).await),
-                "PersonaStore::auto_link_file_to_persona",
-            ),
-            (
-                not_ported(store.compute_persona_affinity(id, x).await),
-                "PersonaStore::compute_persona_affinity",
-            ),
-            (
-                not_ported(store.merge_personas(id, x).await),
-                "PersonaStore::merge_personas",
-            ),
-            (
-                not_ported(store.find_synapse_linked_personas(id).await),
-                "PersonaStore::find_synapse_linked_personas",
-            ),
-            (
-                not_ported(
-                    store
-                        .add_entity_to_feature_graph(fg.id, "file", "src/a.rs", None, Some(p.id))
-                        .await,
-                ),
-                "FeatureGraphStore::add_entity_to_feature_graph",
-            ),
-            (
-                not_ported(
-                    store
-                        .remove_entity_from_feature_graph(fg.id, "file", "src/a.rs")
-                        .await,
-                ),
-                "FeatureGraphStore::remove_entity_from_feature_graph",
-            ),
-            (
-                not_ported(
-                    store
-                        .auto_build_feature_graph("x", None, p.id, "main", 2, None, None)
-                        .await,
-                ),
-                "FeatureGraphStore::auto_build_feature_graph",
-            ),
-            (
-                not_ported(store.refresh_feature_graph(fg.id).await),
-                "FeatureGraphStore::refresh_feature_graph",
-            ),
-            (
-                not_ported(store.get_top_entry_functions(p.id, 5).await),
-                "FeatureGraphStore::get_top_entry_functions",
-            ),
-            (
-                not_ported(store.get_feature_graph_statistics(fg.id).await),
-                "FeatureGraphStore::get_feature_graph_statistics",
-            ),
-            (
-                not_ported(store.compare_feature_graphs(fg.id, x).await),
-                "FeatureGraphStore::compare_feature_graphs",
-            ),
-            (
-                not_ported(store.find_overlapping_feature_graphs(fg.id, 0.5).await),
-                "FeatureGraphStore::find_overlapping_feature_graphs",
-            ),
-        ];
-        let names: Vec<&str> = cas.iter().map(|(_, n)| *n).collect();
-        for (got, name) in cas {
-            assert_eq!(got, NonPorte(name));
-        }
-        // The test covers each listed refusal, and only them.
-        let listed: Vec<&str> = refusees_persona()
-            .iter()
-            .chain(refusees_featuregraph())
-            .copied()
-            .collect();
-        assert_eq!(names, listed);
-        // Written by hand (the build checks it), not counted as serving.
-        let written = methodes_portees();
-        let servent = methodes_qui_servent();
-        assert!(listed
-            .iter()
-            .all(|m| written.contains(m) && !servent.contains(m)));
-        let persona_served = servent
-            .iter()
-            .filter(|m| m.starts_with("PersonaStore::"))
-            .count();
-        let graph_served = servent
-            .iter()
-            .filter(|m| m.starts_with("FeatureGraphStore::"))
-            .count();
-        assert_eq!((persona_served, graph_served), (15, 5));
-        // Nothing was written by the refusals: after a reopen (the unresolved edges are
-        // only seen there), nothing is quarantined and nothing refuses that served before.
-        store.close().await.unwrap();
-        drop(store);
-        let store = open(&base).await;
-        let rapport = store.rapport_d_ouverture().clone();
-        assert_eq!(rapport, RapportOuverture::default(), "{rapport:?}");
-        let sg = store.get_persona_subgraph(id).await.unwrap();
-        assert_eq!(sg.stats.total_entities, 0);
-        let detail = store
-            .get_feature_graph_detail(fg.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(detail.entities.is_empty());
-        assert_eq!(
-            store.list_feature_graphs(Some(p.id)).await.unwrap()[0].entity_count,
-            Some(0)
-        );
+    /// The personas and the feature graphs are served whole: their tests are in `obrain_personas.rs`,
+    /// `obrain_feature_graphs.rs` and `store_conformance.rs`.
+    #[test]
+    fn no_method_of_the_personas_nor_of_the_feature_graphs_refuses() {
+        let served = |of: &str| {
+            let served = methodes_qui_servent();
+            served.iter().filter(|m| m.starts_with(of)).count()
+        };
+        assert_eq!(served("PersonaStore::"), 37);
+        assert_eq!(served("FeatureGraphStore::"), 13);
     }
 
     /// A node of a foreign base, by label and properties (no `created_at`: unreadable).
@@ -7229,7 +6717,7 @@ mod with_the_feature {
     }
 
     /// A EXTENDS B EXTENDS C, C unreadable (quarantined): A's ancestors would read [B]
-    /// where Neo4j reads [B, C]. The subgraph of A and of B refuses by name.
+    /// where Neo4j reads [B, C]. The subgraph of A and of B refuses.
     #[tokio::test]
     async fn a_subgraph_whose_ancestor_extends_an_unreadable_persona_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -7251,15 +6739,12 @@ mod with_the_feature {
         let store = open(&base).await;
         assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
         for id in [a.id, b.id] {
-            assert_eq!(
-                not_ported(store.get_persona_subgraph(id).await),
-                NonPorte("PersonaStore::get_persona_subgraph"),
-                "{id}"
-            );
+            let err = store.get_persona_subgraph(id).await.unwrap_err();
+            assert!(format!("{err:#}").contains("quarantaine"), "{id}: {err:#}");
         }
     }
 
-    /// D, unreadable (quarantined), EXTENDS A: A's children would omit D. Refused by name.
+    /// D, unreadable (quarantined), EXTENDS A: A's children would omit D. Refused.
     #[tokio::test]
     async fn a_subgraph_with_an_unreadable_child_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -7277,22 +6762,20 @@ mod with_the_feature {
         .await;
         let store = open(&base).await;
         assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
-        assert_eq!(
-            not_ported(store.get_persona_subgraph(a.id).await),
-            NonPorte("PersonaStore::get_persona_subgraph")
-        );
+        let err = store.get_persona_subgraph(a.id).await.unwrap_err();
+        assert!(format!("{err:#}").contains("quarantaine"), "{err:#}");
     }
 
     /// A persona deletion, and a feature-graph deletion, interrupted after each of their
-    /// engine writes: the reopened base has finished the deletion. Never a node served
-    /// as whole with part of its edges gone.
+    /// engine writes, from the marker on: the reopened base has finished the deletion. Never a
+    /// node served as whole with part of its edges gone.
     #[tokio::test]
     async fn an_interrupted_persona_or_feature_graph_deletion_is_finished_at_open() {
         use project_orchestrator::notes::{Note, NoteType};
         let dir = tempfile::tempdir().unwrap();
         let mut atteints = 0;
         for graphe in [false, true] {
-            for k in 1..=8 {
+            for k in 2..=9 {
                 let base = dir.path().join(format!("del-{graphe}-{k}"));
                 let store = open(&base).await;
                 let p = a_project("deletion");
@@ -7778,6 +7261,7 @@ mod with_the_feature {
         // The event: its id is reserved.
         let ev = SharingEvent {
             id: "ev-sans-date".into(),
+            project_id: None,
             content_hash: "h".into(),
             artifact_type: "note".into(),
             action: "shared".into(),
@@ -7802,49 +7286,17 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// Chaque méthode des registres REFUSEES de skill.rs et sharing.rs refuse par
-    /// son nom ; les refus conditionnels aussi, et rien n'est écrit.
+    /// Un membre d'un genre inconnu, un projet inconnu, un skill publié sans projet : refusés, et rien
+    /// n'est écrit.
     #[tokio::test]
-    async fn les_refus_skill_et_partage_sont_nommes_et_n_ecrivent_rien() {
+    async fn un_skill_mal_rattache_est_refuse_et_n_ecrit_rien() {
         use project_orchestrator::skills::SkillNode;
         let store = temporary(Durabilite::Wal).await;
         let id = Uuid::new_v4();
-        assert!(refusees_skill().is_empty());
-        assert_eq!(refusees_sharing(), ["SharingStore::list_sharing_events"]);
-        assert_eq!(
-            not_ported(store.list_sharing_events(id, 10, 0).await),
-            NonPorte("SharingStore::list_sharing_events")
-        );
-
-        // Conditional refusals: a Decision member, a tags filter.
         let p = a_project("skill-refus");
         store.create_project(&p).await.unwrap();
         let s = SkillNode::new(Some(p.id), "refus");
         store.create_skill(&s).await.unwrap();
-        let avant = serde_json::to_value(store.get_skill(s.id).await.unwrap()).unwrap();
-        assert_eq!(
-            not_ported(store.add_skill_member(s.id, "decision", id).await),
-            NonPorte("SkillStore::add_skill_member")
-        );
-        assert_eq!(
-            not_ported(store.remove_skill_member(s.id, "decision", id).await),
-            NonPorte("SkillStore::remove_skill_member")
-        );
-        let tags = ["a".to_string()];
-        assert_eq!(
-            not_ported(
-                store
-                    .search_published_skills(None, None, Some(&tags), 10, 0)
-                    .await
-            ),
-            NonPorte("SkillStore::search_published_skills")
-        );
-        assert_eq!(
-            serde_json::to_value(store.get_skill(s.id).await.unwrap()).unwrap(),
-            avant
-        );
-        // Plain errors, before any write: an unknown member type, an unknown
-        // project, a published skill without source project.
         let err = store.add_skill_member(s.id, "plan", id).await.unwrap_err();
         assert!(err.downcast_ref::<NonPorte>().is_none());
         let orphelin = SkillNode::new(Some(Uuid::new_v4()), "orphelin");
@@ -7897,6 +7349,7 @@ mod with_the_feature {
 
         let ev = |id: &str, secondes: i64| SharingEvent {
             id: id.into(),
+            project_id: Some(p.id),
             content_hash: format!("h-{id}"),
             artifact_type: "note".into(),
             action: "shared".into(),

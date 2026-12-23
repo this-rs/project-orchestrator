@@ -3,17 +3,13 @@
 //! `analytics.rs`. Reference: `src/neo4j/decision.rs`, `src/neo4j/constraint.rs`,
 //! `src/neo4j/chat.rs`.
 //!
-//! Four reads serve; each is exact for what a base written by this backend holds, and
+//! Three reads serve; each is exact for what a base written by this backend holds, and
 //! REFUSES, by name, the one shape of base (a migrated one) where it could not be exact.
 //! None answers an empty value in place of a refusal.
 //!
 //! - **`get_project_decisions_for_graph`**: the decisions of the project, those it holds
 //!   (`HAS_DECISION`) and those of the tasks of its plans (`INFORMED_BY`), each once, with
-//!   its `AFFECTS` relations. `AFFECTS` is refused on this backend
-//!   (`DecisionStore::add_decision_affects`, its targets are code entities), so no decision
-//!   this backend wrote has one: the relations are an exact empty list. A decision of THIS
-//!   project that carries an `AFFECTS` edge refuses the call; a decision of ANOTHER project
-//!   does not (the reference filters by project). A decision this backend quarantined at
+//!   what it affects (`decision/effets.rs`). A decision this backend quarantined at
 //!   open, and still attached to the project, refuses by name: Neo4j serves it, dropping it
 //!   in silence would be a loss. Order: `(decided_at, id)` (Neo4j states none). As the
 //!   reference, `embedding`, `embedding_model` and `scar_intensity` are not returned;
@@ -28,12 +24,6 @@
 //!   and that this backend quarantined refuses, as does a constraint quarantined at open
 //!   and still hung from such a plan (Neo4j serves it; dropping it in silence would be a
 //!   loss). Order: `(constraint id, plan id)`.
-//! - **`get_chat_graph_data`**: the sessions that have a `DISCUSSED` relation. `DISCUSSED`
-//!   is refused on this backend (`ChatStore::add_discussed`: its targets are code, plan and
-//!   task entities) and so is the `HAS_CHAT_SESSION` edge that scopes it, so no session
-//!   written here has one: the answer is an exact empty pair. A `ChatSession` carrying a
-//!   `DISCUSSED` edge (migrated) refuses the call.
-//!
 //! - **`get_pm_graph_data`**: plans, tasks, steps, milestones and releases of the project,
 //!   and the edges `HAS_TASK`, `HAS_STEP`, `DEPENDS_ON`, `TARGETS_MILESTONE`. Membership is
 //!   the one the ported domains use (a plan: its `project_id` or a `HAS_PLAN` edge; a task
@@ -43,32 +33,26 @@
 //!   edges that no writer of this repository draws (a plan's commits are `RESULTED_IN`
 //!   edges, `commit.rs`; `LINKED_TO_PLAN` is drawn from a `ProtocolRun`): they are empty
 //!   on a base written here, as on Neo4j, and the call REFUSES if such an edge from a
-//!   `Commit` exists (migrated); so do the `TOUCHES` edges they would carry to a `File`
-//!   (no `File` is written, `code.rs`). A plan with a part the task index could not read
+//!   `Commit` exists (migrated): this read tells neither those commits nor the files they
+//!   touch. A plan with a part the task index could not read
 //!   refuses; so does a plan, a milestone or a release quarantined at open and still
 //!   attached to the project (Neo4j serves them, dropping them in silence would be a loss). Each branch has its own `LIMIT` as the reference, and no order but the plans'
 //!   (`priority DESC, id DESC`): the others are served in id order, the edges sorted by
 //!   `(type, source, target)`. A date (`target_date`) is decoded by the single decoder and
 //!   written RFC 3339 (the reference reads a string that a `datetime` does not give).
-//!
-//! Not here, refused by name in `analytics.rs`: the two neighbourhoods (they read any
-//! entity, `File` and `Function` among them), and `schema_catalog`, `causal_walk`,
-//! `typed_path`.
 
 use std::collections::BTreeSet;
 
 use anyhow::{anyhow, bail, Result};
-use obrain_common::types::NodeId;
+use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use obrain_common::types::Value;
-
+use super::decision::effets::effets;
 use super::{NonPorte, ObrainGraphStore};
 use crate::neo4j::models::{
-    AffectsRelation, ChatGraphDiscussed, ChatGraphSession, ConstraintNode, DecisionNode,
-    PmGraphEdge, PmGraphNode,
+    AffectsRelation, ConstraintNode, DecisionNode, PmGraphEdge, PmGraphNode,
 };
 
 fn refus_contextuel<T>(methode: &'static str, raison: String) -> Result<T> {
@@ -93,28 +77,83 @@ pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
     noeud_de_cet_id(db, "Project", id)
 }
 
-/// The edges of one type leaving (`Outgoing`) or entering (`Incoming`) a node, with the
-/// node at the other end.
+/// A property of a node, when it is a text.
+pub(super) fn texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
+    let valeur = db
+        .store()
+        .get_node_property(noeud, &PropertyKey::new(cle))?;
+    valeur.as_str().map(str::to_string)
+}
+
+/// A number, whole or not.
+pub(super) fn en_nombre(valeur: &Value) -> Option<f64> {
+    let entier = || valeur.as_int64().map(|v| v as f64);
+    valeur.as_float64().or_else(entier)
+}
+
+/// A property of a node, when it is a number.
+pub(super) fn nombre(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<f64> {
+    let valeur = db.store().get_node_property(noeud, &PropertyKey::new(cle));
+    en_nombre(&valeur?)
+}
+
+/// How many edges of this type a node has, when the engine keeps the count.
+fn degre_tenu(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> Option<usize> {
+    let store = db.store();
+    let sortantes = || store.out_degree_by_type(noeud, Some(relation));
+    let entrantes = || store.in_degree_by_type(noeud, Some(relation));
+    let tenu = store.supports_typed_degree() && store.typed_degree_reliable(relation);
+    tenu.then(|| match sens {
+        Direction::Outgoing => sortantes(),
+        Direction::Incoming => entrantes(),
+        Direction::Both => sortantes() + entrantes(),
+    })
+}
+
+/// How many edges of this type a node has.
+pub(super) fn degre(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> usize {
+    let tenu = degre_tenu(db, noeud, sens, relation);
+    tenu.unwrap_or_else(|| aretes_de_type(db, noeud, sens, relation).len())
+}
+
+/// The edges of this type at a node, with the other end of each. A node may have many edges and none
+/// of this type: they are not walked, when the engine knows it.
 pub(super) fn aretes_de_type(
     db: &ObrainDB,
     noeud: NodeId,
     sens: Direction,
-    type_: &str,
-) -> Vec<(NodeId, obrain_common::types::EdgeId)> {
-    db.store()
-        .edges_from(noeud, sens)
-        .into_iter()
-        .filter(|(_, a)| db.get_edge(*a).is_some_and(|e| &*e.edge_type == type_))
-        .collect()
+    relation: &str,
+) -> Vec<(NodeId, EdgeId)> {
+    if degre_tenu(db, noeud, sens, relation) == Some(0) {
+        return Vec::new();
+    }
+    let store = db.store();
+    let du_type =
+        |(_, arete): &(NodeId, EdgeId)| store.edge_type(*arete).as_deref() == Some(relation);
+    let aretes = store.edges_from(noeud, sens).into_iter();
+    aretes.filter(du_type).collect()
+}
+
+/// The nodes at the other end of the edges of this type, each once.
+pub(super) fn voisins(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+    relation: &str,
+) -> Vec<(NodeId, EdgeId)> {
+    let mut voisins = aretes_de_type(db, noeud, sens, relation);
+    voisins.sort_unstable();
+    voisins.dedup_by_key(|(noeud, _)| *noeud);
+    voisins
 }
 
 impl ObrainGraphStore {
-    pub(super) fn vue_decisions(
+    pub(super) async fn vue_decisions(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(DecisionNode, Vec<AffectsRelation>)>> {
         const M: &str = "AnalyticsStore::get_project_decisions_for_graph";
-        self.lire(move |db, etat| {
+        self.lire_le_graphe_indexe(move |db, etat| {
             let raisons = etat.decisions.quarantaine_du_projet(etat, project_id);
             if !raisons.is_empty() {
                 return refus_contextuel(
@@ -125,29 +164,17 @@ impl ObrainGraphStore {
                     ),
                 );
             }
-            let decisions = etat.decisions.du_projet(etat, project_id);
-            for (d, noeud) in &decisions {
-                if !aretes_de_type(db, *noeud, Direction::Outgoing, "AFFECTS").is_empty() {
-                    return refus_contextuel(
-                        M,
-                        format!(
-                            "la décision {} porte une arête AFFECTS : ses relations visent \
-                             des entités de code, domaine non porté",
-                            d.id
-                        ),
-                    );
-                }
-            }
             let mut sortie = Vec::new();
-            for (mut d, _) in decisions {
+            for (mut d, noeud) in etat.decisions.du_projet(etat, project_id) {
                 // The columns the reference does not return.
                 d.embedding = None;
                 d.embedding_model = None;
                 d.scar_intensity = 0.0;
-                sortie.push((d, Vec::new()));
+                sortie.push((d, effets(db, etat, noeud)?));
             }
             Ok(sortie)
         })
+        .await
     }
 
     pub(super) fn vue_contraintes(&self, project_id: Uuid) -> Result<Vec<(ConstraintNode, Uuid)>> {
@@ -204,32 +231,6 @@ impl ObrainGraphStore {
             }
             sortie.sort_by(|a, b| a.0.id.cmp(&b.0.id).then_with(|| a.1.cmp(&b.1)));
             Ok(sortie)
-        })
-    }
-
-    pub(super) fn vue_discussions(
-        &self,
-        _project_id: Uuid,
-    ) -> Result<(Vec<ChatGraphSession>, Vec<ChatGraphDiscussed>)> {
-        const M: &str = "AnalyticsStore::get_chat_graph_data";
-        self.lire(move |db, _| {
-            let mut porteurs: BTreeSet<String> = BTreeSet::new();
-            for session in db.store().nodes_by_label("ChatSession") {
-                if !aretes_de_type(db, session, Direction::Outgoing, "DISCUSSED").is_empty() {
-                    porteurs.insert(format!("{session:?}"));
-                }
-            }
-            if !porteurs.is_empty() {
-                return refus_contextuel(
-                    M,
-                    format!(
-                        "{} session(s) portent une arête DISCUSSED (migrée) : le domaine \
-                         DISCUSSED n'est pas porté, la lecture ne serait pas exacte",
-                        porteurs.len()
-                    ),
-                );
-            }
-            Ok((Vec::new(), Vec::new()))
         })
     }
 }

@@ -585,11 +585,6 @@ async fn test_neo4j_task_update_status_and_assign() {
         .update_task_status(task.id, TaskStatus::Completed)
         .await
         .unwrap();
-    // assign_task exercises the assignment write path (relationship-based, not
-    // necessarily reflected in the TaskNode.assigned_to scalar) — assert it
-    // succeeds rather than asserting the scalar round-trips.
-    state.neo4j.assign_task(task.id, "agent-7").await.unwrap();
-
     let got = state.neo4j.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(got.status, TaskStatus::Completed);
 

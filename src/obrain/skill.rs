@@ -11,8 +11,8 @@
 //!
 //! - `(:Skill)-[:BELONGS_TO]->(:Project)`, written at creation and moved by
 //!   `rescope_skill`, toward a project this backend holds;
-//! - `(:Note)-[:MEMBER_OF]->(:Skill)`: the note members (the note domain is
-//!   ported, `note.rs`). `note_count` is recounted from the edges at every
+//! - `(:Note)-[:MEMBER_OF]->(:Skill)` and `(:Decision)-[:MEMBER_OF_SKILL]->(:Skill)`: its
+//!   members. `note_count` and `decision_count` are recounted from the edges at every
 //!   membership write, as Neo4j's `size(...)` does;
 //! - `(:AgentExecution)-[:USED_SKILL {result, timestamp}]->(:Skill)`: how an
 //!   execution that used the skill ended, one edge per pair. No method of the
@@ -21,13 +21,10 @@
 //!
 //! # Refused by name
 //!
-//! No method on every call. In some cases only:
-//! `add_skill_member` / `remove_skill_member` for a `"decision"` (that membership is
-//! not ported); `get_skill_members` and `activate_skill` for a skill whose base holds
-//! a membership this backend does not resolve (a `MEMBER_OF_SKILL` from a Decision, a
-//! `MEMBER_OF` from a note it does not hold), and `get_skill_members` when a member
-//! note has links it does not resolve (Neo4j would return them as anchors);
-//! `search_published_skills` with a non-empty `tags` filter (see below).
+//! No method on every call. In some cases only: `get_skill_members` and `activate_skill`
+//! for a skill that has a member which could not be read at open, and `get_skill_members`
+//! when a member note has links that this backend does not resolve (Neo4j would return
+//! them as anchors).
 //!
 //! # Differences with Neo4j, all on the strict side or named
 //!
@@ -55,24 +52,16 @@
 //! - `upsert_published_skill` without `source_project_id` is refused: Neo4j
 //!   writes that node and then fails to read it back (`source_project_id` is
 //!   required by its decoding);
-//! - the tags of a published skill are written under `tags` (JSON) as Neo4j does,
-//!   and READ back from there (`tags_json` only when `tags` is absent). Neo4j reads `tags_json`, which it never writes, so
-//!   its tags always read `[]`; its `tags` filter tests `tags_json` too and so
-//!   matches nothing, where the mock tests membership. The reference contradicts
-//!   itself: a non-empty `tags` filter is refused by name rather than answered
-//!   one way or the other. Reading back the written tags is the one difference
-//!   here that is not on the strict side: it is named, for review;
 //! - candidates of `match_skills_by_trigger` are taken in a fixed order
 //!   (energy, name, id) before its cap of 500 (Neo4j: no order before `LIMIT`).
 //!
 //! # Reads are served from memory, a write is visible once durable
 //!
-//! Same discipline as `note.rs`: decoded skills, their member notes and the
-//! published skills are held in `IndexSkills`, rebuilt at open (after the note
-//! index, which memberships resolve against); every write is published after its
-//! durability step. A note deleted by `note.rs` loses its `MEMBER_OF` edges with
-//! it (DETACH): a membership is served only while the note index holds that note
-//! on the same node.
+//! Same discipline as `note.rs`: decoded skills, their members and the published
+//! skills are held in `IndexSkills`, rebuilt at open (after the notes and the
+//! decisions, which memberships resolve against); every write is published after its
+//! durability step. A note or a decision that is deleted loses its membership with it
+//! (DETACH): it is served only while its index holds it on the same node.
 //!
 //! # Atomicity
 //!
@@ -100,7 +89,10 @@ use obrain_engine::ObrainDB;
 use regex::RegexBuilder;
 use uuid::Uuid;
 
-use super::{liens, note, task, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::vues::texte;
+use super::{
+    decision, liens, note, task, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+};
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neo4j::models::DecisionNode;
 use crate::neo4j::traits::SkillStore;
@@ -121,10 +113,6 @@ const MEMBRE_DECISION: &str = "MEMBER_OF_SKILL";
 const APPARTIENT: &str = "BELONGS_TO";
 
 const A_UTILISE: &str = "USED_SKILL";
-
-/// The methods of `SkillStore` refused on EVERY call, by name: none. The
-/// conditional refusals (see the module doc) serve otherwise and are not listed.
-pub const REFUSEES: &[&str] = &[];
 
 /// A refusal, by name, with the reason.
 fn refus<T>(methode: &'static str, raison: impl Into<String>) -> Result<T> {
@@ -592,8 +580,9 @@ struct EntreeSkill {
     /// Note members: note id → the note's node when the edge was read. Served only
     /// while the note index holds that note on that node.
     notes: BTreeMap<Uuid, NodeId>,
-    /// Incoming membership edges this backend does not resolve: a
-    /// `MEMBER_OF_SKILL` (Decision), a `MEMBER_OF` from a node it does not hold.
+    /// The same, for its decisions.
+    decisions: BTreeMap<Uuid, NodeId>,
+    /// Its members that no index holds: they could not be read at open.
     non_resolus: usize,
 }
 
@@ -618,6 +607,21 @@ pub(super) struct IndexSkills {
 impl IndexSkills {
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
         self.par_id.get(&id).map(|e| e.noeud)
+    }
+
+    /// The notes that are members of a skill.
+    pub(super) fn notes_de(&self, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+        let e = self.par_id.get(&id);
+        e.into_iter().flat_map(|e| e.notes.keys().copied())
+    }
+
+    /// How many skills of a project are in use, or coming.
+    pub(super) fn vivantes(&self, projet: Uuid) -> usize {
+        let vit = |s: &SkillNode| {
+            let vivante = matches!(s.status, SkillStatus::Active | SkillStatus::Emerging);
+            vivante && s.project_id == Some(projet)
+        };
+        self.par_id.values().filter(|e| vit(&e.skill)).count()
     }
 
     fn inscrire(&mut self, e: EntreeSkill) {
@@ -651,7 +655,7 @@ impl IndexSkills {
     /// are read from the incoming edges.
     pub(super) fn reconstruire(
         db: &ObrainDB,
-        notes: &note::IndexNotes,
+        (notes, decisions): (&note::IndexNotes, &decision::IndexDecisions),
         rapport: &mut RapportOuverture,
     ) -> Result<Self> {
         let mut index = Self::default();
@@ -666,20 +670,15 @@ impl IndexSkills {
                         .push(format!("nœud Skill {noeud:?} : id {} déjà pris", skill.id));
                 }
                 Ok(skill) => {
-                    let (membres, non_resolus) = membres(db, noeud, notes);
-                    if non_resolus > 0 {
+                    let entree = avec_ses_membres(db, noeud, skill, notes, decisions);
+                    if entree.non_resolus > 0 {
                         rapport.en_quarantaine.push(format!(
-                            "skill {} : {non_resolus} appartenance(s) non résolue(s) (Decision ou \
-                             note non tenue) ; ses membres sont refusés par leur nom",
-                            skill.id
+                            "skill {} : {} membre(s) illisible(s) ; la liste de ses membres est \
+                             refusée",
+                            entree.skill.id, entree.non_resolus
                         ));
                     }
-                    index.inscrire(EntreeSkill {
-                        noeud,
-                        skill,
-                        notes: membres,
-                        non_resolus,
-                    });
+                    index.inscrire(entree);
                 }
                 Err(e) => {
                     if let Some(id) = id_brut(&get) {
@@ -763,37 +762,93 @@ fn lecture_ou_brouillon(
     })
 }
 
-/// The memberships of a skill node, read from its incoming edges: the note
-/// members this backend holds, and how many it does not resolve.
-fn membres(
+/// A skill with its members, read from its incoming edges.
+fn avec_ses_membres(
     db: &ObrainDB,
-    skill: NodeId,
+    noeud: NodeId,
+    skill: SkillNode,
     notes: &note::IndexNotes,
-) -> (BTreeMap<Uuid, NodeId>, usize) {
-    let mut resolus = BTreeMap::new();
-    let mut non_resolus = 0usize;
-    for (_, arete) in db.store().edges_from(skill, Direction::Incoming) {
-        let Some(e) = db.get_edge(arete) else {
-            continue;
+    decisions: &decision::IndexDecisions,
+) -> EntreeSkill {
+    let mut entree = EntreeSkill {
+        noeud,
+        skill,
+        notes: BTreeMap::new(),
+        decisions: BTreeMap::new(),
+        non_resolus: 0,
+    };
+    for (membre, arete) in db.store().edges_from(noeud, Direction::Incoming) {
+        let id = || texte(db, membre, "id")?.parse::<Uuid>().ok();
+        let (tenu, siens) = match db.store().edge_type(arete).as_deref() {
+            Some(MEMBRE) => (
+                id().filter(|id| notes.noeud_de(*id) == Some(membre)),
+                &mut entree.notes,
+            ),
+            Some(MEMBRE_DECISION) => (
+                id().filter(|id| decisions.noeud_de(*id) == Some(membre)),
+                &mut entree.decisions,
+            ),
+            _ => continue,
         };
-        match &*e.edge_type {
-            MEMBRE => {
-                let note_id = db.get_node(e.src).and_then(|n| {
-                    n.get_property("id")
-                        .and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()))
-                });
-                match note_id {
-                    Some(id) if notes.consulter(id).is_some_and(|(_, n, _)| n == e.src) => {
-                        resolus.insert(id, e.src);
-                    }
-                    _ => non_resolus += 1,
-                }
+        match tenu {
+            Some(id) => {
+                siens.insert(id, membre);
             }
-            MEMBRE_DECISION => non_resolus += 1,
-            _ => {}
+            None => entree.non_resolus += 1,
         }
     }
-    (resolus, non_resolus)
+    entree
+}
+
+/// A kind of member: the relation that makes it one, its label, and what counts it on the skill.
+#[derive(Clone, Copy)]
+struct GenreDeMembre {
+    relation: &'static str,
+    etiquette: &'static str,
+    compte: &'static str,
+}
+
+impl GenreDeMembre {
+    fn de(entity_type: &str) -> Result<Self> {
+        let (relation, etiquette, compte) = match entity_type {
+            "note" => (MEMBRE, "Note", "note_count"),
+            "decision" => (MEMBRE_DECISION, "Decision", "decision_count"),
+            autre => bail!(
+                "Unknown entity type for skill membership: '{autre}'. Expected 'note' or 'decision'."
+            ),
+        };
+        Ok(Self {
+            relation,
+            etiquette,
+            compte,
+        })
+    }
+
+    fn noeud_de(self, etat: &Etat, id: Uuid) -> Option<NodeId> {
+        match self.relation {
+            MEMBRE => etat.notes.noeud_de(id),
+            _ => etat.decisions.noeud_de(id),
+        }
+    }
+
+    /// The members of this kind that a skill has, with their edges.
+    fn membres(self, db: &ObrainDB, skill: NodeId) -> Vec<(NodeId, EdgeId)> {
+        aretes_entrantes(db, skill, self.relation, self.etiquette)
+    }
+
+    /// Counts the members of this kind on the skill, and publishes it.
+    fn compter(self, w: &mut Ecriture<'_>, ancienne: &EntreeSkill) -> Result<()> {
+        let compte = self.membres(w.db, ancienne.noeud).len() as i64;
+        w.etape()?;
+        w.poser(ancienne.noeud, self.compte, Value::from(compte));
+        w.etape()?;
+        let maintenant = Value::from(Utc::now().to_rfc3339());
+        w.poser(ancienne.noeud, "updated_at", maintenant);
+        let nouvelle = relire(w, ancienne)?;
+        w.rendre_durable()?;
+        w.index_mut()?.skills.publier(nouvelle);
+        Ok(())
+    }
 }
 
 /// Incoming edges of `type_` on `skill` whose source carries `etiquette`.
@@ -825,13 +880,14 @@ fn entree(w: &Ecriture<'_>, id: Uuid) -> Result<Option<EntreeSkill>> {
 fn relire(w: &Ecriture<'_>, e: &EntreeSkill) -> Result<EntreeSkill> {
     let decode = lecteur(w.db, e.noeud).and_then(|get| lire_skill(&get));
     let skill = w.apres_ecriture(decode)?;
-    let (notes, non_resolus) = membres(w.db, e.noeud, &w.index()?.notes);
-    Ok(EntreeSkill {
-        noeud: e.noeud,
+    let etat = w.index()?;
+    Ok(avec_ses_membres(
+        w.db,
+        e.noeud,
         skill,
-        notes,
-        non_resolus,
-    })
+        &etat.notes,
+        &etat.decisions,
+    ))
 }
 
 /// The raw `energy` of a member note node when the note is CURRENT in Neo4j's
@@ -859,17 +915,35 @@ fn membre_vivant(notes: &note::IndexNotes, id: Uuid, noeud: NodeId) -> bool {
     notes.consulter(id).is_some_and(|(_, n, _)| n == noeud)
 }
 
-/// Only a `"note"` member is served; a `"decision"` is refused by name.
-fn membre_note(methode: &'static str, entity_type: &str) -> Result<()> {
-    match entity_type {
-        "note" => Ok(()),
-        "decision" => refus(
+/// The decisions of a skill that the base still holds, the last decided first, then the greatest
+/// identifier: two hundred at most.
+fn decisions_de<'a>(
+    etat: &'a Etat,
+    e: &'a EntreeSkill,
+    retenue: impl Fn(Uuid) -> bool,
+) -> Vec<&'a DecisionNode> {
+    let tenues = e.decisions.iter();
+    let tenues = tenues.filter(|(id, noeud)| etat.decisions.noeud_de(**id) == Some(**noeud));
+    let tenues = tenues.filter(|(id, _)| retenue(**id));
+    let mut decisions: Vec<&DecisionNode> = tenues
+        .filter_map(|(id, _)| etat.decisions.decision(*id))
+        .collect();
+    decisions.sort_by_key(|d| std::cmp::Reverse((d.decided_at, d.id)));
+    decisions.truncate(200);
+    decisions
+}
+
+/// Refuses what would miss a member that could not be read at open.
+fn refus_si_membre_illisible(methode: &'static str, e: &EntreeSkill) -> Result<()> {
+    match e.non_resolus {
+        0 => Ok(()),
+        n => refus(
             methode,
-            "membre `decision` : le domaine Decision n'est pas porté ; l'arête MEMBER_OF_SKILL \
-             ne peut pas être écrite ici",
-        ),
-        autre => bail!(
-            "Unknown entity type for skill membership: '{autre}'. Expected 'note' or 'decision'."
+            format!(
+                "skill {} : {n} membre(s) que l'ouverture n'a pas pu lire (quarantaine) ; la réponse \
+                 serait incomplète",
+                e.skill.id
+            ),
         ),
     }
 }
@@ -935,6 +1009,7 @@ impl SkillStore for ObrainGraphStore {
                     noeud,
                     skill,
                     notes: BTreeMap::new(),
+                    decisions: BTreeMap::new(),
                     non_resolus: 0,
                 });
                 Ok(())
@@ -1030,24 +1105,21 @@ impl SkillStore for ObrainGraphStore {
     }
 
     async fn delete_skill(&self, id: Uuid) -> Result<bool> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(e) = entree(w, id)? else {
-                    if w.index()?.skills.reserves.contains(&id) {
-                        bail!(
-                            "le skill {id} est sur disque mais en quarantaine (illisible à \
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let Some(e) = entree(w, id)? else {
+                if w.index()?.skills.reserves.contains(&id) {
+                    bail!(
+                        "le skill {id} est sur disque mais en quarantaine (illisible à \
                              l'ouverture) : il n'est pas supprimé à l'aveugle"
-                        );
-                    }
-                    return Ok(false);
-                };
-                liens::supprimer_avec_ses_liens(w, format!("le skill {id}"), e.noeud)?;
-                w.rendre_durable()?;
-                w.index_mut()?.skills.desinscrire(id);
-                Ok(true)
-            },
-        )
+                    );
+                }
+                return Ok(false);
+            };
+            liens::supprimer_avec_ses_liens(w, format!("le skill {id}"), e.noeud)?;
+            w.rendre_durable()?;
+            w.index_mut()?.skills.desinscrire(id);
+            Ok(true)
+        })
         .await
     }
 
@@ -1084,17 +1156,7 @@ impl SkillStore for ObrainGraphStore {
             let Some(e) = etat.skills.par_id.get(&skill_id) else {
                 return Ok((vec![], vec![]));
             };
-            if e.non_resolus > 0 {
-                return refus(
-                    "SkillStore::get_skill_members",
-                    format!(
-                        "skill {skill_id} : {} appartenance(s) que ce backend ne résout pas \
-                         (décisions — domaine non porté — ou notes qu'il ne tient pas) ; la liste \
-                         serait incomplète",
-                        e.non_resolus
-                    ),
-                );
-            }
+            refus_si_membre_illisible("SkillStore::get_skill_members", e)?;
             let mut notes: Vec<&Note> = Vec::new();
             for (id, noeud) in &e.notes {
                 let Some((n, nn, non_resolus)) = etat.notes.consulter(*id) else {
@@ -1116,7 +1178,11 @@ impl SkillStore for ObrainGraphStore {
             }
             // `ORDER BY n.energy DESC, n.id DESC LIMIT 500`.
             notes.sort_by(|a, b| b.energy.total_cmp(&a.energy).then_with(|| b.id.cmp(&a.id)));
-            Ok((notes.into_iter().take(500).cloned().collect(), vec![]))
+            let decisions = decisions_de(etat, e, |_| true);
+            Ok((
+                notes.into_iter().take(500).cloned().collect(),
+                decisions.into_iter().cloned().collect(),
+            ))
         })
     }
 
@@ -1126,42 +1192,27 @@ impl SkillStore for ObrainGraphStore {
         entity_type: &str,
         entity_id: Uuid,
     ) -> Result<()> {
-        membre_note("SkillStore::add_skill_member", entity_type)?;
+        let (genre, nom) = (GenreDeMembre::de(entity_type)?, entity_type.to_string());
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let (ancienne, note_noeud) = {
+                let (ancienne, membre) = {
                     let etat = w.index()?;
-                    let s = etat.skills.par_id.get(&skill_id).cloned();
-                    let n = etat.notes.consulter(entity_id).map(|(_, n, _)| n);
-                    match (s, n) {
-                        (Some(s), Some(n)) => (s, n),
+                    let skill = etat.skills.par_id.get(&skill_id).cloned();
+                    match (skill, genre.noeud_de(&etat, entity_id)) {
+                        (Some(skill), Some(membre)) => (skill, membre),
                         _ => bail!(
-                            "Cannot add member: skill {skill_id} or note {entity_id} not found"
+                            "Cannot add member: skill {skill_id} or {nom} {entity_id} not found"
                         ),
                     }
                 };
-                // MERGE: the edge is drawn only if this note is not already a member.
-                let deja = aretes_entrantes(w.db, ancienne.noeud, MEMBRE, "Note")
-                    .iter()
-                    .any(|(src, _)| *src == note_noeud);
-                if !deja {
+                // MERGE: the edge is drawn only if it is not already a member.
+                let siens = genre.membres(w.db, ancienne.noeud);
+                if siens.iter().all(|(tenu, _)| *tenu != membre) {
                     w.etape()?;
-                    w.db.create_edge(note_noeud, ancienne.noeud, MEMBRE);
+                    w.db.create_edge(membre, ancienne.noeud, genre.relation);
                 }
-                let compte = aretes_entrantes(w.db, ancienne.noeud, MEMBRE, "Note").len() as i64;
-                w.etape()?;
-                w.poser(ancienne.noeud, "note_count", Value::from(compte));
-                w.etape()?;
-                w.poser(
-                    ancienne.noeud,
-                    "updated_at",
-                    Value::from(Utc::now().to_rfc3339()),
-                );
-                let nouvelle = relire(w, &ancienne)?;
-                w.rendre_durable()?;
-                w.index_mut()?.skills.publier(nouvelle);
-                Ok(())
+                genre.compter(w, &ancienne)
             },
         )
         .await
@@ -1173,41 +1224,24 @@ impl SkillStore for ObrainGraphStore {
         entity_type: &str,
         entity_id: Uuid,
     ) -> Result<bool> {
-        membre_note("SkillStore::remove_skill_member", entity_type)?;
+        let genre = GenreDeMembre::de(entity_type)?;
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
                 let Some(ancienne) = entree(w, skill_id)? else {
                     return Ok(false);
                 };
-                let note_noeud = w.index()?.notes.consulter(entity_id).map(|(_, n, _)| n);
-                let aretes: Vec<EdgeId> = match note_noeud {
-                    Some(nn) => aretes_entrantes(w.db, ancienne.noeud, MEMBRE, "Note")
-                        .into_iter()
-                        .filter(|(src, _)| *src == nn)
-                        .map(|(_, a)| a)
-                        .collect(),
-                    None => vec![],
-                };
-                let existait = !aretes.is_empty();
-                for a in aretes {
+                let membre = genre.noeud_de(&*w.index()?, entity_id);
+                let siens = genre.membres(w.db, ancienne.noeud).into_iter();
+                let partants = siens.filter(|(tenu, _)| Some(*tenu) == membre);
+                let partants: Vec<EdgeId> = partants.map(|(_, arete)| arete).collect();
+                for arete in &partants {
                     w.etape()?;
-                    w.db.delete_edge(a);
+                    w.db.delete_edge(*arete);
                 }
                 // As Neo4j: the count and `updated_at` are set even when nothing was removed.
-                let compte = aretes_entrantes(w.db, ancienne.noeud, MEMBRE, "Note").len() as i64;
-                w.etape()?;
-                w.poser(ancienne.noeud, "note_count", Value::from(compte));
-                w.etape()?;
-                w.poser(
-                    ancienne.noeud,
-                    "updated_at",
-                    Value::from(Utc::now().to_rfc3339()),
-                );
-                let nouvelle = relire(w, &ancienne)?;
-                w.rendre_durable()?;
-                w.index_mut()?.skills.publier(nouvelle);
-                Ok(existait)
+                genre.compter(w, &ancienne)?;
+                Ok(!partants.is_empty())
             },
         )
         .await
@@ -1374,23 +1408,13 @@ impl SkillStore for ObrainGraphStore {
     }
 
     async fn activate_skill(&self, skill_id: Uuid, _query: &str) -> Result<ActivatedSkillContext> {
-        let (skill, activated_notes) = self.lire(|db, etat| {
+        let (skill, activated_notes, relevant_decisions) = self.lire(|db, etat| {
             let e = etat
                 .skills
                 .par_id
                 .get(&skill_id)
                 .ok_or_else(|| anyhow!("Skill not found: {skill_id}"))?;
-            if e.non_resolus > 0 {
-                return refus(
-                    "SkillStore::activate_skill",
-                    format!(
-                        "skill {skill_id} : {} appartenance(s) que ce backend ne résout pas \
-                         (décisions — domaine non porté — ou notes qu'il ne tient pas) ; le \
-                         contexte serait incomplet",
-                        e.non_resolus
-                    ),
-                );
-            }
+            refus_si_membre_illisible("SkillStore::activate_skill", e)?;
             // Current knowledge only, read on the RAW node as Neo4j's query does
             // (`n.energy IS NOT NULL AND n.status IN ['active', 'needs_review'] AND
             // n.superseded_by IS NULL`): the note decoding reads an absent energy as
@@ -1423,11 +1447,12 @@ impl SkillStore for ObrainGraphStore {
                     entity_type: "note".to_string(),
                 })
                 .collect::<Vec<_>>();
-            Ok((e.skill.clone(), notes))
+            let decisions = decisions_de(etat, e, |id| etat.decisions.est_courante(id));
+            let decisions: Vec<DecisionNode> = decisions.into_iter().cloned().collect();
+            Ok((e.skill.clone(), notes, decisions))
         })?;
 
-        // The context text, as `Neo4jClient::activate_skill` assembles it (no
-        // decision: a skill with one was refused above).
+        // The context text, as `Neo4jClient::activate_skill` assembles it.
         let mut parties = vec![format!("## Skill: {}", skill.name)];
         if !skill.description.is_empty() {
             parties.push(skill.description.clone());
@@ -1445,13 +1470,20 @@ impl SkillStore for ObrainGraphStore {
             }
             parties.push(String::new());
         }
+        if !relevant_decisions.is_empty() {
+            parties.push("### Decisions".to_string());
+            parties.extend(relevant_decisions.iter().map(|d| {
+                let choisi = d.chosen_option.as_deref().unwrap_or("N/A");
+                format!("- **{}**: {} (chose: {choisi})", d.description, d.rationale)
+            }));
+        }
         let context_text = parties.join("\n");
 
         self.increment_skill_activation(skill_id).await?;
         Ok(ActivatedSkillContext {
             skill,
             activated_notes,
-            relevant_decisions: vec![],
+            relevant_decisions,
             context_text,
             confidence: 1.0,
         })
@@ -1610,15 +1642,7 @@ impl SkillStore for ObrainGraphStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<PublishedSkill>, usize)> {
-        if tags.is_some_and(|t| !t.is_empty()) {
-            return refus(
-                "SkillStore::search_published_skills",
-                "filtre `tags` : la référence se contredit (Neo4j teste `tags_json`, qu'il \
-                 n'écrit jamais, et ne trouve rien ; le mock teste l'appartenance). Refusé plutôt \
-                 que tranché en silence",
-            );
-        }
-        let q = query.map(str::to_lowercase);
+        let (q, voulues) = (query.map(str::to_lowercase), tags.unwrap_or_default());
         self.lire(|_, etat| {
             let mut liste: Vec<&PublishedSkill> = etat
                 .skills
@@ -1632,6 +1656,7 @@ impl SkillStore for ObrainGraphStore {
                     })
                 })
                 .filter(|p| min_trust.is_none_or(|m| p.trust_score >= m))
+                .filter(|p| voulues.iter().all(|tag| p.tags.contains(tag)))
                 .collect();
             // `ORDER BY ps.trust_score DESC, ps.published_at DESC, ps.id DESC`.
             liste.sort_by(|a, b| {

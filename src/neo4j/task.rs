@@ -497,23 +497,6 @@ impl Neo4jClient {
         Ok(changed > 0)
     }
 
-    /// Assign task to an agent
-    pub async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()> {
-        let q = query(
-            r#"
-            MATCH (t:Task {id: $task_id})
-            MATCH (a:Agent {id: $agent_id})
-            SET t.assigned_to = $agent_id
-            MERGE (a)-[:WORKING_ON]->(t)
-            "#,
-        )
-        .param("task_id", task_id.to_string())
-        .param("agent_id", agent_id);
-
-        self.graph.run(q).await?;
-        Ok(())
-    }
-
     /// Add task dependency
     pub async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
         let q = query(

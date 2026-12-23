@@ -608,7 +608,8 @@ impl Neo4jClient {
 
     /// Add KNOWS relation: Persona -> File (with weight, MERGE + SET)
     /// Accepts both absolute paths (/Users/.../src/foo.rs) and relative paths (src/foo.rs).
-    /// Relative paths are matched with ENDS WITH + '/' prefix guard to avoid partial matches.
+    /// Relative paths are matched with ENDS WITH + '/' prefix guard to avoid partial matches: of
+    /// several files, one of the project of the persona, then the one nearest to the root.
     pub async fn add_persona_file(
         &self,
         persona_id: Uuid,
@@ -626,7 +627,9 @@ impl Neo4jClient {
             r#"
             MATCH (p:Persona {id: $persona_id}), (f:File)
             WHERE f.path ENDS WITH $file_path AND f.path ENDS WITH ('/' + $file_path)
-            WITH p, f ORDER BY length(f.path) LIMIT 1
+            WITH p, f
+            ORDER BY coalesce(f.project_id = p.project_id, false) DESC, size(f.path), f.path
+            LIMIT 1
             MERGE (p)-[r:KNOWS]->(f)
             SET r.weight = $weight
             "#
@@ -665,6 +668,9 @@ impl Neo4jClient {
     }
 
     /// Add KNOWS relation: Persona -> Function (with weight)
+    ///
+    /// The function is named by its identifier (`path:name:line`), or by its name alone, as the API
+    /// does: then every function of this name in the project of the persona.
     pub async fn add_persona_function(
         &self,
         persona_id: Uuid,
@@ -673,7 +679,17 @@ impl Neo4jClient {
     ) -> Result<()> {
         let q = query(
             r#"
-            MATCH (p:Persona {id: $persona_id}), (fn:Function {id: $function_id})
+            MATCH (p:Persona {id: $persona_id})
+            CALL {
+                WITH p
+                MATCH (fn:Function {id: $function_id})
+                RETURN fn
+                UNION
+                WITH p
+                MATCH (fn:Function {name: $function_id})
+                WHERE p.project_id IS NULL OR fn.project_id = p.project_id
+                RETURN fn
+            }
             MERGE (p)-[r:KNOWS]->(fn)
             SET r.weight = $weight
             "#,
@@ -686,11 +702,12 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// Remove KNOWS relation: Persona -> Function
+    /// Remove KNOWS relation: Persona -> Function, by its identifier or by its name
     pub async fn remove_persona_function(&self, persona_id: Uuid, function_id: &str) -> Result<()> {
         let q = query(
             r#"
-            MATCH (p:Persona {id: $persona_id})-[r:KNOWS]->(fn:Function {id: $function_id})
+            MATCH (p:Persona {id: $persona_id})-[r:KNOWS]->(fn:Function)
+            WHERE fn.id = $function_id OR fn.name = $function_id
             DELETE r
             "#,
         )
@@ -1172,8 +1189,8 @@ impl Neo4jClient {
             MERGE (fg:FeatureGraph {name: fg_name, project_id: $project_id})
             ON CREATE SET fg.id = randomUUID(),
                           fg.description = 'Auto-created from fabric community ' + toString(dominant_cid),
-                          fg.created_at = datetime(),
-                          fg.updated_at = datetime(),
+                          fg.created_at = toString(datetime()),
+                          fg.updated_at = toString(datetime()),
                           fg.source = 'auto_community',
                           fg.entry_function = '',
                           fg.build_depth = 0,
@@ -1182,7 +1199,8 @@ impl Neo4jClient {
             // Link community files to the FeatureGraph
             WITH p, fg, community_files, proj
             UNWIND community_files AS cf
-            MERGE (fg)-[:INCLUDES_ENTITY]->(cf)
+            MERGE (fg)-[included:INCLUDES_ENTITY]->(cf)
+            ON CREATE SET included.role = 'support'
 
             // Link FeatureGraph to project
             WITH DISTINCT p, fg, proj
@@ -1273,6 +1291,8 @@ impl Neo4jClient {
             "maintain_personas: stagnation check"
         );
 
+        let thresholds = thresholds.decayed(decay_factor);
+
         // 1. Decay all KNOWS/USES weights by *= decay_factor
         let decay_q = query(
             r#"
@@ -1323,8 +1343,7 @@ impl Neo4jClient {
         if stagnation.is_stagnating {
             let boost_q = query(r#"
                 MATCH (c:Commit)-[:TOUCHES]->(f:File)<-[:KNOWS]-(p:Persona {project_id: $project_id})
-                WHERE c.created_at IS NOT NULL
-                  AND datetime(c.created_at) > datetime() - duration('P7D')
+                WHERE c.timestamp > datetime() - duration('P7D')
                 WITH DISTINCT p
                 SET p.energy = CASE WHEN p.energy + 0.1 > 1.0 THEN 1.0 ELSE p.energy + 0.1 END
                 RETURN count(p) AS boosted
@@ -1508,31 +1527,11 @@ impl Neo4jClient {
             }
         }
 
-        // 4. Update success_rate from AgentExecution history (last 30 days)
-        let _success_q = query(
-            r#"
-            MATCH (p:Persona {project_id: $project_id})
-            OPTIONAL MATCH (ae:AgentExecution)-[:EXECUTED_TASK]->(t:Task {persona: p.id})
-            WHERE ae.started_at > datetime() - duration('P30D')
-            WITH p,
-                 count(ae) AS total_executions,
-                 count(CASE WHEN ae.status = 'completed' THEN 1 END) AS successes
-            WHERE total_executions > 0
-            SET p.success_rate = toFloat(successes) / toFloat(total_executions),
-                p.updated_at = $now
-            "#,
-        )
-        .param("project_id", project_id.to_string())
-        .param("now", chrono::Utc::now().to_rfc3339());
-
-        // Best-effort — AgentExecution schema may not match exactly
-        let _ = self.graph.run(_success_q).await;
-
-        // 5. Auto-scope personas to their best-matching FeatureGraph
+        // 4. Auto-scope personas to their best-matching FeatureGraph
         // Best-effort — if no FeatureGraphs exist yet, this is a no-op
         let _ = self.auto_scope_to_feature_graphs(project_id).await;
 
-        // 6. Reset energy_boost_accumulated for all personas (end of cycle)
+        // 5. Reset energy_boost_accumulated for all personas (end of cycle)
         let reset_q = query(
             r#"
             MATCH (p:Persona {project_id: $project_id})
@@ -1586,33 +1585,14 @@ impl Neo4jClient {
         while let Some(row) = result.next().await? {
             let community_id: i64 = row.get("cid").unwrap_or(0);
             let label: String = row.get("label").unwrap_or_default();
-            let file_count: i64 = row.get("file_count").unwrap_or(0);
             let files: Vec<String> = row.get("files").unwrap_or_default();
 
-            // Derive a suggested name from the community label or common path prefix
-            let suggested_name = if !label.is_empty() && label != "unknown" {
-                label
-                    .to_lowercase()
-                    .replace(' ', "-")
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '-')
-                    .collect::<String>()
-            } else {
-                // Use common path prefix as name
-                derive_name_from_paths(&files)
-            };
-
-            // Confidence: normalized by p90 of actual file count distribution
-            // (adaptive, fallback to /20.0 when not enough data)
-            let confidence = ((file_count as f64) / thresholds.confidence_p90).min(1.0);
-
-            proposals.push(PersonaProposal {
+            proposals.push(PersonaProposal::of(
                 community_id,
-                suggested_name: format!("{}-expert", suggested_name),
-                file_count: file_count as usize,
-                sample_files: files.into_iter().take(5).collect(),
-                confidence,
-            });
+                Some(&label),
+                files,
+                &thresholds,
+            ));
         }
 
         Ok(proposals)
@@ -1635,14 +1615,12 @@ impl Neo4jClient {
             return Ok(vec![]);
         }
 
-        // Normalize: strip leading "./" or "/" for consistent ENDS WITH matching
+        // The end of a path, from a whole component on: `b.rs` is not the end of `ab.rs`
         let normalized: Vec<String> = file_paths
             .iter()
             .map(|p| {
-                p.strip_prefix("./")
-                    .or_else(|| p.strip_prefix('/'))
-                    .unwrap_or(p)
-                    .to_string()
+                let relative = p.strip_prefix("./").or_else(|| p.strip_prefix('/'));
+                format!("/{}", relative.unwrap_or(p))
             })
             .collect();
 
@@ -1651,7 +1629,8 @@ impl Neo4jClient {
             UNWIND $file_paths AS fp
             MATCH (p:Persona {project_id: $project_id, status: "active"})-[k:KNOWS]->(f:File)
             WHERE f.path ENDS WITH fp
-            WITH p, count(DISTINCT f) AS overlap, avg(k.weight) AS avg_weight
+            WITH DISTINCT p, k, f
+            WITH p, count(f) AS overlap, avg(k.weight) AS avg_weight
             RETURN p.id AS persona_id, overlap, avg_weight
             ORDER BY overlap DESC, avg_weight DESC, p.id DESC
             "#,
@@ -1690,7 +1669,7 @@ impl Neo4jClient {
             MATCH (d:Decision {id: $decision_id})-[:AFFECTS]->(target)
             WHERE target:File OR target:Function
             WITH CASE WHEN target:Function
-                THEN [(target)<-[:DEFINES]-(f:File) | f][0]
+                THEN [(target)<-[:CONTAINS]-(f:File) | f][0]
                 ELSE target
             END AS file
             WHERE file IS NOT NULL
@@ -1925,12 +1904,9 @@ impl Neo4jClient {
                  [nb IN notes_b | nb.id] AS note_ids_b
             OPTIONAL MATCH (s1:Note)-[syn:SYNAPSE]->(s2:Note)
             WHERE s1.id IN note_ids_a AND s2.id IN note_ids_b
-            WITH jaccard,
-                 CASE WHEN size(note_ids_a) > 0 AND size(note_ids_b) > 0
-                      THEN toFloat(count(syn)) / toFloat(size(note_ids_a) * size(note_ids_b))
-                      ELSE 0.0
-                 END AS synapse_density
-            RETURN jaccard, synapse_density
+            WITH jaccard, size(note_ids_a) * size(note_ids_b) AS pairs, count(syn) AS synapses
+            RETURN jaccard,
+                   CASE WHEN pairs > 0 THEN toFloat(synapses) / pairs ELSE 0.0 END AS synapse_density
         "#)
         .param("pa", persona_a.to_string())
         .param("pb", persona_b.to_string());
@@ -1962,22 +1938,33 @@ impl Neo4jClient {
 
     /// Merge persona B into persona A: transfer all KNOWS/USES, then delete B.
     pub async fn merge_personas(&self, keep_id: Uuid, merge_id: Uuid) -> Result<()> {
+        if keep_id == merge_id {
+            anyhow::bail!("persona {keep_id} cannot be merged into itself");
+        }
         let q = query(
             r#"
-            // Transfer KNOWS from merge -> keep (MERGE to avoid duplicates)
-            MATCH (merge:Persona {id: $merge_id})-[k:KNOWS]->(f)
-            MATCH (keep:Persona {id: $keep_id})
-            MERGE (keep)-[nk:KNOWS]->(f)
-            ON CREATE SET nk.weight = k.weight, nk.source = "merged"
-            ON MATCH SET nk.weight = CASE WHEN nk.weight < k.weight THEN k.weight ELSE nk.weight END
-            WITH merge, keep
+            MATCH (merge:Persona {id: $merge_id}), (keep:Persona {id: $keep_id})
+
+            // Transfer KNOWS from merge -> keep (MERGE to avoid duplicates). A count is one row,
+            // whether there is something to transfer or not.
+            CALL {
+                WITH merge, keep
+                MATCH (merge)-[k:KNOWS]->(f)
+                MERGE (keep)-[nk:KNOWS]->(f)
+                ON CREATE SET nk.weight = k.weight, nk.source = "merged"
+                ON MATCH SET nk.weight = CASE WHEN nk.weight < k.weight THEN k.weight ELSE nk.weight END
+                RETURN count(*) AS known
+            }
 
             // Transfer USES from merge -> keep
-            OPTIONAL MATCH (merge)-[u:USES]->(n)
-            MERGE (keep)-[nu:USES]->(n)
-            ON CREATE SET nu.weight = u.weight
-            ON MATCH SET nu.weight = CASE WHEN nu.weight < u.weight THEN u.weight ELSE nu.weight END
-            WITH DISTINCT merge
+            CALL {
+                WITH merge, keep
+                MATCH (merge)-[u:USES]->(n)
+                MERGE (keep)-[nu:USES]->(n)
+                ON CREATE SET nu.weight = u.weight
+                ON MATCH SET nu.weight = CASE WHEN nu.weight < u.weight THEN u.weight ELSE nu.weight END
+                RETURN count(*) AS used
+            }
 
             // Delete merged persona
             DETACH DELETE merge
@@ -2159,6 +2146,35 @@ pub struct PersonaProposal {
     pub confidence: f64,
 }
 
+impl PersonaProposal {
+    /// The persona that a community of files suggests: named after its label, else after the deepest
+    /// directory that its files share.
+    pub fn of(
+        community_id: i64,
+        label: Option<&str>,
+        files: Vec<String>,
+        thresholds: &AdaptivePersonaThresholds,
+    ) -> Self {
+        let name = match label.filter(|l| !l.is_empty() && *l != "unknown") {
+            Some(label) => label
+                .to_lowercase()
+                .replace(' ', "-")
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-')
+                .collect(),
+            None => derive_name_from_paths(&files),
+        };
+        Self {
+            community_id,
+            suggested_name: format!("{name}-expert"),
+            file_count: files.len(),
+            // Normalized by the p90 of the actual distribution of the file counts.
+            confidence: (files.len() as f64 / thresholds.confidence_p90).min(1.0),
+            sample_files: files.into_iter().take(5).collect(),
+        }
+    }
+}
+
 /// Derive a persona name from common path prefix of files.
 fn derive_name_from_paths(paths: &[String]) -> String {
     if paths.is_empty() {
@@ -2213,6 +2229,53 @@ pub struct AdaptivePersonaThresholds {
     pub lower_fence: f64,
 }
 
+/// How many weights say something of their distribution.
+pub const MIN_SAMPLE: usize = 10;
+
+impl AdaptivePersonaThresholds {
+    /// The thresholds that the weights of a project give: the default ones for fewer than
+    /// [`MIN_SAMPLE`].
+    pub fn of_weights(weights: &[f64]) -> Self {
+        let sample_size = weights.len();
+        if sample_size < MIN_SAMPLE {
+            return Self {
+                sample_size,
+                ..Default::default()
+            };
+        }
+        let q1 = adaptive_threshold(weights, 0.25, 0.0);
+        let q3 = adaptive_threshold(weights, 0.75, 1.0);
+        Self {
+            prune_cutoff: adaptive_threshold(weights, 0.05, 0.1),
+            weight_outlier_count: detect_outliers(weights, 1.5).len(),
+            sample_size,
+            lower_fence: (q1 - 1.5 * (q3 - q1)).max(0.0),
+            ..Default::default()
+        }
+    }
+
+    /// The same once the weights have decayed by this factor: a percentile of them decays as they do.
+    /// Weights that are all equal would else all fall under it at once.
+    pub fn decayed(self, factor: f64) -> Self {
+        if self.sample_size < MIN_SAMPLE {
+            return self; // the default cutoff is no percentile
+        }
+        Self {
+            prune_cutoff: self.prune_cutoff * factor,
+            lower_fence: self.lower_fence * factor,
+            ..self
+        }
+    }
+
+    /// The same, with how many files the communities of the project have.
+    pub fn with_communities(self, file_counts: &[f64]) -> Self {
+        Self {
+            confidence_p90: adaptive_threshold(file_counts, 0.90, 20.0),
+            ..self
+        }
+    }
+}
+
 impl Default for AdaptivePersonaThresholds {
     fn default() -> Self {
         Self {
@@ -2260,43 +2323,9 @@ impl Neo4jClient {
             }
         }
 
-        let sample_size = weights.len();
-
-        // Not enough data for meaningful statistics — use defaults
-        if sample_size < 10 {
-            tracing::debug!(
-                sample_size,
-                "Not enough KNOWS/USES weights for adaptive thresholds, using defaults"
-            );
-            return Ok(AdaptivePersonaThresholds {
-                sample_size,
-                ..Default::default()
-            });
-        }
-
-        // Prune cutoff = p5 of weights (bottom 5% are pruned)
-        let prune_cutoff = adaptive_threshold(&weights, 0.05, 0.1);
-
-        // Compute lower fence for outlier pruning (Q1 - 1.5*IQR)
-        let mut sorted = weights.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let q1 = adaptive_threshold(&sorted, 0.25, 0.0);
-        let q3 = adaptive_threshold(&sorted, 0.75, 1.0);
-        let iqr = q3 - q1;
-        let lower_fence = (q1 - 1.5 * iqr).max(0.0);
-
-        // Outlier detection (Tukey k=1.5)
-        let outliers = detect_outliers(&weights, 1.5);
-        let weight_outlier_count = outliers.len();
-
-        if weight_outlier_count > 0 {
-            tracing::info!(
-                weight_outlier_count,
-                prune_cutoff,
-                sample_size,
-                "Adaptive thresholds: detected {} outlier KNOWS/USES weights",
-                weight_outlier_count
-            );
+        let thresholds = AdaptivePersonaThresholds::of_weights(&weights);
+        if thresholds.sample_size < MIN_SAMPLE {
+            return Ok(thresholds);
         }
 
         // Confidence normalization: collect community file counts
@@ -2323,24 +2352,9 @@ impl Neo4jClient {
                 file_counts.push(fc as f64);
             }
         }
-
-        let confidence_p90 = adaptive_threshold(&file_counts, 0.90, 20.0);
-
-        tracing::debug!(
-            prune_cutoff,
-            confidence_p90,
-            weight_outlier_count,
-            sample_size,
-            "Computed adaptive persona thresholds"
-        );
-
-        Ok(AdaptivePersonaThresholds {
-            prune_cutoff,
-            confidence_p90,
-            weight_outlier_count,
-            sample_size,
-            lower_fence,
-        })
+        let thresholds = thresholds.with_communities(&file_counts);
+        tracing::debug!(?thresholds, "Computed adaptive persona thresholds");
+        Ok(thresholds)
     }
 }
 

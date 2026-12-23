@@ -3,14 +3,6 @@
 //! notes of one project, and the `SynapseShadowTrace` nodes. The methods are declared in
 //! `analytics.rs`, which delegates here.
 //!
-//! # What serves (7)
-//!
-//! `shadow_synapse_edges`, `reward_shadow_synapses`, `decay_shadow_synapses`,
-//! `record_synapse_shadow_trace`, `list_synapse_shadow_traces`, `get_synapse_shadow_trace`,
-//! `claim_shadow_trace_reward`. `shadow_trace_closures` is NOT here: it reads `AgentExecution`
-//! nodes and the `Task` they point to, which cannot be created without a `Task`
-//! (`planrun.rs`); it stays refused by name.
-//!
 //! # Layout
 //!
 //! - The shadow state of an edge is five properties of the `SYNAPSE` edge itself
@@ -47,6 +39,7 @@
 //!   indexes, as `synapse.rs`.
 //! - **Unordered Cypher results are sorted**: `shadow_synapse_edges` answers per requested id
 //!   (repeats repeated, as `UNWIND`), targets by id.
+//! - `shadow_trace_closures` leaves for later the trace of a task that opening could not read.
 //! - A project id compared as the RAW stored string, as Cypher does (`''` is a project id
 //!   like another, never "no project").
 //!
@@ -81,9 +74,11 @@ use super::trigger::{
     Lecteur,
 };
 use super::{Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::neo4j::models::TaskStatus;
+use crate::neo4j::AgentExecutionNode;
 use crate::neurons::synaptic_shadow::{
     estimate_tokens, ShadowDecayScope, ShadowEdgeRow, ShadowNode, ShadowTraceFilter,
-    SynapseShadowTrace,
+    SynapseShadowTrace, TaskClosure, CLOSURE_KEY,
 };
 use obrain_core::graph::Direction;
 
@@ -606,6 +601,53 @@ impl ObrainGraphStore {
         self.lire(|_, etat| {
             etat.ombres.garde_id(id, "get_synapse_shadow_trace")?;
             Ok(etat.ombres.par_id.get(&id).map(|f| f.valeur.trace.clone()))
+        })
+    }
+
+    /// The traces that the end of a task judges, the oldest first: those whose session has an attempt that
+    /// closed before `avant`. A task attempted again since was started over, whatever else the session
+    /// did; else, once it is completed, it ended quietly. The others are left for later.
+    pub(super) async fn ombres_closes(
+        &self,
+        avant: DateTime<Utc>,
+        limite: usize,
+    ) -> Result<Vec<(Uuid, TaskClosure)>> {
+        self.lire(|_, etat| {
+            etat.ombres.garde_liste("shadow_trace_closures")?;
+            let mut derniers: HashMap<Uuid, DateTime<Utc>> = HashMap::new();
+            let mut closes: HashMap<Uuid, Vec<&AgentExecutionNode>> = HashMap::new();
+            for essai in etat.executions.essais() {
+                let dernier = derniers.entry(essai.task_id).or_insert(essai.started_at);
+                *dernier = essai.started_at.max(*dernier);
+                let clos = essai.completed_at.is_some_and(|le| le < avant);
+                if let Some(session) = essai.session_id.filter(|_| clos) {
+                    closes.entry(session).or_default().push(essai);
+                }
+            }
+            let juger = |f: &Fiche<Ombre>| {
+                let trace = &f.valeur.trace;
+                if trace.rewarded.iter().any(|cle| cle == CLOSURE_KEY) {
+                    return None;
+                }
+                let mut fin = None;
+                for essai in closes.get(&trace.session_id)? {
+                    let Some(tache) = etat.taches.taches.get(&essai.task_id) else {
+                        continue;
+                    };
+                    if derniers[&essai.task_id] > essai.started_at {
+                        fin = Some(TaskClosure::Restarted);
+                        break;
+                    }
+                    if tache.tache.status == TaskStatus::Completed {
+                        fin = Some(TaskClosure::Quiet);
+                    }
+                }
+                Some(((f.valeur.cree, trace.id), fin?))
+            };
+            let mut jugees: Vec<_> = etat.ombres.par_id.values().filter_map(juger).collect();
+            jugees.sort_by_key(|(place, _)| *place);
+            jugees.truncate(limite);
+            Ok(jugees.into_iter().map(|((_, id), fin)| (id, fin)).collect())
         })
     }
 

@@ -379,7 +379,7 @@ pub async fn retract_sharing(
     Path(slug): Path<String>,
     Json(body): Json<RetractRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let _project_id = resolve_project_id(&state, &slug).await?;
+    let project_id = resolve_project_id(&state, &slug).await?;
 
     // Determine content_hash: either provided directly or computed from note_id
     let content_hash = if let Some(hash) = body.content_hash {
@@ -417,6 +417,7 @@ pub async fn retract_sharing(
     // Create audit event
     let event = SharingEvent {
         id: Uuid::new_v4().to_string(),
+        project_id: Some(project_id),
         content_hash: content_hash.clone(),
         artifact_type: "note".into(),
         action: "retracted".into(),

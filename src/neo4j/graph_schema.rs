@@ -14,10 +14,18 @@ use neo4rs::query;
 use uuid::Uuid;
 
 use crate::graph::schema::{
-    CausalStep, CausalWalk, PathNode, RelationShape, SchemaCatalog, TypedPath, CAUSAL_ANCHORS,
-    CAUSAL_TYPES,
+    causal_depth, CausalStep, CausalWalk, PathNode, RelationShape, SchemaCatalog, TypedPath,
+    CAUSAL_ANCHORS, CAUSAL_STEPS, CAUSAL_TYPES,
 };
 use crate::neo4j::client::Neo4jClient;
+
+/// The property that holds the identifier of a node of a causal chain: a commit has its hash.
+fn id_of(label: &str) -> &'static str {
+    match label {
+        "Commit" => "hash",
+        _ => "id",
+    }
+}
 
 impl Neo4jClient {
     /// See [`crate::neo4j::AnalyticsStore::schema_catalog`].
@@ -107,16 +115,17 @@ impl Neo4jClient {
         }
         // Clamped, and an integer: the depth is interpolated into the pattern, never a
         // caller-supplied string.
-        let depth = max_depth.clamp(1, 4);
+        let depth = causal_depth(max_depth);
         let family = CAUSAL_TYPES.join("|");
         let statement = format!(
-            "MATCH (a:{label} {{id: $id}}) \
+            "MATCH (a:{label} {{{key}: $id}}) \
              MATCH p = (a)-[:{family}*1..{depth}]->(b) \
              UNWIND range(0, size(relationships(p)) - 1) AS i \
-             WITH i, relationships(p)[i] AS r, nodes(p)[i + 1] AS n \
-             RETURN i + 1 AS depth, type(r) AS edge, labels(n)[0] AS label, \
-                    n.id AS id, coalesce(n.title, n.name, n.slug, n.path) AS title \
-             ORDER BY depth, n.id ASC LIMIT 200"
+             WITH DISTINCT i, type(relationships(p)[i]) AS edge, nodes(p)[i + 1] AS n \
+             RETURN i + 1 AS depth, edge, labels(n)[0] AS label, coalesce(n.id, n.hash) AS id, \
+                    coalesce(n.title, n.name, n.slug, n.path) AS title \
+             ORDER BY depth, id, edge LIMIT {CAUSAL_STEPS}",
+            key = id_of(label),
         );
         let mut rows = self
             .graph
@@ -162,8 +171,9 @@ impl Neo4jClient {
                 .graph
                 .execute(
                     query(&format!(
-                        "MATCH (n:{0} {{id: $id}}) MATCH (n)-[r:{1}]->() RETURN count(r) AS n",
+                        "MATCH (n:{0} {{{1}: $id}}) MATCH (n)-[r:{2}]->() RETURN count(r) AS n",
                         step.label,
+                        id_of(&step.label),
                         CAUSAL_TYPES.join("|")
                     ))
                     .param("id", step.id.clone()),
@@ -210,8 +220,9 @@ impl Neo4jClient {
             anyhow::bail!("the path needs two distinct nodes, got {from_label} {from_id} twice");
         }
         // Clamped, and an integer: the depth is interpolated, never a caller string.
-        let depth = max_depth.clamp(1, 4);
+        let depth = causal_depth(max_depth);
         let family = CAUSAL_TYPES.join("|");
+        let (from_key, to_key) = (id_of(from_label), id_of(to_label));
         let node = |label: &str, id: &str| PathNode {
             label: label.to_string(),
             id: id.to_string(),
@@ -221,7 +232,7 @@ impl Neo4jClient {
             .graph
             .execute(
                 query(&format!(
-                    "MATCH (a:{from_label} {{id: $src}}) MATCH (b:{to_label} {{id: $dst}}) \
+                    "MATCH (a:{from_label} {{{from_key}: $src}}) MATCH (b:{to_label} {{{to_key}: $dst}}) \
                      RETURN count(*) AS n"
                 ))
                 .param("src", from_id.to_string())
@@ -249,10 +260,10 @@ impl Neo4jClient {
             .graph
             .execute(
                 query(&format!(
-                    "MATCH (a:{from_label} {{id: $src}}), (b:{to_label} {{id: $dst}}) \
+                    "MATCH (a:{from_label} {{{from_key}: $src}}), (b:{to_label} {{{to_key}: $dst}}) \
                      MATCH p = shortestPath((a)-[:{family}*1..{depth}]->(b)) \
                      RETURN [n IN nodes(p) | labels(n)[0]] AS labels, \
-                            [n IN nodes(p) | n.id] AS ids, \
+                            [n IN nodes(p) | coalesce(n.id, n.hash)] AS ids, \
                             [n IN nodes(p) | coalesce(n.title, n.name, n.slug, n.path)] AS titles, \
                             [r IN relationships(p) | type(r)] AS edges"
                 ))
@@ -279,8 +290,7 @@ impl Neo4jClient {
         Ok(result)
     }
 
-    /// The agent node of an id, when it exists — the read `assign_task` has always had
-    /// without a writer, now that [`Neo4jClient::ensure_agent`] writes it.
+    /// The agent node of an id, when it exists.
     pub async fn find_agent(&self, agent_id: Uuid) -> Result<Option<(String, Option<String>)>> {
         let mut rows = self
             .graph

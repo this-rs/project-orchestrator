@@ -88,7 +88,7 @@ use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
@@ -164,6 +164,10 @@ impl IndexProjets {
     /// domains that attach to a project).
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
         self.par_id.get(&id).map(|e| e.noeud)
+    }
+
+    pub(super) fn id_du_slug(&self, slug: &str) -> Option<Uuid> {
+        self.par_slug.get(slug).copied()
     }
 
     /// Is there a project of this id? Read by the other domains' creations (a
@@ -730,6 +734,7 @@ const LABELS_PAR_DOMAINE: &[(&str, &[&str])] = &[
         &["Workspace", "WorkspaceMilestone", "Resource", "Component"],
     ),
     ("notes", &["Note"]),
+    ("graphe de code", super::code::LABELS),
     ("agents", &["Agent"]),
     ("épistémique", super::epistemique::LABELS),
     (
@@ -833,19 +838,23 @@ impl Horodatage {
     }
 }
 
-/// Set `cle` to now on the project, if it exists, inside the caller's write:
-/// `commit.rs` stamps `last_co_change_computed_at` in the same write as the
-/// co-change edges, so the edges are never durable without their timestamp.
+/// Until when the commits of a project were counted in its co-changes.
+pub(super) const CO_CHANGEMENTS_CALCULES: &str = "last_co_change_computed_at";
+
+/// Set `cle` to `date` on the project, if it exists, inside the caller's write:
+/// `code/changements.rs` dates the co-changes of a project in the write that draws
+/// them, so they are never durable without their date.
 /// `None`: no such project, nothing written.
 pub(super) fn poser_horodatage(
     w: &mut Ecriture<'_>,
     id: Uuid,
     cle: &str,
+    date: DateTime<Utc>,
 ) -> Result<Option<Horodatage>> {
     let Some(noeud) = w.index()?.projets.par_id.get(&id).map(|e| e.noeud) else {
         return Ok(None);
     };
-    w.poser(noeud, cle, Value::from(Utc::now().to_rfc3339()));
+    w.poser(noeud, cle, Value::from(date.to_rfc3339()));
     let entree = w.apres_ecriture(Entree::decoder(w.db, noeud))?;
     Ok(Some(Horodatage { id, entree }))
 }
@@ -880,7 +889,7 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let Some(horodatage) = poser_horodatage(w, id, cle)? else {
+                let Some(horodatage) = poser_horodatage(w, id, cle, Utc::now())? else {
                     return Ok(());
                 };
                 w.rendre_durable()?;

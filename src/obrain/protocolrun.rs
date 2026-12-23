@@ -117,9 +117,6 @@ const SUPPRESSION: &str = task::SUPPRESSION;
 /// The depth of `get_run_tree` below its root (`CHILD_OF*1..5`).
 const PROFONDEUR_ARBRE: usize = 5;
 
-/// The methods of `ProtocolRunStore` refused on every call: none.
-pub const REFUSEES: &[&str] = &[];
-
 /// What a note or a decision has to the run it was produced in.
 const PRODUIT_PENDANT: &str = "PRODUCED_DURING";
 /// How much of an artefact `get_run_outcomes` quotes, in bytes.

@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ use project_orchestrator::obrain::{
     Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::orchestrator::ContextBuilder;
-use project_orchestrator::plan::{AgentContext, PlanManager};
+use project_orchestrator::plan::{AgentContext, ContextNote, PlanManager};
 use project_orchestrator::protocol::{ProtocolTransition, RuntimeState};
 use project_orchestrator::runner::{RunnerState, TriggerSource};
 use uuid::Uuid;
@@ -547,10 +548,10 @@ async fn a_note_reaches_a_commit_under_its_hash() {
     assert_eq!(reached[0].source_entity, hash);
 }
 
-/// `AFFECTS` leads from a decision to any entity, `SYNAPSE` from a note to a note or a decision:
-/// asked for, the walk refuses by name. The relations of the code lead to neither.
+/// A relation that leads to nothing gives the notes of the entity itself. The walk across projects is
+/// not ported.
 #[tokio::test]
-async fn a_walk_that_is_not_ported_refuses_by_name() {
+async fn a_walk_that_leads_nowhere_gives_the_notes_of_the_entity() {
     let dir = tempfile::tempdir().unwrap();
     let s = open(&dir.path().join("base")).await;
     let w = World::new();
@@ -569,8 +570,8 @@ async fn a_walk_that_is_not_ported_refuses_by_name() {
         (EntityType::Note, &["synapse"][..]),
         (EntityType::Decision, &["CONTAINS", "SYNAPSE"][..]),
     ] {
-        let refusal = not_ported(asked(kind, relations, false).await);
-        assert_eq!(refusal, NonPorte("NoteStore::get_propagated_notes"));
+        let own = asked(kind.clone(), relations, false).await;
+        assert_eq!(own.unwrap().len(), 3, "{kind}");
     }
     let widened = not_ported(asked(EntityType::Task, &[], true).await);
     assert_eq!(widened, NonPorte("NoteStore::get_propagated_notes"));
@@ -752,8 +753,7 @@ async fn context_of(s: &Arc<ObrainGraphStore>, e: &LinkedEntities) -> anyhow::Re
 }
 
 /// The context of a task is read whole: its steps, what its plan requires, its decisions, the notes
-/// of the task and of the plan, each of them once. A task linked to a file, which only a base
-/// written elsewhere has, refuses: the files are of the code, that is not ported.
+/// of the task and of the plan, each of them once, and the files it is linked to with their notes.
 #[tokio::test]
 async fn the_context_of_a_task_is_read_on_this_backend() {
     let dir = tempfile::tempdir().unwrap();
@@ -769,6 +769,20 @@ async fn the_context_of_a_task_is_read_on_this_backend() {
     let of_plan = a_note(Some(w.e.project.id), "of the plan only");
     s.create_note(&of_plan).await.unwrap();
     w.link(&s, &of_plan, &EntityType::Plan).await.unwrap();
+    let file = FileNode {
+        path: "/src/lib.rs".into(),
+        language: "rust".into(),
+        hash: "h".into(),
+        last_parsed: Utc::now(),
+        project_id: Some(w.e.project.id),
+    };
+    s.upsert_file(&file).await.unwrap();
+    let of_file = a_note(Some(w.e.project.id), "of the file only");
+    s.create_note(&of_file).await.unwrap();
+    s.link_note_to_entity(of_file.id, &EntityType::File, &file.path, None, None)
+        .await
+        .unwrap();
+    let ids = |notes: &[ContextNote]| -> BTreeSet<Uuid> { notes.iter().map(|n| n.id).collect() };
 
     let given = context_of(&s, &w.e).await.unwrap();
     assert_eq!(given.task.id, w.e.task.id);
@@ -778,28 +792,25 @@ async fn the_context_of_a_task_is_read_on_this_backend() {
     assert_eq!(constraints, [w.e.constraint.id]);
     let decisions: Vec<Uuid> = given.decisions.iter().map(|x| x.id).collect();
     assert_eq!(decisions, [decision.id]);
-    let mut notes: Vec<Uuid> = given.notes.iter().map(|x| x.id).collect();
-    let mut expected: Vec<Uuid> = w.notes.iter().chain([&of_plan]).map(|n| n.id).collect();
-    notes.sort();
-    expected.sort();
-    assert_eq!(notes, expected);
+    let expected: BTreeSet<Uuid> = w.notes.iter().chain([&of_plan]).map(|n| n.id).collect();
+    assert_eq!(given.notes.len(), expected.len());
+    assert_eq!(ids(&given.notes), expected);
 
-    s.close().await.unwrap();
-    drop(s);
-    let task = w.e.id(&EntityType::Task);
-    on_the_engine(&base, move |db| {
-        let file = db.create_node(&["File"]);
-        db.set_node_property(file, "path", Value::from("/src/lib.rs"));
-        db.create_edge(node_of(db, "Task", "id", &task), file, "MODIFIES");
-    })
-    .await;
-    let s = Arc::new(open(&base).await);
-    let refusal = not_ported(context_of(&s, &w.e).await);
-    assert_eq!(refusal, NonPorte("PlanStore::get_task_with_full_details"));
+    assert!(given.target_files.is_empty());
+
+    let files = [file.path];
+    s.link_task_to_files(w.e.task.id, &files).await.unwrap();
+    let given = context_of(&s, &w.e).await.unwrap();
+    let [shown] = &given.target_files[..] else {
+        panic!("one file: {:?}", given.target_files)
+    };
+    assert_eq!(shown.path, files[0]);
+    assert_eq!(ids(&shown.notes), BTreeSet::from([of_file.id]));
+    assert_eq!(ids(&given.notes), expected);
 }
 
-/// What could not be read of the sessions started for a task is named; files discussed, which only
-/// a base written elsewhere holds, refuse.
+/// What could not be read of the sessions started for a task is named, and so is a file that one of
+/// them discussed.
 #[tokio::test]
 async fn the_sessions_of_a_task_that_could_not_be_read_are_named() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -875,17 +886,13 @@ async fn the_sessions_of_a_task_that_could_not_be_read_are_named() {
             continue;
         }
         match damage {
-            Damage::Started | Damage::Parent => refused(data, "partielle"),
+            Damage::Started | Damage::Parent | Damage::Discussed => refused(data, "partielle"),
             // The oldest first; the child that does not read counts for one all the same.
             Damage::Child => {
                 let shown = &data.unwrap()[&ids[0]].sessions;
                 let shown = shown.iter().map(|x| (&x.session_id, x.child_count));
                 assert_eq!(shown.collect::<Vec<_>>(), [(&before, 0), (&started, 2)]);
             }
-            Damage::Discussed => assert_eq!(
-                not_ported(data),
-                NonPorte("PlanStore::get_task_enrichment_data")
-            ),
             Damage::Step => unreachable!(),
         }
         // The counts say nothing of the sessions. Another spelling names no task.
@@ -946,9 +953,10 @@ async fn a_note_written_elsewhere_is_neither_an_orphan_nor_stale() {
     })
     .await;
     let s = open(&base).await;
+    // The file does not read: it is all that the report names.
     let report = &s.rapport_d_ouverture().en_quarantaine;
-    let named = report.iter().filter(|r| r.contains("vers un nœud `File`"));
-    assert_eq!(named.count(), 1, "{report:?}");
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert!(report[0].contains("File"), "{report:?}");
     let links = s.get_project_note_entity_links(e.project.id).await;
     refused(links, "incomplète");
     let anchored = s.anchor_orphan_notes_to_project(e.project.id).await;

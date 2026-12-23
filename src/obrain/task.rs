@@ -13,11 +13,7 @@
 //! `get_plan_dependency_graph`, `get_plan_critical_path`, `compute_waves`,
 //! `get_day_plan`, `set_day_plan`, `add_to_day`, `remove_from_day`.
 //!
-//! REFUSED by name ([`REFUS`], each with its cause): `assign_task` (the `Agent`
-//! node and its `WORKING_ON` edge), `analyze_task_impact` (`MODIFIES` and
-//! `IMPORTS` between `File` nodes: the code domain), `get_task_enrichment_counts`
-//! and `get_task_enrichment_data` (notes linked to a task, chat sessions spawned
-//! for it, files discussed: domains whose task side is not ported).
+//! The files that a task `MODIFIES` are read from the code graph (`code/changements.rs`).
 //!
 //! # Layout (the Neo4j one)
 //!
@@ -76,9 +72,8 @@
 //! - Anything this index cannot account for refuses instead of answering partly:
 //!   an id reserved by a quarantined node, a plan or task whose base holds a node
 //!   or an edge the index could not read (`incomplets`), and a task or step
-//!   carrying an edge of an unported domain (`etrangeres`) for the reads and the
-//!   cascade that would reach it (`delete_task`, `delete_step`,
-//!   `get_task_with_full_details` for `MODIFIES`). No ported domain writes such an
+//!   carrying an edge of an unported domain (`etrangeres`) for the cascade that would
+//!   reach it (`delete_task`, `delete_step`). No ported domain writes such an
 //!   edge; only a migrated or foreign base can hold one.
 //!
 //! # Atomicity
@@ -113,7 +108,7 @@
 //! durable (the WAL fsync of `mod.rs`).
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{NaiveDate, Utc};
@@ -126,7 +121,7 @@ use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
 use super::note::ancres;
 use super::{
-    commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
+    code, commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
     RapportOuverture,
 };
 use crate::neo4j::models::*;
@@ -141,38 +136,17 @@ pub(super) const A_TACHE: &str = "HAS_TASK";
 pub(super) const A_ETAPE: &str = "HAS_STEP";
 const A_DEPEND: &str = "DEPENDS_ON";
 const A_INCLUT: &str = "INCLUDES";
-/// What a task produced, read by the modules that write it.
-const PRODUIT: [(&str, &str); 2] = [(decision::ECLAIRE, "Decision"), (commit::RESOUT, "Commit")];
+/// What a task produced or changes, read by the modules that write it.
+const PRODUIT: [(&str, &str); 3] = [
+    (decision::ECLAIRE, "Decision"),
+    (commit::RESOUT, "Commit"),
+    (code::MODIFIE, "File"),
+];
 const EXECUTE: (&str, &str) = ("EXECUTES", "AgentExecution");
 /// The draft marker of a creation: present from its first record to its last.
 pub(super) const BROUILLON: &str = "_brouillon";
 /// The marker of a deletion: set first, the node goes last.
 pub(super) const SUPPRESSION: &str = "_suppression";
-
-/// The task-and-step methods of `PlanStore` refused on every call, with their
-/// cause. Listed in `plan::REFUSEES` too (the accounting).
-pub const REFUS: &[(&str, &str)] = &[
-    (
-        "PlanStore::assign_task",
-        "l'assignation écrit l'arête WORKING_ON depuis le nœud Agent (`MATCH (a:Agent)`) : \
-         domaine Agent non porté ; répondre Ok sans rien écrire serait le no-op silencieux de \
-         Neo4j quand l'agent manque, pas une assignation",
-    ),
-    (
-        "PlanStore::analyze_task_impact",
-        "lit les arêtes MODIFIES (Task→File) et IMPORTS (File→File) : domaine code non porté",
-    ),
-];
-
-/// The refusal of `methode`, with its cause from [`REFUS`].
-pub(super) fn refus<T>(methode: &'static str) -> Result<T> {
-    let cause = REFUS
-        .iter()
-        .find(|(m, _)| *m == methode)
-        .map(|(_, c)| *c)
-        .unwrap_or("non porté");
-    Err(anyhow::Error::new(NonPorte(methode)).context(cause))
-}
 
 // ============================================================================
 // Names and values
@@ -441,6 +415,8 @@ struct EntreeJour {
 pub(super) struct IndexTaches {
     pub(super) taches: HashMap<Uuid, EntreeTache>,
     par_plan: HashMap<Uuid, HashSet<Uuid>>,
+    /// The tasks that say a file of this name among theirs: the last component of the path.
+    par_fichier: HashMap<String, BTreeSet<Uuid>>,
     pub(super) etapes: HashMap<Uuid, EntreeEtape>,
     pub(super) par_tache: HashMap<Uuid, HashSet<Uuid>>,
     /// task → (the task it depends on → the `DEPENDS_ON` edge).
@@ -458,17 +434,52 @@ pub(super) struct IndexTaches {
     jours_incomplets: HashMap<(Uuid, String), Vec<String>>,
 }
 
+/// The last component of a path.
+fn nom_du_fichier(chemin: &str) -> &str {
+    chemin.rsplit('/').next().unwrap_or(chemin)
+}
+
 impl IndexTaches {
     fn inscrire_tache(&mut self, e: EntreeTache) {
         self.par_plan.entry(e.plan).or_default().insert(e.tache.id);
+        self.nommer_les_fichiers(&e.tache);
         self.taches.insert(e.tache.id, e);
     }
 
     /// A new decoded state of a task already indexed.
     fn publier_tache(&mut self, id: Uuid, tache: TaskNode) {
+        self.oublier_les_fichiers(id);
+        self.nommer_les_fichiers(&tache);
         if let Some(e) = self.taches.get_mut(&id) {
             e.tache = tache;
         }
+    }
+
+    fn nommer_les_fichiers(&mut self, tache: &TaskNode) {
+        for chemin in &tache.affected_files {
+            let taches = self.par_fichier.entry(nom_du_fichier(chemin).to_string());
+            taches.or_default().insert(tache.id);
+        }
+    }
+
+    fn oublier_les_fichiers(&mut self, id: Uuid) {
+        let tache = self.taches.get(&id).map(|e| &e.tache);
+        for chemin in tache.into_iter().flat_map(|t| &t.affected_files) {
+            let nom = nom_du_fichier(chemin);
+            if let Some(taches) = self.par_fichier.get_mut(nom) {
+                taches.remove(&id);
+                if taches.is_empty() {
+                    self.par_fichier.remove(nom);
+                }
+            }
+        }
+    }
+
+    /// The tasks that say a file of the same name as this one among theirs.
+    pub(super) fn par_nom_de_fichier(&self, chemin: &str) -> impl Iterator<Item = &TaskNode> {
+        let taches = self.par_fichier.get(nom_du_fichier(chemin));
+        let taches = taches.into_iter().flatten();
+        taches.filter_map(|id| self.taches.get(id).map(|e| &e.tache))
     }
 
     pub(super) fn inscrire_etape(&mut self, e: EntreeEtape) {
@@ -492,6 +503,7 @@ impl IndexTaches {
         for etape in self.par_tache.remove(&id).unwrap_or_default() {
             self.etapes.remove(&etape);
         }
+        self.oublier_les_fichiers(id);
         if let Some(e) = self.taches.remove(&id) {
             if let Some(s) = self.par_plan.get_mut(&e.plan) {
                 s.remove(&id);
@@ -553,7 +565,7 @@ impl IndexTaches {
     }
 
     /// The tasks of a plan, in the plan-task order.
-    fn taches_du_plan(&self, plan: Uuid) -> Vec<&TaskNode> {
+    pub(super) fn taches_du_plan(&self, plan: Uuid) -> Vec<&TaskNode> {
         let mut v = self.taches_du_plan_brutes(plan);
         v.sort_by(|a, b| ordre_du_plan(a, b));
         v
@@ -1012,7 +1024,7 @@ impl IndexTaches {
                     _ if EXECUTE == (t.as_str(), etiquette(source).as_str()) => {}
                     // Read by `conversations.rs`, from the session's side.
                     conversations::ASSOCIE if etiquette(source) == "ChatSession" => {}
-                    ancres::LIEN if etiquette(source) == "Note" => {}
+                    ancres::LIEN if ancres::ETIQUETTES.contains(&etiquette(source).as_str()) => {}
                     _ => etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source))),
                 }
             }
@@ -1036,8 +1048,9 @@ impl IndexTaches {
             }
             for (source, a) in store.edges_from(*noeud, Direction::Incoming) {
                 let t = type_de(a).unwrap_or_default();
-                let d_une_note = t == ancres::LIEN && etiquette(source) == "Note";
-                if !(d_une_note || t == A_ETAPE && tache_de_noeud.contains_key(&source)) {
+                let du_savoir =
+                    t == ancres::LIEN && ancres::ETIQUETTES.contains(&etiquette(source).as_str());
+                if !(du_savoir || t == A_ETAPE && tache_de_noeud.contains_key(&source)) {
                     etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source)));
                 }
             }
@@ -1361,31 +1374,13 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn tache_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>> {
+        let modifies_files = self.fichiers_de_la_tache(task_id).await?;
         self.lire(|_, etat| {
             let idx = &etat.taches;
             let Some(e) = idx.tache(task_id)? else {
                 return Ok(None);
             };
             idx.complet(task_id)?;
-            let hors: Vec<&String> = e
-                .etrangeres
-                .iter()
-                .filter(|a| a.starts_with("MODIFIES "))
-                .collect();
-            if !hors.is_empty() {
-                return Err(
-                    anyhow::Error::new(NonPorte("PlanStore::get_task_with_full_details")).context(
-                        format!(
-                            "la tâche {task_id} porte des arêtes d'un domaine non porté ({}) : \
-                             ses fichiers ne peuvent pas être lus ici",
-                            hors.iter()
-                                .map(|s| s.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ),
-                );
-            }
             let mut depends_on: Vec<Uuid> = idx
                 .deps
                 .get(&task_id)
@@ -1399,9 +1394,7 @@ impl ObrainGraphStore {
                 steps: step::etapes_triees(idx, task_id),
                 decisions: etat.decisions.de_la_tache(task_id)?,
                 depends_on,
-                // No ported domain can link a file to a task (see the module doc), and a
-                // foreign one refuses above: this is exact.
-                modifies_files: vec![],
+                modifies_files,
             }))
         })
     }
@@ -1582,22 +1575,19 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn tache_supprimer(&self, task_id: Uuid) -> Result<TaskDeletion> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let suppression = {
-                    let etat = w.index()?;
-                    let methode = "PlanStore::delete_task (cascade)";
-                    SuppressionDeTaches::preparer(w.db, &etat, HashSet::from([task_id]), methode)?
-                };
-                if suppression.taches.is_empty() {
-                    return Ok(TaskDeletion::default());
-                }
-                ecritures(w, |w| suppression.ecrire(w))?;
-                w.rendre_durable()?;
-                Ok(suppression.oublier(&mut *w.index_mut()?))
-            },
-        )
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let suppression = {
+                let etat = w.index()?;
+                let methode = "PlanStore::delete_task (cascade)";
+                SuppressionDeTaches::preparer(w.db, &etat, HashSet::from([task_id]), methode)?
+            };
+            if suppression.taches.is_empty() {
+                return Ok(TaskDeletion::default());
+            }
+            ecritures(w, |w| suppression.ecrire(w))?;
+            w.rendre_durable()?;
+            Ok(suppression.oublier(&mut *w.index_mut()?))
+        })
         .await
     }
 

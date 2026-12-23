@@ -92,10 +92,6 @@ const BROUILLON: &str = "_brouillon";
 /// deleted, gone with the environment. Opening finishes what carries it.
 const SUPPRESSION: &str = "_suppression";
 
-/// The methods this domain refuses by name: none is left. Kept for the accounting
-/// (`mod.rs`), which reads one list per domain.
-pub const REFUSEES: &[&str] = &[];
-
 /// A property lookup over one node: `None` for an absent or null property.
 type Lecture<'a> = &'a dyn Fn(&str) -> Option<Value>;
 

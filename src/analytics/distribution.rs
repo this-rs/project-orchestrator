@@ -206,7 +206,8 @@ pub fn adaptive_threshold(values: &[f64], percentile: f64, fallback: f64) -> f64
     let lo = idx.floor() as usize;
     let hi = (idx.ceil() as usize).min(n - 1);
     let frac = idx - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    // Exact between two equal values: what is compared with it must not fall under it by a rounding.
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
 }
 
 /// Identify statistical outliers using the IQR fence method.

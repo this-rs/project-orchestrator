@@ -728,7 +728,7 @@ impl Neo4jClient {
                 r.propagation_source = 'structural',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -746,7 +746,7 @@ impl Neo4jClient {
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f1:File)
             MATCH (n:Note)-[existing:LINKED_TO]->(f1)
             WHERE existing.propagated IS NULL OR existing.propagated = false
-            MATCH (f1)-[:CO_CHANGED]->(f2:File)<-[:CONTAINS]-(p)
+            MATCH (f1)-[:CO_CHANGED]-(f2:File)<-[:CONTAINS]-(p)
             WHERE f1 <> f2 AND NOT (n)-[:LINKED_TO]->(f2)
             MERGE (n)-[r:LINKED_TO]->(f2)
             ON CREATE SET
@@ -754,7 +754,7 @@ impl Neo4jClient {
                 r.propagation_source = 'co_changed',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -838,7 +838,7 @@ impl Neo4jClient {
                     r.propagation_source = 'semantic',
                     r.similarity_score = score,
                     r.last_verified = datetime()
-                RETURN count(r) AS cnt
+                RETURN count(DISTINCT r) AS cnt
                 "#,
             )
             .param("k", 5i64)
@@ -897,7 +897,7 @@ impl Neo4jClient {
                 r.propagation_source = 'semantic_creation',
                 r.similarity_score = score,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -941,7 +941,7 @@ impl Neo4jClient {
                 r.propagated = true,
                 r.propagation_source = 'project_fallback',
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("pid", project_id.to_string());
@@ -987,7 +987,7 @@ impl Neo4jClient {
                 r.propagation_source = 'feature_graph',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -1030,7 +1030,7 @@ impl Neo4jClient {
                 r.propagation_source = 'skill_member',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -1074,7 +1074,7 @@ impl Neo4jClient {
                 r.propagation_source = 'protocol_skill',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -1154,7 +1154,7 @@ impl Neo4jClient {
                 r.propagation_source = 'feature_graph',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -1194,7 +1194,7 @@ impl Neo4jClient {
                 r.propagation_source = 'skill_member',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -1239,7 +1239,7 @@ impl Neo4jClient {
                 r.propagation_source = 'protocol_skill',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -1655,9 +1655,9 @@ impl Neo4jClient {
               AND (NOT $consent_cross OR coalesce(n.project_id, '') IN ['', $consent_reader]
                    OR coalesce(n.sharing_consent, 'not_set') <> 'explicit_deny')
             WITH n, source, path, length(path) - 1 AS distance,
-                 [node IN nodes(path) | coalesce(node.name, node.path, node.id)] AS path_names,
+                 [node IN nodes(path) | coalesce(node.name, node.path, node.id, node.hash)] AS path_names,
                  [r IN relationships(path) | type(r)] AS rel_types,
-                 [r IN tail(relationships(path)) | CASE type(r) WHEN 'SYNAPSE' THEN coalesce(r.weight, 0.5) ELSE null END] AS hop_weights
+                 [r IN tail(relationships(path)) | CASE type(r) WHEN 'SYNAPSE' THEN coalesce(r.weight, 0.5) ELSE -1.0 END] AS hop_weights
             WITH n, source, distance, path_names, rel_types, hop_weights,
                  CASE n.importance
                      WHEN 'critical' THEN 1.0
@@ -1692,9 +1692,23 @@ impl Neo4jClient {
                  * (1.0 - COALESCE(n.scar_intensity, 0.0) * 0.5)
                  * (0.4 + COALESCE(n.energy, 0.5) * 0.6) AS score
             WHERE score >= $min_score
-            RETURN DISTINCT n, score, coalesce(source.name, source.path, source.id) AS source_entity,
-                   path_names, distance, avg_path_pagerank,
-                   tail(rel_types) AS relation_path, path_rel_weight, hop_weights
+            // A note once, by the path that gives it its best score: a file that ten others
+            // import, all linked to one note, has that note once.
+            WITH n, score, distance, avg_path_pagerank, path_rel_weight, hop_weights, path_names,
+                 coalesce(source.name, source.path, source.id, source.hash) AS source_entity,
+                 tail(rel_types) AS relation_path
+            ORDER BY score DESC, distance, source_entity
+            WITH n, collect({{
+                score: score, distance: distance, source_entity: source_entity,
+                path_names: path_names, avg_path_pagerank: avg_path_pagerank,
+                relation_path: relation_path, path_rel_weight: path_rel_weight,
+                hop_weights: hop_weights
+            }})[0] AS best
+            RETURN n, best.score AS score, best.source_entity AS source_entity,
+                   best.path_names AS path_names, best.distance AS distance,
+                   best.avg_path_pagerank AS avg_path_pagerank,
+                   best.relation_path AS relation_path,
+                   best.path_rel_weight AS path_rel_weight, best.hop_weights AS hop_weights
             ORDER BY score DESC, n.id DESC
             LIMIT $limit
             "#,
@@ -1745,14 +1759,10 @@ impl Neo4jClient {
 
             let rel_types: Vec<String> = row.get("relation_path").unwrap_or_default();
             let path_rel_weight: Option<f64> = row.get::<f64>("path_rel_weight").ok();
-            // hop_weights: parallel array — null for structural, f64 for SYNAPSE
+            // hop_weights: parallel array — negative for structural, the strength for SYNAPSE
             let hop_weights: Vec<Option<f64>> = row
                 .get::<Vec<f64>>("hop_weights")
-                .map(|ws| {
-                    ws.into_iter()
-                        .map(|w| if w == 0.0 { None } else { Some(w) })
-                        .collect()
-                })
+                .map(|ws| ws.into_iter().map(|w| (w >= 0.0).then_some(w)).collect())
                 .unwrap_or_else(|_| vec![None; rel_types.len()]);
 
             // Build RelationHop vec combining type + weight info

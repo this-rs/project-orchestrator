@@ -5,7 +5,20 @@
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 
+pub mod analysis;
+pub mod code_graph;
+pub mod code_vectors;
+pub mod documents;
+pub mod feature_graphs;
 pub mod harness;
+pub mod knowledge;
 pub mod linked_entities;
 pub mod metamorphic;
+pub mod on_obrain;
+pub mod paths;
+pub mod personas;
+pub mod sharing;
+pub mod sweeps;
 pub mod throwaway;
+pub mod trajectories;
+pub mod vectors;

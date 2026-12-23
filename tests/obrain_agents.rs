@@ -24,8 +24,7 @@ use project_orchestrator::notes::models::{
 };
 use project_orchestrator::notes::Note;
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_analytics, Creation, Interruption, NonPorte, ObrainGraphStore,
-    MARQUEUR_PO, SCHEMA_PO,
+    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::models::Protocol;
 use uuid::Uuid;
@@ -1082,8 +1081,8 @@ fn a_decision(at_s: i64, text: &str) -> DecisionNode {
 }
 
 /// `get_project_decisions_for_graph`: the project's decisions in `(decided_at, id)` order,
-/// each with an empty `AFFECTS` list (none can be written here), the other project's
-/// decisions out; a migrated `AFFECTS` or `INFORMED_BY` edge refuses by name.
+/// each with what it affects, the other project's decisions out. One that affects what could not be
+/// read refuses, for its project alone.
 #[tokio::test]
 async fn project_decisions_for_the_graph_are_exact_or_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -1116,6 +1115,15 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
         vec![early.id, late.id]
     );
     assert!(got.iter().all(|(_, a)| a.is_empty()));
+    let of_q = q.id.to_string();
+    store
+        .add_decision_affects(late.id, "Project", &of_q, None)
+        .await
+        .unwrap();
+    let affects = store.get_project_decisions_for_graph(p.id).await.unwrap();
+    assert!(affects[0].1.is_empty());
+    assert_eq!(affects[1].1[0].entity_id, of_q);
+    assert_eq!(affects[1].1[0].entity_name.as_ref(), Some(&q.name));
     assert_eq!(got[0].0.description, "early");
     assert_eq!(got[0].0.alternatives, vec!["a".to_string()]);
     assert!(store
@@ -1126,14 +1134,14 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
     store.close().await.unwrap();
     drop(store);
 
-    // A decision of THIS project carrying AFFECTS: refused. One of ANOTHER project: served.
-    let (lid, oid) = (late.id, other.id);
+    // A decision of THIS project that affects a file with neither hash nor language: refused. One of
+    // ANOTHER project: served.
+    let lid = late.id;
     with_engine(&base, move |db| {
         let d = node_of(db, "Decision", lid);
         let t = db.create_node(&["File"]);
         db.set_node_property(t, "path", Value::from("a.rs"));
         db.create_edge(d, t, "AFFECTS");
-        let _ = oid;
     })
     .await;
     let store = open(&base).await;
@@ -1141,11 +1149,7 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
         .get_project_decisions_for_graph(p.id)
         .await
         .unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("AnalyticsStore::get_project_decisions_for_graph")),
-        "{e:#}"
-    );
+    assert!(format!("{e:#}").contains("partielle"), "{e:#}");
     assert_eq!(
         store
             .get_project_decisions_for_graph(q.id)
@@ -1311,17 +1315,21 @@ async fn project_constraints_follow_the_reference_edge_not_has_plan() {
         .is_empty());
 }
 
-/// `get_chat_graph_data` is exact for a base with no `DISCUSSED` edge (none can be written
-/// here), and refuses by name when a session carries one.
+/// `get_chat_graph_data` shows the sessions of the project that discussed something; the edges of a base
+/// written elsewhere as those of this one.
 #[tokio::test]
-async fn chat_graph_data_is_empty_or_refused() {
+async fn chat_graph_data_shows_what_was_discussed() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let store = open(&base).await;
     let p = a_project();
     store.create_project(&p).await.unwrap();
     let sid = Uuid::new_v4();
-    store.create_chat_session(&a_session(sid)).await.unwrap();
+    let session = ChatSessionNode {
+        project_slug: Some(p.slug.clone()),
+        ..a_session(sid)
+    };
+    store.create_chat_session(&session).await.unwrap();
     let (s, d) = store.get_chat_graph_data(p.id, 10).await.unwrap();
     assert!(s.is_empty() && d.is_empty());
     let n = a_note(None, "discussed", 0);
@@ -1336,12 +1344,14 @@ async fn chat_graph_data_is_empty_or_refused() {
     })
     .await;
     let store = open(&base).await;
-    let e = store.get_chat_graph_data(p.id, 10).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("AnalyticsStore::get_chat_graph_data")),
-        "{e:#}"
+    let (s, d) = store.get_chat_graph_data(p.id, 10).await.unwrap();
+    assert_eq!((s.len(), d.len()), (1, 1));
+    let said = (
+        d[0].entity_type.as_str(),
+        &d[0].entity_id,
+        d[0].mention_count,
     );
+    assert_eq!(said, ("Note", &nid.to_string(), 3));
 }
 
 fn a_task(title: &str, priority: i32) -> TaskNode {
@@ -1543,91 +1553,6 @@ async fn pm_graph_data_serves_the_five_entity_kinds_and_refuses_the_commit_edges
         Some(&NonPorte("AnalyticsStore::get_pm_graph_data")),
         "{e:#}"
     );
-}
-
-// ============================================================================
-// The refusals
-// ============================================================================
-
-/// What this lot does not serve refuses by its own name, and is counted as refused.
-#[tokio::test]
-async fn the_eight_methods_left_refuse_by_name() {
-    use project_orchestrator::graph::neighborhood::{NeighborhoodParams, ProjectFilter};
-    let store = ObrainGraphStore::open_temporary().unwrap();
-    let id = Uuid::new_v4();
-    macro_rules! refuse {
-        ($call:expr, $name:literal) => {{
-            let e = $call.await.unwrap_err();
-            assert_eq!(
-                e.downcast_ref::<NonPorte>(),
-                Some(&NonPorte($name)),
-                "{e:#}"
-            );
-            assert!(refusees_analytics().contains(&$name));
-        }};
-    }
-    refuse!(
-        store.entity_exists("function", "f", None),
-        "AnalyticsStore::entity_exists"
-    );
-    refuse!(
-        store.entities_linked("function", "a", "CALLS", "function", "b", None),
-        "AnalyticsStore::entities_linked"
-    );
-    refuse!(
-        store.ranked_foundation(None, 5),
-        "AnalyticsStore::ranked_foundation"
-    );
-    refuse!(
-        store.get_entity_neighborhood(
-            "note",
-            "x",
-            &NeighborhoodParams::clamped(None, None, None, vec![])
-        ),
-        "AnalyticsStore::get_entity_neighborhood"
-    );
-    refuse!(
-        store.get_scoped_entity_neighborhood(
-            "note",
-            "x",
-            &NeighborhoodParams::clamped(None, None, None, vec![]),
-            &ProjectFilter::default()
-        ),
-        "AnalyticsStore::get_scoped_entity_neighborhood"
-    );
-    refuse!(store.schema_catalog(), "AnalyticsStore::schema_catalog");
-    refuse!(
-        store.causal_walk("Note", "x", 2),
-        "AnalyticsStore::causal_walk"
-    );
-    refuse!(
-        store.typed_path("Note", "a", "Note", "b", 3),
-        "AnalyticsStore::typed_path"
-    );
-    let _ = id;
-    // The fifteen ported methods are counted as serving.
-    let servent = methodes_qui_servent();
-    for m in [
-        "ensure_agent",
-        "backfill_agents",
-        "link_agent_authored",
-        "link_agent_lived",
-        "link_agent_knows",
-        "link_agent_uses",
-        "release_agent_knows",
-        "project_synced",
-        "list_assertion_notes",
-        "record_assertion_check",
-        "agent_knows",
-        "get_project_decisions_for_graph",
-        "get_pm_graph_data",
-        "get_chat_graph_data",
-        "get_project_constraints",
-    ] {
-        let name = format!("AnalyticsStore::{m}");
-        assert!(servent.contains(&name.as_str()), "{name}");
-        assert!(!refusees_analytics().contains(&name.as_str()), "{name}");
-    }
 }
 
 /// A decision quarantined at open (unreadable) but still attached by `HAS_DECISION`

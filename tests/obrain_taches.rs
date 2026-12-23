@@ -13,7 +13,7 @@ use obrain_common::types::Value;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    refusees_plan, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::plan::models::UpdateTaskRequest;
 use uuid::Uuid;
@@ -368,7 +368,7 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
         store.close().await.unwrap();
     }
     let illisible = Uuid::new_v4();
-    let (plan_id, cible) = (plan.id, etrangere.id);
+    let (plan_id, cible, bonne) = (plan.id, etrangere.id, saine.id);
     write_foreign(&base, move |db| {
         let store = db.store();
         let trouver = |label: &str, id: Uuid| {
@@ -395,7 +395,10 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
             ],
         );
         db.create_edge(p, t, "HAS_TASK");
-        // A file a task modifies: the code domain is not ported.
+        // An assignment: the agents and their tasks are not ported.
+        let elsewhere = db.create_node(&["Elsewhere"]);
+        db.create_edge(elsewhere, trouver("Task", cible), "WORKING_ON");
+        // A file that the healthy task modifies is a link like another.
         let f = db.create_node_with_props(
             &["File"],
             vec![
@@ -405,7 +408,7 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
                 ("last_parsed", Value::from(Utc::now().to_rfc3339())),
             ],
         );
-        db.create_edge(trouver("Task", cible), f, "MODIFIES");
+        db.create_edge(trouver("Task", bonne), f, "MODIFIES");
     })
     .await;
     let store = open(&base).await;
@@ -430,64 +433,17 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
         err.downcast_ref::<NonPorte>(),
         Some(&NonPorte("PlanStore::delete_task (cascade)"))
     );
-    let err = store
-        .get_task_with_full_details(etrangere.id)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("PlanStore::get_task_with_full_details"))
-    );
     assert!(store.get_task(etrangere.id).await.unwrap().is_some());
-    // The healthy task answers its details: no decision, no file, exactly.
+    // The healthy task answers its details, and goes when asked.
     let d = store
         .get_task_with_full_details(saine.id)
         .await
         .unwrap()
         .unwrap();
-    assert!(d.decisions.is_empty() && d.modifies_files.is_empty());
-}
-
-/// The two task methods still refused are named (a `NonPorte` downcast), give
-/// their cause, write nothing, and are listed among the plan refusals.
-#[tokio::test]
-async fn the_task_methods_still_refused_are_named_with_their_cause() {
-    let store = tokio::task::spawn_blocking(ObrainGraphStore::open_temporary)
-        .await
-        .unwrap()
-        .unwrap();
-    let plan = a_plan();
-    let t = a_task("t", 0, 0);
-    store.create_plan(&plan).await.unwrap();
-    store.create_task(plan.id, &t).await.unwrap();
-    let erreurs: Vec<(anyhow::Error, &str)> = vec![
-        (
-            store.assign_task(t.id, "agent").await.unwrap_err(),
-            "PlanStore::assign_task",
-        ),
-        (
-            store.analyze_task_impact(t.id).await.unwrap_err(),
-            "PlanStore::analyze_task_impact",
-        ),
-    ];
-    for (err, nom) in erreurs {
-        assert_eq!(err.downcast_ref::<NonPorte>(), Some(&NonPorte(nom)));
-        assert!(format!("{err:#}").contains("non porté"), "{err:#}");
-        assert!(refusees_plan().contains(&nom));
-    }
-    assert_eq!(
-        store.get_task(t.id).await.unwrap().unwrap().assigned_to,
-        None
-    );
-    // What is served is not in the refusals.
-    for servie in [
-        "PlanStore::create_task",
-        "PlanStore::compute_waves",
-        "PlanStore::create_step",
-        "PlanStore::set_day_plan",
-    ] {
-        assert!(!refusees_plan().contains(&servie), "{servie}");
-    }
+    assert!(d.decisions.is_empty());
+    assert_eq!(d.modifies_files, ["a.rs"]);
+    store.delete_task(saine.id).await.unwrap();
+    assert!(store.get_file("a.rs").await.unwrap().is_some());
 }
 
 /// A value above the 256-byte threshold goes to obrain's blob column. It used to

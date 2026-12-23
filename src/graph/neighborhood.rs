@@ -220,6 +220,21 @@ pub const EDGE_WEIGHT_CYPHER: &str = "CASE type(r) \
      WHEN 'LINKED_TO' THEN coalesce(toFloat(r.similarity_score), 1.0) \
      ELSE 1.0 END";
 
+/// The same formula for a store that reads the edge itself: `read` gives a property of the edge, when it
+/// is a number.
+pub fn edge_weight(rel: &str, read: impl Fn(&str) -> Option<f64>) -> f64 {
+    let many = |count: f64, half: f64| count / (count + half);
+    let weight = match rel {
+        "SYNAPSE" | "KNOWS" | "USES" => read("weight").unwrap_or(0.5),
+        "CO_CHANGED" => many(read("count").unwrap_or(0.0), 10.0),
+        "DISCUSSED" => many(read("mention_count").unwrap_or(1.0), 5.0),
+        "CALLS" => read("confidence").unwrap_or(1.0),
+        "LINKED_TO" => read("similarity_score").unwrap_or(1.0),
+        _ => 1.0,
+    };
+    weight.clamp(0.0, 1.0)
+}
+
 // ============================================================================
 // Entity types
 // ============================================================================
@@ -641,6 +656,122 @@ pub fn next_frontier(best: &HashMap<String, (f64, f64)>, cap: usize) -> Vec<Stri
 }
 
 // ============================================================================
+// The walk (shared by the stores)
+// ============================================================================
+
+/// What a hop meets: an edge of a node of the frontier, and the node at its other end. `K` is what the
+/// store finds a node by.
+pub struct Met<K> {
+    pub from: K,
+    pub to: K,
+    /// Whether the graph stores the edge from the frontier to the other.
+    pub outgoing: bool,
+    pub rel: String,
+    pub weight: f64,
+    pub kind: &'static EntityKind,
+    pub public_id: String,
+    pub props: NodeProps,
+    pub project_id: Option<String>,
+    pub consent: crate::episodes::distill_models::SharingConsent,
+}
+
+/// The walk around a centre, hop by hop. At each hop the store reads what is around [`Walk::to_expand`]
+/// and tells it to [`Walk::hop`]: of each node, its strongest edges, at most
+/// [`NeighborhoodParams::fanout_for_hop`].
+pub struct Walk<'p, K> {
+    params: &'p NeighborhoodParams,
+    center: K,
+    known: HashMap<K, (String, &'static EntityKind)>,
+    edges: HashSet<(String, String, String)>,
+    frontier: Vec<K>,
+    found: ScopedNeighborhood,
+}
+
+impl<'p, K: Eq + std::hash::Hash + Clone> Walk<'p, K> {
+    pub fn around(
+        center: K,
+        kind: &'static EntityKind,
+        node: ScopedNode,
+        params: &'p NeighborhoodParams,
+    ) -> Self {
+        Walk {
+            params,
+            known: HashMap::from([(center.clone(), (node.node.id.clone(), kind))]),
+            edges: HashSet::new(),
+            frontier: vec![center.clone()],
+            center,
+            found: ScopedNeighborhood {
+                center: Some(node),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The nodes that the next hop starts from: none when the walk is over. A container is a leaf, unless
+    /// it is the centre.
+    pub fn to_expand(&self) -> Vec<K> {
+        let expands = |k: &&K| **k == self.center || !self.known[*k].1.container;
+        self.frontier.iter().filter(expands).cloned().collect()
+    }
+
+    /// Takes in what a hop met.
+    pub fn hop(&mut self, met: impl IntoIterator<Item = Met<K>>) {
+        // Of each new node: its strongest edge, its salience.
+        let mut best: HashMap<K, (f64, f64)> = HashMap::new();
+        for met in met {
+            let Some((from, from_kind)) = self.known.get(&met.from).cloned() else {
+                continue;
+            };
+            let to = met.public_id.clone();
+            let (source_kind, source, target) = match met.outgoing {
+                true => (from_kind, from, to),
+                false => (met.kind, to, from),
+            };
+            let layer = layer_of(&met.rel, source_kind.api);
+            let Some(layer) = layer.filter(|layer| self.params.layers.contains(layer)) else {
+                continue;
+            };
+            if !self.known.contains_key(&met.to) {
+                let node = RawNode::from_props(met.kind.api, met.public_id.clone(), &met.props);
+                best.insert(met.to.clone(), (met.weight, node.weight));
+                self.found.nodes.push(ScopedNode {
+                    node,
+                    project_id: met.project_id,
+                    consent: met.consent,
+                });
+                self.known.insert(met.to, (met.public_id, met.kind));
+            } else if let Some(entry) = best.get_mut(&met.to) {
+                entry.0 = entry.0.max(met.weight);
+            }
+            let key = (source.clone(), target.clone(), met.rel.clone());
+            if self.edges.insert(key) {
+                self.found.edges.push(RawEdge {
+                    source,
+                    target,
+                    rel: met.rel,
+                    weight: met.weight,
+                    layer,
+                });
+            }
+        }
+        // By public id, as the in-memory walk: what the store finds a node by depends on the order in
+        // which the nodes were created.
+        let (mut by_id, mut key_of) = (HashMap::new(), HashMap::new());
+        for (key, rank) in best {
+            let id = &self.known[&key].0;
+            by_id.insert(id.clone(), rank);
+            key_of.insert(id.clone(), key);
+        }
+        let next = next_frontier(&by_id, self.params.frontier_cap).into_iter();
+        self.frontier = next.filter_map(|id| key_of.remove(&id)).collect();
+    }
+
+    pub fn found(self) -> ScopedNeighborhood {
+        self.found
+    }
+}
+
+// ============================================================================
 // In-memory graph (mock store + tests)
 // ============================================================================
 
@@ -833,6 +964,16 @@ pub struct ScopedNeighborhood {
     pub center: Option<ScopedNode>,
     pub nodes: Vec<ScopedNode>,
     pub edges: Vec<RawEdge>,
+}
+
+impl From<ScopedNeighborhood> for RawNeighborhood {
+    fn from(scoped: ScopedNeighborhood) -> Self {
+        RawNeighborhood {
+            center: scoped.center.map(|c| c.node),
+            nodes: scoped.nodes.into_iter().map(|n| n.node).collect(),
+            edges: scoped.edges,
+        }
+    }
 }
 
 /// Ownership of the nodes of an [`InMemoryGraph`] (mock store + tests).

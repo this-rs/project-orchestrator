@@ -1730,17 +1730,6 @@ impl Neo4jClient {
     ///
     /// Combined into `coupling_strength ∈ [0, 1]` via weighted average.
     pub async fn compute_coupling_matrix(&self, workspace_id: Uuid) -> Result<CouplingMatrix> {
-        // Weights for each signal (sum = 1.0)
-        const W_TWINS: f64 = 0.35;
-        const W_SKILLS: f64 = 0.25;
-        const W_NOTES: f64 = 0.20;
-        const W_TAGS: f64 = 0.20;
-
-        // Max values for normalization (saturate at these caps)
-        const MAX_TWINS: f64 = 20.0;
-        const MAX_SKILLS: f64 = 10.0;
-        const MAX_NOTES: f64 = 50.0;
-
         let projects = self.list_workspace_projects(workspace_id).await?;
         let project_count = projects.len();
 
@@ -1759,18 +1748,17 @@ impl Neo4jClient {
                 let pa = &projects[i];
                 let pb = &projects[j];
 
-                // Signal 1: Structural twins (files with similar fingerprints)
+                // Signal 1: Structural twins (files whose surroundings have the same shape)
                 let twins_count = {
                     let q = query(
                         r#"
                         MATCH (pa:Project {id: $pa_id})-[:CONTAINS]->(fa:File)
-                        WHERE fa.structural_fingerprint IS NOT NULL
-                        WITH fa, fa.structural_fingerprint AS fp_a
+                        WHERE fa.cc_wl_hash <> 0
+                        WITH fa.cc_wl_hash AS shape, count(fa) AS of_a
                         MATCH (pb:Project {id: $pb_id})-[:CONTAINS]->(fb:File)
-                        WHERE fb.structural_fingerprint IS NOT NULL
-                        WITH fa, fb, fp_a, fb.structural_fingerprint AS fp_b
-                        WHERE fa.wl_hash IS NOT NULL AND fb.wl_hash IS NOT NULL AND fa.wl_hash = fb.wl_hash
-                        RETURN count(*) AS twin_count
+                        WHERE fb.cc_wl_hash = shape
+                        WITH shape, of_a, count(fb) AS of_b
+                        RETURN sum(of_a * of_b) AS twin_count
                         "#,
                     )
                     .param("pa_id", pa.id.to_string())
@@ -1792,7 +1780,8 @@ impl Neo4jClient {
                         WITH count(sa) AS a_from_b
                         OPTIONAL MATCH (sb:Skill {project_id: $pb_id})
                         WHERE sb.imported_from_project = $pa_id
-                        RETURN a_from_b + count(sb) AS total_imports
+                        WITH a_from_b, count(sb) AS b_from_a
+                        RETURN a_from_b + b_from_a AS total_imports
                         "#,
                     )
                     .param("pa_id", pa.id.to_string())
@@ -1810,11 +1799,11 @@ impl Neo4jClient {
                     let q = query(
                         r#"
                         MATCH (n:Note)-[:LINKED_TO]->(ea)
-                        WHERE (ea:File OR ea:Function OR ea:Struct)
+                        WHERE (ea:File OR ea:Function OR ea:Struct OR ea:Trait OR ea:Enum)
                         AND EXISTS { MATCH (pa:Project {id: $pa_id})-[:CONTAINS*1..2]->(ea) }
                         WITH collect(DISTINCT n.id) AS notes_a
                         MATCH (n2:Note)-[:LINKED_TO]->(eb)
-                        WHERE (eb:File OR eb:Function OR eb:Struct)
+                        WHERE (eb:File OR eb:Function OR eb:Struct OR eb:Trait OR eb:Enum)
                         AND EXISTS { MATCH (pb:Project {id: $pb_id})-[:CONTAINS*1..2]->(eb) }
                         WITH notes_a, collect(DISTINCT n2.id) AS notes_b
                         RETURN size([x IN notes_a WHERE x IN notes_b]) AS shared_count
@@ -1863,30 +1852,19 @@ impl Neo4jClient {
                     }
                 };
 
-                // Normalize and combine
-                let norm_twins = (twins_count as f64 / MAX_TWINS).min(1.0);
-                let norm_skills = (imported_skills as f64 / MAX_SKILLS).min(1.0);
-                let norm_notes = (shared_notes as f64 / MAX_NOTES).min(1.0);
-                // tag_overlap is already in [0, 1]
-
-                let coupling_strength = (W_TWINS * norm_twins
-                    + W_SKILLS * norm_skills
-                    + W_NOTES * norm_notes
-                    + W_TAGS * tag_overlap)
-                    .clamp(0.0, 1.0);
-
+                let signals = CouplingSignals {
+                    structural_twins: twins_count,
+                    imported_skills,
+                    shared_notes,
+                    tag_overlap,
+                };
                 entries.push(ProjectCoupling {
                     project_a_id: pa.id,
                     project_a_name: pa.name.clone(),
                     project_b_id: pb.id,
                     project_b_name: pb.name.clone(),
-                    coupling_strength,
-                    signals: CouplingSignals {
-                        structural_twins: twins_count,
-                        imported_skills,
-                        shared_notes,
-                        tag_overlap,
-                    },
+                    coupling_strength: crate::graph::health::coupling_strength(&signals),
+                    signals,
                 });
             }
         }

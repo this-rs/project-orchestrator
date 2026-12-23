@@ -22,6 +22,9 @@ struct LienCommence {
     relation: String,
     vers: u64,
     proprietes: Vec<(String, Value)>,
+    /// It takes the place of the others of its relation.
+    #[serde(default)]
+    seul: bool,
 }
 
 /// Draws the edge, or takes the one that is there, and gives it these properties.
@@ -41,6 +44,7 @@ pub(super) fn tracer(
             .iter()
             .map(|(cle, valeur)| (cle.to_string(), valeur.clone()))
             .collect(),
+        seul: false,
     })?;
     ecritures(w, |w| {
         w.etape()?;
@@ -62,6 +66,41 @@ pub(super) fn tracer(
     })
 }
 
+/// Makes this the only edge of its relation that leaves the node.
+pub(super) fn remplacer(
+    w: &mut Ecriture<'_>,
+    de: NodeId,
+    vers: NodeId,
+    relation: &str,
+) -> Result<()> {
+    w.verifier_vivants(&[de, vers], &format!("lien {relation}"))?;
+    let tenues = aretes_de_type(w.db, de, Direction::Outgoing, relation);
+    if matches!(tenues[..], [(seul, _)] if seul == vers) {
+        return Ok(());
+    }
+    let commence = serde_json::to_string(&LienCommence {
+        relation: relation.to_string(),
+        vers: vers.as_u64(),
+        proprietes: Vec::new(),
+        seul: true,
+    })?;
+    ecritures(w, |w| {
+        w.etape()?;
+        w.poser(de, COMMENCE, Value::from(commence));
+        if tenues.iter().all(|(cible, _)| *cible != vers) {
+            w.etape()?;
+            w.db.create_edge(de, vers, relation);
+        }
+        for (_, arete) in tenues.iter().filter(|(cible, _)| *cible != vers) {
+            w.etape()?;
+            w.db.delete_edge(*arete);
+        }
+        w.etape()?;
+        w.db.remove_node_property(de, COMMENCE);
+        Ok(())
+    })
+}
+
 /// At open, before the edges of this node are read: finishes the link that it says is under way.
 pub(super) fn achever(db: &ObrainDB, de: NodeId, rapport: &mut RapportOuverture) {
     let commence = db
@@ -78,13 +117,15 @@ pub(super) fn achever(db: &ObrainDB, de: NodeId, rapport: &mut RapportOuverture)
     };
     let vers = NodeId::new(lien.vers);
     if db.get_node(vers).is_some() {
-        let deja = aretes_de_type(db, de, Direction::Outgoing, &lien.relation)
-            .into_iter()
-            .find(|(cible, _)| *cible == vers);
+        let tenues = aretes_de_type(db, de, Direction::Outgoing, &lien.relation);
+        let deja = tenues.iter().find(|(cible, _)| *cible == vers);
         let arete = match deja {
-            Some((_, arete)) => arete,
+            Some((_, arete)) => *arete,
             None => db.create_edge(de, vers, &lien.relation),
         };
+        for (_, autre) in tenues.iter().filter(|(n, _)| lien.seul && *n != vers) {
+            db.delete_edge(*autre);
+        }
         for (cle, valeur) in lien.proprietes {
             // hors-poser: a word, a hash or a date, which the WAL recovers
             db.set_edge_property(arete, &cle, valeur);

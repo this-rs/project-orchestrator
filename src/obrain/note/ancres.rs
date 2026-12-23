@@ -1,18 +1,13 @@
-//! What links a note to the rest, on obrain, read from the note and from what it is linked to; and
-//! the notes that reach an entity through the graph.
+//! What links a note to the rest, on obrain, read from the note and from what it is linked to.
 //!
 //! The methods belong to `NoteStore` (`note.rs`), which delegates here. Reference:
-//! `src/neo4j/note.rs`.
+//! `src/neo4j/note.rs`. What a note can be linked to, and how it is named: `entites.rs`. The notes that
+//! reach an entity through the graph: `parcours.rs`. The links that a propagation draws:
+//! `propagation.rs`.
 //!
 //! # Layout (the Neo4j one)
 //!
 //! `(:Note)-[:LINKED_TO {signature_hash, body_hash, last_verified}]->(entity)`.
-//!
-//! # What a note can be linked to
-//!
-//! Any entity of a ported domain: a commit by its hash, the others by their UUID, spelled as they
-//! are written (lowercase, hyphenated). A code entity, a process, a document is refused, by name:
-//! it may exist elsewhere, and answering `Ok` would lose the link without a word.
 //!
 //! # Rules
 //!
@@ -25,25 +20,15 @@
 //!   fails that read as well).
 //! - **A link goes with either of its ends.** The domain that deletes an entity takes its edges
 //!   along and tells nothing to this index: a link is served as long as the entity it names is the
-//!   very node it reaches ([`Lien::vivant`]). The same id created again is another node.
-//!
-//! # What reaches an entity through the graph
-//!
-//! `get_propagated_notes` follows relations of the code graph up to the entity. None of them leads
-//! to an entity that is not code, except `AFFECTS` (from a decision) and `SYNAPSE` (between notes
-//! and decisions). So the notes of such an entity are those linked to it, at distance 0, and the
-//! answer is whole; a code entity, or one of these two relations asked for, refuses by name.
+//!   very node it reaches ([`Lien::nom`]). The same id created again is another node.
 //!
 //! # Differences with the Neo4j adapter
 //!
 //! - A base written elsewhere may hold two edges from a note to one entity: Neo4j's `MERGE` never
 //!   writes it, and its reads answer twice. Refused by name wherever it would show.
-//! - A `PlanRun` is found by its `run_id`. The Neo4j queries look for an `id` that it does not
-//!   carry, and link nothing.
-//! - A note propagated to a commit names it by its hash; the Neo4j query finds no name for it and
-//!   fails.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
@@ -52,138 +37,21 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::{refus, supprimer_arete, EntreeNote, IndexNotes};
-use crate::neo4j::client::Neo4jClient;
-use crate::notes::{
-    EntityType, Note, NoteAnchor, NoteImportance, NoteStatus, PropagatedNote, PropagationScope,
-    RelationHop,
+use super::parcours::merite;
+use super::{poser_proprietes_de_note, refus, supprimer_arete, EntreeNote, IndexNotes};
+use crate::notes::{EntityType, Note, NoteAnchor, NoteStatus, PropagatedNote, RelationHop};
+use crate::obrain::entites::{
+    admettre, entite_du_noeud, est_du_code, etiquette, identifiant_lu, noeud_de, noeud_servi,
+    noeuds_de, portee,
 };
-use crate::obrain::vues::{aretes_de_type, noeud_de_cet_id};
+use crate::obrain::vues::{aretes_de_type, texte};
 use crate::obrain::{
-    synapse, trace, workspace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+    synapse, trace, workspace, Ecriture, Etat, ObrainGraphStore, RapportOuverture,
 };
 
 pub(in crate::obrain) const LIEN: &str = "LINKED_TO";
-
-// ============================================================================
-// The entities
-// ============================================================================
-
-/// Whether the domain of this entity is ported.
-fn portee(genre: &EntityType) -> bool {
-    !matches!(
-        genre,
-        EntityType::File
-            | EntityType::Module
-            | EntityType::Function
-            | EntityType::Struct
-            | EntityType::Trait
-            | EntityType::Enum
-            | EntityType::Impl
-            | EntityType::Process
-            | EntityType::Document
-    )
-}
-
-/// The property that holds the identifier of an entity.
-fn identifiant(genre: &EntityType) -> &'static str {
-    match genre {
-        EntityType::PlanRun => "run_id",
-        _ => genre.match_property(),
-    }
-}
-
-/// The node of an entity that this backend serves.
-fn noeud_servi(etat: &Etat, genre: &EntityType, id: &str) -> Option<NodeId> {
-    if *genre == EntityType::Commit {
-        return etat.commits.noeud_de(id).ok().flatten();
-    }
-    let id: Uuid = id.parse().ok()?;
-    match genre {
-        EntityType::Project => etat.projets.noeud_de(id),
-        EntityType::Note => etat.notes.noeud_de(id),
-        EntityType::Plan => etat.plans.noeud_de(id),
-        EntityType::Task => etat.taches.taches.get(&id).map(|e| e.noeud),
-        EntityType::Step => etat.taches.etapes.get(&id).map(|e| e.noeud),
-        EntityType::Constraint => etat.contraintes.noeud_de(id),
-        EntityType::Decision => etat.decisions.noeud_de(id),
-        EntityType::Milestone => etat.releases.noeud_de_jalon(id),
-        EntityType::Release => etat.releases.noeud_de_release(id),
-        EntityType::Workspace => etat.espaces.noeud_d_espace(id),
-        EntityType::WorkspaceMilestone => etat.espaces.noeud_de_jalon(id),
-        EntityType::Resource => etat.espaces.noeud_de_ressource(id),
-        EntityType::Component => etat.espaces.noeud_de_composant(id),
-        EntityType::FeatureGraph => etat.graphes.noeud_de(id),
-        EntityType::Protocol => etat.protocoles.protocoles.get(&id).map(|f| f.noeud),
-        EntityType::ProtocolState => etat.protocoles.etats.get(&id).map(|f| f.noeud),
-        EntityType::ProtocolRun => etat.runs.noeud_de(id),
-        EntityType::PlanRun => etat.executions.run(id).ok().flatten().map(|(_, n)| n),
-        EntityType::Skill => etat.skills.noeud_de(id),
-        EntityType::ChatSession => etat.chat.noeud_de_session(id),
-        _ => None,
-    }
-}
-
-/// Whether the base holds an entity of this identifier that opening could not read.
-fn illisible(db: &ObrainDB, etat: &Etat, genre: &EntityType, id: &str) -> bool {
-    match (genre, id.parse::<Uuid>()) {
-        (EntityType::Commit, _) => etat.commits.noeud_de(id).is_err(),
-        (EntityType::PlanRun, Ok(id)) => etat.executions.run(id).is_err(),
-        (_, Ok(id)) => noeud_de_cet_id(db, genre.neo4j_label(), id),
-        (_, Err(_)) => false,
-    }
-}
-
-/// The node of an entity: `None` when the base holds none of this identifier, `Err` when it holds
-/// one that opening could not read.
-fn noeud_de(db: &ObrainDB, etat: &Etat, genre: &EntityType, id: &str) -> Result<Option<NodeId>> {
-    let noeud = noeud_servi(etat, genre, id);
-    if noeud.is_none() && illisible(db, etat, genre, id) {
-        bail!(
-            "{genre} {id} est en quarantaine (nœud illisible à l'ouverture) : le backend obrain ne \
-             répond pas pour lui et n'y attache rien"
-        );
-    }
-    Ok(noeud)
-}
-
-/// The entity that a node is; `None` when no ported domain serves it.
-fn entite_du_noeud(db: &ObrainDB, etat: &Etat, noeud: NodeId) -> Option<(EntityType, String)> {
-    let etiquette = etiquette(db, noeud)?;
-    let genre = etiquette.parse::<EntityType>().ok().filter(portee)?;
-    let brut = db.get_node(noeud)?;
-    let brut = brut.get_property(identifiant(&genre))?.as_str()?;
-    // The spelling this index keys on: a migrated `ABC…` is the entity `abc…`.
-    let id = match brut.parse::<Uuid>() {
-        Ok(id) if genre != EntityType::Commit => id.to_string(),
-        _ => brut.to_string(),
-    };
-    (noeud_servi(etat, &genre, &id) == Some(noeud)).then_some((genre, id))
-}
-
-fn etiquette(db: &ObrainDB, noeud: NodeId) -> Option<String> {
-    db.get_node_labels(noeud)?.into_iter().next()
-}
-
-/// Refuses what is not an identifier this backend can serve: a domain that is not ported, and
-/// another spelling of a UUID (Neo4j matches nothing for it; here two spellings of one entity would
-/// be two links).
-fn admettre(methode: &'static str, genre: &EntityType, id: &str) -> Result<()> {
-    if !portee(genre) {
-        return Err(anyhow::Error::new(NonPorte(methode)).context(format!(
-            "entité `{genre}` : son domaine n'est pas porté ; l'arête ne peut pas être écrite ici \
-             sans être perdue en silence"
-        )));
-    }
-    let canonique = || id.parse::<Uuid>().is_ok_and(|u| u.to_string() == id);
-    if *genre != EntityType::Commit && !canonique() {
-        bail!(
-            "identifiant d'entité non canonique « {id} » pour `{genre}` (attendu : UUID en \
-             minuscules, avec tirets) : refusé pour qu'un même nœud ne reçoive pas deux liens"
-        );
-    }
-    Ok(())
-}
+/// What a [`LIEN`] starts from: a note, or a document (`document.rs`).
+pub(in crate::obrain) const ETIQUETTES: &[&str] = &["Note", "Document"];
 
 // ============================================================================
 // The links
@@ -193,29 +61,94 @@ fn admettre(methode: &'static str, genre: &EntityType, id: &str) -> Result<()> {
 #[derive(Clone)]
 pub(super) struct Lien {
     entite: EntityType,
-    id_entite: String,
+    /// None for what the code graph holds: its node says it.
+    identifiant: Option<String>,
     pub(super) cible: NodeId,
     arete: EdgeId,
     signature_hash: Option<String>,
     body_hash: Option<String>,
     last_verified: DateTime<Utc>,
+    /// Drawn by a propagation, not by someone.
+    propage: bool,
 }
 
 impl Lien {
-    /// Whether the entity it names is still the node it reaches.
-    fn vivant(&self, etat: &Etat) -> bool {
-        noeud_servi(etat, &self.entite, &self.id_entite) == Some(self.cible)
+    /// A link that a propagation drew.
+    pub(super) fn propage(
+        entite: EntityType,
+        identifiant: Option<String>,
+        cible: NodeId,
+        arete: EdgeId,
+        last_verified: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            entite,
+            identifiant,
+            cible,
+            arete,
+            signature_hash: None,
+            body_hash: None,
+            last_verified,
+            propage: true,
+        }
     }
 
-    fn ancre(&self) -> NoteAnchor {
-        NoteAnchor {
+    /// The identifier that the entity has now; `None` when it is gone.
+    fn nom(&self, db: &ObrainDB, etat: &Etat) -> Option<String> {
+        let Some(id) = &self.identifiant else {
+            return identifiant_lu(db, self.cible, &self.entite);
+        };
+        (noeud_servi(etat, &self.entite, id) == Some(self.cible)).then(|| id.clone())
+    }
+
+    fn ancre(&self, db: &ObrainDB, etat: &Etat) -> Option<NoteAnchor> {
+        Some(NoteAnchor {
             entity_type: self.entite.clone(),
-            entity_id: self.id_entite.clone(),
+            entity_id: self.nom(db, etat)?,
             signature_hash: self.signature_hash.clone(),
             body_hash: self.body_hash.clone(),
             last_verified: self.last_verified,
             is_valid: true,
-        }
+        })
+    }
+}
+
+/// What an identifier names: each node with its whole name.
+type Cibles = Vec<(NodeId, String)>;
+
+/// The place of a note among those linked to an entity: the one that is worth the most first, then the
+/// greatest identifier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Rang(Reverse<u64>, Reverse<Uuid>);
+
+impl Rang {
+    pub(super) fn de(e: &EntreeNote) -> Self {
+        // The bits of two positive numbers are in their order.
+        Self(Reverse(merite(e).max(0.0).to_bits()), Reverse(e.note.id))
+    }
+
+    pub(super) fn note(self) -> Uuid {
+        self.1 .0
+    }
+}
+
+impl EntreeNote {
+    /// Whether someone linked it to this node.
+    pub(super) fn est_liee_par_quelqu_un(&self, noeud: NodeId) -> bool {
+        self.liens.iter().any(|l| l.cible == noeud && !l.propage)
+    }
+
+    /// The entities of this kind that it is linked to.
+    pub(super) fn liees_a(&self, db: &ObrainDB, etat: &Etat, genre: &EntityType) -> Vec<String> {
+        let liens = self.liens.iter().filter(|l| l.entite == *genre);
+        liens.filter_map(|l| l.nom(db, etat)).collect()
+    }
+
+    /// The files it is linked to.
+    pub(super) fn fichiers<'a>(&'a self, db: &'a ObrainDB) -> impl Iterator<Item = NodeId> + 'a {
+        let liens = self.liens.iter().filter(|l| l.entite == EntityType::File);
+        let tenu = |n: &NodeId| identifiant_lu(db, *n, &EntityType::File).is_some();
+        liens.map(|l| l.cible).filter(tenu)
     }
 }
 
@@ -244,7 +177,7 @@ pub(in crate::obrain) fn resoudre(db: &ObrainDB, etat: &mut Etat, rapport: &mut 
             continue;
         };
         let siens = lus.entry(note).or_default();
-        let Some((entite, id_entite)) = entite_du_noeud(db, etat, cible) else {
+        let Some((entite, identifiant)) = entite_du_noeud(db, etat, cible) else {
             let etiquette = etiquette(db, cible).unwrap_or_default();
             let genre = etiquette.parse::<EntityType>();
             if !genre.is_ok_and(|genre| portee(&genre)) {
@@ -253,6 +186,7 @@ pub(in crate::obrain) fn resoudre(db: &ObrainDB, etat: &mut Etat, rapport: &mut 
                 ));
             }
             siens.non_resolus += 1;
+            etat.notes.cibles_non_servies.insert(cible);
             continue;
         };
         if siens.liens.iter().any(|l| l.cible == cible) {
@@ -265,8 +199,8 @@ pub(in crate::obrain) fn resoudre(db: &ObrainDB, etat: &mut Etat, rapport: &mut 
             v.filter(|s| !s.is_empty()).map(str::to_string)
         };
         siens.liens.push(Lien {
+            identifiant: (!est_du_code(&entite)).then_some(identifiant),
             entite,
-            id_entite,
             cible,
             arete,
             signature_hash: texte("signature_hash"),
@@ -274,6 +208,7 @@ pub(in crate::obrain) fn resoudre(db: &ObrainDB, etat: &mut Etat, rapport: &mut 
             last_verified: texte("last_verified")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or_else(Utc::now),
+            propage: e.get_property("propagated").and_then(Value::as_bool) == Some(true),
         });
     }
     for (note, siens) in lus {
@@ -287,16 +222,65 @@ pub(in crate::obrain) fn resoudre(db: &ObrainDB, etat: &mut Etat, rapport: &mut 
 }
 
 impl IndexNotes {
-    /// The notes linked to a node. `Err` when one of them could not be read at open.
-    fn liees(&self, noeud: NodeId) -> Result<impl Iterator<Item = &EntreeNote>> {
+    /// The notes linked to a node, in their [`Rang`]. `Err` when one of them, or what the node is, could
+    /// not be read at open.
+    pub(super) fn liees(&self, noeud: NodeId) -> Result<impl Iterator<Item = &EntreeNote>> {
+        if self.cibles_non_servies.contains(&noeud) {
+            bail!(
+                "des notes sont liées à {noeud:?}, qu'aucun domaine ne sert (quarantaine, ou domaine \
+                 non porté) : la liste des notes serait partielle, elle est refusée"
+            );
+        }
         if self.cibles_illisibles.contains(&noeud) {
             bail!(
                 "une note liée à {noeud:?} n'a pas pu être lue à l'ouverture (quarantaine) : la \
                  liste des notes serait partielle, elle est refusée"
             );
         }
-        let ids = self.par_cible.get(&noeud).into_iter().flatten();
-        Ok(ids.filter_map(move |id| self.par_id.get(id)))
+        let rangs = self.par_cible.get(&noeud).into_iter().flatten();
+        Ok(rangs.filter_map(move |rang| self.par_id.get(&rang.note())))
+    }
+
+    /// The notes linked to a node, among those that opening could read: for what is counted, not listed.
+    pub(in crate::obrain) fn lisibles(&self, noeud: NodeId) -> impl Iterator<Item = &Note> {
+        let rangs = self.par_cible.get(&noeud).into_iter().flatten();
+        rangs.filter_map(|rang| Some(&self.par_id.get(&rang.note())?.note))
+    }
+
+    /// The note that a node is, when opening could read it.
+    pub(in crate::obrain) fn du_noeud(&self, db: &ObrainDB, noeud: NodeId) -> Option<Uuid> {
+        let id = texte(db, noeud, "id")?.parse().ok()?;
+        (self.noeud_de(id) == Some(noeud)).then_some(id)
+    }
+
+    /// The files that a note is linked to.
+    pub(in crate::obrain) fn fichiers_de(&self, db: &ObrainDB, note: Uuid) -> Vec<String> {
+        let fichiers = self
+            .par_id
+            .get(&note)
+            .into_iter()
+            .flat_map(|e| e.fichiers(db));
+        fichiers.filter_map(|n| texte(db, n, "path")).collect()
+    }
+
+    /// Each note linked to the code, with the files that it is linked to, itself or by what they hold.
+    pub(in crate::obrain) fn du_code<'a>(
+        &'a self,
+        db: &'a ObrainDB,
+    ) -> impl Iterator<Item = (Uuid, Vec<String>)> + 'a {
+        let fichier = |l: &Lien| match l.entite {
+            EntityType::File => texte(db, l.cible, "path"),
+            _ => texte(db, l.cible, "file_path"),
+        };
+        let du_code = move |e: &EntreeNote| {
+            let liens = e.liens.iter().filter(|l| est_du_code(&l.entite));
+            (
+                e.note.id,
+                liens.filter_map(fichier).collect::<Vec<String>>(),
+            )
+        };
+        let notes = self.par_id.values().map(du_code);
+        notes.filter(|(_, fichiers)| !fichiers.is_empty())
     }
 
     /// [`Self::liees`], each of them by one edge: a note that the base links twice is a row that
@@ -321,14 +305,15 @@ impl IndexNotes {
             .collect())
     }
 
-    /// The links of the notes of a project, as `(note, node, identifier)`, for
+    /// The links of the notes of a project, as `(note, kind, node, identifier)`, for
     /// `get_project_note_entity_links`. A note with a link this backend does not serve makes the
     /// answer incomplete: refused, never shortened.
     pub(in crate::obrain) fn liens_du_projet(
         &self,
+        db: &ObrainDB,
         etat: &Etat,
         projet: Uuid,
-    ) -> Result<Vec<(Uuid, NodeId, String)>> {
+    ) -> Result<Vec<(Uuid, EntityType, NodeId, String)>> {
         let mut v = Vec::new();
         for id in self.par_projet.get(&projet).into_iter().flatten() {
             let Some(e) = self.par_id.get(id) else {
@@ -342,8 +327,8 @@ impl IndexNotes {
                     e.non_resolus
                 );
             }
-            let siens = e.liens.iter().filter(|l| l.vivant(etat));
-            v.extend(siens.map(|l| (*id, l.cible, l.id_entite.clone())));
+            let nomme = |l: &Lien| Some((*id, l.entite.clone(), l.cible, l.nom(db, etat)?));
+            v.extend(e.liens.iter().filter_map(nomme));
         }
         Ok(v)
     }
@@ -391,35 +376,33 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let bouts = {
-                    let etat = w.index()?;
-                    let e = etat.notes.entree(note)?.cloned();
-                    (e, noeud_de(w.db, &etat, &genre, &id)?)
-                };
-                let (Some(mut e), Some(cible)) = bouts else {
+                let des_siens = |e: &EntreeNote| e.note.project_id;
+                let bouts = Self::note_et_cibles(w, note, &genre, &id, des_siens, M)?;
+                let Some((mut e, cibles)) = bouts else {
                     return Ok(());
                 };
-                if e.doublons.contains_key(&cible) {
-                    return refus_doublon(M);
-                }
-                let deja = e.liens.iter().find(|l| l.cible == cible).map(|l| l.arete);
                 let last_verified = Utc::now();
-                let proprietes = vec![
-                    ("signature_hash", Value::from(signature_hash.clone())),
-                    ("body_hash", Value::from(body_hash.clone())),
-                    ("last_verified", Value::from(last_verified.to_rfc3339())),
-                ];
-                let arete = trace::tracer(w, e.noeud, cible, LIEN, deja, proprietes)?;
-                e.liens.retain(|l| l.cible != cible);
-                e.liens.push(Lien {
-                    entite: genre,
-                    id_entite: id,
-                    cible,
-                    arete,
-                    signature_hash: Some(signature_hash).filter(|s| !s.is_empty()),
-                    body_hash: Some(body_hash).filter(|s| !s.is_empty()),
-                    last_verified,
-                });
+                for (cible, identifiant) in cibles {
+                    let deja = e.liens.iter().find(|l| l.cible == cible);
+                    let (arete, propage) = (deja.map(|l| l.arete), deja.is_some_and(|l| l.propage));
+                    let proprietes = vec![
+                        ("signature_hash", Value::from(signature_hash.clone())),
+                        ("body_hash", Value::from(body_hash.clone())),
+                        ("last_verified", Value::from(last_verified.to_rfc3339())),
+                    ];
+                    let arete = trace::tracer(w, e.noeud, cible, LIEN, arete, proprietes)?;
+                    e.liens.retain(|l| l.cible != cible);
+                    e.liens.push(Lien {
+                        entite: genre.clone(),
+                        identifiant: (!est_du_code(&genre)).then_some(identifiant),
+                        cible,
+                        arete,
+                        signature_hash: Some(signature_hash.clone()).filter(|s| !s.is_empty()),
+                        body_hash: Some(body_hash.clone()).filter(|s| !s.is_empty()),
+                        last_verified,
+                        propage,
+                    });
+                }
                 w.rendre_durable()?;
                 w.index_mut()?.notes.publier(e);
                 Ok(())
@@ -428,7 +411,31 @@ impl ObrainGraphStore {
         .await
     }
 
-    pub(super) async fn delier_la_note(
+    /// A note, and the nodes that this identifier names (for a project, if any), each with its whole
+    /// name. `None` when either end is absent. Refuses a node that the base links to the note twice.
+    fn note_et_cibles(
+        w: &Ecriture<'_>,
+        note: Uuid,
+        genre: &EntityType,
+        id: &str,
+        projet: fn(&EntreeNote) -> Option<Uuid>,
+        methode: &'static str,
+    ) -> Result<Option<(EntreeNote, Cibles)>> {
+        let etat = w.index()?;
+        let Some(e) = etat.notes.entree(note)?.cloned() else {
+            return Ok(None);
+        };
+        let cibles = noeuds_de(w.db, &etat, genre, id, projet(&e).as_slice())?;
+        if cibles
+            .iter()
+            .any(|(cible, _)| e.doublons.contains_key(cible))
+        {
+            return refus_doublon(methode);
+        }
+        Ok((!cibles.is_empty()).then_some((e, cibles)))
+    }
+
+    pub(in crate::obrain) async fn delier_la_note(
         &self,
         note: Uuid,
         genre: &EntityType,
@@ -440,23 +447,23 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let bouts = {
-                    let etat = w.index()?;
-                    let e = etat.notes.entree(note)?.cloned();
-                    (e, noeud_de(w.db, &etat, &genre, &id)?)
-                };
-                let (Some(mut e), Some(cible)) = bouts else {
+                let Some((mut e, cibles)) =
+                    Self::note_et_cibles(w, note, &genre, &id, |_| None, M)?
+                else {
                     return Ok(());
                 };
-                if e.doublons.contains_key(&cible) {
-                    return refus_doublon(M);
+                let vises: HashSet<NodeId> = cibles.into_iter().map(|(cible, _)| cible).collect();
+                let est_vise = |l: &Lien| vises.contains(&l.cible);
+                let (partants, restants) = e.liens.into_iter().partition(est_vise);
+                e.liens = restants;
+                let partants: Vec<Lien> = partants;
+                if partants.is_empty() {
+                    return Ok(());
                 }
-                let Some(k) = e.liens.iter().position(|l| l.cible == cible) else {
-                    return Ok(());
-                };
-                let arete = e.liens.remove(k).arete;
-                w.etape()?;
-                supprimer_arete(w, arete, "unlink_note_from_entity")?;
+                for lien in partants {
+                    w.etape()?;
+                    supprimer_arete(w, lien.arete, "unlink_note_from_entity")?;
+                }
                 w.rendre_durable()?;
                 w.index_mut()?.notes.publier(e);
                 Ok(())
@@ -465,9 +472,45 @@ impl ObrainGraphStore {
         .await
     }
 
+    /// Says of the notes linked to these files that something changed there now. How many.
+    pub(in crate::obrain) async fn dater_les_notes_des_fichiers(
+        &self,
+        chemins: &[String],
+    ) -> Result<usize> {
+        let chemins = chemins.to_vec();
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let mut liees: BTreeSet<Uuid> = BTreeSet::new();
+                {
+                    let etat = w.index()?;
+                    for fichier in chemins.iter().filter_map(|c| etat.code.noeud_de(c)) {
+                        liees.extend(etat.notes.liees(fichier)?.map(|e| e.note.id));
+                    }
+                }
+                let maintenant = Utc::now().to_rfc3339();
+                let mut datees = Vec::with_capacity(liees.len());
+                for note in liees {
+                    let date = ("freshness_pinged_at", Value::from(maintenant.clone()));
+                    datees.extend(poser_proprietes_de_note(w, note, vec![date])?);
+                }
+                let total = datees.len();
+                if total > 0 {
+                    w.rendre_durable()?;
+                    let mut etat = w.index_mut()?;
+                    for e in datees {
+                        etat.notes.publier(e);
+                    }
+                }
+                Ok(total)
+            },
+        )
+        .await
+    }
+
     /// The links of a note, by type then identifier (Neo4j states no order).
-    pub(super) fn ancres_de_la_note(&self, note: Uuid) -> Result<Vec<NoteAnchor>> {
-        self.lire(|_, etat| {
+    pub(super) async fn ancres_de_la_note(&self, note: Uuid) -> Result<Vec<NoteAnchor>> {
+        self.lire_le_graphe_indexe(move |db, etat| {
             let Some(e) = etat.notes.entree(note)? else {
                 return Ok(vec![]);
             };
@@ -478,25 +521,35 @@ impl ObrainGraphStore {
                      absentes : la liste serait partielle",
                 );
             }
-            let vivants = e.liens.iter().filter(|l| l.vivant(etat));
-            let mut ancres: Vec<NoteAnchor> = vivants.map(Lien::ancre).collect();
+            let ancres = e.liens.iter().filter_map(|l| l.ancre(db, etat));
+            let mut ancres: Vec<NoteAnchor> = ancres.collect();
             ancres.sort_by_cached_key(|a| (a.entity_type.to_string(), a.entity_id.clone()));
             Ok(ancres)
         })
+        .await
     }
 
-    pub(super) fn notes_de_l_entite(&self, genre: &EntityType, id: &str) -> Result<Vec<Note>> {
+    /// The notes linked to an entity; for the end of a path, those of every file that it names, each
+    /// once.
+    pub(super) async fn notes_de_l_entite(
+        &self,
+        genre: &EntityType,
+        id: &str,
+    ) -> Result<Vec<Note>> {
         const M: &str = "NoteStore::get_notes_for_entity";
         admettre(M, genre, id)?;
-        self.lire(|db, etat| {
-            let Some(noeud) = noeud_de(db, etat, genre, id)? else {
-                return Ok(vec![]);
-            };
-            let mut notes = etat.notes.liees_une_fois(noeud, M)?;
+        let (genre, id) = (genre.clone(), id.to_string());
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let mut notes: Vec<&Note> = Vec::new();
+            for (noeud, _) in noeuds_de(db, etat, &genre, &id, &[])? {
+                notes.extend(etat.notes.liees_une_fois(noeud, M)?);
+            }
             notes.retain(|n| a_consulter(n));
             notes.sort_by(|a, b| par_importance(a, b));
+            notes.dedup_by_key(|n| n.id);
             Ok(notes.into_iter().cloned().collect())
         })
+        .await
     }
 
     /// The notes linked to the workspaces of a project.
@@ -561,7 +614,7 @@ impl ObrainGraphStore {
                     let siennes = etat.notes.par_projet.get(&projet).into_iter().flatten();
                     let siennes = siennes.filter_map(|note| etat.notes.par_id.get(note));
                     let liee = |e: &EntreeNote| {
-                        e.non_resolus > 0 || e.liens.iter().any(|l| l.vivant(&etat))
+                        e.non_resolus > 0 || e.liens.iter().any(|l| l.nom(w.db, &etat).is_some())
                     };
                     let orphelines: Vec<EntreeNote> =
                         siennes.filter(|e| !liee(e)).cloned().collect();
@@ -577,15 +630,14 @@ impl ObrainGraphStore {
                         ("last_verified", Value::from(last_verified.to_rfc3339())),
                     ];
                     let arete = trace::tracer(w, e.noeud, cible, LIEN, None, proprietes)?;
-                    e.liens.push(Lien {
-                        entite: EntityType::Project,
-                        id_entite: id.clone(),
+                    let id = Some(id.clone());
+                    e.liens.push(Lien::propage(
+                        EntityType::Project,
+                        id,
                         cible,
                         arete,
-                        signature_hash: None,
-                        body_hash: None,
                         last_verified,
-                    });
+                    ));
                     liees.push(e);
                 }
                 if total > 0 {
@@ -600,91 +652,4 @@ impl ObrainGraphStore {
         )
         .await
     }
-
-    /// The notes that reach an entity through the graph (module doc), the best scored first.
-    pub(super) fn notes_propagees(
-        &self,
-        genre: &EntityType,
-        id: &str,
-        score_minimal: f64,
-        relations: Option<&[String]>,
-        perimetre: PropagationScope,
-    ) -> Result<Vec<PropagatedNote>> {
-        const M: &str = "NoteStore::get_propagated_notes";
-        admettre(M, genre, id)?;
-        if matches!(perimetre, PropagationScope::CrossProject(_)) {
-            return refus(M, "couplage entre projets : hors de ce lot");
-        }
-        let suivies = Neo4jClient::propagation_relations(relations);
-        let synapses = matches!(genre, EntityType::Note | EntityType::Decision);
-        if suivies.contains(&"AFFECTS") || (synapses && suivies.contains(&"SYNAPSE")) {
-            return refus(
-                M,
-                "AFFECTS et SYNAPSE mènent à cette entité : leur parcours n'est pas porté",
-            );
-        }
-        self.lire(|db, etat| {
-            let Some(noeud) = noeud_de(db, etat, genre, id)? else {
-                return Ok(vec![]);
-            };
-            let nom = nom_du_noeud(db, noeud).unwrap_or_else(|| id.to_string());
-            let mut propagees = Vec::new();
-            for note in etat.notes.liees_une_fois(noeud, M)? {
-                if note.status != NoteStatus::Active || !perimetre.admits(note.project_id) {
-                    continue;
-                }
-                let Some(e) = etat.notes.par_id.get(&note.id) else {
-                    continue;
-                };
-                let relevance_score = pertinence(e);
-                if relevance_score >= score_minimal {
-                    propagees.push(PropagatedNote {
-                        note: note.clone(),
-                        relevance_score,
-                        source_entity: nom.clone(),
-                        propagation_path: vec![note.id.to_string(), nom.clone()],
-                        distance: 0,
-                        path_pagerank: Some(PAGERANK_PAR_DEFAUT),
-                        relation_path: vec![],
-                        path_rel_weight: Some(1.0),
-                        scar_intensity: note.scar_intensity,
-                    });
-                }
-            }
-            propagees.sort_by(|a, b| {
-                let score = b.relevance_score.total_cmp(&a.relevance_score);
-                score.then_with(|| b.note.id.cmp(&a.note.id))
-            });
-            propagees.truncate(20);
-            Ok(propagees)
-        })
-    }
-}
-
-/// What a node without a `pagerank` counts for on a path: the code analytics write one on files and
-/// functions only.
-const PAGERANK_PAR_DEFAUT: f64 = 0.05;
-
-/// The score of a note at distance 0: the formula of `get_propagated_notes`, where the distance and
-/// the weight of the relations are 1.
-fn pertinence(e: &EntreeNote) -> f64 {
-    let importance = match e.note.importance {
-        NoteImportance::Critical => 1.0,
-        NoteImportance::High => 0.8,
-        NoteImportance::Medium => 0.5,
-        NoteImportance::Low => 0.3,
-    };
-    importance
-        * (1.0 + PAGERANK_PAR_DEFAUT * 5.0)
-        * (1.0 - e.note.scar_intensity * 0.5)
-        * (0.4 + e.energie_projection * 0.6)
-}
-
-/// `coalesce(name, path, id)`.
-fn nom_du_noeud(db: &ObrainDB, noeud: NodeId) -> Option<String> {
-    let n = db.get_node(noeud)?;
-    let texte = |cle: &str| n.get_property(cle)?.as_str().map(str::to_string);
-    texte("name")
-        .or_else(|| texte("path"))
-        .or_else(|| texte("id"))
 }

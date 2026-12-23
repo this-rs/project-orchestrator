@@ -897,6 +897,25 @@ pub enum Visibility {
     InPath(String),
 }
 
+impl Visibility {
+    /// The visibility that a node of the graph stores: its `Debug` form, whatever its case. Anything
+    /// else is private.
+    pub fn from_stored(stored: &str) -> Self {
+        let in_path = stored
+            .strip_prefix("InPath(\"")
+            .and_then(|path| path.strip_suffix("\")"));
+        if let Some(path) = in_path {
+            return Self::InPath(path.to_string());
+        }
+        match stored.to_ascii_lowercase().as_str() {
+            "public" => Self::Public,
+            "crate" => Self::Crate,
+            "super" => Self::Super,
+            _ => Self::Private,
+        }
+    }
+}
+
 // ============================================================================
 // Plan Nodes (for coordination)
 // ============================================================================
@@ -1935,6 +1954,33 @@ pub struct FunctionSummaryNode {
     pub docstring: Option<String>,
 }
 
+impl FunctionSummaryNode {
+    /// What the summary of a file says of one of its functions.
+    pub fn of(function: &FunctionNode) -> Self {
+        let param = |p: &Parameter| match &p.type_name {
+            Some(type_name) => format!("{}: {type_name}", p.name),
+            None => p.name.clone(),
+        };
+        let params: Vec<String> = function.params.iter().map(param).collect();
+        let returned = function.return_type.as_ref();
+        Self {
+            name: function.name.clone(),
+            signature: format!(
+                "{}fn {}({}){}",
+                if function.is_async { "async " } else { "" },
+                function.name,
+                params.join(", "),
+                returned.map_or_else(String::new, |t| format!(" -> {t}")),
+            ),
+            line: function.line_start,
+            is_async: function.is_async,
+            is_public: function.visibility == Visibility::Public,
+            complexity: function.complexity,
+            docstring: function.docstring.clone(),
+        }
+    }
+}
+
 /// Summary of a struct for code exploration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructSummaryNode {
@@ -2190,6 +2236,59 @@ pub struct StagnationReport {
     pub signals_triggered: u8,
     /// Human-readable recommendations
     pub recommendations: Vec<String>,
+}
+
+impl StagnationReport {
+    /// What the four signals say: three of them make a project stagnate. `mean_energy` is that of the
+    /// active notes, 1.0 when there is none.
+    pub fn of(
+        tasks_completed_48h: i64,
+        avg_frustration: f64,
+        mean_energy: f64,
+        commits_48h: i64,
+    ) -> Self {
+        // Negative below the middle: a proxy, there is no history of the energy.
+        let energy_trend = mean_energy - 0.5;
+        let mut recommendations: Vec<String> = Vec::new();
+        if tasks_completed_48h == 0 {
+            recommendations.push(
+                "No tasks completed in 48h — consider reviewing blocked tasks or splitting large tasks."
+                    .to_string(),
+            );
+        }
+        if avg_frustration > 0.6 {
+            recommendations.push(format!(
+                "High avg frustration ({avg_frustration:.2}) — consider abandoning stuck tasks or \
+                 reassessing scope."
+            ));
+        }
+        if energy_trend < 0.0 {
+            recommendations.push(format!(
+                "Note energy declining (mean: {mean_energy:.2}) — run deep_maintenance to \
+                 consolidate knowledge."
+            ));
+        }
+        if commits_48h == 0 {
+            recommendations
+                .push("No commits in 48h — project may be abandoned or blocked.".to_string());
+        }
+        let signals = recommendations.len() as u8;
+        let is_stagnating = signals >= 3;
+        if is_stagnating {
+            recommendations.push(
+                "⚠️ Global stagnation detected — recommend running deep_maintenance.".to_string(),
+            );
+        }
+        Self {
+            is_stagnating,
+            tasks_completed_48h,
+            avg_frustration,
+            energy_trend,
+            commits_48h,
+            signals_triggered: signals,
+            recommendations,
+        }
+    }
 }
 
 /// Coupling metrics from clustering coefficients.

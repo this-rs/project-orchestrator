@@ -1,15 +1,13 @@
 //! The obrain storage backend (`storage.backend = "obrain"`, feature
 //! `obrain-backend`).
 //!
-//! The `GraphStore` traits stay the domain layer; this module implements them
-//! on an embedded obrain base, **one domain at a time**. What is ported is
-//! written by hand here (one file per domain); everything else is refused by
-//! name — see [`NonPorte`] and `build/refus_obrain.rs`, which generates those
-//! refusals from the contracts so that none is written, or forgotten, by hand,
-//! and which FAILS THE BUILD if a hand-written `impl` leaves out a method of
-//! its trait (an omitted method would silently inherit the contract's default).
+//! The `GraphStore` traits stay the domain layer; this module implements them on an embedded obrain
+//! base, one file per domain, whole. A method that comes down from `main` before it is ported is refused
+//! by name: see [`NonPorte`] and `build/refus_obrain.rs`, which generates the refusals of a trait that no
+//! file implements, and which FAILS THE BUILD if a hand-written `impl` leaves out a method of its trait
+//! (it would silently inherit the contract's default).
 //!
-//! Ported so far; each file says what it still refuses, and why:
+//! Each file says what it refuses in a given case (a node that could not be read at open), and why:
 //! - [`ProjectStore`](crate::neo4j::traits::ProjectStore) (`project.rs`) and
 //!   [`WorkspaceStore`](crate::neo4j::traits::WorkspaceStore) (`workspace.rs`);
 //! - [`PlanStore`](crate::neo4j::traits::PlanStore) (`plan.rs`; constraints and links to
@@ -26,17 +24,21 @@
 //!   (`epistemique.rs`: sources, observations, deductions, their revision, the consultations
 //!   and the reasoning trees);
 //! - [`SkillStore`](crate::neo4j::traits::SkillStore) (`skill.rs`),
-//!   [`PersonaStore`](crate::neo4j::traits::PersonaStore) (`persona.rs`) and
+//!   [`PersonaStore`](crate::neo4j::traits::PersonaStore) (`persona.rs` and `persona/`) and
 //!   [`SharingStore`](crate::neo4j::traits::SharingStore) (`sharing.rs`);
+//! - [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs` and
+//!   `featuregraph/`);
 //! - [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
-//!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`), and in part
+//!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`),
 //!   [`ChatStore`](crate::neo4j::traits::ChatStore) (`chat.rs`; what links a session to the
 //!   tasks, the plans and the runs in `conversations.rs`),
-//!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`),
-//!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`) and
-//!   [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs`);
-//! - of [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs`), almost nothing: the code
-//!   graph is not ported.
+//!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`) and
+//!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`);
+//! - [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs` and `code/`): the files, their symbols,
+//!   what links them, and what the analysis of the code writes on them. How a project goes, in figures,
+//!   is in `bilans.rs`.
+//!
+//! The search store of the base is in `search.rs`, its trajectory store in `trajectoire.rs`.
 //!
 //! # How obrain is used
 //!
@@ -102,19 +104,28 @@
 //! on the blocking pool. A few rare reads do wait for the writer, by choice
 //! (`ObrainGraphStore::lire_instantane`): they walk the edges in the engine, which a
 //! write changes BEFORE its fsync, and somebody acts on what they answer.
+//!
+//! The code graph is not in the indexes: a million symbols stay in the engine. Its reads are frequent
+//! and may be long, so they hold neither lock (`ObrainGraphStore::lire_le_graphe`): each checks, once
+//! done, that no write of the code graph took place meanwhile, and starts again otherwise.
 
 #[cfg(test)]
 mod admission_oracle;
 mod agent;
 mod analytics;
 mod auth;
+mod bilans;
+mod causes;
 mod chat;
 mod code;
 mod commit;
 mod constraint;
 mod conversations;
 mod decision;
+mod discussions;
+mod document;
 mod enrichissement;
+mod entites;
 mod epistemique;
 mod featuregraph;
 mod federation;
@@ -140,8 +151,10 @@ mod step;
 mod synapse;
 mod task;
 mod trace;
+mod trajectoire;
 mod trigger;
 mod vecteur;
+mod voisinage;
 mod vues;
 mod workspace;
 
@@ -185,39 +198,6 @@ pub fn methodes_refusees() -> &'static [&'static str] {
 /// build has checked that each one is written (see `build/refus_obrain.rs`).
 pub fn methodes_portees() -> &'static [&'static str] {
     PORTEES
-}
-
-/// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
-/// (`note.rs`). A few more refuse only for a code entity (`note/ancres.rs`), two others on a base
-/// that holds no code (`epistemique.rs`).
-pub fn refusees_note() -> &'static [&'static str] {
-    note::REFUSEES
-}
-
-/// The methods of `CommitStore` refused on every call, as
-/// `CommitStore::<method>` (`commit.rs`): the dependency analysis (the code
-/// graph), the task links, and the freshness ping over `Note → File` links.
-pub fn refusees_commit() -> &'static [&'static str] {
-    commit::REFUSEES
-}
-
-/// The methods of `ReleaseStore` refused on every call, as
-/// `ReleaseStore::<method>` (`release.rs`): none is left.
-pub fn refusees_release() -> &'static [&'static str] {
-    release::REFUSEES
-}
-
-/// The methods of `ChatStore` refused on every call, as `ChatStore::<method>`
-/// (`chat.rs`).
-pub fn refusees_chat() -> &'static [&'static str] {
-    chat::REFUSEES
-}
-
-/// The methods of `DecisionStore` refused on every call, as
-/// `DecisionStore::<method>` (`decision.rs`): the task-bound creation, the
-/// AFFECTS edges to code entities, and the three embedding methods.
-pub fn refusees_decision() -> &'static [&'static str] {
-    decision::REFUSEES
 }
 
 /// A stored date, decoded from the three shapes the corpus actually holds:
@@ -312,122 +292,17 @@ pub(crate) fn date_valeur(v: &Value, cle: &str) -> Result<Option<DateTime<Utc>>>
         .ok_or_else(|| anyhow!("`{cle}` : date hors bornes ({micros} µs depuis l'époque)"))
 }
 
-/// The methods of `SkillStore` refused on every call, as `SkillStore::<method>`
-/// (`skill.rs`). Some more refuse only in context (a Decision member).
-pub fn refusees_skill() -> &'static [&'static str] {
-    skill::REFUSEES
-}
-
-/// The methods of `SharingStore` refused on every call, as
-/// `SharingStore::<method>` (`sharing.rs`).
-pub fn refusees_sharing() -> &'static [&'static str] {
-    sharing::REFUSEES
-}
-
-/// The methods of `PlanStore` refused on every call, as `PlanStore::<method>`
-/// (`plan.rs`): tasks, steps, the day plan, dependencies, the graphs and
-/// waves, and the enrichment.
-/// (`plan.rs`; the causes of the task-side ones are in `task::REFUS`).
-pub fn refusees_plan() -> &'static [&'static str] {
-    // COMPOSED, never duplicated. `task::REFUS` is where the four task-and-step
-    // refusals are declared with their cause, `plan::REFUSEES` holds the
-    // plan-level ones. This account was emptied once while four methods still
-    // refused (`assign_task`, `analyze_task_impact`, the two enrichments): a
-    // hand-kept second list cannot be right, so it is derived now.
-    static COMPLET: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    COMPLET.get_or_init(|| {
-        let mut liste: Vec<&'static str> = plan::REFUSEES.to_vec();
-        liste.extend(task::REFUS.iter().map(|(m, _)| *m));
-        liste
-    })
-}
-
-/// The methods of `ProtocolRunStore` refused on every call: none (`protocolrun.rs`).
-pub fn refusees_protocolrun() -> &'static [&'static str] {
-    protocolrun::REFUSEES
-}
-
-/// The methods of `PlanRunStore` refused on every call, as
-/// `PlanRunStore::<method>` (`planrun.rs`): the statistics of the code graph.
-pub fn refusees_planrun() -> &'static [&'static str] {
-    planrun::REFUSEES
-}
-
-/// The methods of `PersonaStore` refused on every call, as `PersonaStore::<method>`
-/// (`persona.rs`): skills, protocols, decisions, files and functions, and every
-/// matching that reads the code graph or the note synapses. `get_persona_subgraph`
-/// refuses only for a persona with an edge this backend does not resolve.
-pub fn refusees_persona() -> &'static [&'static str] {
-    persona::REFUSEES
-}
-
-/// The methods of `FeatureGraphStore` refused on every call, as
-/// `FeatureGraphStore::<method>` (`featuregraph.rs`): they read or write the code
-/// graph. `get_feature_graph_detail` refuses only for a graph that includes entities.
-pub fn refusees_featuregraph() -> &'static [&'static str] {
-    featuregraph::REFUSEES
-}
-
-/// The methods of `CodeStore` refused on every call, as `CodeStore::<method>`
-/// (`code.rs`): symbols, their edges, processes, graph analytics, `CO_CHANGED`,
-/// and the file domain (its two writes, which would store a hash before the refused
-/// symbols, and its eight reads, which would answer empty on a base nothing can fill).
-pub fn refusees_code() -> &'static [&'static str] {
-    code::REFUSEES
-}
-
-/// The methods of `AnalyticsStore` refused on every call, as
-/// `AnalyticsStore::<method>` (`analytics.rs`): every sub-lot but the first.
-pub fn refusees_analytics() -> &'static [&'static str] {
-    analytics::REFUSEES
-}
-
-/// The hand-written methods that REFUSE: the five `FederationStore` methods whose relation
-/// writes and backfills are not ported (`federation.rs`), and the coupling matrix of a
-/// workspace, which reads its files. They are in [`methodes_portees`] because they are
-/// written, not because they work.
-pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[
-    "FederationStore::create_mcp_similar_to",
-    "FederationStore::create_mcp_co_activated",
-    "FederationStore::create_mcp_often_follows",
-    "FederationStore::backfill_co_activated_with",
-    "FederationStore::backfill_often_follows",
-    "WorkspaceStore::compute_coupling_matrix",
-];
-
-/// Every method written by hand that refuses on every call: the list of each domain, and
-/// [`REFUS_ECRITS_A_LA_MAIN`].
-pub fn refusees_ecrites() -> impl Iterator<Item = &'static str> {
-    [
-        REFUS_ECRITS_A_LA_MAIN,
-        refusees_note(),
-        refusees_commit(),
-        refusees_release(),
-        refusees_chat(),
-        refusees_decision(),
-        refusees_skill(),
-        refusees_sharing(),
-        refusees_plan(),
-        refusees_protocolrun(),
-        refusees_planrun(),
-        refusees_persona(),
-        refusees_featuregraph(),
-        refusees_code(),
-        refusees_analytics(),
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-}
+/// The methods written by hand that refuse on every call, as `<Trait>::<method>`: none. One that comes
+/// down from `main` before it is ported is written as a named refusal, and named here.
+pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[];
 
 /// The methods that really serve something: the ported methods of the domains,
 /// without the hand-written refusals and without `GraphStore`'s own manifest.
 pub fn methodes_qui_servent() -> Vec<&'static str> {
-    let refusees: std::collections::HashSet<&str> = refusees_ecrites().collect();
     PORTEES
         .iter()
         .copied()
-        .filter(|m| !refusees.contains(m) && !m.starts_with("GraphStore::"))
+        .filter(|m| !REFUS_ECRITS_A_LA_MAIN.contains(m) && !m.starts_with("GraphStore::"))
         .collect()
 }
 
@@ -574,17 +449,19 @@ pub struct RapportOuverture {
     pub brouillons_supprimes: usize,
     /// Deletions that had started and not finished (a `Workspace`, an `Environment`,
     /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release`, a milestone, a
-    /// `ChatSession` or a `ProtocolRun` carrying the `_suppression` marker, `workspace.rs`,
+    /// `ChatSession`, a `ProtocolRun` or a `File` carrying the `_suppression` marker, `workspace.rs`,
     /// `release.rs`, `persona.rs`, `featuregraph.rs`, `liens.rs`, `chat.rs`,
-    /// `protocolrun.rs`): finished at open, the node and what it held.
+    /// `protocolrun.rs`, `code/nettoyage.rs`): finished at open, the node and what it held. So are the
+    /// transitive co-changes of a project whose computation was cut (`code/changements.rs`).
     pub suppressions_achevees: usize,
     /// Projects whose path trio (`root_path`, `declared_path`,
     /// `canonical_path`) was torn by an interrupted update: recomputed from
     /// `root_path`, which is written last.
     pub chemins_repares: usize,
     /// Updates cut after their update marker (`_maj`), of a `ProtocolRun`, of the nodes
-    /// of `analytics.rs` or of a `Persona`: finished from the marker (`protocolrun.rs`,
-    /// "Atomicity"). So are the links of a session (`conversations.rs`).
+    /// of `analytics.rs`, of a `Persona` or of a symbol: finished from the marker (`protocolrun.rs`,
+    /// "Atomicity"). So are a link that has properties (`trace.rs`) and the co-changes of a project
+    /// (`code/changements.rs`).
     pub mises_a_jour_achevees: usize,
     /// `Project` nodes this backend cannot address (no readable `id`/`name`/
     /// `slug`/`created_at`, or an id or slug already taken): left untouched,
@@ -593,6 +470,9 @@ pub struct RapportOuverture {
     /// Plans whose `unlink_plan_from_project` was interrupted after its marker:
     /// finished at open (`constraint.rs`).
     pub deliaisons_achevees: usize,
+    /// Files whose symbols were being written: their hash is emptied, so that the next sync reads them
+    /// again (`code/symboles.rs`).
+    pub fichiers_a_relire: usize,
     /// Search documents (`search.rs`) whose searchable text disagreed with their
     /// document (an update cut between the two writes): recomputed from the document.
     pub recherches_reparees: usize,
@@ -626,6 +506,12 @@ fn ferme_ou_indetermine(interne: &Interne) -> Result<()> {
     Ok(())
 }
 
+/// The indexes, to read them.
+fn lire_l_etat(interne: &Interne) -> Result<std::sync::RwLockReadGuard<'_, Etat>> {
+    let etat = interne.etat.read();
+    etat.map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))
+}
+
 struct Interne {
     db: ObrainDB,
     chemin: PathBuf,
@@ -636,6 +522,9 @@ struct Interne {
     ferme: AtomicBool,
     /// The last durability step failed: what is on disk is unknown.
     indetermine: AtomicBool,
+    /// How many writes of the code graph have started or ended: odd while one is under way
+    /// ([`ObrainGraphStore::lire_le_graphe`]).
+    version_du_code: AtomicU64,
     ecritures: AtomicU64,
     /// Bytes of property values written since the last full flush
     /// ([`FLUSH_COMPLET_APRES_OCTETS`]).
@@ -693,6 +582,7 @@ struct Etat {
     executions: planrun::IndexExecutions,
 
     graphes: featuregraph::IndexGraphes,
+    documents: document::IndexDocuments,
     personas: persona::IndexPersonas,
     skills: skill::IndexSkills,
     partage: sharing::IndexPartage,
@@ -709,6 +599,26 @@ struct Etat {
 
     liens: liens::IndexLiens,
     conversations: conversations::IndexConversations,
+    trajectoires: trajectoire::IndexTrajectoires,
+}
+
+/// How many times a read of the code graph starts again before it waits for the writers.
+const ESSAIS_SANS_VERROU: usize = 3;
+
+/// A write of the code graph, from its first change to its durability.
+struct EcritureDuCode<'a>(&'a AtomicU64);
+
+impl<'a> EcritureDuCode<'a> {
+    fn commencer(version: &'a AtomicU64) -> Self {
+        version.fetch_add(1, Ordering::SeqCst);
+        Self(version)
+    }
+}
+
+impl Drop for EcritureDuCode<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// What a write closure is given: the engine, the indexes, and the durability
@@ -1126,8 +1036,14 @@ impl ObrainGraphStore {
                 chemin.display()
             )
         };
+        let mut inacheves = RapportOuverture::default();
+        // Before the projects: what they were being given is written on them.
+        code::changements::achever(&db, &mut inacheves);
         let (projets, mut rapport) =
             project::IndexProjets::reconstruire(&db).with_context(contexte)?;
+        rapport.mises_a_jour_achevees += inacheves.mises_a_jour_achevees;
+        rapport.suppressions_achevees += inacheves.suppressions_achevees;
+        rapport.en_quarantaine.extend(inacheves.en_quarantaine);
         rapport.suppressions_achevees +=
             liens::achever_les_suppressions(&db, liens::SUPPRIMES_AVEC_LEURS_LIENS)
                 + plan::achever_les_suppressions(&db, &projets);
@@ -1158,9 +1074,9 @@ impl ObrainGraphStore {
         let decisions =
             decision::IndexDecisions::reconstruire(&db, &projets, &taches, &mut rapport)
                 .with_context(contexte)?;
-        // After the notes: a skill's memberships resolve against the note index.
-        let skills =
-            skill::IndexSkills::reconstruire(&db, &notes, &mut rapport).with_context(contexte)?;
+        // After the notes and the decisions: the members of a skill are among them.
+        let skills = skill::IndexSkills::reconstruire(&db, (&notes, &decisions), &mut rapport)
+            .with_context(contexte)?;
         let partage =
             sharing::IndexPartage::reconstruire(&db, &mut rapport).with_context(contexte)?;
         let (federation, brouillons, quarantaine) = federation::IndexFederation::reconstruire(&db)
@@ -1172,8 +1088,6 @@ impl ObrainGraphStore {
             })?;
         rapport.brouillons_supprimes += brouillons;
         rapport.en_quarantaine.extend(quarantaine);
-        // Before the commits: the code domain deletes the draft `File` nodes the commit
-        // scan would otherwise quarantine as "sans `path`".
         let code = code::IndexCode::reconstruire(&db, &projets, &mut rapport);
         let commits =
             commit::IndexCommits::reconstruire(&db, &mut rapport).with_context(contexte)?;
@@ -1185,10 +1099,10 @@ impl ObrainGraphStore {
         let executions = planrun::IndexExecutions::reconstruire(&db, &plans, &mut rapport)
             .with_context(contexte)?;
 
-        // After the notes: a persona's edges are resolved against the notes and the
-        // feature graphs.
         let graphes = featuregraph::IndexGraphes::reconstruire(&db, &mut rapport);
-        let personas = persona::IndexPersonas::reconstruire(&db, &notes, &graphes, &mut rapport);
+        let documents = document::IndexDocuments::reconstruire(&db, &mut rapport);
+        let trajectoires = trajectoire::IndexTrajectoires::reconstruire(&db, &mut rapport);
+        let personas = persona::IndexPersonas::reconstruire(&db, &mut rapport);
 
         let recherche =
             search::IndexRecherche::reconstruire(&db, &mut rapport).with_context(contexte)?;
@@ -1214,6 +1128,7 @@ impl ObrainGraphStore {
             executions,
 
             graphes,
+            documents,
             personas,
             skills,
             partage,
@@ -1230,6 +1145,7 @@ impl ObrainGraphStore {
 
             liens: liens::IndexLiens::default(),
             conversations: conversations::IndexConversations::default(),
+            trajectoires,
         };
         // Last: its edges reach sessions, personas, projects, workspaces and runs, and are
         // resolved against the indexes above. So do those of the releases and milestones,
@@ -1248,6 +1164,7 @@ impl ObrainGraphStore {
                 etat: RwLock::new(etat),
                 ferme: AtomicBool::new(false),
                 indetermine: AtomicBool::new(false),
+                version_du_code: AtomicU64::new(0),
                 ecritures: AtomicU64::new(0),
                 octets_depuis_flush: AtomicU64::new(0),
                 flushs_complets: AtomicU64::new(0),
@@ -1384,6 +1301,93 @@ impl ObrainGraphStore {
         .context("tâche bloquante obrain interrompue")?
     }
 
+    /// Run a read of the code graph as ONE snapshot, on the blocking pool, holding nobody.
+    ///
+    /// `choisir` takes from the indexes what the walk needs, under their lock; `lire` then walks the
+    /// engine under none. A write of the code graph changes the engine before it is durable: a read
+    /// that one took place during, or that would start during one, is not answered. It starts again,
+    /// and after [`ESSAIS_SANS_VERROU`] times it waits for its turn as a writer does. Only the writes
+    /// that it could see count ([`Self::ecrire_le_code`]).
+    async fn lire_le_graphe<P, R, C, F>(&self, choisir: C, lire: F) -> Result<R>
+    where
+        R: Send + 'static,
+        C: Fn(&Etat) -> Result<P> + Send + 'static,
+        F: Fn(&ObrainDB, P) -> Result<R> + Send + 'static,
+    {
+        self.lire_un_etat_du_graphe(ESSAIS_SANS_VERROU, move |interne| {
+            let choisi = choisir(&*lire_l_etat(interne)?)?;
+            lire(&interne.db, choisi)
+        })
+        .await
+    }
+
+    /// [`Self::lire_le_graphe`] for a walk that needs the indexes all along. They are held while it
+    /// runs, and a writer waits for it to publish: for a short one.
+    async fn lire_le_graphe_indexe<R, F>(&self, lire: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: Fn(&ObrainDB, &Etat) -> Result<R> + Send + 'static,
+    {
+        self.lire_un_etat_du_graphe(ESSAIS_SANS_VERROU, move |interne| {
+            lire(&interne.db, &*lire_l_etat(interne)?)
+        })
+        .await
+    }
+
+    /// [`Self::lire_le_graphe`], for a read that takes the indexes when it wants them. Without a try
+    /// (`essais` is 0), it waits for its turn at once: for what the writes of the code graph do not say.
+    async fn lire_un_etat_du_graphe<R, F>(&self, essais: usize, lire: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: Fn(&Interne) -> Result<R> + Send + 'static,
+    {
+        self.garde()?;
+        let interne = self.interne.clone();
+        tokio::task::spawn_blocking(move || {
+            let essayer = || lire(&interne);
+            for _ in 0..essais {
+                ferme_ou_indetermine(&interne)?;
+                let avant = interne.version_du_code.load(Ordering::SeqCst);
+                if avant % 2 == 1 {
+                    break;
+                }
+                let lu = essayer();
+                if interne.version_du_code.load(Ordering::SeqCst) == avant {
+                    return lu;
+                }
+            }
+            let _ecrivain = interne
+                .ecrivain
+                .lock()
+                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            ferme_ou_indetermine(&interne)?;
+            essayer()
+        })
+        .await
+        .context("tâche bloquante obrain interrompue")?
+    }
+
+    /// [`Self::ecrire`] for what changes a file, a symbol, what links them, or a commit (the history of
+    /// a file tells it): the reads of the code graph know that it takes place.
+    async fn ecrire_le_code<R, F>(&self, f: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Ecriture<'_>) -> Result<R> + Send + 'static,
+    {
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let _en_cours = EcritureDuCode::commencer(&w.interne.version_du_code);
+                let rendu = f(w)?;
+                if !w.rendu_durable {
+                    w.rendre_durable()?;
+                }
+                Ok(rendu)
+            },
+        )
+        .await
+    }
+
     /// Run a mutation on the blocking pool, as the one writer, and make it
     /// durable before answering.
     ///
@@ -1462,104 +1466,7 @@ impl GraphStore for ObrainGraphStore {
 }
 
 pub use search::ObrainSearchStore;
-
-/// The trajectory store of the obrain backend: nothing is ported.
-///
-/// Written by hand (the trait lives in another crate and has 11 methods). The
-/// four methods the contract defaults to a silent `Ok` are refused too.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ObrainTrajectoryStore;
-
-fn trajectoire_non_portee<T>(
-    methode: &'static str,
-) -> neural_routing_runtime::routing_error::Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).into())
-}
-
-#[async_trait]
-impl neural_routing_runtime::TrajectoryStore for ObrainTrajectoryStore {
-    async fn store_trajectory(
-        &self,
-        _trajectory: &neural_routing_runtime::Trajectory,
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::store_trajectory")
-    }
-
-    async fn get_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<Option<neural_routing_runtime::Trajectory>>
-    {
-        trajectoire_non_portee("TrajectoryStore::get_trajectory")
-    }
-
-    async fn list_trajectories(
-        &self,
-        _filter: &neural_routing_runtime::TrajectoryFilter,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<neural_routing_runtime::Trajectory>>
-    {
-        trajectoire_non_portee("TrajectoryStore::list_trajectories")
-    }
-
-    async fn search_similar(
-        &self,
-        _query_embedding: &[f32],
-        _top_k: usize,
-        _min_similarity: f32,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<(neural_routing_runtime::Trajectory, f64)>>
-    {
-        trajectoire_non_portee("TrajectoryStore::search_similar")
-    }
-
-    async fn get_stats(
-        &self,
-    ) -> neural_routing_runtime::routing_error::Result<neural_routing_runtime::TrajectoryStats>
-    {
-        trajectoire_non_portee("TrajectoryStore::get_stats")
-    }
-
-    async fn count(&self) -> neural_routing_runtime::routing_error::Result<usize> {
-        trajectoire_non_portee("TrajectoryStore::count")
-    }
-
-    async fn delete_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<bool> {
-        trajectoire_non_portee("TrajectoryStore::delete_trajectory")
-    }
-
-    async fn store_trajectories_batch(
-        &self,
-        _trajectories: &[neural_routing_runtime::Trajectory],
-    ) -> neural_routing_runtime::routing_error::Result<usize> {
-        trajectoire_non_portee("TrajectoryStore::store_trajectories_batch")
-    }
-
-    async fn link_trajectory_to_run(
-        &self,
-        _trajectory_id: &uuid::Uuid,
-        _run_id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::link_trajectory_to_run")
-    }
-
-    async fn link_tool_usages_batch(
-        &self,
-        _node_id: &uuid::Uuid,
-        _usages: &[neural_routing_runtime::ToolUsage],
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::link_tool_usages_batch")
-    }
-
-    async fn link_touched_entities_batch(
-        &self,
-        _node_id: &uuid::Uuid,
-        _entities: &[neural_routing_runtime::TouchedEntity],
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::link_touched_entities_batch")
-    }
-}
+pub use trajectoire::ObrainTrajectoryStore;
 
 #[cfg(test)]
 mod tests {
@@ -1573,8 +1480,16 @@ mod tests {
     fn every_property_write_goes_through_the_single_pass_point() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/obrain");
         let mut fautes = Vec::new();
-        for entree in std::fs::read_dir(&dir).unwrap() {
-            let chemin = entree.unwrap().path();
+        let mut a_lire = vec![dir];
+        while let Some(chemin) = a_lire.pop() {
+            if chemin.is_dir() {
+                a_lire.extend(
+                    std::fs::read_dir(&chemin)
+                        .unwrap()
+                        .map(|e| e.unwrap().path()),
+                );
+                continue;
+            }
             let nom = chemin.file_name().unwrap().to_string_lossy().into_owned();
             // `mod.rs` holds the pass point; `mesure.rs` is the test-only bulk loader.
             if !nom.ends_with(".rs") || nom == "mod.rs" || nom == "mesure.rs" {

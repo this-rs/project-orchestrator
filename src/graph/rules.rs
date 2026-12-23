@@ -383,6 +383,9 @@ pub const FOUNDATION_CRITICAL_BONUS: f64 = 41.0;
 /// grandeur. Non calibré sur une base mesurée.
 pub const FOUNDATION_CANDIDATE_BOUND: usize = 500;
 
+/// L'énergie à partir de laquelle une note peut faire partie du socle.
+pub const FOUNDATION_ENERGY: f64 = 0.8;
+
 /// Le classement d'une note dans une fondation. Une seule définition, pure.
 ///
 /// `41·(critical) + 2·min(liens_forts, 20) + min(ancres, 10) + 10·énergie`.

@@ -189,6 +189,9 @@ impl ConsentCounts {
 pub struct SharingEvent {
     /// Unique event identifier.
     pub id: String,
+    /// The project whose history tells it; the events written before they said it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<uuid::Uuid>,
     /// What was shared (content hash of the artifact).
     pub content_hash: String,
     /// Type of artifact shared (note, decision, skill_package).

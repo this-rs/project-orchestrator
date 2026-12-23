@@ -8,6 +8,7 @@
 use crate::neo4j::traits::*;
 
 use crate::events::trigger::EventTrigger;
+use crate::graph::features;
 use crate::lifecycle::{LifecycleHook, LifecycleScope, UpdateLifecycleHookRequest};
 use crate::neo4j::client::{snake_to_pascal_case, status_variants};
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
@@ -196,7 +197,8 @@ pub struct MockGraphStore {
     /// Log of the grouped reads the cockpit aggregator performs, in order
     /// (query-count assertions: one entry per store call).
     pub read_log: std::sync::Mutex<Vec<&'static str>>,
-    /// Names of the reads that must fail (see `log_read`, and `list_all_triggers`).
+    /// Names of the reads that must fail (see `log_read`, `list_all_triggers` and
+    /// `count_project_files`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
     /// The private provenance of attributed events, by `(session, event)`: written in the
@@ -499,12 +501,6 @@ pub struct MockGraphStore {
     pub mcp_server_tools: RwLock<HashMap<String, Vec<Uuid>>>,
     /// project_id -> Vec<server_id (uuid)>
     pub mcp_project_servers: RwLock<HashMap<Uuid, Vec<Uuid>>>,
-    /// fqn -> fqn -> score (SIMILAR_TO)
-    pub mcp_similar_to: RwLock<HashMap<(String, String), f64>>,
-    /// fqn -> fqn -> count (CO_ACTIVATED_WITH)
-    pub mcp_co_activated: RwLock<HashMap<(String, String), i64>>,
-    /// fqn -> fqn -> (count, avg_delta_ms) (OFTEN_FOLLOWS)
-    pub mcp_often_follows: RwLock<HashMap<(String, String), (i64, f64)>>,
     /// ProtocolRun id -> reasoning tree id (REASONING_FOR links)
     pub run_reasoning_trees: RwLock<HashMap<Uuid, Uuid>>,
 
@@ -816,9 +812,6 @@ impl MockGraphStore {
             mcp_tools: RwLock::new(HashMap::new()),
             mcp_server_tools: RwLock::new(HashMap::new()),
             mcp_project_servers: RwLock::new(HashMap::new()),
-            mcp_similar_to: RwLock::new(HashMap::new()),
-            mcp_co_activated: RwLock::new(HashMap::new()),
-            mcp_often_follows: RwLock::new(HashMap::new()),
             run_reasoning_trees: RwLock::new(HashMap::new()),
             mock_has_context_cards: std::sync::atomic::AtomicBool::new(false),
             mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -5657,68 +5650,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mcp_create_similar_to() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_similar_to("server-a::read", "server-b::fetch", 0.92)
-            .await
-            .unwrap();
-
-        let map = store.mcp_similar_to.read().await;
-        let score = map
-            .get(&("server-a::read".to_string(), "server-b::fetch".to_string()))
-            .copied();
-        assert_eq!(score, Some(0.92));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_create_co_activated() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_co_activated("server-a::read", "server-a::write", 17)
-            .await
-            .unwrap();
-
-        let map = store.mcp_co_activated.read().await;
-        let count = map
-            .get(&("server-a::read".to_string(), "server-a::write".to_string()))
-            .copied();
-        assert_eq!(count, Some(17));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_create_often_follows() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_often_follows("server-x::init", "server-x::run", 42, 150.5)
-            .await
-            .unwrap();
-
-        let map = store.mcp_often_follows.read().await;
-        let entry = map
-            .get(&("server-x::init".to_string(), "server-x::run".to_string()))
-            .copied();
-        assert_eq!(entry, Some((42, 150.5)));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_similar_to_overwrites() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_similar_to("a::x", "b::y", 0.5)
-            .await
-            .unwrap();
-        store
-            .create_mcp_similar_to("a::x", "b::y", 0.99)
-            .await
-            .unwrap();
-
-        let map = store.mcp_similar_to.read().await;
-        let score = map.get(&("a::x".to_string(), "b::y".to_string())).copied();
-        assert_eq!(score, Some(0.99), "Later insert should overwrite earlier");
-    }
-
-    #[tokio::test]
     async fn test_set_watch_enabled() {
         let store = MockGraphStore::new();
         let pid = Uuid::new_v4();
@@ -7976,6 +7907,10 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn count_project_files(&self, project_id: Uuid) -> Result<i64> {
+        let read = "count_project_files";
+        if self.fail_reads.lock().is_ok_and(|f| f.contains(read)) {
+            anyhow::bail!("injected failure of {read}");
+        }
         let pf = self.project_files.read().await;
         Ok(pf.get(&project_id).map(|p| p.len() as i64).unwrap_or(0))
     }
@@ -9211,7 +9146,7 @@ impl CodeStore for MockGraphStore {
 
         let (level, label, recommended_steps) = if let Some(ovr) = scaffolding_override {
             let ovr = ovr.min(4);
-            crate::neo4j::analytics::level_info(ovr)
+            crate::graph::health::level_info(ovr)
         } else {
             let auto_level = if competence_score >= 0.9 {
                 4
@@ -9224,7 +9159,7 @@ impl CodeStore for MockGraphStore {
             } else {
                 0
             };
-            crate::neo4j::analytics::level_info(auto_level)
+            crate::graph::health::level_info(auto_level)
         };
 
         Ok(crate::neo4j::models::ScaffoldingLevel {
@@ -9275,92 +9210,33 @@ impl CodeStore for MockGraphStore {
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::models::StagnationReport> {
-        // Mock: check task statuses in this project's plans
         let plans = self.plans.read().await;
         let tasks = self.tasks.read().await;
         let plan_tasks = self.plan_tasks.read().await;
-
-        let mut completed_recent = 0i64;
-        let mut total_frustration = 0.0f64;
-        let mut frustration_count = 0i64;
-
-        for (plan_id, plan) in plans.iter() {
-            if plan.project_id != Some(project_id) {
-                continue;
-            }
-            if let Some(task_ids) = plan_tasks.get(plan_id) {
-                for task_id in task_ids {
-                    if let Some(t) = tasks.get(task_id) {
-                        if t.status == crate::neo4j::models::TaskStatus::Completed {
-                            completed_recent += 1;
-                        }
-                        if t.status == crate::neo4j::models::TaskStatus::InProgress
-                            && t.frustration_score > 0.0
-                        {
-                            total_frustration += t.frustration_score;
-                            frustration_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        let avg_frustration = if frustration_count > 0 {
-            total_frustration / frustration_count as f64
-        } else {
-            0.0
-        };
-
-        let notes = self.notes.read().await;
-        let note_count = notes
-            .values()
-            .filter(|n| n.project_id == Some(project_id))
+        let of_project = plans.values().filter(|p| p.project_id == Some(project_id));
+        let of_project: Vec<&TaskNode> = of_project
+            .filter_map(|p| plan_tasks.get(&p.id))
+            .flatten()
+            .filter_map(|id| tasks.get(id))
+            .collect();
+        let of_status = |status: TaskStatus| of_project.iter().filter(move |t| t.status == status);
+        let since = Utc::now() - chrono::Duration::hours(48);
+        let completed = of_status(TaskStatus::Completed)
+            .filter(|t| t.completed_at.is_some_and(|at| at > since))
             .count() as i64;
-        let mean_energy = if note_count > 0 {
-            notes
-                .values()
-                .filter(|n| n.project_id == Some(project_id))
-                .map(|n| n.energy)
-                .sum::<f64>()
-                / note_count as f64
-        } else {
-            1.0
+        let mean = |values: Vec<f64>, none: f64| match values.len() {
+            0 => none,
+            n => values.iter().sum::<f64>() / n as f64,
         };
-        let energy_trend = mean_energy - 0.5;
-
-        let mut signals: u8 = 0;
-        let mut recommendations = Vec::new();
-
-        if completed_recent == 0 {
-            signals += 1;
-            recommendations.push("No tasks completed recently.".to_string());
-        }
-        if avg_frustration > 0.6 {
-            signals += 1;
-            recommendations.push(format!("High frustration: {:.2}", avg_frustration));
-        }
-        if energy_trend < 0.0 {
-            signals += 1;
-            recommendations.push("Note energy declining.".to_string());
-        }
-        // Mock: no commit tracking, assume 0
-        signals += 1;
-        recommendations.push("No commits tracked in mock.".to_string());
-
-        let is_stagnating = signals >= 3;
-        if is_stagnating {
-            recommendations.push("⚠️ Global stagnation detected.".to_string());
-        }
-
-        Ok(crate::neo4j::models::StagnationReport {
-            is_stagnating,
-            tasks_completed_48h: completed_recent,
-            avg_frustration,
-            energy_trend,
-            commits_48h: 0,
-            signals_triggered: signals,
-            recommendations,
-        })
+        let frustration = of_status(TaskStatus::InProgress).map(|t| t.frustration_score);
+        let frustration = mean(frustration.collect(), 0.0);
+        let notes = self.notes.read().await;
+        let active = notes
+            .values()
+            .filter(|n| n.project_id == Some(project_id) && n.status == NoteStatus::Active);
+        let energy = mean(active.map(|n| n.energy).collect(), 1.0);
+        // It links no commit to a file.
+        Ok(StagnationReport::of(completed, frustration, energy, 0))
     }
 
     async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>> {
@@ -10171,14 +10047,6 @@ impl PlanStore for MockGraphStore {
         t.interrupted_reason = Some(reason.to_owned());
         t.updated_at = Some(Utc::now());
         Ok(true)
-    }
-
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()> {
-        if let Some(t) = self.tasks.write().await.get_mut(&task_id) {
-            t.assigned_to = Some(agent_id.to_string());
-            t.updated_at = Some(Utc::now());
-        }
-        Ok(())
     }
 
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
@@ -16241,63 +16109,18 @@ impl AnalyticsStore for MockGraphStore {
         file_path: &str,
         new_imports: &[String],
     ) -> anyhow::Result<Vec<crate::graph::models::TopologyViolation>> {
-        use crate::graph::models::{
-            glob_to_regex, TopologyRuleType, TopologySeverity, TopologyViolation,
+        let rules = self.list_topology_rules(project_id).await?;
+        let project = match project_id.parse() {
+            Ok(id) => self.get_project(id).await?,
+            Err(_) => None,
         };
-
-        if new_imports.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let rules = self.topology_rules.read().await;
-        let mut violations = Vec::new();
-        let fallback_re = regex::Regex::new("^$").unwrap();
-
-        for rule in rules.values() {
-            if rule.project_id != project_id {
-                continue;
-            }
-            if !matches!(
-                rule.rule_type,
-                TopologyRuleType::MustNotImport | TopologyRuleType::MustNotCall
-            ) {
-                continue;
-            }
-
-            let source_re = regex::Regex::new(&glob_to_regex(&rule.source_pattern))
-                .unwrap_or_else(|_| fallback_re.clone());
-            if !source_re.is_match(file_path) {
-                continue;
-            }
-
-            let target_pattern = rule.target_pattern.as_deref().unwrap_or("**");
-            let target_re = regex::Regex::new(&glob_to_regex(target_pattern))
-                .unwrap_or_else(|_| fallback_re.clone());
-
-            for import_path in new_imports {
-                if target_re.is_match(import_path) {
-                    let severity_weight = match rule.severity {
-                        TopologySeverity::Error => 1.0,
-                        TopologySeverity::Warning => 0.5,
-                    };
-                    violations.push(TopologyViolation {
-                        rule_id: rule.id.clone(),
-                        rule_description: rule.description.clone(),
-                        rule_type: rule.rule_type.clone(),
-                        violator_path: file_path.to_string(),
-                        target_path: Some(import_path.clone()),
-                        severity: rule.severity.clone(),
-                        details: format!(
-                            "{} would import {} which violates rule: {}",
-                            file_path, import_path, rule.description
-                        ),
-                        violation_score: severity_weight,
-                    });
-                }
-            }
-        }
-
-        Ok(violations)
+        let root = project.and_then(|p| p.expanded_root_path());
+        Ok(crate::graph::topology::new_imports(
+            &rules,
+            root.as_deref(),
+            file_path,
+            new_imports,
+        ))
     }
 
     async fn health_check(&self) -> anyhow::Result<bool> {
@@ -19813,56 +19636,6 @@ impl FederationStore for MockGraphStore {
         }
         Ok(())
     }
-
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> Result<()> {
-        self.mcp_similar_to
-            .write()
-            .await
-            .insert((tool_fqn.to_string(), similar_to_fqn.to_string()), score);
-        Ok(())
-    }
-
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> Result<()> {
-        self.mcp_co_activated
-            .write()
-            .await
-            .insert((tool_fqn_a.to_string(), tool_fqn_b.to_string()), count);
-        Ok(())
-    }
-
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> Result<()> {
-        self.mcp_often_follows.write().await.insert(
-            (tool_fqn_a.to_string(), tool_fqn_b.to_string()),
-            (count, avg_delta_ms),
-        );
-        Ok(())
-    }
-
-    async fn backfill_co_activated_with(&self) -> Result<usize> {
-        // Mock: no chat event records to scan, return 0
-        Ok(0)
-    }
-
-    async fn backfill_often_follows(&self) -> Result<usize> {
-        // Mock: no chat event records to scan, return 0
-        Ok(0)
-    }
 }
 
 #[async_trait]
@@ -21553,255 +21326,49 @@ impl FeatureGraphStore for MockGraphStore {
         &self,
         id: Uuid,
     ) -> Result<Option<FeatureGraphStatistics>> {
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(detail) = self.get_feature_graph_detail(id).await? else {
+            return Ok(None);
         };
-
-        let entity_count = detail.entities.len();
-        if entity_count == 0 {
-            return Ok(Some(FeatureGraphStatistics {
-                id,
-                name: detail.graph.name.clone(),
-                entity_count: 0,
-                entity_breakdown: std::collections::HashMap::new(),
-                role_breakdown: std::collections::HashMap::new(),
-                internal_edge_count: 0,
-                external_edge_count: 0,
-                cohesion: 0.0,
-                coupling: 0.0,
-                avg_importance: None,
-                entry_points: vec![],
-                exit_points: vec![],
-            }));
-        }
-
-        let mut entity_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut role_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut importance_sum = 0.0_f64;
-        let mut importance_count = 0_usize;
-
-        let entity_ids: std::collections::HashSet<String> = detail
-            .entities
-            .iter()
-            .map(|e| e.entity_id.clone())
-            .collect();
-
-        for e in &detail.entities {
-            *entity_breakdown.entry(e.entity_type.clone()).or_insert(0) += 1;
-            if let Some(role) = &e.role {
-                *role_breakdown.entry(role.clone()).or_insert(0) += 1;
-            }
-            if let Some(score) = e.importance_score {
-                importance_sum += score;
-                importance_count += 1;
-            }
-        }
-
-        let internal_edge_count = detail.relations.len();
-
-        // External edges: count call relationships going outside the graph
-        let cr = self.call_relationships.read().await;
-        let mut external_edge_count = 0_usize;
-        let mut entry_points_set: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut exit_points_set: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-
-        for e in &detail.entities {
-            if e.entity_type == "function" || e.entity_type == "Function" {
-                // Outgoing calls to outside
-                if let Some(callees) = cr.get(&e.entity_id) {
-                    for callee in callees {
-                        if !entity_ids.contains(callee) {
-                            external_edge_count += 1;
-                            exit_points_set.insert(e.entity_id.clone());
-                        }
-                    }
-                }
-                // Incoming calls from outside
-                for (caller, callees) in cr.iter() {
-                    if !entity_ids.contains(caller) && callees.contains(&e.entity_id) {
-                        external_edge_count += 1;
-                        entry_points_set.insert(e.entity_id.clone());
-                    }
+        let ids: std::collections::HashSet<&String> =
+            detail.entities.iter().map(|e| &e.entity_id).collect();
+        let mut border = features::Border::default();
+        let calls = self.call_relationships.read().await;
+        for (caller, callees) in calls.iter() {
+            for callee in callees {
+                match (ids.contains(caller), ids.contains(callee)) {
+                    (true, false) => border.cross(caller.clone(), true),
+                    (false, true) => border.cross(callee.clone(), false),
+                    _ => {}
                 }
             }
         }
-        drop(cr);
-
-        let max_possible = if entity_count > 1 {
-            entity_count * (entity_count - 1) / 2
-        } else {
-            1
-        };
-        let cohesion = internal_edge_count as f64 / max_possible as f64;
-        let total_edges = internal_edge_count + external_edge_count;
-        let coupling = if total_edges > 0 {
-            external_edge_count as f64 / total_edges as f64
-        } else {
-            0.0
-        };
-
-        let avg_importance = if importance_count > 0 {
-            Some(importance_sum / importance_count as f64)
-        } else {
-            None
-        };
-
-        Ok(Some(FeatureGraphStatistics {
-            id,
-            name: detail.graph.name,
-            entity_count,
-            entity_breakdown,
-            role_breakdown,
-            internal_edge_count,
-            external_edge_count,
-            cohesion,
-            coupling,
-            avg_importance,
-            entry_points: entry_points_set.into_iter().collect(),
-            exit_points: exit_points_set.into_iter().collect(),
-        }))
+        Ok(Some(features::statistics(detail, border)))
     }
     async fn compare_feature_graphs(
         &self,
         id_a: Uuid,
         id_b: Uuid,
     ) -> Result<Option<FeatureGraphComparison>> {
-        let detail_a = match self.get_feature_graph_detail(id_a).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(a) = self.get_feature_graph_detail(id_a).await? else {
+            return Ok(None);
         };
-        let detail_b = match self.get_feature_graph_detail(id_b).await? {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        let set_a: std::collections::HashSet<(String, String)> = detail_a
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let set_b: std::collections::HashSet<(String, String)> = detail_b
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-
-        let shared_keys: std::collections::HashSet<_> = set_a.intersection(&set_b).collect();
-        let union_count = set_a.union(&set_b).count();
-
-        let shared_entities: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| shared_keys.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_a: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| !set_b.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_b: Vec<FeatureGraphEntity> = detail_b
-            .entities
-            .iter()
-            .filter(|e| !set_a.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let similarity = if union_count > 0 {
-            shared_keys.len() as f64 / union_count as f64
-        } else {
-            0.0
-        };
-
-        Ok(Some(FeatureGraphComparison {
-            graph_a: FeatureGraphComparisonSide {
-                id: id_a,
-                name: detail_a.graph.name,
-                entity_count: detail_a.entities.len(),
-            },
-            graph_b: FeatureGraphComparisonSide {
-                id: id_b,
-                name: detail_b.graph.name,
-                entity_count: detail_b.entities.len(),
-            },
-            shared_entities,
-            unique_to_a,
-            unique_to_b,
-            similarity,
-        }))
+        let b = self.get_feature_graph_detail(id_b).await?;
+        Ok(b.map(|b| features::comparison(&a, &b)))
     }
     async fn find_overlapping_feature_graphs(
         &self,
         id: Uuid,
         min_overlap: f64,
     ) -> Result<Vec<FeatureGraphOverlap>> {
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(vec![]),
-        };
-        let ref_set: std::collections::HashSet<(String, String)> = detail
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let ref_count = ref_set.len();
-        if ref_count == 0 {
+        let Some(reference) = self.get_feature_graph_detail(id).await? else {
             return Ok(vec![]);
+        };
+        let project = Some(reference.graph.project_id);
+        let mut others = Vec::new();
+        for other in self.list_feature_graphs(project).await? {
+            others.extend(self.get_feature_graph_detail(other.id).await?);
         }
-
-        let others = self
-            .list_feature_graphs(Some(detail.graph.project_id))
-            .await?;
-
-        let mut overlaps = Vec::new();
-        for other in others {
-            if other.id == id {
-                continue;
-            }
-            let other_detail = match self.get_feature_graph_detail(other.id).await? {
-                Some(d) => d,
-                None => continue,
-            };
-            let other_set: std::collections::HashSet<(String, String)> = other_detail
-                .entities
-                .iter()
-                .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-                .collect();
-
-            let shared: Vec<String> = ref_set
-                .intersection(&other_set)
-                .map(|(t, id)| format!("{}:{}", t, id))
-                .collect();
-            let shared_count = shared.len();
-            if shared_count == 0 {
-                continue;
-            }
-
-            let min_count = ref_count.min(other_set.len());
-            let overlap_ratio = shared_count as f64 / min_count as f64;
-
-            if overlap_ratio >= min_overlap {
-                overlaps.push(FeatureGraphOverlap {
-                    id: other.id,
-                    name: other.name,
-                    entity_count: other_set.len(),
-                    shared_count,
-                    shared_entities: shared,
-                    overlap_ratio,
-                });
-            }
-        }
-
-        overlaps.sort_by(|a, b| b.overlap_ratio.partial_cmp(&a.overlap_ratio).unwrap());
-        Ok(overlaps)
+        Ok(features::overlaps(&reference, &others, min_overlap))
     }
 }
 

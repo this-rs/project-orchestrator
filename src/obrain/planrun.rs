@@ -5,7 +5,7 @@
 //!
 //! PORTED here, with the Neo4j semantics of `src/neo4j/plan_run.rs`,
 //! `src/neo4j/agent_execution.rs`, `src/neo4j/trigger.rs` and
-//! `src/neo4j/ingress.rs` (29 of the 32 methods):
+//! `src/neo4j/ingress.rs`:
 //! - plan runs: `create_plan_run`, `update_plan_run`, `get_plan_run`,
 //!   `list_active_plan_runs`, `list_all_plan_runs`, `list_plan_runs`;
 //! - the executions of an agent in a run: `create_agent_execution`,
@@ -21,10 +21,8 @@
 //!   `claim_external_delivery`, `release_external_delivery`,
 //!   `purge_external_events_before`.
 //!
-//! REFUSED by name (`NonPorte`, see [`REFUSEES`]), never answered empty:
-//! `get_all_pagerank_values`, `get_community_risk_vectors`,
-//! `get_all_risk_score_values`. They read the code graph (`File`, `Function`), not
-//! ported.
+//! What it reads of the analysis of the code (`get_all_pagerank_values`, `get_community_risk_vectors`,
+//! `get_all_risk_score_values`) is in `code/mesures.rs`.
 //!
 //! # Layout
 //!
@@ -108,7 +106,7 @@ use super::trigger::{
     json_facultatif, poser, reecrire, refus_reserve, relire, requise, supprimer, texte, textes,
     uuid_facultatif, uuid_ou_vide, uuid_requis, Fiche, Lecteur,
 };
-use super::{task::liste, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task::liste, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::ingress::{ExternalEvent, IngressOutcome};
 use crate::neo4j::agent_execution::{
     breakdown, in_breakdown_window, AgentExecutionNode, AgentExecutionStatus, CostBreakdownRow,
@@ -134,21 +132,6 @@ const MARQUE: &str = "third_party_written_at";
 const RETENTION_SIGNAL_HEURES: i64 = 24;
 /// How many expired signals one reservation purges (Neo4j: `LIMIT 1000`).
 const PURGE_SIGNAUX: usize = 1000;
-
-/// The methods of `PlanRunStore` refused on every call, as
-/// `PlanRunStore::<method>`: the statistics of the code graph.
-pub const REFUSEES: &[&str] = &[
-    "PlanRunStore::get_all_pagerank_values",
-    "PlanRunStore::get_community_risk_vectors",
-    "PlanRunStore::get_all_risk_score_values",
-];
-
-/// Refuses a method that obrain does not port, by name, with its cause.
-fn refus<T>(methode: &'static str, cause: &str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(cause.to_string()))
-}
-
-const CAUSE_CODE: &str = "lit le graphe de code (File, Function), domaine non porté";
 
 // ============================================================================
 // Plan runs
@@ -711,6 +694,11 @@ impl IndexExecutions {
     pub(super) fn sessions_de_la_tache(&self, tache: Uuid) -> impl Iterator<Item = Uuid> + '_ {
         let siennes = self.sessions_de_tache.get(&tache);
         siennes.into_iter().flatten().copied()
+    }
+
+    /// Every attempt of an agent at a task.
+    pub(super) fn essais(&self) -> impl Iterator<Item = &AgentExecutionNode> {
+        self.executions_d_agent.values().map(|f| &f.valeur)
     }
 
     /// The executions that `garde` keeps, the first started first.
@@ -1679,15 +1667,15 @@ impl PlanRunStore for ObrainGraphStore {
     }
 
     async fn get_all_pagerank_values(&self, project_id: Uuid) -> Result<Vec<f64>> {
-        refus("PlanRunStore::get_all_pagerank_values", CAUSE_CODE)
+        self.mesures_des_fichiers(project_id, "pagerank").await
     }
 
     async fn get_community_risk_vectors(&self, project_id: Uuid) -> Result<Vec<Vec<f64>>> {
-        refus("PlanRunStore::get_community_risk_vectors", CAUSE_CODE)
+        self.risques_par_communaute(project_id).await
     }
 
     async fn get_all_risk_score_values(&self, project_id: Uuid) -> Result<Vec<f64>> {
-        refus("PlanRunStore::get_all_risk_score_values", CAUSE_CODE)
+        self.mesures_des_fichiers(project_id, "risk_score").await
     }
 }
 
@@ -2101,30 +2089,5 @@ mod tests {
         assert!(rapport.en_quarantaine[0].contains("author"), "{rapport:?}");
         assert!(store.get_trigger(mauvais.id).await.unwrap().is_none());
         assert!(store.get_trigger(bon.id).await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn les_refus_sont_nommes() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let id = Uuid::new_v4();
-        let cas: Vec<(anyhow::Error, &str)> = vec![
-            (
-                store.get_all_pagerank_values(id).await.unwrap_err(),
-                "PlanRunStore::get_all_pagerank_values",
-            ),
-            (
-                store.get_community_risk_vectors(id).await.unwrap_err(),
-                "PlanRunStore::get_community_risk_vectors",
-            ),
-            (
-                store.get_all_risk_score_values(id).await.unwrap_err(),
-                "PlanRunStore::get_all_risk_score_values",
-            ),
-        ];
-        assert_eq!(cas.len(), REFUSEES.len());
-        for (e, nom) in cas {
-            assert!(REFUSEES.contains(&nom), "{nom}");
-            assert_eq!(e.downcast_ref::<NonPorte>(), Some(&NonPorte(nom)), "{nom}");
-        }
     }
 }
