@@ -248,7 +248,19 @@ démontre pas une copie « strictement identique » à la source. Trois points p
    PAS affirmé. Sont démontrés par des tests sans Neo4j (en CI) : le refus d'une source dont les
    comptes ont bougé et le refus d'une copie que PO ouvre en quarantaine. Le refus d'un nœud
    supprimé pendant la copie n'est testé qu'avec un Neo4j jetable
-   (`a_node_deleted_during_the_copy_fails_it_by_name`, `--ignored`, hors CI).
+   (`a_node_deleted_during_the_copy_fails_it_by_name`, job `Parité REST`).
+
+**La copie prend sa place d'un coup (23/12/2026).** Elle se fait à côté de `storage.obrain_path`, dans
+`.<nom>.po-copy`. Une fois entière, relue, complétée et marquée, elle prend le nom de la base par un seul
+renommage. Avant cela, rien n'est à l'endroit où PO cherche sa base.
+
+- **Une copie qui échoue** est effacée par le démarrage qui l'a faite, et PO reste sur Neo4j.
+- **Un PO tué pendant la copie** laisse ce répertoire. Aucun démarrage ne le sert ni ne l'efface : chacun le nomme
+  et dit de l'effacer, PO reste sur Neo4j, et un démarrage direct sur Obrain est refusé, même s'il a le droit de
+  créer une base. `tests/obrain_publication.rs` tue un vrai processus à trois moments de la copie.
+- **Ce qui serait arrivé entre-temps** à la place de la base est gardé : le renommage ne remplace qu'un répertoire
+  absent ou vide. Une base à la racine d'un volume monté ne peut pas être remplacée ainsi : c'est dit avant de
+  copier, et il faut nommer un répertoire dans ce volume.
 
 Rejouer : le workflow `Parité REST`, ou l'en-tête de `tests/obrain_migrateur.rs` (Neo4j jetable sur 27688,
 jamais 7687).

@@ -42,7 +42,7 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 |---|---|---|---|
 | a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **en cours** — la jambe Neo4j tourne en CI ; les 48 contrôles transverses tournent aussi sur obrain |
 | b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | non vérifié ici (côté obrain, plan O-VEC) |
-| c | Graphe migré, aller-retour vérifié | G7 | **en cours** — le migrateur réel est dans le dépôt (#1256) et démontré sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; **non rejoué sur la copie complète** ; composants fail-closed de publication de la copie écrits mais non branchés (#1270) |
+| c | Graphe migré, aller-retour vérifié | G7 | **en cours** — le migrateur réel est dans le dépôt (#1256) et démontré sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; la copie se fait à côté et prend sa place d'un seul renommage, entière, relue et marquée ; **non rejoué sur la copie complète** |
 | d | Double-run sans divergence de justesse | G9 | **non conçu** |
 | e | Retour arrière = une variable de configuration | G10 | **en CI depuis le 23/12** (`Parité REST`) — `storage.backend: default` avec `storage.migration.from: obrain` rend toute la base, écritures d'après la bascule comprises, à un Neo4j et un Meilisearch vides, et relit tout avant de servir ; à jouer sur la copie complète |
 
@@ -97,7 +97,7 @@ Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (ver
 | Dates migrées lues dans leurs trois formes, plus jamais remplacées par le temps de la lecture ; un refus de store n'est plus affiché comme 0 | PORT-DATES, API-NONPORTE-MASQUE | commits du 16/11 (« une date migrée est LUE… », « un comptage refusé n'est plus affiché comme 0 », « les onze derniers replis silencieux ») ; résidus #1257 |
 | Garde de bascule au démarrage (lecture seule nommée, vérification par type, retour arrière par configuration) | tâche 806bde21 | #1248 — **code inactif** : la production n'appelle pas la bascule |
 | Portes de qualité (cliquet des traits, défaut neo4j, catalogue `docs/migration/GATES.md`) et protection de la branche | O-BRANCHE | #1255 #1263 #1264 ; protection posée le 21/11 (checks requis `Lint & Format`, `Unit Tests`, `Integration Tests`, `Obrain backend`, zéro approbation exigée, `enforce_admins`) |
-| Migrateur réel Neo4j → obrain dans le dépôt, sous `obrain-backend` ; composants fail-closed de publication de la copie (non branchés) ; conformité transversale étendue ; tests unitaires obrain en CI | MIGRATEUR-REEL | #1256 (21/11, 23:54 UTC) ; #1270 #1265 #1266 #1267 (23/11) |
+| Migrateur réel Neo4j → obrain dans le dépôt, sous `obrain-backend` ; composants fail-closed de publication de la copie (jamais branchés, retirés le 23/12) ; conformité transversale étendue ; tests unitaires obrain en CI | MIGRATEUR-REEL | #1256 (21/11, 23:54 UTC) ; #1270 #1265 #1266 #1267 (23/11) |
 
 ### En cours
 
@@ -116,7 +116,7 @@ Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (ver
 Fait depuis la dernière version de cette liste : fusion des correctifs obrain dont PO dépend (tous fusionnés, voir le tableau plus bas), `SearchStore` (**O-SEARCH**, #1251), migrateur dans le dépôt (#1256), **magasin de trajectoires** (`ObrainTrajectoryStore`, `src/obrain/trajectoire.rs`), cliquet des traits portés (G2).
 
 1. **La parité de lecture sur copie (G6)** : la CI la joue à chaque PR qui touche la copie, et elle est verte depuis le 24/12. Reste à la refaire sur la vraie base.
-2. **Rejouer le migrateur sur la copie complète** (G7), avec la publication de la copie (#1270, composants non branchés).
+2. **Rejouer le migrateur sur la copie complète** (G7).
 3. **Tenir la barre de performance de `SearchStore`** (G8) : ouverture, filtre par projet, suppression.
 4. **Double-run** (G9, conçu, non écrit). Le **retour arrière** (G10) rend toute la base depuis le 23/12 : le jouer sur la copie complète.
 5. **Étendre la conformité transversale** : 17 contrôles sur 30 sans jambe obrain (G4) ; stabiliser G11.
@@ -245,7 +245,7 @@ Décisions nommées (la tâche demandait de ne pas les prendre en silence) : (1)
 
 ## Réserves et contraintes (relevées à la correction du 23/11)
 
-- **#1270 a été fusionnée (23/11, 00:41 UTC) alors que sa description disait « Draft, ne pas fusionner »**, sans relecture ni commentaire enregistrés sur la PR (`gh pr view 1270` : aucune revue, aucun commentaire). Elle ajoute `src/storage/publish.rs`, du code de publication de la copie qui n'a aucun appelant. **Contrainte : demander une relecture indépendante a posteriori de `src/storage/publish.rs` AVANT de le brancher au démarrage.** La règle 6 (relecture avant fusion) n'a pas été tenue pour cette PR.
+- **La publication de #1270 est retirée (23/12).** `src/storage/publish.rs` (5 153 lignes, fusionnées le 23/11 sans relecture) n'avait aucun appelant, et son contrat demandait à la source ce que Neo4j Community ne sait pas donner : une image figée. Une copie interrompue pouvait donc encore laisser une base à moitié écrite là où PO la cherche. La copie se fait maintenant dans un répertoire voisin, et prend sa place d'un seul renommage (`src/storage/migrate.rs`, `docs/migration/GATES.md` G7).
 - **G11 : `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou` était exclu de la CI.** Réintégré par #1375, avec une horloge déterministe ; plus aucun `--skip` sur les tests Obrain (relu le 22/12).
 - **G8 : `SearchStore` n'a été mesuré qu'à 100 k et 1 M documents (20/11), aucune mesure à 5 M.** La barre du plan exige 1 M et 5 M. **À planifier** : rejouer à 5 M avec `examples/obrain_mesures_recherche.rs`, qui est présent dans la branche (ajouté par #1251).
 - **Sort des constats bloquants des relectures du 11/11** (la version précédente de ce fichier les listait « en correction ») : **#1171** : les trois constats listés (mise à jour déchirée, kill -9 non probant, update/delete visibles avant fsync) sont marqués « Corrigé » dans la description de la PR, fusionnée le 12/11 ; correction non revérifiée dans le code. **#1173** : un commentaire de portillon précède la fusion (11/11) et donne les critères relus, le rouge-sans / vert-avec rejoué et la CI verte ; la correction de chacun des constats n'a pas été relue un par un. **#1166** (`tests/data_migrations.rs` visant la base vivante 7687) : fusionnée le 12/11 ; l'en-tête du test désigne maintenant un Neo4j jetable sur 17687, mais la correction du constat n'est **pas établie**.
