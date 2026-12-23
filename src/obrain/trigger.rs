@@ -390,7 +390,7 @@ pub(super) fn creer_noeud(
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, label);
+    let noeud = etiquettes::nouveau(w, label);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {

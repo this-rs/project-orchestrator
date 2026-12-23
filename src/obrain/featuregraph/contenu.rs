@@ -40,13 +40,16 @@ fn role(db: &ObrainDB, arete: EdgeId) -> Option<String> {
 // The content written whole
 // ============================================================================
 
-/// Makes the edges of a graph say what it is to include, `etape` before each write.
+/// Makes the edges of a graph say what it is to include: in a write, or at open, where there is none.
 pub(super) fn accorder(
     db: &ObrainDB,
     graphe: NodeId,
     contenu: &Contenu,
-    etape: &mut dyn FnMut() -> Result<()>,
+    mut w: Option<&mut Ecriture<'_>>,
 ) -> Result<()> {
+    fn etape(w: &mut Option<&mut Ecriture<'_>>) -> Result<()> {
+        w.as_deref_mut().map_or(Ok(()), Ecriture::etape)
+    }
     let mut a_tracer: Vec<(NodeId, Option<EdgeId>, &String)> = Vec::new();
     let tenues: HashMap<NodeId, EdgeId> = voisins(db, graphe, Direction::Outgoing, INCLUT)
         .into_iter()
@@ -59,7 +62,7 @@ pub(super) fn accorder(
     }
     for (entite, arete) in tenues {
         if !contenu.contains_key(&entite) {
-            etape()?;
+            etape(&mut w)?;
             db.delete_edge(arete);
         }
     }
@@ -70,13 +73,17 @@ pub(super) fn accorder(
         let arete = match tenue {
             Some(arete) => arete,
             None => {
-                etape()?;
+                etape(&mut w)?;
                 db.create_edge(graphe, entite, INCLUT)
             }
         };
-        etape()?;
-        // hors-poser: a role is a word, which the WAL recovers
-        db.set_edge_property(arete, ROLE, Value::from(role.clone()));
+        etape(&mut w)?;
+        let role = Value::from(role.clone());
+        match w.as_deref_mut() {
+            Some(w) => w.poser_arete(arete, ROLE, role),
+            // hors-poser: at open, before any write; opening makes it durable
+            None => db.set_edge_property(arete, ROLE, role),
+        }
     }
     Ok(())
 }
@@ -91,7 +98,7 @@ pub(super) fn remplacer(w: &mut Ecriture<'_>, graphe: NodeId, contenu: &Contenu)
     ecritures(w, |w| {
         w.etape()?;
         w.poser(graphe, COMMENCE, Value::from(commence));
-        accorder(w.db, graphe, contenu, &mut || w.etape())?;
+        accorder(w.db, graphe, contenu, Some(w))?;
         w.etape()?;
         w.db.remove_node_property(graphe, COMMENCE);
         Ok(())
@@ -109,7 +116,7 @@ pub(super) fn achever(db: &ObrainDB, graphe: NodeId, rapport: &mut RapportOuvert
             let avec_role = move |n| (NodeId::new(n), role.clone());
             entites.into_iter().map(avec_role)
         });
-        accorder(db, graphe, &des_roles.collect(), &mut || Ok(()))
+        accorder(db, graphe, &des_roles.collect(), None)
     });
     match fini {
         Ok(()) => {

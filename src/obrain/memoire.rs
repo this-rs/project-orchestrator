@@ -343,11 +343,8 @@ fn preparer_archivage(
 /// The writes of one archive, in the order a cut survives: the merged archive whole, then the old
 /// ones, then the synapses.
 fn archiver(w: &mut Ecriture<'_>, a: Archivage, methode: &str) -> Result<()> {
-    // L'arête n'existe pas encore : il n'y a pas d'arête sur laquelle poser une propriété, c'est
-    // une création complète.
     w.etape()?;
-    // hors-poser: création d'arête entière, jamais une propriété posée sur une arête existante.
-    w.db.create_edge_with_props(a.de, a.vers, OUBLIE, a.props);
+    w.creer_arete(a.de, a.vers, OUBLIE, a.props);
     for remplacee in a.remplacees {
         supprimer_arete(w, remplacee, methode)?;
     }

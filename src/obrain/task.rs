@@ -117,6 +117,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::code::Noms;
 use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
 use super::note::ancres;
@@ -1144,7 +1145,7 @@ pub(super) fn creer_sous_brouillon(
     parent: Option<(NodeId, &str)>,
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, etiquette);
+    let noeud = etiquettes::nouveau(w, etiquette);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
@@ -1276,8 +1277,12 @@ pub(super) fn detacher(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<()> {
         w.db.delete_edge(a);
     }
     w.etape()?;
+    let nom = Noms::place(w.db, noeud);
     if !w.db.delete_node(noeud) {
         bail!("obrain a refusé la suppression du nœud {noeud:?}, indexé");
+    }
+    if let Some(place) = nom {
+        w.interne.noms.oublier(place);
     }
     Ok(())
 }
@@ -1875,13 +1880,8 @@ impl ObrainGraphStore {
                     let mut inclus = Vec::new();
                     for (tache, cible, ordre) in cibles {
                         w.etape()?;
-                        // hors-poser: an edge whose only property is one small number (weight/order): never out of the WAL
-                        let arete = w.db.create_edge_with_props(
-                            noeud,
-                            cible,
-                            A_INCLUT,
-                            [("order", Value::from(ordre))],
-                        );
+                        let ordre_dit = [("order", Value::from(ordre))];
+                        let arete = w.creer_arete(noeud, cible, A_INCLUT, ordre_dit);
                         inclus.push(Inclusion {
                             tache,
                             ordre,
@@ -1931,13 +1931,8 @@ impl ObrainGraphStore {
                     let nouvelle = match cible {
                         Some(c) => {
                             w.etape()?;
-                            // hors-poser: an edge whose only property is one small number (weight/order): never out of the WAL
-                            Some(w.db.create_edge_with_props(
-                                noeud,
-                                c,
-                                A_INCLUT,
-                                [("order", Value::from(ordre))],
-                            ))
+                            let ordre_dit = [("order", Value::from(ordre))];
+                            Some(w.creer_arete(noeud, c, A_INCLUT, ordre_dit))
                         }
                         None => None,
                     };

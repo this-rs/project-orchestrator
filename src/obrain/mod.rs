@@ -534,6 +534,8 @@ struct Interne {
     /// How many writes of the code graph have started or ended: odd while one is under way
     /// ([`ObrainGraphStore::lire_le_graphe`]).
     version_du_code: AtomicU64,
+    /// Those of [`code::IndexCode`], for the writes to note the names in.
+    noms: Arc<code::Noms>,
     ecritures: AtomicU64,
     /// Bytes of property values written since the last full flush
     /// ([`FLUSH_COMPLET_APRES_OCTETS`]).
@@ -832,9 +834,16 @@ impl Ecriture<'_> {
     /// recover ([`hors_du_wal`]) is made durable by a full flush at once, and
     /// where the bytes for [`FLUSH_COMPLET_APRES_OCTETS`] are counted.
     /// And each value is read back from the files: the engine does not say what they refuse
-    /// (`refus_muets.rs`).
+    /// (`refus_muets.rs`). A refused value is a stop: no value is set after it, so that what is on disk is what
+    /// a kill at that instant leaves, which opening repairs.
     fn poser(&mut self, noeud: NodeId, cle: &str, valeur: Value) {
+        if self.echec_d_une_pose.is_some() {
+            return;
+        }
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
+        if let (code::NOM, Value::String(nom)) = (cle, &valeur) {
+            self.interne.noms.noter(self.db, noeud, nom);
+        }
         if !self.valeur_refusee() {
             self.db.set_node_property(noeud, cle, valeur.clone());
         }
@@ -846,6 +855,9 @@ impl Ecriture<'_> {
 
     /// [`Ecriture::poser`] for an edge property.
     fn poser_arete(&mut self, arete: EdgeId, cle: &str, valeur: Value) {
+        if self.echec_d_une_pose.is_some() {
+            return;
+        }
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
         if !self.valeur_refusee() {
             self.db.set_edge_property(arete, cle, valeur.clone());
@@ -854,6 +866,22 @@ impl Ecriture<'_> {
             self.refuser_la_pose(format!("`{cle}` de l'arête {arete:?}"));
         }
         self.apres_pose(octets, hors);
+    }
+
+    /// THE point where a write closure makes an edge with its properties, written in this order: the engine
+    /// does no more in one call, and says nothing of what its files refuse.
+    fn creer_arete<C: AsRef<str>>(
+        &mut self,
+        de: NodeId,
+        vers: NodeId,
+        relation: &str,
+        proprietes: impl IntoIterator<Item = (C, Value)>,
+    ) -> EdgeId {
+        let arete = self.db.create_edge(de, vers, relation);
+        for (cle, valeur) in proprietes {
+            self.poser_arete(arete, cle.as_ref(), valeur);
+        }
+        arete
     }
 
     fn refuser_la_pose(&mut self, quoi: String) {
@@ -1249,6 +1277,7 @@ impl ObrainGraphStore {
                 db,
                 chemin,
                 ecrivain: Mutex::new(()),
+                noms: etat.code.noms.clone(),
                 etat: RwLock::new(etat),
                 ferme: AtomicBool::new(false),
                 indetermine: AtomicBool::new(false),
@@ -1590,6 +1619,15 @@ mod tests {
         ];
         let appels = appels.map(|appel| format!(".{appel}"));
         let fautes = appels_sans_excuse(&appels, &["etiquettes.rs", "mesure.rs"], "// hors-poser:");
+        assert!(fautes.is_empty(), "{fautes:#?}");
+    }
+
+    /// Asked for the nodes that hold a value, the engine declares an index on the property, and from then on
+    /// keeps in memory all that is written (`code/noms.rs`).
+    #[test]
+    fn no_module_asks_the_engine_who_holds_a_value() {
+        let appels = ["find_nodes", "create_property_index"].map(|appel| format!(".{appel}"));
+        let fautes = appels_sans_excuse(&appels, &[], "// hors-poser:");
         assert!(fautes.is_empty(), "{fautes:#?}");
     }
 

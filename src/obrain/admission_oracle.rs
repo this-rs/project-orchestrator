@@ -169,7 +169,7 @@ pub(super) async fn reserver_jusqu_au_pending(
                 return Ok(Lecture::Existante(existante));
             }
             let tour = prochain_tour(w);
-            let noeud = etiquettes::creer(w.db, LABEL);
+            let noeud = etiquettes::nouveau(w, LABEL);
             // Chaque champ est une écriture séparée. Un crash avant le n-ième laisse
             // un nœud partiel : `trouver` le lit comme `Unknown`, jamais comme admis.
             w.point(Interruption::AvantEtape(1))?;

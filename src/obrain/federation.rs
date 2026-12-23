@@ -394,7 +394,7 @@ fn creer_noeud(
     etiquette: &'static str,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = etiquettes::creer(w.db, etiquette);
+    let noeud = etiquettes::nouveau(w, etiquette);
     #[cfg(any(test, feature = "mock-store"))]
     w.point(Interruption::ApresLeNoeud)?;
     w.poser(noeud, BROUILLON, Value::from(true));

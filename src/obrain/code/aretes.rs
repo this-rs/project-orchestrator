@@ -32,7 +32,8 @@ use anyhow::Result;
 use obrain_common::types::{NodeId, Value};
 use uuid::Uuid;
 
-use super::symboles::{commencer, finir, sorties, Contenu, Genre, Homonyme, Regard, POUR, REALISE};
+use super::noms::Homonyme;
+use super::symboles::{commencer, finir, sorties, Contenu, Genre, Regard, POUR, REALISE};
 use super::Etat;
 use crate::neo4j::models::FileChangedInfo;
 use crate::obrain::task::ecritures;
@@ -171,7 +172,7 @@ impl ObrainGraphStore {
 fn lier_la_section(w: &mut Ecriture<'_>, section: Vec<Demande>) -> Result<()> {
     let liens = {
         let etat = w.index()?;
-        let mut regard = Regard::sur(w.db);
+        let mut regard = Regard::sur(w.db, &etat);
         // The last word on each pair.
         let mut rangs: HashMap<(NodeId, NodeId, &'static str), usize> = HashMap::new();
         let mut liens: Vec<Lien> = Vec::new();

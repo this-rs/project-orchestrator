@@ -163,7 +163,7 @@ impl ObrainGraphStore {
                                 w.db.remove_node_property(*noeud, ID);
                                 *noeud
                             }
-                            None => etiquettes::creer(w.db, PROCESSUS),
+                            None => etiquettes::nouveau(w, PROCESSUS),
                         };
                         let siennes = proprietes(p).into_iter();
                         for (cle, valeur) in siennes.chain([(ID, Value::from(p.id.clone()))]) {
@@ -198,7 +198,8 @@ impl ObrainGraphStore {
             let section = section.to_vec();
             self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
                 let etapes: Vec<(NodeId, NodeId, u32)> = {
-                    let (etat, mut regard) = (w.index()?, Regard::sur(w.db));
+                    let etat = w.index()?;
+                    let mut regard = Regard::sur(w.db, &etat);
                     let mut noeuds = |(processus, fonction, place): &(String, String, u32)| {
                         let de = etat.code.processus.par_id.get(processus)?;
                         let mut fichiers = etat.code.fichiers_possibles(fonction).into_iter();

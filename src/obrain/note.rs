@@ -977,7 +977,7 @@ impl NoteStore for ObrainGraphStore {
                     };
                     (projet, proprietes_de_creation(&n)?)
                 };
-                let noeud = etiquettes::creer(w.db, LABEL);
+                let noeud = etiquettes::nouveau(w, LABEL);
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeNoeud)?;
                 w.etape()?;

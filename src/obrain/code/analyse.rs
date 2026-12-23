@@ -115,7 +115,7 @@ impl ObrainGraphStore {
                 let (db, mut a_poser) = (w.db, Vec::new());
                 {
                     let etat = w.index()?;
-                    let mut regard = Regard::sur(db);
+                    let mut regard = Regard::sur(db, &etat);
                     for (id, mut mesures) in section {
                         let noeud = trouver(&mut regard, &etat, &id);
                         let Some((noeud, lu)) = noeud.and_then(|n| Some((n, db.get_node(n)?)))

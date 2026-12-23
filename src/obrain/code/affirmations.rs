@@ -15,7 +15,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::aretes::IMPLEMENTE;
-use super::symboles::{homonymes, Genre, POUR, REALISE};
+use super::symboles::{Genre, POUR, REALISE};
 use crate::notes::beliefs::{link_between, CodeLink};
 use crate::obrain::vues::voisins;
 use crate::obrain::{Etat, ObrainGraphStore};
@@ -47,7 +47,7 @@ fn nommees(
         _ => return None,
     };
     let projet = projet.map(|p| p.to_string());
-    let trouvees = homonymes(db, nom).into_iter();
+    let trouvees = etat.code.noms.homonymes(db, nom).into_iter();
     let trouvees = trouvees.filter(|h| h.genre == genre);
     let trouvees = trouvees.filter(|h| projet.as_ref().is_none_or(|p| h.projet == *p));
     Some(trouvees.map(|h| h.noeud).collect())

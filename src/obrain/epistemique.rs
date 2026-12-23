@@ -1076,7 +1076,7 @@ fn creer_lie(
     aretes: &[(&str, NodeId)],
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, label);
+    let noeud = etiquettes::nouveau(w, label);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {

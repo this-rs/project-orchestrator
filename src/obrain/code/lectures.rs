@@ -31,7 +31,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::aretes::{APPELLE, HERITE, IMPLEMENTE, IMPORTE, IMPORTE_SYMBOLE};
-use super::symboles::{enfants, est_externe, homonymes, sorties, Genre, Homonyme, POUR, REALISE};
+use super::noms::{Homonyme, Noms};
+use super::symboles::{enfants, est_externe, sorties, Genre, POUR, REALISE};
 use super::{Etat, Fichier, IndexCode};
 use crate::meilisearch::indexes::{CodeDocument, SearchedFile, SearchedSymbol};
 use crate::neo4j::client::Neo4jClient;
@@ -50,6 +51,11 @@ pub(super) type Fichiers = Arc<BTreeSet<String>>;
 /// base contains nothing.
 fn portee(etat: &Etat, projet: Option<Uuid>) -> Option<Fichiers> {
     projet.map(|id| etat.code.contenus.get(&id).cloned().unwrap_or_default())
+}
+
+/// What a read by a name takes of the indexes, with its scope.
+fn noms_et_portee(etat: &Etat, projet: Option<Uuid>) -> (Arc<Noms>, Option<Fichiers>) {
+    (etat.code.noms.clone(), portee(etat, projet))
 }
 
 fn dans(fichiers: &Option<Fichiers>, chemin: &str) -> bool {
@@ -218,17 +224,19 @@ fn lignee(
     trouves
 }
 
-fn nommes(db: &ObrainDB, nom: &str) -> Vec<NodeId> {
-    homonymes(db, nom).into_iter().map(|h| h.noeud).collect()
+fn nommes(db: &ObrainDB, noms: &Noms, nom: &str) -> Vec<NodeId> {
+    let homonymes = noms.homonymes(db, nom).into_iter();
+    homonymes.map(|h| h.noeud).collect()
 }
 
 /// The functions of this name in the scope.
 pub(super) fn fonctions_nommees(
     db: &ObrainDB,
+    noms: &Noms,
     nom: &str,
     fichiers: &Option<Fichiers>,
 ) -> Vec<NodeId> {
-    let homonymes = homonymes(db, nom).into_iter();
+    let homonymes = noms.homonymes(db, nom).into_iter();
     homonymes
         .filter(|h| h.genre == Genre::Fonction && dans(fichiers, &h.fichier))
         .map(|h| h.noeud)
@@ -236,9 +244,9 @@ pub(super) fn fonctions_nommees(
 }
 
 /// The traits of this name, those that a file declares first, and of these the last written first.
-fn traits_nommes(db: &ObrainDB, nom: &str) -> Vec<NodeId> {
-    let mut traits: Vec<NodeId> = homonymes(db, nom)
-        .into_iter()
+fn traits_nommes(db: &ObrainDB, noms: &Noms, nom: &str) -> Vec<NodeId> {
+    let homonymes = noms.homonymes(db, nom).into_iter();
+    let mut traits: Vec<NodeId> = homonymes
         .rev()
         .filter(|h| h.genre == Genre::Trait)
         .map(|h| h.noeud)
@@ -336,7 +344,7 @@ impl IndexCode {
             .find(|g| g.etiquette() == etiquette)?;
         if let Some(chemin) = id.strip_prefix(EXTERNE).filter(|_| genre == Genre::Trait) {
             let (nom, _) = Neo4jClient::parse_trait_path(chemin);
-            let traits = homonymes(db, &nom).into_iter().map(|h| h.noeud);
+            let traits = nommes(db, &self.noms, &nom).into_iter();
             return traits
                 .filter(|n| Genre::du_noeud(db, *n) == Some(genre))
                 .find(|n| texte(db, *n, "id").as_deref() == Some(id));
@@ -353,7 +361,7 @@ impl IndexCode {
         projets: &[Uuid],
     ) -> Option<NodeId> {
         let est_d_un_de = |h: &Homonyme| h.projet.parse().is_ok_and(|p| projets.contains(&p));
-        let trouves = homonymes(db, nom).into_iter();
+        let trouves = self.noms.homonymes(db, nom).into_iter();
         trouves
             .filter(|h| h.genre.etiquette() == etiquette)
             .max_by_key(|h| (est_d_un_de(h), h.noeud))
@@ -369,7 +377,7 @@ impl IndexCode {
         projet: Option<Uuid>,
     ) -> Vec<NodeId> {
         let portee = projet.map(|projet| self.contenus_de(projet));
-        let nommes = homonymes(db, nom).into_iter();
+        let nommes = self.noms.homonymes(db, nom).into_iter();
         nommes
             .filter(|h| h.genre.etiquette() == etiquette && dans(&portee, &h.fichier))
             .map(|h| h.noeud)
@@ -518,9 +526,9 @@ impl ObrainGraphStore {
     ) -> Result<Vec<String>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            move |etat| Ok(portee(etat, projet)),
-            move |db, fichiers| {
-                let departs = fonctions_nommees(db, &nom, &fichiers);
+            move |etat| Ok(noms_et_portee(etat, projet)),
+            move |db, (noms, fichiers)| {
+                let departs = fonctions_nommees(db, &noms, &nom, &fichiers);
                 let mut dits: HashSet<(String, String)> = HashSet::new();
                 let mut noms = Vec::new();
                 for noeud in atteints(db, &departs, sens, APPELLE, pas) {
@@ -546,11 +554,11 @@ impl ObrainGraphStore {
     ) -> Result<Vec<(String, String, f64, String)>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            move |etat| Ok(portee(etat, projet)),
-            move |db, fichiers| {
+            move |etat| Ok(noms_et_portee(etat, projet)),
+            move |db, (noms, fichiers)| {
                 let store = db.store();
                 let mut appels = Vec::new();
-                for depart in fonctions_nommees(db, &nom, &fichiers) {
+                for depart in fonctions_nommees(db, &noms, &nom, &fichiers) {
                     for (noeud, arete) in voisins(db, depart, sens, APPELLE) {
                         let fichier = texte(db, noeud, "file_path").unwrap_or_default();
                         if !dans(&fichiers, &fichier) {
@@ -588,9 +596,9 @@ impl ObrainGraphStore {
     ) -> Result<i64> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            move |etat| Ok(portee(etat, projet)),
-            move |db, fichiers| {
-                let departs = fonctions_nommees(db, &nom, &fichiers).into_iter();
+            move |etat| Ok(noms_et_portee(etat, projet)),
+            move |db, (noms, fichiers)| {
+                let departs = fonctions_nommees(db, &noms, &nom, &fichiers).into_iter();
                 let appelants = departs.flat_map(|f| voisins(db, f, Direction::Incoming, APPELLE));
                 let compte = appelants.filter(|(n, _)| {
                     fichiers.is_none()
@@ -708,9 +716,9 @@ impl ObrainGraphStore {
     ) -> Result<Vec<SymbolReferenceNode>> {
         let symbole = symbole.to_string();
         self.lire_le_graphe(
-            move |etat| Ok(portee(etat, projet)),
-            move |db, portee| {
-                let nommes = homonymes(db, &symbole).into_iter();
+            move |etat| Ok(noms_et_portee(etat, projet)),
+            move |db, (noms, portee)| {
+                let nommes = noms.homonymes(db, &symbole).into_iter();
                 let nommes: Vec<_> = nommes.filter(|h| dans(&portee, &h.fichier)).collect();
                 let vers = |genre: Genre, relation: &str| {
                     let cibles = nommes.iter().filter(|h| h.genre == genre);
@@ -800,9 +808,9 @@ impl ObrainGraphStore {
     ) -> Result<Vec<T>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            |_| Ok(()),
-            move |db, ()| {
-                let types = nommes(db, &nom).into_iter();
+            |etat| Ok(etat.code.noms.clone()),
+            move |db, noms| {
+                let types = nommes(db, &noms, &nom).into_iter();
                 let blocs = types.flat_map(|n| voisins(db, n, Direction::Incoming, POUR));
                 let blocs: BTreeSet<NodeId> = blocs.map(|(n, _)| n).collect();
                 let mut blocs: Vec<Lu> = blocs.into_iter().map(|n| Lu::de(db, n)).collect();
@@ -906,10 +914,10 @@ impl ObrainGraphStore {
     pub(super) async fn implementeurs(&self, nom: &str) -> Result<Vec<TraitImplementorNode>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            |_| Ok(()),
-            move |db, ()| {
+            |etat| Ok(etat.code.noms.clone()),
+            move |db, noms| {
                 let mut lignes = Vec::new();
-                for un_trait in traits_nommes(db, &nom) {
+                for un_trait in traits_nommes(db, &noms, &nom) {
                     for (bloc, _) in voisins(db, un_trait, Direction::Incoming, REALISE) {
                         let lu = Lu::de(db, bloc);
                         for (type_, _) in voisins(db, bloc, Direction::Outgoing, POUR) {
@@ -937,9 +945,9 @@ impl ObrainGraphStore {
     ) -> Result<Option<(String, TraitInfoNode)>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            |_| Ok(()),
-            move |db, ()| {
-                let premier = traits_nommes(db, &nom).into_iter().next();
+            |etat| Ok(etat.code.noms.clone()),
+            move |db, noms| {
+                let premier = traits_nommes(db, &noms, &nom).into_iter().next();
                 let decrire = |noeud| {
                     let lu = Lu::de(db, noeud);
                     let dit = TraitInfoNode {
@@ -964,8 +972,8 @@ impl ObrainGraphStore {
     ) -> Result<BTreeSet<(u32, String, String)>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            |_| Ok(()),
-            move |db, ()| Ok(lignee(db, &nommes(db, &nom), sens, pas)),
+            |etat| Ok(etat.code.noms.clone()),
+            move |db, noms| Ok(lignee(db, &nommes(db, &noms, &nom), sens, pas)),
         )
         .await
     }
@@ -977,9 +985,9 @@ impl ObrainGraphStore {
     ) -> Result<BTreeSet<(String, String)>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
-            |_| Ok(()),
-            move |db, ()| {
-                let interfaces = nommes(db, &nom).into_iter();
+            |etat| Ok(etat.code.noms.clone()),
+            move |db, noms| {
+                let interfaces = nommes(db, &noms, &nom).into_iter();
                 let types =
                     interfaces.flat_map(|n| voisins(db, n, Direction::Incoming, IMPLEMENTE));
                 let dire = |(n, _)| {

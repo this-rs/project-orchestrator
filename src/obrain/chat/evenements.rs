@@ -175,7 +175,7 @@ fn creer_l_evenement(
     session: NodeId,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = etiquettes::creer(w.db, EVENEMENT);
+    let noeud = etiquettes::nouveau(w, EVENEMENT);
     w.etape()?;
     w.db.create_edge(session, noeud, A_EVENEMENT);
     remplir(w, noeud, proprietes)?;

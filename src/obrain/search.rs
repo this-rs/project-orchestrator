@@ -668,7 +668,7 @@ fn ecrire_documents(w: &mut Ecriture<'_>, g: Genre, prepares: Vec<Prepare>) -> R
     }
     let nouveaux = a_ecrire.iter().any(|(n, _)| n.is_none());
     let lot = if nouveaux {
-        let lot = etiquettes::creer(w.db, LABEL_LOT);
+        let lot = etiquettes::nouveau(w, LABEL_LOT);
         let id_lot = Uuid::new_v4().to_string();
         w.poser(lot, ID, Value::from(id_lot.clone()));
         Some((lot, id_lot))
@@ -689,7 +689,7 @@ fn ecrire_documents(w: &mut Ecriture<'_>, g: Genre, prepares: Vec<Prepare>) -> R
             }
             None => {
                 let (_, id_lot) = lot.as_ref().expect("lot créé");
-                let noeud = etiquettes::creer(w.db, g.label());
+                let noeud = etiquettes::nouveau(w, g.label());
                 w.poser(noeud, LOT, Value::from(id_lot.clone()));
                 w.poser(noeud, ID, Value::from(p.id.clone()));
                 w.poser(noeud, DOC, Value::from(p.json.clone()));

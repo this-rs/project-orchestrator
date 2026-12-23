@@ -49,7 +49,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur obrain et sur une copie Neo4j | **manuel** | **à rejouer** sur la consolidation (dernière mesure : 16/11, branche antérieure) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | `tests/obrain_migrateur.rs` (`--ignored`, Neo4j jetable) + tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)**, non branché en CI (il faut un Neo4j) |
-| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** sur SearchStore (#1251) : ouverture, filtre par projet, suppression |
+| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s) et la première recherche d'un appelant (6 s) croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
 | G10 | retour arrière | une bascule qui ne perd aucune écriture en silence : le rollback rejoue ce qui a un inverse prouvé, refuse le reste par son nom et désigne le repli (restauration de sauvegarde) | tests de `storage::migrate` et `storage::mod` (fusionnés par #1248) | **rouge, conception arrêtée le 24/11 (`9bbbbbb1`)** : journal des écritures au point d'écriture unique + **refus nommé par domaine** + détection des écrivains inconnus (#1270, écrite non branchée) livrés en premier — le vert signifie « aucune perte silencieuse », pas « retour arrière à chaud dans tous les cas » ; rejeu des domaines à inverse prouvé ensuite |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
@@ -236,6 +236,29 @@ restent dans la base :
 
 Les autres lectures ne bougent pas : toutes répondent en moins de 5 ms. La plus lente est la recherche d'un mot
 dans le code d'un projet (4 ms).
+
+À la taille de la production (3,9 millions de nœuds), sur la même machine : 2 cœurs, 8 Go, un autre programme à
+côté. Avant que PO tienne lui-même les noms de ce qu'il cherche par son nom (`src/obrain/code/noms.rs`), j'ai arrêté
+l'écriture au bout de douze minutes : elle en était encore au code, et la mémoire à 4,5 Go.
+
+| | |
+|---|---|
+| écrire toute la base | 10 min, 0,5 Go de mémoire au plus |
+| sur le disque | 12 Go |
+| ouvrir | 7 s (10 s la première fois), 0,7 Go de mémoire |
+| une tâche, un projet, une page de tâches, de notes ou de conversations | moins de 0,1 ms |
+| les 200 derniers événements d'une conversation | 1,5 ms |
+| qui appelle une fonction, qui dépend d'un fichier | moins de 0,3 ms |
+| les notes proches d'un vecteur, dans un projet / partout | 0,5 ms / 28 ms |
+| le code qui dit un mot, dans un projet | 2 à 4 ms |
+| écrire un événement, changer l'état d'une tâche | 0,4 ms, 0,1 ms |
+
+Ce qui croît encore avec la base :
+
+- **l'ouverture** : elle relit les fichiers, les notes, les plans et les sessions, et les liens de chaque session ;
+- **la première recherche d'un appelant** après un démarrage : 6 s, le temps de lire tous les noms ;
+- **les notes proches d'un vecteur, partout** : chaque vecteur est comparé ;
+- **le premier décompte d'événements** : 0,1 s.
 
 ### G9 — double-run
 

@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::aretes::{APPELLE, HERITE, IMPLEMENTE, IMPORTE, IMPORTE_SYMBOLE, UTILISE};
 use super::processus::PROCESSUS;
-use super::symboles::{enfants, homonymes, supprimer_un_symbole, Genre, POUR, REALISE};
+use super::symboles::{enfants, supprimer_un_symbole, Genre, POUR, REALISE};
 use super::{IndexCode, CONTIENT, ETIQUETTE_FICHIER};
 use crate::neo4j::traits::FeatureGraphStore;
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
@@ -289,10 +289,10 @@ impl ObrainGraphStore {
         for page in noms.chunks(FICHIERS_PAR_SECTION) {
             let page = page.to_vec();
             let de_la_page = self.lire_le_graphe(
-                |_| Ok(()),
-                move |db, ()| {
+                |etat| Ok(etat.code.noms.clone()),
+                move |db, noms| {
                     let store = db.store();
-                    let appelees = page.iter().flat_map(|nom| homonymes(db, nom));
+                    let appelees = page.iter().flat_map(|nom| noms.homonymes(db, nom));
                     let appels = appelees
                         .filter(|h| h.genre == Genre::Fonction)
                         .flat_map(|h| store.edges_from(h.noeud, Direction::Incoming))

@@ -1553,6 +1553,116 @@ async fn a_read_never_sees_half_of_a_write() {
     }
 }
 
+/// Who calls the functions of this name, by the name of the caller.
+async fn who_calls(store: &ObrainGraphStore, name: &str) -> Vec<String> {
+    let callers = store.get_callers_with_confidence(name, None).await.unwrap();
+    callers.into_iter().map(|(caller, ..)| caller).collect()
+}
+
+/// A name leads to all the functions that have it, whether the base had them when it opened or they came
+/// since, and to none that is gone.
+#[tokio::test]
+async fn a_name_leads_to_what_has_it_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let base = CodeBase::new();
+    let mut store = open(&path).await;
+    base.create(&store).await.unwrap();
+    let files = [&base.engine, &base.usage, &base.model, &base.readme];
+    // In each file a function of the same name, and one that calls it.
+    let twin = |n: usize, name: &str| a_function(files[n], name, (10, 12));
+    let caller = |n: usize| a_function(files[n], &format!("caller{n}"), (20, 22));
+    let come = async |store: &ObrainGraphStore, n: usize, name: &str| {
+        let file = [a_file(files[n], "rust", base.project.id)];
+        store.batch_upsert_files(&file).await.unwrap();
+        let functions = [twin(n, name), caller(n)];
+        store.batch_upsert_functions(&functions).await.unwrap();
+        let call = a_call(&caller(n), name, 0.9, "same-file");
+        let project = Some(base.project.id);
+        store
+            .batch_create_call_relationships(&[call], project)
+            .await
+            .unwrap();
+    };
+    come(&store, 0, "twin").await;
+    come(&store, 1, "twin").await;
+    assert_eq!(who_calls(&store, "twin").await, ["caller0", "caller1"]);
+    store = reopened(store, &path).await;
+    // One comes before anybody looks for a name in this process, the other after.
+    come(&store, 2, "twin").await;
+    assert_eq!(
+        who_calls(&store, "twin").await,
+        ["caller0", "caller1", "caller2"]
+    );
+    come(&store, 3, "twin").await;
+    let all = ["caller0", "caller1", "caller2", "caller3"];
+    assert_eq!(who_calls(&store, "twin").await, all);
+
+    // Two files are written again, with another name in them.
+    for n in [0, 3] {
+        store.delete_file(files[n]).await.unwrap();
+        come(&store, n, "renamed").await;
+    }
+    for _ in 0..2 {
+        assert_eq!(who_calls(&store, "twin").await, ["caller1", "caller2"]);
+        assert_eq!(who_calls(&store, "renamed").await, ["caller0", "caller3"]);
+        store = reopened(store, &path).await;
+    }
+    store.delete_file(files[1]).await.unwrap();
+    assert_eq!(who_calls(&store, "twin").await, ["caller2"]);
+    assert!(who_calls(&store, "nobody").await.is_empty());
+}
+
+/// Those that come while the names of the base are read for the first time are not missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_comes_while_the_others_are_read_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let base = CodeBase::new();
+    let store = open(&path).await;
+    base.create(&store).await.unwrap();
+    let file = [a_file(&base.engine, "rust", base.project.id)];
+    store.batch_upsert_files(&file).await.unwrap();
+    let many = (0..900).map(|n| a_function(&base.engine, &format!("f{n}"), (n + 1, n + 1)));
+    let many: Vec<_> = many.collect();
+    store.batch_upsert_functions(&many).await.unwrap();
+    let mut store = Arc::new(reopened(store, &path).await);
+    for round in 0..5 {
+        let name = format!("late{round}");
+        let late = a_function(&base.usage, &name, (round + 1, round + 1));
+        let file = [a_file(&base.usage, "rust", base.project.id)];
+        store.batch_upsert_files(&file).await.unwrap();
+        let (writer, reader) = (store.clone(), store.clone());
+        let writing = tokio::spawn(async move { writer.upsert_function(&late).await });
+        // The first search of the process.
+        let reading = tokio::spawn(async move { who_calls(&reader, "f1").await });
+        writing.await.unwrap().unwrap();
+        reading.await.unwrap();
+        let known = store.entity_exists("function", &name, None).await;
+        assert_eq!(known.unwrap(), Some(true), "{name}");
+        let closing = Arc::try_unwrap(store).ok().unwrap();
+        store = Arc::new(reopened(closing, &path).await);
+    }
+}
+
+/// Once someone looked for a name, what is written goes to the files of the engine as before, and to them
+/// alone: its memory does not grow with it, nor does what a full flush writes (`src/obrain/code/noms.rs`).
+#[tokio::test]
+async fn looking_for_a_name_does_not_make_the_engine_keep_what_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let base = CodeBase::new();
+    let store = open(&path).await;
+    base.write(&store).await.unwrap();
+    assert!(!who_calls(&store, &base.name("start")).await.is_empty());
+    let many = (0..400).map(|n| a_function(&base.usage, &format!("f{n}"), (3 * n + 1, 3 * n + 2)));
+    let many: Vec<_> = many.collect();
+    store.batch_upsert_functions(&many).await.unwrap();
+    store.close().await.unwrap();
+    let kept = std::fs::metadata(path.join("substrate.props")).unwrap();
+    assert!(kept.len() < 500, "{} bytes", kept.len());
+}
+
 /// A write is told once it is durable, not before: a read that comes meanwhile waits for it. The files,
 /// that memory serves, are answered at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

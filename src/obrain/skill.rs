@@ -978,7 +978,7 @@ impl SkillStore for ObrainGraphStore {
                         None => None,
                     }
                 };
-                let noeud = etiquettes::creer(w.db, LABEL);
+                let noeud = etiquettes::nouveau(w, LABEL);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {
@@ -1600,7 +1600,7 @@ impl SkillStore for ObrainGraphStore {
                         n
                     }
                     None => {
-                        let n = etiquettes::creer(w.db, PUBLIEE);
+                        let n = etiquettes::nouveau(w, PUBLIEE);
                         w.etape()?;
                         w.poser(n, BROUILLON, Value::from(true));
                         for (cle, valeur) in proprietes {

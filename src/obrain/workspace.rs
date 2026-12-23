@@ -743,7 +743,7 @@ fn creer_noeud(
     liens: impl FnOnce(&ObrainDB, NodeId),
 ) -> Result<NodeId> {
     let db = w.db;
-    let noeud = etiquettes::creer(db, etiquette);
+    let noeud = etiquettes::nouveau(w, etiquette);
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
         w.poser(noeud, cle, valeur);

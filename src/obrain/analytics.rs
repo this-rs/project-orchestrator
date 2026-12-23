@@ -999,8 +999,7 @@ impl ObrainGraphStore {
                 // The new edge, its date LAST (module doc), then the old one goes.
                 let arete = ecritures(w, |w| {
                     w.etape()?;
-                    // hors-poser: an edge with a small integer and a date under 256 bytes: never out of the WAL
-                    let nouvelle = w.db.create_edge_with_props(
+                    let nouvelle = w.creer_arete(
                         utilisateur,
                         projet,
                         TRAVAILLE_SUR,
