@@ -7,12 +7,15 @@
 //! - With a file, those it imports, and those that change with it (`CO_CHANGED`), of the same project.
 //! - With a feature graph, the files it includes.
 //! - With a skill, the files that its member notes are linked to; with a protocol, those of its skill.
+//! - With a file, the notes whose vectors are the nearest to its own, of any project; with a note, the
+//!   nearest files of its project. These links say how near (`similarity_score`).
 //!
 //! # Rules
 //!
 //! - **Only a link that someone drew leads further**: those drawn here say so (`propagated`), and where
 //!   they come from (`propagation_source`). A skill counts all the files of its members.
-//! - **A note keeps the link that it has** to a file, as it is.
+//! - **A note keeps the link that it has** to a file, as it is. It is among the nearest all the same: asked
+//!   again, nothing more is drawn.
 //! - **By sections**, each durable before the next: what a stop leaves is a set of whole links, and the
 //!   next call draws the rest.
 //! - A pass over the notes of a project refuses when a note could not be read at open, as the others.
@@ -20,6 +23,8 @@
 //! # Differences with the Neo4j adapter
 //!
 //! - A pass that fails says so; the Neo4j ones answer the links they drew until then, or 0.
+//! - There, an archived note takes one of the places near a file, and a file of another project one of
+//!   those near a note.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
@@ -32,15 +37,28 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::ancres::{Lien, LIEN};
-use super::EntreeNote;
+use super::vecteur::EmbeddingNote;
+use super::{EntreeNote, IndexNotes};
 use crate::notes::EntityType;
-use crate::obrain::code::{CO_CHANGE, IMPORTE};
+use crate::obrain::code::{plus_proches, CO_CHANGE, IMPORTE};
 use crate::obrain::entites::{admettre, etiquette, identifiant_lu, noeud_de};
 use crate::obrain::vues::voisins;
 use crate::obrain::{featuregraph, synapse, trace, Ecriture, Etat, ObrainGraphStore};
 
 /// How many files of a project a section starts from.
 const PAR_SECTION: usize = 100;
+/// How many notes a file may be near to, and how many files a note.
+const NOTES_PROCHES: usize = 5;
+const FICHIERS_PROCHES: usize = 3;
+
+/// Why a file goes with a note, as the link says it.
+type Motif = (&'static str, Value);
+
+/// One link further than one that someone drew.
+fn un_lien_plus_loin(fichiers: impl IntoIterator<Item = NodeId>) -> BTreeMap<NodeId, Motif> {
+    let motif = || ("propagation_depth", Value::from(1_i64));
+    fichiers.into_iter().map(|f| (f, motif())).collect()
+}
 
 /// The files that go with an entity, for a note linked to it.
 fn fichiers_avec(
@@ -71,17 +89,17 @@ fn fichiers_avec(
 fn relier(
     w: &mut Ecriture<'_>,
     e: &mut EntreeNote,
-    fichiers: BTreeSet<NodeId>,
+    fichiers: BTreeMap<NodeId, Motif>,
     source: &'static str,
 ) -> Result<usize> {
     let tenus: HashSet<NodeId> = e.liens.iter().map(|l| l.cible).collect();
     let mut traces = 0;
-    for fichier in fichiers.into_iter().filter(|f| !tenus.contains(f)) {
+    for (fichier, motif) in fichiers.into_iter().filter(|(f, _)| !tenus.contains(f)) {
         let last_verified = Utc::now();
         let proprietes = vec![
             ("propagated", Value::from(true)),
             ("propagation_source", Value::from(source)),
-            ("propagation_depth", Value::from(1_i64)),
+            motif,
             ("last_verified", Value::from(last_verified.to_rfc3339())),
         ];
         let arete = trace::tracer(w, e.noeud, fichier, LIEN, None, proprietes)?;
@@ -97,7 +115,137 @@ fn relier(
     Ok(traces)
 }
 
+/// Links each of these notes to these files. How many links it did not have.
+fn relier_les_notes(
+    w: &mut Ecriture<'_>,
+    entrees: Vec<(EntreeNote, BTreeMap<NodeId, Motif>)>,
+    source: &'static str,
+) -> Result<usize> {
+    let mut traces = 0;
+    let mut liees = Vec::with_capacity(entrees.len());
+    for (mut e, fichiers) in entrees {
+        let traces_de_la_note = relier(w, &mut e, fichiers, source)?;
+        if traces_de_la_note > 0 {
+            traces += traces_de_la_note;
+            liees.push(e);
+        }
+    }
+    if traces > 0 {
+        w.rendre_durable()?;
+        let mut etat = w.index_mut()?;
+        for e in liees {
+            etat.notes.publier(e);
+        }
+    }
+    Ok(traces)
+}
+
+impl IndexNotes {
+    /// The notes in use whose vectors are the nearest to this one, of any project.
+    fn les_plus_proches(&self, vecteur: &EmbeddingNote, limite: usize) -> Result<Vec<(Uuid, f64)>> {
+        let mut scores = Vec::new();
+        for (id, e) in self.par_id.iter().filter(|(_, e)| e.statut_vecteur_actif) {
+            let score = e.vecteur.pour(*id)?.and_then(|sien| sien.score(vecteur));
+            scores.extend(score.map(|score| (*id, score)));
+        }
+        Ok(plus_proches(scores, limite))
+    }
+}
+
 impl ObrainGraphStore {
+    /// From each file of a project to the notes whose vectors are the nearest to its own, more than
+    /// `au_moins`.
+    pub(super) async fn propager_par_les_vecteurs(
+        &self,
+        projet: Uuid,
+        au_moins: f64,
+    ) -> Result<usize> {
+        const M: &str = "NoteStore::propagate_semantic_links";
+        let (mut total, mut apres) = (0, Bound::Unbounded);
+        loop {
+            let lire = move |db: &ObrainDB, etat: &Etat| {
+                synapse::refus_si_notes_en_quarantaine(etat, M)?;
+                let chemins = etat.code.contenus_de(projet);
+                let depuis = (apres.clone(), Bound::Unbounded);
+                let mut proches: BTreeMap<Uuid, Vec<(String, f64)>> = BTreeMap::new();
+                let mut dernier = None;
+                for chemin in chemins.range::<String, _>(depuis).take(PAR_SECTION) {
+                    dernier = Some(chemin.clone());
+                    let Some(vecteur) = etat.code.vecteur_de(db, chemin)? else {
+                        continue;
+                    };
+                    let notes = etat.notes.les_plus_proches(vecteur, NOTES_PROCHES)?;
+                    for (note, score) in notes.into_iter().filter(|(_, s)| *s > au_moins) {
+                        let siens = proches.entry(note).or_default();
+                        siens.push((chemin.clone(), score));
+                    }
+                }
+                Ok((proches, dernier))
+            };
+            let (proches, dernier) = self.lire_le_graphe_indexe(lire).await?;
+            total += self.relier_aux_proches(proches, "semantic").await?;
+            match dernier {
+                Some(chemin) => apres = Bound::Excluded(chemin),
+                None => return Ok(total),
+            }
+        }
+    }
+
+    /// From a note to the files of a project whose vectors are the nearest to its own, more than
+    /// `au_moins`. None for a note without a vector.
+    pub(super) async fn ancrer_par_les_vecteurs(
+        &self,
+        note: Uuid,
+        projet: Uuid,
+        au_moins: f64,
+    ) -> Result<usize> {
+        let proches = self
+            .lire_le_graphe_indexe(move |db, etat| {
+                let e = etat.notes.entree(note)?;
+                let vecteur = e.map(|e| e.vecteur.pour(note)).transpose()?.flatten();
+                let Some(vecteur) = vecteur else {
+                    return Ok(Vec::new());
+                };
+                let projet = Some(projet);
+                let code = &etat.code;
+                let mut proches = code.fichiers_proches(db, vecteur, FICHIERS_PROCHES, projet)?;
+                proches.retain(|(_, score)| *score > au_moins);
+                Ok(proches)
+            })
+            .await?;
+        let proches = BTreeMap::from([(note, proches)]);
+        self.relier_aux_proches(proches, "semantic_creation").await
+    }
+
+    /// Links each of these notes to these files, each with how near it is.
+    async fn relier_aux_proches(
+        &self,
+        proches: BTreeMap<Uuid, Vec<(String, f64)>>,
+        source: &'static str,
+    ) -> Result<usize> {
+        if proches.values().all(Vec::is_empty) {
+            return Ok(0);
+        }
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let entrees = {
+                    let etat = w.index()?;
+                    let entree = |(note, fichiers): (Uuid, Vec<(String, f64)>)| {
+                        let motif = |score: f64| ("similarity_score", Value::from(score));
+                        let fichiers = fichiers.into_iter();
+                        let fichiers = fichiers
+                            .filter_map(|(c, score)| Some((etat.code.noeud_de(&c)?, motif(score))));
+                        Some((etat.notes.par_id.get(&note)?.clone(), fichiers.collect()))
+                    };
+                    proches.into_iter().filter_map(entree).collect()
+                };
+                relier_les_notes(w, entrees, source)
+            },
+        )
+        .await
+    }
+
     /// From the files of a project to those they import, then to those that change with them.
     pub(super) async fn propager_par_le_code(&self, projet: Uuid) -> Result<usize> {
         let relations = [
@@ -173,7 +321,7 @@ impl ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let (mut e, fichiers) = {
+                let entree = {
                     let etat = w.index()?;
                     let Some(e) = etat.notes.entree(note)?.cloned() else {
                         return Ok(0);
@@ -181,14 +329,10 @@ impl ObrainGraphStore {
                     let Some(noeud) = noeud_de(w.db, &etat, &genre, &id.to_string())? else {
                         return Ok(0);
                     };
-                    (e, fichiers_avec(w.db, &etat, &genre, noeud, id, note))
+                    let fichiers = fichiers_avec(w.db, &etat, &genre, noeud, id, note);
+                    (e, un_lien_plus_loin(fichiers))
                 };
-                let traces = relier(w, &mut e, fichiers, source)?;
-                if traces > 0 {
-                    w.rendre_durable()?;
-                    w.index_mut()?.notes.publier(e);
-                }
-                Ok(traces)
+                relier_les_notes(w, vec![entree], source)
             },
         )
         .await
@@ -206,7 +350,7 @@ fn propager_une_section(
 ) -> Result<(usize, Option<String>)> {
     let mut vises: BTreeMap<Uuid, BTreeSet<NodeId>> = BTreeMap::new();
     let mut dernier = None;
-    let entrees: Vec<(EntreeNote, BTreeSet<NodeId>)> = {
+    let entrees: Vec<(EntreeNote, BTreeMap<NodeId, Motif>)> = {
         let etat = w.index()?;
         let chemins = etat.code.contenus_de(projet);
         let section = chemins.range((apres, Bound::Unbounded)).take(PAR_SECTION);
@@ -232,24 +376,11 @@ fn propager_une_section(
                 vises.entry(e.note.id).or_default().extend(&avec);
             }
         }
-        let entree = |(id, fichiers)| Some((etat.notes.par_id.get(&id)?.clone(), fichiers));
+        let entree = |(id, fichiers)| {
+            let e = etat.notes.par_id.get(&id)?.clone();
+            Some((e, un_lien_plus_loin(fichiers)))
+        };
         vises.into_iter().filter_map(entree).collect()
     };
-    let mut traces = 0;
-    let mut liees = Vec::with_capacity(entrees.len());
-    for (mut e, fichiers) in entrees {
-        let traces_de_la_note = relier(w, &mut e, fichiers, source)?;
-        if traces_de_la_note > 0 {
-            traces += traces_de_la_note;
-            liees.push(e);
-        }
-    }
-    if traces > 0 {
-        w.rendre_durable()?;
-        let mut etat = w.index_mut()?;
-        for e in liees {
-            etat.notes.publier(e);
-        }
-    }
-    Ok((traces, dernier))
+    Ok((relier_les_notes(w, entrees, source)?, dernier))
 }

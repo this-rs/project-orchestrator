@@ -699,6 +699,11 @@ impl IndexExecutions {
         siennes.into_iter().flatten().copied()
     }
 
+    /// Every attempt of an agent at a task.
+    pub(super) fn essais(&self) -> impl Iterator<Item = &AgentExecutionNode> {
+        self.executions_d_agent.values().map(|f| &f.valeur)
+    }
+
     /// The executions that `garde` keeps, the first started first.
     fn executions_ou(
         &self,

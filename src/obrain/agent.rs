@@ -21,11 +21,9 @@
 //!
 //! # Deciding, and naming, what the other domains do NOT do
 //!
-//! - **`save_session_episode` does not make the agent nor the `LIVED` edge.** Neo4j does,
-//!   best effort. Here the episode is written by `chat.rs` exactly as before: the agent
-//!   domain is a sibling, not a dependency, of the episode write, and an episode is worth
-//!   more than the edge that names it. The `LIVED` edge is drawn by `link_agent_lived`
-//!   (its caller) and by `backfill_agents`, which rebuilds it from the episodes.
+//! - **`save_session_episode` gives the episode to the agent that lived it** (`chat.rs`), after the
+//!   episode and as Neo4j does: an agent that cannot be named is logged, never a reason to refuse
+//!   the episode. A crash between the two leaves the edge to `backfill_agents`.
 //! - **`create_note` gives a note written by `agent:<uuid>` to its author** (`note.rs`), after
 //!   the note and as Neo4j does: an author that cannot be stamped is logged, never a reason to
 //!   refuse the note. A crash between the two leaves the edge to `backfill_agents`.

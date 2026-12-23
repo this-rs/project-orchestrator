@@ -59,6 +59,7 @@ pub mod conformance {
         check_the_projects_are_coupled, check_what_is_near_a_file, check_what_the_personas_learned,
     };
     use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
+    pub use crate::common::code_vectors::*;
     pub use crate::common::documents::*;
     pub use crate::common::feature_graphs::{
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_from_a_function,
@@ -13035,6 +13036,27 @@ macro_rules! document_checks {
 document_checks!(neo4j_document, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 document_checks!(obrain_document, ObrainFactory);
+
+/// What the vectors tell, and what the end of a task tells of its notes (`tests/common/code_vectors.rs`;
+/// obrain: `src/obrain/code/vecteurs.rs`, `note/propagation.rs`, `chat.rs`, `shadow.rs`).
+macro_rules! vector_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_the_code_is_found_by_its_vectors,
+                check_a_note_goes_to_the_files_near_it,
+                check_the_conversations_are_found_by_their_vectors,
+                check_the_end_of_a_task_judges_its_notes,
+            ]
+        );
+    };
+}
+
+vector_checks!(neo4j_vectors, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+vector_checks!(obrain_vectors, ObrainFactory);
 
 /// What only the obrain adapter does: what it writes is read back, identical, after a close and an open of
 /// the same base (the index is rebuilt from the base at open).

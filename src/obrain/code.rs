@@ -85,9 +85,10 @@ mod mesures;
 mod nettoyage;
 mod processus;
 mod symboles;
+mod vecteurs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -102,12 +103,14 @@ pub(super) use self::changements::CO_CHANGE;
 pub(super) use self::fonctionnalite::{autour_de, Etendue};
 pub(super) use self::lectures::{est_orphelin, fonctions_de, Lu};
 pub(super) use self::mesures::forme;
+pub(super) use self::vecteurs::plus_proches;
 
 use self::aretes::Portee;
 use self::nettoyage::SUPPRESSION;
 use self::processus::IndexProcessus;
 use self::symboles::{Symbole, EN_COURS};
 use super::project::IndexProjets;
+use super::vecteur::VecteurStocke;
 use super::{trace, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CodeStore;
@@ -143,6 +146,18 @@ type Lecture<'a> = &'a dyn Fn(&str) -> Option<Value>;
 struct Fichier {
     noeud: NodeId,
     valeur: FileNode,
+    /// Read by the first search that looks at it (`vecteurs.rs`).
+    vecteur: OnceLock<VecteurStocke>,
+}
+
+impl Fichier {
+    fn nouveau(noeud: NodeId, valeur: FileNode) -> Self {
+        Self {
+            noeud,
+            valeur,
+            vecteur: OnceLock::new(),
+        }
+    }
 }
 
 /// The files of the base, rebuilt at open.
@@ -368,7 +383,7 @@ impl IndexCode {
                 }
                 Ok(valeur) => {
                     chemin_de.insert(noeud, valeur.path.clone());
-                    idx.inscrire(Fichier { noeud, valeur });
+                    idx.inscrire(Fichier::nouveau(noeud, valeur));
                 }
                 Err(e) => {
                     rapport
@@ -615,7 +630,7 @@ impl ObrainGraphStore {
             for path in dernier.keys() {
                 let noeud = noeuds[path];
                 let valeur = w.apres_ecriture(relire(w.db, noeud))?;
-                publies.push((path.clone(), Fichier { noeud, valeur }));
+                publies.push((path.clone(), Fichier::nouveau(noeud, valeur)));
             }
             w.rendre_durable()?;
             let mut etat = w.index_mut()?;

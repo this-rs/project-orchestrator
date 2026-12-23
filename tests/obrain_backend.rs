@@ -2335,15 +2335,10 @@ mod with_the_feature {
     #[tokio::test]
     async fn what_is_not_ported_refuses_by_name_and_never_answers_empty() {
         let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
 
         assert_eq!(
             not_ported(store.schema_catalog().await),
             NonPorte("AnalyticsStore::schema_catalog")
-        );
-        assert_eq!(
-            not_ported(store.propagate_semantic_links(id, 0.5).await),
-            NonPorte("NoteStore::propagate_semantic_links")
         );
         // The message is the stated one.
         let msg = store.schema_catalog().await.unwrap_err().to_string();

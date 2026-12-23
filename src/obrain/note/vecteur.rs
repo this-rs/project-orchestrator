@@ -19,7 +19,7 @@ pub(super) use super::super::vecteur::{Embedding as EmbeddingNote, VecteurStocke
 pub(super) const BLOC: &str = "_po_note_embedding_v1";
 
 impl VecteurNote {
-    fn pour(&self, id: Uuid) -> Result<Option<&EmbeddingNote>> {
+    pub(super) fn pour(&self, id: Uuid) -> Result<Option<&EmbeddingNote>> {
         match self {
             Self::Absent => Ok(None),
             Self::Present(v) => Ok(Some(v)),

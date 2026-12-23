@@ -32,10 +32,6 @@
 //!   `session_id`, and is deleted with its session;
 //! - `(:ConversationSegment)-[:PRECEDES]->(:ConversationSegment)`: no read of
 //!   the contract follows it;
-//! - `(:Agent)-[:LIVED]->(:SessionEpisode)`: Neo4j makes the agent node and the
-//!   edge best effort at `save_session_episode`; the agent domain is not ported,
-//!   so nothing is written and nothing is refused (an episode is worth more than
-//!   the edge that names it, as on Neo4j);
 //! - `HAS_CHAT_SESSION` (project → session): the sessions of a project are those that carry its slug.
 //!
 //! # Creations
@@ -77,16 +73,15 @@
 //!   `get_segments` / `get_boundaries` of its conversation refuse until a `put`
 //!   replaces the set (Neo4j fails the read the same way);
 //! - `get_chat_events` with a negative `limit` returns nothing (Neo4j errs);
-//! - `search_episodes_by_embedding` is refused by name: obrain does not
-//!   journal vector values in its WAL (trame `VecColumnWrite` without value),
-//!   so an embedding acknowledged could not be guaranteed durable. The embedding
-//!   of an episode is therefore neither written nor served
-//!   (`list_session_episodes` reads the payload, which has no vector, as on Neo4j).
+//! - `search_episodes_by_embedding` compares every episode of the project; Neo4j takes the nearest of
+//!   the whole base, then drops those of the other projects: it may find fewer than there are. The vector
+//!   of an episode is one property ([`BLOC_EPISODE`], see `vecteur.rs`), and no read of an episode gives
+//!   it, as on Neo4j.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
@@ -96,7 +91,9 @@ use uuid::Uuid;
 
 mod effort;
 
+use super::code::plus_proches;
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
+use super::vecteur::{Embedding, VecteurStocke};
 use super::{conversations, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::chat::anchor::{
     self, Anchor, AnchorActor, AnchorError, AnchorEvent, AnchorEventKind, AnchorOp, AnchorPage,
@@ -111,12 +108,14 @@ use crate::neo4j::models::{
     ExecutionPlaceEvent, ExecutionPlaceEventKind, LinkedSessionInfo, PlansTaskGraph,
     ProjectWorkspaceRow, SessionInfo, SessionLinkRow, SessionTreeNode, SessionWithLinks,
 };
-use crate::neo4j::traits::ChatStore;
+use crate::neo4j::traits::{AnalyticsStore, ChatStore};
 
 const SESSION: &str = "ChatSession";
 const EVENEMENT: &str = "ChatEvent";
 const REGLAGE: &str = "LlmSetting";
 const EPISODE: &str = "SessionEpisode";
+/// The vector of an episode.
+const BLOC_EPISODE: &str = "_po_episode_embedding_v1";
 const ANCRE: &str = "Anchor";
 const EVENEMENT_ANCRE: &str = "AnchorEvent";
 const LIEU: &str = "ExecutionPlaceEvent";
@@ -134,8 +133,6 @@ pub const REFUSEES: &[&str] = &[
     "ChatStore::backfill_project_anchors",
     "ChatStore::backfill_spawned_by_edges",
     "ChatStore::revert_inferred_anchors",
-    // Embedding search: obrain does not journal vector values (see module doc).
-    "ChatStore::search_episodes_by_embedding",
 ];
 
 /// A refusal, by name, with the reason it is not ported.
@@ -621,6 +618,7 @@ struct EntreeEpisode {
     noeud: NodeId,
     projet: Uuid,
     episode: Episode,
+    vecteur: VecteurStocke,
 }
 
 #[derive(Clone)]
@@ -1217,6 +1215,7 @@ impl IndexChat {
                             noeud,
                             projet: episode.project_id,
                             episode,
+                            vecteur: VecteurStocke::du_noeud(db, noeud, BLOC_EPISODE).0,
                         },
                     );
                 }
@@ -3379,27 +3378,38 @@ impl ChatStore for ObrainGraphStore {
             return Ok(false);
         };
         let mut sans_vecteur = episode.clone();
-        let _ = sans_vecteur.embedding.take();
+        let vecteur = sans_vecteur.embedding.take().filter(|v| !v.is_empty());
+        let vecteur = vecteur.map(|v| Embedding::nouveau(v.into())).transpose();
+        let vecteur = vecteur.with_context(|| format!("épisode {}", episode.id))?;
         let payload = serde_json::to_string(&sans_vecteur)?;
         let sid = session.session_id;
         let pid = episode.project_id;
         let at = episode.collected_at;
         let eid = episode.id;
-        self.ecrire(
+        let ecrit = self.ecrire(
             move || (),
             move |(), w: &mut Ecriture<'_>| {
                 let existe = w.index()?.chat.sessions.contains_key(&sid);
                 if !existe {
                     return Ok(false);
                 }
-                let existant = w.index()?.chat.episodes.get(&sid).map(|e| e.noeud);
-                let proprietes = vec![
+                let tenu = w.index()?.chat.episodes.get(&sid).cloned();
+                let mut proprietes = vec![
                     ("id", Value::from(eid.to_string())),
                     ("project_id", Value::from(pid.to_string())),
                     ("collected_at", Value::from(at.to_rfc3339())),
                     ("session_id", Value::from(sid.to_string())),
                     ("payload", Value::from(payload)),
                 ];
+                // Without a new one it keeps the one that it had, as on Neo4j.
+                let bloc = vecteur.as_ref().map(|v| v.bloc(String::new()));
+                proprietes.extend(bloc.map(|bloc| (BLOC_EPISODE, bloc)));
+                let vecteur = match (vecteur, &tenu) {
+                    (Some(vecteur), _) => VecteurStocke::Present(vecteur),
+                    (None, Some(tenu)) => tenu.vecteur.clone(),
+                    (None, None) => VecteurStocke::Absent,
+                };
+                let existant = tenu.map(|e| e.noeud);
                 let noeud = match existant {
                     Some(n) => {
                         poser(w, n, proprietes)?;
@@ -3415,12 +3425,25 @@ impl ChatStore for ObrainGraphStore {
                         noeud,
                         projet: pid,
                         episode: sans_vecteur,
+                        vecteur,
                     },
                 );
                 Ok(true)
             },
-        )
-        .await
+        );
+        if !ecrit.await? {
+            return Ok(false);
+        }
+        // Whoever lived it: an episode is worth more than the edge that names its agent.
+        if let Some(agent) = session.agent_id {
+            if let Err(e) = self.ensure_agent(agent, None).await {
+                tracing::warn!(error = %e, "le nœud de l'agent d'un épisode n'a pas pu être écrit");
+            }
+            if let Err(e) = self.link_agent_lived(agent, eid).await {
+                tracing::warn!(error = %e, "l'épisode n'a pas pu être donné à son agent");
+            }
+        }
+        Ok(true)
     }
 
     async fn list_session_episodes(&self, project_id: Uuid, limit: usize) -> Result<Vec<Episode>> {
@@ -3777,14 +3800,30 @@ impl ChatStore for ObrainGraphStore {
 
     async fn search_episodes_by_embedding(
         &self,
-        _project_id: Uuid,
-        _embedding: &[f32],
-        _limit: usize,
+        project_id: Uuid,
+        embedding: &[f32],
+        limit: usize,
     ) -> Result<Vec<(Episode, f64)>> {
-        refus(
-            "ChatStore::search_episodes_by_embedding",
-            "obrain ne journalise pas la valeur des vecteurs dans son WAL",
-        )
+        if embedding.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let vecteur = Embedding::nouveau(embedding.into())?;
+        self.lire(move |_, etat| {
+            let mut scores = Vec::new();
+            for (session, e) in &etat.chat.episodes {
+                if e.projet != project_id {
+                    continue;
+                }
+                let sien = e.vecteur.lu(|| format!("l'épisode {}", e.episode.id))?;
+                let score = sien.and_then(|sien| sien.score(&vecteur));
+                scores.extend(score.map(|score| ((e.episode.id, *session), score)));
+            }
+            let proches = plus_proches(scores, limit).into_iter();
+            let montrer = |((_, session), score): ((Uuid, Uuid), f64)| {
+                (etat.chat.episodes[&session].episode.clone(), score)
+            };
+            Ok(proches.map(montrer).collect())
+        })
     }
 }
 

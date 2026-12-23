@@ -1183,11 +1183,6 @@ impl ObrainGraphStore {
 }
 
 pub(super) const REFUSEES: &[&str] = &[
-    "AnalyticsStore::set_file_embedding",
-    "AnalyticsStore::set_function_embedding",
-    "AnalyticsStore::vector_search_files",
-    "AnalyticsStore::vector_search_functions",
-    "AnalyticsStore::shadow_trace_closures",
     "AnalyticsStore::find_bridge_subgraph",
     "AnalyticsStore::check_topology_rules",
     "AnalyticsStore::check_file_topology",
@@ -1894,7 +1889,7 @@ impl AnalyticsStore for ObrainGraphStore {
         cutoff: chrono::DateTime<chrono::Utc>,
         limit: usize,
     ) -> Result<Vec<(Uuid, crate::neurons::synaptic_shadow::TaskClosure)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::shadow_trace_closures").into())
+        self.ombres_closes(cutoff, limit).await
     }
 
     // ---- sub-lot A4 ----
@@ -1904,7 +1899,8 @@ impl AnalyticsStore for ObrainGraphStore {
         embedding: &[f32],
         model: &str,
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::set_file_embedding").into())
+        self.donner_son_vecteur_au_fichier(file_path, embedding, model)
+            .await
     }
     async fn set_function_embedding(
         &self,
@@ -1913,7 +1909,8 @@ impl AnalyticsStore for ObrainGraphStore {
         embedding: &[f32],
         model: &str,
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::set_function_embedding").into())
+        self.donner_son_vecteur_a_la_fonction(function_name, file_path, embedding, model)
+            .await
     }
     async fn vector_search_files(
         &self,
@@ -1921,7 +1918,8 @@ impl AnalyticsStore for ObrainGraphStore {
         limit: usize,
         project_id: Option<Uuid>,
     ) -> Result<Vec<(String, f64)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::vector_search_files").into())
+        self.chercher_les_fichiers(embedding, limit, project_id)
+            .await
     }
     async fn vector_search_functions(
         &self,
@@ -1929,7 +1927,8 @@ impl AnalyticsStore for ObrainGraphStore {
         limit: usize,
         project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64)>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::vector_search_functions").into())
+        self.chercher_les_fonctions(embedding, limit, project_id)
+            .await
     }
     async fn get_note_embeddings_for_project(
         &self,

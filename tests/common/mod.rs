@@ -7,6 +7,7 @@ use project_orchestrator::neo4j::traits::*;
 
 pub mod analysis;
 pub mod code_graph;
+pub mod code_vectors;
 pub mod documents;
 pub mod feature_graphs;
 pub mod harness;

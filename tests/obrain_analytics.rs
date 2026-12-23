@@ -948,16 +948,12 @@ async fn the_other_sub_lots_refuse_by_name() {
         store.check_topology_rules("p"),
         "AnalyticsStore::check_topology_rules"
     );
-    refuse!(
-        store.shadow_trace_closures(chrono::Utc::now(), 10),
-        "AnalyticsStore::shadow_trace_closures"
-    );
     refuse!(store.schema_catalog(), "AnalyticsStore::schema_catalog");
     refuse!(
         store.causal_walk("Note", "x", 2),
         "AnalyticsStore::causal_walk"
     );
-    assert_eq!(refusees_analytics().len(), 16);
+    assert_eq!(refusees_analytics().len(), 11);
     assert!(refusees_analytics()
         .iter()
         .all(|m| m.starts_with("AnalyticsStore::")));
@@ -967,7 +963,7 @@ async fn the_other_sub_lots_refuse_by_name() {
         .iter()
         .filter(|m| m.starts_with("AnalyticsStore::"))
         .count();
-    assert_eq!(n, 147 - 16);
+    assert_eq!(n, 147 - 11);
     // The one that cannot refuse says what it is.
     assert!(store.run_data_migrations().await.is_empty());
     assert!(store.health_check().await.unwrap());

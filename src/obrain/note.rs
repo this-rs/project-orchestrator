@@ -87,10 +87,7 @@ const SUCCEDE: &str = "SUPERSEDES";
 /// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
 /// refusal from a port. Those that write or read a link are ported, and refuse for an entity whose
 /// domain is not (`entites.rs`); they are not listed.
-pub const REFUSEES: &[&str] = &[
-    "NoteStore::propagate_semantic_links",
-    "NoteStore::semantic_anchor_note",
-];
+pub const REFUSEES: &[&str] = &[];
 
 /// Delete one edge of a note write. The engine refusing it means the index named an edge
 /// the base does not delete: base and index disagree, so the store is indeterminate until a
@@ -1230,25 +1227,21 @@ impl NoteStore for ObrainGraphStore {
 
     async fn propagate_semantic_links(
         &self,
-        _project_id: Uuid,
-        _min_similarity: f64,
+        project_id: Uuid,
+        min_similarity: f64,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_semantic_links",
-            "similarité : recherche vectorielle, SearchStore hors de ce lot",
-        )
+        self.propager_par_les_vecteurs(project_id, min_similarity)
+            .await
     }
 
     async fn semantic_anchor_note(
         &self,
-        _note_id: Uuid,
-        _project_id: Uuid,
-        _min_similarity: f64,
+        note_id: Uuid,
+        project_id: Uuid,
+        min_similarity: f64,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::semantic_anchor_note",
-            "similarité : recherche vectorielle, SearchStore hors de ce lot",
-        )
+        self.ancrer_par_les_vecteurs(note_id, project_id, min_similarity)
+            .await
     }
 
     async fn anchor_orphan_notes_to_project(&self, project_id: Uuid) -> Result<usize> {

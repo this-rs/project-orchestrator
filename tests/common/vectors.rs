@@ -36,3 +36,32 @@ pub fn mix(q: &[f32], u: &[f32], cos: f32) -> Vec<f32> {
     let sin = (1.0 - cos * cos).sqrt();
     q.iter().zip(u).map(|(a, b)| cos * a + sin * b).collect()
 }
+
+/// A question, and what is around it.
+pub struct Around {
+    pub question: Vec<f32>,
+    aside: Vec<f32>,
+}
+
+impl Around {
+    pub fn new() -> Self {
+        let seed = || uuid::Uuid::new_v4().as_u128() as u64;
+        let ((question, _), (_, aside)) = (
+            random_orthonormal_pair(seed()),
+            random_orthonormal_pair(seed()),
+        );
+        let aside = orthogonalise(&aside, &question);
+        Self { question, aside }
+    }
+
+    /// The vector at this cosine from the question.
+    pub fn at(&self, cos: f32) -> Vec<f32> {
+        mix(&self.question, &self.aside, cos)
+    }
+}
+
+/// The score of a vector at this cosine from the question, the least number that they all are far from.
+pub fn close(score: f64, cos: f64) -> bool {
+    // Neo4j computes in single precision.
+    (score - (1.0 + cos) / 2.0).abs() < 1e-2
+}
