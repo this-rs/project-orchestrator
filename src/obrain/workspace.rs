@@ -222,6 +222,21 @@ impl IndexEspaces {
             .unwrap_or_default()
     }
 
+    /// A deleted project is in no workspace, and nothing is said of it here.
+    pub(super) fn oublier_le_projet(&mut self, projet: Uuid) {
+        self.espaces_de.remove(&projet);
+        for siens in [
+            &mut self.projets_de,
+            &mut self.implementeurs,
+            &mut self.consommateurs,
+            &mut self.projets_du_composant,
+        ] {
+            for projets in siens.values_mut() {
+                projets.remove(&projet);
+            }
+        }
+    }
+
     /// The node of a workspace this backend serves.
     pub(super) fn noeud_d_espace(&self, id: Uuid) -> Option<NodeId> {
         self.espaces.get(&id).map(|f| f.noeud)

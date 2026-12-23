@@ -36,10 +36,7 @@
 //!
 //! Kept from Neo4j, and named here: `update_sharing_policy` / `update_sharing_consent`
 //! of an unknown project or note write nothing and answer `Ok(())` (Neo4j's
-//! `MATCH … SET`). And a consequence of the strict delete of `project.rs`: a
-//! `SharingEvent`, `Tombstone` (or `Skill`, `PublishedSkill`) node in the base makes
-//! `delete_project` refuse by name (`ProjectStore::delete_project (cascade)`), as any
-//! node outside the projects and plans already does.
+//! `MATCH … SET`).
 //!
 //! Kept from Neo4j, because they are its stated contract: a tombstone whose
 //! `issued_at` does not parse reads as the Unix epoch, deterministic and

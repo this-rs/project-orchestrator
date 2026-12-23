@@ -60,8 +60,8 @@
 //!   property before the `MATCH (project) MERGE (project)-[:HAS_PLAN]->(p)`, so a
 //!   plan created while its project did not exist has the property alone) is
 //!   listed and counted under that project here, and not on Neo4j. It cannot be
-//!   told from a plan this backend wrote, which has no edge either; it also keeps
-//!   `delete_project` of that project refused.
+//!   told from a plan this backend wrote, which has no edge either; it also goes
+//!   with that project.
 //! - An update writes its properties one by one (one WAL record each; obrain has
 //!   no multi-property write): a crash in the middle of `update_plan` can reopen
 //!   with the new title and the old description. Each state is a valid plan;
@@ -92,7 +92,9 @@ use super::project::IndexProjets;
 use super::task::SuppressionDeTaches;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{commit, constraint, decision, liens, task, Ecriture, NonPorte, ObrainGraphStore};
+use super::{
+    commit, constraint, decision, liens, task, Ecriture, Etat, NonPorte, ObrainGraphStore,
+};
 use crate::neo4j::client::pascal_to_snake_case;
 use crate::neo4j::models::*;
 use crate::neo4j::plan::plan_status_values;
@@ -491,6 +493,60 @@ impl IndexPlans {
 
 // The refusals keep their parameters' names for the reader; they are unused by design.
 #[allow(unused_variables)]
+/// The deletion of a plan, with what it takes.
+pub(super) struct SuppressionDePlan {
+    noeud: NodeId,
+    taches: SuppressionDeTaches,
+    contraintes: Vec<NodeId>,
+}
+
+impl SuppressionDePlan {
+    /// Reads what is to go: nothing for a plan that is not there. `Err` when a part of it could not be
+    /// read at open.
+    pub(super) fn preparer(db: &ObrainDB, etat: &Etat, plan_id: Uuid) -> Result<Option<Self>> {
+        const METHODE: &str = "PlanStore::delete_plan (cascade)";
+        let Some(noeud) = etat.plans.plan(plan_id)?.map(|e| e.noeud) else {
+            return Ok(None);
+        };
+        let ids = etat.taches.ids_du_plan(plan_id)?.collect();
+        let taches = SuppressionDeTaches::preparer(db, etat, ids, METHODE)?;
+        let contraintes = etat.contraintes.noeuds_du_plan(plan_id)?;
+        // Neo4j's cascade follows two types of edges, and `DETACH DELETE` drops the
+        // others. One of another type is of a domain this backend does not know, and
+        // a task or a constraint that the index does not hold would be left behind.
+        let prises: HashSet<NodeId> = taches.noeuds().chain(contraintes.iter().copied()).collect();
+        let hors = |(cible, a): (NodeId, EdgeId)| {
+            let type_ = db.get_edge(a)?.edge_type.to_string();
+            let connue = match type_.as_str() {
+                task::A_TACHE | constraint::CONTRAINT_PAR => prises.contains(&cible),
+                liens::VISE | commit::RESULTAT => true,
+                _ => false,
+            };
+            (!connue).then_some(type_)
+        };
+        let sortantes = db.store().edges_from(noeud, Direction::Outgoing);
+        let hors: BTreeSet<String> = sortantes.into_iter().filter_map(hors).collect();
+        if !hors.is_empty() {
+            let hors: Vec<String> = hors.into_iter().collect();
+            return Err(anyhow::Error::new(NonPorte(METHODE)).context(format!(
+                "le plan {plan_id} porte des arêtes ({}) vers ce que ce backend ne sert pas : la \
+                 suppression en cascade ne peut pas l'atteindre ici",
+                hors.join(", ")
+            )));
+        }
+        Ok(Some(Self {
+            noeud,
+            taches,
+            contraintes,
+        }))
+    }
+
+    /// The nodes of the plan and of its tasks.
+    pub(super) fn noeuds(&self) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::once(self.noeud).chain(self.taches.noeuds())
+    }
+}
+
 #[async_trait]
 impl PlanStore for ObrainGraphStore {
     async fn create_plan(&self, plan: &PlanNode) -> Result<()> {
@@ -686,40 +742,14 @@ impl PlanStore for ObrainGraphStore {
 
     async fn delete_plan(&self, plan_id: Uuid) -> Result<()> {
         self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
-            const METHODE: &str = "PlanStore::delete_plan (cascade)";
-            let (noeud, taches, contraintes) = {
-                let etat = w.index()?;
-                let Some(noeud) = etat.plans.plan(plan_id)?.map(|e| e.noeud) else {
-                    return Ok(());
-                };
-                let ids = etat.taches.ids_du_plan(plan_id)?.collect();
-                let taches = SuppressionDeTaches::preparer(w.db, &etat, ids, METHODE)?;
-                let contraintes = etat.contraintes.noeuds_du_plan(plan_id)?;
-                // Neo4j's cascade follows two types of edges, and `DETACH DELETE` drops the
-                // others. One of another type is of a domain this backend does not know, and
-                // a task or a constraint that the index does not hold would be left behind.
-                let prises: HashSet<NodeId> =
-                    taches.noeuds().chain(contraintes.iter().copied()).collect();
-                let hors = |(cible, a): (NodeId, EdgeId)| {
-                    let type_ = w.db.get_edge(a)?.edge_type.to_string();
-                    let connue = match type_.as_str() {
-                        task::A_TACHE | constraint::CONTRAINT_PAR => prises.contains(&cible),
-                        liens::VISE | commit::RESULTAT => true,
-                        _ => false,
-                    };
-                    (!connue).then_some(type_)
-                };
-                let sortantes = w.db.store().edges_from(noeud, Direction::Outgoing);
-                let hors: BTreeSet<String> = sortantes.into_iter().filter_map(hors).collect();
-                if !hors.is_empty() {
-                    let hors: Vec<String> = hors.into_iter().collect();
-                    return Err(anyhow::Error::new(NonPorte(METHODE)).context(format!(
-                        "le plan {plan_id} porte des arêtes ({}) vers ce que ce backend ne \
-                             sert pas : la suppression en cascade ne peut pas l'atteindre ici",
-                        hors.join(", ")
-                    )));
-                }
-                (noeud, taches, contraintes)
+            let preparee = SuppressionDePlan::preparer(w.db, &*w.index()?, plan_id)?;
+            let Some(SuppressionDePlan {
+                noeud,
+                taches,
+                contraintes,
+            }) = preparee
+            else {
+                return Ok(());
             };
             w.verifier_vivants(&[noeud], &format!("suppression du plan {plan_id}"))?;
             // The marker of the plan first: from there, opening finishes the whole deletion

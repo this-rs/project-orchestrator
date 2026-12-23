@@ -43,6 +43,8 @@ pub enum Interruption {
     /// update, confirm, link). Each such write is a separate record, with no marker: the
     /// crash leaves the k-1 first writes on disk.
     AvantEtape(usize),
+    /// The same, counted from now on across the write calls: for what several of them do.
+    AvantEcriture(usize),
     /// The next note deletion answers "not deleted" without the engine call (the branch of
     /// a refused deletion, after its edges are gone). See `Ecriture::suppression_echouee`.
     SuppressionEchouee,

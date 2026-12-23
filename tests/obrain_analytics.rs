@@ -329,9 +329,9 @@ async fn an_absent_target_refuses_except_for_works_on_which_is_neo4j_s_no_op() {
     builtin.is_builtin = true;
     store.create_analysis_profile(&builtin).await.unwrap();
     assert!(store.delete_analysis_profile("b").await.is_err());
-    // The project cannot be deleted under the profiles: refused by name, listing them.
-    let err = store.delete_project(p.id, &p.name).await.unwrap_err();
-    assert!(format!("{err:#}").contains("analytics"), "{err:#}");
+    // A profile stays when a project goes.
+    store.delete_project(p.id, &p.name).await.unwrap();
+    assert!(store.get_analysis_profile("b").await.unwrap().is_some());
 }
 
 fn decision(

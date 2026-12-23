@@ -186,6 +186,11 @@ impl IndexReleases {
         v
     }
 
+    pub(super) fn environnements_du_projet(&self, projet: Uuid) -> Vec<Uuid> {
+        let siens = self.environnements_par_projet.get(&projet);
+        siens.cloned().unwrap_or_default()
+    }
+
     /// The quarantined milestones and releases of a project, with their reasons:
     /// `vue_pm` refuses by name when this is non-empty.
     pub(super) fn quarantaine_du_projet(&self, projet: Uuid) -> Option<&Vec<String>> {

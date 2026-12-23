@@ -63,9 +63,6 @@
 //! - **Order.** `find_files_by_path_suffix`, `get_project_file_paths` and the stale paths
 //!   are sorted by path (Neo4j leaves them unordered); `list_project_files` is sorted by
 //!   path as the query says; the statistics are sorted by count descending then language.
-//! - **Deleting a project is refused** by `ProjectStore::delete_project` as soon as a file
-//!   exists (the cascade over files is not ported): that refusal is already there, it
-//!   counts every node of the base.
 //!
 //! Costs: a get is a hash lookup; `list_project_files` is O(k) in the project's files; a file is found
 //! by the end of its path among those of its name (among the names, when that end has no `/`); the
@@ -119,8 +116,9 @@ use crate::neo4j::traits::CodeStore;
 use crate::parser::FunctionCall;
 
 const ETIQUETTE_FICHIER: &str = "File";
-/// The labels this domain writes (`project.rs`, `LABELS_PAR_DOMAINE`).
-pub(super) const LABELS: &[&str] = &[
+/// The labels this domain writes.
+#[cfg(any(test, feature = "mock-store"))]
+const LABELS: &[&str] = &[
     ETIQUETTE_FICHIER,
     "Function",
     "Struct",
@@ -197,6 +195,19 @@ impl IndexCode {
             )));
         }
         Ok(())
+    }
+
+    /// A deleted project contains no file.
+    pub(super) fn oublier_le_projet(&mut self, projet: Uuid) {
+        self.contenus.remove(&projet);
+        self.nommes.remove(&projet);
+    }
+
+    /// Refuses, by name, when a file that this project contains is in quarantine.
+    pub(super) fn refuser_les_illisibles_de(&self, projet: Uuid) -> Result<()> {
+        let siens = self.quarantaine_contenue.get(&projet);
+        let siens = siens.into_iter().flatten();
+        self.refus_si_quarantaine("ProjectStore::delete_project (quarantaine)", siens)
     }
 
     /// The files of each project that contains this one.

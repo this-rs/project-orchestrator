@@ -107,17 +107,6 @@ const REVISION: &str = "RevisionEntry";
 const CONSULTATION: &str = "ConsultRun";
 const ARBRE: &str = "PersistedReasoningTree";
 
-/// The labels this domain writes (`project.rs`, `LABELS_PAR_DOMAINE`).
-pub(super) const LABELS: &[&str] = &[
-    SOURCE,
-    INGESTION,
-    OBSERVATION,
-    DEDUCTION,
-    REVISION,
-    CONSULTATION,
-    ARBRE,
-];
-
 const MOTIVE: &str = "MOTIVATED_BY";
 const PORTE_SUR: &str = "OF";
 const EXTRAITE: &str = "EXTRACTED_FROM";

@@ -389,75 +389,54 @@ mod obrain_reel {
         s.close().await.unwrap();
     }
 
-    /// Suppression de projet, deux bases distinctes.
-    ///
-    /// 1. Base avec tâches : un projet B qui porte un plan → `delete_project` REFUSE
-    ///    (cascade non portée sur Obrain), nommément ; B, le plan et ses trois tâches
-    ///    restent intacts et visibles de A et de B. Base fermée.
-    /// 2. Base NEUVE contenant seulement A, C et un plan d'A sans tâche : la garde de
-    ///    `delete_project` (`src/obrain/project.rs`) exige `node_count == projets + plans`,
-    ///    toute tâche dans la base la ferait refuser. C existe et est déjà hors portée
-    ///    AVANT la suppression ; A lit `Some(vide, 0)` ; après, C est absent et A lit le
-    ///    même plan vide. La page non vide et la parité des ordres sont prouvées ailleurs.
+    /// Un projet supprimé : le plan qu'il partageait reste à l'autre avec ses tâches, celui qu'il
+    /// était seul à porter part avec les siennes, et lui ne lit plus rien. Après une réouverture
+    /// aussi.
     #[tokio::test]
-    async fn projet_supprime_cascade_refusee_et_projet_vide_supprime() {
-        // 1. Cascade refusée, trois tâches intactes.
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path().join("base");
-            let (a, b) = (projet("a"), projet("b"));
-            let plan = un_plan(Some(a.id));
-            let s = open(&base, Creation::Permise).await;
-            s.create_project(&a).await.unwrap();
-            s.create_project(&b).await.unwrap();
-            s.create_plan(&plan).await.unwrap();
-            for i in 1..=3u128 {
-                s.create_task(plan.id, &tache(i, Some(i as i32), i as i64))
-                    .await
-                    .unwrap();
-            }
-            s.link_plan_to_project(plan.id, a.id).await.unwrap();
-            s.link_plan_to_project(plan.id, b.id).await.unwrap();
-
-            let refus = s.delete_project(b.id, &b.name).await.unwrap_err();
-            let refus = format!("{refus:#}");
-            assert!(
-                refus.contains("cascade") && refus.contains("non porté"),
-                "{refus}"
-            );
-            assert!(s.get_project(b.id).await.unwrap().is_some(), "B intact");
-            let attendu: Vec<Uuid> = [3u128, 2, 1].map(Uuid::from_u128).to_vec();
-            for porteur in [a.id, b.id] {
-                let (page, total) = lire(&s, porteur, plan.id, 10, 0).await.unwrap();
-                assert_eq!((ids(&page), total), (attendu.clone(), 3), "tâches intactes");
-            }
-            s.close().await.unwrap();
-        }
-
-        // 2. Base neuve : A, C, un plan d'A sans tâche.
+    async fn projet_supprime_laisse_le_plan_partage_et_emporte_le_sien() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let (a, c) = (projet("a"), projet("c"));
-        let plan = un_plan(Some(a.id));
+        let (a, b) = (projet("a"), projet("b"));
+        let (partage, seul) = (un_plan(Some(a.id)), un_plan(Some(b.id)));
         let s = open(&base, Creation::Permise).await;
-        s.create_project(&a).await.unwrap();
-        s.create_project(&c).await.unwrap();
-        s.create_plan(&plan).await.unwrap();
+        for p in [&a, &b] {
+            s.create_project(p).await.unwrap();
+        }
+        for plan in [&partage, &seul] {
+            s.create_plan(plan).await.unwrap();
+        }
+        for i in 1..=3u128 {
+            let t = tache(i, Some(i as i32), i as i64);
+            s.create_task(partage.id, &t).await.unwrap();
+        }
+        let sienne = tache(4, None, 4);
+        s.create_task(seul.id, &sienne).await.unwrap();
+        for p in [&a, &b] {
+            s.link_plan_to_project(partage.id, p.id).await.unwrap();
+        }
+        let attendu = [3u128, 2, 1].map(Uuid::from_u128).to_vec();
+        for porteur in [a.id, b.id] {
+            let (page, total) = lire(&s, porteur, partage.id, 10, 0).await.unwrap();
+            assert_eq!((ids(&page), total), (attendu.clone(), 3));
+        }
+        let (page, _) = lire(&s, b.id, seul.id, 10, 0).await.unwrap();
+        assert_eq!(ids(&page), [sienne.id]);
 
-        assert!(s.get_project(c.id).await.unwrap().is_some(), "C existe");
-        assert!(
-            est_none(&lire(&s, c.id, plan.id, 10, 0).await),
-            "C déjà hors portée avant la suppression"
-        );
-        let (page, total) = lire(&s, a.id, plan.id, 10, 0).await.unwrap();
-        assert!(page.is_empty() && total == 0, "A : Some(vide, 0) avant");
-
-        s.delete_project(c.id, &c.name).await.unwrap();
-
-        assert!(s.get_project(c.id).await.unwrap().is_none(), "C supprimé");
-        assert!(est_none(&lire(&s, c.id, plan.id, 10, 0).await), "C absent");
-        let (page, total) = lire(&s, a.id, plan.id, 10, 0).await.unwrap();
-        assert!(page.is_empty() && total == 0, "A : même plan vide après");
+        s.delete_project(b.id, &b.name).await.unwrap();
+        let verifier = async |s: &ObrainGraphStore| {
+            assert!(s.get_project(b.id).await.unwrap().is_none());
+            let (page, total) = lire(s, a.id, partage.id, 10, 0).await.unwrap();
+            assert_eq!((ids(&page), total), (attendu.clone(), 3), "à A");
+            for plan in [partage.id, seul.id] {
+                assert!(est_none(&lire(s, b.id, plan, 10, 0).await), "B absent");
+            }
+            assert!(s.get_task(sienne.id).await.unwrap().is_none());
+        };
+        verifier(&s).await;
+        s.close().await.unwrap();
+        drop(s);
+        let s = open(&base, Creation::Interdite).await;
+        verifier(&s).await;
         s.close().await.unwrap();
     }
 

@@ -22,7 +22,7 @@
 //!   PLUS its `project_id` — exactly the set Neo4j has for a plan created by
 //!   `create_plan` (whose `MERGE` draws the edge). Every read scoped to a project
 //!   (`list_project_plans`, `count_project_plans`, `list_plans_for_project`) and
-//!   the guard of `delete_project` read that set (`plan::Entree::appartient_a`).
+//!   `delete_project` read that set (`plan::Entree::appartient_a`).
 //!
 //! # Semantics kept from Neo4j
 //!
@@ -688,6 +688,56 @@ impl ObrainGraphStore {
         .await
     }
 
+    /// A plan that another project has too is no longer of this one. Its `project_id` goes to the other
+    /// first: a stop between the two leaves it in both.
+    pub(super) async fn retirer_le_plan_du_projet(
+        &self,
+        plan_id: Uuid,
+        projet: Uuid,
+    ) -> Result<()> {
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let lu = {
+                    let etat = w.index()?;
+                    let plan = etat.plans.par_id.get(&plan_id);
+                    let plan = plan.filter(|p| p.appartient_a(projet));
+                    plan.map(|p| {
+                        // Those whose edge it has: they are there.
+                        let autre = p.projets().into_iter().find(|p| *p != projet);
+                        let sien = p.plan.project_id == Some(projet);
+                        (
+                            p.noeud,
+                            etat.projets.noeud_de(projet),
+                            autre.filter(|_| sien),
+                        )
+                    })
+                };
+                let Some((noeud, projet, autre)) = lu else {
+                    return Ok(());
+                };
+                task::ecritures(w, |w| {
+                    if let Some(autre) = autre {
+                        w.etape()?;
+                        w.poser(noeud, "project_id", Value::from(autre.to_string()));
+                    }
+                    for (arete, source) in aretes_entrantes(w.db, noeud, A_LE_PLAN) {
+                        if Some(source) == projet {
+                            w.etape()?;
+                            w.db.delete_edge(arete);
+                        }
+                    }
+                    Ok(())
+                })?;
+                let entree = w.apres_ecriture(plan::Entree::relire(w, noeud))?;
+                w.rendre_durable()?;
+                w.index_mut()?.plans.par_id.insert(plan_id, entree);
+                Ok(())
+            },
+        )
+        .await
+    }
+
     pub(super) fn slugs_des_projets_du_plan(&self, plan_id: Uuid) -> Result<Vec<String>> {
         self.lire(|_, etat| {
             let Some(p) = etat.plans.par_id.get(&plan_id) else {
@@ -710,7 +760,7 @@ mod tests {
     use super::*;
     use crate::neo4j::models::{PlanNode, PlanStatus, ProjectNode};
     use crate::neo4j::traits::{PlanStore, ProjectStore};
-    use crate::obrain::{Creation, Interruption, NonPorte};
+    use crate::obrain::{Creation, Interruption};
     use chrono::Utc;
 
     fn projet(nom: &str) -> ProjectNode {
@@ -939,15 +989,6 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // delete_project refuses for EACH project the plan is linked to.
-        for proj in [&a, &b] {
-            let err = store.delete_project(proj.id, &proj.name).await.unwrap_err();
-            assert_eq!(
-                err.downcast_ref::<NonPorte>(),
-                Some(&NonPorte("ProjectStore::delete_project (cascade)"))
-            );
-        }
-
         store.unlink_plan_from_project(p.id).await.unwrap();
         assert_eq!(aretes_has_plan(&store, p.id), 0);
         assert_eq!(
@@ -1167,10 +1208,9 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        // The guard is not blocked by a plan that is not the project's (the
-        // quarantined node still counts as a foreign node: refused for THAT reason).
+        // Nor is the project deleted: its quarantined double would come back in its place.
         let err = store.delete_project(a.id, &a.name).await.unwrap_err();
-        assert!(!format!("{err:#}").contains("rattaché"), "{err:#}");
+        assert!(format!("{err:#}").contains("1 nœud(s) Project"), "{err:#}");
     }
 
     /// Review #1210, point 3: a duplicate constraint id quarantined at open is

@@ -31,8 +31,6 @@
 //!   `delete_note` and `delete_chat_session` are `DETACH DELETE`s (every edge in both
 //!   directions, `tests/obrain_agents.rs` proves it). Deleting a persona, a skill or a
 //!   protocol is the engine's `delete_node`, which detaches its edges.
-//! - **An `Agent` node makes `delete_project` refuse**, as any node that no domain
-//!   cascade reaches (`project.rs`: `LABELS_PAR_DOMAINE` names the domain).
 //!
 //! # Differences with the Neo4j adapter, all named
 //!

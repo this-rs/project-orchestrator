@@ -2052,7 +2052,7 @@ mod with_the_feature {
     /// A `Project` node written straight through obrain, with a relationship to
     /// a node of a domain this backend has not ported.
     #[tokio::test]
-    async fn a_project_written_outside_is_read_and_its_cascade_delete_is_refused() {
+    async fn a_project_written_outside_is_read_and_not_deleted_with_what_does_not_read() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
         let id = Uuid::new_v4();
@@ -2115,18 +2115,10 @@ mod with_the_feature {
             Some(id)
         );
 
-        // The base holds nodes this backend did not write — by edge (Plan) AND
+        // The base holds nodes of the project that do not read — by edge (Plan) AND
         // by property (Commit): refused by name, and nothing is deleted.
         let err = store.delete_project(id, "migrated").await.unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("ProjectStore::delete_project (cascade)")),
-            "{err:#}"
-        );
-        assert!(
-            format!("{err:#}").contains("2 nœud(s) hors des 1 projet"),
-            "{err:#}"
-        );
+        assert!(format!("{err:#}").contains("nœud Plan"), "{err:#}");
         assert!(store.get_project(id).await.unwrap().is_some());
     }
 

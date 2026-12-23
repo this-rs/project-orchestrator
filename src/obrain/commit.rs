@@ -56,6 +56,7 @@ use uuid::Uuid;
 use super::code::Demande;
 use super::liens::Lie;
 use super::project::CO_CHANGEMENTS_CALCULES;
+use super::vues::voisins;
 use super::{task, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CommitStore;
@@ -317,6 +318,68 @@ impl IndexCommits {
     }
 }
 
+/// How many commits a section deletes.
+const PAR_SECTION: usize = 500;
+
+impl ObrainGraphStore {
+    /// Deletes these commits with their links, by sections. The marker goes first on each: a deletion that a
+    /// stop cut is finished at open, it never leaves a release or a plan without a commit that is there.
+    pub(super) async fn supprimer_les_commits(&self, hashes: Vec<String>) -> Result<()> {
+        for section in hashes.chunks(PAR_SECTION) {
+            let section = section.to_vec();
+            self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+                let mut commits = Vec::new();
+                {
+                    let etat = w.index()?;
+                    for hash in section {
+                        if etat.commits.reserves.contains(&hash) {
+                            return refus_reserve("CommitStore::delete_commit", &hash);
+                        }
+                        let commit = etat.commits.par_hash.get(&hash);
+                        commits.extend(commit.map(|e| (hash, e.noeud)));
+                    }
+                }
+                let noeuds: Vec<NodeId> = commits.iter().map(|(_, noeud)| *noeud).collect();
+                w.verifier_vivants(&noeuds, "suppression de commits")?;
+                let db = w.db;
+                let sources = |noeud: &NodeId| -> Vec<NodeId> {
+                    let entrant = |lien| voisins(db, *noeud, Direction::Incoming, lien);
+                    let liens = [RESULTAT, RESOUT].into_iter().flat_map(entrant);
+                    liens.map(|(source, _)| source).collect()
+                };
+                let sources: Vec<Vec<NodeId>> = noeuds.iter().map(sources).collect();
+                task::ecritures(w, |w| {
+                    for noeud in noeuds {
+                        w.etape()?;
+                        w.poser(noeud, task::SUPPRESSION, Value::from(true));
+                        task::detacher(w, noeud)?;
+                    }
+                    Ok(())
+                })?;
+                w.rendre_durable()?;
+                let mut etat = w.index_mut()?;
+                for ((hash, noeud), sources) in commits.into_iter().zip(sources) {
+                    let idx = &mut etat.commits;
+                    idx.par_hash.remove(&hash);
+                    idx.par_noeud.remove(&noeud);
+                    for source in sources {
+                        if let Some(siens) = idx.resultats.get_mut(&source) {
+                            siens.remove(&hash);
+                        }
+                        if let Some(siens) = idx.resolutions.get_mut(&source) {
+                            siens.remove(&hash);
+                        }
+                    }
+                    etat.liens.oublier(&Lie::Commit(hash));
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl CommitStore for ObrainGraphStore {
     async fn find_dependent_files(
@@ -531,42 +594,7 @@ impl CommitStore for ObrainGraphStore {
     }
 
     async fn delete_commit(&self, hash: &str) -> Result<()> {
-        let hash = hash.to_string();
-        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
-            let noeud = {
-                let etat = w.index()?;
-                if etat.commits.reserves.contains(&hash) {
-                    return refus_reserve("CommitStore::delete_commit", &hash);
-                }
-                let Some(n) = etat.commits.par_hash.get(&hash).map(|e| e.noeud) else {
-                    return Ok(());
-                };
-                n
-            };
-            // DETACH DELETE: every edge of the commit goes with it, one engine record
-            // each. The marker goes first: a cut deletion is finished at open, it never
-            // leaves a release or a plan without a commit that is still there.
-            w.verifier_vivants(&[noeud], &format!("suppression du commit {hash}"))?;
-            task::ecritures(w, |w| {
-                w.etape()?;
-                w.poser(noeud, task::SUPPRESSION, Value::from(true));
-                task::detacher(w, noeud)
-            })?;
-            w.rendre_durable()?;
-            let mut etat = w.index_mut()?;
-            let idx = &mut etat.commits;
-            idx.par_hash.remove(&hash);
-            idx.par_noeud.remove(&noeud);
-            for hashes in idx.resultats.values_mut() {
-                hashes.remove(&hash);
-            }
-            for hashes in idx.resolutions.values_mut() {
-                hashes.remove(&hash);
-            }
-            etat.liens.oublier(&Lie::Commit(hash));
-            Ok(())
-        })
-        .await
+        self.supprimer_les_commits(vec![hash.to_string()]).await
     }
 
     async fn create_commit_touches(

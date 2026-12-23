@@ -75,6 +75,10 @@ pub mod conformance {
         check_the_personas_next_to_a_file, check_the_personas_that_a_file_concerns,
         check_the_personas_that_a_text_concerns,
     };
+    pub use crate::common::project_deletion::{
+        check_a_project_goes_with_its_work, check_a_shared_decision_stays_with_the_other_project,
+        check_a_shared_plan_stays_with_the_other_projects, check_the_code_goes_with_its_project,
+    };
     pub use crate::common::sharing::check_a_history_is_that_of_its_project;
     use crate::common::vectors::{mix, orthogonalise, random_orthonormal_pair, DIM};
     use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -12567,8 +12571,6 @@ all_checks!(neo4j, Neo4jFactory);
 
 // Cross-domain checks whose dependencies are served by obrain. The protocol and
 // ingress checks from `all_checks!` already run in their own modules below.
-// Other checks are not instantiated for obrain; some need the project cascade,
-// which this backend serves only when there are no dependent domains to update.
 #[cfg(feature = "obrain-backend")]
 conformance_suite!(
     obrain_transverse,
@@ -12593,6 +12595,7 @@ conformance_suite!(
         check_project_dependencies_have_both_ends_in_the_project,
         check_progress_batch_gives_each_status_its_counter,
         check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
+        check_cascade_delete_project,
         check_task_delete_reports_its_cascade,
         check_task_delete_detaches_its_decisions,
         check_task_delete_keeps_what_its_decisions_affect,
@@ -13097,6 +13100,26 @@ macro_rules! sharing_checks {
 sharing_checks!(neo4j_sharing, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 sharing_checks!(obrain_sharing, ObrainFactory);
+
+/// What deleting a project takes and leaves, for the stores that keep all of it.
+macro_rules! project_deletion_checks {
+    ($module:ident, $factory:ident) => {
+        conformance_suite!(
+            $module,
+            $factory,
+            [
+                check_a_project_goes_with_its_work,
+                check_a_shared_plan_stays_with_the_other_projects,
+                check_a_shared_decision_stays_with_the_other_project,
+                check_the_code_goes_with_its_project,
+            ]
+        );
+    };
+}
+
+project_deletion_checks!(neo4j_project_deletion, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+project_deletion_checks!(obrain_project_deletion, ObrainFactory);
 
 /// What only the obrain adapter does: what it writes is read back, identical, after a close and an open of
 /// the same base (the index is rebuilt from the base at open).
@@ -13699,87 +13722,6 @@ mod obrain_plan_specifique {
         };
         let e = store.update_plan(Uuid::new_v4(), &vide).await.unwrap_err();
         assert!(format!("{e:#}").contains("fermée"), "{e:#}");
-    }
-}
-
-/// The refusal of `delete_project` while the base holds nodes of other domains:
-/// the cascade is not ported, so it stays refused, but it names what it found.
-#[cfg(feature = "obrain-backend")]
-mod obrain_delete_project_refus {
-    use chrono::Utc;
-    use project_orchestrator::neo4j::models::{MilestoneNode, MilestoneStatus, WorkspaceNode};
-    use project_orchestrator::neo4j::traits::{
-        FederationStore, ProjectStore, ReleaseStore, WorkspaceStore,
-    };
-    use project_orchestrator::obrain::{NonPorte, ObrainGraphStore};
-    use uuid::Uuid;
-
-    #[tokio::test]
-    async fn the_refusal_names_the_domains_it_found() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let a = super::conformance::a_project("refus-a");
-        let b = super::conformance::a_project("refus-b");
-        store.create_project(&a).await.unwrap();
-        store.create_project(&b).await.unwrap();
-        store
-            .create_workspace(&WorkspaceNode {
-                id: Uuid::new_v4(),
-                name: "ws".into(),
-                slug: format!("ws-{}", Uuid::new_v4().simple()),
-                description: None,
-                created_at: Utc::now(),
-                updated_at: None,
-                metadata: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
-        store
-            .create_milestone(&MilestoneNode {
-                id: Uuid::new_v4(),
-                title: "jalon de A".into(),
-                description: None,
-                status: MilestoneStatus::Open,
-                target_date: None,
-                closed_at: None,
-                created_at: Utc::now(),
-                project_id: a.id,
-            })
-            .await
-            .unwrap();
-        store
-            .create_mcp_server(&super::conformance::an_mcp_server(Uuid::nil(), "refus"))
-            .await
-            .unwrap();
-
-        // B has nothing of its own: the refusal still holds (the cascade is not
-        // ported), and says why, domain by domain.
-        let e = store.delete_project(b.id, &b.name).await.unwrap_err();
-        assert_eq!(
-            e.downcast_ref::<NonPorte>(),
-            Some(&NonPorte("ProjectStore::delete_project (cascade)"))
-        );
-        let msg = format!("{e:#}");
-        for attendu in [
-            "3 nœud(s)",
-            "releases (Milestone ×1)",
-            "workspaces (Workspace ×1)",
-            "fédération (McpServer ×1)",
-        ] {
-            assert!(msg.contains(attendu), "« {attendu} » absent de : {msg}");
-        }
-        assert!(!msg.contains("écrites hors de lui"), "{msg}");
-        assert!(store.get_project(b.id).await.unwrap().is_some());
-
-        // A node no ported domain writes is named as such.
-        store.creer_noeud_brut_pour_test("Task", &[]);
-        let msg = format!(
-            "{:#}",
-            store.delete_project(b.id, &b.name).await.unwrap_err()
-        );
-        assert!(
-            msg.contains("hors des domaines portés, écrits par un autre que ce backend (Task ×1)"),
-            "{msg}"
-        );
     }
 }
 

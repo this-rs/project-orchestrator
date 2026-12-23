@@ -148,6 +148,7 @@ mod shadow;
 pub(crate) mod sharing;
 mod skill;
 mod step;
+mod suppression;
 mod synapse;
 mod task;
 mod trace;
@@ -679,6 +680,18 @@ impl Ecriture<'_> {
             self.etapes += 1;
             let n = self.etapes;
             self.point(Interruption::AvantEtape(n))?;
+            let mut arme = self
+                .interne
+                .interruption
+                .lock()
+                .map_err(|_| anyhow!("verrou du point d'interruption empoisonné"))?;
+            if let Some(Interruption::AvantEcriture(reste)) = &mut *arme {
+                *reste -= 1;
+                if *reste == 0 {
+                    *arme = None;
+                    bail!("interruption injectée par le test, avant une écriture");
+                }
+            }
         }
         Ok(())
     }

@@ -60,12 +60,6 @@
 //! - `supersede_decision` draws the `SUPERSEDES` edge once, and only then sets
 //!   `created_at` on it (RFC 3339 string); a retry after a crash between the two
 //!   writes it;
-//! - `ProjectStore::delete_project` refuses (`NonPorte`, cascade) as soon as the
-//!   base holds a decision, attached to that project or not: its check counts
-//!   every live node against the projects and plans it addresses, and the Neo4j
-//!   cascade would have to reach the decisions (it archives them). Writing a
-//!   decision therefore makes every project of the base undeletable here, until
-//!   the cascade is ported;
 //! - a decision node whose `status` does not parse decodes as `Accepted`, as
 //!   `Neo4jClient::node_to_decision` does (the model's own default is
 //!   `Proposed`); raw embeddings are loaded by the dedicated getter, and `scar_intensity`
@@ -117,6 +111,7 @@ use uuid::Uuid;
 
 use super::liens::Portee;
 use super::vecteur::{Embedding, VecteurStocke};
+use super::vues::voisins;
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{
@@ -499,6 +494,13 @@ impl IndexDecisions {
         v.into_iter()
             .map(|e| (e.decision.clone(), e.noeud))
             .collect()
+    }
+
+    /// The decisions that a project holds itself (`HAS_DECISION`), not through a task.
+    pub(super) fn tenues_par(&self, projet: Uuid) -> Vec<Uuid> {
+        let siennes = self.par_id.iter();
+        let siennes = siennes.filter(|(_, e)| e.attaches.projets.contains(&projet));
+        siennes.map(|(id, _)| *id).collect()
     }
 
     /// What [`Self::du_projet`] misses, and why: the quarantined decisions of `projet`, and
@@ -917,6 +919,76 @@ impl ObrainGraphStore {
     fn relire_decision(w: &Ecriture<'_>, e: &EntreeDecision) -> Result<EntreeDecision> {
         w.apres_ecriture(EntreeDecision::decoder(w.db, e.noeud, e.attaches.clone()))
     }
+
+    /// Archives the decisions that a project holds, and takes them from it, by sections; one that another
+    /// project has too is only taken from this one. What takes one from the project is written last: a stop
+    /// leaves it there, for the next call.
+    pub(super) async fn archiver_les_decisions(&self, projet: Uuid, nom: &str) -> Result<()> {
+        let siennes = self.lire(|_, etat| Ok(etat.decisions.tenues_par(projet)))?;
+        for section in siennes.chunks(PAR_SECTION) {
+            let (section, nom) = (section.to_vec(), nom.to_string());
+            self.ecrire(
+                || (),
+                move |(), w: &mut Ecriture<'_>| {
+                    let (source, siennes) = {
+                        let etat = w.index()?;
+                        let siennes = section.iter();
+                        let siennes = siennes.filter_map(|id| etat.decisions.par_id.get(id));
+                        let siennes = siennes.map(|e| {
+                            let mut projets = e.attaches.tous_les_projets(&etat).into_iter();
+                            let ailleurs = projets.any(|p| p != projet && etat.projets.contient(p));
+                            (e.clone(), ailleurs)
+                        });
+                        let siennes: Vec<(EntreeDecision, bool)> = siennes.collect();
+                        (etat.projets.noeud_de(projet), siennes)
+                    };
+                    task::ecritures(w, |w| {
+                        for (decision, ailleurs) in &siennes {
+                            let dites = archivage(&nom).into_iter();
+                            for (cle, valeur) in dites.filter(|_| !ailleurs) {
+                                w.etape()?;
+                                w.poser(decision.noeud, cle, valeur);
+                            }
+                            let porteurs =
+                                voisins(w.db, decision.noeud, Direction::Incoming, APPARTIENT);
+                            for (porteur, arete) in porteurs {
+                                if Some(porteur) == source {
+                                    w.etape()?;
+                                    w.db.delete_edge(arete);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let mut entrees = Vec::with_capacity(siennes.len());
+                    for (mut decision, _) in siennes {
+                        decision.attaches.projets.remove(&projet);
+                        entrees.push(Self::relire_decision(w, &decision)?);
+                    }
+                    w.rendre_durable()?;
+                    let mut etat = w.index_mut()?;
+                    for entree in entrees {
+                        etat.decisions.publier_entree(entree);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// How many notes or decisions a section archives.
+pub(super) const PAR_SECTION: usize = 200;
+
+/// What the notes and the decisions of a project that is deleted say from then on.
+pub(super) fn archivage(projet: &str) -> [(&'static str, Value); 3] {
+    [
+        ("archived_from_project", Value::from(projet.to_string())),
+        ("archived_at", Value::from(Utc::now().to_rfc3339())),
+        ("status", Value::from("archived")),
+    ]
 }
 
 /// Set properties on a decision node (one engine write each, in order) and re-decode it,
