@@ -3,10 +3,16 @@
 
     python3 tests/parite/oracle_test.py
 """
+import contextlib
 import copy
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import exceptions as admis
+from formes import formes, schema
 from lectures import lisible, trie
 from oracle import ecarts, juger, rapprocher
 
@@ -169,6 +175,55 @@ class Oracle(unittest.TestCase):
         raisons += [raison for table in tables for champs in table.values() for raison in champs.values()]
         self.assertTrue(all(raisons))
         self.assertFalse(admis.MUETTES.keys() & admis.NEGATIFS.keys() | admis.HORS_DONNEES.keys() & admis.MUETTES.keys())
+
+
+class Formes(unittest.TestCase):
+    SOURCE = [
+        "noeuds|Function|2000|", "noeuds|Note|2|", "propriete|Note created_at|2|ZONED DATETIME", "propriete|Note owner|1|STRING",
+        "lien|Function CALLS Function|9|", "lien|Note SYNAPSE Note|1|", "liens|SYNAPSE|1|",
+        "propriete-de-lien|SYNAPSE weight|1|FLOAT",
+    ]
+
+    def jugement(self, juge, source, autre):
+        with tempfile.TemporaryDirectory() as dossier, contextlib.redirect_stdout(io.StringIO()):
+            chemins = [Path(dossier, nom) for nom in ("source", "autre")]
+            for chemin, texte in zip(chemins, ("\n".join(source), autre)):
+                chemin.write_text(texte)
+            return juge(*chemins)
+
+    def rendue(self, *changes):
+        """La source, où ceci prend la place de cela."""
+        texte = "\n".join(self.SOURCE)
+        for cela, ceci in changes:
+            self.assertIn(cela, texte)
+            texte = texte.replace(cela, ceci)
+        return self.jugement(formes, self.SOURCE, texte)
+
+    def test_la_forme_que_l_adaptateur_n_ecrit_pas_se_voit(self):
+        self.assertEqual(self.rendue(), 0)
+        # Un nœud de plus, qui a ce que tous ont, et pas ce qui peut manquer.
+        self.assertEqual(self.rendue(("Note|2|", "Note|3|"), ("created_at|2|", "created_at|3|")), 0)
+        for change in (
+            ("ZONED DATETIME", "STRING"),
+            ("owner|1|STRING", "owner|2|STRING,VIDE"),
+            ("Note|2|", "Note|3|"),
+            ("propriete|Note owner|1|STRING\n", ""),
+            ("propriete|Note owner|1|STRING", "propriete|Note owner|1|STRING\npropriete|Note autre|1|STRING"),
+            ("lien|Note SYNAPSE Note|1|", "lien|Note SYNAPSE Note|1|\nlien|Note SYNAPSE Function|1|"),
+            ("lien|Function CALLS Function|9|", "noeuds|Autre|1|"),
+            ("FLOAT", "INTEGER"),
+        ):
+            with self.subTest(change):
+                self.assertEqual(self.rendue(change), 1)
+
+    def test_la_copie_dit_ses_liens_et_rien_de_plus(self):
+        synapse, appel, invente = (
+            {"from": de, "edge": lien, "to": vers}
+            for de, lien, vers in (("Note", "SYNAPSE", "Note"), ("Function", "CALLS", "Function"), ("Note", "CALLS", "Note"))
+        )
+        for dits, etat in (([synapse, appel], 0), ([synapse], 0), ([appel], 1), ([synapse, invente], 1)):
+            releve = json.dumps({"/api/graph/schema": lu({"edges": dits})})
+            self.assertEqual(self.jugement(schema, self.SOURCE, releve), etat, dits)
 
 
 if __name__ == "__main__":

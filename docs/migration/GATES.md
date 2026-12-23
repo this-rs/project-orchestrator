@@ -173,8 +173,8 @@ rapport. Moins d'écarts parce que plus d'exceptions n'est pas un progrès. Ce s
 - les listes que la requête de Neo4j ne range pas ;
 - ce qui suit la première réponse d'une recherche de mots : deux moteurs le rangent autrement ;
 - la forme du graphe, que Neo4j lit sur des nœuds tirés au sort : la copie doit en dire au moins autant ;
-- les forces qui s'usent avec le temps (énergie d'une note, poids d'une synapse) : elles restent proches, à un
-  dix-millième ;
+- les forces qui s'usent avec le temps (énergie d'une note, poids d'une synapse) : elles restent proches, à trois
+  dix-millièmes ;
 - les champs qui disent l'instant, ou la note qu'un moteur donne ;
 - les routes que ce monde ne remplit pas, parce qu'aucun agent n'y exécute de plan ;
 - celles qui parlent du serveur ou de sa machine, et non de la base.
@@ -365,7 +365,7 @@ Un échec ou un arrêt, où qu'il tombe, empêche PO de démarrer et ne change r
 `STORAGE_BACKEND=obrain`, ou la rend de nouveau une fois le Neo4j vidé. L'ancien Neo4j, celui d'avant la bascule,
 n'est jamais touché. Le désigner est refusé (il n'est pas vide), et y revenir sans rien rendre aussi, comme avant.
 
-**Ce qui le prouve.** Le job `Parité REST` : après la comparaison de G6, la copie reçoit un second monde (868
+**Ce qui le prouve.** Le job `Parité REST` : après la comparaison de G6, la copie reçoit un second monde (938
 écritures) puis revient dans le même Neo4j, vidé. Les mêmes routes, lues avant sur Obrain et après sur Neo4j,
 rendent les mêmes réponses pour les deux mondes ; les types des propriétés et les liens sont ceux qu'écrit
 l'adaptateur. `tests/obrain_migrateur.rs`

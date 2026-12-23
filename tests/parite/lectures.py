@@ -52,7 +52,8 @@ def parametres(monde):
     suivante = {"/api/tasks/{task_id}/blockers": {"task_id": ids["tache_suivante"]}}
 
     projet = {"project_slug": slug, "project_id": ids["projet"]}
-    cherche = [{"q": mots, "query": mots, "limit": 5} for mots in (DANS_LE_CODE, DANS_LES_NOTES, DANS_LES_DECISIONS)]
+    cherches = [ids.get(mots, mots) for mots in (DANS_LE_CODE, DANS_LES_NOTES, DANS_LES_DECISIONS)]
+    cherche = [{"q": mots, "query": mots, "limit": 5} for mots in cherches]
     code, notes, decisions = cherche
     entite = {"entity_type": "file", "entity_id": un}
     fichier = {"path": un, "file_path": un}
@@ -60,7 +61,7 @@ def parametres(monde):
         "/api/alerts": {"project_slug": None, "project_id": None},
         "/api/chat/anchored-sessions": {"target_type": "plan", "target_id": ids["plan"]},
         "/api/chat/permission-rules": {"project_slug": None, "project_id": None, "project": slug},
-        "/api/chat/search": {"q": DANS_LES_CONVERSATIONS, "project_slug": None},
+        "/api/chat/search": {"q": ids[DANS_LES_CONVERSATIONS], "project_slug": None},
         "/api/code/bridge": {"source": un, "target": deux},
         "/api/code/callgraph": {"function": "create_router"},
         "/api/code/class-hierarchy": {"type_name": "BaseEssai"},

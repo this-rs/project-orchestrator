@@ -1,9 +1,10 @@
 name: Parité REST
 
-# Portes G6 et G7 (docs/migration/GATES.md). Un Neo4j jetable est peuplé par les routes de PO, puis copié
+# Portes G6, G7 et G10 (docs/migration/GATES.md). Un Neo4j jetable est peuplé par les routes de PO, puis copié
 # vers Obrain comme il le serait au démarrage. Les mêmes lectures, posées au serveur de la source et à
-# celui de la copie, doivent rendre les mêmes réponses, et dire quelque chose : le tableau est dans le résumé
-# de l'exécution, et un écart sans raison écrite (tests/parite/exceptions.py) fait échouer le job.
+# celui de la copie, doivent rendre les mêmes réponses, et dire quelque chose. La copie reçoit ensuite d'autres
+# écritures, puis est rendue à ce Neo4j, vidé : les mêmes lectures encore. Les tableaux sont dans le résumé de
+# l'exécution, et un écart sans raison écrite (tests/parite/exceptions.py) fait échouer le job.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -119,9 +120,42 @@ jobs:
           MEILISEARCH_KEY: test-master-key
         run: tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
 
+      - name: Relever la forme de la source, puis la vider
+        if: success() || failure()
+        env:
+          BASE: ${{ job.services.neo4j.id }}
+        run: |
+          docker exec -i "$BASE" cypher-shell --format plain < tests/parite/forme.cypher |
+            tail -n +2 | tr -d '"' | tee "$RUNNER_TEMP/forme-source.txt"
+          docker exec "$BASE" cypher-shell \
+            'MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 10000 ROWS'
+          for index in code decisions notes nexus_messages; do
+            curl -sf -X DELETE -H 'authorization: Bearer test-master-key' "http://127.0.0.1:17700/indexes/$index"
+          done
+          python3 tests/parite/parite_rest.py schema "$RUNNER_TEMP/forme-source.txt" "$RUNNER_TEMP/parite/copie.json"
+
+      - name: Rendre la copie à Neo4j après d'autres écritures, et relire les mêmes routes (G10)
+        if: success() || failure()
+        env:
+          BASE: ${{ job.services.neo4j.id }}
+          NEO4J_URI: bolt://127.0.0.1:17687
+          MEILISEARCH_URL: http://127.0.0.1:17700
+          MEILISEARCH_KEY: test-master-key
+        run: |
+          etat=0
+          tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite" retour || etat=1
+          docker exec -i "$BASE" cypher-shell --format plain < tests/parite/forme.cypher |
+            tail -n +2 | tr -d '"' > "$RUNNER_TEMP/forme-rendue.txt"
+          python3 tests/parite/parite_rest.py formes "$RUNNER_TEMP/forme-source.txt" "$RUNNER_TEMP/forme-rendue.txt" || etat=1
+          exit $etat
+
       - name: Publier le tableau des écarts
         if: always()
-        run: cat "$RUNNER_TEMP/parite/rapport.md" | tee -a "$GITHUB_STEP_SUMMARY" || true
+        run: |
+          for tableau in rapport monde-retour monde-bis-retour; do
+            printf '\n## %s\n\n' "$tableau"
+            cat "$RUNNER_TEMP/parite/$tableau.md" || true
+          done | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Garder les relevés
         if: always()

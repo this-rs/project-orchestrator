@@ -37,9 +37,12 @@ class Monde:
         self.nom = suffixe.strip("-")
 
     def cherches(self, deux_mots):
-        """Les deux mots que l'on cherche : le second monde ne dit pas celui qui désigne un seul texte."""
+        """Les deux mots que l'on cherche. Celui qui désigne un seul texte est propre à chaque monde : le second le dit à
+        l'envers."""
         commun, seul = deux_mots.split()
-        return commun, "" if self.nom else seul
+        seul = seul[::-1] if self.nom else seul
+        self.ids[deux_mots] = f"{commun} {seul}"
+        return commun, seul
 
     def dit(self, *mots):
         """Un texte de ce monde : le second y met son nom, pour que rien ne soit dit deux fois pareil."""

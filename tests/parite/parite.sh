@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Parité des lectures REST (porte G6) entre un Neo4j jetable et sa copie dans Obrain.
+# Parité des lectures REST (porte G6) entre un Neo4j jetable et sa copie dans Obrain, puis entre cette copie et
+# le Neo4j vide à qui elle est rendue (porte G10).
 #
-#   NEO4J_URI=… MEILISEARCH_URL=… MEILISEARCH_KEY=… tests/parite/parite.sh <orchestrator> <dossier de travail>
+#   NEO4J_URI=… MEILISEARCH_URL=… MEILISEARCH_KEY=… tests/parite/parite.sh <orchestrator> <dossier> [retour]
 #
-# Le Neo4j est rempli, jamais vidé : ce n'est celui de personne. Il a déjà les index de `index.cypher`. Le dossier
-# garde les journaux des serveurs, les deux relevés et le tableau des écarts.
+# Le Neo4j a les index de `index.cypher`. Sans `retour`, il est rempli, jamais vidé : ce n'est celui de personne.
+# Avec, il doit être vide, et le dossier garder la copie d'un passage sans. Le dossier garde aussi les journaux des
+# serveurs, les relevés et les tableaux des écarts.
 set -euo pipefail
 
 SERVEUR="$(realpath "$1")"
@@ -70,6 +72,34 @@ calme() {
 }
 
 banc() { python3 "$BANC/parite_rest.py" "$@"; }
+
+if [ "${3:-}" = retour ]; then
+  # La base copiée reçoit un second monde, écrit sur Obrain seul ; puis tout revient.
+  git clone -q "$RACINE" "$DOSSIER/depot-bis"
+  lancer "$PORT_COPIE" avant STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant
+  banc peupler "$URL_COPIE" "$DOSSIER/depot-bis" "$DOSSIER/monde-bis.json" -bis
+  arreter "$PORT_COPIE"
+  # Un démarrage de plus : ce qu'il range ou recalcule est fait avant que tout revienne, et non deux fois après.
+  lancer "$PORT_COPIE" avant-rangee STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant-rangee
+  arreter "$PORT_COPIE"
+  cp -r "$DOSSIER/base" "$DOSSIER/temoin"
+  lancer "$PORT" rendue STORAGE_BACKEND=default STORAGE_OBRAIN_PATH="$DOSSIER/base" STORAGE_MIGRATION_FROM=obrain
+  grep -q "storage way back: Neo4j holds all" "$DOSSIER/rendue.log" ||
+    { echo "rien n'est revenu :" >&2; tail -50 "$DOSSIER/rendue.log" >&2; exit 1; }
+  # La même base, comme elle était, servie par Obrain au même moment.
+  lancer "$PORT_COPIE" temoin STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/temoin"
+  calme rendue; calme temoin
+  for monde in monde monde-bis; do
+    banc relever "$URL_COPIE" "$DOSSIER/$monde.json" "$DOSSIER/$monde-avant.json"
+    banc relever "$URL" "$DOSSIER/$monde.json" "$DOSSIER/$monde-rendu.json"
+  done
+  arreter "$PORT" "$PORT_COPIE"
+  etat=0
+  for monde in monde monde-bis; do
+    banc comparer "$DOSSIER/$monde-rendu.json" "$DOSSIER/$monde-avant.json" "$DOSSIER/$monde-retour.md" || etat=1
+  done
+  exit $etat
+fi
 
 lancer "$PORT" source; calme source
 banc peupler "$URL" "$RACINE" "$DOSSIER/monde.json"

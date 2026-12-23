@@ -5,6 +5,8 @@ mêmes données, rendent les mêmes réponses.
     parite_rest.py peupler  <url> <dépôt> <monde.json> [<suffixe>]
     parite_rest.py relever  <url> <monde.json> <relevé.json>
     parite_rest.py comparer <relevé de la source> <relevé de la copie> [<rapport.md>]
+    parite_rest.py formes   <forme de la source> <forme de la base rendue>
+    parite_rest.py schema   <forme de la source> <relevé de la copie>
 
 `peupler` écrit un monde par les routes du serveur (`monde.py`) : un projet dont le code est celui du dépôt
 donné, ce qui l'entoure, et des conversations avec le modèle de `modele_d_essai.py`. Il échoue si une écriture
@@ -25,14 +27,24 @@ est refusée. Il parle au nom d'un compte que la configuration du serveur doit c
     muette            la même réponse vide
     manque            la route n'a pas été lue
     hors des données  la route ne parle pas de la base
+
+`formes` compare deux bases Neo4j comme `forme.cypher` les compte, `schema` ce que la copie dit de sa forme à celle
+de la source (`formes.py`).
 """
 import sys
 
+from formes import formes, schema
 from lectures import relever
 from monde import peupler
 from oracle import comparer
 
-COMMANDES = {"peupler": (peupler, 3, 4), "relever": (relever, 3, 3), "comparer": (comparer, 2, 3)}
+COMMANDES = {
+    "peupler": (peupler, 3, 4),
+    "relever": (relever, 3, 3),
+    "comparer": (comparer, 2, 3),
+    "formes": (formes, 2, 2),
+    "schema": (schema, 2, 2),
+}
 
 if __name__ == "__main__":
     commande, *args = sys.argv[1:] or [""]
