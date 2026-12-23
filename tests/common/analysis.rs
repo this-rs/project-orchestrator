@@ -118,11 +118,13 @@ pub async fn check_the_analysis_takes_the_code(store: &dyn GraphStore) {
     let c = CodeBase::new();
     c.write(store).await.unwrap();
     let project = c.project.id;
-    // One file imports, and one function calls, what is of the other project.
-    store
-        .create_import_relationship(&c.usage, &c.elsewhere, "x")
-        .await
-        .unwrap();
+    // One file imports, and one function calls, what is of the other project; one file imports itself.
+    for imported in [&c.elsewhere, &c.usage] {
+        store
+            .create_import_relationship(&c.usage, imported, "x")
+            .await
+            .unwrap();
+    }
     let out = a_call(&c.run(), &c.name("caller"), 0.5, "fuzzy-global");
     store
         .batch_create_call_relationships(&[out], None)

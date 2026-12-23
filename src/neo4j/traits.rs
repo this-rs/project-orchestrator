@@ -2765,7 +2765,8 @@ pub trait AnalyticsStore: Send + Sync {
         path: &str,
     ) -> Result<Option<Vec<f64>>>;
 
-    /// IMPORTS edges of a project restricted to the given file paths.
+    /// IMPORTS edges of a project restricted to the given file paths. A file that imports itself is not
+    /// one of them, nor of [`Self::get_project_import_edges`].
     ///
     /// The multi-layer graph endpoint used to load EVERY import edge of the project and
     /// drop the ones outside the requested window in Rust. Pushing the filter into

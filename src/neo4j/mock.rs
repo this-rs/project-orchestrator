@@ -15674,7 +15674,7 @@ impl AnalyticsStore for MockGraphStore {
 
         for (source, targets) in ir.iter() {
             if project_paths.contains(source) {
-                for target in targets {
+                for target in targets.iter().filter(|target| *target != source) {
                     if project_paths.contains(target) {
                         edges.push((source.clone(), target.clone()));
                     }
