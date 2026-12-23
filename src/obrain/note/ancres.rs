@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use super::parcours::merite;
 use super::{poser_proprietes_de_note, refus, supprimer_arete, EntreeNote, IndexNotes};
+use crate::meilisearch::indexes::NoteDocument;
 use crate::notes::{EntityType, Note, NoteAnchor, NoteStatus, PropagatedNote, RelationHop};
 use crate::obrain::entites::{
     admettre, entite_du_noeud, est_du_code, etiquette, identifiant_lu, noeud_de, noeud_servi,
@@ -359,6 +360,38 @@ fn a_consulter(note: &Note) -> bool {
 // The methods
 // ============================================================================
 
+/// What a note is anchored to; refused when a part of it is not served.
+fn ancres(db: &ObrainDB, etat: &Etat, note: Uuid) -> Result<Vec<NoteAnchor>> {
+    let Some(e) = etat.notes.entree(note)? else {
+        return Ok(vec![]);
+    };
+    if e.non_resolus > 0 {
+        return refus(
+            "NoteStore::get_note_anchors",
+            "la note a des liens sur disque vers des domaines non portés ou des cibles absentes : \
+             la liste serait partielle",
+        );
+    }
+    let ancres = e.liens.iter().filter_map(|l| l.ancre(db, etat));
+    let mut ancres: Vec<NoteAnchor> = ancres.collect();
+    ancres.sort_by_cached_key(|a| (a.entity_type.to_string(), a.entity_id.clone()));
+    Ok(ancres)
+}
+
+/// What is searched of a note. As when it is written: without its anchors when a part of them is not
+/// served, and without a project when it has none.
+pub(in crate::obrain) fn document_de_la_note(
+    db: &ObrainDB,
+    etat: &Etat,
+    note: Uuid,
+) -> Option<NoteDocument> {
+    let (note, ..) = etat.notes.consulter(note)?;
+    let projet = note.project_id.and_then(|id| etat.projets.projet(id));
+    let slug = projet.map(|p| p.slug.clone()).unwrap_or_default();
+    let ancres = ancres(db, etat, note.id).unwrap_or_default();
+    Some(NoteDocument::of(note, slug, &ancres))
+}
+
 impl ObrainGraphStore {
     pub(super) async fn lier_la_note(
         &self,
@@ -510,23 +543,8 @@ impl ObrainGraphStore {
 
     /// The links of a note, by type then identifier (Neo4j states no order).
     pub(super) async fn ancres_de_la_note(&self, note: Uuid) -> Result<Vec<NoteAnchor>> {
-        self.lire_le_graphe_indexe(move |db, etat| {
-            let Some(e) = etat.notes.entree(note)? else {
-                return Ok(vec![]);
-            };
-            if e.non_resolus > 0 {
-                return refus(
-                    "NoteStore::get_note_anchors",
-                    "la note a des liens sur disque vers des domaines non portés ou des cibles \
-                     absentes : la liste serait partielle",
-                );
-            }
-            let ancres = e.liens.iter().filter_map(|l| l.ancre(db, etat));
-            let mut ancres: Vec<NoteAnchor> = ancres.collect();
-            ancres.sort_by_cached_key(|a| (a.entity_type.to_string(), a.entity_id.clone()));
-            Ok(ancres)
-        })
-        .await
+        self.lire_le_graphe_indexe(move |db, etat| ancres(db, etat, note))
+            .await
     }
 
     /// The notes linked to an entity; for the end of a path, those of every file that it names, each

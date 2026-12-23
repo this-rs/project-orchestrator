@@ -406,7 +406,7 @@ impl PlanManager {
             .ok()
             .flatten();
 
-        self.record_decision(&decision, Some(task_id), project.as_ref(), decided_by)
+        self.record_decision(&decision, Some(task_id), project.as_ref())
             .await?;
         Ok(decision)
     }
@@ -451,7 +451,7 @@ impl PlanManager {
             .create_decision_global(&decision, project.as_ref().map(|p| p.id))
             .await?;
 
-        self.record_decision(&decision, None, project.as_ref(), decided_by)
+        self.record_decision(&decision, None, project.as_ref())
             .await?;
         Ok(decision)
     }
@@ -489,19 +489,8 @@ impl PlanManager {
         decision: &DecisionNode,
         task_id: Option<Uuid>,
         project: Option<&ProjectNode>,
-        decided_by: &str,
     ) -> Result<()> {
-        let doc = DecisionDocument {
-            id: decision.id.to_string(),
-            description: decision.description.clone(),
-            rationale: decision.rationale.clone(),
-            task_id: task_id.map(|t| t.to_string()),
-            agent: decided_by.to_string(),
-            timestamp: decision.decided_at.to_rfc3339(),
-            tags: vec![],
-            project_id: project.map(|p| p.id.to_string()),
-            project_slug: project.map(|p| p.slug.clone()),
-        };
+        let doc = DecisionDocument::of(decision, task_id, project);
         self.meili.index_decision(&doc).await?;
 
         // Generate and store embedding (best-effort, non-blocking)
@@ -658,22 +647,9 @@ impl PlanManager {
 
         for (decision, task_id) in &decisions {
             // Resolve project info via Task → Plan → Project
-            let (project_id, project_slug) = match self.neo4j.get_project_for_task(*task_id).await {
-                Ok(Some(project)) => (Some(project.id.to_string()), Some(project.slug.clone())),
-                _ => (None, None),
-            };
-
-            let doc = DecisionDocument {
-                id: decision.id.to_string(),
-                description: decision.description.clone(),
-                rationale: decision.rationale.clone(),
-                task_id: Some(task_id.to_string()),
-                agent: decision.decided_by.clone(),
-                timestamp: decision.decided_at.to_rfc3339(),
-                tags: vec![],
-                project_id,
-                project_slug,
-            };
+            let project = self.neo4j.get_project_for_task(*task_id).await;
+            let project = project.ok().flatten();
+            let doc = DecisionDocument::of(decision, Some(*task_id), project.as_ref());
 
             match self.meili.index_decision(&doc).await {
                 Ok(()) => indexed += 1,

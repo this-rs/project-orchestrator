@@ -1801,42 +1801,7 @@ impl NoteManager {
             .get_note_anchors(note.id)
             .await
             .unwrap_or_default();
-        let anchor_entities: Vec<String> = anchors
-            .iter()
-            .map(|a| format!("{}:{}", a.entity_type, a.entity_id))
-            .collect();
-
-        Ok(NoteDocument {
-            id: note.id.to_string(),
-            project_id: note.project_id.map(|id| id.to_string()).unwrap_or_default(),
-            project_slug: slug,
-            note_type: note.note_type.to_string(),
-            status: note.status.to_string(),
-            importance: note.importance.to_string(),
-            scope_type: match &note.scope {
-                NoteScope::Workspace => "workspace".to_string(),
-                NoteScope::Project => "project".to_string(),
-                NoteScope::Module(_) => "module".to_string(),
-                NoteScope::File(_) => "file".to_string(),
-                NoteScope::Function(_) => "function".to_string(),
-                NoteScope::Struct(_) => "struct".to_string(),
-                NoteScope::Trait(_) => "trait".to_string(),
-            },
-            scope_path: match &note.scope {
-                NoteScope::Workspace | NoteScope::Project => String::new(),
-                NoteScope::Module(p) | NoteScope::File(p) => p.clone(),
-                NoteScope::Function(n) | NoteScope::Struct(n) | NoteScope::Trait(n) => n.clone(),
-            },
-            content: note.content.clone(),
-            tags: note.tags.clone(),
-            anchor_entities,
-            created_at: note.created_at.timestamp(),
-            created_by: note.created_by.clone(),
-            staleness_score: note.staleness_score,
-            author_kind: note.author_kind.as_str().to_string(),
-            human_confirmed: note.is_human_confirmed(),
-            memory_horizon: note.memory_horizon.to_string(),
-        })
+        Ok(NoteDocument::of(note, slug, &anchors))
     }
 
     // ========================================================================

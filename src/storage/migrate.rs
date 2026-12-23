@@ -320,6 +320,11 @@ pub trait Migrator: Send + Sync {
     }
     /// Per-type counts of what `dest` now holds, read back from the target.
     async fn target_counts(&self, dest: &Path) -> anyhow::Result<PerTypeCounts>;
+    /// Writes in the verified copy what the source kept beside its graph: the documents that
+    /// are searched. A copy where this fails is not served. The default has nothing to add.
+    async fn complete(&self, _dest: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// The migrator wired in a build without the `obrain-backend` feature (and in
@@ -660,8 +665,9 @@ fn clean_failed_copy(dest: &Path) -> Result<(), String> {
 }
 
 /// Read the source, copy into `dest` (created empty if absent), read the
-/// target back and verify per type. ALWAYS copies and verifies, an empty source
-/// included: an empty source only allows a target that reads back empty too.
+/// target back, verify per type, then complete the copy ([`Migrator::complete`]).
+/// ALWAYS copies and verifies, an empty source included: an empty source only
+/// allows a target that reads back empty too.
 /// `Ok` = parity (the source counts); `Err` = the named reason it did not.
 async fn copy_and_verify(
     req: &MigrationRequest,
@@ -703,9 +709,14 @@ async fn copy_and_verify(
         false,
         &Verification::Done(verify_by_type(&src, &tgt)),
     ) {
-        MigrationDecision::Flip { .. } => Ok((src, report)),
-        MigrationDecision::StayOnSource { reason, .. } => Err(reason),
+        MigrationDecision::Flip { .. } => {}
+        MigrationDecision::StayOnSource { reason, .. } => return Err(reason),
     }
+    migrator
+        .complete(dest)
+        .await
+        .map_err(|e| format!("the copy could not be completed: {e:#}"))?;
+    Ok((src, report))
 }
 
 /// Run the startup migration. The caller holds `_held` (the read-only scope of
@@ -972,6 +983,7 @@ mod tests {
         lose: bool,
         extra: bool,
         fail_copy: bool,
+        fail_complete: bool,
         /// The source's counts move during the copy (an external writer).
         drift: bool,
         reads: std::sync::atomic::AtomicUsize,
@@ -987,6 +999,7 @@ mod tests {
                 lose: false,
                 extra: false,
                 fail_copy: false,
+                fail_complete: false,
                 drift: false,
                 reads: Default::default(),
                 probe_lock: false,
@@ -1039,6 +1052,12 @@ mod tests {
                 nodes: serde_json::from_str(&std::fs::read_to_string(dest.join("nodes"))?)?,
                 relationships: serde_json::from_str(&std::fs::read_to_string(dest.join("rels"))?)?,
             })
+        }
+        async fn complete(&self, dest: &Path) -> anyhow::Result<()> {
+            assert!(self.gate.is_read_only(), "nobody writes meanwhile");
+            assert!(!dest.join(DONE_MARKER).exists(), "it is not served yet");
+            anyhow::ensure!(!self.fail_complete, "no room left");
+            Ok(std::fs::write(dest.join("completed"), "")?)
         }
     }
 
@@ -1130,6 +1149,7 @@ mod tests {
         let marker: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dest.join(DONE_MARKER)).unwrap()).unwrap();
         assert_eq!(marker["nodes"]["Project"], 3, "{marker}");
+        assert!(dest.join("completed").exists());
     }
 
     /// Regression (HIGH): `from: default` is permanent configuration, so every
@@ -1237,6 +1257,25 @@ mod tests {
                 .unwrap(),
         );
         assert!(reason.contains("no migrator"), "{reason}");
+    }
+
+    /// A copy that would be served without what the source kept beside its graph is not
+    /// served: the source stays, and the next start copies again.
+    #[tokio::test]
+    async fn a_copy_that_cannot_be_completed_stays_on_the_source() {
+        let gate = ReadOnlyGate::new();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("base");
+        let ro = gate.enter();
+        let mut fake = Fake::new(&gate, data());
+        fake.fail_complete = true;
+        let run = run_startup_migration(&request(&dest), &fake, &ro).await;
+        let reason = stay_reason(run.unwrap());
+        assert!(reason.contains("no room left"), "{reason}");
+        assert!(!holds_anything(&dest).unwrap(), "what it wrote is removed");
+        fake.fail_complete = false;
+        let run = run_startup_migration(&request(&dest), &fake, &ro).await;
+        assert!(matches!(run.unwrap(), StartupOutcome::ServeTarget { .. }));
     }
 
     /// Regression (MEDIUM): an empty source used to switch to a target that

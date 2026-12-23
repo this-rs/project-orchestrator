@@ -150,13 +150,20 @@ use obrain_common::types::{NodeId, Value};
 use obrain_core::index::text::{SimpleTokenizer, Tokenizer};
 use obrain_engine::ObrainDB;
 use serde::{de::DeserializeOwned, Serialize};
+use uuid::Uuid;
 
-use super::{etiquettes, Ecriture, Interne, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::code::document_du_fichier;
+use super::note::ancres::document_de_la_note;
+use super::vues::texte;
+use super::{etiquettes, Ecriture, Etat, Interne, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::meilisearch::indexes::{
     CodeDocument, DecisionDocument, IndexStats, NoteDocument, SearchHit,
 };
 use crate::meilisearch::MeiliClient;
 use crate::meilisearch::SearchStore;
+use crate::neo4j::models::FileNode;
+use crate::neo4j::traits::CodeStore;
+use crate::parser::names_more_than_the_graph_keeps;
 
 /// Legacy draft marker (a node carrying it is a draft at open).
 const BROUILLON: &str = "_brouillon";
@@ -567,6 +574,126 @@ struct Prepare {
     cles: Cles,
 }
 
+/// How many documents [`ObrainSearchStore::rebatir`] writes at a time.
+const PAR_SECTION: usize = 500;
+
+/// How many documents [`ObrainSearchStore::rebatir`] wrote.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Rebatis {
+    pub notes: usize,
+    pub decisions: usize,
+    pub fichiers: usize,
+}
+
+/// The last document of an id wins, as in a Meilisearch batch.
+fn preparer<D: Document>(docs: &[D]) -> Result<Vec<Prepare>> {
+    let mut ordre: Vec<String> = Vec::new();
+    let mut derniers: HashMap<String, Prepare> = HashMap::new();
+    for d in docs {
+        let id = d.id().to_string();
+        if id.is_empty() {
+            bail!("document sans `id` : rien n'est indexé");
+        }
+        let p = Prepare {
+            id: id.clone(),
+            json: serde_json::to_string(d)?,
+            texte: d.texte(),
+            cles: d.cles(),
+        };
+        if derniers.insert(id.clone(), p).is_none() {
+            ordre.push(id);
+        }
+    }
+    let prepares = ordre.into_iter().map(|id| derniers.remove(&id));
+    Ok(prepares.map(|p| p.expect("id vu")).collect())
+}
+
+/// Writes these documents of kind `g`, those apart that the base already holds word for word: a sync gives
+/// every decision anew. Answers how many it wrote.
+fn ecrire_documents(w: &mut Ecriture<'_>, g: Genre, prepares: Vec<Prepare>) -> Result<usize> {
+    // Under the writer lock: what exists, what is quarantined.
+    let (a_ecrire, a_remplacer) = {
+        let etat = w.index()?;
+        let corpus = etat.recherche.corpus(g);
+        let a_remplacer: Vec<NodeId> = prepares
+            .iter()
+            .flat_map(|p| corpus.quarantaine_de(&p.id).collect::<Vec<_>>())
+            .collect();
+        let existant = |p: &Prepare| corpus.docs.get(&p.id).map(|e| e.noeud);
+        let a_ecrire = prepares.into_iter().map(|p| (existant(&p), p));
+        let inchange = |noeud: NodeId, p: &Prepare| {
+            texte(w.db, noeud, DOC).as_deref() == Some(p.json.as_str())
+        };
+        let a_ecrire = a_ecrire.filter(|(n, p)| !n.is_some_and(|n| inchange(n, p)));
+        (a_ecrire.collect::<Vec<_>>(), a_remplacer)
+    };
+    if a_ecrire.is_empty() && a_remplacer.is_empty() {
+        return Ok(0);
+    }
+    let vivants: Vec<NodeId> = a_ecrire.iter().filter_map(|(n, _)| *n).collect();
+    w.verifier_vivants(&vivants, "indexation")?;
+    // A quarantined node of the same id is replaced: deleted first.
+    if !a_remplacer.is_empty() {
+        w.supprimer_noeuds(&a_remplacer, "indexation (remplacement)")?;
+    }
+    let nouveaux = a_ecrire.iter().any(|(n, _)| n.is_none());
+    let lot = if nouveaux {
+        let lot = etiquettes::creer(w.db, LABEL_LOT);
+        let id_lot = Uuid::new_v4().to_string();
+        w.poser(lot, ID, Value::from(id_lot.clone()));
+        Some((lot, id_lot))
+    } else {
+        None
+    };
+    let mut cibles: Vec<NodeId> = Vec::with_capacity(a_ecrire.len());
+    for (existant, p) in &a_ecrire {
+        w.etape()?;
+        match existant {
+            Some(noeud) => {
+                // `doc` first, `texte` second: open recomputes `texte`
+                // from `doc`, so a cut between the two is repaired.
+                w.poser(*noeud, DOC, Value::from(p.json.clone()));
+                w.etape()?;
+                w.poser(*noeud, TEXTE, Value::from(p.texte.clone()));
+                cibles.push(*noeud);
+            }
+            None => {
+                let (_, id_lot) = lot.as_ref().expect("lot créé");
+                let noeud = etiquettes::creer(w.db, g.label());
+                w.poser(noeud, LOT, Value::from(id_lot.clone()));
+                w.poser(noeud, ID, Value::from(p.id.clone()));
+                w.poser(noeud, DOC, Value::from(p.json.clone()));
+                w.poser(noeud, TEXTE, Value::from(p.texte.clone()));
+                cibles.push(noeud);
+            }
+        }
+    }
+    #[cfg(any(test, feature = "mock-store"))]
+    w.point(super::Interruption::AvantLeRetraitDuMarqueur)?;
+    if let Some((lot, _)) = lot {
+        // THE commit point of every new document of this call.
+        w.etape()?;
+        if !w.db.delete_node(lot) {
+            bail!("obrain a refusé la suppression du lot {lot:?} : rien n'est validé");
+        }
+    }
+    w.rendre_durable()?;
+    let mut etat = w.index_mut()?;
+    let corpus = etat.recherche.corpus_mut(g);
+    let remplaces: HashSet<NodeId> = a_remplacer.into_iter().collect();
+    corpus.retirer_quarantaine(&remplaces);
+    for ((_, p), noeud) in a_ecrire.into_iter().zip(cibles.iter().copied()) {
+        corpus.inscrire(
+            p.id,
+            Entree {
+                noeud,
+                cles: p.cles,
+            },
+        );
+    }
+    Ok(cibles.len())
+}
+
 impl ObrainSearchStore {
     /// The graph store over the same base, to reuse its single write path.
     fn graphe(&self) -> ObrainGraphStore {
@@ -581,114 +708,69 @@ impl ObrainSearchStore {
         if docs.is_empty() {
             return Ok(());
         }
-        // The last document of an id wins, as in a Meilisearch batch.
-        let mut ordre: Vec<String> = Vec::new();
-        let mut derniers: HashMap<String, Prepare> = HashMap::new();
-        for d in docs {
-            let id = d.id().to_string();
-            if id.is_empty() {
-                bail!("document sans `id` : rien n'est indexé");
-            }
-            let p = Prepare {
-                id: id.clone(),
-                json: serde_json::to_string(d)?,
-                texte: d.texte(),
-                cles: d.cles(),
-            };
-            if derniers.insert(id.clone(), p).is_none() {
-                ordre.push(id);
-            }
-        }
-        let prepares: Vec<Prepare> = ordre
-            .into_iter()
-            .map(|id| derniers.remove(&id).expect("id vu"))
-            .collect();
-        let g = D::GENRE;
+        let prepares = preparer(docs)?;
         self.graphe()
             .ecrire(
                 move || prepares,
-                move |prepares, w: &mut Ecriture<'_>| {
-                    // Under the writer lock: what exists, what is quarantined.
-                    let (existants, a_remplacer): (Vec<Option<NodeId>>, Vec<NodeId>) = {
-                        let etat = w.index()?;
-                        let corpus = etat.recherche.corpus(g);
-                        let existants = prepares
-                            .iter()
-                            .map(|p| corpus.docs.get(&p.id).map(|e| e.noeud))
-                            .collect();
-                        let a_remplacer = prepares
-                            .iter()
-                            .flat_map(|p| corpus.quarantaine_de(&p.id).collect::<Vec<_>>())
-                            .collect();
-                        (existants, a_remplacer)
-                    };
-                    let vivants: Vec<NodeId> = existants.iter().flatten().copied().collect();
-                    w.verifier_vivants(&vivants, "indexation")?;
-                    // A quarantined node of the same id is replaced: deleted first.
-                    if !a_remplacer.is_empty() {
-                        w.supprimer_noeuds(&a_remplacer, "indexation (remplacement)")?;
-                    }
-                    let nouveaux = existants.iter().any(Option::is_none);
-                    let lot = if nouveaux {
-                        let lot = etiquettes::creer(w.db, LABEL_LOT);
-                        let id_lot = uuid::Uuid::new_v4().to_string();
-                        w.poser(lot, ID, Value::from(id_lot.clone()));
-                        Some((lot, id_lot))
-                    } else {
-                        None
-                    };
-                    let mut cibles: Vec<NodeId> = Vec::with_capacity(prepares.len());
-                    for (p, existant) in prepares.iter().zip(&existants) {
-                        w.etape()?;
-                        match existant {
-                            Some(noeud) => {
-                                // `doc` first, `texte` second: open recomputes `texte`
-                                // from `doc`, so a cut between the two is repaired.
-                                w.poser(*noeud, DOC, Value::from(p.json.clone()));
-                                w.etape()?;
-                                w.poser(*noeud, TEXTE, Value::from(p.texte.clone()));
-                                cibles.push(*noeud);
-                            }
-                            None => {
-                                let (_, id_lot) = lot.as_ref().expect("lot créé");
-                                let noeud = etiquettes::creer(w.db, g.label());
-                                w.poser(noeud, LOT, Value::from(id_lot.clone()));
-                                w.poser(noeud, ID, Value::from(p.id.clone()));
-                                w.poser(noeud, DOC, Value::from(p.json.clone()));
-                                w.poser(noeud, TEXTE, Value::from(p.texte.clone()));
-                                cibles.push(noeud);
-                            }
-                        }
-                    }
-                    #[cfg(any(test, feature = "mock-store"))]
-                    w.point(super::Interruption::AvantLeRetraitDuMarqueur)?;
-                    if let Some((lot, _)) = lot {
-                        // THE commit point of every new document of this call.
-                        w.etape()?;
-                        if !w.db.delete_node(lot) {
-                            bail!(
-                                "obrain a refusé la suppression du lot {lot:?} : rien n'est validé"
-                            );
-                        }
-                    }
-                    w.rendre_durable()?;
-                    let mut etat = w.index_mut()?;
-                    let corpus = etat.recherche.corpus_mut(g);
-                    let remplaces: HashSet<NodeId> = a_remplacer.into_iter().collect();
-                    corpus.retirer_quarantaine(&remplaces);
-                    for (p, noeud) in prepares.into_iter().zip(cibles) {
-                        corpus.inscrire(
-                            p.id,
-                            Entree {
-                                noeud,
-                                cles: p.cles,
-                            },
-                        );
-                    }
-                    Ok(())
-                },
+                move |prepares, w: &mut Ecriture<'_>| ecrire_documents(w, D::GENRE, prepares),
             )
-            .await
+            .await?;
+        Ok(())
+    }
+
+    /// Gives each note, decision and file of the base the document that is searched of it: a base copied
+    /// from Neo4j has none, Meilisearch held them. Answers how many it wrote; a document that already
+    /// says what it should is left. A file that names more than the graph keeps of it is read again by the
+    /// next sync, which completes its document.
+    pub async fn rebatir(&self) -> Result<Rebatis> {
+        let (notes, decisions, fichiers) = self.graphe().lire(|_, etat| {
+            let notes: Vec<Uuid> = etat.notes.toutes().map(|n| n.id).collect();
+            let decisions = etat.decisions.toutes_avec_noeud();
+            let decisions: Vec<Uuid> = decisions.map(|(d, _)| d.id).collect();
+            let fichiers: Vec<FileNode> = etat.code.tous().cloned().collect();
+            Ok((notes, decisions, fichiers))
+        })?;
+        let note = |db: &ObrainDB, etat: &Etat, id: &Uuid| Ok(document_de_la_note(db, etat, *id));
+        let decision = |_: &ObrainDB, etat: &Etat, id: &Uuid| etat.decisions.document(etat, *id);
+        let fichier =
+            |db: &ObrainDB, etat: &Etat, f: &FileNode| document_du_fichier(db, etat, &f.path);
+        let notes = self.rebatir_ceux_de(&notes, note).await?;
+        let decisions = self.rebatir_ceux_de(&decisions, decision).await?;
+        // Before their documents: a rebuild that stops in between leaves files that are read again anyway.
+        let en_partie = |f: &&FileNode| names_more_than_the_graph_keeps(&f.language);
+        let mut en_partie: Vec<_> = fichiers.iter().filter(en_partie).cloned().collect();
+        en_partie.iter_mut().for_each(|f| f.hash.clear());
+        self.graphe().batch_upsert_files(&en_partie).await?;
+        let fichiers = self.rebatir_ceux_de(&fichiers, fichier).await?;
+        Ok(Rebatis {
+            notes,
+            decisions,
+            fichiers,
+        })
+    }
+
+    /// The documents of these entities, [`PAR_SECTION`] at a time: each section reads the entities and
+    /// writes their documents under one hold of the writer lock, so none is older than its entity.
+    async fn rebatir_ceux_de<C: Clone + Send + 'static, D: Document>(
+        &self,
+        entites: &[C],
+        document: impl Fn(&ObrainDB, &Etat, &C) -> Result<Option<D>> + Copy + Send + 'static,
+    ) -> Result<usize> {
+        let mut ecrits = 0;
+        for section in entites.chunks(PAR_SECTION) {
+            let section = section.to_vec();
+            let ecrire = move |section: Vec<C>, w: &mut Ecriture<'_>| {
+                let documents = {
+                    let etat = w.index()?;
+                    let lus = section.iter().map(|c| document(w.db, &etat, c));
+                    lus.filter_map(Result::transpose)
+                        .collect::<Result<Vec<D>>>()?
+                };
+                ecrire_documents(w, D::GENRE, preparer(&documents)?)
+            };
+            ecrits += self.graphe().ecrire(move || section, ecrire).await?;
+        }
+        Ok(ecrits)
     }
 
     /// Delete the document of this id, and any quarantined node carrying it.

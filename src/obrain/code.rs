@@ -100,7 +100,7 @@ use uuid::Uuid;
 pub(super) use self::aretes::{Demande, APPELLE, IMPORTE, MODIFIE, RELATIONS_DU_CODE, TOUCHE};
 pub(super) use self::changements::CO_CHANGE;
 pub(super) use self::fonctionnalite::{autour_de, Etendue};
-pub(super) use self::lectures::{est_orphelin, fonctions_de, Lu};
+pub(super) use self::lectures::{document_du_fichier, est_orphelin, fonctions_de, Lu};
 pub(super) use self::mesures::forme;
 pub(super) use self::vecteurs::plus_proches;
 
@@ -329,6 +329,11 @@ impl IndexCode {
             .flat_map(|c| c.iter());
         let fichiers = chemins.filter_map(|c| Some((c.clone(), self.noeud_de(c)?)));
         fichiers.collect()
+    }
+
+    /// All the files, in path order.
+    pub(super) fn tous(&self) -> impl Iterator<Item = &FileNode> {
+        self.fichiers.values().map(|f| &f.valeur)
     }
 
     /// The files that name this project, in path order.

@@ -2,12 +2,16 @@
 #![cfg(feature = "obrain-backend")]
 
 use std::path::Path;
+use std::sync::Arc;
 
 use obrain_common::types::NodeId;
 use obrain_engine::ObrainDB;
+use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::obrain::{
     etiquettes, Creation, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
+use project_orchestrator::orchestrator::Orchestrator;
+use project_orchestrator::{AppState, Config};
 
 use super::code_graph::CodeBase;
 
@@ -23,6 +27,12 @@ pub async fn open(path: &Path) -> ObrainGraphStore {
 pub async fn reopened(store: ObrainGraphStore, path: &Path) -> ObrainGraphStore {
     store.close().await.unwrap();
     drop(store);
+    open(path).await
+}
+
+/// Closes the store, whatever the application still does with it, and opens its base again.
+pub async fn again(store: &ObrainGraphStore, path: &Path) -> ObrainGraphStore {
+    store.close().await.unwrap();
     open(path).await
 }
 
@@ -55,6 +65,23 @@ pub fn node_of(db: &ObrainDB, label: &str, key: &str, value: &str) -> NodeId {
     };
     let mut nodes = etiquettes::noeuds(db, label).into_iter();
     nodes.find(is).expect("the node is on disk")
+}
+
+/// The application on this store and this search.
+pub async fn application(
+    store: Arc<ObrainGraphStore>,
+    search: Arc<dyn SearchStore>,
+) -> Orchestrator {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = dir.path().join("config.yaml");
+    let settings = "storage:\n  backend: memory\nembeddings:\n  provider: disabled\n";
+    std::fs::write(&yaml, settings).unwrap();
+    let mut config = Config::from_yaml_and_env(Some(&yaml)).unwrap();
+    config.storage_backend = "memory".into();
+    config.embedding_provider = Some("disabled".into());
+    let mut state = AppState::new(config).await.unwrap();
+    (state.neo4j, state.meili) = (store, search);
+    Orchestrator::new(state).await.unwrap()
 }
 
 pub fn refused<T: std::fmt::Debug>(r: anyhow::Result<T>, word: &str) {

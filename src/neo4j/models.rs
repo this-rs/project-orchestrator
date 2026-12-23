@@ -1954,24 +1954,31 @@ pub struct FunctionSummaryNode {
     pub docstring: Option<String>,
 }
 
-impl FunctionSummaryNode {
-    /// What the summary of a file says of one of its functions.
-    pub fn of(function: &FunctionNode) -> Self {
+impl FunctionNode {
+    /// `async fn name(a: A, b) -> R`
+    pub fn signature(&self) -> String {
         let param = |p: &Parameter| match &p.type_name {
             Some(type_name) => format!("{}: {type_name}", p.name),
             None => p.name.clone(),
         };
-        let params: Vec<String> = function.params.iter().map(param).collect();
-        let returned = function.return_type.as_ref();
+        let params: Vec<String> = self.params.iter().map(param).collect();
+        let returned = self.return_type.as_ref();
+        format!(
+            "{}fn {}({}){}",
+            if self.is_async { "async " } else { "" },
+            self.name,
+            params.join(", "),
+            returned.map_or_else(String::new, |t| format!(" -> {t}")),
+        )
+    }
+}
+
+impl FunctionSummaryNode {
+    /// What the summary of a file says of one of its functions.
+    pub fn of(function: &FunctionNode) -> Self {
         Self {
             name: function.name.clone(),
-            signature: format!(
-                "{}fn {}({}){}",
-                if function.is_async { "async " } else { "" },
-                function.name,
-                params.join(", "),
-                returned.map_or_else(String::new, |t| format!(" -> {t}")),
-            ),
+            signature: function.signature(),
             line: function.line_start,
             is_async: function.is_async,
             is_public: function.visibility == Visibility::Public,
