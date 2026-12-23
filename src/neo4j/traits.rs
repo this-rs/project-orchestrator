@@ -1174,9 +1174,6 @@ pub trait PlanStore: Send + Sync {
     /// the answer says whether anything changed.
     async fn interrupt_task(&self, task_id: Uuid, reason: &str) -> Result<bool>;
 
-    /// Assign task to an agent
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()>;
-
     /// Add task dependency
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()>;
 
@@ -4768,37 +4765,6 @@ pub trait FederationStore: Send + Sync {
 
     /// Delete all tools for an MCP server
     async fn delete_mcp_tools_for_server(&self, server_id: &str) -> Result<()>;
-
-    /// Create SIMILAR_TO relation between two MCP tools
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> Result<()>;
-
-    /// Create CO_ACTIVATED_WITH relation (tools used in the same session)
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> Result<()>;
-
-    /// Create OFTEN_FOLLOWS relation (tool B called after tool A)
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> Result<()>;
-
-    /// Backfill CO_ACTIVATED_WITH relations from chat event history
-    async fn backfill_co_activated_with(&self) -> Result<usize>;
-
-    /// Backfill OFTEN_FOLLOWS relations from consecutive tool use events
-    async fn backfill_often_follows(&self) -> Result<usize>;
 }
 
 // ============================================================================
@@ -5179,7 +5145,8 @@ pub trait SharingStore: Send + Sync {
         event: &crate::episodes::distill_models::SharingEvent,
     ) -> Result<()>;
 
-    /// List sharing events for a project (newest first).
+    /// The sharing events that a project's history tells, newest first: its own, and those written
+    /// before an event said its project.
     async fn list_sharing_events(
         &self,
         project_id: Uuid,

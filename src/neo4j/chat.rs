@@ -3893,19 +3893,8 @@ impl Neo4jClient {
                 report.skipped_unresolved += 1;
                 continue;
             };
-            match self
-                .apply_anchor_op(session_id, AnchorOp::Add(backfill_new_anchor(project)))
-                .await
-            {
-                Ok(c) if c.created => report.created += 1,
-                Ok(_) => report.already_present += 1,
-                Err(e) => match e.downcast_ref::<AnchorError>() {
-                    Some(AnchorError::AlreadyAnchored { .. }) => report.already_present += 1,
-                    Some(AnchorError::SessionNotFound(_)) => report.skipped_unresolved += 1,
-                    Some(_) => report.skipped_by_rule += 1,
-                    None => return Err(e),
-                },
-            }
+            let anchor = AnchorOp::Add(backfill_new_anchor(project));
+            report.count(self.apply_anchor_op(session_id, anchor).await)?;
         }
         Ok(report)
     }

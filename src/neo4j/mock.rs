@@ -501,12 +501,6 @@ pub struct MockGraphStore {
     pub mcp_server_tools: RwLock<HashMap<String, Vec<Uuid>>>,
     /// project_id -> Vec<server_id (uuid)>
     pub mcp_project_servers: RwLock<HashMap<Uuid, Vec<Uuid>>>,
-    /// fqn -> fqn -> score (SIMILAR_TO)
-    pub mcp_similar_to: RwLock<HashMap<(String, String), f64>>,
-    /// fqn -> fqn -> count (CO_ACTIVATED_WITH)
-    pub mcp_co_activated: RwLock<HashMap<(String, String), i64>>,
-    /// fqn -> fqn -> (count, avg_delta_ms) (OFTEN_FOLLOWS)
-    pub mcp_often_follows: RwLock<HashMap<(String, String), (i64, f64)>>,
     /// ProtocolRun id -> reasoning tree id (REASONING_FOR links)
     pub run_reasoning_trees: RwLock<HashMap<Uuid, Uuid>>,
 
@@ -818,9 +812,6 @@ impl MockGraphStore {
             mcp_tools: RwLock::new(HashMap::new()),
             mcp_server_tools: RwLock::new(HashMap::new()),
             mcp_project_servers: RwLock::new(HashMap::new()),
-            mcp_similar_to: RwLock::new(HashMap::new()),
-            mcp_co_activated: RwLock::new(HashMap::new()),
-            mcp_often_follows: RwLock::new(HashMap::new()),
             run_reasoning_trees: RwLock::new(HashMap::new()),
             mock_has_context_cards: std::sync::atomic::AtomicBool::new(false),
             mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -5659,68 +5650,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mcp_create_similar_to() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_similar_to("server-a::read", "server-b::fetch", 0.92)
-            .await
-            .unwrap();
-
-        let map = store.mcp_similar_to.read().await;
-        let score = map
-            .get(&("server-a::read".to_string(), "server-b::fetch".to_string()))
-            .copied();
-        assert_eq!(score, Some(0.92));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_create_co_activated() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_co_activated("server-a::read", "server-a::write", 17)
-            .await
-            .unwrap();
-
-        let map = store.mcp_co_activated.read().await;
-        let count = map
-            .get(&("server-a::read".to_string(), "server-a::write".to_string()))
-            .copied();
-        assert_eq!(count, Some(17));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_create_often_follows() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_often_follows("server-x::init", "server-x::run", 42, 150.5)
-            .await
-            .unwrap();
-
-        let map = store.mcp_often_follows.read().await;
-        let entry = map
-            .get(&("server-x::init".to_string(), "server-x::run".to_string()))
-            .copied();
-        assert_eq!(entry, Some((42, 150.5)));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_similar_to_overwrites() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_similar_to("a::x", "b::y", 0.5)
-            .await
-            .unwrap();
-        store
-            .create_mcp_similar_to("a::x", "b::y", 0.99)
-            .await
-            .unwrap();
-
-        let map = store.mcp_similar_to.read().await;
-        let score = map.get(&("a::x".to_string(), "b::y".to_string())).copied();
-        assert_eq!(score, Some(0.99), "Later insert should overwrite earlier");
-    }
-
-    #[tokio::test]
     async fn test_set_watch_enabled() {
         let store = MockGraphStore::new();
         let pid = Uuid::new_v4();
@@ -10118,14 +10047,6 @@ impl PlanStore for MockGraphStore {
         t.interrupted_reason = Some(reason.to_owned());
         t.updated_at = Some(Utc::now());
         Ok(true)
-    }
-
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()> {
-        if let Some(t) = self.tasks.write().await.get_mut(&task_id) {
-            t.assigned_to = Some(agent_id.to_string());
-            t.updated_at = Some(Utc::now());
-        }
-        Ok(())
     }
 
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
@@ -19714,56 +19635,6 @@ impl FederationStore for MockGraphStore {
             tools.remove(&tid);
         }
         Ok(())
-    }
-
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> Result<()> {
-        self.mcp_similar_to
-            .write()
-            .await
-            .insert((tool_fqn.to_string(), similar_to_fqn.to_string()), score);
-        Ok(())
-    }
-
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> Result<()> {
-        self.mcp_co_activated
-            .write()
-            .await
-            .insert((tool_fqn_a.to_string(), tool_fqn_b.to_string()), count);
-        Ok(())
-    }
-
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> Result<()> {
-        self.mcp_often_follows.write().await.insert(
-            (tool_fqn_a.to_string(), tool_fqn_b.to_string()),
-            (count, avg_delta_ms),
-        );
-        Ok(())
-    }
-
-    async fn backfill_co_activated_with(&self) -> Result<usize> {
-        // Mock: no chat event records to scan, return 0
-        Ok(0)
-    }
-
-    async fn backfill_often_follows(&self) -> Result<usize> {
-        // Mock: no chat event records to scan, return 0
-        Ok(0)
     }
 }
 

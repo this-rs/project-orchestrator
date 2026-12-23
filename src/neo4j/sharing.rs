@@ -150,6 +150,7 @@ impl Neo4jClient {
             r#"
             CREATE (se:SharingEvent {
                 id: $id,
+                project_id: $project_id,
                 content_hash: $content_hash,
                 artifact_type: $artifact_type,
                 action: $action,
@@ -163,6 +164,7 @@ impl Neo4jClient {
             "#,
         )
         .param("id", event.id.clone())
+        .param("project_id", event.project_id.map(|p| p.to_string()))
         .param("content_hash", event.content_hash.clone())
         .param("artifact_type", event.artifact_type.clone())
         .param("action", event.action.clone())
@@ -189,22 +191,24 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// List sharing events for a project (newest first).
+    /// See [`SharingStore::list_sharing_events`].
     pub async fn list_sharing_events(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<SharingEvent>> {
         let q = query(
             r#"
             MATCH (se:SharingEvent)
+            WHERE se.project_id = $project_id OR se.project_id IS NULL
             RETURN se
             ORDER BY se.timestamp DESC, se.id DESC
             SKIP $offset
             LIMIT $limit
             "#,
         )
+        .param("project_id", project_id.to_string())
         .param("offset", offset)
         .param("limit", limit);
 
@@ -213,6 +217,7 @@ impl Neo4jClient {
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("se")?;
             let id: String = node.get("id").unwrap_or_default();
+            let project_id = node.get::<String>("project_id").ok();
             let content_hash: String = node.get("content_hash").unwrap_or_default();
             let artifact_type: String = node.get("artifact_type").unwrap_or_default();
             let action: String = node.get("action").unwrap_or_default();
@@ -225,6 +230,7 @@ impl Neo4jClient {
 
             events.push(SharingEvent {
                 id,
+                project_id: project_id.and_then(|p| p.parse().ok()),
                 content_hash,
                 artifact_type,
                 action,

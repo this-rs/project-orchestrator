@@ -290,8 +290,7 @@ impl Neo4jClient {
         Ok(result)
     }
 
-    /// The agent node of an id, when it exists — the read `assign_task` has always had
-    /// without a writer, now that [`Neo4jClient::ensure_agent`] writes it.
+    /// The agent node of an id, when it exists.
     pub async fn find_agent(&self, agent_id: Uuid) -> Result<Option<(String, Option<String>)>> {
         let mut rows = self
             .graph

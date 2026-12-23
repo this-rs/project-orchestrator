@@ -1088,10 +1088,6 @@ impl PlanStore for Neo4jClient {
         self.interrupt_task(task_id, reason).await
     }
 
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> anyhow::Result<()> {
-        self.assign_task(task_id, agent_id).await
-    }
-
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> anyhow::Result<()> {
         self.add_task_dependency(task_id, depends_on_id).await
     }
@@ -4651,45 +4647,6 @@ impl FederationStore for Neo4jClient {
 
     async fn delete_mcp_tools_for_server(&self, server_id: &str) -> anyhow::Result<()> {
         self.delete_mcp_tools_for_server(server_id).await
-    }
-
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> anyhow::Result<()> {
-        self.create_mcp_similar_to(tool_fqn, similar_to_fqn, score)
-            .await
-    }
-
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> anyhow::Result<()> {
-        self.create_mcp_co_activated(tool_fqn_a, tool_fqn_b, count)
-            .await
-    }
-
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> anyhow::Result<()> {
-        self.create_mcp_often_follows(tool_fqn_a, tool_fqn_b, count, avg_delta_ms)
-            .await
-    }
-
-    async fn backfill_co_activated_with(&self) -> anyhow::Result<usize> {
-        self.backfill_co_activated_with().await
-    }
-
-    async fn backfill_often_follows(&self) -> anyhow::Result<usize> {
-        self.backfill_often_follows().await
     }
 }
 
