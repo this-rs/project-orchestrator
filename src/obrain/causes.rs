@@ -229,6 +229,10 @@ impl ObrainGraphStore {
             let (mut labels, mut formes) = (BTreeSet::new(), BTreeSet::new());
             for label in etiquettes::comptes(db).into_keys() {
                 let noeuds = etiquettes::noeuds(db, &label);
+                if noeuds.is_empty() {
+                    // The last one went since they were counted.
+                    continue;
+                }
                 let pas = noeuds.len().div_ceil(ECHANTILLON);
                 for noeud in noeuds.into_iter().step_by(pas) {
                     let aretes = store.edges_from(noeud, Direction::Outgoing).into_iter();
