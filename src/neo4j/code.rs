@@ -1035,7 +1035,7 @@ impl Neo4jClient {
     /// - "serde::Serialize" -> ("Serialize", "serde")
     /// - "std::fmt::Display" -> ("Display", "std")
     /// - "tokio::io::AsyncRead" -> ("AsyncRead", "tokio")
-    fn parse_trait_path(trait_path: &str) -> (String, String) {
+    pub(crate) fn parse_trait_path(trait_path: &str) -> (String, String) {
         let parts: Vec<&str> = trait_path.split("::").collect();
 
         if parts.len() == 1 {
@@ -2760,8 +2760,8 @@ impl Neo4jClient {
             OPTIONAL MATCH (i)-[:IMPLEMENTS_TRAIT]->(t:Trait)
             RETURN i.id AS impl_id,
                    i.file_path AS file_path,
-                   i.start_line AS start_line,
-                   i.end_line AS end_line,
+                   i.line_start AS start_line,
+                   i.line_end AS end_line,
                    t.name AS trait_name,
                    t.is_external AS is_external
             "#,
@@ -2810,9 +2810,9 @@ impl Neo4jClient {
             WITH ancestor, length(path) AS depth
             WHERE depth <= $max_depth
             RETURN DISTINCT ancestor.name AS name,
-                   ancestor.path AS path,
+                   ancestor.file_path AS path,
                    depth
-            ORDER BY depth ASC, ancestor.path ASC
+            ORDER BY depth ASC, path ASC, name ASC
             "#,
             max_depth
         ))
@@ -2840,9 +2840,9 @@ impl Neo4jClient {
             WITH descendant, length(path) AS depth
             WHERE depth <= $max_depth
             RETURN DISTINCT descendant.name AS name,
-                   descendant.path AS path,
+                   descendant.file_path AS path,
                    depth
-            ORDER BY depth ASC, descendant.path ASC
+            ORDER BY depth ASC, path ASC, name ASC
             "#,
             max_depth
         ))
@@ -2877,9 +2877,9 @@ impl Neo4jClient {
             WHERE parent.name = $class_name
             WITH child, length(path) AS depth
             RETURN DISTINCT child.name AS name,
-                   child.path AS path,
+                   child.file_path AS path,
                    depth
-            ORDER BY depth ASC, name ASC, child.path ASC
+            ORDER BY depth ASC, name ASC, path ASC
             "#,
         )
         .param("class_name", class_name);
@@ -2910,9 +2910,8 @@ impl Neo4jClient {
             MATCH (type)-[:IMPLEMENTS]->(iface)
             WHERE iface.name = $interface_name
             RETURN DISTINCT type.name AS name,
-                   type.path AS path,
-                   labels(type) AS labels
-            ORDER BY name ASC, type.path ASC
+                   type.file_path AS path
+            ORDER BY name ASC, path ASC
             "#,
         )
         .param("interface_name", interface_name);
@@ -3115,37 +3114,23 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("func")?;
-            let name: String = node.get("name")?;
-            let is_async: bool = node.get("is_async").unwrap_or(false);
-            let visibility: String = node.get("visibility").unwrap_or_default();
-            let is_public = visibility == "public";
-            let line: i64 = node.get("line_start").unwrap_or(0);
-            let complexity: i64 = node.get("complexity").unwrap_or(1);
-            let docstring: Option<String> = node.get("docstring").ok();
-            let params: Vec<String> = node.get("params").unwrap_or_default();
-            let return_type: String = node.get("return_type").unwrap_or_default();
-            let async_prefix = if is_async { "async " } else { "" };
-            let signature = format!(
-                "{}fn {}({}){}",
-                async_prefix,
-                name,
-                params.join(", "),
-                if return_type.is_empty() {
-                    String::new()
-                } else {
-                    format!(" -> {}", return_type)
-                }
-            );
-
-            functions.push(FunctionSummaryNode {
-                name,
-                signature,
-                line: line as u32,
-                is_async,
-                is_public,
-                complexity: complexity as u32,
-                docstring,
-            });
+            let text = |key: &str| node.get::<String>(key).ok().filter(|t| !t.is_empty());
+            let params = text("params").and_then(|p| serde_json::from_str(&p).ok());
+            functions.push(FunctionSummaryNode::of(&FunctionNode {
+                name: node.get("name")?,
+                visibility: Visibility::from_stored(&text("visibility").unwrap_or_default()),
+                params: params.unwrap_or_default(),
+                return_type: text("return_type"),
+                generics: Vec::new(),
+                is_async: node.get("is_async").unwrap_or(false),
+                is_unsafe: node.get("is_unsafe").unwrap_or(false),
+                complexity: unsigned(node.get::<i64>("complexity").unwrap_or(1), u32::MAX),
+                file_path: path.to_string(),
+                line_start: unsigned(node.get::<i64>("line_start").unwrap_or(0), u32::MAX),
+                line_end: unsigned(node.get::<i64>("line_end").unwrap_or(0), u32::MAX),
+                docstring: text("docstring"),
+                owner: None,
+            }));
         }
 
         Ok(functions)
@@ -3167,17 +3152,14 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("s")?;
-            let name: String = node.get("name")?;
             let visibility: String = node.get("visibility").unwrap_or_default();
-            let is_public = visibility == "public";
-            let line: i64 = node.get("line_start").unwrap_or(0);
             let docstring: Option<String> = node.get("docstring").ok();
 
             structs.push(StructSummaryNode {
-                name,
-                line: line as u32,
-                is_public,
-                docstring,
+                name: node.get("name")?,
+                line: unsigned(node.get::<i64>("line_start").unwrap_or(0), u32::MAX),
+                is_public: Visibility::from_stored(&visibility) == Visibility::Public,
+                docstring: docstring.filter(|d| !d.is_empty()),
             });
         }
 
@@ -3188,7 +3170,7 @@ impl Neo4jClient {
     pub async fn get_file_import_paths_list(&self, path: &str) -> Result<Vec<String>> {
         let q = query(
             r#"
-            MATCH (f:File {path: $path})-[:CONTAINS]->(i:Import)
+            MATCH (f:File {path: $path})-[:HAS_IMPORT]->(i:Import)
             RETURN i.path AS path
             ORDER BY i.line, i.id ASC
             "#,

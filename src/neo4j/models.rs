@@ -897,6 +897,25 @@ pub enum Visibility {
     InPath(String),
 }
 
+impl Visibility {
+    /// The visibility that a node of the graph stores: its `Debug` form, whatever its case. Anything
+    /// else is private.
+    pub fn from_stored(stored: &str) -> Self {
+        let in_path = stored
+            .strip_prefix("InPath(\"")
+            .and_then(|path| path.strip_suffix("\")"));
+        if let Some(path) = in_path {
+            return Self::InPath(path.to_string());
+        }
+        match stored.to_ascii_lowercase().as_str() {
+            "public" => Self::Public,
+            "crate" => Self::Crate,
+            "super" => Self::Super,
+            _ => Self::Private,
+        }
+    }
+}
+
 // ============================================================================
 // Plan Nodes (for coordination)
 // ============================================================================
@@ -1933,6 +1952,33 @@ pub struct FunctionSummaryNode {
     pub is_public: bool,
     pub complexity: u32,
     pub docstring: Option<String>,
+}
+
+impl FunctionSummaryNode {
+    /// What the summary of a file says of one of its functions.
+    pub fn of(function: &FunctionNode) -> Self {
+        let param = |p: &Parameter| match &p.type_name {
+            Some(type_name) => format!("{}: {type_name}", p.name),
+            None => p.name.clone(),
+        };
+        let params: Vec<String> = function.params.iter().map(param).collect();
+        let returned = function.return_type.as_ref();
+        Self {
+            name: function.name.clone(),
+            signature: format!(
+                "{}fn {}({}){}",
+                if function.is_async { "async " } else { "" },
+                function.name,
+                params.join(", "),
+                returned.map_or_else(String::new, |t| format!(" -> {t}")),
+            ),
+            line: function.line_start,
+            is_async: function.is_async,
+            is_public: function.visibility == Visibility::Public,
+            complexity: function.complexity,
+            docstring: function.docstring.clone(),
+        }
+    }
 }
 
 /// Summary of a struct for code exploration

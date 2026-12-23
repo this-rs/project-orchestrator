@@ -717,9 +717,11 @@ impl Neo4jClient {
             r#"
             MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
             MATCH path = (f)-[:IMPORTS*2..5]->(f)
-            WITH nodes(path) AS cycle_nodes
-            WITH [n IN cycle_nodes | n.path] AS cycle
-            WITH cycle, cycle[0] AS canonical
+            WITH f, nodes(path) AS files
+            // Each cycle once: from the first of its paths, and through a file once.
+            WHERE ALL(i IN range(1, size(files) - 2) WHERE files[i].path > f.path
+                      AND NOT files[i] IN files[i + 1..-1])
+            WITH [n IN files | n.path] AS cycle
             RETURN DISTINCT cycle
             ORDER BY size(cycle), cycle
             LIMIT 10
@@ -728,22 +730,8 @@ impl Neo4jClient {
         .param("pid", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;
-        let mut cycles: Vec<Vec<String>> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        for row in &rows {
-            if let Ok(cycle) = row.get::<Vec<String>>("cycle") {
-                // Deduplicate: normalize by sorting the cycle to a canonical form
-                let mut canonical = cycle.clone();
-                canonical.sort();
-                let key = canonical.join("|");
-                if seen.insert(key) {
-                    cycles.push(cycle);
-                }
-            }
-        }
-
-        Ok(cycles)
+        let cycles = rows.iter().map(|row| row.get("cycle"));
+        Ok(cycles.collect::<Result<_, _>>()?)
     }
 
     /// Get GDS metrics for a specific node (file or function) in a project.
