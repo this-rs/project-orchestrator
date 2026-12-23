@@ -583,10 +583,10 @@ impl PlanStore for ObrainGraphStore {
                 w.poser(noeud, BROUILLON, Value::from(true));
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeMarqueur)?;
-                for (n, (cle, valeur)) in proprietes.into_iter().enumerate() {
+                for (_n, (cle, valeur)) in proprietes.into_iter().enumerate() {
                     w.poser(noeud, cle, valeur);
                     #[cfg(any(test, feature = "mock-store"))]
-                    w.point(Interruption::ApresLaPropriete(n + 1))?;
+                    w.point(Interruption::ApresLaPropriete(_n + 1))?;
                 }
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::AvantLeRetraitDuMarqueur)?;
