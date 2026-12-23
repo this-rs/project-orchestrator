@@ -516,6 +516,12 @@ impl StorageBackend {
             path = %store.chemin().display(),
             "storage backend: obrain (not a production mode)"
         );
+        match store.semer_les_profils().await {
+            Ok(0) => {}
+            Ok(written) => tracing::info!(written, "obrain: built-in analysis profiles written"),
+            // As on Neo4j: PO starts without them.
+            Err(e) => tracing::warn!("obrain: built-in analysis profiles not written: {e:#}"),
+        }
 
         let search: Arc<dyn SearchStore> = Arc::new(store.recherche());
         let trajectories = Arc::new(store.trajectoires());
@@ -803,6 +809,51 @@ mod tests {
         mark();
         start().await.unwrap();
         assert!(!trace.exists());
+    }
+
+    /// PO comes with analysis profiles: a base has them as soon as it is served, as this version has them, and
+    /// keeps its own.
+    #[cfg(feature = "obrain-backend")]
+    #[tokio::test]
+    async fn obrain_serves_the_profiles_that_po_comes_with() {
+        use crate::graph::models::{builtin_profiles, AnalysisProfile};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = migrating_config(OBRAIN_BACKEND, dir.path());
+        config.storage_migration.from = None;
+        config.storage_obrain_create = true;
+        let said = |profiles: &[AnalysisProfile]| {
+            let said = profiles
+                .iter()
+                .map(|p| serde_json::to_value(p).unwrap().to_string());
+            said.collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut expected = builtin_profiles();
+        for start in 0..2 {
+            let backend = StorageBackend::from_config(&config).await.unwrap();
+            let profiles = backend.graph.list_analysis_profiles(None).await.unwrap();
+            assert_eq!(profiles.len(), expected.len(), "start {start}");
+            assert_eq!(said(&profiles), said(&expected), "start {start}");
+            if start == 0 {
+                // One as an older version of PO had it, and one of someone.
+                let older = AnalysisProfile {
+                    description: Some("as it was".to_string()),
+                    ..expected[1].clone()
+                };
+                let mine = AnalysisProfile {
+                    id: "mine".to_string(),
+                    is_builtin: false,
+                    ..expected[0].clone()
+                };
+                for profile in [&older, &mine] {
+                    backend
+                        .graph
+                        .create_analysis_profile(profile)
+                        .await
+                        .unwrap();
+                }
+                expected.push(mine);
+            }
+        }
     }
 
     #[tokio::test]

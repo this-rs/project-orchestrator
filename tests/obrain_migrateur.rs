@@ -25,7 +25,7 @@ use project_orchestrator::neo4j::client::Neo4jClient;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, Note, NoteType};
-use project_orchestrator::obrain::{Creation, ObrainGraphStore, RapportOuverture};
+use project_orchestrator::obrain::{etiquettes, Creation, ObrainGraphStore, RapportOuverture};
 use project_orchestrator::storage::migrate::{
     run_return, run_startup_migration, MigrationRequest, Migrator, PerTypeCounts, ReadOnlyGate,
     ReadOnlyScope, StartupOutcome, DONE_MARKER, RETURNED_MARKER,
@@ -192,7 +192,8 @@ fn config(dir: &Path, base: &Path) -> Config {
     Config::from_yaml_and_env(Some(&file)).unwrap()
 }
 
-/// Counts the calls the startup makes to the real migrator.
+/// Counts the calls the startup makes to the real migrator, which repairs nothing here: the source is copied
+/// as the test wrote it.
 struct Counting {
     inner: Neo4jToObrain,
     calls: AtomicUsize,
@@ -421,13 +422,49 @@ async fn an_empty_source_migrates_to_an_empty_target() {
     let base = dir.path().join("base");
     let gate = ReadOnlyGate::new();
     let scope = gate.enter();
-    let outcome = run_startup_migration(&request(&base), &migrator(), &scope)
+    let as_it_is = Counting {
+        inner: migrator(),
+        calls: AtomicUsize::new(0),
+    };
+    let outcome = run_startup_migration(&request(&base), &as_it_is, &scope)
         .await
         .unwrap();
     assert!(
         matches!(outcome, StartupOutcome::ServeTarget { .. }),
         "{outcome:?}"
     );
+}
+
+/// What PO repairs in Neo4j each time it starts is repaired in the copy: an archived skill that holds nothing
+/// is gone, a function has its stable key. On obrain, nothing makes these repairs.
+#[tokio::test]
+#[ignore = "needs a throwaway Neo4j: PO_MIGRATION_TEST_NEO4J"]
+async fn what_po_repairs_when_it_starts_is_repaired_in_the_copy() {
+    seed().await;
+    run(
+        &graph().await,
+        "CREATE (:Skill {id: 'gone', name: 'gone', status: 'archived'}) \
+         CREATE (:Function {id: '/x/f.rs::f::3', name: 'f', file_path: '/x/f.rs', params: [], \
+                            line_start: 3, line_end: 4})",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let gate = ReadOnlyGate::new();
+    let scope = gate.enter();
+    let outcome = run_startup_migration(&request(&base), &migrator(), &scope).await;
+    assert!(
+        matches!(outcome, Ok(StartupOutcome::ServeTarget { .. })),
+        "{outcome:?}"
+    );
+    let db = obrain_engine::ObrainDB::open_read_only(&base).unwrap();
+    assert!(etiquettes::noeuds(&db, "Skill").is_empty());
+    let functions = etiquettes::noeuds(&db, "Function");
+    assert_eq!(functions.len(), 1);
+    let function = db.get_node(functions[0]).unwrap();
+    let key = function.get_property("stable_key").and_then(|k| k.as_str());
+    assert!(key.is_some_and(|k| k.contains("f")), "{key:?}");
+    assert!(!etiquettes::noeuds(&db, "DataMigration").is_empty());
 }
 
 /// The fingerprint layer alone: the copy is faithful, then the written base is

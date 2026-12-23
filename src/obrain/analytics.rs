@@ -73,11 +73,10 @@
 //!   (id, instant, project, session); only the page is decoded from its JSON.
 //! - **`get_frustration` / `increment_frustration` / `decrement_frustration` of an
 //!   unknown task answer `0.0`**, as Neo4j's `MATCH` with no row.
-//! - `run_data_migrations` returns an empty list: the one-time migrations are
-//!   written in Cypher for a Neo4j base (`neo4j::data_migrations`) and none is
-//!   ported. Their effect on migrated data is NOT guaranteed by this backend: the
-//!   migrator (outside this repository) must have run them on the source before the
-//!   copy; the list is in `CONSOLIDATION.md`.
+//! - `run_data_migrations` returns an empty list: these repair, in Cypher, what older
+//!   versions of PO left in a Neo4j base (`neo4j::data_migrations`). The migrator runs
+//!   them on its source before it copies it (`Migrator::repair_source`), and a base that
+//!   PO made here never had what they repair.
 
 use std::collections::{HashMap, HashSet};
 
@@ -823,6 +822,20 @@ impl ObrainGraphStore {
         .await
     }
 
+    /// Writes the analysis profiles that PO comes with, those that the base lacks or has otherwise, as the
+    /// Neo4j adapter does each time it connects. Answers how many it wrote.
+    pub async fn semer_les_profils(&self) -> Result<usize> {
+        let mut semes = 0;
+        for profil in crate::graph::models::builtin_profiles() {
+            let ici = self.get_analysis_profile(&profil.id).await?;
+            if ici.map(serde_json::to_value).transpose()? != Some(serde_json::to_value(&profil)?) {
+                self.profil_creer(&profil).await?;
+                semes += 1;
+            }
+        }
+        Ok(semes)
+    }
+
     async fn profil_supprimer(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.ecrire(
@@ -1450,12 +1463,9 @@ impl AnalyticsStore for ObrainGraphStore {
         self.frustration_ecrire(task_id, delta, false).await
     }
 
-    /// The one-time data migrations are Cypher for a Neo4j base
-    /// (`neo4j::data_migrations`); none is ported to obrain, so none runs here. This
-    /// is NOT a proof that migrated data is repaired: the migrator (outside this
-    /// repository) must run them on the Neo4j source before the copy — the list is in
-    /// `CONSOLIDATION.md`. Written by hand (it cannot carry a refusal: it returns no
-    /// `Result`) so that the contract's default is not inherited by omission.
+    /// None: they are Cypher for a Neo4j base, and the migrator runs them there before it
+    /// copies it (module doc). Written by hand, so that the contract's default is not
+    /// inherited by omission.
     async fn run_data_migrations(&self) -> Vec<crate::neo4j::data_migrations::MigrationOutcome> {
         Vec::new()
     }

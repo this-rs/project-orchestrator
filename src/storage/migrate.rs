@@ -302,9 +302,16 @@ pub fn decide(
 /// The data-copy seam. The real migrator (reading Neo4j, writing obrain) is
 /// `storage::migrator::Neo4jToObrain` (feature `obrain-backend`); PO drives it
 /// through this trait and owns the gate and the decision. An implementation READS the source and WRITES only to
-/// `dest`: the source is never modified.
+/// `dest`: the source is never modified, but for the repairs that PO makes there each time it starts
+/// ([`Migrator::repair_source`]).
 #[async_trait::async_trait]
 pub trait Migrator: Send + Sync {
+    /// Repairs in the source what PO repairs there when it starts on it. They are written for the source
+    /// alone: once copied, nothing would ever make them. An error leaves PO on the source, where the next
+    /// start tries again. The default has none.
+    async fn repair_source(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Per-type counts of the source.
     async fn source_counts(&self) -> anyhow::Result<PerTypeCounts>;
     /// Copy the source into `dest` (an existing, empty directory owned by the
@@ -712,8 +719,8 @@ fn clean_failed_copy(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the source, copy into `dest` (created empty if absent), read the
-/// target back, verify per type, then complete the copy ([`Migrator::complete`]).
+/// Repair the source ([`Migrator::repair_source`]), read it, copy into `dest` (created empty if absent),
+/// read the target back, verify per type, then complete the copy ([`Migrator::complete`]).
 /// ALWAYS copies and verifies, an empty source included: an empty source only
 /// allows a target that reads back empty too.
 /// `Ok` = parity (the source counts); `Err` = the named reason it did not.
@@ -722,6 +729,18 @@ async fn copy_and_verify(
     dest: &Path,
     migrator: &dyn Migrator,
 ) -> Result<PerTypeCounts, String> {
+    // A disposable copy may come from a base that another PO serves, of an older version: it reads, only.
+    if req.disposable {
+        tracing::warn!(
+            "storage migration: a disposable copy leaves the source as it is; it lacks the repairs that \
+             PO would make there when it starts"
+        );
+    } else {
+        migrator
+            .repair_source()
+            .await
+            .map_err(|e| format!("the source could not be repaired before its copy: {e:#}"))?;
+    }
     let src = migrator
         .source_counts()
         .await
@@ -1099,6 +1118,8 @@ mod tests {
         src: PerTypeCounts,
         lose: bool,
         extra: bool,
+        fail_repair: bool,
+        repaired: std::sync::atomic::AtomicUsize,
         fail_copy: bool,
         fail_complete: bool,
         fail_give_back: bool,
@@ -1119,6 +1140,8 @@ mod tests {
                 src,
                 lose: false,
                 extra: false,
+                fail_repair: false,
+                repaired: Default::default(),
                 fail_copy: false,
                 fail_complete: false,
                 fail_give_back: false,
@@ -1136,6 +1159,14 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Migrator for Fake {
+        async fn repair_source(&self) -> anyhow::Result<()> {
+            assert!(self.gate.is_read_only(), "the repair is before any request");
+            let repaired = &self.repaired;
+            let before = repaired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(self.copies() <= before, "what is copied is repaired");
+            anyhow::ensure!(!self.fail_repair, "2026-11-some-repair: no space left");
+            Ok(())
+        }
         async fn source_counts(&self) -> anyhow::Result<PerTypeCounts> {
             assert!(
                 self.gate.is_read_only(),
@@ -1710,6 +1741,55 @@ mod tests {
         run_startup_migration(&request(dest), &Fake::new(gate, data()), &ro)
             .await
             .unwrap();
+    }
+
+    /// The source is repaired before it is copied, once. A repair that fails leaves PO on the source, with
+    /// nothing copied; a disposable copy, whose source may be served elsewhere, repairs nothing.
+    #[tokio::test]
+    async fn the_source_is_repaired_before_its_copy_and_only_then() {
+        use std::sync::atomic::Ordering;
+        let gate = ReadOnlyGate::new();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("base");
+
+        let mut fake = Fake::new(&gate, data());
+        fake.fail_repair = true;
+        let ro = gate.enter();
+        let stayed = run_startup_migration(&request(&dest), &fake, &ro).await;
+        let StartupOutcome::StayOnSource { reason } = stayed.unwrap() else {
+            panic!("a source that is not repaired is not left");
+        };
+        assert!(
+            reason.contains("2026-11-some-repair: no space left"),
+            "{reason}"
+        );
+        assert_eq!(fake.copies(), 0);
+        assert!(!holds_anything(&dest).unwrap());
+
+        fake.fail_repair = false;
+        for already in [false, true] {
+            let served = run_startup_migration(&request(&dest), &fake, &ro).await;
+            assert!(matches!(served.unwrap(),
+                StartupOutcome::ServeTarget { already_migrated, .. } if already_migrated == already));
+            assert_eq!(
+                fake.repaired.load(Ordering::SeqCst),
+                2,
+                "with the one that failed"
+            );
+        }
+
+        let fake = Fake::new(&gate, data());
+        let disposable = MigrationRequest {
+            disposable: true,
+            ..request(&dest)
+        };
+        run_startup_migration(&disposable, &fake, &ro)
+            .await
+            .unwrap();
+        assert_eq!(
+            (fake.copies(), fake.repaired.load(Ordering::SeqCst)),
+            (1, 0)
+        );
     }
 
     /// Restores the permissions of a directory when dropped (so the temp dir

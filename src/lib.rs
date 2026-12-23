@@ -3228,6 +3228,17 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         boot::tracker().done("reactor");
     }
 
+    // The first time that a symbol is looked for by its name, Obrain reads all the names of the code. PO asks
+    // first, so that nobody waits for it.
+    {
+        let orch = server_state.orchestrator.clone();
+        tokio::spawn(async move {
+            if let Err(e) = orch.neo4j().get_function_caller_count("", None).await {
+                tracing::warn!("The names of the code were not read at startup: {e:#}");
+            }
+        });
+    }
+
     // Seed builtin lifecycle hooks
     {
         let orch = server_state.orchestrator.clone();
