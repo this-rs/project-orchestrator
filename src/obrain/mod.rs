@@ -1,15 +1,13 @@
 //! The obrain storage backend (`storage.backend = "obrain"`, feature
 //! `obrain-backend`).
 //!
-//! The `GraphStore` traits stay the domain layer; this module implements them
-//! on an embedded obrain base, **one domain at a time**. What is ported is
-//! written by hand here (one file per domain); everything else is refused by
-//! name — see [`NonPorte`] and `build/refus_obrain.rs`, which generates those
-//! refusals from the contracts so that none is written, or forgotten, by hand,
-//! and which FAILS THE BUILD if a hand-written `impl` leaves out a method of
-//! its trait (an omitted method would silently inherit the contract's default).
+//! The `GraphStore` traits stay the domain layer; this module implements them on an embedded obrain
+//! base, one file per domain, whole. A method that comes down from `main` before it is ported is refused
+//! by name: see [`NonPorte`] and `build/refus_obrain.rs`, which generates the refusals of a trait that no
+//! file implements, and which FAILS THE BUILD if a hand-written `impl` leaves out a method of its trait
+//! (it would silently inherit the contract's default).
 //!
-//! Ported so far; each file says what it still refuses, and why:
+//! Each file says what it refuses in a given case (a node that could not be read at open), and why:
 //! - [`ProjectStore`](crate::neo4j::traits::ProjectStore) (`project.rs`) and
 //!   [`WorkspaceStore`](crate::neo4j::traits::WorkspaceStore) (`workspace.rs`);
 //! - [`PlanStore`](crate::neo4j::traits::PlanStore) (`plan.rs`; constraints and links to
@@ -31,7 +29,7 @@
 //! - [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs` and
 //!   `featuregraph/`);
 //! - [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
-//!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`), and in part
+//!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`),
 //!   [`ChatStore`](crate::neo4j::traits::ChatStore) (`chat.rs`; what links a session to the
 //!   tasks, the plans and the runs in `conversations.rs`),
 //!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`) and
@@ -199,36 +197,6 @@ pub fn methodes_portees() -> &'static [&'static str] {
     PORTEES
 }
 
-/// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
-/// (`note.rs`). A few more refuse only for an entity whose domain is not ported (`entites.rs`).
-pub fn refusees_note() -> &'static [&'static str] {
-    note::REFUSEES
-}
-
-/// The methods of `CommitStore` refused on every call, as
-/// `CommitStore::<method>` (`commit.rs`): none is left.
-pub fn refusees_commit() -> &'static [&'static str] {
-    commit::REFUSEES
-}
-
-/// The methods of `ReleaseStore` refused on every call, as
-/// `ReleaseStore::<method>` (`release.rs`): none is left.
-pub fn refusees_release() -> &'static [&'static str] {
-    release::REFUSEES
-}
-
-/// The methods of `ChatStore` refused on every call, as `ChatStore::<method>`
-/// (`chat.rs`).
-pub fn refusees_chat() -> &'static [&'static str] {
-    chat::REFUSEES
-}
-
-/// The methods of `DecisionStore` refused on every call, as
-/// `DecisionStore::<method>` (`decision.rs`): none is left.
-pub fn refusees_decision() -> &'static [&'static str] {
-    decision::REFUSEES
-}
-
 /// A stored date, decoded from the three shapes the corpus actually holds:
 /// an ISO 8601 string (what Neo4j worked with, and what this portage writes),
 /// a `Timestamp` (obrain's own `datetime()`), and a `ZonedDatetime` (what the
@@ -321,113 +289,17 @@ pub(crate) fn date_valeur(v: &Value, cle: &str) -> Result<Option<DateTime<Utc>>>
         .ok_or_else(|| anyhow!("`{cle}` : date hors bornes ({micros} µs depuis l'époque)"))
 }
 
-/// The methods of `SkillStore` refused on every call, as `SkillStore::<method>`
-/// (`skill.rs`). Some more refuse only in context (a Decision member).
-pub fn refusees_skill() -> &'static [&'static str] {
-    skill::REFUSEES
-}
-
-/// The methods of `SharingStore` refused on every call, as
-/// `SharingStore::<method>` (`sharing.rs`).
-pub fn refusees_sharing() -> &'static [&'static str] {
-    sharing::REFUSEES
-}
-
-/// The methods of `PlanStore` refused on every call, as `PlanStore::<method>`
-/// (`plan.rs`): tasks, steps, the day plan, dependencies, the graphs and
-/// waves, and the enrichment.
-/// (`plan.rs`; the causes of the task-side ones are in `task::REFUS`).
-pub fn refusees_plan() -> &'static [&'static str] {
-    // COMPOSED, never duplicated. `task::REFUS` is where the four task-and-step
-    // refusals are declared with their cause, `plan::REFUSEES` holds the
-    // plan-level ones. This account was emptied once while four methods still
-    // refused (`assign_task`, `analyze_task_impact`, the two enrichments): a
-    // hand-kept second list cannot be right, so it is derived now.
-    static COMPLET: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    COMPLET.get_or_init(|| {
-        let mut liste: Vec<&'static str> = plan::REFUSEES.to_vec();
-        liste.extend(task::REFUS.iter().map(|(m, _)| *m));
-        liste
-    })
-}
-
-/// The methods of `ProtocolRunStore` refused on every call: none (`protocolrun.rs`).
-pub fn refusees_protocolrun() -> &'static [&'static str] {
-    protocolrun::REFUSEES
-}
-
-/// The methods of `PlanRunStore` refused on every call, as
-/// `PlanRunStore::<method>` (`planrun.rs`): none is left.
-pub fn refusees_planrun() -> &'static [&'static str] {
-    planrun::REFUSEES
-}
-
-/// The methods of `PersonaStore` refused on every call: none (`persona.rs`).
-pub fn refusees_persona() -> &'static [&'static str] {
-    persona::REFUSEES
-}
-
-/// The methods of `FeatureGraphStore` refused on every call: none (`featuregraph.rs`).
-pub fn refusees_featuregraph() -> &'static [&'static str] {
-    featuregraph::REFUSEES
-}
-
-/// The methods of `CodeStore` refused on every call, as `CodeStore::<method>`
-/// (`code.rs`): none is left.
-pub fn refusees_code() -> &'static [&'static str] {
-    code::REFUSEES
-}
-
-/// The methods of `AnalyticsStore` refused on every call, as
-/// `AnalyticsStore::<method>` (`analytics.rs`).
-pub fn refusees_analytics() -> &'static [&'static str] {
-    analytics::REFUSEES
-}
-
-/// The hand-written methods that REFUSE: the five `FederationStore` methods whose relation
-/// writes and backfills are not ported (`federation.rs`). They are in [`methodes_portees`]
-/// because they are written, not because they work.
-pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[
-    "FederationStore::create_mcp_similar_to",
-    "FederationStore::create_mcp_co_activated",
-    "FederationStore::create_mcp_often_follows",
-    "FederationStore::backfill_co_activated_with",
-    "FederationStore::backfill_often_follows",
-];
-
-/// Every method written by hand that refuses on every call: the list of each domain, and
-/// [`REFUS_ECRITS_A_LA_MAIN`].
-pub fn refusees_ecrites() -> impl Iterator<Item = &'static str> {
-    [
-        REFUS_ECRITS_A_LA_MAIN,
-        refusees_note(),
-        refusees_commit(),
-        refusees_release(),
-        refusees_chat(),
-        refusees_decision(),
-        refusees_skill(),
-        refusees_sharing(),
-        refusees_plan(),
-        refusees_protocolrun(),
-        refusees_planrun(),
-        refusees_persona(),
-        refusees_featuregraph(),
-        refusees_code(),
-        refusees_analytics(),
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-}
+/// The methods written by hand that refuse on every call, as `<Trait>::<method>`: none. One that comes
+/// down from `main` before it is ported is written as a named refusal, and named here.
+pub const REFUS_ECRITS_A_LA_MAIN: &[&str] = &[];
 
 /// The methods that really serve something: the ported methods of the domains,
 /// without the hand-written refusals and without `GraphStore`'s own manifest.
 pub fn methodes_qui_servent() -> Vec<&'static str> {
-    let refusees: std::collections::HashSet<&str> = refusees_ecrites().collect();
     PORTEES
         .iter()
         .copied()
-        .filter(|m| !refusees.contains(m) && !m.starts_with("GraphStore::"))
+        .filter(|m| !REFUS_ECRITS_A_LA_MAIN.contains(m) && !m.starts_with("GraphStore::"))
         .collect()
 }
 

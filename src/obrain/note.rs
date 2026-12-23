@@ -83,12 +83,6 @@ const BROUILLON: &str = "_brouillon";
 const APPARTIENT: &str = "HAS_NOTE";
 const SUCCEDE: &str = "SUPERSEDES";
 
-/// The methods of `NoteStore` refused on every call, by name. Listed here so the
-/// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
-/// refusal from a port. Those that write or read a link are ported, and refuse for an entity whose
-/// domain is not (`entites.rs`); they are not listed.
-pub const REFUSEES: &[&str] = &[];
-
 /// Delete one edge of a note write. The engine refusing it means the index named an edge
 /// the base does not delete: base and index disagree, so the store is indeterminate until a
 /// restart rebuilds the index (same contract as `apres_ecriture`), and the call fails.

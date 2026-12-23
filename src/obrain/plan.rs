@@ -13,9 +13,6 @@
 //! Tasks, dependencies, graphs, waves and the day plan are served by `task.rs`,
 //! steps by `step.rs`: the methods here delegate to them.
 //!
-//! REFUSED by name (`NonPorte`), not answered empty: the four task methods of
-//! `task::REFUS`, with their cause.
-//!
 //! # Layout
 //!
 //! A plan is one node labelled `Plan`, with the properties Neo4j writes:
@@ -105,13 +102,6 @@ use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, Upd
 const LABEL: &str = "Plan";
 /// The draft marker: present from the first record of a creation to the last.
 const BROUILLON: &str = "_brouillon";
-
-/// The PLAN-level methods of `PlanStore` refused on every call, as
-/// `PlanStore::<method>`. The task-and-step refusals are not repeated here:
-/// they are declared with their cause in `task::REFUS`, and `refusees_plan()`
-/// composes the two (a hand-kept duplicate is what emptied this account while
-/// four methods still refused).
-pub const REFUSEES: &[&str] = &[];
 
 /// The Neo4j spelling of a status: the Rust variant name.
 fn nom_statut(s: &PlanStatus) -> &'static str {
@@ -827,10 +817,6 @@ impl PlanStore for ObrainGraphStore {
 
     async fn interrupt_task(&self, task_id: Uuid, reason: &str) -> Result<bool> {
         self.tache_interrompre(task_id, reason).await
-    }
-
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()> {
-        task::refus("PlanStore::assign_task")
     }
 
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {

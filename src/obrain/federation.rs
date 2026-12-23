@@ -42,14 +42,6 @@
 //!   are resolved at open in the engine's slot order (`nodes_by_label` is sorted
 //!   by node id): the first created is kept, the others are quarantined and named.
 //!
-//! Refused by name ([`NonPorte`]):
-//!
-//! - `create_mcp_similar_to`, `create_mcp_co_activated`, `create_mcp_often_follows`:
-//!   a MERGE of a typed edge between two tools found by FQN. The edge write needs
-//!   an existing-edge lookup the index does not hold, so it is not written at all;
-//! - `backfill_co_activated_with`, `backfill_often_follows`: they read the
-//!   `ChatEventRecord` nodes of the chat domain, which this backend has not ported.
-//!
 //! Atomicity is built by ordering, as in `project.rs`: a creation sets the draft
 //! marker `_brouillon` FIRST and removes it LAST, and opening deletes a draft.
 //! A deletion removes the tools BEFORE the server: a cut between the two leaves a
@@ -71,7 +63,7 @@ use uuid::Uuid;
 
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{Ecriture, NonPorte, ObrainGraphStore};
+use super::{Ecriture, ObrainGraphStore};
 use crate::neo4j::models::{McpServerNode, McpToolNode};
 use crate::neo4j::traits::FederationStore;
 
@@ -677,42 +669,6 @@ impl FederationStore for ObrainGraphStore {
     // ------------------------------------------------------------------
     // Refused by name: see the module doc.
     // ------------------------------------------------------------------
-
-    async fn create_mcp_similar_to(
-        &self,
-        _tool_fqn: &str,
-        _similar_to_fqn: &str,
-        _score: f64,
-    ) -> Result<()> {
-        Err(NonPorte("FederationStore::create_mcp_similar_to").into())
-    }
-
-    async fn create_mcp_co_activated(
-        &self,
-        _tool_fqn_a: &str,
-        _tool_fqn_b: &str,
-        _count: i64,
-    ) -> Result<()> {
-        Err(NonPorte("FederationStore::create_mcp_co_activated").into())
-    }
-
-    async fn create_mcp_often_follows(
-        &self,
-        _tool_fqn_a: &str,
-        _tool_fqn_b: &str,
-        _count: i64,
-        _avg_delta_ms: f64,
-    ) -> Result<()> {
-        Err(NonPorte("FederationStore::create_mcp_often_follows").into())
-    }
-
-    async fn backfill_co_activated_with(&self) -> Result<usize> {
-        Err(NonPorte("FederationStore::backfill_co_activated_with").into())
-    }
-
-    async fn backfill_often_follows(&self) -> Result<usize> {
-        Err(NonPorte("FederationStore::backfill_often_follows").into())
-    }
 }
 
 #[cfg(test)]
@@ -784,31 +740,5 @@ mod tests {
         assert_eq!(tools[0].description, t.description);
         assert_eq!(tools[0].embedding, None);
         store.close().await.unwrap();
-    }
-
-    /// The five relation writes and backfills are refused by name, never answered
-    /// as written.
-    #[tokio::test]
-    async fn relations_and_backfills_refuse_by_name() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        fn nom<T>(r: Result<T>) -> Option<NonPorte> {
-            r.err().and_then(|e| e.downcast_ref::<NonPorte>().copied())
-        }
-        let vus = [
-            nom(store.create_mcp_similar_to("a::x", "a::y", 0.5).await),
-            nom(store.create_mcp_co_activated("a::x", "a::y", 3).await),
-            nom(store.create_mcp_often_follows("a::x", "a::y", 3, 1.0).await),
-            nom(store.backfill_co_activated_with().await),
-            nom(store.backfill_often_follows().await),
-        ];
-        let attendus = [
-            "FederationStore::create_mcp_similar_to",
-            "FederationStore::create_mcp_co_activated",
-            "FederationStore::create_mcp_often_follows",
-            "FederationStore::backfill_co_activated_with",
-            "FederationStore::backfill_often_follows",
-        ]
-        .map(|m| Some(NonPorte(m)));
-        assert_eq!(vus, attendus);
     }
 }

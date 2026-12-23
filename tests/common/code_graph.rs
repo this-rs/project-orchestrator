@@ -95,7 +95,7 @@ fn at(seconds: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
 }
 
-fn a_project(name: &str, root: &str) -> ProjectNode {
+pub fn a_project(name: &str, root: &str) -> ProjectNode {
     ProjectNode {
         id: Uuid::new_v4(),
         name: name.to_string(),

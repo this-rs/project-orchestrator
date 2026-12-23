@@ -133,9 +133,6 @@ const RETENTION_SIGNAL_HEURES: i64 = 24;
 /// How many expired signals one reservation purges (Neo4j: `LIMIT 1000`).
 const PURGE_SIGNAUX: usize = 1000;
 
-/// The methods of `PlanRunStore` refused on every call: none.
-pub const REFUSEES: &[&str] = &[];
-
 // ============================================================================
 // Plan runs
 // ============================================================================

@@ -74,9 +74,6 @@ const SUIT: &str = "FOLLOWS";
 const ETEND: &str = "EXTENDS";
 const PORTEE: &str = "SCOPED_TO";
 
-/// The methods of `PersonaStore` refused on every call: none.
-pub const REFUSEES: &[&str] = &[];
-
 /// The properties a creation writes, in the order it writes them: those of
 /// Neo4j's `CREATE` (an absent option is not written).
 fn proprietes_de_creation(p: &PersonaNode) -> Result<Vec<(&'static str, Value)>> {

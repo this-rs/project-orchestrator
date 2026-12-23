@@ -15,9 +15,6 @@
 //!
 //! The files that a task `MODIFIES` are read from the code graph (`code/changements.rs`).
 //!
-//! REFUSED by name ([`REFUS`], with its cause): `assign_task` (the `Agent`
-//! node and its `WORKING_ON` edge).
-//!
 //! # Layout (the Neo4j one)
 //!
 //! - `(:Plan)-[:HAS_TASK]->(:Task)`, `(:Task)-[:HAS_STEP]->(:Step)`,
@@ -150,25 +147,6 @@ const EXECUTE: (&str, &str) = ("EXECUTES", "AgentExecution");
 pub(super) const BROUILLON: &str = "_brouillon";
 /// The marker of a deletion: set first, the node goes last.
 pub(super) const SUPPRESSION: &str = "_suppression";
-
-/// The task-and-step methods of `PlanStore` refused on every call, with their
-/// cause. Listed in `plan::REFUSEES` too (the accounting).
-pub const REFUS: &[(&str, &str)] = &[(
-    "PlanStore::assign_task",
-    "l'assignation écrit l'arête WORKING_ON depuis le nœud Agent (`MATCH (a:Agent)`) : \
-         domaine Agent non porté ; répondre Ok sans rien écrire serait le no-op silencieux de \
-         Neo4j quand l'agent manque, pas une assignation",
-)];
-
-/// The refusal of `methode`, with its cause from [`REFUS`].
-pub(super) fn refus<T>(methode: &'static str) -> Result<T> {
-    let cause = REFUS
-        .iter()
-        .find(|(m, _)| *m == methode)
-        .map(|(_, c)| *c)
-        .unwrap_or("non porté");
-    Err(anyhow::Error::new(NonPorte(methode)).context(cause))
-}
 
 // ============================================================================
 // Names and values

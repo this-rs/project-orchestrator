@@ -137,9 +137,6 @@ pub(super) const ECLAIRE: &str = "INFORMED_BY";
 const SUCCEDE: &str = "SUPERSEDES";
 const BLOC_EMBEDDING: &str = "_po_decision_embedding_v1";
 
-/// The methods of `DecisionStore` refused on every call, by name: none is left.
-pub const REFUSEES: &[&str] = &[];
-
 /// The properties a creation writes, as Neo4j names them; the values are Neo4j's,
 /// except `decided_at`, a string here and a `datetime` there.
 fn proprietes_de_creation(d: &DecisionNode) -> Vec<(&'static str, Value)> {

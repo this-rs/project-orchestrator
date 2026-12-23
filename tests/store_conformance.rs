@@ -75,6 +75,7 @@ pub mod conformance {
         check_the_personas_next_to_a_file, check_the_personas_that_a_file_concerns,
         check_the_personas_that_a_text_concerns,
     };
+    pub use crate::common::sharing::check_a_history_is_that_of_its_project;
     use crate::common::vectors::{mix, orthogonalise, random_orthonormal_pair, DIM};
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
@@ -13085,6 +13086,17 @@ macro_rules! path_checks {
 path_checks!(neo4j_paths, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 path_checks!(obrain_paths, ObrainFactory);
+
+/// What was shared, for the stores that keep it: the mock does not.
+macro_rules! sharing_checks {
+    ($module:ident, $factory:ident) => {
+        conformance_suite!($module, $factory, [check_a_history_is_that_of_its_project]);
+    };
+}
+
+sharing_checks!(neo4j_sharing, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+sharing_checks!(obrain_sharing, ObrainFactory);
 
 /// What only the obrain adapter does: what it writes is read back, identical, after a close and an open of
 /// the same base (the index is rebuilt from the base at open).

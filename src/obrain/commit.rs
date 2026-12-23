@@ -65,9 +65,6 @@ pub(super) const RESULTAT: &str = "RESULTED_IN";
 pub(super) const RESOUT: &str = "RESOLVED_BY";
 const BROUILLON: &str = "_brouillon";
 
-/// The methods of `CommitStore` refused on every call, as `CommitStore::<method>`: none is left.
-pub const REFUSEES: &[&str] = &[];
-
 /// The refusal of a hash reserved by a quarantined node (see `IndexCommits::reserves`).
 fn refus_reserve<T>(methode: &'static str, hash: &str) -> Result<T> {
     // Not `NonPorte`: the method IS ported; this hash is what it refuses.

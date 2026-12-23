@@ -134,9 +134,6 @@ const CONTIENT: &str = "CONTAINS";
 /// The draft marker: present from the first record of a creation to the last.
 const BROUILLON: &str = "_brouillon";
 
-/// The methods this domain refuses by name on every call: none.
-pub const REFUSEES: &[&str] = &[];
-
 /// A property lookup over one node: `None` for an absent or null property.
 type Lecture<'a> = &'a dyn Fn(&str) -> Option<Value>;
 

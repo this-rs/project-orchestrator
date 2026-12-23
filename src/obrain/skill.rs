@@ -114,10 +114,6 @@ const APPARTIENT: &str = "BELONGS_TO";
 
 const A_UTILISE: &str = "USED_SKILL";
 
-/// The methods of `SkillStore` refused on EVERY call, by name: none. The
-/// conditional refusals (see the module doc) serve otherwise and are not listed.
-pub const REFUSEES: &[&str] = &[];
-
 /// A refusal, by name, with the reason.
 fn refus<T>(methode: &'static str, raison: impl Into<String>) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(raison.into()))

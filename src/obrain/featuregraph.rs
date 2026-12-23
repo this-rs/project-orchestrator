@@ -62,9 +62,6 @@ pub(super) const INCLUT: &str = "INCLUDES_ENTITY";
 /// The role of a file that is in a graph for what it holds.
 const SOUTIEN: &str = "support";
 
-/// The methods of `FeatureGraphStore` refused on every call: none.
-pub const REFUSEES: &[&str] = &[];
-
 /// The properties a creation writes, in the order it writes them: those of
 /// Neo4j's `CREATE`, with its conventions for the absent values.
 fn proprietes_de_creation(g: &FeatureGraphNode) -> Vec<(&'static str, Value)> {

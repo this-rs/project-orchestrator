@@ -17,8 +17,7 @@ use project_orchestrator::graph::models::{
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_analytics, Creation, Interruption, ObrainGraphStore,
-    MARQUEUR_PO, SCHEMA_PO,
+    methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use uuid::Uuid;
 
@@ -933,7 +932,6 @@ async fn note_embedding_projection_preserves_the_project_sample_after_reopen() {
 #[tokio::test]
 async fn every_method_serves() {
     let store = ObrainGraphStore::open_temporary().unwrap();
-    assert!(refusees_analytics().is_empty());
     let servent = methodes_qui_servent();
     let siennes = servent.iter().filter(|m| m.starts_with("AnalyticsStore::"));
     assert_eq!(siennes.count(), 147);

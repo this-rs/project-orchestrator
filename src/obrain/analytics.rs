@@ -1181,8 +1181,6 @@ impl ObrainGraphStore {
     }
 }
 
-pub(super) const REFUSEES: &[&str] = &[];
-
 #[async_trait]
 #[allow(unused_variables, clippy::too_many_arguments)]
 impl AnalyticsStore for ObrainGraphStore {
@@ -2196,24 +2194,6 @@ impl AnalyticsStore for ObrainGraphStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The refusal list names exactly the methods this file refuses, and every one
-    /// of them answers its own name.
-    #[test]
-    fn the_registry_matches_the_written_refusals() {
-        let source = include_str!("analytics.rs");
-        let ecrit = source
-            .split("Err(crate::obrain::NonPorte(\"")
-            .skip(1)
-            .map(|s| s.split('"').next().unwrap())
-            .filter(|n| n.starts_with("AnalyticsStore::"))
-            .collect::<Vec<_>>();
-        let mut a: Vec<&str> = ecrit;
-        let mut b: Vec<&str> = REFUSEES.to_vec();
-        a.sort_unstable();
-        b.sort_unstable();
-        assert_eq!(a, b);
-    }
 
     /// The reserved keys of `trigger::cle_reservee` never collide on a value that
     /// contains what used to be the separator.

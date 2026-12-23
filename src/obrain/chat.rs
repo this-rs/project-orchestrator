@@ -1,7 +1,5 @@
 //! `ChatStore` on obrain — the chat sessions, their events, the anchors, the
-//! episodes, the provider settings and the conversation segments. A PARTIAL
-//! port: every method is either written here or refused by name (`NonPorte`),
-//! never answered with an empty or default value in place of a refusal.
+//! episodes, the provider settings and the conversation segments.
 //!
 //! A chat session is one node labelled `ChatSession`, whose properties carry
 //! the names and the lossy conventions of the Neo4j adapter (`src/neo4j/chat.rs`,
@@ -16,8 +14,8 @@
 //!
 //! - `(:ChatSession)-[:SPAWNED_BY {type, run_id, task_id, created_at}]->(:ChatSession)`
 //!   — the lineage edge. `create_chat_session` writes a bare edge (only
-//!   `created_at`) when the `spawned_by` JSON names a parent;
-//!   `create_spawned_by_relation` fills the run metadata on it (or creates it).
+//!   `created_at`) when the `spawned_by` JSON names a parent, `backfill_spawned_by_edges` for a
+//!   parent that came later; `create_spawned_by_relation` fills the run metadata on it (or creates it).
 //!   The tree / root / children reads use the `spawned_by` JSON (the canonical
 //!   source, as the mock and the Neo4j fallback agree); the edge is kept for
 //!   `get_run_sessions` and for the rows of `get_session_link_rows`.
@@ -66,6 +64,8 @@
 //!   them orphaned: its `DETACH DELETE` takes the session and its episode only).
 //!   The marker `_suppression` goes on the session first: a deletion cut after it
 //!   is finished at open, with what the session held;
+//! - `revert_inferred_anchors` takes each anchor, then its journal entry: a revert cut between the two
+//!   leaves an entry of an anchor that is no longer there, which the next revert takes;
 //! - `create_spawned_by_relation` for a child whose `SPAWNED_BY` edge points to
 //!   ANOTHER parent is refused (Neo4j's `MERGE` would add a second lineage edge;
 //!   the index holds one parent per session);
@@ -94,18 +94,19 @@ mod effort;
 use super::code::plus_proches;
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
 use super::vecteur::{Embedding, VecteurStocke};
-use super::{conversations, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{conversations, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::chat::anchor::{
     self, Anchor, AnchorActor, AnchorError, AnchorEvent, AnchorEventKind, AnchorOp, AnchorPage,
-    AnchorRole, AnchorSet, AnchorSetChange, AnchorState, AnchorTargetType,
+    AnchorRole, AnchorSet, AnchorSetChange, AnchorState, AnchorTargetType, BackfillReport,
 };
 use crate::chat::effort::{EffortStallRow, TurnEffort};
 use crate::chat::provider::cognitive::segment::{Boundary, Segment};
 use crate::chat::provider::policy::SessionAccess;
+use crate::chat::types::SpawnedBy;
 use crate::episodes::models::Episode;
 use crate::neo4j::models::{
     ChatEventRecord, ChatSessionNode, CoChanger, DiscussedEntity, ExecutionPlace,
-    ExecutionPlaceEvent, ExecutionPlaceEventKind, LinkedSessionInfo, PlansTaskGraph,
+    ExecutionPlaceEvent, ExecutionPlaceEventKind, LinkedSessionInfo, PlansTaskGraph, ProjectNode,
     ProjectWorkspaceRow, SessionInfo, SessionLinkRow, SessionTreeNode, SessionWithLinks,
 };
 use crate::neo4j::traits::{AnalyticsStore, ChatStore};
@@ -124,21 +125,6 @@ const FRONTIERE: &str = "ConversationBoundary";
 const RACINE_AGENT: &str = "AgentIdentityRoot";
 const BROUILLON: &str = "_brouillon";
 const ARETE_SPAWNED: &str = "SPAWNED_BY";
-
-/// The methods of `ChatStore` refused on every call, by name. Listed here so the
-/// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
-/// refusal from a port.
-pub const REFUSEES: &[&str] = &[
-    // Migrations (never run at startup); they sweep or re-derive state.
-    "ChatStore::backfill_project_anchors",
-    "ChatStore::backfill_spawned_by_edges",
-    "ChatStore::revert_inferred_anchors",
-];
-
-/// A refusal, by name, with the reason it is not ported.
-fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(raison))
-}
 
 fn non_signe(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(u64::MAX)
@@ -754,6 +740,33 @@ impl IndexChat {
         let siennes = self.par_projet.get(slug).into_iter().flatten();
         let entrees = siennes.filter_map(|Reverse((_, id))| self.sessions.get(id));
         entrees.map(|e| (&e.session, e.noeud))
+    }
+
+    /// The session that this one says it was started from, when there is one of this id.
+    fn parent_dit(&self, session: &ChatSessionNode) -> Option<(Uuid, NodeId)> {
+        let parent = SpawnedBy::from_json_str(session.spawned_by.as_deref()?)?;
+        let parent = self.sessions.get(&parent.parent_session_id()?)?;
+        Some((parent.session.id, parent.noeud))
+    }
+
+    fn oublier_l_ancre(&mut self, ancre: &Anchor) {
+        self.ancres.remove(&ancre.id);
+        if let Some(siennes) = self.ancres_par_session.get_mut(&ancre.session_id) {
+            siennes.remove(&ancre.id);
+            if siennes.is_empty() {
+                self.ancres_par_session.remove(&ancre.session_id);
+            }
+        }
+        let cible = (
+            ancre.target_type.as_str().to_string(),
+            ancre.target_id.clone(),
+        );
+        if let Some(siennes) = self.ancres_par_cible.get_mut(&cible) {
+            siennes.remove(&ancre.id);
+            if siennes.is_empty() {
+                self.ancres_par_cible.remove(&cible);
+            }
+        }
     }
 
     /// The sessions started from this one.
@@ -1536,6 +1549,24 @@ fn poser(
     Ok(())
 }
 
+/// The bare edge of a session to the one that started it.
+fn relier_au_parent(
+    w: &mut Ecriture<'_>,
+    session: NodeId,
+    (parent_id, parent): (Uuid, NodeId),
+) -> Result<Parentage> {
+    let arete = w.db.create_edge(session, parent, ARETE_SPAWNED);
+    w.etape()?;
+    w.poser_arete(arete, "created_at", Value::from(Utc::now().to_rfc3339()));
+    Ok(Parentage {
+        arete,
+        parent_id,
+        spawn_type: None,
+        run_id: None,
+        task_id: None,
+    })
+}
+
 /// DETACH DELETE of a node: its edges go first, then the node itself.
 fn detacher(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<()> {
     let aretes: Vec<EdgeId> =
@@ -1601,27 +1632,9 @@ impl ChatStore for ObrainGraphStore {
                     w.poser(noeud, cle, valeur);
                 }
                 // The lineage edge, from the `spawned_by` JSON (bare: created_at only).
-                let parent = n
-                    .spawned_by
-                    .as_deref()
-                    .and_then(crate::chat::types::SpawnedBy::from_json_str)
-                    .and_then(|sb| sb.parent_session_id());
-                let mut parentage = None;
-                if let Some(pid) = parent {
-                    let pnoeud = w.index()?.chat.sessions.get(&pid).map(|e| e.noeud);
-                    if let Some(pnoeud) = pnoeud {
-                        let arete = w.db.create_edge(noeud, pnoeud, ARETE_SPAWNED);
-                        w.etape()?;
-                        w.poser_arete(arete, "created_at", Value::from(Utc::now().to_rfc3339()));
-                        parentage = Some(Parentage {
-                            arete,
-                            parent_id: pid,
-                            spawn_type: None,
-                            run_id: None,
-                            task_id: None,
-                        });
-                    }
-                }
+                let parent = w.index()?.chat.parent_dit(&n);
+                let parentage = parent.map(|parent| relier_au_parent(w, noeud, parent));
+                let parentage = parentage.transpose()?;
                 w.etape()?;
                 w.db.remove_node_property(noeud, BROUILLON);
                 let entree = EntreeSession::decoder(w.db, noeud, parentage).and_then(|e| {
@@ -2816,21 +2829,7 @@ impl ChatStore for ObrainGraphStore {
                             .push(entree);
                     }
                     if change.deleted {
-                        let a = &change.anchor;
-                        idx.ancres.remove(&a.id);
-                        if let Some(s) = idx.ancres_par_session.get_mut(&session_id) {
-                            s.remove(&a.id);
-                            if s.is_empty() {
-                                idx.ancres_par_session.remove(&session_id);
-                            }
-                        }
-                        let cle = (a.target_type.as_str().to_string(), a.target_id.clone());
-                        if let Some(s) = idx.ancres_par_cible.get_mut(&cle) {
-                            s.remove(&a.id);
-                            if s.is_empty() {
-                                idx.ancres_par_cible.remove(&cle);
-                            }
-                        }
+                        idx.oublier_l_ancre(&change.anchor);
                     } else if let Some(noeud) = noeud_ancre {
                         let ancre = change.anchor.clone();
                         idx.ancres.insert(
@@ -3793,28 +3792,131 @@ impl ChatStore for ObrainGraphStore {
     }
 
     // ------------------------------------------------------------------
-    // Refused by name
+    // Sweeps, never run at startup
     // ------------------------------------------------------------------
 
-    async fn backfill_project_anchors(&self) -> Result<crate::chat::anchor::BackfillReport> {
-        refus(
-            "ChatStore::backfill_project_anchors",
-            "migration non portée (jamais exécutée au démarrage)",
-        )
+    async fn backfill_project_anchors(&self) -> Result<BackfillReport> {
+        let par_projet: Vec<(Option<ProjectNode>, Vec<Uuid>)> = self.lire(|_, etat| {
+            let siennes = etat.chat.par_projet.iter().map(|(slug, siennes)| {
+                let projet = etat.projets.id_du_slug(slug);
+                let projet = projet.and_then(|id| etat.projets.projet(id));
+                let siennes = siennes.iter().map(|Reverse((_, id))| *id);
+                (projet.cloned(), siennes.collect())
+            });
+            Ok(siennes.collect())
+        })?;
+        let mut rapport = BackfillReport::default();
+        for (projet, sessions) in par_projet {
+            let Some(projet) = projet else {
+                rapport.skipped_unresolved += sessions.len();
+                continue;
+            };
+            for session in sessions {
+                let ancre = AnchorOp::Add(anchor::backfill_new_anchor(&projet));
+                rapport.count(self.apply_anchor_op(session, ancre).await)?;
+            }
+        }
+        Ok(rapport)
     }
 
     async fn backfill_spawned_by_edges(&self) -> Result<usize> {
-        refus(
-            "ChatStore::backfill_spawned_by_edges",
-            "migration non portée (jamais exécutée au démarrage)",
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let sans_lien: Vec<(Uuid, NodeId, (Uuid, NodeId))> = {
+                    let etat = w.index()?;
+                    let sessions = etat.chat.sessions.values();
+                    let sans_lien = sessions.filter(|e| e.parent.is_none());
+                    let sans_lien = sans_lien.filter_map(|e| {
+                        let parent = etat.chat.parent_dit(&e.session)?;
+                        Some((e.session.id, e.noeud, parent))
+                    });
+                    sans_lien.collect()
+                };
+                let mut liees = Vec::with_capacity(sans_lien.len());
+                ecritures(w, |w| {
+                    for (id, noeud, parent) in sans_lien {
+                        w.etape()?;
+                        liees.push((id, relier_au_parent(w, noeud, parent)?));
+                    }
+                    Ok(())
+                })?;
+                w.rendre_durable()?;
+                let mut etat = w.index_mut()?;
+                let nombre = liees.len();
+                for (id, parentage) in liees {
+                    if let Some(mut e) = etat.chat.desinscrire_session(id) {
+                        e.parent = Some(parentage);
+                        etat.chat.inscrire_session(e);
+                    }
+                }
+                Ok(nombre)
+            },
         )
+        .await
     }
 
     async fn revert_inferred_anchors(&self) -> Result<usize> {
-        refus(
-            "ChatStore::revert_inferred_anchors",
-            "migration non portée (jamais exécutée au démarrage)",
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                // What the sweep added and nobody touched since: the anchor, unless a revert that was
+                // cut took it already, and the journal entry that says it.
+                let mut inferees: Vec<(Option<(NodeId, Anchor)>, NodeId, AnchorEvent)> = Vec::new();
+                {
+                    let etat = w.index()?;
+                    for journal in etat.chat.evenements_ancre.values() {
+                        for entree in journal {
+                            let ajout = &entree.evenement;
+                            let par_le_balayage = ajout.actor == anchor::BACKFILL_ACTOR;
+                            if ajout.kind != AnchorEventKind::Added || !par_le_balayage {
+                                continue;
+                            }
+                            let ancre = etat.chat.ancres.get(&ajout.anchor_id);
+                            let intacte = match ancre {
+                                Some(a) => {
+                                    anchor::is_revertible_backfill(&a.ancre, Some(&ajout.actor))
+                                }
+                                None => {
+                                    let suite = journal.iter().map(|e| &e.evenement);
+                                    let mut suite =
+                                        suite.filter(|e| e.anchor_id == ajout.anchor_id);
+                                    suite.all(|e| e.id == ajout.id)
+                                }
+                            };
+                            if intacte {
+                                let ancre = ancre.map(|a| (a.noeud, a.ancre.clone()));
+                                inferees.push((ancre, entree.noeud, ajout.clone()));
+                            }
+                        }
+                    }
+                }
+                ecritures(w, |w| {
+                    for (ancre, entree, _) in &inferees {
+                        if let Some((noeud, _)) = ancre {
+                            detacher(w, *noeud)?;
+                        }
+                        detacher(w, *entree)?;
+                    }
+                    Ok(())
+                })?;
+                w.rendre_durable()?;
+                let mut etat = w.index_mut()?;
+                let mut retirees = 0;
+                for (ancre, _, ajout) in inferees {
+                    if let Some((_, ancre)) = ancre {
+                        etat.chat.oublier_l_ancre(&ancre);
+                        retirees += 1;
+                    }
+                    let journal = etat.chat.evenements_ancre.get_mut(&ajout.session_id);
+                    if let Some(journal) = journal {
+                        journal.retain(|e| e.evenement.id != ajout.id);
+                    }
+                }
+                Ok(retirees)
+            },
         )
+        .await
     }
 
     async fn search_episodes_by_embedding(

@@ -13,7 +13,7 @@ use obrain_common::types::Value;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
-    refusees_plan, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::plan::models::UpdateTaskRequest;
 use uuid::Uuid;
@@ -444,39 +444,6 @@ async fn an_unreadable_task_is_quarantined_and_its_plan_refuses_a_partial_answer
     assert_eq!(d.modifies_files, ["a.rs"]);
     store.delete_task(saine.id).await.unwrap();
     assert!(store.get_file("a.rs").await.unwrap().is_some());
-}
-
-/// The task method still refused is named (a `NonPorte` downcast), gives its
-/// cause, writes nothing, and is listed among the plan refusals.
-#[tokio::test]
-async fn the_task_method_still_refused_is_named_with_its_cause() {
-    let store = tokio::task::spawn_blocking(ObrainGraphStore::open_temporary)
-        .await
-        .unwrap()
-        .unwrap();
-    let plan = a_plan();
-    let t = a_task("t", 0, 0);
-    store.create_plan(&plan).await.unwrap();
-    store.create_task(plan.id, &t).await.unwrap();
-    let err = store.assign_task(t.id, "agent").await.unwrap_err();
-    let nom = "PlanStore::assign_task";
-    assert_eq!(err.downcast_ref::<NonPorte>(), Some(&NonPorte(nom)));
-    assert!(format!("{err:#}").contains("non porté"), "{err:#}");
-    assert_eq!(refusees_plan(), [nom]);
-    assert_eq!(
-        store.get_task(t.id).await.unwrap().unwrap().assigned_to,
-        None
-    );
-    // What is served is not in the refusals.
-    for servie in [
-        "PlanStore::create_task",
-        "PlanStore::compute_waves",
-        "PlanStore::create_step",
-        "PlanStore::set_day_plan",
-        "PlanStore::analyze_task_impact",
-    ] {
-        assert!(!refusees_plan().contains(&servie), "{servie}");
-    }
 }
 
 /// A value above the 256-byte threshold goes to obrain's blob column. It used to

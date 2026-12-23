@@ -105,11 +105,10 @@ mod with_the_feature {
     };
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
-        defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees,
-        refusees_ecrites, refusees_featuregraph, refusees_persona, refusees_protocolrun,
-        refusees_sharing, refusees_skill, Creation, Durabilite, Interruption, NonPorte,
-        ObrainGraphStore, RapportOuverture, FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO,
-        PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN, SCHEMA_PO,
+        defauts_conserves, methodes_portees, methodes_qui_servent, methodes_refusees, Creation,
+        Durabilite, Interruption, NonPorte, ObrainGraphStore, RapportOuverture,
+        FLUSH_COMPLET_APRES_OCTETS, MARQUEUR_PO, PLAFOND_WAL_OBRAIN, REFUS_ECRITS_A_LA_MAIN,
+        SCHEMA_PO,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -304,12 +303,6 @@ mod with_the_feature {
             fields(&backend.graph.get_project(p.id).await.unwrap().unwrap()),
             fields(&p)
         );
-        // …and the rest of the storage refuses by name, graph and
-        // trajectories alike.
-        assert_eq!(
-            not_ported(backend.graph.backfill_often_follows().await),
-            NonPorte("FederationStore::backfill_often_follows")
-        );
         // …the search store is the obrain one: ported, it answers (an empty index
         // says so with a count, not with a refusal).
         assert!(backend.search.health_check().await.unwrap());
@@ -322,6 +315,7 @@ mod with_the_feature {
                 .total_documents,
             0
         );
+        // …and the trajectories refuse by name.
         let trajectories = backend.trajectories.count().await.unwrap_err();
         assert!(
             trajectories
@@ -2325,33 +2319,6 @@ mod with_the_feature {
         );
     }
 
-    // ------------------------------------------------------------------
-    // The rest of the contract refuses by name
-    // ------------------------------------------------------------------
-
-    /// One method per kind of signature and per corner of the contract: first
-    /// and last trait of `GraphStore`, a method the contract defaults to a
-    /// silent `Ok`, and the search store.
-    #[tokio::test]
-    async fn what_is_not_ported_refuses_by_name_and_never_answers_empty() {
-        let store = temporary(Durabilite::Wal).await;
-
-        assert_eq!(
-            not_ported(store.backfill_often_follows().await),
-            NonPorte("FederationStore::backfill_often_follows")
-        );
-        // The message is the stated one.
-        let msg = store
-            .backfill_often_follows()
-            .await
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            msg,
-            "non porté sur le backend obrain : FederationStore::backfill_often_follows"
-        );
-    }
-
     /// A protocol is started, a run walks it from state to state, a runtime state is
     /// generated: all of it — the protocol, its states and transition, the run at its
     /// current state with its history and version, the runtime state — survives a
@@ -2521,15 +2488,6 @@ mod with_the_feature {
             .await
             .unwrap();
         store.close().await.unwrap();
-    }
-
-    /// The two protocol traits refuse nothing.
-    #[test]
-    fn the_protocol_stores_refuse_nothing() {
-        assert!(refusees_protocolrun().is_empty());
-        assert!(!methodes_refusees()
-            .iter()
-            .any(|m| m.starts_with("ProtocolStore::") || m.starts_with("ProtocolRunStore::")));
     }
 
     fn commit(hash: &str, secs: i64) -> CommitNode {
@@ -5384,34 +5342,13 @@ mod with_the_feature {
                 fichier.display()
             );
         }
-        // The written refusals are written, and are not counted as serving. Every list that
-        // `src/obrain/` declares is in the account: four refusals of `task.rs` once were not.
-        let ecrits: Vec<&str> = refusees_ecrites().collect();
-        for m in &ecrits {
+        // The written refusals are written.
+        for m in REFUS_ECRITS_A_LA_MAIN {
             assert!(written.contains(m), "{m} is refused, and not written");
-            assert!(
-                !servent.contains(m),
-                "{m} is refused, and counted as serving"
-            );
         }
-        for module in std::fs::read_dir(root.join("src/obrain")).unwrap() {
-            let source = std::fs::read_to_string(module.unwrap().path()).unwrap_or_default();
-            for liste in [
-                "const REFUSEES: &[&str] = &[",
-                "const REFUS: &[(&str, &str)] = &[",
-            ] {
-                let Some((_, liste)) = source.split_once(liste) else {
-                    continue;
-                };
-                let liste = liste.split("];").next().unwrap();
-                for nom in liste.split('"').filter(|t| t.contains("Store::")) {
-                    assert!(
-                        ecrits.contains(&nom),
-                        "{nom} is refused, and not in the account"
-                    );
-                }
-            }
-        }
+        // The two contracts are served whole. A method that comes down from `main` is named here until it
+        // is ported.
+        assert!(refused.is_empty() && REFUS_ECRITS_A_LA_MAIN.is_empty());
         // What keeps a default is known and justified where it is declared.
         // `run_data_migrations` was the one: `analytics.rs` now writes it (an empty list,
         // the contract's own "no migration"), so nothing inherits a default any more.
@@ -6760,7 +6697,6 @@ mod with_the_feature {
     /// `obrain_feature_graphs.rs` and `store_conformance.rs`.
     #[test]
     fn no_method_of_the_personas_nor_of_the_feature_graphs_refuses() {
-        assert!(refusees_persona().is_empty() && refusees_featuregraph().is_empty());
         let served = |of: &str| {
             let served = methodes_qui_servent();
             served.iter().filter(|m| m.starts_with(of)).count()
@@ -7331,6 +7267,7 @@ mod with_the_feature {
         // The event: its id is reserved.
         let ev = SharingEvent {
             id: "ev-sans-date".into(),
+            project_id: None,
             content_hash: "h".into(),
             artifact_type: "note".into(),
             action: "shared".into(),
@@ -7355,26 +7292,17 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// Chaque méthode des registres REFUSEES de skill.rs et sharing.rs refuse par
-    /// son nom ; les refus conditionnels aussi, et rien n'est écrit.
+    /// Un membre d'un genre inconnu, un projet inconnu, un skill publié sans projet : refusés, et rien
+    /// n'est écrit.
     #[tokio::test]
-    async fn les_refus_skill_et_partage_sont_nommes_et_n_ecrivent_rien() {
+    async fn un_skill_mal_rattache_est_refuse_et_n_ecrit_rien() {
         use project_orchestrator::skills::SkillNode;
         let store = temporary(Durabilite::Wal).await;
         let id = Uuid::new_v4();
-        assert!(refusees_skill().is_empty());
-        assert_eq!(refusees_sharing(), ["SharingStore::list_sharing_events"]);
-        assert_eq!(
-            not_ported(store.list_sharing_events(id, 10, 0).await),
-            NonPorte("SharingStore::list_sharing_events")
-        );
-
         let p = a_project("skill-refus");
         store.create_project(&p).await.unwrap();
         let s = SkillNode::new(Some(p.id), "refus");
         store.create_skill(&s).await.unwrap();
-        // Plain errors, before any write: an unknown member type, an unknown
-        // project, a published skill without source project.
         let err = store.add_skill_member(s.id, "plan", id).await.unwrap_err();
         assert!(err.downcast_ref::<NonPorte>().is_none());
         let orphelin = SkillNode::new(Some(Uuid::new_v4()), "orphelin");
@@ -7427,6 +7355,7 @@ mod with_the_feature {
 
         let ev = |id: &str, secondes: i64| SharingEvent {
             id: id.into(),
+            project_id: Some(p.id),
             content_hash: format!("h-{id}"),
             artifact_type: "note".into(),
             action: "shared".into(),

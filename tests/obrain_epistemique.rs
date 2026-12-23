@@ -25,8 +25,8 @@ use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::models::NoteType;
 use project_orchestrator::notes::{EntityType, Note};
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_note, refusees_protocolrun, Creation, Durabilite, Interruption,
-    ObrainGraphStore, RapportOuverture, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
+    methodes_qui_servent, Creation, Durabilite, Interruption, ObrainGraphStore, RapportOuverture,
+    ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolRun};
 use project_orchestrator::reasoning::ReasoningTree;
@@ -1708,6 +1708,5 @@ fn the_sixteen_methods_are_counted_as_serving() {
         "ProtocolRunStore::get_run_reasoning_tree_id",
     ] {
         assert!(serving.contains(&m), "{m}");
-        assert!(!refusees_note().contains(&m) && !refusees_protocolrun().contains(&m));
     }
 }
