@@ -43,7 +43,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | # | Porte | Ce qu'elle prouve | Où elle tourne | État réel (relu le 24/11/2026 pour G9 et G10 ; 20/11 ailleurs) |
 |---|---|---|---|---|
 | G1 | containment | la branche contient `origin/main` | CI, Lint & Format | **non contenue à l'instant de la mesure** (23/11/2026, 23:05 UTC, après `git fetch origin`) : `origin/main` a des commits absents de `origin/consolidation/obrain-default` ; commande et nombres dans `CONSOLIDATION.md`, règle 2. Vert après #1253 (20/11), puis `main` a avancé |
-| G2 | cliquet des traits portés | le cliquet est exactement l'ensemble des traits portés **selon le compilateur**, et il ne rétrécit pas | CI : Obrain backend (test du cliquet) + Lint & Format (`migration-gate --strict --base`) | **22 / 22** portés ; `AnalyticsStore` en partie — 86 des 147 méthodes servent, `run_data_migrations` comprise (A1 #1250, A2 #1258, mémoire #1260, agents et vues #1261, bouts morts des synapses), **61 refusées par nom** (compté le 23/12 dans `traits.rs` et `src/obrain/analytics.rs`, `REFUSEES`) ; `SearchStore` porté (#1251, barre de performance non tenue, G8) |
+| G2 | cliquet des traits portés | le cliquet est exactement l'ensemble des traits portés **selon le compilateur**, et il ne rétrécit pas | CI : Obrain backend (test du cliquet) + Lint & Format (`migration-gate --strict --base`) | **22 / 22** portés ; `AnalyticsStore` en partie — 131 des 147 méthodes servent, `run_data_migrations` comprise, **16 refusées par nom** (compté le 23/12 dans `traits.rs` et `src/obrain/analytics.rs`, `REFUSEES`) ; `SearchStore` porté (#1251, barre de performance non tenue, G8) |
 | G3 | défaut neo4j | détecteur sur la source : le défaut reste Neo4j (définition, fabrique, câblage, déploiement) | CI, Lint & Format (même commande) | **conforme** ; détecteur, pas preuve de comportement (angles morts listés) |
 | G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Parmi les 48 contrôles transverses de `all_checks!`, 47 tournent aussi sur obrain ; reste la suppression en cascade d'un projet |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; les refus sont vérifiés par `not_ported`. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
@@ -133,9 +133,9 @@ qui vérifie la correspondance valeur → variant, et non que le variant constru
 mock et obrain. Parmi les 48 contrôles transverses de `all_checks!`, 47 tournent aussi sur
 obrain, dans `obrain_transverse` ou dans la suite de leur domaine. Le dernier n'a pas de jambe
 obrain : la suppression en cascade d'un projet y refuse. `note_checks`, `code_graph_checks`,
-`knowledge_checks`, `feature_graph_checks` et `persona_checks` n'ont pas de jambe mock. Les
-divergences connues sont listées dans `EXPECTED_DIVERGENCES` ; le test échoue si une divergence
-listée est corrigée (« now conforms »), ce qui force à retirer l'entrée.
+`knowledge_checks`, `feature_graph_checks`, `persona_checks` et `analysis_checks` n'ont pas de jambe
+mock. Les divergences connues sont listées dans `EXPECTED_DIVERGENCES` ; le test échoue si une
+divergence listée est corrigée (« now conforms »), ce qui force à retirer l'entrée.
 - Jambe Neo4j : job **Integration Tests**, avec un service Neo4j et `HARNESS_NEO4J_REQUIRED=1`
   (un Neo4j absent est un échec, pas un saut).
 - Jambe obrain : job **Obrain backend**. Le filtre CI retient les modules `obrain_`,
