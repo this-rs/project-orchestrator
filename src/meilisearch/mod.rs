@@ -5,9 +5,11 @@ use crate::neo4j::traits::*;
 pub mod client;
 mod impl_search_store;
 pub mod indexes;
+mod messages;
 pub mod traits;
 
 pub use client::MeiliClient;
+pub use messages::KeptMessages;
 pub use traits::SearchStore;
 
 // The in-memory store. Unit tests get it through `cfg(test)`; a build that

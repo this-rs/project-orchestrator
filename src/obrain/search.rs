@@ -140,12 +140,13 @@
 //! `Orchestrator::delete_project` deletes the code documents of a project AFTER the graph
 //! deletion succeeded, never before: one that refuses leaves the project its code index.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
+use nexus_claude::memory::{MemoryProvider, MessageDocument};
 use obrain_common::types::{NodeId, Value};
 use obrain_core::index::text::{SimpleTokenizer, Tokenizer};
 use obrain_engine::ObrainDB;
@@ -165,6 +166,8 @@ use crate::neo4j::models::FileNode;
 use crate::neo4j::traits::CodeStore;
 use crate::parser::names_more_than_the_graph_keeps;
 
+mod messages;
+
 /// Legacy draft marker (a node carrying it is a draft at open).
 const BROUILLON: &str = "_brouillon";
 const LOT: &str = "_lot";
@@ -178,6 +181,7 @@ const LABELS: &[&str] = &[
     "RechercheCode",
     "RechercheDecision",
     "RechercheNote",
+    "RechercheMessage",
     LABEL_LOT,
 ];
 
@@ -187,15 +191,16 @@ const STATUTS_PAR_DEFAUT: &[&str] = &["active", "needs_review"];
 /// The weight of BM25 in the score (see the module doc).
 const DELTA: f64 = 1e-3;
 
-/// The three corpora.
+/// The four corpora.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Genre {
     Code,
     Decision,
     Note,
+    Message,
 }
 
-const GENRES: [Genre; 3] = [Genre::Code, Genre::Decision, Genre::Note];
+const GENRES: [Genre; 4] = [Genre::Code, Genre::Decision, Genre::Note, Genre::Message];
 
 impl Genre {
     fn label(self) -> &'static str {
@@ -203,6 +208,7 @@ impl Genre {
             Genre::Code => LABELS[0],
             Genre::Decision => LABELS[1],
             Genre::Note => LABELS[2],
+            Genre::Message => LABELS[3],
         }
     }
 
@@ -216,14 +222,13 @@ impl Genre {
                 projet_id: champ("project_id"),
                 a: champ("language"),
                 b: champ("path"),
-                c: None,
+                ..Cles::default()
             },
             Genre::Decision => Cles {
                 slug: champ("project_slug"),
                 projet_id: champ("project_id"),
                 a: champ("task_id"),
-                b: None,
-                c: None,
+                ..Cles::default()
             },
             Genre::Note => Cles {
                 slug: champ("project_slug"),
@@ -231,6 +236,12 @@ impl Genre {
                 a: champ("note_type"),
                 b: champ("status"),
                 c: champ("importance"),
+                ..Cles::default()
+            },
+            Genre::Message => Cles {
+                a: champ("conversation_id"),
+                b: champ("cwd"),
+                ..Cles::default()
             },
         }
     }
@@ -242,12 +253,14 @@ impl Genre {
 pub(super) struct Cles {
     slug: Option<String>,
     projet_id: Option<String>,
-    /// code: language · decision: task id · note: note type.
+    /// code: language · decision: task id · note: note type · message: conversation.
     a: Option<String>,
-    /// code: path · note: status.
+    /// code: path · note: status · message: directory.
     b: Option<String>,
     /// note: importance.
     c: Option<String>,
+    /// message: where it stands in its conversation.
+    rang: Option<messages::Rang>,
 }
 
 /// A searchable document.
@@ -287,7 +300,7 @@ impl Document for CodeDocument {
             projet_id: Some(self.project_id.clone()),
             a: Some(self.language.clone()),
             b: Some(self.path.clone()),
-            c: None,
+            ..Cles::default()
         }
     }
 }
@@ -305,8 +318,7 @@ impl Document for DecisionDocument {
             slug: self.project_slug.clone(),
             projet_id: self.project_id.clone(),
             a: self.task_id.clone(),
-            b: None,
-            c: None,
+            ..Cles::default()
         }
     }
 }
@@ -329,6 +341,7 @@ impl Document for NoteDocument {
             a: Some(self.note_type.clone()),
             b: Some(self.status.clone()),
             c: Some(self.importance.clone()),
+            ..Cles::default()
         }
     }
 }
@@ -359,26 +372,39 @@ struct Quarantaine {
 }
 
 /// The documents of one kind: by id (ordered, for the placeholder search), and by
-/// node (to name a hit); and the quarantined nodes.
+/// node (to name a hit); the messages of each conversation, in their order; and the
+/// quarantined nodes.
 #[derive(Default)]
 struct Corpus {
     docs: BTreeMap<String, Entree>,
     par_noeud: HashMap<NodeId, String>,
+    conversations: HashMap<String, BTreeSet<(messages::Rang, String)>>,
     quarantaine: Vec<Quarantaine>,
 }
 
 impl Corpus {
     fn inscrire(&mut self, id: String, e: Entree) {
-        if let Some(ancien) = self.docs.get(&id) {
-            self.par_noeud.remove(&ancien.noeud);
+        self.retirer(&id);
+        if let (Some(conversation), Some(rang)) = (&e.cles.a, e.cles.rang) {
+            let messages = self.conversations.entry(conversation.clone());
+            messages.or_default().insert((rang, id.clone()));
         }
         self.par_noeud.insert(e.noeud, id.clone());
         self.docs.insert(id, e);
     }
 
     fn retirer(&mut self, id: &str) {
-        if let Some(e) = self.docs.remove(id) {
-            self.par_noeud.remove(&e.noeud);
+        let Some(e) = self.docs.remove(id) else {
+            return;
+        };
+        self.par_noeud.remove(&e.noeud);
+        if let (Some(conversation), Some(rang)) = (e.cles.a, e.cles.rang) {
+            if let Some(messages) = self.conversations.get_mut(&conversation) {
+                messages.remove(&(rang, id.to_string()));
+                if messages.is_empty() {
+                    self.conversations.remove(&conversation);
+                }
+            }
         }
     }
 
@@ -395,12 +421,13 @@ impl Corpus {
     }
 }
 
-/// The indexes of the three corpora.
+/// The indexes of the four corpora.
 #[derive(Default)]
 pub(super) struct IndexRecherche {
     code: Corpus,
     decisions: Corpus,
     notes: Corpus,
+    messages: Corpus,
 }
 
 impl IndexRecherche {
@@ -409,6 +436,7 @@ impl IndexRecherche {
             Genre::Code => &self.code,
             Genre::Decision => &self.decisions,
             Genre::Note => &self.notes,
+            Genre::Message => &self.messages,
         }
     }
 
@@ -417,6 +445,7 @@ impl IndexRecherche {
             Genre::Code => &mut self.code,
             Genre::Decision => &mut self.decisions,
             Genre::Note => &mut self.notes,
+            Genre::Message => &mut self.messages,
         }
     }
 
@@ -439,6 +468,7 @@ impl IndexRecherche {
         reconstruire_genre::<CodeDocument>(db, rapport, &lots_ouverts, &mut index.code);
         reconstruire_genre::<DecisionDocument>(db, rapport, &lots_ouverts, &mut index.decisions);
         reconstruire_genre::<NoteDocument>(db, rapport, &lots_ouverts, &mut index.notes);
+        reconstruire_genre::<MessageDocument>(db, rapport, &lots_ouverts, &mut index.messages);
         for noeud in noeuds_lots {
             db.delete_node(noeud);
         }
@@ -938,6 +968,18 @@ fn score(couverture: f64, bm25: f64) -> f64 {
     (1.0 - DELTA) * couverture + DELTA * (b / (1.0 + b))
 }
 
+/// The document that a node holds; none if it was deleted since the index gave it.
+fn document_lu<D: Document>(db: &ObrainDB, noeud: NodeId) -> Result<Option<D>> {
+    let label = D::GENRE.label();
+    let Some(n) = db.get_node(noeud) else {
+        return Ok(None);
+    };
+    let json = n.get_property(DOC).and_then(|v| v.as_str());
+    let json = json.ok_or_else(|| anyhow!("nœud {label} {noeud:?} sans `doc`"))?;
+    let lu = serde_json::from_str(json);
+    lu.map_err(|e| anyhow!("nœud {label} {noeud:?} : `doc` illisible : {e}"))
+}
+
 fn chercher_dans<D: Document>(
     db: &ObrainDB,
     index: &IndexRecherche,
@@ -965,19 +1007,8 @@ fn chercher_dans<D: Document>(
 
     // The document of a hit, if it is served AND passes the filter on the version
     // read (module doc, "Filters").
-    let lire_doc = |noeud: NodeId| -> Result<Option<D>> {
-        let Some(n) = db.get_node(noeud) else {
-            // Deleted between the index and the read: not there any more.
-            return Ok(None);
-        };
-        let json = n
-            .get_property(DOC)
-            .and_then(|v| v.as_str().map(str::to_string))
-            .ok_or_else(|| anyhow!("nœud {} {noeud:?} sans `doc`", g.label()))?;
-        let d = serde_json::from_str::<D>(&json)
-            .map_err(|e| anyhow!("nœud {} {noeud:?} : `doc` illisible : {e}", g.label()))?;
-        Ok(filtre(&d.cles()).then_some(d))
-    };
+    let passe = |lu: Option<D>| lu.filter(|d| filtre(&d.cles()));
+    let lire_doc = |noeud: NodeId| document_lu(db, noeud).map(passe);
 
     // The placeholder search: no term to match, no alphanumeric character either.
     if termes.is_empty() {
@@ -1084,6 +1115,10 @@ fn sans_score<D>(hits: Vec<SearchHit<D>>) -> Vec<D> {
 
 #[async_trait]
 impl SearchStore for ObrainSearchStore {
+    fn messages(&self) -> Option<Arc<dyn MemoryProvider>> {
+        Some(Arc::new(self.graphe().recherche()))
+    }
+
     // ---- Code -----------------------------------------------------------------
 
     async fn index_code(&self, doc: &CodeDocument) -> Result<()> {
