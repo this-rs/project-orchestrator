@@ -321,15 +321,18 @@ impl ObrainGraphStore {
     /// Reads all the messages again, for the bases older than these edges: how many conversations, how
     /// many entities they say, how many of them were found. Each run counts the mentions again.
     pub(super) async fn relire_les_discussions(&self) -> Result<(usize, usize, usize)> {
-        let sessions = self.lire(|_, etat| Ok(etat.chat.qui_ont_des_messages()))?;
-        let (mut dites, mut trouvees) = (0, 0);
-        for session in &sessions {
-            let messages = self.lire(|_, etat| Ok(etat.chat.messages_de(*session)))?;
+        let (mut relues, mut dites, mut trouvees) = (0, 0, 0);
+        for session in self.sessions_dans_l_ordre()? {
+            let messages = self.messages_de(session).await?;
+            if messages.is_empty() {
+                continue;
+            }
+            relues += 1;
             let siennes = entities_of_messages(&messages);
             dites += siennes.len();
-            trouvees += self.discuter(*session, &siennes).await?;
+            trouvees += self.discuter(session, &siennes).await?;
         }
-        Ok((sessions.len(), dites, trouvees))
+        Ok((relues, dites, trouvees))
     }
 
     /// The last conversations of a project that discussed something, with their family, and what each

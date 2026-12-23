@@ -19,13 +19,11 @@
 //!   The tree / root / children reads use the `spawned_by` JSON (the canonical
 //!   source, as the mock and the Neo4j fallback agree); the edge is kept for
 //!   `get_run_sessions` and for the rows of `get_session_link_rows`.
-//! - What links a session to a task, a plan or a run: `conversations.rs`; to what it is about:
-//!   `discussions.rs`.
+//! - What links a session to its events: `chat/evenements.rs`; to a task, a plan or a run:
+//!   `conversations.rs`; to what it is about: `discussions.rs`.
 //!
 //! Edges NOT written, each a named divergence:
 //!
-//! - `(:ChatSession)-[:HAS_EVENT]->(:ChatEvent)`: an event is a bare node that
-//!   carries its `session_id`, which is what every event read goes through;
 //! - `(:SessionEpisode)-[:EPISODE_OF]->(:ChatSession)`: the episode carries its
 //!   `session_id`, and is deleted with its session;
 //! - `(:ConversationSegment)-[:PRECEDES]->(:ConversationSegment)`: no read of
@@ -61,7 +59,8 @@
 //!   - the other session updates write their properties one by one; each is valid
 //!     alone;
 //! - `delete_chat_session` also deletes the session's `ChatEvent`s (Neo4j leaves
-//!   them orphaned: its `DETACH DELETE` takes the session and its episode only).
+//!   them orphaned: its `DETACH DELETE` takes the session and its episode only). Those that it left are
+//!   copied with the rest, and nothing leads to them;
 //!   The marker `_suppression` goes on the session first: a deletion cut after it
 //!   is finished at open, with what the session held;
 //! - `revert_inferred_anchors` takes each anchor, then its journal entry: a revert cut between the two
@@ -90,6 +89,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 mod effort;
+mod evenements;
 
 use super::code::plus_proches;
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
@@ -577,20 +577,8 @@ pub(super) struct EntreeSession {
     anchor_seq: u64,
     children_cost_usd: f64,
     resume_fingerprint: Option<String>,
-}
-
-#[derive(Clone)]
-struct EntreeEvenement {
-    noeud: NodeId,
-    evenement: ChatEventRecord,
-    /// What the turn that it ends ran at, when that was recorded.
-    tour: Option<TurnEffort>,
-}
-
-impl EntreeEvenement {
-    fn du_resultat(&self, seq: i64) -> bool {
-        self.evenement.seq == seq && self.evenement.event_type == "result"
-    }
+    /// The turns that its events recorded; `None` when that does not read.
+    tours: Option<effort::Tours>,
 }
 
 #[derive(Clone)]
@@ -641,9 +629,7 @@ pub(super) struct IndexChat {
     enfants_illisibles: HashMap<Uuid, usize>,
     /// The tasks that a `SPAWNED_BY` edge names when one of its two sessions could not be read.
     taches_illisibles: HashSet<Uuid>,
-    /// session id → its events, ordered by seq.
-    evenements: HashMap<Uuid, Vec<EntreeEvenement>>,
-    tours: effort::Tours,
+    places: evenements::Places,
     /// (scope, key) → LlmSetting node.
     reglages: HashMap<(String, String), EntreeReglage>,
     /// session id → its episode (one per session).
@@ -772,30 +758,6 @@ impl IndexChat {
     /// The sessions started from this one.
     pub(super) fn lancees_par(&self, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
         self.enfants_de.get(&id).into_iter().flatten().copied()
-    }
-
-    /// The sessions in which someone or an agent said something, the first created first.
-    pub(super) fn qui_ont_des_messages(&self) -> Vec<Uuid> {
-        let parlent = self.sessions.values();
-        let parlent = parlent.filter(|e| self.messages(e.session.id).next().is_some());
-        let mut parlent: Vec<_> = parlent
-            .map(|e| (e.session.created_at, e.session.id))
-            .collect();
-        parlent.sort_unstable();
-        parlent.into_iter().map(|(_, id)| id).collect()
-    }
-
-    /// What was said in a session, in order.
-    pub(super) fn messages_de(&self, session: Uuid) -> Vec<String> {
-        self.messages(session).cloned().collect()
-    }
-
-    fn messages(&self, session: Uuid) -> impl Iterator<Item = &String> {
-        let siens = self.evenements.get(&session).into_iter().flatten();
-        let siens = siens.map(|e| &e.evenement);
-        siens
-            .filter(|e| matches!(e.event_type.as_str(), "user_message" | "assistant_text"))
-            .map(|e| &e.data)
     }
 
     /// The sessions started for these tasks (`SPAWNED_BY {task_id}`), the oldest first. `Err` when
@@ -933,6 +895,7 @@ impl EntreeSession {
             resume_fingerprint: opt_non_vide(
                 get("resume_fingerprint").and_then(|v| v.as_str().map(str::to_string)),
             ),
+            tours: effort::lire_les_tours(&get),
         })
     }
 }
@@ -1033,6 +996,7 @@ impl IndexChat {
                     continue;
                 }
             }
+            rapport.mises_a_jour_achevees += usize::from(effort::achever(db, noeud, &get));
             match EntreeSession::decoder(db, noeud, None) {
                 Ok(e) => {
                     let id = e.session.id;
@@ -1062,7 +1026,7 @@ impl IndexChat {
         for (noeud, session) in vus {
             for (cible, arete) in store.edges_from(noeud, Direction::Outgoing) {
                 // Type-only pre-filter before hydrating the edge record: the
-                // walk enumerates millions of event edges, and only the types of
+                // walk enumerates the edges of all the events, and only the types of
                 // `ARETES_LUES` are consumed. Only a KNOWN type out of them is
                 // skipped here. An indeterminate type, or an expected one,
                 // falls through to the historical path (`get_edge` + the type
@@ -1117,64 +1081,6 @@ impl IndexChat {
                 e.parent = Some(parentage);
                 index.inscrire_session(e);
             }
-        }
-
-        // Events.
-        let mut evenements: Vec<(Uuid, EntreeEvenement)> = Vec::new();
-        for noeud in etiquettes::noeuds(db, EVENEMENT) {
-            if purger_brouillon(db, noeud, rapport) {
-                continue;
-            }
-            let Some(mut n) = db.get_node(noeud) else {
-                continue;
-            };
-            if effort::achever(db, noeud, &|cle| n.get_property(cle).cloned()) {
-                rapport.mises_a_jour_achevees += 1;
-                let Some(achevee) = db.get_node(noeud) else {
-                    continue;
-                };
-                n = achevee;
-            }
-            let get = |cle: &str| {
-                n.get_property(cle)
-                    .filter(|v| !matches!(v, Value::Null))
-                    .cloned()
-            };
-            let mut illisible = |e: anyhow::Error| {
-                rapport
-                    .en_quarantaine
-                    .push(format!("nœud ChatEvent {noeud:?} : {e}"));
-            };
-            match lire_evenement(&get) {
-                Ok(ev) if supprimees.contains_key(&ev.session_id) => {
-                    supprimer_a_l_ouverture(db, noeud);
-                }
-                Ok(evenement) => {
-                    let tour = effort::lire_tour(&get).unwrap_or_else(|e| {
-                        index.tours.illisibles += 1;
-                        illisible(e);
-                        None
-                    });
-                    let session = evenement.session_id;
-                    let entree = EntreeEvenement {
-                        noeud,
-                        evenement,
-                        tour,
-                    };
-                    evenements.push((session, entree));
-                }
-                Err(e) => {
-                    index.tours.illisibles += usize::from(effort::a_un_tour(&get));
-                    illisible(e);
-                }
-            }
-        }
-        evenements.sort_by(|a, b| a.1.evenement.seq.cmp(&b.1.evenement.seq));
-        for (sid, e) in evenements {
-            if let Some(tour) = &e.tour {
-                index.tours.ajouter(tour);
-            }
-            index.evenements.entry(sid).or_default().push(e);
         }
 
         // LlmSetting.
@@ -1491,6 +1397,9 @@ impl IndexChat {
         // Last: until then, the marker says that something is left to delete.
         rapport.suppressions_achevees += supprimees.len();
         for noeud in supprimees.into_values() {
+            for (evenement, arete) in evenements::evenements_de(db, noeud) {
+                evenements::supprimer_l_evenement(db, evenement, arete);
+            }
             supprimer_a_l_ouverture(db, noeud);
         }
 
@@ -1525,15 +1434,22 @@ fn creer_noeud(
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
     let noeud = etiquettes::creer(w.db, etiquette);
+    remplir(w, noeud, proprietes)?;
+    Ok(noeud)
+}
+
+/// What a new node says, between its draft marker and its removal.
+fn remplir(
+    w: &mut Ecriture<'_>,
+    noeud: NodeId,
+    proprietes: Vec<(&'static str, Value)>,
+) -> Result<()> {
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
-    for (cle, valeur) in proprietes {
-        w.etape()?;
-        w.poser(noeud, cle, valeur);
-    }
+    poser(w, noeud, proprietes)?;
     w.etape()?;
     w.db.remove_node_property(noeud, BROUILLON);
-    Ok(noeud)
+    Ok(())
 }
 
 /// Write properties of an existing node, a step before each.
@@ -2587,38 +2503,25 @@ impl ChatStore for ObrainGraphStore {
     }
 
     async fn backfill_chat_session_previews(&self) -> Result<usize> {
-        use crate::chat::session_record::title_and_preview;
+        let sans_apercu =
+            |e: &EntreeSession| e.session.preview.as_deref().is_none_or(str::is_empty);
+        let sessions = self.lire(|_, etat| {
+            let sessions = etat.chat.sessions.values().filter(|e| sans_apercu(e));
+            Ok(sessions.map(|e| e.session.id).collect::<Vec<_>>())
+        })?;
+        let mut a_remplir = Vec::new();
+        for session in sessions {
+            let trouves = self.titre_et_apercu(session).await?;
+            a_remplir.extend(trouves.map(|(titre, apercu)| (session, titre, apercu)));
+        }
         self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let mut a_remplir: Vec<(Uuid, String, String)> = Vec::new();
+            move || a_remplir,
+            move |mut a_remplir, w: &mut Ecriture<'_>| {
                 {
+                    // Those that got theirs meanwhile keep it.
                     let etat = w.index()?;
-                    for (sid, e) in &etat.chat.sessions {
-                        if e.session.preview.as_deref().is_some_and(|p| !p.is_empty()) {
-                            continue;
-                        }
-                        let Some(evts) = etat.chat.evenements.get(sid) else {
-                            continue;
-                        };
-                        let Some(premier) = evts
-                            .iter()
-                            .find(|ev| ev.evenement.event_type == "user_message")
-                        else {
-                            continue;
-                        };
-                        if let Ok(data) =
-                            serde_json::from_str::<serde_json::Value>(&premier.evenement.data)
-                        {
-                            if let Some((title, preview)) = data
-                                .get("content")
-                                .and_then(|v| v.as_str())
-                                .and_then(title_and_preview)
-                            {
-                                a_remplir.push((*sid, title, preview));
-                            }
-                        }
-                    }
+                    let siennes = &etat.chat.sessions;
+                    a_remplir.retain(|(id, _, _)| siennes.get(id).is_some_and(sans_apercu));
                 }
                 let count = a_remplir.len();
                 let mut publiees = Vec::new();
@@ -2668,8 +2571,6 @@ impl ChatStore for ObrainGraphStore {
                 let journal = idx.evenements_ancre.get(&id).into_iter().flatten();
                 restes.extend(journal.map(|e| e.noeud));
                 restes.extend(idx.episodes.get(&id).map(|e| e.noeud));
-                let evenements = idx.evenements.get(&id).into_iter().flatten();
-                restes.extend(evenements.map(|e| e.noeud));
                 let enfants: Vec<Uuid> = idx
                     .enfants_de
                     .get(&id)
@@ -2685,6 +2586,7 @@ impl ChatStore for ObrainGraphStore {
             ecritures(w, |w| {
                 w.etape()?;
                 w.poser(noeud, SUPPRESSION, Value::from(true));
+                evenements::effacer_les_evenements(w, noeud)?;
                 for reste in restes {
                     detacher(w, reste)?;
                 }
@@ -2713,8 +2615,7 @@ impl ChatStore for ObrainGraphStore {
                 }
             }
             idx.evenements_ancre.remove(&id);
-            idx.oublier_les_tours(id);
-            idx.evenements.remove(&id);
+            idx.places.oublier(id);
             idx.episodes.remove(&id);
             Ok(true)
         })
@@ -3142,124 +3043,24 @@ impl ChatStore for ObrainGraphStore {
         session_id: Uuid,
         events: Vec<ChatEventRecord>,
     ) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        self.ecrire(
-            move || events,
-            move |events, w: &mut Ecriture<'_>| {
-                let existe = w.index()?.chat.sessions.contains_key(&session_id);
-                if !existe {
-                    return Ok(());
-                }
-                let mut nouvelles = Vec::with_capacity(events.len());
-                for ev in &events {
-                    let noeud = creer_noeud(w, EVENEMENT, proprietes_evenement(session_id, ev))?;
-                    nouvelles.push(EntreeEvenement {
-                        noeud,
-                        evenement: ev.clone(),
-                        tour: None,
-                    });
-                }
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                let vec = etat.chat.evenements.entry(session_id).or_default();
-                vec.extend(nouvelles);
-                vec.sort_by(|a, b| a.evenement.seq.cmp(&b.evenement.seq));
-                Ok(())
-            },
-        )
-        .await
+        let evenements = events.into_iter().map(|e| (e, Vec::new())).collect();
+        self.garder_des_evenements(session_id, evenements).await
     }
 
-    /// The record and its provenance are properties of ONE node, set between the
-    /// `BROUILLON` marker and its removal by the same `creer_noeud`, then made durable
-    /// by the same `rendre_durable` and indexed by the same step as `store_chat_events`.
-    /// An interruption leaves a draft (purged when the store reopens) or the whole line.
     async fn store_attributed_chat_event(
         &self,
         session_id: Uuid,
         event: crate::chat::provenance::AttributedChatEvent,
     ) -> Result<()> {
-        self.ecrire(
-            move || event,
-            move |event, w: &mut Ecriture<'_>| {
-                let existe = w.index()?.chat.sessions.contains_key(&session_id);
-                if !existe {
-                    return Ok(());
-                }
-                let mut proprietes = proprietes_evenement(session_id, &event.record);
-                proprietes.push((
-                    crate::chat::provenance::PROVENANCE_ACTOR_KEY,
-                    Value::from(event.provenance.actor.to_string()),
-                ));
-                proprietes.push((
-                    crate::chat::provenance::PROVENANCE_VISIBLE_TEXT_KEY,
-                    Value::from(event.visible_text.clone()),
-                ));
-                let noeud = creer_noeud(w, EVENEMENT, proprietes)?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                let vec = etat.chat.evenements.entry(session_id).or_default();
-                vec.push(EntreeEvenement {
-                    noeud,
-                    evenement: event.record,
-                    tour: None,
-                });
-                vec.sort_by(|a, b| a.evenement.seq.cmp(&b.evenement.seq));
-                Ok(())
-            },
-        )
-        .await
+        self.garder_un_evenement_attribue(session_id, event).await
     }
 
-    /// Private read, scoped to `(session, event)`: the properties are read from the
-    /// node itself, never from the indexed record, so the ordinary readers stay blind.
-    /// Two lines of the pair are ambiguous and refused; the decoding is the shared one
-    /// (`decode_stored_provenance`: absent, valid, or refused).
     async fn get_chat_event_provenance(
         &self,
         session_id: Uuid,
         event_id: Uuid,
     ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
-        use crate::chat::provenance::{
-            decode_stored_provenance, RawProp, PROVENANCE_ACTOR_KEY, PROVENANCE_VISIBLE_TEXT_KEY,
-        };
-        self.lire(move |db, etat| {
-            let lignes: Vec<&EntreeEvenement> = etat
-                .chat
-                .evenements
-                .get(&session_id)
-                .into_iter()
-                .flatten()
-                .filter(|e| e.evenement.id == event_id)
-                .collect();
-            let entree = match lignes.as_slice() {
-                [] => return Ok(None),
-                [entree] => *entree,
-                _ => {
-                    return Err(anyhow!(
-                        "{} lignes portent l'événement {event_id} de la session {session_id} : ambigu, refusé",
-                        lignes.len()
-                    ))
-                }
-            };
-            let n = db.get_node(entree.noeud).ok_or_else(|| {
-                anyhow!("nœud indexé {:?} mais absent de la base", entree.noeud)
-            })?;
-            let brut = |cle: &str| match n.get_property(cle) {
-                None | Some(Value::Null) => RawProp::Absent,
-                Some(v) => v
-                    .as_str()
-                    .map(|s| RawProp::Text(s.to_string()))
-                    .unwrap_or(RawProp::NotText),
-            };
-            decode_stored_provenance(
-                &entree.evenement.event_type,
-                brut(PROVENANCE_ACTOR_KEY),
-                brut(PROVENANCE_VISIBLE_TEXT_KEY),
-            )
-        })
+        self.provenance_d_un_evenement(session_id, event_id).await
     }
 
     async fn get_chat_events(
@@ -3268,21 +3069,7 @@ impl ChatStore for ObrainGraphStore {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<ChatEventRecord>> {
-        self.lire(move |_, etat| {
-            let mut v: Vec<ChatEventRecord> = etat
-                .chat
-                .evenements
-                .get(&session_id)
-                .into_iter()
-                .flatten()
-                .filter(|e| e.evenement.seq > after_seq)
-                .map(|e| e.evenement.clone())
-                .collect();
-            v.sort_by(|a, b| a.seq.cmp(&b.seq));
-            // `LIMIT 0` is no row, as on Neo4j (a negative limit too: see module doc).
-            v.truncate(usize::try_from(limit).unwrap_or(0));
-            Ok(v)
-        })
+        self.evenements_apres(session_id, after_seq, limit).await
     }
 
     async fn get_chat_events_paginated(
@@ -3291,100 +3078,23 @@ impl ChatStore for ObrainGraphStore {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<ChatEventRecord>> {
-        self.lire(move |_, etat| {
-            let mut v: Vec<ChatEventRecord> = etat
-                .chat
-                .evenements
-                .get(&session_id)
-                .into_iter()
-                .flatten()
-                .map(|e| e.evenement.clone())
-                .collect();
-            v.sort_by(|a, b| a.seq.cmp(&b.seq));
-            let o = offset.max(0) as usize;
-            let l = limit.max(0) as usize;
-            Ok(v.into_iter().skip(o).take(l).collect())
-        })
+        self.page_d_evenements(session_id, offset, limit).await
     }
 
     async fn count_chat_events(&self, session_id: Uuid) -> Result<i64> {
-        self.lire(|_, etat| {
-            Ok(etat
-                .chat
-                .evenements
-                .get(&session_id)
-                .map(|v| v.len() as i64)
-                .unwrap_or(0))
-        })
+        self.nombre_d_evenements(session_id).await
     }
 
     async fn get_attention_events(&self, session_ids: &[Uuid]) -> Result<Vec<ChatEventRecord>> {
-        let ids: HashSet<Uuid> = session_ids.iter().copied().collect();
-        const TYPES: [&str; 5] = [
-            "permission_request",
-            "permission_decision",
-            "ask_user_question",
-            "user_message",
-            "session_error",
-        ];
-        self.lire(move |_, etat| {
-            let mut v: Vec<ChatEventRecord> = Vec::new();
-            for sid in &ids {
-                if let Some(evts) = etat.chat.evenements.get(sid) {
-                    for e in evts {
-                        if TYPES.contains(&e.evenement.event_type.as_str()) {
-                            let mut ev = e.evenement.clone();
-                            if ev.event_type == "user_message" {
-                                ev.data = String::new();
-                            }
-                            v.push(ev);
-                        }
-                    }
-                }
-            }
-            v.sort_by(|a, b| (a.session_id, a.seq).cmp(&(b.session_id, b.seq)));
-            Ok(v)
-        })
+        self.evenements_a_surveiller(session_ids).await
     }
 
     async fn get_latest_chat_event_seq(&self, session_id: Uuid) -> Result<i64> {
-        self.lire(|_, etat| {
-            Ok(etat
-                .chat
-                .evenements
-                .get(&session_id)
-                .into_iter()
-                .flatten()
-                .map(|e| e.evenement.seq)
-                .max()
-                .unwrap_or(0))
-        })
+        self.dernier_numero(session_id).await
     }
 
     async fn delete_chat_events(&self, session_id: Uuid) -> Result<()> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let noeuds: Vec<NodeId> = w
-                    .index()?
-                    .chat
-                    .evenements
-                    .get(&session_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|e| e.noeud)
-                    .collect();
-                for n in noeuds {
-                    detacher(w, n)?;
-                }
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.chat.oublier_les_tours(session_id);
-                etat.chat.evenements.remove(&session_id);
-                Ok(())
-            },
-        )
-        .await
+        self.supprimer_les_evenements(session_id).await
     }
 
     // ------------------------------------------------------------------

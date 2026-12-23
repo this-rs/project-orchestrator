@@ -511,7 +511,7 @@ mod with_the_feature {
         );
         // An empty marker file is still not a PO base: the content is checked. Nor is a base that
         // an earlier PO wrote in another shape.
-        for marker in ["", "schema = 1\n"] {
+        for marker in ["", "schema = 1\n", "schema = 2\n"] {
             std::fs::write(base.join(MARQUEUR_PO), marker).unwrap();
             let msg = format!(
                 "{:#}",

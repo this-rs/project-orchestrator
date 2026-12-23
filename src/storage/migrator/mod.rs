@@ -695,6 +695,7 @@ impl Migrator for Neo4jToObrain {
         let store =
             tokio::task::spawn_blocking(move || ObrainGraphStore::open(dest, Creation::Interdite))
                 .await??;
+        let events = store.reprendre_les_conversations().await?;
         let search = store.recherche();
         let written = search.rebatir().await?;
         let messages = match &self.messages {
@@ -705,6 +706,7 @@ impl Migrator for Neo4jToObrain {
         tracing::info!(
             ?written,
             messages,
+            events,
             "storage migration: the search is built from the copy, with what was said"
         );
         Ok(())
