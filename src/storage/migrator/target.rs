@@ -278,7 +278,7 @@ impl TargetWriter {
     /// Properties of the nodes of slots `first..first + batch.len()`, whose labels are these.
     pub fn node_props(&self, first: u32, labels: &[&str], mut batch: Vec<Props>) -> Result<u64> {
         for (label, props) in labels.iter().zip(&mut batch) {
-            props.extend(etiquettes::ecrite(label).1);
+            props.extend(etiquettes::en_plus(label, props.is_empty()));
         }
         self.db
             .bulk_import_props(first, &batch)
@@ -463,6 +463,42 @@ mod tests {
         // The copy itself does not mark the base PO: the marker goes in only
         // after the read-back and the fingerprint comparison (see `copy`).
         assert!(!dest.join(crate::obrain::MARQUEUR_PO).exists());
+    }
+
+    /// Neo4j may hold nodes without a property, of a label that PO does not know: linked, or by themselves.
+    /// They are not what a stop leaves of a creation, and PO opens the copy again and again with them.
+    #[test]
+    fn a_node_that_says_nothing_is_copied_like_the_others() {
+        let d = dir();
+        let dest = d.path().join("base");
+        let labels = ["Kept", "Forgotten", "Forgotten", "Forgotten"];
+        let types = ["KEEPS", "KEEPS"];
+        // The second one is led to, the third leads somewhere, the last is alone.
+        let (src, dst) = ([1, 3], [2, 1]);
+        let props = vec![vec![("x", Value::Int64(1))], vec![], vec![], vec![]];
+        let w = TargetWriter::create(&dest).unwrap();
+        w.structure(&labels, &src, &dst, &types).unwrap();
+        w.node_props(1, &labels, props.clone()).unwrap();
+        w.edge_props(1, &[vec![], vec![]]).unwrap();
+        w.finish().unwrap();
+        let mut expected = Prints::default();
+        for (n, (label, props)) in labels.iter().zip(&props).enumerate() {
+            let print = node_print(label, n as u64 + 1, props);
+            let of_the_label = expected.nodes.entry(label.to_string());
+            of_the_label.or_default().add(print);
+        }
+        for ((edge, src), dst) in types.iter().zip(src).zip(dst) {
+            let print = edge_print(edge, src, dst, &vec![]);
+            let of_the_type = expected.relationships.entry(edge.to_string());
+            of_the_type.or_default().add(print);
+        }
+        crate::obrain::write_base_marker(&dest).unwrap();
+        for opening in 0..3 {
+            let read = read_back(&dest, 4, 2).unwrap();
+            assert_eq!(expected.first_difference(&read), None, "{opening}");
+            assert_eq!(opening_report(&dest).unwrap(), Default::default());
+        }
+        assert_eq!(engine_counts(&dest).unwrap().0["Forgotten"], 3);
     }
 
     #[test]

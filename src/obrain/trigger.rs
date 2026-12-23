@@ -155,7 +155,7 @@ pub(super) fn uuid_facultatif(get: Lecteur, cle: &str, quoi: &str) -> Result<Opt
 }
 
 /// A required date, in the three stored shapes (ISO string, `Timestamp`,
-/// `ZonedDatetime`): the migrator writes `ZonedDatetime`, which a string-only
+/// `ZonedDatetime`): the migrator wrote `ZonedDatetime`, which a string-only
 /// read refused (G6: 27 489 trigger firings quarantined at open).
 pub(super) fn date_requise(get: Lecteur, cle: &str, quoi: &str) -> Result<DateTime<Utc>> {
     date_facultative(get, cle, quoi)?.ok_or_else(|| anyhow!("{quoi} sans propriété `{cle}`"))
@@ -1301,7 +1301,7 @@ mod tests {
 
     /// G6 — 27 489 `TriggerFiring` (and alerts, hooks, triggers) quarantined at
     /// open with « `fired_at` n'est pas une chaîne (ZonedDatetime(…)) »: the
-    /// migrator writes `ZonedDatetime`. The date helpers read it, keep the
+    /// migrator wrote `ZonedDatetime`. The date helpers read it, keep the
     /// instant, and still refuse what is really absent or unreadable.
     #[test]
     fn the_date_helpers_read_the_migrators_zoned_datetime() {

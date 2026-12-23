@@ -190,7 +190,7 @@ fn lire_decision(get: &dyn Fn(&str) -> Option<Value>) -> Result<DecisionNode> {
     let decided_by = chaine("decided_by").unwrap_or_default();
     // ABSENT keeps Neo4j's own default; PRESENT-but-unreadable is an error, so
     // the decision is quarantined by name instead of being dated with the time
-    // of the read. The migrator writes `ZonedDatetime`, which `as_str()` — the
+    // of the read. The migrator wrote `ZonedDatetime`, which `as_str()` — the
     // shape this used — could not see at all.
     let decided_at = match super::date_propriete(get, "decided_at")? {
         Some(d) => d,

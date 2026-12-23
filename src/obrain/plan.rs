@@ -165,7 +165,7 @@ fn lire_plan(get: &dyn Fn(&str) -> Option<Value>) -> Result<(PlanNode, String)> 
         .ok_or_else(|| anyhow!("nœud Plan sans propriété `id` lisible"))?;
     let requise =
         |cle: &str| chaine(cle).ok_or_else(|| anyhow!("plan {id} sans propriété `{cle}`"));
-    // Required, in the three stored shapes: the migrator writes `ZonedDatetime`,
+    // Required, in the three stored shapes: the migrator wrote `ZonedDatetime`,
     // which a string-only read took for an ABSENT property (G6: 1 154 plans, then
     // their 6 623 tasks, quarantined at open).
     let created_at: DateTime<Utc> = super::date_propriete(get, "created_at")

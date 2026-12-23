@@ -304,7 +304,7 @@ fn decoder_note(
 ) -> Result<EntreeNote> {
     let chaine = |cle: &str| get(cle).and_then(|v| v.as_str().map(str::to_string));
     // The three shapes a stored date can take: ISO string, `Timestamp` (obrain's
-    // `datetime()`), `ZonedDatetime` (what the migrator writes). A PRESENT but
+    // `datetime()`), `ZonedDatetime` (what the copy wrote at first). A PRESENT but
     // unreadable date is an error, so this node is quarantined by name — read as
     // undated instead, it is how 130 713 migrated nodes were lost.
     let instant = |cle: &str| super::date_propriete(get, cle);

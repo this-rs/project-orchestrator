@@ -33,7 +33,7 @@
 //! of the value: that is the spike's oracle (`valueType()` / `toString()` computed
 //! by the server, run by hand on the 33 GB copy: 1 649 integers checked, which
 //! is how the neo4rs defect was found). The conversion is covered by unit tests
-//! (`conv.rs`) and its known narrowings are counted and logged ([`Losses`]).
+//! (`conv.rs`), and what it cannot keep refuses the copy by name ([`Losses`]).
 //!
 //! Limits inherited from the engine's bulk path: one label per node (a node with
 //! several labels refuses the copy by name), and the whole relationship list is
@@ -43,7 +43,7 @@
 mod conv;
 mod target;
 
-use super::migrate::{CopyReport, Migrator, PerTypeCounts};
+use super::migrate::{Migrator, PerTypeCounts};
 use crate::meilisearch::KeptMessages;
 use crate::obrain::ObrainSearchStore;
 use anyhow::{Context, Result};
@@ -186,10 +186,7 @@ async fn counts(graph: &Graph, cypher: &str) -> Result<BTreeMap<String, usize>> 
     Ok(out)
 }
 
-/// `label` is the label of the node the row belongs to (`""` for a link): the
-/// conversion of a few `(label, property)` pairs is stricter than the general
-/// rule, see `conv::note_signed_instant`.
-fn props_of(row: &Row, label: &str, losses: &mut Losses) -> Result<Props> {
+fn props_of(row: &Row, losses: &mut Losses) -> Result<Props> {
     // A row that does not carry its properties as a map is a FAILED READ, not an
     // entity without properties: reading it as empty would make the fingerprint
     // agree on a loss.
@@ -200,18 +197,8 @@ fn props_of(row: &Row, label: &str, losses: &mut Losses) -> Result<Props> {
     };
     let mut props = Props::with_capacity(map.value.len());
     for (k, v) in &map.value {
-        // D02b: a signed instant that has an exact representation takes it
-        // (conv::signed_instant_text); everything else — and the #1307 guard —
-        // follows the general rule below, unchanged.
-        let value = match conv::signed_instant_text(label, k.value.as_str(), v) {
-            Some(exact) => exact,
-            None => {
-                let value = import_value(k.value.as_str(), v, losses)
-                    .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
-                conv::note_signed_instant(label, k.value.as_str(), v, losses);
-                value
-            }
-        };
+        let value = import_value(k.value.as_str(), v, losses)
+            .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
         props.push((intern(&k.value), value));
     }
     Ok(props)
@@ -415,7 +402,7 @@ async fn copy_into(
                     src: row.get("s")?,
                     dst: row.get("d")?,
                     kind: t2.index(&row.get::<String>("t")?)?,
-                    props: props_of(row, "", &mut losses)?,
+                    props: props_of(row, &mut losses)?,
                 });
             }
             Ok((v, losses))
@@ -514,7 +501,7 @@ async fn copy_into(
                 (first..first + size).contains(&rank),
                 "node {id} answered outside its batch"
             );
-            packet[rank - first] = props_of(row, ln2[lk2[rank] as usize].as_str(), &mut losses)?;
+            packet[rank - first] = props_of(row, &mut losses)?;
             seen[rank - first] = true;
         }
         // The source is read live, not frozen: a node deleted since phase A is
@@ -577,7 +564,7 @@ async fn copy_into(
 }
 
 /// What follows the write, on the written base `dest`: the read-back from disk
-/// and the fingerprint comparison, then the opening check, then the report.
+/// and the fingerprint comparison, then the opening check.
 ///
 /// The opening check is what makes "zero quarantine" a PRODUCTION rule and not
 /// only a test: the read-back uses the raw engine and sees nothing of PO's
@@ -587,13 +574,7 @@ async fn copy_into(
 /// repair anything. PO's own base marker has to be written first (PO's open
 /// refuses a base without it); it is removed again on a refusal, and the caller
 /// cleans the directory.
-async fn finish_copy(
-    dest: &Path,
-    expected: &Prints,
-    nodes: u64,
-    links: u64,
-    losses: &Losses,
-) -> Result<CopyReport> {
+async fn finish_copy(dest: &Path, expected: &Prints, nodes: u64, links: u64) -> Result<()> {
     let dest = dest.to_path_buf();
     let read_dest = dest.clone();
     let read =
@@ -624,16 +605,7 @@ async fn finish_copy(
         links,
         "storage migration: content fingerprint verified, PO opens the copy with an empty report"
     );
-    if losses.sub_microsecond > 0 {
-        tracing::warn!(
-            datetimes = losses.sub_microsecond,
-            "storage migration: datetimes truncated to the microsecond (obrain stores no \
-             finer); the fingerprint is computed on the truncated values and cannot see this"
-        );
-    }
-    Ok(CopyReport {
-        sub_microsecond_datetimes: losses.sub_microsecond,
-    })
+    Ok(())
 }
 
 /// All that was said in the conversations, a page at a time.
@@ -666,10 +638,6 @@ impl Migrator for Neo4jToObrain {
     }
 
     async fn copy(&self, dest: &Path) -> Result<()> {
-        self.copy_reporting(dest).await.map(|_| ())
-    }
-
-    async fn copy_reporting(&self, dest: &Path) -> Result<CopyReport> {
         let graph = self.connect().await?;
         let (expected, nodes, links, losses) =
             copy_into(&graph, &self.tuning, self.before_properties.as_ref(), dest).await?;
@@ -679,12 +647,12 @@ impl Migrator for Neo4jToObrain {
             anyhow::bail!("the copy would lose information — {why}");
         }
         if losses != Losses::default() {
-            tracing::info!(?losses, "storage migration: documented narrowings");
+            tracing::info!(?losses, "storage migration: values kept in another form");
         }
         if let Some(hook) = &self.after_write {
             hook(dest)?;
         }
-        finish_copy(dest, &expected, nodes, links, &losses).await
+        finish_copy(dest, &expected, nodes, links).await
     }
 
     /// The graph has nothing of what Meilisearch held: the notes, the decisions and the files are searched
@@ -750,10 +718,10 @@ mod tests {
     fn a_row_whose_properties_are_not_a_map_fails_instead_of_reading_empty() {
         let mut l = Losses::default();
         let not_a_map = row(&["p"], vec![BoltType::Integer(neo4rs::BoltInteger::new(1))]);
-        let err = props_of(&not_a_map, "", &mut l).unwrap_err().to_string();
+        let err = props_of(&not_a_map, &mut l).unwrap_err().to_string();
         assert!(err.contains("not a map"), "{err}");
         let absent = row(&["i"], vec![BoltType::Integer(neo4rs::BoltInteger::new(1))]);
-        let err = props_of(&absent, "", &mut l).unwrap_err().to_string();
+        let err = props_of(&absent, &mut l).unwrap_err().to_string();
         assert!(err.contains("cannot be read"), "{err}");
         let empty = row(
             &["p"],
@@ -761,39 +729,7 @@ mod tests {
                 value: Default::default(),
             })],
         );
-        assert!(props_of(&empty, "", &mut l).unwrap().is_empty());
-    }
-
-    /// The row converter preserves all nanoseconds of the signed property.
-    /// The same property on another label follows the counted narrowing rule.
-    #[test]
-    fn a_tombstone_row_preserves_nanoseconds_and_a_note_row_counts_truncation() {
-        let mut props = std::collections::HashMap::new();
-        props.insert(
-            neo4rs::BoltString::new("issued_at"),
-            BoltType::DateTime(neo4rs::BoltDateTime::from(
-                chrono::DateTime::parse_from_rfc3339("2026-11-20T10:00:00.123456789Z").unwrap(),
-            )),
-        );
-        let r = row(
-            &["p"],
-            vec![BoltType::Map(neo4rs::BoltMap { value: props })],
-        );
-
-        let mut l = Losses::default();
-        let converted = props_of(&r, "Tombstone", &mut l).unwrap();
-        let [("issued_at", obrain_common::types::Value::String(instant))] = converted.as_slice()
-        else {
-            panic!("unexpected Tombstone properties: {converted:?}");
-        };
-        assert_eq!(instant.as_str(), "2026-11-20T10:00:00.123456789Z");
-        check_no_refusal(&l).unwrap();
-        assert_eq!(l, Losses::default());
-
-        let mut l = Losses::default();
-        props_of(&r, "Note", &mut l).unwrap();
-        check_no_refusal(&l).expect("the accepted truncation still passes elsewhere");
-        assert_eq!(l.sub_microsecond, 1, "and it is still counted");
+        assert!(props_of(&empty, &mut l).unwrap().is_empty());
     }
 
     // ── The checks that follow the write, without Neo4j ───────────────────
@@ -816,10 +752,6 @@ mod tests {
                 .add(node_print(l, (i + 1) as u64, p));
         }
         expected
-    }
-
-    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> {
-        chrono::DateTime::parse_from_rfc3339(s).unwrap()
     }
 
     /// DEFECT A. A `Plan` node with no readable status is written, counted and
@@ -850,7 +782,7 @@ mod tests {
         assert!(!report.en_quarantaine.is_empty(), "{report:?}");
         std::fs::remove_file(dest.join(crate::obrain::MARQUEUR_PO)).unwrap();
 
-        let err = finish_copy(&dest, &expected, 1, 0, &Losses::default())
+        let err = finish_copy(&dest, &expected, 1, 0)
             .await
             .unwrap_err()
             .to_string();
@@ -871,88 +803,8 @@ mod tests {
             vec![("k", obrain_common::types::Value::String("v".into()))],
         )];
         let expected = write_base(&dest, &nodes);
-        let r = finish_copy(&dest, &expected, 1, 0, &Losses::default())
-            .await
-            .unwrap();
-        assert_eq!(r, CopyReport::default());
+        finish_copy(&dest, &expected, 1, 0).await.unwrap();
         assert!(dest.join(crate::obrain::MARQUEUR_PO).is_file());
-    }
-
-    /// DEFECT B. Three datetimes, two with nanoseconds that are not a multiple
-    /// of 1000: the count is exactly 2, it reaches the copy result, and the copy
-    /// still succeeds (the acceptance policy is unchanged).
-    #[tokio::test]
-    async fn truncated_datetimes_are_counted_exactly_and_reported_by_the_copy() {
-        let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("base");
-        let mut losses = Losses::default();
-        let dates = [
-            at("2026-11-20T10:00:00.123456789+01:00"),
-            at("2026-11-20T10:00:00.123456000+01:00"),
-            at("2026-11-20T10:00:00.000000001Z"),
-        ];
-        let nodes: Vec<(&'static str, Props)> = dates
-            .iter()
-            .map(|c| ("Probe", vec![("at", conv::zoned(*c, &mut losses).unwrap())]))
-            .collect();
-        assert_eq!(losses.sub_microsecond, 2);
-        assert_eq!(losses.refusal(), None);
-        let expected = write_base(&dest, &nodes);
-        let report = finish_copy(&dest, &expected, 3, 0, &losses).await.unwrap();
-        assert_eq!(report.sub_microsecond_datetimes, 2);
-    }
-
-    /// DEFECT B, reversible variant (test only, not wired in the copy): a
-    /// companion integer `<key>__nanos` makes the round trip exact. Without it
-    /// the value read back differs from the source.
-    #[test]
-    fn a_nanos_companion_property_makes_the_datetime_round_trip_exact() {
-        use obrain_common::types::Value;
-        let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("base");
-        let sources = [
-            at("2026-11-20T10:00:00.123456789+01:00"),
-            at("1969-07-20T20:17:40.999999999Z"),
-            at("2026-11-20T10:00:00.5Z"),
-        ];
-        let mut l = Losses::default();
-        let nodes: Vec<(&'static str, Props)> = sources
-            .iter()
-            .map(|c| {
-                (
-                    "Probe",
-                    vec![
-                        ("at", conv::zoned(*c, &mut l).unwrap()),
-                        (
-                            "at__nanos",
-                            Value::Int64(conv::sub_micro_remainder(*c).unwrap()),
-                        ),
-                    ],
-                )
-            })
-            .collect();
-        write_base(&dest, &nodes);
-        let db = obrain_engine::ObrainDB::open_read_only(&dest).unwrap();
-        let mut plain_equal = 0;
-        for (i, c) in sources.iter().enumerate() {
-            let n = db
-                .store()
-                .get_node(obrain_common::types::NodeId(i as u64 + 1))
-                .unwrap();
-            let Some(Value::ZonedDatetime(z)) = n.properties.get(&"at".into()).cloned() else {
-                panic!("no datetime read back")
-            };
-            let Some(Value::Int64(rem)) = n.properties.get(&"at__nanos".into()).cloned() else {
-                panic!("no companion read back")
-            };
-            let source = c.timestamp_nanos_opt().unwrap();
-            let micros_only = z.as_timestamp().as_nanos();
-            if micros_only == source {
-                plain_equal += 1;
-            }
-            assert_eq!(micros_only + rem, source, "exact with the companion: {c}");
-        }
-        assert_eq!(plain_equal, 1, "without it only the round date survives");
     }
 
     #[test]

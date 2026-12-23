@@ -340,11 +340,7 @@ async fn signed_tombstones_survive_the_copy_and_po_verifies_them_after_reopening
     ]);
     assert_eq!(source_counts.nodes, expected_nodes);
     assert!(source_counts.relationships.is_empty());
-    let copy = migrator
-        .copy_reporting(&base)
-        .await
-        .expect("an exactly representable signed instant is copied");
-    assert_eq!(copy.sub_microsecond_datetimes, 0);
+    migrator.copy(&base).await.expect("the instants are copied");
     assert!(base_marker_valid(&base));
     assert_eq!(migrator.target_counts(&base).await.unwrap(), source_counts);
 

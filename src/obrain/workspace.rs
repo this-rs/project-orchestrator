@@ -590,7 +590,7 @@ fn id_requis(get: Get<'_>, cle: &str, quoi: &str) -> Result<Uuid> {
 
 fn date_requise(get: Get<'_>, cle: &str, quoi: &str) -> Result<DateTime<Utc>> {
     // The three stored shapes (ISO string, Timestamp, ZonedDatetime), never the
-    // string only: the migrator writes `ZonedDatetime`, and a string-only read
+    // string only: the migrator wrote `ZonedDatetime`, and a string-only read
     // quarantined every migrated node as if its date were absent.
     super::date_propriete(get, cle)?.ok_or_else(|| anyhow!("{quoi} sans propriété `{cle}`"))
 }

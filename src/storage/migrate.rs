@@ -50,8 +50,9 @@ pub const DONE_MARKER: &str = ".po-migration-done";
 /// the source. Its presence leaves the return to `default` unproved.
 pub const ROLLBACK_MARKER: &str = ".po-migration-rolled-back";
 
-/// Version of the [`DONE_MARKER`] content.
-const MARKER_VERSION: u64 = 1;
+/// Version of the [`DONE_MARKER`] content. 2: the copy has the dates to the nanosecond. One that an
+/// older version marked may have cut them to the microsecond: it is refused, and made again.
+const MARKER_VERSION: u64 = 2;
 
 /// Suffix of the lock file that serializes a migration across processes. It
 /// lives NEXT TO the target directory (`<parent>/.<name>.po-migration.lock`),
@@ -291,16 +292,6 @@ pub fn decide(
 
 // ── The startup orchestration ───────────────────────────────────────────────
 
-/// What a copy accepted without failing: documented narrowings, reported so
-/// they are visible (traces, final marker) instead of silent.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CopyReport {
-    /// Datetimes truncated to the microsecond (obrain stores no finer). The
-    /// content fingerprint is computed on the already truncated values and
-    /// cannot see this; the count is the only trace of it.
-    pub sub_microsecond_datetimes: u64,
-}
-
 /// The data-copy seam. The real migrator (reading Neo4j, writing obrain) is
 /// `storage::migrator::Neo4jToObrain` (feature `obrain-backend`); PO drives it
 /// through this trait and owns the gate and the decision. An implementation READS the source and WRITES only to
@@ -312,12 +303,6 @@ pub trait Migrator: Send + Sync {
     /// Copy the source into `dest` (an existing, empty directory owned by the
     /// target).
     async fn copy(&self, dest: &Path) -> anyhow::Result<()>;
-    /// [`Migrator::copy`], and what the copy accepted along the way. The default
-    /// copies and reports nothing; the real migrator overrides it.
-    async fn copy_reporting(&self, dest: &Path) -> anyhow::Result<CopyReport> {
-        self.copy(dest).await?;
-        Ok(CopyReport::default())
-    }
     /// Per-type counts of what `dest` now holds, read back from the target.
     async fn target_counts(&self, dest: &Path) -> anyhow::Result<PerTypeCounts>;
     /// Writes in the verified copy what the source kept beside its graph: the documents that
@@ -568,12 +553,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// Write the [`DONE_MARKER`] durably: a non-empty JSON body (version, source,
 /// target, time, the VERIFIED counts), written to a temporary file, fsynced,
 /// renamed, and the directory fsynced.
-fn write_marker(
-    dest: &Path,
-    req: &MigrationRequest,
-    counts: &PerTypeCounts,
-    report: &CopyReport,
-) -> anyhow::Result<()> {
+fn write_marker(dest: &Path, req: &MigrationRequest, counts: &PerTypeCounts) -> anyhow::Result<()> {
     use std::io::Write;
     let body = serde_json::json!({
         "version": MARKER_VERSION,
@@ -582,10 +562,6 @@ fn write_marker(
         "verified_at": chrono::Utc::now().to_rfc3339(),
         "nodes": counts.nodes,
         "relationships": counts.relationships,
-        // Additive field (version unchanged: `read_marker` ignores unknown
-        // keys, and a marker without it reads as before). Only the narrowings
-        // the copy ACCEPTED, so that they stay visible after the fact.
-        "narrowings": { "sub_microsecond_datetimes": report.sub_microsecond_datetimes },
     });
     let tmp = dest.join(format!("{DONE_MARKER}.tmp"));
     {
@@ -628,7 +604,10 @@ fn read_marker(dest: &Path) -> anyhow::Result<Option<serde_json::Value>> {
     let v: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| invalid(&format!("not JSON: {e}")))?;
     if v["version"] != MARKER_VERSION {
-        return Err(invalid("unknown version"));
+        let its = &v["version"];
+        return Err(invalid(&format!(
+            "version {its} instead of {MARKER_VERSION}"
+        )));
     }
     if !v["nodes"].is_object() || !v["relationships"].is_object() {
         return Err(invalid("no verified counts"));
@@ -673,15 +652,15 @@ async fn copy_and_verify(
     req: &MigrationRequest,
     dest: &Path,
     migrator: &dyn Migrator,
-) -> Result<(PerTypeCounts, CopyReport), String> {
+) -> Result<PerTypeCounts, String> {
     let src = migrator
         .source_counts()
         .await
         .map_err(|e| format!("source unreadable: {e}"))?;
     std::fs::create_dir_all(dest)
         .map_err(|e| format!("cannot create the target {}: {e}", dest.display()))?;
-    let report = migrator
-        .copy_reporting(dest)
+    migrator
+        .copy(dest)
         .await
         .map_err(|e| format!("copy failed: {e}"))?;
     // The source is read live, not frozen (see `storage::migrator`): re-read its
@@ -716,7 +695,7 @@ async fn copy_and_verify(
         .complete(dest)
         .await
         .map_err(|e| format!("the copy could not be completed: {e:#}"))?;
-    Ok((src, report))
+    Ok(src)
 }
 
 /// Run the startup migration. The caller holds `_held` (the read-only scope of
@@ -800,8 +779,8 @@ pub async fn run_startup_migration(
         );
     }
     match copy_and_verify(req, &dest, migrator).await {
-        Ok((counts, report)) => {
-            write_marker(&dest, req, &counts, &report).map_err(|e| {
+        Ok(counts) => {
+            write_marker(&dest, req, &counts).map_err(|e| {
                 anyhow::anyhow!(
                     "storage migration refused: verified, but the marker {DONE_MARKER} could not \
                      be written in {}: {e}",
@@ -1110,24 +1089,6 @@ mod tests {
                 .unwrap_or(true),
             "the copy was removed"
         );
-    }
-
-    #[tokio::test]
-    async fn the_marker_records_the_accepted_narrowings_and_stays_readable() {
-        let dir = tempfile::tempdir().unwrap();
-        let req = request(&dir.path().join("base"));
-        std::fs::create_dir_all(dir.path()).unwrap();
-        let report = CopyReport {
-            sub_microsecond_datetimes: 5,
-        };
-        write_marker(dir.path(), &req, &data(), &report).unwrap();
-        let v = read_marker(dir.path()).unwrap().expect("valid marker");
-        assert_eq!(v["narrowings"]["sub_microsecond_datetimes"], 5);
-        // A marker written before the field existed still reads.
-        let mut old = v.clone();
-        old.as_object_mut().unwrap().remove("narrowings");
-        std::fs::write(dir.path().join(DONE_MARKER), old.to_string()).unwrap();
-        assert!(read_marker(dir.path()).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1569,7 +1530,7 @@ mod tests {
         let dest = root.path().join("base");
         migrated(&gate, &dest).await;
         let marker = read_marker(&dest).unwrap().expect("valid marker");
-        assert_eq!(marker["version"], 1);
+        assert_eq!(marker["version"], 2);
         assert_eq!(marker["nodes"]["Note"], 7);
         assert_eq!(marker["relationships"]["LINKED_TO"], 4);
 
@@ -1580,7 +1541,12 @@ mod tests {
                 "foreign version",
                 r#"{"version":99,"nodes":{},"relationships":{}}"#,
             ),
-            ("no counts", r#"{"version":1}"#),
+            ("no counts", r#"{"version":2}"#),
+            (
+                "a copy that cut its dates",
+                r#"{"version":1,"nodes":{"Note":7},"relationships":{},
+                    "narrowings":{"sub_microsecond_datetimes":5}}"#,
+            ),
         ] {
             std::fs::write(dest.join(DONE_MARKER), body).unwrap();
             let ro = gate.enter();

@@ -75,6 +75,8 @@ const _: () = assert!(A_SON_BIT.len() < 64);
 /// The label of all the others, and the property where a node says its own.
 const PARTAGEE: &str = "Autre";
 const DITE: &str = "_etiquette";
+/// On a copied node that has nothing to say but its label: it is whole ([`achever`]).
+const NU: &str = "_nu";
 
 /// How a node of this label is written: the label that the engine is given, and the property that says the
 /// label when it is shared.
@@ -83,6 +85,13 @@ pub(crate) fn ecrite(etiquette: &str) -> (&str, Option<(&'static str, Value)>) {
         return (etiquette, None);
     }
     (PARTAGEE, Some((DITE, Value::from(etiquette))))
+}
+
+/// What a node of this label is given on top of its own properties, when it is copied whole.
+pub(crate) fn en_plus(etiquette: &str, sans_propriete: bool) -> Vec<(&'static str, Value)> {
+    let dite = ecrite(etiquette).1;
+    let nu = (sans_propriete && dite.is_some()).then(|| (NU, Value::from(true)));
+    dite.into_iter().chain(nu).collect()
 }
 
 /// A new node. That of a shared label is made in two writes: [`achever`] removes what a stop between them
@@ -141,7 +150,7 @@ pub(crate) fn du_lu(lu: &Node) -> Option<String> {
     dite_ou(donnee, || lu.get_property(DITE).cloned())
 }
 
-/// The properties of a node that was read, but for the one that says its label.
+/// The properties of a node that was read, but for those that its label takes.
 pub(crate) fn proprietes(lu: &Node) -> impl Iterator<Item = (&str, &Value)> {
     let partage = lu
         .labels
@@ -151,7 +160,7 @@ pub(crate) fn proprietes(lu: &Node) -> impl Iterator<Item = (&str, &Value)> {
         .properties
         .iter()
         .map(|(cle, valeur)| (cle.as_str(), valeur));
-    tenues.filter(move |(cle, _)| !partage || *cle != DITE)
+    tenues.filter(move |(cle, _)| !partage || ![DITE, NU].contains(cle))
 }
 
 fn dite_ou(donnee: &str, dite: impl FnOnce() -> Option<Value>) -> Option<String> {
@@ -187,8 +196,8 @@ pub(crate) fn comptes(db: &ObrainDB) -> BTreeMap<String, u64> {
     comptes
 }
 
-/// At open, before anything is read: a node of the shared label that says nothing but its label is a
-/// creation that a stop cut, and goes.
+/// At open, before anything is read: a node of the shared label that says nothing but its label, and leads
+/// nowhere, is a creation that a stop cut, and goes. One that was copied so says that it is whole.
 pub(super) fn achever(db: &ObrainDB, rapport: &mut RapportOuverture) {
     let store = db.store();
     for noeud in store.nodes_by_label(PARTAGEE) {

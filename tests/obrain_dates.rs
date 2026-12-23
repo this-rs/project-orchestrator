@@ -1,6 +1,6 @@
 //! PORT-DATES — a migrated date is READ, not replaced by the time of the read.
 //!
-//! The migrator writes `ZonedDatetime` (faithful to Neo4j's zoned `DateTime`),
+//! The migrator wrote `ZonedDatetime` (faithful to Neo4j's zoned `DateTime`) before it wrote texts,
 //! while the portage used to read dates with `as_str()` only: a `ZonedDatetime`
 //! was therefore indistinguishable from a missing property. Two consequences,
 //! both silent: `created_at` "absent" quarantined every migrated node, and
@@ -16,6 +16,7 @@ use std::path::Path;
 
 use chrono::{TimeZone, Utc};
 use obrain_common::types::{Timestamp, Value, ZonedDatetime};
+use project_orchestrator::neo4j::models::{PlanNode, PlanStatus};
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
     etiquettes, Creation, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
@@ -406,4 +407,63 @@ async fn a_required_created_at_written_as_a_zoned_datetime_does_not_quarantine_p
         note.created_at.timestamp_micros(),
         attendu.timestamp_micros()
     );
+}
+
+/// The texts of a copied base are not in the order of the instants that they say: an offset moves one, and a
+/// fraction that is there comes before none. PO orders the instants, its own dates among them, and what it
+/// changes in a plan leaves its date as it is.
+#[tokio::test]
+async fn copied_dates_are_ordered_by_their_instants() {
+    let said = [
+        "2026-11-20T10:00:00.25+01:00",
+        "2026-11-20T10:00:00Z",
+        "2026-11-20T10:00:00.5Z",
+    ];
+    let by_text = std::collections::BTreeSet::from(said);
+    assert!(!by_text.into_iter().eq(said), "or this proves nothing");
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    open(&base).await.close().await.unwrap();
+    let ids = [(); 3].map(|()| Uuid::new_v4());
+    write_foreign(&base, move |db| {
+        for (id, at) in ids.iter().zip(said) {
+            let plan = [
+                ("id", Value::from(id.to_string())),
+                ("title", Value::from("copied")),
+                ("description", Value::from("from Neo4j")),
+                ("status", Value::from("Draft")),
+                ("priority", Value::from(3_i64)),
+                ("created_by", Value::from("someone")),
+                ("created_at", Value::from(at)),
+            ];
+            db.create_node_with_props(&["Plan"], plan.to_vec());
+        }
+    })
+    .await;
+
+    let mut store = open(&base).await;
+    assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+    let since: PlanNode = serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4(), "title": "since", "description": "written here", "status": "draft",
+        "priority": 3, "created_by": "someone", "created_at": "2026-11-20T10:00:00.3Z",
+    }))
+    .unwrap();
+    store.create_plan(&since).await.unwrap();
+    let approved = PlanStatus::Approved;
+    store.update_plan_status(ids[1], approved).await.unwrap();
+    for _ in 0..2 {
+        let newest_first = store.list_active_plans().await.unwrap();
+        let newest_first: Vec<Uuid> = newest_first.iter().map(|plan| plan.id).collect();
+        assert_eq!(newest_first, [ids[2], since.id, ids[1], ids[0]]);
+        for (id, at) in ids.iter().zip(said) {
+            let plan = store.get_plan(*id).await.unwrap().unwrap();
+            assert_eq!(
+                plan.created_at,
+                at.parse::<chrono::DateTime<Utc>>().unwrap()
+            );
+        }
+        store.close().await.unwrap();
+        drop(store);
+        store = open(&base).await;
+    }
 }

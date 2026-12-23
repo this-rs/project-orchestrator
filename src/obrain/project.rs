@@ -278,7 +278,7 @@ impl IndexProjets {
 fn lire_projet(get: &dyn Fn(&str) -> Option<Value>) -> Result<ProjectNode> {
     let chaine = |cle: &str| get(cle).and_then(|v| v.as_str().map(str::to_string));
     // The three shapes a stored date can take: ISO string, `Timestamp` (obrain's
-    // `datetime()`), `ZonedDatetime` (what the migrator writes). A PRESENT but
+    // `datetime()`), `ZonedDatetime` (what the copy wrote at first). A PRESENT but
     // unreadable date is an error, so this node is quarantined by name — read as
     // undated instead, it is how 130 713 migrated nodes were lost.
 
@@ -287,7 +287,7 @@ fn lire_projet(get: &dyn Fn(&str) -> Option<Value>) -> Result<ProjectNode> {
         .ok_or_else(|| anyhow!("nœud Project sans propriété `id` lisible"))?;
     // OPTIONAL dates: unreadable = absent + warning (the node stays served).
     let instant = |cle: &str| super::date_optionnelle(get, cle, &format!("projet {id}"));
-    // Required, but read in the three stored shapes: the migrator writes
+    // Required, but read in the three stored shapes: the migrator wrote
     // `ZonedDatetime`, which an `as_str()` read could not see at all.
     let created_at = super::date_propriete(get, "created_at")?
         .ok_or_else(|| anyhow!("projet {id} sans propriété `created_at`"))?;
