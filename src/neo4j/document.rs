@@ -159,7 +159,7 @@ pub struct DocumentChunkHit {
 ///
 /// Unknown values fall back to plain text rather than failing the read: a
 /// document written by a newer build must still be listable by an older one.
-fn format_from_str(s: &str) -> DocumentFormat {
+pub(crate) fn format_from_str(s: &str) -> DocumentFormat {
     match s {
         "docx" => DocumentFormat::Docx,
         "pdf" => DocumentFormat::Pdf,
