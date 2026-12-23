@@ -20,4 +20,5 @@ pub mod personas;
 pub mod sharing;
 pub mod sweeps;
 pub mod throwaway;
+pub mod trajectories;
 pub mod vectors;

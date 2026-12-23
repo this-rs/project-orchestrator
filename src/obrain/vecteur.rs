@@ -45,14 +45,53 @@ impl Embedding {
     }
 
     pub(super) fn bloc(&self, modele: String) -> Value {
-        Value::List(
-            vec![
-                Value::Vector(self.valeurs.clone()),
-                Value::from(modele),
-                Value::from(Utc::now().to_rfc3339()),
-            ]
-            .into(),
-        )
+        bloc(&self.valeurs, modele)
+    }
+}
+
+/// Le bloc qui porte ces valeurs, même sans direction.
+pub(super) fn bloc(valeurs: &[f32], modele: String) -> Value {
+    let champs = vec![
+        Value::Vector(valeurs.into()),
+        Value::from(modele),
+        Value::from(Utc::now().to_rfc3339()),
+    ];
+    Value::List(champs.into())
+}
+
+/// Les valeurs d’un vecteur, et son modèle quand le bloc le dit.
+pub(super) type Valeurs = (Arc<[f32]>, Option<ArcStr>);
+
+/// Les valeurs d’un vecteur, lues du bloc de PO ou de la propriété d’un import.
+pub(super) fn valeurs(
+    cle_bloc: &str,
+    importe: &str,
+    get: impl Fn(&str) -> Option<Value>,
+) -> Result<Option<Valeurs>> {
+    match get(cle_bloc) {
+        Some(Value::List(champs)) => match champs.as_ref() {
+            [Value::Vector(v), Value::String(modele), Value::String(_)] => {
+                Ok(Some((v.clone(), Some(modele.clone()))))
+            }
+            _ => bail!("bloc d'embedding incomplet ou invalide"),
+        },
+        Some(_) => bail!("type du bloc d'embedding inattendu"),
+        None => match get(importe) {
+            None => Ok(None),
+            Some(Value::Vector(v)) => Ok(Some((v, None))),
+            // L’import peut préserver une valeur hors de la précision f32
+            // comme une liste. L’adaptateur Neo4j convertit aussi en f32.
+            Some(Value::List(v)) => {
+                let coordonnee = |x: &Value| match x {
+                    Value::Float64(n) => Ok(*n as f32),
+                    Value::Int64(n) => Ok(*n as f32),
+                    _ => Err(anyhow!("coordonnée non numérique")),
+                };
+                let v = v.iter().map(coordonnee).collect::<Result<Vec<_>>>()?;
+                Ok(Some((v.into(), None)))
+            }
+            Some(_) => bail!("type du vecteur importé inattendu"),
+        },
     }
 }
 
@@ -85,36 +124,13 @@ impl VecteurStocke {
         cle_bloc: &str,
         get: impl Fn(&str) -> Option<Value>,
     ) -> (Self, Option<ArcStr>) {
-        let (valeurs, modele) = match get(cle_bloc) {
-            Some(Value::List(champs)) => match champs.as_ref() {
-                [Value::Vector(v), Value::String(modele), Value::String(_)] => {
-                    (Ok(v.clone()), Some(modele.clone()))
-                }
-                _ => (Err(anyhow!("bloc d'embedding incomplet ou invalide")), None),
-            },
-            Some(_) => (Err(anyhow!("type du bloc d'embedding inattendu")), None),
-            None => {
-                let valeurs = match get("embedding") {
-                    None => return (Self::Absent, None),
-                    Some(Value::Vector(v)) => Ok(v),
-                    // L’import peut préserver une valeur hors de la précision f32
-                    // comme une liste. L’adaptateur Neo4j convertit aussi en f32.
-                    Some(Value::List(v)) => v
-                        .iter()
-                        .map(|x| match x {
-                            Value::Float64(n) => Ok(*n as f32),
-                            Value::Int64(n) => Ok(*n as f32),
-                            _ => Err(anyhow!("coordonnée non numérique")),
-                        })
-                        .collect::<Result<Vec<_>>>()
-                        .map(Arc::from),
-                    Some(_) => Err(anyhow!("type du vecteur importé inattendu")),
-                };
-                (valeurs, None)
-            }
-        };
-        match valeurs.and_then(Embedding::nouveau) {
-            Ok(vecteur) => (Self::Present(vecteur), modele),
+        let lu = valeurs(cle_bloc, "embedding", get).and_then(|lu| {
+            let lu = lu.map(|(valeurs, modele)| Ok((Embedding::nouveau(valeurs)?, modele)));
+            lu.transpose()
+        });
+        match lu {
+            Ok(None) => (Self::Absent, None),
+            Ok(Some((vecteur, modele))) => (Self::Present(vecteur), modele),
             Err(e) => (Self::Illisible(e.to_string()), None),
         }
     }

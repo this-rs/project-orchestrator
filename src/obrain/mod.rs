@@ -38,6 +38,8 @@
 //!   what links them, and what the analysis of the code writes on them. How a project goes, in figures,
 //!   is in `bilans.rs`.
 //!
+//! The search store of the base is in `search.rs`, its trajectory store in `trajectoire.rs`.
+//!
 //! # How obrain is used
 //!
 //! - Through its **Rust API** (`ObrainDB::create_node`, `set_node_property`,
@@ -149,6 +151,7 @@ mod step;
 mod synapse;
 mod task;
 mod trace;
+mod trajectoire;
 mod trigger;
 mod vecteur;
 mod voisinage;
@@ -596,6 +599,7 @@ struct Etat {
 
     liens: liens::IndexLiens,
     conversations: conversations::IndexConversations,
+    trajectoires: trajectoire::IndexTrajectoires,
 }
 
 /// How many times a read of the code graph starts again before it waits for the writers.
@@ -1097,6 +1101,7 @@ impl ObrainGraphStore {
 
         let graphes = featuregraph::IndexGraphes::reconstruire(&db, &mut rapport);
         let documents = document::IndexDocuments::reconstruire(&db, &mut rapport);
+        let trajectoires = trajectoire::IndexTrajectoires::reconstruire(&db, &mut rapport);
         let personas = persona::IndexPersonas::reconstruire(&db, &mut rapport);
 
         let recherche =
@@ -1140,6 +1145,7 @@ impl ObrainGraphStore {
 
             liens: liens::IndexLiens::default(),
             conversations: conversations::IndexConversations::default(),
+            trajectoires,
         };
         // Last: its edges reach sessions, personas, projects, workspaces and runs, and are
         // resolved against the indexes above. So do those of the releases and milestones,
@@ -1460,104 +1466,7 @@ impl GraphStore for ObrainGraphStore {
 }
 
 pub use search::ObrainSearchStore;
-
-/// The trajectory store of the obrain backend: nothing is ported.
-///
-/// Written by hand (the trait lives in another crate and has 11 methods). The
-/// four methods the contract defaults to a silent `Ok` are refused too.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ObrainTrajectoryStore;
-
-fn trajectoire_non_portee<T>(
-    methode: &'static str,
-) -> neural_routing_runtime::routing_error::Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).into())
-}
-
-#[async_trait]
-impl neural_routing_runtime::TrajectoryStore for ObrainTrajectoryStore {
-    async fn store_trajectory(
-        &self,
-        _trajectory: &neural_routing_runtime::Trajectory,
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::store_trajectory")
-    }
-
-    async fn get_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<Option<neural_routing_runtime::Trajectory>>
-    {
-        trajectoire_non_portee("TrajectoryStore::get_trajectory")
-    }
-
-    async fn list_trajectories(
-        &self,
-        _filter: &neural_routing_runtime::TrajectoryFilter,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<neural_routing_runtime::Trajectory>>
-    {
-        trajectoire_non_portee("TrajectoryStore::list_trajectories")
-    }
-
-    async fn search_similar(
-        &self,
-        _query_embedding: &[f32],
-        _top_k: usize,
-        _min_similarity: f32,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<(neural_routing_runtime::Trajectory, f64)>>
-    {
-        trajectoire_non_portee("TrajectoryStore::search_similar")
-    }
-
-    async fn get_stats(
-        &self,
-    ) -> neural_routing_runtime::routing_error::Result<neural_routing_runtime::TrajectoryStats>
-    {
-        trajectoire_non_portee("TrajectoryStore::get_stats")
-    }
-
-    async fn count(&self) -> neural_routing_runtime::routing_error::Result<usize> {
-        trajectoire_non_portee("TrajectoryStore::count")
-    }
-
-    async fn delete_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<bool> {
-        trajectoire_non_portee("TrajectoryStore::delete_trajectory")
-    }
-
-    async fn store_trajectories_batch(
-        &self,
-        _trajectories: &[neural_routing_runtime::Trajectory],
-    ) -> neural_routing_runtime::routing_error::Result<usize> {
-        trajectoire_non_portee("TrajectoryStore::store_trajectories_batch")
-    }
-
-    async fn link_trajectory_to_run(
-        &self,
-        _trajectory_id: &uuid::Uuid,
-        _run_id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::link_trajectory_to_run")
-    }
-
-    async fn link_tool_usages_batch(
-        &self,
-        _node_id: &uuid::Uuid,
-        _usages: &[neural_routing_runtime::ToolUsage],
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::link_tool_usages_batch")
-    }
-
-    async fn link_touched_entities_batch(
-        &self,
-        _node_id: &uuid::Uuid,
-        _entities: &[neural_routing_runtime::TouchedEntity],
-    ) -> neural_routing_runtime::routing_error::Result<()> {
-        trajectoire_non_portee("TrajectoryStore::link_touched_entities_batch")
-    }
-}
+pub use trajectoire::ObrainTrajectoryStore;
 
 #[cfg(test)]
 mod tests {

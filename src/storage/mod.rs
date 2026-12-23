@@ -38,10 +38,9 @@ pub const DEFAULT_BACKEND: &str = "default";
 /// production mode.
 pub const MEMORY_BACKEND: &str = "memory";
 
-/// Identifier of the obrain backend — the graph store on an embedded obrain
+/// Identifier of the obrain backend — the stores on an embedded obrain
 /// base (`src/obrain/`), selected via `storage.backend = "obrain"` (or
 /// `STORAGE_BACKEND=obrain`) and built only with the `obrain-backend` feature.
-/// Ported one domain at a time: what is not ported yet answers a named error.
 pub const OBRAIN_BACKEND: &str = "obrain";
 
 /// The assembled storage pieces of the application.
@@ -422,21 +421,17 @@ impl StorageBackend {
         )
     }
 
-    /// The obrain backend: the graph store on an embedded obrain base, no
-    /// Neo4j client, no Meilisearch client.
+    /// The obrain backend: the graph, the search and the trajectories on one embedded
+    /// obrain base, no Neo4j client, no Meilisearch client.
     ///
     /// The base directory comes from `storage.obrain_path` (or
     /// `STORAGE_OBRAIN_PATH`) and has NO default: without it the backend
     /// refuses to start instead of guessing a location. It must be absolute and
     /// hold a base; creating one needs `storage.obrain_create: true`. Opening takes obrain's
     /// exclusive lock on the directory — PO is the single writer of the base.
-    ///
-    /// Only the ported domains answer (see `src/obrain/`); the rest of the
-    /// graph contract and the trajectory store refuse
-    /// by name. The startup line says how much that is.
     #[cfg(feature = "obrain-backend")]
     async fn obrain_backend(config: &Config, scratch: Option<tempfile::TempDir>) -> Result<Self> {
-        use crate::obrain::{Creation, ObrainGraphStore, ObrainTrajectoryStore, RapportOuverture};
+        use crate::obrain::{Creation, ObrainGraphStore, RapportOuverture};
 
         let Some(path) = config
             .storage_obrain_path
@@ -485,20 +480,18 @@ impl StorageBackend {
         }
         tracing::warn!(
             path = %store.chemin().display(),
-            ported = crate::obrain::methodes_qui_servent().len(),
-            refused = crate::obrain::methodes_refusees().len(),
-            "storage backend: obrain — partially ported: every method outside the ported \
-             domains answers the error « non porté sur le backend obrain » (not a production mode)"
+            "storage backend: obrain (not a production mode)"
         );
 
         let search: Arc<dyn SearchStore> = Arc::new(store.recherche());
+        let trajectories = Arc::new(store.trajectoires());
         let graph: Arc<dyn GraphStore> = Arc::new(store);
         let capabilities = graph.capabilities();
 
         Ok(Self {
             graph,
             search,
-            trajectories: Arc::new(ObrainTrajectoryStore),
+            trajectories,
             capabilities,
         })
     }

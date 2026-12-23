@@ -20,7 +20,7 @@ use obrain_engine::ObrainDB;
 
 use super::entites::{etiquette, noeud_de};
 use super::vues::texte;
-use super::{lire_l_etat, Etat, ObrainGraphStore};
+use super::{lire_l_etat, trajectoire, Etat, ObrainGraphStore};
 use crate::graph::schema::{
     causal_depth, CausalStep, CausalWalk, PathNode, RelationShape, SchemaCatalog, TypedPath,
     CAUSAL_ANCHORS, CAUSAL_STEPS, CAUSAL_TYPES,
@@ -68,13 +68,11 @@ fn titre(db: &ObrainDB, noeud: NodeId) -> Option<String> {
 
 /// The node that a chain starts from, or ends at.
 fn bout(db: &ObrainDB, etat: &Etat, label: &str, id: &str) -> Result<Option<NodeId>> {
-    if label == SEGMENT {
-        return Ok(etat.chat.noeud_de_segment(id));
-    }
-    // Nothing writes the nodes of a trajectory on this backend.
-    match label.parse::<EntityType>() {
-        Ok(genre) => noeud_de(db, etat, &genre, id),
-        Err(_) => Ok(None),
+    match (label, label.parse::<EntityType>()) {
+        (SEGMENT, _) => Ok(etat.chat.noeud_de_segment(id)),
+        (trajectoire::DECISION, _) => Ok(etat.trajectoires.noeud_de_la_decision(id)),
+        (_, Ok(genre)) => noeud_de(db, etat, &genre, id),
+        (_, Err(_)) => Ok(None),
     }
 }
 

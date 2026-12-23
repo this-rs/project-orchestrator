@@ -315,14 +315,8 @@ mod with_the_feature {
                 .total_documents,
             0
         );
-        // …and the trajectories refuse by name.
-        let trajectories = backend.trajectories.count().await.unwrap_err();
-        assert!(
-            trajectories
-                .to_string()
-                .contains("non porté sur le backend obrain : TrajectoryStore::count"),
-            "{trajectories}"
-        );
+        // …and so are the trajectories.
+        assert_eq!(backend.trajectories.count().await.unwrap(), 0);
         // Nothing is claimed that no lot has proven.
         assert_eq!(backend.capabilities, StoreCapabilities::default());
     }
