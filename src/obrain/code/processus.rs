@@ -66,6 +66,10 @@ impl IndexProcessus {
         }
     }
 
+    pub(super) fn noeud_de(&self, id: &str) -> Option<NodeId> {
+        self.par_id.get(id).copied()
+    }
+
     fn du_projet(&self, projet: Uuid) -> Vec<NodeId> {
         let siens = self.par_projet.get(&projet);
         siens.into_iter().flatten().copied().collect()

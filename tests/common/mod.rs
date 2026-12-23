@@ -7,6 +7,7 @@ use project_orchestrator::neo4j::traits::*;
 
 pub mod analysis;
 pub mod code_graph;
+pub mod documents;
 pub mod feature_graphs;
 pub mod harness;
 pub mod knowledge;
@@ -15,3 +16,4 @@ pub mod metamorphic;
 pub mod on_obrain;
 pub mod personas;
 pub mod throwaway;
+pub mod vectors;

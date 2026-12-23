@@ -374,6 +374,11 @@ fn valeur_en_json(v: &Value) -> Result<serde_json::Value> {
         // The bits: a float must come back identical, not as printed.
         Value::Float64(f) => serde_json::json!({"f": f.to_bits().to_string()}),
         Value::Bool(b) => serde_json::json!({"b": b}),
+        Value::Null => serde_json::json!({"n": null}),
+        Value::List(l) => {
+            let valeurs = l.iter().map(valeur_en_json).collect::<Result<Vec<_>>>()?;
+            serde_json::json!({"l": valeurs})
+        }
         autre => bail!("marqueur de mise à jour : type non pris en charge ({autre:?})"),
     })
 }
@@ -396,6 +401,11 @@ fn json_en_valeur(j: &serde_json::Value) -> Result<Value> {
             })?))
         }
         ("b", serde_json::Value::Bool(b)) => Value::from(*b),
+        ("n", serde_json::Value::Null) => Value::Null,
+        ("l", serde_json::Value::Array(l)) => {
+            let valeurs = l.iter().map(json_en_valeur).collect::<Result<Vec<_>>>()?;
+            Value::List(valeurs.into())
+        }
         _ => bail!("marqueur de mise à jour : valeur de type inconnu"),
     })
 }
@@ -429,7 +439,12 @@ pub(super) fn poser_par_marqueur(
     w.poser(noeud, MAJ, texte(marqueur));
     for (cle, v) in champs {
         w.etape()?;
-        w.poser(noeud, cle, v);
+        match v {
+            Value::Null => {
+                w.db.remove_node_property(noeud, cle);
+            }
+            v => w.poser(noeud, cle, v),
+        }
     }
     w.etape()?;
     w.db.remove_node_property(noeud, MAJ);
@@ -453,8 +468,13 @@ pub(super) fn achever_la_mise_a_jour(db: &ObrainDB, noeud: NodeId) -> bool {
         return false;
     };
     for (cle, v) in valeurs {
-        // hors-poser: recovery at open, outside a write closure (no `Ecriture`); open flushes after
-        db.set_node_property(noeud, &cle, v);
+        match v {
+            Value::Null => {
+                db.remove_node_property(noeud, &cle);
+            }
+            // hors-poser: recovery at open, outside a write closure (no `Ecriture`); open flushes after
+            v => db.set_node_property(noeud, &cle, v),
+        }
     }
     db.remove_node_property(noeud, MAJ);
     true

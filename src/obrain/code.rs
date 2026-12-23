@@ -220,6 +220,10 @@ impl IndexCode {
         }
     }
 
+    pub(super) fn processus_de(&self, id: &str) -> Option<NodeId> {
+        self.processus.noeud_de(id)
+    }
+
     /// The paths that end with this, in order. Those of one name of file, when there is a `/` in it.
     pub(super) fn finissant_par(&self, fin: &str) -> Vec<String> {
         let mut trouves: Vec<&String> = match fin.contains('/') {

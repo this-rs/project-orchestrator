@@ -122,6 +122,7 @@ mod constraint;
 mod conversations;
 mod decision;
 mod discussions;
+mod document;
 mod enrichissement;
 mod entites;
 mod epistemique;
@@ -704,6 +705,7 @@ struct Etat {
     executions: planrun::IndexExecutions,
 
     graphes: featuregraph::IndexGraphes,
+    documents: document::IndexDocuments,
     personas: persona::IndexPersonas,
     skills: skill::IndexSkills,
     partage: sharing::IndexPartage,
@@ -1194,9 +1196,9 @@ impl ObrainGraphStore {
         let decisions =
             decision::IndexDecisions::reconstruire(&db, &projets, &taches, &mut rapport)
                 .with_context(contexte)?;
-        // After the notes: a skill's memberships resolve against the note index.
-        let skills =
-            skill::IndexSkills::reconstruire(&db, &notes, &mut rapport).with_context(contexte)?;
+        // After the notes and the decisions: the members of a skill are among them.
+        let skills = skill::IndexSkills::reconstruire(&db, (&notes, &decisions), &mut rapport)
+            .with_context(contexte)?;
         let partage =
             sharing::IndexPartage::reconstruire(&db, &mut rapport).with_context(contexte)?;
         let (federation, brouillons, quarantaine) = federation::IndexFederation::reconstruire(&db)
@@ -1220,6 +1222,7 @@ impl ObrainGraphStore {
             .with_context(contexte)?;
 
         let graphes = featuregraph::IndexGraphes::reconstruire(&db, &mut rapport);
+        let documents = document::IndexDocuments::reconstruire(&db, &mut rapport);
         let personas = persona::IndexPersonas::reconstruire(&db, &mut rapport);
 
         let recherche =
@@ -1246,6 +1249,7 @@ impl ObrainGraphStore {
             executions,
 
             graphes,
+            documents,
             personas,
             skills,
             partage,

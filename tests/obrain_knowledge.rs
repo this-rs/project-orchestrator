@@ -935,14 +935,8 @@ async fn a_walk_across_projects_refuses_by_name() {
     let refusal = across.await.unwrap_err();
     let refusal = refusal.downcast_ref::<NonPorte>();
     assert_eq!(refusal, Some(&NonPorte("NoteStore::get_propagated_notes")));
-    for kind in [
-        EntityType::Module,
-        EntityType::Process,
-        EntityType::Document,
-    ] {
-        let id = Uuid::new_v4().to_string();
-        let notes = s.get_notes_for_entity(&kind, &id).await.unwrap_err();
-        let refusal = notes.downcast_ref::<NonPorte>();
-        assert_eq!(refusal, Some(&NonPorte("NoteStore::get_notes_for_entity")));
-    }
+    let of_module = s.get_notes_for_entity(&EntityType::Module, "m").await;
+    let refusal = of_module.unwrap_err();
+    let refusal = refusal.downcast_ref::<NonPorte>();
+    assert_eq!(refusal, Some(&NonPorte("NoteStore::get_notes_for_entity")));
 }

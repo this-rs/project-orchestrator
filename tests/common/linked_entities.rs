@@ -2,12 +2,15 @@
 //! workspace, a protocol, and what hangs from them.
 
 use chrono::{DateTime, TimeZone, Utc};
+use project_orchestrator::neo4j::document::Document;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
 use project_orchestrator::notes::{EntityType, Note, NoteType};
 use project_orchestrator::protocol::{Protocol, ProtocolRun, ProtocolState};
 use project_orchestrator::skills::SkillNode;
 use uuid::Uuid;
+
+use super::documents::a_document;
 
 fn at(seconds: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
@@ -33,11 +36,13 @@ pub struct LinkedEntities {
     pub state: ProtocolState,
     pub run: ProtocolRun,
     pub session: ChatSessionNode,
+    pub document: Document,
+    pub process: ProcessNode,
     pub other_note: Note,
 }
 
 /// The kinds, each one before what it hangs from: deleted in this order, each entity goes alone.
-pub const KINDS: [EntityType; 19] = [
+pub const KINDS: [EntityType; 21] = [
     EntityType::Step,
     EntityType::Decision,
     EntityType::Task,
@@ -56,6 +61,8 @@ pub const KINDS: [EntityType; 19] = [
     EntityType::ProtocolState,
     EntityType::Protocol,
     EntityType::ChatSession,
+    EntityType::Document,
+    EntityType::Process,
     EntityType::Note,
 ];
 
@@ -230,6 +237,17 @@ impl LinkedEntities {
                 "updated_at": at(12),
             }))
             .unwrap(),
+            document: a_document(Some(project.id), "document", 13),
+            process: ProcessNode {
+                id: format!("process {unique}"),
+                label: "process".into(),
+                process_type: "intra_community".into(),
+                step_count: 0,
+                entry_point_id: String::new(),
+                terminal_id: String::new(),
+                communities: vec![],
+                project_id: Some(project.id),
+            },
             other_note: Note::new(
                 Some(project.id),
                 NoteType::Tip,
@@ -280,6 +298,11 @@ impl LinkedEntities {
             EntityType::ProtocolState => store.upsert_protocol_state(&self.state).await,
             EntityType::Protocol => store.upsert_protocol(&self.protocol).await,
             EntityType::ChatSession => store.create_chat_session(&self.session).await,
+            EntityType::Document => store.create_document(&self.document, &[]).await,
+            EntityType::Process => {
+                let process = std::slice::from_ref(&self.process);
+                store.batch_upsert_processes(process).await
+            }
             EntityType::Note => store.create_note(&self.other_note).await,
             _ => panic!("no {kind} here"),
         };
@@ -319,6 +342,11 @@ impl LinkedEntities {
             }
             EntityType::Protocol => store.delete_protocol(self.protocol.id).await.map(|_| ()),
             EntityType::ChatSession => store.delete_chat_session(self.session.id).await.map(|_| ()),
+            EntityType::Document => store.delete_document(self.document.id).await.map(|_| ()),
+            EntityType::Process => {
+                let of_project = store.delete_project_processes(self.project.id).await;
+                of_project.map(|_| ())
+            }
             EntityType::Note => store.delete_note(self.other_note.id).await.map(|_| ()),
             _ => panic!("no {kind} here"),
         }
@@ -354,6 +382,8 @@ impl LinkedEntities {
             EntityType::ProtocolState => self.state.id,
             EntityType::Protocol => self.protocol.id,
             EntityType::ChatSession => self.session.id,
+            EntityType::Document => self.document.id,
+            EntityType::Process => return self.process.id.clone(),
             EntityType::Note => self.other_note.id,
             _ => panic!("no {kind} here"),
         };

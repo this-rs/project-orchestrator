@@ -24,7 +24,8 @@
 //!   could not be read at open, as the other passes over the notes do.
 //!
 //! What a note is linked to is in `note/ancres.rs`, what reaches an entity through the graph in
-//! `note/parcours.rs`, and the links that a propagation draws in `note/propagation.rs`.
+//! `note/parcours.rs`, and the links that a propagation draws in `note/propagation.rs`. The documents are
+//! in `document.rs`.
 //!
 //! # Reads are served from memory, a write is visible once durable
 //!
@@ -87,19 +88,6 @@ const SUCCEDE: &str = "SUPERSEDES";
 /// refusal from a port. Those that write or read a link are ported, and refuse for an entity whose
 /// domain is not (`entites.rs`); they are not listed.
 pub const REFUSEES: &[&str] = &[
-    "NoteStore::create_document",
-    "NoteStore::get_document",
-    "NoteStore::find_document_by_sha256",
-    "NoteStore::list_project_documents",
-    "NoteStore::get_document_chunks",
-    "NoteStore::upsert_document_chunks",
-    "NoteStore::set_document_chunk_embeddings",
-    "NoteStore::vector_search_document_chunks",
-    "NoteStore::delete_document",
-    "NoteStore::link_document_to_entity",
-    "NoteStore::unlink_document_from_entity",
-    "NoteStore::get_documents_for_entity",
-    "NoteStore::link_note_to_document",
     "NoteStore::propagate_semantic_links",
     "NoteStore::semantic_anchor_note",
 ];
@@ -823,122 +811,98 @@ impl ObrainGraphStore {
 #[async_trait]
 impl NoteStore for ObrainGraphStore {
     // ------------------------------------------------------------------
-    // Documents: not ported (their own domain, and their chunks carry the
-    // vector index).
+    // The documents: written in `document.rs`.
     // ------------------------------------------------------------------
 
-    async fn create_document(&self, _document: &Document, _chunks: &[DocumentChunk]) -> Result<()> {
-        refus("NoteStore::create_document", "domaine Document non porté")
+    async fn create_document(&self, document: &Document, chunks: &[DocumentChunk]) -> Result<()> {
+        self.creer_le_document(document, chunks).await
     }
 
-    async fn get_document(&self, _id: Uuid) -> Result<Option<Document>> {
-        refus("NoteStore::get_document", "domaine Document non porté")
+    async fn get_document(&self, id: Uuid) -> Result<Option<Document>> {
+        self.document(id)
     }
 
     async fn find_document_by_sha256(
         &self,
-        _sha256: &str,
-        _project_id: Option<Uuid>,
+        sha256: &str,
+        project_id: Option<Uuid>,
     ) -> Result<Option<Document>> {
-        refus(
-            "NoteStore::find_document_by_sha256",
-            "domaine Document non porté",
-        )
+        self.document_de_l_empreinte(sha256, project_id)
     }
 
-    async fn list_project_documents(&self, _project_id: Uuid) -> Result<Vec<Document>> {
-        refus(
-            "NoteStore::list_project_documents",
-            "domaine Document non porté",
-        )
+    async fn list_project_documents(&self, project_id: Uuid) -> Result<Vec<Document>> {
+        self.documents_du_projet(project_id)
     }
 
-    async fn get_document_chunks(&self, _document_id: Uuid) -> Result<Vec<DocumentChunk>> {
-        refus(
-            "NoteStore::get_document_chunks",
-            "domaine Document non porté",
-        )
+    async fn get_document_chunks(&self, document_id: Uuid) -> Result<Vec<DocumentChunk>> {
+        self.morceaux_du_document(document_id).await
     }
 
     async fn upsert_document_chunks(
         &self,
-        _document_id: Uuid,
-        _chunks: &[DocumentChunk],
+        document_id: Uuid,
+        chunks: &[DocumentChunk],
     ) -> Result<usize> {
-        refus(
-            "NoteStore::upsert_document_chunks",
-            "domaine Document non porté",
-        )
+        self.ecrire_les_morceaux_du_document(document_id, chunks)
+            .await
     }
 
     async fn set_document_chunk_embeddings(
         &self,
-        _embeddings: &[(Uuid, Vec<f32>)],
-        _model: &str,
+        embeddings: &[(Uuid, Vec<f32>)],
+        model: &str,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::set_document_chunk_embeddings",
-            "vecteurs : index vectoriel hors de ce lot (SearchStore)",
-        )
+        self.ecrire_les_vecteurs_des_morceaux(embeddings, model)
+            .await
     }
 
     async fn vector_search_document_chunks(
         &self,
-        _embedding: &[f32],
-        _limit: usize,
-        _project_id: Option<Uuid>,
-        _min_similarity: Option<f64>,
+        embedding: &[f32],
+        limit: usize,
+        project_id: Option<Uuid>,
+        min_similarity: Option<f64>,
     ) -> Result<Vec<DocumentChunkHit>> {
-        refus(
-            "NoteStore::vector_search_document_chunks",
-            "recherche vectorielle : SearchStore, hors de ce lot",
-        )
+        self.morceaux_proches(embedding, limit, project_id, min_similarity)
+            .await
     }
 
-    async fn delete_document(&self, _id: Uuid) -> Result<bool> {
-        refus("NoteStore::delete_document", "domaine Document non porté")
+    async fn delete_document(&self, id: Uuid) -> Result<bool> {
+        self.supprimer_le_document(id).await
     }
 
     async fn link_document_to_entity(
         &self,
-        _document_id: Uuid,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        document_id: Uuid,
+        entity_type: &EntityType,
+        entity_id: &str,
     ) -> Result<()> {
-        refus(
-            "NoteStore::link_document_to_entity",
-            "domaine Document non porté",
-        )
+        self.lier_le_document(document_id, entity_type, entity_id)
+            .await
     }
 
     async fn unlink_document_from_entity(
         &self,
-        _document_id: Uuid,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        document_id: Uuid,
+        entity_type: &EntityType,
+        entity_id: &str,
     ) -> Result<()> {
-        refus(
-            "NoteStore::unlink_document_from_entity",
-            "domaine Document non porté",
-        )
+        self.delier_le_document(document_id, entity_type, entity_id)
+            .await
     }
 
     async fn get_documents_for_entity(
         &self,
-        _entity_type: &EntityType,
-        _entity_id: &str,
+        entity_type: &EntityType,
+        entity_id: &str,
     ) -> Result<Vec<Document>> {
-        refus(
-            "NoteStore::get_documents_for_entity",
-            "domaine Document non porté",
-        )
+        self.documents_de_l_entite(entity_type, entity_id).await
     }
 
-    async fn link_note_to_document(&self, _note_id: Uuid, _document_id: Uuid) -> Result<()> {
-        refus(
-            "NoteStore::link_note_to_document",
-            "domaine Document non porté",
-        )
+    async fn link_note_to_document(&self, note_id: Uuid, document_id: Uuid) -> Result<()> {
+        let document = document_id.to_string();
+        self.lier_la_note(note_id, &EntityType::Document, &document, None, None)
+            .await
     }
 
     // ------------------------------------------------------------------

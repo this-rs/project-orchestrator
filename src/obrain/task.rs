@@ -1046,7 +1046,7 @@ impl IndexTaches {
                     _ if EXECUTE == (t.as_str(), etiquette(source).as_str()) => {}
                     // Read by `conversations.rs`, from the session's side.
                     conversations::ASSOCIE if etiquette(source) == "ChatSession" => {}
-                    ancres::LIEN if etiquette(source) == "Note" => {}
+                    ancres::LIEN if ancres::ETIQUETTES.contains(&etiquette(source).as_str()) => {}
                     _ => etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source))),
                 }
             }
@@ -1070,8 +1070,9 @@ impl IndexTaches {
             }
             for (source, a) in store.edges_from(*noeud, Direction::Incoming) {
                 let t = type_de(a).unwrap_or_default();
-                let d_une_note = t == ancres::LIEN && etiquette(source) == "Note";
-                if !(d_une_note || t == A_ETAPE && tache_de_noeud.contains_key(&source)) {
+                let du_savoir =
+                    t == ancres::LIEN && ancres::ETIQUETTES.contains(&etiquette(source).as_str());
+                if !(du_savoir || t == A_ETAPE && tache_de_noeud.contains_key(&source)) {
                     etrangeres.push(format!("{t} (entrante depuis {})", etiquette(source)));
                 }
             }

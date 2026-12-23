@@ -3,16 +3,16 @@
 //!
 //! # How an entity is named
 //!
-//! - A file by its path, a commit by its hash, a symbol of the code by its identifier
-//!   (`path:name:line`), the others by their UUID, spelled as they are written (lowercase, hyphenated).
+//! - A file by its path, a commit by its hash, a symbol of the code (`path:name:line`) and a process by
+//!   their identifiers, the others by their UUID, spelled as they are written (lowercase, hyphenated).
 //! - **A path that does not start with `/` names the files that it is the end of**, from a whole
 //!   component on: `a.rs` is not the end of `data.rs`. Of several, those of the project that asks,
 //!   when it has some; else all of them.
 //! - **What the code graph holds is its node.** The identifier of a symbol holds its line, and changes
 //!   when it moves: what is linked to it stays linked, and says the identifier it has now.
 //!
-//! A module, a process, a document is refused, by name: no ported domain writes one, it may exist on a
-//! base written elsewhere, and answering `Ok` would lose the link without a word.
+//! A module is refused, by name: nothing writes one, it may exist on a base written elsewhere, and
+//! answering `Ok` would lose the link without a word.
 //!
 //! # Differences with the Neo4j adapter
 //!
@@ -31,10 +31,7 @@ use crate::notes::EntityType;
 
 /// Whether the domain of this entity is ported.
 pub(super) fn portee(genre: &EntityType) -> bool {
-    !matches!(
-        genre,
-        EntityType::Module | EntityType::Process | EntityType::Document
-    )
+    *genre != EntityType::Module
 }
 
 /// Whether it is a symbol of the code: what the engine holds alone.
@@ -64,7 +61,11 @@ fn identifiant(genre: &EntityType) -> &'static str {
 
 /// Whether the identifier of an entity is a UUID.
 fn a_un_uuid(genre: &EntityType) -> bool {
-    !matches!(genre, EntityType::Commit | EntityType::File) && !est_un_symbole(genre)
+    let nomme = matches!(
+        genre,
+        EntityType::Commit | EntityType::File | EntityType::Process
+    );
+    !nomme && !est_un_symbole(genre)
 }
 
 /// The node of an entity that the indexes of this backend serve: any but a symbol.
@@ -72,6 +73,7 @@ pub(super) fn noeud_servi(etat: &Etat, genre: &EntityType, id: &str) -> Option<N
     match genre {
         EntityType::Commit => return etat.commits.noeud_de(id).ok().flatten(),
         EntityType::File => return etat.code.noeud_de(id),
+        EntityType::Process => return etat.code.processus_de(id),
         _ => {}
     }
     let id: Uuid = id.parse().ok()?;
@@ -83,6 +85,7 @@ pub(super) fn noeud_servi(etat: &Etat, genre: &EntityType, id: &str) -> Option<N
         EntityType::Step => etat.taches.etapes.get(&id).map(|e| e.noeud),
         EntityType::Constraint => etat.contraintes.noeud_de(id),
         EntityType::Decision => etat.decisions.noeud_de(id),
+        EntityType::Document => etat.documents.noeud_de(id),
         EntityType::Milestone => etat.releases.noeud_de_jalon(id),
         EntityType::Release => etat.releases.noeud_de_release(id),
         EntityType::Workspace => etat.espaces.noeud_d_espace(id),

@@ -3111,7 +3111,7 @@ mod with_the_feature {
         store.create_project(&p).await.unwrap();
 
         assert_eq!(
-            not_ported(store.get_notes_for_entity(&EntityType::Process, "p").await),
+            not_ported(store.get_notes_for_entity(&EntityType::Module, "m").await),
             NonPorte("NoteStore::get_notes_for_entity")
         );
         assert_eq!(
@@ -3132,7 +3132,7 @@ mod with_the_feature {
         assert_eq!(
             not_ported(
                 store
-                    .link_note_to_entity(n.id, &EntityType::Process, "p", None, None)
+                    .link_note_to_entity(n.id, &EntityType::Module, "m", None, None)
                     .await
             ),
             NonPorte("NoteStore::link_note_to_entity")
@@ -7370,33 +7370,10 @@ mod with_the_feature {
             NonPorte("SharingStore::list_sharing_events")
         );
 
-        // Conditional refusals: a Decision member, a tags filter.
         let p = a_project("skill-refus");
         store.create_project(&p).await.unwrap();
         let s = SkillNode::new(Some(p.id), "refus");
         store.create_skill(&s).await.unwrap();
-        let avant = serde_json::to_value(store.get_skill(s.id).await.unwrap()).unwrap();
-        assert_eq!(
-            not_ported(store.add_skill_member(s.id, "decision", id).await),
-            NonPorte("SkillStore::add_skill_member")
-        );
-        assert_eq!(
-            not_ported(store.remove_skill_member(s.id, "decision", id).await),
-            NonPorte("SkillStore::remove_skill_member")
-        );
-        let tags = ["a".to_string()];
-        assert_eq!(
-            not_ported(
-                store
-                    .search_published_skills(None, None, Some(&tags), 10, 0)
-                    .await
-            ),
-            NonPorte("SkillStore::search_published_skills")
-        );
-        assert_eq!(
-            serde_json::to_value(store.get_skill(s.id).await.unwrap()).unwrap(),
-            avant
-        );
         // Plain errors, before any write: an unknown member type, an unknown
         // project, a published skill without source project.
         let err = store.add_skill_member(s.id, "plan", id).await.unwrap_err();

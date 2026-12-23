@@ -50,6 +50,8 @@ use crate::obrain::{
 };
 
 pub(in crate::obrain) const LIEN: &str = "LINKED_TO";
+/// What a [`LIEN`] starts from: a note, or a document (`document.rs`).
+pub(in crate::obrain) const ETIQUETTES: &[&str] = &["Note", "Document"];
 
 // ============================================================================
 // The links
@@ -433,7 +435,7 @@ impl ObrainGraphStore {
         Ok((!cibles.is_empty()).then_some((e, cibles)))
     }
 
-    pub(super) async fn delier_la_note(
+    pub(in crate::obrain) async fn delier_la_note(
         &self,
         note: Uuid,
         genre: &EntityType,

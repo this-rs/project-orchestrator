@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
-use obrain_common::types::{ArcStr, Value};
+use obrain_common::types::{ArcStr, NodeId, PropertyKey, Value};
 use obrain_core::index::vector::dot_product;
+use obrain_engine::ObrainDB;
 
 #[derive(Clone)]
 pub(super) struct Embedding {
@@ -63,6 +64,23 @@ pub(super) enum VecteurStocke {
 }
 
 impl VecteurStocke {
+    /// Le vecteur d’un nœud, et son modèle.
+    pub(super) fn du_noeud(db: &ObrainDB, noeud: NodeId, cle_bloc: &str) -> (Self, Option<ArcStr>) {
+        let store = db.store();
+        Self::lire(cle_bloc, |cle| {
+            store.get_node_property(noeud, &PropertyKey::new(cle))
+        })
+    }
+
+    /// Le vecteur, quand il y en a un. Un vecteur illisible est un refus, qui nomme ce qui le porte.
+    pub(super) fn lu(&self, porteur: impl FnOnce() -> String) -> Result<Option<&Embedding>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Present(vecteur) => Ok(Some(vecteur)),
+            Self::Illisible(e) => bail!("vecteur illisible, celui de {} : {e}", porteur()),
+        }
+    }
+
     pub(super) fn lire(
         cle_bloc: &str,
         get: impl Fn(&str) -> Option<Value>,

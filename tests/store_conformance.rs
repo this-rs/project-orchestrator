@@ -59,6 +59,7 @@ pub mod conformance {
         check_the_projects_are_coupled, check_what_is_near_a_file, check_what_the_personas_learned,
     };
     use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
+    pub use crate::common::documents::*;
     pub use crate::common::feature_graphs::{
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_from_a_function,
         check_feature_graphs_are_measured,
@@ -72,6 +73,7 @@ pub mod conformance {
         check_the_personas_next_to_a_file, check_the_personas_that_a_file_concerns,
         check_the_personas_that_a_text_concerns,
     };
+    use crate::common::vectors::{mix, orthogonalise, random_orthonormal_pair, DIM};
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
     use project_orchestrator::graph::rules::AccountableProvenance;
@@ -3276,41 +3278,6 @@ pub mod conformance {
             vec![a1.id, a2.id],
             "A's own notes, whatever B holds near the query"
         );
-    }
-
-    const DIM: usize = 768;
-
-    /// Two unit vectors of a pseudo-random dense direction (xorshift, seeded):
-    /// one for the query, one to build the other cosines from.
-    fn random_orthonormal_pair(seed: u64) -> (Vec<f32>, Vec<f32>) {
-        let mut state = seed | 1;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-        };
-        let q = normalise((0..DIM).map(|_| next()).collect());
-        let r: Vec<f32> = (0..DIM).map(|_| next()).collect();
-        (q.clone(), orthogonalise(&r, &q))
-    }
-
-    fn normalise(v: Vec<f32>) -> Vec<f32> {
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        v.into_iter().map(|x| x / norm).collect()
-    }
-
-    /// The unit vector of `v` minus its projection on the unit vector `q`.
-    fn orthogonalise(v: &[f32], q: &[f32]) -> Vec<f32> {
-        let dot: f32 = v.iter().zip(q).map(|(a, b)| a * b).sum();
-        normalise(v.iter().zip(q).map(|(a, b)| a - dot * b).collect())
-    }
-
-    /// The unit vector at cosine `cos` from `q`, in the plane of `q` and `u`
-    /// (`q` and `u` orthonormal).
-    fn mix(q: &[f32], u: &[f32], cos: f32) -> Vec<f32> {
-        let sin = (1.0 - cos * cos).sqrt();
-        q.iter().zip(u).map(|(a, b)| cos * a + sin * b).collect()
     }
 
     // ------------------------------------------------------------------
@@ -13046,6 +13013,28 @@ macro_rules! analysis_checks {
 analysis_checks!(neo4j_analysis, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 analysis_checks!(obrain_analysis, ObrainFactory);
+
+/// The documents, and what the skills hold besides notes (`tests/common/documents.rs`; obrain:
+/// `src/obrain/document.rs`, `src/obrain/skill.rs`).
+macro_rules! document_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_document_is_kept,
+                check_a_document_is_linked,
+                check_the_pieces_are_searched,
+                check_a_skill_holds_decisions,
+                check_published_skills_are_found_by_their_tags,
+            ]
+        );
+    };
+}
+
+document_checks!(neo4j_document, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+document_checks!(obrain_document, ObrainFactory);
 
 /// What only the obrain adapter does: what it writes is read back, identical, after a close and an open of
 /// the same base (the index is rebuilt from the base at open).
