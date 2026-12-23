@@ -631,6 +631,8 @@ async fn a_session_episode_belongs_to_the_agent_that_lived_it() {
 fn live_session(e: &Env, label: &str) -> ChatSessionNode {
     let id = Uuid::new_v4();
     ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         id,
         cli_session_id: None,
         project_slug: Some(e.project.slug.clone()),

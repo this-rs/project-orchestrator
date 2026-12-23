@@ -64,6 +64,9 @@ pub async fn create_session(
 ) -> Result<Json<CreateSessionResponse>, AppError> {
     use crate::chat::envelope;
 
+    crate::chat::effort::EffortChoice::of_request(request.effort.as_deref())
+        .map_err(AppError::Effort)?;
+
     // Who is asking? A chat session calling through its MCP server is held to
     // its spawn envelope (decision A17); a person is not.
     let caller = envelope::identify_caller(
@@ -404,6 +407,8 @@ fn session_node_to_response(s: crate::neo4j::models::ChatSessionNode) -> ChatSes
             .routing_pool
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok()),
+        effort: s.effort,
+        effort_applied: s.effort_applied,
         capabilities: None,
         effective_capabilities: None,
         routed_by: s.routed_by,
@@ -1797,6 +1802,72 @@ pub async fn set_session_routing(
     Ok(Json(session))
 }
 
+/// PUT /api/chat/sessions/{id}/effort — change how hard the model of THIS conversation
+/// thinks, from its next turn on, never the running one.
+///
+/// Body `{ "effort": "low" | "medium" | "high" | "xhigh" | "max" | "auto" | null }`;
+/// `null` (or no `effort`): back to the engine's default. Answers the session
+/// (`ChatSession`): `effort` is what was asked, `effort_applied` what the engine last
+/// confirmed. 400 `invalid_effort`; 400 `effort_not_supported` with the levels the model
+/// takes, when they are known; 404 unknown session; 403 for an agent session token.
+pub async fn set_session_effort(
+    State(state): State<OrchestratorState>,
+    claims: Option<axum::Extension<crate::auth::jwt::Claims>>,
+    headers: axum::http::HeaderMap,
+    Path(session_id): Path<Uuid>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<ChatSession>, AppError> {
+    use crate::chat::effort::{EffortChoice, SessionEffortError};
+    use crate::chat::envelope;
+    let caller = envelope::identify_caller(
+        claims.as_ref().map(|c| &c.0),
+        envelope::session_header(&headers),
+        state.auth_config.is_some(),
+    )?;
+    if matches!(caller, envelope::SpawnCaller::Agent { .. }) {
+        return Err(AppError::Forbidden(
+            "only a signed-in user can change the reasoning effort of a conversation".to_string(),
+        ));
+    }
+    let choice = EffortChoice::from_body(&body).map_err(AppError::Effort)?;
+    let chat_manager = state
+        .chat_manager
+        .as_ref()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Chat manager not initialized")))?;
+    let updated = chat_manager
+        .set_session_effort(&session_id.to_string(), choice)
+        .await
+        .map_err(|error| match error.downcast::<SessionEffortError>() {
+            Ok(refusal) => AppError::Effort(refusal),
+            Err(error) => AppError::from_open_error(error, None),
+        })?;
+    state.event_bus.emit(
+        CrudEvent::new(
+            EntityType::ChatSession,
+            CrudAction::Updated,
+            session_id.to_string(),
+        )
+        .with_payload(serde_json::json!({ "effort": updated.effort })),
+    );
+    let mut session = session_node_to_response(updated);
+    stamp_activity(&state, std::slice::from_mut(&mut session)).await;
+    Ok(Json(session))
+}
+
+/// GET /api/chat/effort/stalls — the recorded turns by effort, source and model: how many
+/// called no tool, how many stalled (`chat::effort::StallReport`). Read-only.
+pub async fn get_effort_stalls(
+    State(state): State<OrchestratorState>,
+) -> Result<Json<crate::chat::effort::StallReport>, AppError> {
+    let rows = state
+        .orchestrator
+        .neo4j()
+        .turn_effort_stalls()
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Json(crate::chat::effort::StallReport::new(rows)))
+}
+
 // ============================================================================
 // Search messages across sessions
 // ============================================================================
@@ -2010,7 +2081,18 @@ pub async fn get_chat_config(
 pub async fn get_model_catalog(
     State(state): State<OrchestratorState>,
 ) -> Json<Vec<crate::chat::model_catalog::ModelDefinition>> {
-    Json(state.model_catalog.get_models().await)
+    let mut models = state.model_catalog.get_models().await;
+    if let Some(manager) = state.chat_manager.as_ref() {
+        for model in &mut models {
+            let efforts =
+                manager.model_efforts(crate::chat::provider::resolver::CLAUDE_CODE, &model.id);
+            if let Some(efforts) = efforts {
+                model.supported_efforts = Some(efforts.supported);
+                model.default_effort = efforts.default;
+            }
+        }
+    }
+    Json(models)
 }
 
 /// Request body for PATCH /api/chat/config
@@ -2223,6 +2305,17 @@ pub async fn list_providers(
         )
         .await?,
     );
+    // What each engine said of the efforts of its models, when it was last heard.
+    if let Some(manager) = state.chat_manager.as_ref() {
+        for entry in &mut entries {
+            for model in &mut entry.models {
+                if let Some(efforts) = manager.model_efforts(&entry.id, &model.id) {
+                    model.supported_efforts = Some(efforts.supported);
+                    model.default_effort = efforts.default;
+                }
+            }
+        }
+    }
     // The pilot's configured target is the default when it names an instance.
     let configured = state
         .orchestrator
@@ -3492,6 +3585,7 @@ mod tests {
             nexus_claude::agent::ProviderKind::ClaudeCode
         );
         let request = crate::chat::types::ChatRequest {
+            effort: None,
             file_scope_lifted: false,
             access: None,
             routing_pool: None,
@@ -5199,6 +5293,213 @@ mod tests {
     async fn test_app_with_chat() -> axum::Router {
         let state = mock_server_state_with_chat().await;
         create_router(state)
+    }
+
+    // ====================================================================
+    // Reasoning effort (`chat::effort`)
+    // ====================================================================
+
+    use serde_json::json;
+
+    async fn put_effort(
+        app: &axum::Router,
+        id: impl std::fmt::Display,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/api/chat/sessions/{id}/effort");
+        call_json(app, auth_json("PUT", &uri, body)).await
+    }
+
+    #[tokio::test]
+    async fn the_effort_of_a_conversation_is_changed_over_http() {
+        use nexus_claude::agent::{ModelInfo, ReasoningEffort::*};
+        let state = mock_server_state_with_chat().await;
+        let mut node = crate::test_helpers::test_chat_session(None);
+        node.model = "m".into();
+        node.engine = Some("agent".into());
+        node.effort_applied = Some("low".into());
+        let graph = state.orchestrator.neo4j_arc();
+        graph.create_chat_session(&node).await.unwrap();
+        let mut known = ModelInfo::new("m");
+        known.supported_efforts = Some(vec![Low, Medium]);
+        let manager = state.chat_manager.as_ref().unwrap();
+        manager.effort_catalog.keep("claude-code", &[known]);
+        let mut events = state.event_bus.subscribe();
+        let app = create_router(state.clone());
+
+        let (status, body) = put_effort(&app, node.id, json!({"effort": "medium"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["effort"], "medium");
+        assert_eq!(body["effort_applied"], "low", "the engine said nothing yet");
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.payload["effort"], "medium");
+        let (_, read) = call_json(&app, auth_get(&format!("/api/chat/sessions/{}", node.id))).await;
+        assert_eq!(read["effort"], "medium");
+
+        let (status, body) = put_effort(&app, node.id, json!({"effort": "max"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "effort_not_supported");
+        assert_eq!(body["supported"], json!(["low", "medium"]));
+        assert_eq!(body["retryable"], false);
+
+        for malformed in [json!([]), json!(42), json!("high"), json!(null)] {
+            let (status, body) = put_effort(&app, node.id, malformed).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "invalid_effort");
+        }
+        let (_, read) = call_json(&app, auth_get(&format!("/api/chat/sessions/{}", node.id))).await;
+        assert_eq!(
+            read["effort"], "medium",
+            "invalid bodies cannot clear the choice"
+        );
+
+        for bad in [json!("minimal"), json!(2)] {
+            let (status, body) = put_effort(&app, node.id, json!({"effort": bad})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["code"], "invalid_effort");
+        }
+        let (status, body) = put_effort(&app, Uuid::new_v4(), json!({"effort": null})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "session_not_found");
+
+        let (status, body) = put_effort(&app, node.id, json!({"effort": null})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("effort").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_mirror_keeps_its_own_refusal_and_an_agent_may_not_choose_its_effort() {
+        let state = mock_server_state_with_chat().await;
+        let mut mirror = crate::test_helpers::test_chat_session(None);
+        mirror.mirror_of = Some("claude_code".into());
+        let graph = state.orchestrator.neo4j_arc();
+        graph.create_chat_session(&mirror).await.unwrap();
+        let app = create_router(state.clone());
+        let (status, body) = put_effort(&app, mirror.id, json!({"effort": null})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "mirror_read_only");
+
+        // The route's own guard, behind the middleware's.
+        let secret = state.auth_config.as_ref().unwrap().jwt_secret.clone();
+        let person = crate::auth::jwt::Claims {
+            token_type: None,
+            ..crate::auth::jwt::Claims::service_account("person")
+        };
+        let binding = crate::auth::jwt::AgentSessionBinding {
+            session_id: mirror.id.to_string(),
+            ceiling: None,
+            tool_profile: None,
+            third_party: false,
+        };
+        let (token, _) =
+            crate::auth::jwt::generate_session_token(&person, Some(&binding), &secret, 600)
+                .unwrap();
+        let claims = crate::auth::jwt::decode_jwt(&token, &secret).unwrap();
+        let refused = super::set_session_effort(
+            State(state),
+            Some(axum::Extension(claims)),
+            axum::http::HeaderMap::new(),
+            Path(mirror.id),
+            Json(json!({"effort": "max"})),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(refused, AppError::Forbidden(_)), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_effort_refuses_a_new_conversation_over_http() {
+        let app = test_app_with_chat().await;
+        let body = json!({"message": "hi", "effort": "minimal"});
+        let (status, body) = call_json(&app, auth_json("POST", "/api/chat/sessions", body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_effort");
+    }
+
+    #[tokio::test]
+    async fn the_stalls_are_compared_by_effort_over_http() {
+        let state = mock_server_state_with_chat().await;
+        let graph = state.orchestrator.neo4j_arc();
+        let session = Uuid::new_v4();
+        let event = |seq, event_type: &str| crate::neo4j::models::ChatEventRecord {
+            id: Uuid::new_v4(),
+            session_id: session,
+            seq,
+            event_type: event_type.into(),
+            data: "{}".into(),
+            created_at: chrono::Utc::now(),
+        };
+        graph
+            .store_chat_events(
+                session,
+                vec![event(1, "result"), event(2, "assistant_text")],
+            )
+            .await
+            .unwrap();
+        let turn = crate::chat::effort::TurnEffort {
+            effort: "low".into(),
+            source: "user".into(),
+            model: "m".into(),
+            tool_calls: 0,
+            stalled: true,
+        };
+        // Only a stored `result` carries a turn.
+        for seq in [1, 2, 3] {
+            graph.record_turn_effort(session, seq, &turn).await.unwrap();
+        }
+        let app = create_router(state.clone());
+        let (status, body) = call_json(&app, auth_get("/api/chat/effort/stalls")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["note"].as_str().unwrap().contains("Hypothesis"));
+        assert_eq!(
+            body["rows"],
+            json!([{"effort": "low", "source": "user", "model": "m", "turns": 1,
+                    "turns_without_tools": 1, "stalled": 1, "stall_rate": 1.0}])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_claude_catalogue_carries_the_efforts_the_cli_told() {
+        let state = mock_server_state_with_chat().await;
+        let app = create_router(state.clone());
+        let (_, before) = call_json(&app, auth_get("/api/chat/models")).await;
+        assert!(before[0].get("supportedEfforts").is_none(), "unknown");
+        let id = before[0]["id"].as_str().unwrap();
+        let mut told = nexus_claude::agent::ModelInfo::new(id);
+        told.supported_efforts = Some(nexus_claude::agent::ReasoningEffort::ALL.to_vec());
+        told.default_effort = Some(nexus_claude::agent::ReasoningEffort::High);
+        let manager = state.chat_manager.as_ref().unwrap();
+        manager.effort_catalog.keep("claude-code", &[told]);
+        let (_, after) = call_json(&app, auth_get("/api/chat/models")).await;
+        assert_eq!(
+            after[0]["supportedEfforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(after[0]["defaultEffort"], "high");
+    }
+
+    #[tokio::test]
+    async fn the_provider_listing_carries_the_efforts_of_a_stored_instance_once_known() {
+        let state = mock_server_state_with_chat().await;
+        let app = create_router(state.clone());
+        let mut instance = deepseek("https://8.8.8.8/v1");
+        instance["default_model"] = json!("m");
+        call_json(&app, auth_json("POST", "/api/chat/providers", instance)).await;
+        let efforts = |body: serde_json::Value| {
+            let entries = body["providers"].as_array().unwrap().clone();
+            let found = entries.iter().find(|p| p["id"] == "deepseek").cloned();
+            found.unwrap()["models"][0]
+                .get("supported_efforts")
+                .cloned()
+        };
+        let (_, body) = call_json(&app, auth_get("/api/chat/providers")).await;
+        assert_eq!(efforts(body), None, "unknown is absent");
+        let mut known = nexus_claude::agent::ModelInfo::new("m");
+        known.supported_efforts = Some(Vec::new());
+        let manager = state.chat_manager.as_ref().unwrap();
+        manager.effort_catalog.keep("deepseek", &[known]);
+        let (_, body) = call_json(&app, auth_get("/api/chat/providers")).await;
+        assert_eq!(efforts(body), Some(json!([])));
     }
 
     // ====================================================================

@@ -53,6 +53,53 @@ async fn world_on(mock: Arc<crate::neo4j::mock::MockGraphStore>) -> (ChatManager
     (manager, session.id.to_string())
 }
 
+#[tokio::test]
+async fn the_effort_of_a_late_result_is_written_once_after_the_event_lands() {
+    let (manager, sid) = world().await;
+    let mut s = services(&manager, manager.agent_turn_state(&sid, false).await);
+    s.step_budget = Duration::from_millis(10);
+    let id = Uuid::parse_str(&sid).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let outcome = TurnOutcome {
+        result_write: Some((7, rx)),
+        ..answered()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        s.settle_effort(&sid, Some(id), &outcome, false),
+    )
+    .await
+    .unwrap();
+    assert!(s.graph.turn_effort_stalls().await.unwrap().is_empty());
+    s.graph
+        .store_chat_events(
+            id,
+            vec![crate::neo4j::models::ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id: id,
+                seq: 7,
+                event_type: "result".into(),
+                data: "{}".into(),
+                created_at: chrono::Utc::now(),
+            }],
+        )
+        .await
+        .unwrap();
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = s.graph.turn_effort_stalls().await.unwrap();
+            if let Some(row) = rows.first() {
+                assert_eq!(row.turns, 1);
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn prepared(s: &ManagerTurnServices, sid: &str, text: &str) -> String {
     let turn = crate::refs::turn::expand_user_turn_if(&s.graph, text, false).await;
     s.prepare(sid, text, text, &turn).await

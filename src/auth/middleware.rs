@@ -450,6 +450,8 @@ pub fn is_human_only_mutation(method: &axum::http::Method, path: &str) -> bool {
         // How a conversation is routed is the person's menu: an agent that could
         // change it would pick its own model.
         || (path.starts_with("/api/chat/sessions/") && path.ends_with(HUMAN_ONLY_PROJECT_ROUTING))
+        // Same menu, same reason: how hard its model thinks is not the agent's to set.
+        || (path.starts_with("/api/chat/sessions/") && path.ends_with("/effort"))
 }
 
 /// The session id a `/api/chat/sessions/{id}[/...]` path acts on, if it is one.
@@ -1399,6 +1401,7 @@ mod tests {
                 ));
         let created = manager
             .create_session(&crate::chat::types::ChatRequest {
+                effort: None,
                 file_scope_lifted: false,
                 access: None,
                 routing_pool: None,
@@ -1580,6 +1583,10 @@ mod tests {
         assert!(
             is_human_only_mutation(&Method::PUT, "/api/chat/sessions/abc/routing"),
             "an agent must not choose the model of its conversation"
+        );
+        assert!(
+            is_human_only_mutation(&Method::PUT, "/api/chat/sessions/abc/effort"),
+            "an agent must not choose how hard its own model thinks"
         );
         assert!(!is_human_only_mutation(
             &Method::POST,

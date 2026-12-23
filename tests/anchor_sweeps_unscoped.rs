@@ -51,6 +51,8 @@ async fn env() -> Option<(Neo4jClient, Graph)> {
 
 fn session(id: Uuid, project_slug: Option<String>, spawned_by: Option<String>) -> ChatSessionNode {
     ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         file_scope_lifted: false,
         mirror_of: None,
         routing_pool: None,

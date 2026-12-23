@@ -1317,6 +1317,8 @@ pub struct ChatManager {
     /// One small entry per session opened since the start (its held context is
     /// empty once delivered).
     pub(crate) held_slots: std::sync::Mutex<HashMap<String, Arc<HeldSlot>>>,
+    /// The reasoning efforts each provider's models take (`chat::effort`).
+    pub(crate) effort_catalog: Arc<super::effort::EffortCatalog>,
     /// The manager itself, once in its `Arc` ([`Self::enable_subagents`]): what the sub-agents
     /// of native sessions open their child sessions through (P18, `subagents.rs`).
     pub(crate) self_ref: std::sync::OnceLock<std::sync::Weak<ChatManager>>,
@@ -2162,6 +2164,8 @@ pub(crate) struct AgentTurnState {
     /// injected context. `None`: no turn prepared yet. Shared across clones of the
     /// state (the same pattern as [`Self::held`]).
     last_user_message: Arc<std::sync::Mutex<Option<String>>>,
+    /// The reasoning effort of the conversation (`chat::effort`); `None`: unknown session.
+    effort: Option<Arc<super::effort::EffortControl>>,
 }
 
 /// A session's [`HeldContext`] in this process: what waits in memory (the truth
@@ -2597,6 +2601,81 @@ impl ManagerTurnServices {
     }
 }
 
+impl ManagerTurnServices {
+    /// Keeps the effort `auto` holds with the session, when it moved: a session reopened in
+    /// the middle of a segment goes on with it.
+    async fn save_held_effort(&self, session_id: &str, control: &super::effort::EffortControl) {
+        let Some(held) = control.to_save() else {
+            return;
+        };
+        let scope = ChatManager::pin_scope(session_id);
+        let key = super::effort::HELD_KEY;
+        let write = async {
+            match &held {
+                Some(held) => self.graph.put_llm_setting(&scope, key, held).await,
+                None => self.graph.delete_llm_setting(&scope, key).await.map(|_| ()),
+            }
+        };
+        match tokio::time::timeout(self.step_budget, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!(session_id, %error, "automatic effort not stored: a resume decides it again")
+            }
+            Err(_) => warn!(
+                session_id,
+                "automatic effort stored late: a resume may decide it again"
+            ),
+        }
+    }
+
+    /// The end of a turn, for its effort: a turn that STALLED (it answered without calling
+    /// a tool, with nothing to wait for, while a task of the session is in progress) raises
+    /// the automatic effort; every answered turn is recorded with the effort it ran at.
+    async fn settle_effort(
+        &self,
+        session_id: &str,
+        uuid: Option<Uuid>,
+        outcome: &super::agent_runtime::TurnOutcome,
+        reminded_of_a_started_task: bool,
+    ) {
+        let Some(control) = &self.session.effort else {
+            return;
+        };
+        if !outcome.answered || outcome.interrupted {
+            return;
+        }
+        let stalled = reminded_of_a_started_task
+            && outcome.tools.is_empty()
+            && !outcome.ended_on_question
+            && !outcome.background_running;
+        // Before the effort is raised: the turn ran at the one it had.
+        let turn = control.record(outcome.tools.len(), stalled);
+        if stalled && control.stalled() {
+            info!(session_id, "stalled turn: the automatic effort goes up");
+            self.save_held_effort(session_id, control).await;
+        }
+        if let (Some(uuid), Some((seq, mut committed))) = (uuid, outcome.result_write.clone()) {
+            let graph = Arc::clone(&self.graph);
+            // The event writer may still be running past its own budget. Queue
+            // the measurement behind its commit, never behind the next turn.
+            let write =
+                super::post_stream::spawn_write(session_id.to_owned(), "turn_effort", async move {
+                    committed
+                        .wait_for(|stored| *stored)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("result was not stored"))?;
+                    graph.record_turn_effort(uuid, seq, &turn).await
+                });
+            if tokio::time::timeout(self.step_budget, write).await.is_err() {
+                warn!(
+                    session_id,
+                    "a late effort measurement will finish off the turn path"
+                );
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl super::agent_runtime::TurnServices for ManagerTurnServices {
     async fn prepare(
@@ -2691,6 +2770,63 @@ impl super::agent_runtime::TurnServices for ManagerTurnServices {
     async fn model_for_images(&self, session_id: &str) -> Option<String> {
         let router = self.turn_routing.get(session_id)?;
         super::agent_hooks::model_for_images(&router).await
+    }
+
+    async fn effort_order(
+        &self,
+        session_id: &str,
+        shown: &str,
+        from_person: bool,
+    ) -> Option<super::effort::EffortOrder> {
+        let control = self.session.effort.as_ref()?;
+        let uuid = Uuid::parse_str(session_id).ok()?;
+        // Read at each turn: the choice may have been changed through another server.
+        // Unreadable in time: the last one known.
+        if let Ok(Ok(Some(node))) =
+            tokio::time::timeout(self.step_budget, self.graph.get_chat_session(uuid)).await
+        {
+            control.follow(
+                node.effort
+                    .as_deref()
+                    .and_then(super::effort::EffortChoice::parse),
+                &node.model,
+            );
+        }
+        control.learn().await;
+        let order = control.next_turn(&crate::refs::turn::visible_text(shown), from_person);
+        if let Some(router) = self.turn_routing.get(session_id) {
+            router.bind_effort(control);
+        }
+        self.save_held_effort(session_id, control).await;
+        order
+    }
+
+    fn effort_can_move(&self, session_id: &str) -> bool {
+        self.turn_routing
+            .get(session_id)
+            .is_some_and(|router| router.can_route_model())
+    }
+
+    fn effort_after_switch(&self, model: &str) -> Option<super::effort::EffortOrder> {
+        self.session.effort.as_ref()?.for_model(model)
+    }
+
+    fn effort_answered(
+        &self,
+        _session_id: &str,
+        answer: super::effort::EffortAnswer,
+    ) -> Option<ChatEvent> {
+        self.session.effort.as_ref()?.answered(answer)
+    }
+
+    async fn children(&self, session_id: &str) -> Vec<String> {
+        let Ok(uuid) = Uuid::parse_str(session_id) else {
+            return Vec::new();
+        };
+        match tokio::time::timeout(self.step_budget, self.graph.get_session_children(uuid)).await {
+            Ok(Ok(children)) => children.iter().map(|child| child.id.to_string()).collect(),
+            _ => Vec::new(),
+        }
     }
 
     async fn image_model_not_applied(&self, session_id: &str, _model: &str) {
@@ -2797,6 +2933,10 @@ impl super::agent_runtime::TurnServices for ManagerTurnServices {
     /// `tool_use_input_resolved`) is logged when its result (or its cancel) arrives,
     /// with the resolved input.
     fn observe(&self, _session_id: &str, event: &ChatEvent) {
+        if let (ChatEvent::ModelChanged { model, .. }, Some(effort)) = (event, &self.session.effort)
+        {
+            effort.model_changed(model);
+        }
         // A Claude Code sub-agent's activity is mirrored, passively (P18c).
         if let Some(tap) = &self.mirror {
             tap.observe(event);
@@ -3030,14 +3170,17 @@ impl super::agent_runtime::TurnServices for ManagerTurnServices {
                 )
                 .await
                 .flatten();
+            let reminded_of_a_started_task = reminder.as_ref().is_some_and(|r| r.task_in_progress);
             if let Some(reminder) = reminder {
                 info!(session_id, "Objective tracker: injecting reminder");
                 if outcome.compacted {
-                    self.session.held.edit(|h| h.reminder = Some(reminder));
+                    self.session.held.edit(|h| h.reminder = Some(reminder.text));
                 } else {
-                    after.hints.push(reminder);
+                    after.hints.push(reminder.text);
                 }
             }
+            self.settle_effort(session_id, uuid, outcome, reminded_of_a_started_task)
+                .await;
         }
         // What waits for the next turn is stored with the session: ONE write of what
         // memory holds, ordered after the session's earlier writes (`HeldSlot`), so a
@@ -4289,6 +4432,7 @@ impl ChatManager {
             anchor_mode: super::anchor_resolver::AnchorContextMode::from_env(),
             anchor_cache: Arc::default(),
             held_slots: Default::default(),
+            effort_catalog: Default::default(),
             self_ref: Default::default(),
             agent_modes: Default::default(),
             subagent_slots: Default::default(),
@@ -4418,6 +4562,7 @@ impl ChatManager {
             anchor_mode: super::anchor_resolver::AnchorContextMode::from_env(),
             anchor_cache: Arc::default(),
             held_slots: Default::default(),
+            effort_catalog: Default::default(),
             self_ref: Default::default(),
             agent_modes: Default::default(),
             subagent_slots: Default::default(),
@@ -8997,6 +9142,8 @@ impl ChatManager {
         // so the decision, the record (`routing_mode`) and the per-turn router agree.
         let routed = routed_by_server_default(&self.config.default_model, request);
         let request = routed.as_ref().unwrap_or(request);
+        let effort = super::effort::EffortChoice::of_request(request.effort.as_deref())
+            .map_err(anyhow::Error::new)?;
         // Who the session belongs to, settled before anything is opened: a refusal (no owner
         // can be named for a delegated session) leaves nothing behind.
         let owner = self.owner_for_opening(request, relay).await?;
@@ -9273,6 +9420,11 @@ impl ChatManager {
                 .routing_pool
                 .as_ref()
                 .and_then(|pool| serde_json::to_string(pool).ok()),
+            // The historical engine takes none: said below, never stored as if it held.
+            effort: effort
+                .filter(|_| self.engine_is_agent(&provider_choice.provider_id))
+                .map(|choice| choice.as_str().to_owned()),
+            effort_applied: None,
             capabilities: None,
             // Written BEFORE the provider opens (M2): a resume routes on it, whether or not
             // the capability snapshot (written after the open, non-fatal) reaches the graph.
@@ -9825,6 +9977,11 @@ impl ChatManager {
             };
             let _ = self.graph.store_chat_events(session_id, vec![record]).await;
             let _ = events_tx.send(relayed);
+        }
+
+        if let Some(effort) = effort {
+            self.emit_on_session(&session_id.to_string(), effort.not_supported())
+                .await;
         }
 
         // An empty opening stays idle on BOTH engines: the caller may first
@@ -14522,6 +14679,54 @@ impl ChatManager {
             .get_chat_session(uuid)
             .await?
             .ok_or_else(|| anyhow::Error::new(Refused::NotFound))
+    }
+
+    /// Changes the reasoning effort of ONE existing conversation
+    /// (`PUT /api/chat/sessions/{id}/effort`), from its next turn on: stored on the session
+    /// node, which the next turn reads. A refusal is a
+    /// [`super::effort::SessionEffortError`] and changes nothing.
+    pub async fn set_session_effort(
+        &self,
+        session_id: &str,
+        choice: Option<super::effort::EffortChoice>,
+    ) -> Result<ChatSessionNode> {
+        use super::effort::{EffortChoice, SessionEffortError as Refused};
+        let not_found = || anyhow::Error::new(Refused::NotFound);
+        let uuid = Uuid::parse_str(session_id).map_err(|_| not_found())?;
+        let mut node = self
+            .graph
+            .get_chat_session(uuid)
+            .await?
+            .ok_or_else(not_found)?;
+        self.refuse_if_mirror(session_id).await?;
+        if let Some(choice) = choice {
+            let supported = if node.opened_on_agent() {
+                let control = self.effort_control(&node).await;
+                control.follow(Some(choice), &node.model);
+                control.learn().await;
+                control.supported()
+            } else {
+                // The historical engine has no way to pass it.
+                Some(Vec::new())
+            };
+            let refused = match (&supported, choice) {
+                (Some(levels), EffortChoice::Level(level)) => !levels.contains(&level),
+                (Some(levels), EffortChoice::Auto) => !super::effort::supports_auto(levels),
+                (None, _) => false,
+            };
+            if refused {
+                return Err(anyhow::Error::new(Refused::NotSupported {
+                    level: choice.as_str().to_owned(),
+                    supported: supported.unwrap_or_default(),
+                }));
+            }
+        }
+        let stored = choice.map(EffortChoice::as_str);
+        if !self.graph.update_chat_session_effort(uuid, stored).await? {
+            return Err(not_found());
+        }
+        node.effort = stored.map(str::to_owned);
+        Ok(node)
     }
 
     /// The model of the session is the router's again (Auto, or models ticked).
@@ -20429,6 +20634,42 @@ impl ChatManager {
         slot
     }
 
+    /// The effort of the conversation `node` describes, on the engine it runs on now.
+    async fn effort_control(&self, node: &ChatSessionNode) -> super::effort::EffortControl {
+        let provider_id = node
+            .provider_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(super::provider::resolver::CLAUDE_CODE);
+        let held = self
+            .graph
+            .get_llm_setting(
+                &Self::pin_scope(&node.id.to_string()),
+                super::effort::HELD_KEY,
+            )
+            .await
+            .unwrap_or_default();
+        super::effort::EffortControl::new(
+            Arc::clone(&self.effort_catalog),
+            self.provider_for(provider_id).await.ok(),
+            provider_id,
+            node,
+            held,
+        )
+        .with_source(Arc::clone(&self.provider_source))
+    }
+
+    /// The efforts `model` of `provider_id` takes, as far as this server was told.
+    pub(crate) fn model_efforts(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> Option<super::effort::ModelEfforts> {
+        self.effort_catalog
+            .keep(provider_id, &self.provider_source.known_models(provider_id));
+        self.effort_catalog.get(provider_id, model)
+    }
+
     /// The end-of-turn state of the agent session `session_id`, from its node: its
     /// memory conversation, the protocol run it was spawned in. Objective tracking
     /// follows the rule of the Claude Code engine (`tracks_own_objectives`): off for any
@@ -20483,6 +20724,10 @@ impl ChatManager {
             }
             None => None,
         };
+        let effort = match node.as_ref() {
+            Some(node) => Some(Arc::new(self.effort_control(node).await)),
+            None => None,
+        };
         let mut objectives = super::post_stream::ObjectiveCounters::opening(tracks, reopened);
         if reopened {
             // The reference, read before the first turn of the reopened session (not read
@@ -20501,6 +20746,7 @@ impl ChatManager {
             held,
             protocol_state: spawned.and_then(|s| s.protocol_state),
             objectives,
+            effort,
             ..Default::default()
         }
     }

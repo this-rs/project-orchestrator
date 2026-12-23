@@ -703,6 +703,8 @@ mod tests {
     #[test]
     fn the_facts_of_a_stored_conversation_are_read_like_run_subagent_reads_its_parent() {
         let mut node = ChatSessionNode {
+            effort: None,
+            effort_applied: None,
             file_scope_lifted: false,
             mirror_of: None,
             routing_pool: None,

@@ -687,6 +687,7 @@ impl Neo4jClient {
             "CREATE INDEX chat_event_session IF NOT EXISTS FOR (e:ChatEvent) ON (e.session_id)",
             "CREATE INDEX chat_event_type IF NOT EXISTS FOR (e:ChatEvent) ON (e.event_type)",
             "CREATE INDEX chat_event_seq IF NOT EXISTS FOR (e:ChatEvent) ON (e.seq)",
+            "CREATE INDEX chat_event_turn_effort IF NOT EXISTS FOR (e:ChatEvent) ON (e.turn_effort)",
             // Composite (session_id, seq) — opening a conversation pages events
             // with `WHERE e.session_id = $sid RETURN e ORDER BY e.seq ASC SKIP/LIMIT`.
             // This composite lets the planner seek to the session and walk seq in

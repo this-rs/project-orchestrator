@@ -328,6 +328,13 @@ pub struct ChatSessionNode {
     /// JSON list of the `{provider, model}` pairs the request restricted routing to.
     #[serde(default)]
     pub routing_pool: Option<String>,
+    /// Reasoning effort the person chose for this conversation (`auto` or a level,
+    /// `chat::effort`); absent = nobody chose, the engine keeps its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Last level an engine confirmed for this conversation; absent = none, or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_applied: Option<String>,
     /// Capability snapshot frozen at open (A4), JSON.
     #[serde(default)]
     pub capabilities: Option<String>,
@@ -3773,6 +3780,8 @@ mod tests {
     #[test]
     fn test_chat_session_node_with_workspace_and_add_dirs() {
         let session = ChatSessionNode {
+            effort: None,
+            effort_applied: None,
             file_scope_lifted: false,
             mirror_of: None,
             routing_pool: None,
@@ -3814,6 +3823,8 @@ mod tests {
     #[test]
     fn test_chat_session_node_workspace_fields_default() {
         let session = ChatSessionNode {
+            effort: None,
+            effort_applied: None,
             file_scope_lifted: false,
             mirror_of: None,
             routing_pool: None,

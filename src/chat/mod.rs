@@ -36,6 +36,9 @@ pub(crate) mod cancelled_parents;
 pub mod cost;
 pub mod deferred_tools;
 pub mod delegation_limits;
+pub mod effort;
+#[cfg(test)]
+mod effort_tests;
 #[cfg(test)]
 mod engine_parity_tests;
 pub mod enrichment;

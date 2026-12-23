@@ -326,6 +326,7 @@ fn agent_session_request(
     project_slug: Option<&str>,
 ) -> ChatRequest {
     ChatRequest {
+        effort: None,
         file_scope_lifted: false,
         access: None,
         routing_pool: None,
