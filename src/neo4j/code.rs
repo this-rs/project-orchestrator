@@ -4437,31 +4437,8 @@ impl Neo4jClient {
         use crate::graph::models::{BridgeRawEdge, BridgeRawNode};
         use std::collections::HashSet;
 
-        // Build relationship pattern from whitelisted types
-        let allowed = [
-            "IMPORTS",
-            "CALLS",
-            "CO_CHANGED",
-            "CO_CHANGED_TRANSITIVE",
-            "EXTENDS",
-            "IMPLEMENTS",
-        ];
-        let rel_pattern = if relation_types.is_empty() {
-            "IMPORTS".to_string()
-        } else {
-            let filtered: Vec<&str> = relation_types
-                .iter()
-                .filter_map(|t| {
-                    let upper = t.to_uppercase();
-                    allowed.iter().find(|a| **a == upper).copied()
-                })
-                .collect();
-            if filtered.is_empty() {
-                "IMPORTS".to_string()
-            } else {
-                filtered.join("|")
-            }
-        };
+        // Whitelisted: safe to interpolate.
+        let rel_pattern = crate::graph::topology::bridge_relations(relation_types).join("|");
 
         // max_hops is a validated u32 (1..=5), safe for format!
         // Relationship types are whitelisted above, no injection risk

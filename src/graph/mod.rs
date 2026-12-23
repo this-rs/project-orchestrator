@@ -47,6 +47,7 @@ pub mod process;
 pub mod rules;
 pub mod schema;
 pub mod scores;
+pub mod topology;
 pub mod writer;
 
 #[cfg(test)]

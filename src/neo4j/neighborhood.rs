@@ -11,13 +11,12 @@ use crate::neo4j::traits::*;
 
 use super::client::Neo4jClient;
 use crate::graph::neighborhood::{
-    all_labels, entity_kind, kind_for_labels, layer_of, next_frontier, rel_types_for,
-    NeighborhoodParams, NodeProps, ProjectFilter, RawEdge, RawNeighborhood, RawNode,
-    ScopedNeighborhood, ScopedNode, EDGE_WEIGHT_CYPHER,
+    all_labels, entity_kind, kind_for_labels, rel_types_for, Met, NeighborhoodParams, NodeProps,
+    ProjectFilter, RawNeighborhood, RawNode, ScopedNeighborhood, ScopedNode, Walk,
+    EDGE_WEIGHT_CYPHER,
 };
 use anyhow::{anyhow, Result};
 use neo4rs::query;
-use std::collections::{HashMap, HashSet};
 
 /// Map projection of the properties read by `NodeProps` (`m` = node).
 /// Long texts are cut server-side so a hop never ships whole note bodies.
@@ -54,14 +53,8 @@ impl Neo4jClient {
         center_id: &str,
         params: &NeighborhoodParams,
     ) -> Result<Option<RawNeighborhood>> {
-        Ok(self
-            .fetch_neighborhood(center_type, center_id, params, None)
-            .await?
-            .map(|s| RawNeighborhood {
-                center: s.center.map(|c| c.node),
-                nodes: s.nodes.into_iter().map(|n| n.node).collect(),
-                edges: s.edges,
-            }))
+        let found = self.fetch_neighborhood(center_type, center_id, params, None);
+        Ok(found.await?.map(RawNeighborhood::from))
     }
 
     /// Same walk, with the PROJECT filter applied inside the hop query, before the
@@ -110,7 +103,7 @@ impl Neo4jClient {
         let center_pid: String = row.get("pid")?;
         let props: NodeProps = row.get("props").unwrap_or_default();
         let center = ScopedNode {
-            node: RawNode::from_props(kind.api, center_pid.clone(), &props),
+            node: RawNode::from_props(kind.api, center_pid, &props),
             project_id: row.get::<String>("owner").ok(),
             consent: parse_consent(row.get::<String>("consent").ok().as_deref()),
         };
@@ -165,122 +158,45 @@ impl Neo4jClient {
             props = PROPS_PROJECTION,
         );
 
-        // elementId → (public id, api type)
-        let mut known: HashMap<String, (String, &'static str)> = HashMap::new();
-        known.insert(center_eid.clone(), (center_pid.clone(), kind.api));
         let projects: Vec<String> = filter.map(|f| f.project_ids.clone()).unwrap_or_default();
-        let mut nodes: Vec<ScopedNode> = Vec::new();
-        let mut edges: Vec<RawEdge> = Vec::new();
-        let mut edge_keys: HashSet<(String, String, String)> = HashSet::new();
-        let mut frontier: Vec<String> = vec![center_eid.clone()];
-
+        let mut walk = Walk::around(center_eid, kind, center, params);
         for hop in 1..=params.depth {
-            // Containers are leaves unless they are the centre.
-            let expandable: Vec<String> = frontier
-                .iter()
-                .filter(|eid| {
-                    **eid == center_eid
-                        || known
-                            .get(*eid)
-                            .and_then(|(_, t)| entity_kind(t))
-                            .is_none_or(|k| !k.container)
-                })
-                .cloned()
-                .collect();
-            if expandable.is_empty() {
+            let frontier = walk.to_expand();
+            if frontier.is_empty() {
                 break;
             }
-
             let mut q = query(&hop_q)
-                .param("frontier", expandable)
+                .param("frontier", frontier)
                 .param("min_weight", params.min_weight)
                 .param("fanout", params.fanout_for_hop(hop) as i64);
             if filter.is_some() {
                 q = q.param("projects", projects.clone());
             }
             let mut res = self.graph.execute(q).await?;
-
-            // new node elementId → (best incoming weight, salience)
-            let mut best: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut met = Vec::new();
             while let Some(row) = res.next().await? {
-                let fid: String = row.get("fid")?;
-                let mid: String = row.get("mid")?;
-                let outgoing: bool = row.get("outgoing").unwrap_or(true);
-                let rel: String = row.get("rel")?;
-                let w: f64 = row.get::<f64>("w").unwrap_or(1.0).clamp(0.0, 1.0);
                 let labels: Vec<String> = row.get("labels").unwrap_or_default();
-                let Some(mkind) = kind_for_labels(&labels) else {
+                let (Some(kind), Ok(public_id)) =
+                    (kind_for_labels(&labels), row.get::<String>("pid"))
+                else {
                     continue;
                 };
-                let Ok(pid) = row.get::<String>("pid") else {
-                    continue;
-                };
-                let Some((fpid, ftype)) = known.get(&fid).cloned() else {
-                    continue;
-                };
-
-                let (src_type, src, tgt) = if outgoing {
-                    (ftype, fpid, pid.clone())
-                } else {
-                    (mkind.api, pid.clone(), fpid)
-                };
-                let Some(layer) = layer_of(&rel, src_type) else {
-                    continue;
-                };
-                if !params.layers.contains(&layer) {
-                    continue;
-                }
-
-                if !known.contains_key(&mid) {
-                    let props: NodeProps = row.get("props").unwrap_or_default();
-                    let node = RawNode::from_props(mkind.api, pid.clone(), &props);
-                    best.insert(mid.clone(), (w, node.weight));
-                    let node = ScopedNode {
-                        node,
-                        project_id: row.get::<String>("owner").ok(),
-                        consent: parse_consent(row.get::<String>("consent").ok().as_deref()),
-                    };
-                    known.insert(mid.clone(), (pid.clone(), mkind.api));
-                    nodes.push(node);
-                } else if let Some(entry) = best.get_mut(&mid) {
-                    entry.0 = entry.0.max(w);
-                }
-
-                if edge_keys.insert((src.clone(), tgt.clone(), rel.clone())) {
-                    edges.push(RawEdge {
-                        source: src,
-                        target: tgt,
-                        rel,
-                        weight: w,
-                        layer,
-                    });
-                }
+                met.push(Met {
+                    from: row.get::<String>("fid")?,
+                    to: row.get("mid")?,
+                    outgoing: row.get("outgoing").unwrap_or(true),
+                    rel: row.get("rel")?,
+                    weight: row.get::<f64>("w").unwrap_or(1.0).clamp(0.0, 1.0),
+                    kind,
+                    public_id,
+                    props: row.get("props").unwrap_or_default(),
+                    project_id: row.get::<String>("owner").ok(),
+                    consent: parse_consent(row.get::<String>("consent").ok().as_deref()),
+                });
             }
-
-            // Rank by PUBLIC id, like the in-memory walk: an elementId is an internal
-            // counter, so breaking ties on it made the walk depend on creation order.
-            let by_pid: HashMap<String, (f64, f64)> = best
-                .iter()
-                .map(|(eid, v)| (known[eid].0.clone(), *v))
-                .collect();
-            let eid_of: HashMap<&str, &String> = best
-                .keys()
-                .map(|eid| (known[eid].0.as_str(), eid))
-                .collect();
-            frontier = next_frontier(&by_pid, params.frontier_cap)
-                .iter()
-                .map(|pid| eid_of[pid.as_str()].clone())
-                .collect();
-            if frontier.is_empty() {
-                break;
-            }
+            walk.hop(met);
         }
-
-        Ok(Some(ScopedNeighborhood {
-            center: Some(center),
-            nodes,
-            edges,
-        }))
+        Ok(Some(walk.found()))
     }
 }
 

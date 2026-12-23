@@ -53,6 +53,27 @@ pub enum Verdict {
     Unverifiable(String),
 }
 
+/// Comment le graphe de code dit qu'une entité en touche une autre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeLink {
+    /// Une arête, de l'une à l'autre.
+    Edge(&'static str),
+    /// L'arête `IMPLEMENTS` d'une classe, ou un bloc `impl` qui est pour le type et qui réalise le trait.
+    Implementation,
+}
+
+/// Le lien que nomme une assertion, entre ces deux genres d'entités ; `None` quand le graphe ne sait pas
+/// le dire, ce qui n'est pas une réfutation. Un fichier dépend de ceux qu'il importe : aucune arête
+/// `DEPENDS_ON` ne relie deux entités du code.
+pub fn link_between(edge: &str, from: &str, to: &str) -> Option<CodeLink> {
+    Some(match (edge, from, to) {
+        ("CALLS", "function", "function") => CodeLink::Edge("CALLS"),
+        ("IMPORTS" | "DEPENDS_ON", "file", "file") => CodeLink::Edge("IMPORTS"),
+        ("IMPLEMENTS_TRAIT", "struct" | "enum", "trait") => CodeLink::Implementation,
+        _ => return None,
+    })
+}
+
 impl Verdict {
     /// L'assertion est-elle réfutée ? Seul `Fails` autorise une sanction.
     pub fn is_refuted(&self) -> bool {

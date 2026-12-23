@@ -16188,63 +16188,18 @@ impl AnalyticsStore for MockGraphStore {
         file_path: &str,
         new_imports: &[String],
     ) -> anyhow::Result<Vec<crate::graph::models::TopologyViolation>> {
-        use crate::graph::models::{
-            glob_to_regex, TopologyRuleType, TopologySeverity, TopologyViolation,
+        let rules = self.list_topology_rules(project_id).await?;
+        let project = match project_id.parse() {
+            Ok(id) => self.get_project(id).await?,
+            Err(_) => None,
         };
-
-        if new_imports.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let rules = self.topology_rules.read().await;
-        let mut violations = Vec::new();
-        let fallback_re = regex::Regex::new("^$").unwrap();
-
-        for rule in rules.values() {
-            if rule.project_id != project_id {
-                continue;
-            }
-            if !matches!(
-                rule.rule_type,
-                TopologyRuleType::MustNotImport | TopologyRuleType::MustNotCall
-            ) {
-                continue;
-            }
-
-            let source_re = regex::Regex::new(&glob_to_regex(&rule.source_pattern))
-                .unwrap_or_else(|_| fallback_re.clone());
-            if !source_re.is_match(file_path) {
-                continue;
-            }
-
-            let target_pattern = rule.target_pattern.as_deref().unwrap_or("**");
-            let target_re = regex::Regex::new(&glob_to_regex(target_pattern))
-                .unwrap_or_else(|_| fallback_re.clone());
-
-            for import_path in new_imports {
-                if target_re.is_match(import_path) {
-                    let severity_weight = match rule.severity {
-                        TopologySeverity::Error => 1.0,
-                        TopologySeverity::Warning => 0.5,
-                    };
-                    violations.push(TopologyViolation {
-                        rule_id: rule.id.clone(),
-                        rule_description: rule.description.clone(),
-                        rule_type: rule.rule_type.clone(),
-                        violator_path: file_path.to_string(),
-                        target_path: Some(import_path.clone()),
-                        severity: rule.severity.clone(),
-                        details: format!(
-                            "{} would import {} which violates rule: {}",
-                            file_path, import_path, rule.description
-                        ),
-                        violation_score: severity_weight,
-                    });
-                }
-            }
-        }
-
-        Ok(violations)
+        let root = project.and_then(|p| p.expanded_root_path());
+        Ok(crate::graph::topology::new_imports(
+            &rules,
+            root.as_deref(),
+            file_path,
+            new_imports,
+        ))
     }
 
     async fn health_check(&self) -> anyhow::Result<bool> {
