@@ -45,7 +45,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G1 | containment | la branche contient `origin/main` | CI, Lint & Format | **non contenue à l'instant de la mesure** (23/11/2026, 23:05 UTC, après `git fetch origin`) : `origin/main` a des commits absents de `origin/consolidation/obrain-default` ; commande et nombres dans `CONSOLIDATION.md`, règle 2. Vert après #1253 (20/11), puis `main` a avancé |
 | G2 | cliquet des traits portés | le cliquet est exactement l'ensemble des traits portés **selon le compilateur**, et il ne rétrécit pas | CI : Obrain backend (test du cliquet) + Lint & Format (`migration-gate --strict --base`) | **22 / 22** portés, et plus aucune méthode ne refuse à chaque appel depuis le 23/12 ; `SearchStore` porté (#1251, barre de performance non tenue, G8) |
 | G3 | défaut neo4j | détecteur sur la source : le défaut reste Neo4j (définition, fabrique, câblage, déploiement) | CI, Lint & Format (même commande) | **conforme** ; détecteur, pas preuve de comportement (angles morts listés) |
-| G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Parmi les 48 contrôles transverses de `all_checks!`, 47 tournent aussi sur obrain ; reste la suppression en cascade d'un projet |
+| G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Les 48 contrôles transverses de `all_checks!` tournent aussi sur obrain |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur obrain et sur une copie Neo4j | **manuel** | **à rejouer** sur la consolidation (dernière mesure : 16/11, branche antérieure) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | `tests/obrain_migrateur.rs` (`--ignored`, Neo4j jetable) + tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; **nanosecondes tronquées : non résolu, bascule bloquée** ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)**, non branché en CI (il faut un Neo4j) |
@@ -130,9 +130,8 @@ qui vérifie la correspondance valeur → variant, et non que le variant constru
 
 ### G4 — conformité des stores
 `tests/store_conformance.rs` exécute les contrôles par domaine (`*_checks!`) sur Neo4j, le
-mock et obrain. Parmi les 48 contrôles transverses de `all_checks!`, 47 tournent aussi sur
-obrain, dans `obrain_transverse` ou dans la suite de leur domaine. Le dernier n'a pas de jambe
-obrain : la suppression en cascade d'un projet y refuse. `note_checks`, `code_graph_checks`,
+mock et obrain. Les 48 contrôles transverses de `all_checks!` tournent aussi sur
+obrain, dans `obrain_transverse` ou dans la suite de leur domaine. `note_checks`, `code_graph_checks`,
 `knowledge_checks`, `feature_graph_checks`, `persona_checks` et `analysis_checks` n'ont pas de jambe
 mock. Les divergences connues sont listées dans `EXPECTED_DIVERGENCES` ; le test échoue si une
 divergence listée est corrigée (« now conforms »), ce qui force à retirer l'entrée.
