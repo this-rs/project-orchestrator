@@ -44,9 +44,12 @@ mod conv;
 mod target;
 
 use super::migrate::{CopyReport, Migrator, PerTypeCounts};
+use crate::meilisearch::KeptMessages;
+use crate::obrain::ObrainSearchStore;
 use anyhow::{Context, Result};
 use conv::{import_value, Losses};
 use neo4rs::{query, BoltType, ConfigBuilder, Graph, Row};
+use nexus_claude::memory::MemoryProvider;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,6 +87,7 @@ pub struct Neo4jToObrain {
     user: String,
     password: String,
     tuning: Tuning,
+    messages: Option<(String, String)>,
     after_write: Option<AfterWrite>,
     before_properties: Option<BeforeProperties>,
 }
@@ -106,6 +110,7 @@ impl Neo4jToObrain {
             user: user.to_string(),
             password: password.to_string(),
             tuning: Tuning::default(),
+            messages: None,
             after_write: None,
             before_properties: None,
         }
@@ -123,13 +128,20 @@ impl Neo4jToObrain {
         self
     }
 
-    /// The migrator for the Neo4j the configuration names (`neo4j.*`).
+    /// Also copy what is said in the conversations, which is not in the graph but in this Meilisearch.
+    pub fn with_messages(mut self, url: &str, key: &str) -> Self {
+        self.messages = Some((url.to_string(), key.to_string()));
+        self
+    }
+
+    /// The migrator for the Neo4j and the Meilisearch the configuration names (`neo4j.*`, `meilisearch.*`).
     pub fn from_config(config: &crate::Config) -> Self {
         Self::new(
             &config.neo4j_uri,
             &config.neo4j_user,
             &config.neo4j_password,
         )
+        .with_messages(&config.meilisearch_url, &config.meilisearch_key)
     }
 
     pub fn with_tuning(mut self, tuning: Tuning) -> Self {
@@ -624,6 +636,21 @@ async fn finish_copy(
     })
 }
 
+/// All that was said in the conversations, a page at a time.
+async fn copy_messages(kept: &KeptMessages, to: &ObrainSearchStore) -> Result<usize> {
+    const AT_A_TIME: usize = 1000;
+    let mut copied = 0;
+    loop {
+        let (page, total) = kept.page(copied, AT_A_TIME).await?;
+        if page.is_empty() {
+            anyhow::ensure!(copied == total, "{copied} messages read out of {total}");
+            return Ok(copied);
+        }
+        to.store_messages(&page).await?;
+        copied += page.len();
+    }
+}
+
 #[async_trait::async_trait]
 impl Migrator for Neo4jToObrain {
     async fn source_counts(&self) -> Result<PerTypeCounts> {
@@ -668,11 +695,17 @@ impl Migrator for Neo4jToObrain {
         let store =
             tokio::task::spawn_blocking(move || ObrainGraphStore::open(dest, Creation::Interdite))
                 .await??;
-        let written = store.recherche().rebatir().await?;
+        let search = store.recherche();
+        let written = search.rebatir().await?;
+        let messages = match &self.messages {
+            Some((url, key)) => copy_messages(&KeptMessages::new(url, key)?, &search).await?,
+            None => 0,
+        };
         store.close().await?;
         tracing::info!(
             ?written,
-            "storage migration: the search is built from the copy"
+            messages,
+            "storage migration: the search is built from the copy, with what was said"
         );
         Ok(())
     }

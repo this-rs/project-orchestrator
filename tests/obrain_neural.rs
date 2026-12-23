@@ -12,19 +12,26 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{Duration, TimeZone, Utc};
 use obrain_common::types::{Timestamp, Value, ZonedDatetime};
 use obrain_core::graph::Direction;
+use project_orchestrator::embeddings::EmbeddingProvider;
 use project_orchestrator::graph::rules::AccountableProvenance;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::neurons::forgetting::DecayPolicy;
-use project_orchestrator::notes::{EntityType, Note, NoteType};
+use project_orchestrator::neurons::{
+    ActivationSource, SpreadingActivationConfig, SpreadingActivationEngine,
+};
+use project_orchestrator::notes::{EntityType, Note, NoteManager, NoteType, SynapseConfig};
 use project_orchestrator::obrain::{
     etiquettes, methodes_qui_servent, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO,
     SCHEMA_PO,
 };
+use serde_json::{from_value, json};
 use uuid::Uuid;
 
 async fn open(path: &Path) -> ObrainGraphStore {
@@ -2421,4 +2428,94 @@ async fn an_oversized_provenance_is_refused_before_any_write() {
             .unwrap(),
         2
     );
+}
+
+/// Two texts are as close as the words they share.
+struct Words;
+
+#[async_trait]
+impl EmbeddingProvider for Words {
+    async fn embed_text(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        let mut axes = vec![0.0_f32; self.dimensions()];
+        for word in text.split_whitespace() {
+            let sum = |sum: usize, byte| sum.wrapping_mul(31) + usize::from(byte);
+            axes[word.bytes().fold(0, sum) % self.dimensions()] += 1.0;
+        }
+        let norm = axes.iter().map(|x| x * x).sum::<f32>().sqrt();
+        Ok(axes.iter().map(|x| x / norm).collect())
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let mut vectors = Vec::new();
+        for text in texts {
+            vectors.push(self.embed_text(text).await?);
+        }
+        Ok(vectors)
+    }
+
+    fn dimensions(&self) -> usize {
+        768
+    }
+
+    fn model_name(&self) -> &str {
+        "words"
+    }
+}
+
+/// What the application does of the vectors: notes that are close are linked, and a question wakes the one
+/// it resembles, then the one that is linked to it.
+#[tokio::test]
+async fn close_notes_are_linked_and_wake_one_another() {
+    let store = Arc::new(ObrainGraphStore::open_temporary().unwrap());
+    let project = projet_actif(&store).await;
+    let by_hand = SynapseConfig {
+        enabled: false,
+        ..SynapseConfig::default()
+    };
+    let notes = NoteManager::new(store.clone(), Arc::new(store.recherche()))
+        .with_embedding_provider(Arc::new(Words))
+        .with_synapse_config(by_hand);
+    let mut ids = Vec::new();
+    for content in [
+        "the engine floods in winter",
+        "the engine floods when started cold",
+        "bread needs salt",
+    ] {
+        let note = json!({"project_id": project.id, "note_type": "gotcha", "content": content});
+        let note = notes.create_note(from_value(note).unwrap(), "someone");
+        ids.push(note.await.unwrap().id);
+    }
+    let [winter, cold, bread] = ids[..] else {
+        unreachable!()
+    };
+
+    let linking = notes.backfill_synapses(0, 0.6, 5, None, Some(project.id));
+    let linked = linking.await.unwrap();
+    assert_eq!((linked.total, linked.errors), (3, 0));
+    let links = store.get_synapses(winter).await.unwrap();
+    // Their cosine, on the scale of a vector index: one half when nothing is shared.
+    let close = (1.0 + 3.0 / 30_f64.sqrt()) / 2.0;
+    let as_close = |(note, weight): &(Uuid, f64)| *note == cold && (weight - close).abs() < 1e-3;
+    assert!(links.len() == 1 && links.iter().all(as_close), "{links:?}");
+    assert!(store.get_synapses(bread).await.unwrap().is_empty());
+
+    let engine = SpreadingActivationEngine::new(store, Arc::new(Words));
+    let config = SpreadingActivationConfig {
+        min_activation: 0.1,
+        min_cosine_similarity: 0.7,
+        ..SpreadingActivationConfig::default()
+    };
+    let woken = engine.activate("floods in winter", Some(project.id), &config);
+    let woken: Vec<_> = woken
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| (n.note.id, n.source))
+        .collect();
+    let [(first, ActivationSource::Direct), (second, ActivationSource::Propagated { via, hops: 1 })] =
+        woken[..]
+    else {
+        panic!("{woken:?}");
+    };
+    assert_eq!([first, second, via], [winter, cold, winter]);
 }

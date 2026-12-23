@@ -5,6 +5,8 @@ use crate::neo4j::traits::*;
 use super::indexes::*;
 use anyhow::Result;
 use async_trait::async_trait;
+use nexus_claude::memory::MemoryProvider;
+use std::sync::Arc;
 
 /// Trait abstracting all Meilisearch search and indexing operations.
 ///
@@ -154,4 +156,14 @@ pub trait SearchStore: Send + Sync {
     /// Check connectivity to the search engine.
     /// Returns Ok(true) if the engine is reachable, Ok(false) if not.
     async fn health_check(&self) -> Result<bool>;
+
+    // ========================================================================
+    // Messages of the conversations
+    // ========================================================================
+
+    /// Where the chat keeps what is said, when it is in this store. `None`: the SDK keeps it, in an index
+    /// of Meilisearch of its own.
+    fn messages(&self) -> Option<Arc<dyn MemoryProvider>> {
+        None
+    }
 }

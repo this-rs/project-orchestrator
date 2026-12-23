@@ -88,6 +88,14 @@ pub(crate) enum WatchEventKind {
     Deleted,
 }
 
+/// Changes only. inotify also tells of each file that is opened, and a sync reads them all: each one would
+/// start the next.
+fn watch_config() -> Config {
+    Config::default()
+        .with_poll_interval(Duration::from_secs(2))
+        .with_event_kinds(notify::EventKindMask::CORE)
+}
+
 /// Project context resolved from a file path
 #[derive(Debug, Clone)]
 struct ProjectContext {
@@ -329,7 +337,7 @@ impl FileWatcher {
                         }
                     }
                 },
-                Config::default().with_poll_interval(Duration::from_secs(2)),
+                watch_config(),
             ) {
                 Ok(w) => w,
                 Err(e) => {
@@ -2202,6 +2210,21 @@ mod tests {
                 kind
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_is_read_has_not_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (read, written) = (dir.path().join("read"), dir.path().join("written"));
+        std::fs::write(&read, "a").unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let mut watcher = RecommendedWatcher::new(events, watch_config()).unwrap();
+        watcher.watch(dir.path(), RecursiveMode::Recursive).unwrap();
+        std::fs::read(&read).unwrap();
+        std::fs::write(&written, "b").unwrap();
+        let next = received.recv_timeout(Duration::from_secs(10));
+        assert_eq!(next.unwrap().unwrap().paths, [written]);
     }
 
     // ── Deletion event routing tests ────────────────────────────────────

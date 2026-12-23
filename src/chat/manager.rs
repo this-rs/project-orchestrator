@@ -4473,7 +4473,14 @@ impl ChatManager {
             enabled: true,
             ..MemoryConfig::default()
         };
-        let context_injector = match ContextInjector::new(memory_config.clone()).await {
+        let context_injector = match search.messages() {
+            Some(messages) => Ok(ContextInjector::with_provider(
+                messages,
+                memory_config.clone(),
+            )),
+            None => ContextInjector::new(memory_config.clone()).await,
+        };
+        let context_injector = match context_injector {
             Ok(injector) => {
                 info!("ContextInjector initialized for conversation memory");
                 Some(Arc::new(injector))

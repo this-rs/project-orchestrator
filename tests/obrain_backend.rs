@@ -317,8 +317,8 @@ mod with_the_feature {
         );
         // …and so are the trajectories.
         assert_eq!(backend.trajectories.count().await.unwrap(), 0);
-        // Nothing is claimed that no lot has proven.
-        assert_eq!(backend.capabilities, StoreCapabilities::default());
+        // The features that need vectors are on.
+        assert!(backend.capabilities.supports(Capability::VectorSearch));
     }
 
     #[tokio::test]
@@ -2957,10 +2957,10 @@ mod with_the_feature {
 
     #[cfg(feature = "mock-store")]
     #[tokio::test]
-    async fn note_vector_manager_reembeds_and_searches_without_touching_synapses() {
+    async fn note_vector_manager_reembeds_searches_and_lets_the_old_links_go() {
         use project_orchestrator::embeddings::{EmbeddingProvider, MockEmbeddingProvider};
         use project_orchestrator::notes::{
-            CreateNoteRequest, NoteManager, NoteType, UpdateNoteRequest,
+            CreateNoteRequest, NoteManager, NoteType, SynapseConfig, UpdateNoteRequest,
         };
 
         let store = Arc::new(temporary(Durabilite::Wal).await);
@@ -2969,8 +2969,18 @@ mod with_the_feature {
         store.create_project(&a).await.unwrap();
         store.create_project(&b).await.unwrap();
         let provider = Arc::new(MockEmbeddingProvider::new(768));
-        let manager = NoteManager::new(store.clone(), Arc::new(store.recherche()))
-            .with_embedding_provider(provider.clone());
+        // No link but those of this test: the manager would make its own, later, on another task.
+        let linking = |enabled| {
+            let config = SynapseConfig {
+                enabled,
+                min_weight: 0.9,
+                ..SynapseConfig::default()
+            };
+            NoteManager::new(store.clone(), Arc::new(store.recherche()))
+                .with_embedding_provider(provider.clone())
+                .with_synapse_config(config)
+        };
+        let manager = linking(false);
         let request = |project_id, content: &str| CreateNoteRequest {
             project_id: Some(project_id),
             note_type: NoteType::Tip,
@@ -3006,8 +3016,8 @@ mod with_the_feature {
             .create_synapses(updated.id, &[(neighbour.id, 0.37)])
             .await
             .unwrap();
-        let synapses = store.get_synapses(updated.id).await.unwrap();
-        manager
+        // It resembles no other note of its project any more.
+        linking(true)
             .update_note(
                 updated.id,
                 UpdateNoteRequest {
@@ -3018,7 +3028,7 @@ mod with_the_feature {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(store.get_synapses(updated.id).await.unwrap(), synapses);
+        assert!(store.get_synapses(updated.id).await.unwrap().is_empty());
         assert_eq!(
             store.get_note_embedding(updated.id).await.unwrap(),
             Some(provider.embed_text(revised).await.unwrap())
@@ -3042,10 +3052,10 @@ mod with_the_feature {
             .0
             .iter()
             .any(|note| note.id == foreign.id));
-        assert!(manager
-            .backfill_synapses(10, 0.8, 4, None, None)
-            .await
-            .is_err());
+        // Those that say the same are of two projects.
+        let linked = manager.backfill_synapses(10, 0.9, 4, None, None).await;
+        let linked = linked.unwrap();
+        assert_eq!((linked.total, linked.synapses_created), (3, 0));
     }
 
     /// What the note domain refuses, refuses by name and before any write: a link to an entity whose
@@ -5279,11 +5289,9 @@ mod with_the_feature {
         let refused = methodes_refusees();
         let written = methodes_portees();
         let kept = defauts_conserves();
-        // `GraphStore::capabilities` is the one written method that is not `async`.
-        let written_async = written
-            .iter()
-            .filter(|m| **m != "GraphStore::capabilities")
-            .count();
+        // The two written methods that are not `async`.
+        let at_once = ["GraphStore::capabilities", "SearchStore::messages"];
+        let written_async = written.iter().filter(|m| !at_once.contains(m)).count();
         assert_eq!(
             refused.len() + written_async + kept.len(),
             in_contracts,

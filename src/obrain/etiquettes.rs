@@ -18,7 +18,7 @@ use super::RapportOuverture;
 
 /// The labels that have their own bit. One that is not here shares: to move it here later is to rewrite the
 /// nodes that a base already holds.
-const A_SON_BIT: [&str; 48] = [
+const A_SON_BIT: [&str; 49] = [
     "AgentExecution",
     "Alert",
     "Anchor",
@@ -50,6 +50,7 @@ const A_SON_BIT: [&str; 48] = [
     "ProtocolRun",
     "RechercheCode",
     "RechercheDecision",
+    "RechercheMessage",
     "RechercheNote",
     "RevisionEntry",
     "RoutingDecision",

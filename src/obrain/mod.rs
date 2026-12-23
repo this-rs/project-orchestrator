@@ -1467,15 +1467,14 @@ impl ObrainGraphStore {
 
 #[async_trait]
 impl GraphStore for ObrainGraphStore {
-    /// Nothing is claimed. Every flag describes what the ENGINE does for the
-    /// queries of the contract, and no query of the contract runs on obrain
-    /// yet: the one ported domain goes through the Rust API. The uniqueness of
-    /// `Project.id` / `Project.slug` is enforced by this adapter under its
-    /// writer lock (`project.rs`), not by an engine constraint, so
-    /// `unique_constraints` stays false. A flag turns true in the lot that
-    /// proves it.
+    /// The vectors: a search compares all those that the filter lets through. The other flags speak of what
+    /// a query can ask of an engine, and no operation of the contract goes through a query here.
     fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities::default()
+        StoreCapabilities {
+            vector_search: true,
+            vector_filter: true,
+            ..StoreCapabilities::default()
+        }
     }
 
     async fn get_progress_batch(
