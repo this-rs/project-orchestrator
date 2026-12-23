@@ -794,6 +794,8 @@ pub async fn check_the_shape_of_the_graph(store: &dyn GraphStore) {
         assert!(shape.volume(edge).unwrap() >= 2, "{edge}");
     }
     assert!(!shape.has_edge("BANANA") && shape.volume("BANANA").is_none());
+    let none = shape.volumes.iter().filter(|(_, edges)| **edges == 0);
+    assert_eq!(none.count(), 0, "named by an index alone");
     let sorted = |names: &[String]| names.windows(2).all(|w| w[0] < w[1]);
     assert!(sorted(&shape.labels) && sorted(&shape.types));
 }

@@ -15,11 +15,13 @@ use common::on_obrain::{hurt, node_of, refused, written};
 use common::paths::a_rule;
 use project_orchestrator::graph::models::{TopologyRule, TopologyRuleType, TopologyViolation};
 use project_orchestrator::graph::neighborhood::{Layer, NeighborhoodParams, RawNeighborhood};
+use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::EntityType;
 use project_orchestrator::obrain::ObrainGraphStore;
 use project_orchestrator::protocol::{Protocol, ProtocolState};
+use serde_json::json;
 use uuid::Uuid;
 
 /// Files of a project, `f000` and so on, and what each imports, by number.
@@ -368,7 +370,8 @@ async fn a_segment_precedes_the_next() {
     assert!(back.unwrap().edges.is_empty());
 }
 
-/// The shapes come from a sample of the nodes; the types and their volumes do not.
+/// The shapes come from a sample of the nodes, and from the labels that the engine knows at the ends of each
+/// type; the types and their volumes are all of them.
 #[tokio::test]
 async fn the_shape_of_a_large_graph() {
     let dir = tempfile::tempdir().unwrap();
@@ -376,21 +379,44 @@ async fn the_shape_of_a_large_graph() {
     let (s, c) = written(&path).await;
     let line: Vec<(usize, usize)> = (0..2500).map(|n| (n, n + 1)).collect();
     importing(&s, &c.project, &line).await;
+    // A search document is on obrain too, but it is no part of the graph.
+    let document = json!({"id": "one", "description": "one", "rationale": "", "agent": "", "timestamp": "", "tags": []});
+    let document = serde_json::from_value(document).unwrap();
+    s.recherche().index_decision(&document).await.unwrap();
     let before = s.schema_catalog().await.unwrap();
+    assert!(!before.labels.iter().any(|l| l.starts_with("Recherche")));
     assert_eq!(before.volume("IMPORTS"), Some(2500 + 2));
     let shapes = before.shapes_of("IMPORTS");
     assert_eq!(shapes.len(), 1);
     assert_eq!((&*shapes[0].from, &*shapes[0].to), ("File", "File"));
-    // A type that is on one node of thousands is known, with or without a shape; one that is gone is not.
+    // A type that is on one node of thousands is known, with each label at its ends; one that is gone is not.
+    // Among the many of one node, the types that few have are told, those that came first as the last.
     let s = hurt(s, &path, |db| {
         let files = db.store().nodes_by_label("File");
         db.create_edge(files[1], files[2], "RARE");
+        let function = db.store().nodes_by_label("Function")[0];
+        db.create_edge(files[1], function, "RARE");
+        let project = db.store().nodes_by_label("Project")[0];
+        db.create_edge(project, files[1], "FIRST");
+        for file in &files[..1000] {
+            db.create_edge(project, *file, "MANY");
+        }
+        db.create_edge(project, files[1], "LAST");
     })
     .await;
     let shape = s.schema_catalog().await.unwrap();
+    for of_the_project in ["FIRST", "MANY", "LAST"] {
+        assert_eq!(shape.shapes_of(of_the_project).len(), 1, "{of_the_project}");
+    }
     assert!(shape.has_edge("RARE"));
-    assert_eq!(shape.volume("RARE"), Some(1));
-    assert!(shape.shapes_of("RARE").is_empty(), "one file in three");
+    assert_eq!(shape.volume("RARE"), Some(2));
+    let rare = shape.shapes_of("RARE").into_iter();
+    let rare: Vec<(&str, &str)> = rare.map(|s| (&*s.from, &*s.to)).collect();
+    assert_eq!(
+        rare,
+        [("File", "File"), ("File", "Function")],
+        "one file in three"
+    );
     assert!(!shape.has_edge("SYNAPSE"));
 }
 

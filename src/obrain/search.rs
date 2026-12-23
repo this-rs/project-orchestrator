@@ -177,7 +177,7 @@ const ID: &str = "id";
 const LABEL_LOT: &str = "RechercheLot";
 
 /// The labels this domain writes.
-const LABELS: &[&str] = &[
+pub(super) const LABELS: &[&str] = &[
     "RechercheCode",
     "RechercheDecision",
     "RechercheNote",

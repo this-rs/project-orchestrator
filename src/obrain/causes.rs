@@ -8,8 +8,8 @@
 //! - A segment of a conversation precedes those that its boundaries lead to: this backend keeps the
 //!   boundaries, and draws no edge (`chat.rs`).
 //! - **The types and their volumes are counted by the engine; the shapes are those of a sample** of the
-//!   nodes of each label ([`ECHANTILLON`]), as Neo4j's are: a type without a shape is not a type that is
-//!   not there.
+//!   nodes of each label ([`ECHANTILLON`]), as Neo4j's are. Each label at an end of a type is in one of
+//!   its shapes at least; two that few links join may not be told together.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -19,17 +19,17 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 
 use super::entites::{etiquette, noeud_de};
-use super::vues::texte;
-use super::{etiquettes, lire_l_etat, trajectoire, Etat, ObrainGraphStore};
+use super::vues::{aretes_de_type, texte};
+use super::{etiquettes, lire_l_etat, search, trajectoire, Etat, ObrainGraphStore};
 use crate::graph::schema::{
     causal_depth, CausalStep, CausalWalk, PathNode, RelationShape, SchemaCatalog, TypedPath,
     CAUSAL_ANCHORS, CAUSAL_STEPS, CAUSAL_TYPES,
 };
 use crate::notes::EntityType;
 
-/// How many nodes of a label, and how many edges of a node, the shapes are read from.
+/// How many nodes of a label, and how many edges of them all, the shapes are read from.
 const ECHANTILLON: usize = 1000;
-const ARETES_LUES: usize = 200;
+const ARETES_LUES: usize = 100_000;
 
 const SEGMENT: &str = "ConversationSegment";
 const PRECEDE: &str = "PRECEDES";
@@ -84,6 +84,26 @@ fn verifier_l_ancre(label: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A shape of this type: its label at this end is that one, and the other is read from the first of its nodes that
+/// has such an edge.
+fn une_forme(
+    db: &ObrainDB,
+    relation: &str,
+    sens: Direction,
+    label: String,
+) -> Option<(String, String, String)> {
+    let mut noeuds = etiquettes::noeuds(db, &label).into_iter();
+    let autre = noeuds.find_map(|noeud| {
+        let aretes = aretes_de_type(db, noeud, sens, relation);
+        etiquette(db, aretes.first()?.0)
+    })?;
+    let relation = relation.to_string();
+    Some(match sens {
+        Direction::Incoming => (relation, autre, label),
+        _ => (relation, label, autre),
+    })
 }
 
 fn suivies() -> Vec<String> {
@@ -228,15 +248,23 @@ impl ObrainGraphStore {
             };
             let (mut labels, mut formes) = (BTreeSet::new(), BTreeSet::new());
             for label in etiquettes::comptes(db).into_keys() {
+                // The search documents are no part of the graph: Neo4j has them in another server.
+                if search::LABELS.contains(&&*label) {
+                    continue;
+                }
                 let noeuds = etiquettes::noeuds(db, &label);
                 if noeuds.is_empty() {
                     // The last one went since they were counted.
                     continue;
                 }
                 let pas = noeuds.len().div_ceil(ECHANTILLON);
+                let part = ARETES_LUES / noeuds.len().div_ceil(pas);
                 for noeud in noeuds.into_iter().step_by(pas) {
-                    let aretes = store.edges_from(noeud, Direction::Outgoing).into_iter();
-                    for (autre, arete) in aretes.take(ARETES_LUES) {
+                    let aretes = store.edges_from(noeud, Direction::Outgoing);
+                    // From one end to the other: the edges of a type were often written together, and the
+                    // first ones may all be of one.
+                    let pas = aretes.len().div_ceil(part).max(1);
+                    for (autre, arete) in aretes.into_iter().step_by(pas) {
                         let relation = store.edge_type(arete);
                         if let (Some(relation), Some(to)) = (relation, etiquette(db, autre)) {
                             formes.insert((relation.to_string(), label.clone(), to));
@@ -246,6 +274,28 @@ impl ObrainGraphStore {
                 labels.insert(label);
             }
             types.extend(formes.iter().map(|(relation, ..)| relation.clone()));
+            // The sample passes over what few nodes have. The engine knows the labels at each end of a type.
+            for relation in &types {
+                for sens in [Direction::Outgoing, Direction::Incoming] {
+                    let labels = match sens {
+                        Direction::Incoming => store.edge_target_labels(relation),
+                        _ => store.edge_source_labels(relation),
+                    };
+                    for label in labels {
+                        let dite = formes.iter().any(|(du_type, from, to)| {
+                            let ici = if sens == Direction::Incoming {
+                                to
+                            } else {
+                                from
+                            };
+                            du_type == relation && *ici == label
+                        });
+                        if !dite {
+                            formes.extend(une_forme(db, relation, sens, label));
+                        }
+                    }
+                }
+            }
             let formes = formes.into_iter();
             let volumes = comptes.unwrap_or_default().into_iter();
             Ok(SchemaCatalog {
