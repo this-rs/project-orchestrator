@@ -336,7 +336,7 @@ pub(super) fn creer<T>(
     decoder: &dyn Fn(Lecteur) -> Result<T>,
 ) -> Result<Fiche<T>> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, label);
+    let noeud = etiquettes::nouveau(w, label);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {

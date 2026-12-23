@@ -455,7 +455,7 @@ impl CommitStore for ObrainGraphStore {
                     .insert(c.hash.clone(), entree);
                 return Ok(());
             }
-            let noeud = etiquettes::creer(w.db, LABEL);
+            let noeud = etiquettes::nouveau(w, LABEL);
             w.poser(noeud, BROUILLON, Value::from(true));
             for (cle, valeur) in proprietes {
                 w.poser(noeud, cle, valeur);
@@ -785,7 +785,7 @@ mod tests {
                 .ecrire(
                     || (),
                     |(), w: &mut Ecriture<'_>| {
-                        let n = etiquettes::creer(w.db, LABEL);
+                        let n = etiquettes::nouveau(w, LABEL);
                         for (cle, valeur) in [
                             ("hash", "q"),
                             ("message", "m"),

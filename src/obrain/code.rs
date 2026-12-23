@@ -68,9 +68,8 @@
 //! by the end of its path among those of its name (among the names, when that end has no `/`); the
 //! global statistics scan the index, as the Neo4j query scans the label; a batch of n files is O(n)
 //! engine writes and one fsync. Open adds one scan of the `File` label, and none of the symbols. A
-//! symbol is found among those of its file, or by its name through the engine's index: the first search
-//! by name after a stop builds that index again, one pass over the names of the base (about 1 µs per
-//! node, measured).
+//! symbol is found among those of its file, or by its name (`noms.rs`): the first search by name after a
+//! start reads the names that the base has.
 
 mod affirmations;
 mod analyse;
@@ -619,7 +618,7 @@ impl ObrainGraphStore {
                         Some(n) => *n,
                         None => {
                             w.etape()?;
-                            let n = etiquettes::creer(w.db, ETIQUETTE_FICHIER);
+                            let n = etiquettes::nouveau(w, ETIQUETTE_FICHIER);
                             w.etape()?;
                             w.poser(n, BROUILLON, Value::from(true));
                             crees.push(n);

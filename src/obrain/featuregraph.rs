@@ -291,7 +291,7 @@ impl ObrainGraphStore {
         };
         let noeud = ecritures(w, |w| {
             w.etape()?;
-            let noeud = etiquettes::creer(w.db, LABEL);
+            let noeud = etiquettes::nouveau(w, LABEL);
             w.etape()?;
             w.poser(noeud, BROUILLON, Value::from(true));
             for (cle, valeur) in proprietes_de_creation(&g) {
@@ -300,7 +300,7 @@ impl ObrainGraphStore {
             }
             w.etape()?;
             w.db.create_edge(noeud, projet, APPARTIENT);
-            contenu::accorder(w.db, noeud, contenu, &mut || w.etape())?;
+            contenu::accorder(w.db, noeud, contenu, Some(w))?;
             w.etape()?;
             w.db.remove_node_property(noeud, BROUILLON);
             Ok(noeud)

@@ -489,7 +489,7 @@ impl SharingStore for ObrainGraphStore {
                         );
                     }
                 }
-                let noeud = etiquettes::creer(w.db, EVENEMENT);
+                let noeud = etiquettes::nouveau(w, EVENEMENT);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {
@@ -560,7 +560,7 @@ impl SharingStore for ObrainGraphStore {
                         n
                     }
                     None => {
-                        let n = etiquettes::creer(w.db, TOMBE);
+                        let n = etiquettes::nouveau(w, TOMBE);
                         w.etape()?;
                         w.poser(n, BROUILLON, Value::from(true));
                         for (cle, valeur) in proprietes {

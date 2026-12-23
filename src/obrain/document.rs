@@ -373,7 +373,7 @@ fn ecrire_les_morceaux(
             _ => None,
         };
         w.etape()?;
-        let noeud = etiquettes::creer(w.db, MORCEAU);
+        let noeud = etiquettes::nouveau(w, MORCEAU);
         w.etape()?;
         w.db.create_edge(document, noeud, CONTIENT);
         let nombre = |n: usize| Value::from(n as i64);
@@ -443,7 +443,7 @@ impl ObrainGraphStore {
                     }
                     None => {
                         w.etape()?;
-                        let noeud = etiquettes::creer(w.db, LABEL);
+                        let noeud = etiquettes::nouveau(w, LABEL);
                         w.etape()?;
                         w.poser(noeud, BROUILLON, Value::from(true));
                         let dites = proprietes(&d).into_iter();

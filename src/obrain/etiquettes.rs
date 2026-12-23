@@ -14,7 +14,7 @@ use obrain_core::graph::lpg::Node;
 use obrain_engine::ObrainDB;
 
 use super::task::supprimer_a_l_ouverture;
-use super::RapportOuverture;
+use super::{Ecriture, RapportOuverture};
 
 /// The labels that have their own bit. One that is not here shares: to move it here later is to rewrite the
 /// nodes that a base already holds.
@@ -94,23 +94,29 @@ pub(crate) fn en_plus(etiquette: &str, sans_propriete: bool) -> Vec<(&'static st
     dite.into_iter().chain(nu).collect()
 }
 
-/// A new node. That of a shared label is made in two writes: [`achever`] removes what a stop between them
-/// leaves.
-pub fn creer(db: &ObrainDB, etiquette: &str) -> NodeId {
+/// A new node. That of a shared label is made in two writes: [`achever`] removes what a stop between them, or
+/// the refusal of the second, leaves.
+pub(super) fn nouveau(w: &mut Ecriture<'_>, etiquette: &str) -> NodeId {
     let (donnee, dite) = ecrite(etiquette);
-    let noeud = db.create_node(&[donnee]);
+    let noeud = w.db.create_node(&[donnee]);
     if let Some((cle, dite)) = dite {
-        // hors-poser: a label is a word, which the WAL recovers
-        db.set_node_property(noeud, cle, dite);
+        w.poser(noeud, cle, dite);
     }
     noeud
+}
+
+/// [`nouveau`], behind the backend: for the tests.
+#[cfg(any(test, feature = "mock-store"))]
+pub fn creer(db: &ObrainDB, etiquette: &str) -> NodeId {
+    creer_avec(db, etiquette, Vec::new())
 }
 
 /// A new node that holds these properties, as a base written elsewhere could: for the tests.
 #[cfg(any(test, feature = "mock-store"))]
 pub fn creer_avec(db: &ObrainDB, etiquette: &str, tenues: Vec<(&str, Value)>) -> NodeId {
-    let noeud = creer(db, etiquette);
-    for (cle, valeur) in tenues {
+    let (donnee, dite) = ecrite(etiquette);
+    let noeud = db.create_node(&[donnee]);
+    for (cle, valeur) in dite.into_iter().chain(tenues) {
         // hors-poser: what a test writes behind the backend
         db.set_node_property(noeud, cle, valeur);
     }

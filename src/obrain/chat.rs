@@ -1438,7 +1438,7 @@ fn creer_noeud(
     etiquette: &'static str,
     proprietes: Vec<(&'static str, Value)>,
 ) -> Result<NodeId> {
-    let noeud = etiquettes::creer(w.db, etiquette);
+    let noeud = etiquettes::nouveau(w, etiquette);
     remplir(w, noeud, proprietes)?;
     Ok(noeud)
 }
@@ -1545,7 +1545,7 @@ impl ChatStore for ObrainGraphStore {
                     }
                 }
                 let proprietes = proprietes_session(&n);
-                let noeud = etiquettes::creer(w.db, SESSION);
+                let noeud = etiquettes::nouveau(w, SESSION);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {

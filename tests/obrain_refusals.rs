@@ -5,10 +5,10 @@
 mod common;
 
 use chrono::{DateTime, TimeZone, Utc};
-use common::on_obrain::{again, nothing_unread, open, refused};
+use common::on_obrain::{again, open, refused};
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
-use project_orchestrator::notes::{Note, NoteType};
+use project_orchestrator::notes::{Note, NoteStatus, NoteType};
 use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
 use serde::Serialize;
 use serde_json::{from_value, json, to_value, Value};
@@ -30,9 +30,13 @@ enum Act {
     Dependency,
     /// Numbers, on a link.
     Synapses,
+    /// Links made with all that they say.
+    Archive,
+    Day,
+    WorksOn,
 }
 
-const ACTS: [Act; 12] = [
+const ACTS: [Act; 15] = [
     Act::Project,
     Act::Rename,
     Act::Plan,
@@ -45,7 +49,13 @@ const ACTS: [Act; 12] = [
     Act::User,
     Act::Dependency,
     Act::Synapses,
+    Act::Archive,
+    Act::Day,
+    Act::WorksOn,
 ];
+
+const SOMEONE: &str = "someone";
+const DAY: &str = "2026-12-23";
 
 struct World {
     /// There before each act.
@@ -55,6 +65,8 @@ struct World {
     atelier: WorkspaceNode,
     parts: [ComponentNode; 2],
     notes: [Note; 2],
+    /// Linked, the second one obsolete.
+    past: [Note; 2],
     project: ProjectNode,
     plan: PlanNode,
     task: TaskNode,
@@ -123,6 +135,7 @@ impl World {
             whole: a_task("whole"),
             parts: ["server", "base"].map(|name| a_part(atelier.id, name)),
             notes: ["one", "two"].map(|says| a_note(id, says)),
+            past: ["still true", "true once"].map(|says| a_note(id, says)),
             atelier,
             project: a_project("other"),
             plan: a_plan(id, "plan"),
@@ -150,9 +163,15 @@ impl World {
         for part in &self.parts {
             s.create_component(part).await.unwrap();
         }
-        for note in &self.notes {
+        for note in self.notes.iter().chain(&self.past) {
             s.create_note(note).await.unwrap();
         }
+        let [still, once] = self.past.each_ref().map(|note| note.id);
+        s.create_synapses(still, &[(once, 0.4)]).await.unwrap();
+        let obsolete = Some(NoteStatus::Obsolete);
+        let changed = s.update_note(once, None, None, obsolete, None, None).await;
+        assert!(changed.unwrap().is_some());
+        s.create_or_get_user_profile(SOMEONE).await.unwrap();
     }
 }
 
@@ -185,6 +204,9 @@ impl Act {
                 let [one, two] = w.notes.each_ref().map(|note| note.id);
                 s.create_synapses(one, &[(two, 0.75)]).await.map(|_| ())
             }
+            Self::Archive => s.archive_inactive_synapses(None).await.map(|_| ()),
+            Self::Day => s.set_day_plan(w.user.id, DAY, &[w.whole.id]).await,
+            Self::WorksOn => s.upsert_works_on(SOMEONE, w.home.id).await,
         }
     }
 
@@ -215,6 +237,15 @@ impl Act {
                     .collect::<Vec<_>>()
             })),
             Self::Synapses => told(s.get_synapses(w.notes[0].id).await),
+            Self::Archive => told(s.count_inactive_synapses(None).await),
+            Self::Day => told(s.get_day_plan(w.user.id, DAY).await),
+            // Without when, which each run says anew.
+            Self::WorksOn => told(s.get_works_on(SOMEONE).await.map(|works| {
+                works
+                    .into_iter()
+                    .map(|work| (work.project_id, work.frequency))
+                    .collect::<Vec<_>>()
+            })),
         }
     }
 }
@@ -244,15 +275,17 @@ async fn a_value_that_the_engine_refuses_is_never_acknowledged() {
             }
 
             let store = again(&store, &path).await;
-            nothing_unread(&store);
+            let unread = &store.rapport_d_ouverture().en_quarantaine;
+            assert!(unread.is_empty(), "{act:?} {n}: {unread:?}");
             let left = act.seen(&store, &world).await;
             if all_taken {
                 assert_eq!(left, whole, "{act:?}, whose value {n} was refused");
                 assert!(n > 2, "{act:?}");
                 break;
             }
-            // A name and a description are two writes of the same act; so are a link and what it says.
-            let partly = matches!(act, Act::Rename | Act::Dependency);
+            // A name and a description are two writes of the same act; so are a link and what it says, and
+            // the two ways of a synapse.
+            let partly = matches!(act, Act::Rename | Act::Dependency | Act::Archive);
             assert!(
                 left == before || left == whole || partly,
                 "{act:?} {n}: {left}"

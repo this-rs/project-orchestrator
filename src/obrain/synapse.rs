@@ -88,8 +88,9 @@
 //! # Atomicity
 //!
 //! The engine does NOT write an edge and its properties in one record:
-//! `create_edge_with_props` journals the edge, then each property, in the order given. The
-//! weight is given FIRST, so a process killed inside that call leaves one of two things:
+//! `Ecriture::creer_arete` journals the edge, then each property, in the order given. The
+//! weight is given FIRST, so a process killed inside that call, or a value that the files
+//! of the engine refuse, leaves one of two things:
 //!
 //! - a `SYNAPSE` edge with NO property. Without a weight every read that meets it would
 //!   refuse, for good, and with it the forgetting pass of the whole base. It was never
@@ -433,8 +434,7 @@ fn fusionner(
     match existantes.as_slice() {
         [] => {
             w.etape()?;
-            // hors-poser: an edge whose properties are a few numbers and short strings: never out of the WAL
-            w.db.create_edge_with_props(de, vers, SYNAPSE, creation);
+            w.creer_arete(de, vers, SYNAPSE, creation);
         }
         [a] => {
             for (cle, valeur) in mise_a_jour(a)? {

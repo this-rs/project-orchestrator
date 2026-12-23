@@ -577,7 +577,7 @@ impl PlanStore for ObrainGraphStore {
                         }
                     }
                 }
-                let noeud = etiquettes::creer(w.db, LABEL);
+                let noeud = etiquettes::nouveau(w, LABEL);
                 #[cfg(any(test, feature = "mock-store"))]
                 w.point(Interruption::ApresLeNoeud)?;
                 w.poser(noeud, BROUILLON, Value::from(true));

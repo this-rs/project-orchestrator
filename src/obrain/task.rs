@@ -1144,7 +1144,7 @@ pub(super) fn creer_sous_brouillon(
     parent: Option<(NodeId, &str)>,
 ) -> Result<NodeId> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, etiquette);
+    let noeud = etiquettes::nouveau(w, etiquette);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes {
@@ -1875,13 +1875,8 @@ impl ObrainGraphStore {
                     let mut inclus = Vec::new();
                     for (tache, cible, ordre) in cibles {
                         w.etape()?;
-                        // hors-poser: an edge whose only property is one small number (weight/order): never out of the WAL
-                        let arete = w.db.create_edge_with_props(
-                            noeud,
-                            cible,
-                            A_INCLUT,
-                            [("order", Value::from(ordre))],
-                        );
+                        let ordre_dit = [("order", Value::from(ordre))];
+                        let arete = w.creer_arete(noeud, cible, A_INCLUT, ordre_dit);
                         inclus.push(Inclusion {
                             tache,
                             ordre,
@@ -1931,13 +1926,8 @@ impl ObrainGraphStore {
                     let nouvelle = match cible {
                         Some(c) => {
                             w.etape()?;
-                            // hors-poser: an edge whose only property is one small number (weight/order): never out of the WAL
-                            Some(w.db.create_edge_with_props(
-                                noeud,
-                                c,
-                                A_INCLUT,
-                                [("order", Value::from(ordre))],
-                            ))
+                            let ordre_dit = [("order", Value::from(ordre))];
+                            Some(w.creer_arete(noeud, c, A_INCLUT, ordre_dit))
                         }
                         None => None,
                     };

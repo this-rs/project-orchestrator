@@ -831,7 +831,7 @@ pub(super) fn finir(w: &mut Ecriture<'_>, fichier: NodeId) -> Result<()> {
 
 fn creer(w: &mut Ecriture<'_>, fichier: &FichierVise, symbole: Symbole) -> Result<NodeId> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, symbole.genre.etiquette());
+    let noeud = etiquettes::nouveau(w, symbole.genre.etiquette());
     w.etape()?;
     let _ =
         w.db.create_edge(fichier.noeud, noeud, symbole.genre.relation());
@@ -903,7 +903,7 @@ fn lier_au_trait_externe(
         }
         (None, _) => {
             w.etape()?;
-            let noeud = etiquettes::creer(w.db, Genre::Trait.etiquette());
+            let noeud = etiquettes::nouveau(w, Genre::Trait.etiquette());
             poser_puis_nommer(w, noeud, externe.proprietes, externe.id.clone())?;
             crees.insert(externe.id, noeud);
             noeud

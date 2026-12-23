@@ -163,7 +163,7 @@ impl ObrainGraphStore {
                                 w.db.remove_node_property(*noeud, ID);
                                 *noeud
                             }
-                            None => etiquettes::creer(w.db, PROCESSUS),
+                            None => etiquettes::nouveau(w, PROCESSUS),
                         };
                         let siennes = proprietes(p).into_iter();
                         for (cle, valeur) in siennes.chain([(ID, Value::from(p.id.clone()))]) {

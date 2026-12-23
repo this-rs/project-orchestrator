@@ -338,7 +338,7 @@ impl IndexTrajectoires {
 /// Writes a trajectory: its node, a draft, then its decisions in their order, each whole with its link.
 fn ecrire_une_trajectoire(w: &mut Ecriture<'_>, t: &Trajectory) -> Result<Ecrite> {
     w.etape()?;
-    let noeud = etiquettes::creer(w.db, TRAJECTOIRE);
+    let noeud = etiquettes::nouveau(w, TRAJECTOIRE);
     w.etape()?;
     w.poser(noeud, BROUILLON, Value::from(true));
     for (cle, valeur) in proprietes(t) {
@@ -350,7 +350,7 @@ fn ecrire_une_trajectoire(w: &mut Ecriture<'_>, t: &Trajectory) -> Result<Ecrite
     let mut decisions: Vec<(Uuid, NodeId)> = Vec::with_capacity(ordonnees.len());
     for d in ordonnees {
         w.etape()?;
-        let decision = etiquettes::creer(w.db, DECISION);
+        let decision = etiquettes::nouveau(w, DECISION);
         w.etape()?;
         w.db.create_edge(noeud, decision, CONTIENT);
         if let Some((_, precedente)) = decisions.last() {

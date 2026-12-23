@@ -444,7 +444,7 @@ impl PersonaStore for ObrainGraphStore {
             };
             let noeud = ecritures(w, |w| {
                 w.etape()?;
-                let noeud = etiquettes::creer(w.db, LABEL);
+                let noeud = etiquettes::nouveau(w, LABEL);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 for (cle, valeur) in proprietes {

@@ -834,8 +834,12 @@ impl Ecriture<'_> {
     /// recover ([`hors_du_wal`]) is made durable by a full flush at once, and
     /// where the bytes for [`FLUSH_COMPLET_APRES_OCTETS`] are counted.
     /// And each value is read back from the files: the engine does not say what they refuse
-    /// (`refus_muets.rs`).
+    /// (`refus_muets.rs`). A refused value is a stop: no value is set after it, so that what is on disk is what
+    /// a kill at that instant leaves, which opening repairs.
     fn poser(&mut self, noeud: NodeId, cle: &str, valeur: Value) {
+        if self.echec_d_une_pose.is_some() {
+            return;
+        }
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
         if let (code::NOM, Value::String(nom)) = (cle, &valeur) {
             self.interne.noms.noter(noeud, nom);
@@ -851,6 +855,9 @@ impl Ecriture<'_> {
 
     /// [`Ecriture::poser`] for an edge property.
     fn poser_arete(&mut self, arete: EdgeId, cle: &str, valeur: Value) {
+        if self.echec_d_une_pose.is_some() {
+            return;
+        }
         let (octets, hors) = (borne_encodee(&valeur), hors_du_wal(&valeur));
         if !self.valeur_refusee() {
             self.db.set_edge_property(arete, cle, valeur.clone());
@@ -859,6 +866,22 @@ impl Ecriture<'_> {
             self.refuser_la_pose(format!("`{cle}` de l'arête {arete:?}"));
         }
         self.apres_pose(octets, hors);
+    }
+
+    /// THE point where a write closure makes an edge with its properties, written in this order: the engine
+    /// does no more in one call, and says nothing of what its files refuse.
+    fn creer_arete<C: AsRef<str>>(
+        &mut self,
+        de: NodeId,
+        vers: NodeId,
+        relation: &str,
+        proprietes: impl IntoIterator<Item = (C, Value)>,
+    ) -> EdgeId {
+        let arete = self.db.create_edge(de, vers, relation);
+        for (cle, valeur) in proprietes {
+            self.poser_arete(arete, cle.as_ref(), valeur);
+        }
+        arete
     }
 
     fn refuser_la_pose(&mut self, quoi: String) {

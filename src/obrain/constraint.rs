@@ -455,7 +455,7 @@ impl ObrainGraphStore {
                 ];
                 // A value past the blob threshold is not recovered by the WAL: the
                 // full flush runs before the marker goes (as in plan.rs / note.rs).
-                let noeud = etiquettes::creer(w.db, LABEL);
+                let noeud = etiquettes::nouveau(w, LABEL);
                 w.etape()?;
                 w.poser(noeud, BROUILLON, Value::from(true));
                 w.etape()?;
