@@ -338,7 +338,7 @@ impl Neo4jClient {
                     WITH t, ae, task, count(later) AS retries
                     WITH t, CASE
                         WHEN retries > 0 THEN 'restarted'
-                        WHEN task.status = 'completed' THEN 'quiet'
+                        WHEN task.status = 'Completed' THEN 'quiet'
                         ELSE 'open'
                     END AS one
                     // A session with several attempts: one restart is enough.
