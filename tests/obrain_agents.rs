@@ -142,6 +142,8 @@ fn a_session(id: Uuid) -> ChatSessionNode {
     use project_orchestrator::chat::provider::policy::SessionAccess;
     let now = Utc::now();
     ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         id,
         cli_session_id: None,
         project_slug: Some("p".to_string()),

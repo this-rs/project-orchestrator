@@ -120,6 +120,13 @@ pub struct ModelDefinition {
     /// when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// Reasoning efforts the model takes, as the Claude Code CLI lists them: absent until a
+    /// session told the server (or no CLI did), empty when the model has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_efforts: Option<Vec<super::effort::EffortLevel>>,
+    /// Effort it runs at when nobody asks one, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<super::effort::EffortLevel>,
 }
 
 pub const TIER_CURRENT: &str = "current";
@@ -285,6 +292,8 @@ fn build_definition(
 ) -> ModelDefinition {
     let short_label = compose_short_label(family, version);
     ModelDefinition {
+        default_effort: None,
+        supported_efforts: None,
         id: id.to_string(),
         family: family.to_string(),
         version: version.to_string(),

@@ -140,8 +140,9 @@ diagrams:
       # Arbitrage (H01, provenance) : provenance.rs decide l'auteur d'une parole directe et
       # le contrat de la ligne attribuee ; son ecriture se fait dans emit_one du runtime
       # d'agent, seul bras qui la porte. Il rejoint donc ce dessin, pas po-chat-manager.
-      - "backend:src/chat/{agent_runtime,agent_adoption_lifetime_tests,agent_hooks,cancel_relay,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
+      - "backend:src/chat/{agent_runtime,agent_adoption_lifetime_tests,agent_hooks,cancel_relay,effort,effort_tests,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
       - "backend:src/chat/provider/{transcripts,hooks}.rs"
+      - "backend:src/chat/manager/tests/effort.rs"
       - "backend:src/api/team_handlers.rs"
       - "backend:src/chat/activation_registry.rs"
       # Arbitrage GEO (26/11) : le digest de resultat d'outil est la meme
@@ -275,6 +276,11 @@ diagrams:
       - "frontend:src/services/{chatWebSocket,chat,wsAdapter}.ts"
       - "frontend:src/hooks/{useChat,useChatUrlSync,useSessionTree,useEffectiveCapabilities}.ts"
       - "frontend:src/hooks/runner/useConversationWs.ts"
+      - "frontend:src/atoms/effort.ts"
+      - "frontend:src/components/chat/{EffortChangedBlock,EffortSection}.tsx"
+      - "frontend:src/hooks/{useAvailableWidth,useConversationEffort}.ts"
+      - "frontend:src/types/effort.ts"
+      - "frontend:src/utils/{effort,__fixtures__/effortFrames}.ts"
       - "frontend:src/atoms/{chat,modelCatalog}.ts"
       - "frontend:src/utils/chatAssembly.ts"
       - "frontend:src/types/chat.ts"

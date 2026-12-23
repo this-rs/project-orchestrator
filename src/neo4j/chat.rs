@@ -114,6 +114,7 @@ impl Neo4jClient {
                     routed_by: $routed_by,
                     routing_mode: $routing_mode,
                     routing_pool: $routing_pool,
+                    effort: $effort,
                     capabilities: $capabilities,
                     engine: $engine,
                     resume_token: $resume_token,
@@ -156,6 +157,7 @@ impl Neo4jClient {
                     routed_by: $routed_by,
                     routing_mode: $routing_mode,
                     routing_pool: $routing_pool,
+                    effort: $effort,
                     capabilities: $capabilities,
                     engine: $engine,
                     resume_token: $resume_token,
@@ -221,6 +223,7 @@ impl Neo4jClient {
                         "routing_pool",
                         session.routing_pool.clone().unwrap_or_default(),
                     )
+                    .param("effort", session.effort.clone().unwrap_or_default())
                     .param(
                         "capabilities",
                         session.capabilities.clone().unwrap_or_default(),
@@ -578,6 +581,84 @@ impl Neo4jClient {
         .param("routed_by", routed_by.unwrap_or_default().to_string());
         let mut result = self.graph.execute(q).await?;
         Ok(result.next().await?.is_some())
+    }
+
+    /// Replace the reasoning effort chosen for one conversation; an absent value is stored
+    /// empty (read back as `None`). `false`: no such session.
+    pub async fn update_chat_session_effort(&self, id: Uuid, effort: Option<&str>) -> Result<bool> {
+        let q = query(
+            "MATCH (s:ChatSession {id: $id}) \
+             SET s.effort = $effort, s.updated_at = datetime() \
+             RETURN s.id AS id",
+        )
+        .param("id", id.to_string())
+        .param("effort", effort.unwrap_or_default().to_string());
+        let mut result = self.graph.execute(q).await?;
+        Ok(result.next().await?.is_some())
+    }
+
+    /// Record the effort an engine confirmed. `updated_at` stays: nobody touched the session.
+    pub async fn set_chat_session_effort_applied(
+        &self,
+        id: Uuid,
+        applied: Option<&str>,
+    ) -> Result<()> {
+        let q = query("MATCH (s:ChatSession {id: $id}) SET s.effort_applied = $applied")
+            .param("id", id.to_string())
+            .param("applied", applied.unwrap_or_default().to_string());
+        self.graph.run(q).await?;
+        Ok(())
+    }
+
+    /// Record what a turn ran at on its stored `result` event (`chat::effort`).
+    pub async fn record_turn_effort(
+        &self,
+        session_id: Uuid,
+        seq: i64,
+        turn: &crate::chat::effort::TurnEffort,
+    ) -> Result<()> {
+        let q = query(
+            "MATCH (e:ChatEvent {session_id: $session_id, seq: $seq}) \
+             WHERE e.event_type = 'result' \
+             SET e.turn_effort = $effort, e.turn_effort_source = $source, \
+                 e.turn_model = $model, e.turn_tool_calls = $tool_calls, \
+                 e.turn_stalled = $stalled",
+        )
+        .param("session_id", session_id.to_string())
+        .param("seq", seq)
+        .param("effort", turn.effort.clone())
+        .param("source", turn.source.clone())
+        .param("model", turn.model.clone())
+        .param("tool_calls", turn.tool_calls)
+        .param("stalled", turn.stalled);
+        self.graph.run(q).await?;
+        Ok(())
+    }
+
+    /// The recorded turns grouped by effort, source and model.
+    pub async fn turn_effort_stalls(&self) -> Result<Vec<crate::chat::effort::EffortStallRow>> {
+        let q = query(
+            "MATCH (e:ChatEvent) WHERE e.turn_effort IS NOT NULL \
+             WITH e.turn_effort AS effort, e.turn_effort_source AS source, \
+                  e.turn_model AS model, count(e) AS turns, \
+                  sum(CASE WHEN e.turn_tool_calls = 0 THEN 1 ELSE 0 END) AS without_tools, \
+                  sum(CASE WHEN e.turn_stalled THEN 1 ELSE 0 END) AS stalled \
+             RETURN effort, source, model, turns, without_tools, stalled \
+             ORDER BY effort, source, model",
+        );
+        let mut result = self.graph.execute(q).await?;
+        let mut rows = Vec::new();
+        while let Some(row) = result.next().await? {
+            rows.push(crate::chat::effort::EffortStallRow {
+                effort: row.get("effort")?,
+                source: row.get("source")?,
+                model: row.get("model")?,
+                turns: row.get("turns")?,
+                turns_without_tools: row.get("without_tools")?,
+                stalled: row.get("stalled")?,
+            });
+        }
+        Ok(rows)
     }
 
     /// Re-target a chat session IN PLACE to another provider (B-SW phase 1). Providers do
@@ -2180,6 +2261,8 @@ impl Neo4jClient {
             routed_by: non_empty("routed_by"),
             routing_mode: non_empty("routing_mode"),
             routing_pool: non_empty("routing_pool"),
+            effort: non_empty("effort"),
+            effort_applied: non_empty("effort_applied"),
             capabilities: non_empty("capabilities"),
             engine: non_empty("engine"),
             resume_token: non_empty("resume_token"),

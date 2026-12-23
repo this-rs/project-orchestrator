@@ -13,6 +13,7 @@ use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use project_orchestrator::chat::anchor::{AnchorActor, AnchorRole, AnchorTargetType, NewAnchor};
+use project_orchestrator::chat::effort::{EffortStallRow, TurnEffort};
 use project_orchestrator::episodes::models::Episode;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
@@ -102,8 +103,19 @@ fn a_session(title: &str, age: i64) -> ChatSessionNode {
     .unwrap()
 }
 
-/// Two plans, and three sessions: one that has a link of each kind and holds an anchor, an event
-/// and an episode, the child it started, and one that is linked to nothing.
+fn a_turn(effort: &str, tool_calls: i64) -> TurnEffort {
+    TurnEffort {
+        effort: effort.into(),
+        source: "auto".into(),
+        model: "m".into(),
+        tool_calls,
+        stalled: tool_calls == 0,
+    }
+}
+
+/// Two plans, and three sessions: one that has a link of each kind and holds an anchor, a message, the
+/// ends of two turns, what the first one ran at, and an episode; the child it started; and one that is
+/// linked to nothing.
 struct World {
     project: ProjectNode,
     plan: PlanNode,
@@ -119,7 +131,7 @@ struct World {
     session: ChatSessionNode,
     child: ChatSessionNode,
     alone: ChatSessionNode,
-    event: ChatEventRecord,
+    events: Vec<ChatEventRecord>,
     episode: Episode,
 }
 
@@ -156,14 +168,17 @@ impl World {
             },
             child: a_session("child", 2),
             alone: a_session("alone", 3),
-            event: ChatEventRecord {
-                id: Uuid::new_v4(),
-                session_id: session.id,
-                seq: 1,
-                event_type: "user_message".into(),
-                data: "{}".into(),
-                created_at: at(1),
-            },
+            events: (1..)
+                .zip(["user_message", "result", "result"])
+                .map(|(seq, event_type)| ChatEventRecord {
+                    id: Uuid::new_v4(),
+                    session_id: session.id,
+                    seq,
+                    event_type: event_type.into(),
+                    data: "{}".into(),
+                    created_at: at(1),
+                })
+                .collect(),
             episode: serde_json::from_value(json!({
                 "id": Uuid::new_v4(),
                 "project_id": project.id,
@@ -222,7 +237,8 @@ impl World {
         let by = AnchorActor::User;
         let anchor = NewAnchor::new(AnchorTargetType::Project, target, roles, by, "test");
         s.add_anchor(id, anchor).await.unwrap();
-        s.store_chat_events(id, vec![self.event.clone()])
+        s.store_chat_events(id, self.events.clone()).await.unwrap();
+        s.record_turn_effort(id, 2, &a_turn("low", 0))
             .await
             .unwrap();
         assert!(s.save_session_episode(&self.episode).await.unwrap());
@@ -248,6 +264,7 @@ impl World {
             "of the direct": s.get_sessions_for_plan(self.direct.id).await.unwrap(),
             "tree": s.get_session_tree(&id.to_string()).await.unwrap(),
             "events": s.get_chat_events(id, 0, 10).await.unwrap(),
+            "turns": s.turn_effort_stalls().await.unwrap(),
             "episodes": s.list_session_episodes(project, 10).await.unwrap(),
             // They are dated by the store: two worlds differ in it.
             "anchors": s.list_session_anchors(id).await.unwrap().len(),
@@ -286,6 +303,8 @@ enum Act {
     AssociatePlan,
     LinkRun,
     LinkRunAgain,
+    RecordTurn,
+    RecordTurnAgain,
     DeleteSession,
     DeleteTask,
     DeletePlan,
@@ -313,6 +332,16 @@ impl Act {
                 s.link_session_to_run(&session, run, Some(w.direct.id), None)
                     .await?
             }
+            Self::RecordTurn | Self::RecordTurnAgain => {
+                let seq = if matches!(self, Self::RecordTurn) {
+                    3
+                } else {
+                    2
+                };
+                let turn = a_turn("high", 4);
+                s.record_turn_effort(w.session.id, seq, &turn).await?;
+                true
+            }
             // The second time, there is nothing left to delete.
             Self::DeleteSession => s.delete_chat_session(w.session.id).await.map(|_| true)?,
             Self::DeleteTask => s.delete_task(w.chosen.id).await.map(|_| true)?,
@@ -337,9 +366,12 @@ async fn a_link_cut_at_any_engine_write_is_whole_or_absent() {
         // The same with four properties; then with two, on the edge that is there.
         (Act::LinkRun, 7),
         (Act::LinkRunAgain, 4),
-        // The marker; the anchor, its journal, the episode, the event; the task, the other task,
-        // the plan, the run, the child; the session.
-        (Act::DeleteSession, 11),
+        // All five properties in one, each of them, and the first one off.
+        (Act::RecordTurn, 7),
+        (Act::RecordTurnAgain, 7),
+        // The marker; the anchor, its journal, the episode, the three events; the task, the other
+        // task, the plan, the run, the child; the session.
+        (Act::DeleteSession, 13),
         // The marker; the plan, the session; the task.
         (Act::DeleteTask, 4),
         // The marker; the session; the plan, which names its project by a property.
@@ -418,6 +450,63 @@ async fn damaged(
         "{label}: {report:?}"
     );
     store
+}
+
+/// The report on the turns counts those of the events that are there: the ones that go leave it. A
+/// record that could not be read refuses it, and leaves its event readable.
+#[tokio::test]
+async fn the_report_on_the_turns_counts_what_is_there_or_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::new();
+    let store = open(&dir.path().join("whole")).await;
+    world.write(&store).await;
+    let session = world.session.id;
+    let turns = async || {
+        let turns = store.turn_effort_stalls().await.unwrap();
+        let say = |row: EffortStallRow| {
+            let counts = (row.turns, row.turns_without_tools, row.stalled);
+            (row.effort, row.source, row.model, counts)
+        };
+        turns.into_iter().map(say).collect::<Vec<_>>()
+    };
+    let row = |effort: &str, counts| {
+        (
+            effort.to_string(),
+            "auto".to_string(),
+            "m".to_string(),
+            counts,
+        )
+    };
+    assert_eq!(turns().await, [row("low", (1, 1, 1))]);
+    // A message is not the end of a turn, and there is no fourth event.
+    for seq in [1, 4] {
+        let turn = a_turn("max", 1);
+        store.record_turn_effort(session, seq, &turn).await.unwrap();
+    }
+    assert_eq!(turns().await, [row("low", (1, 1, 1))]);
+    let turn = a_turn("low", 3);
+    store.record_turn_effort(session, 3, &turn).await.unwrap();
+    assert_eq!(turns().await, [row("low", (2, 1, 1))]);
+    let turn = a_turn("high", 3);
+    store.record_turn_effort(session, 2, &turn).await.unwrap();
+    let both = [row("high", (1, 0, 0)), row("low", (1, 0, 0))];
+    assert_eq!(turns().await, both);
+    store.delete_chat_events(session).await.unwrap();
+    assert_eq!(turns().await, []);
+
+    let result = world.events[1].id;
+    for (property, unreadable) in [
+        ("turn_model", None),
+        ("turn_stalled", None),
+        ("_maj", Some("not a record")),
+    ] {
+        let base = dir.path().join(property);
+        let damage = (property, unreadable);
+        let store = damaged(&base, &world, "ChatEvent", ("id", result), damage).await;
+        refused(store.turn_effort_stalls().await, "quarantaine");
+        let events = store.get_chat_events(session, 0, 10).await.unwrap();
+        assert_eq!(events.len(), 3, "{property}");
+    }
 }
 
 /// What could not be read makes the reads that would miss it refuse, from the session as from the

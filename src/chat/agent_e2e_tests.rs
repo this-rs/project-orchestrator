@@ -241,6 +241,7 @@ fn manager(graph: Arc<MockGraphStore>, secure: bool) -> ChatManager {
 
 pub(super) fn request(provider: Option<&str>, project: Option<&str>, mode: &str) -> ChatRequest {
     ChatRequest {
+        effort: None,
         file_scope_lifted: false,
         access: None,
         routing_pool: None,
@@ -11140,6 +11141,8 @@ mod permission_scopes {
             )
         };
         let session = |id: Uuid| ChatSessionNode {
+            effort: None,
+            effort_applied: None,
             file_scope_lifted: false,
             mirror_of: None,
             id,

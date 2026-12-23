@@ -93,12 +93,15 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+mod effort;
+
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
 use super::{conversations, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
 use crate::chat::anchor::{
     self, Anchor, AnchorActor, AnchorError, AnchorEvent, AnchorEventKind, AnchorOp, AnchorPage,
     AnchorRole, AnchorSet, AnchorSetChange, AnchorState, AnchorTargetType,
 };
+use crate::chat::effort::{EffortStallRow, TurnEffort};
 use crate::chat::provider::cognitive::segment::{Boundary, Segment};
 use crate::chat::provider::policy::SessionAccess;
 use crate::episodes::models::Episode;
@@ -239,6 +242,10 @@ fn proprietes_session(session: &ChatSessionNode) -> Vec<(&'static str, Value)> {
             Value::from(session.routing_pool.clone().unwrap_or_default()),
         ),
         (
+            "effort",
+            Value::from(session.effort.clone().unwrap_or_default()),
+        ),
+        (
             "capabilities",
             Value::from(session.capabilities.clone().unwrap_or_default()),
         ),
@@ -314,6 +321,8 @@ fn lire_session(get: &dyn Fn(&str) -> Option<Value>) -> Result<ChatSessionNode> 
         routed_by: non_vide("routed_by"),
         routing_mode: non_vide("routing_mode"),
         routing_pool: non_vide("routing_pool"),
+        effort: non_vide("effort"),
+        effort_applied: non_vide("effort_applied"),
         capabilities: non_vide("capabilities"),
         engine: non_vide("engine"),
         resume_token: non_vide("resume_token"),
@@ -596,6 +605,14 @@ pub(super) struct EntreeSession {
 struct EntreeEvenement {
     noeud: NodeId,
     evenement: ChatEventRecord,
+    /// What the turn that it ends ran at, when that was recorded.
+    tour: Option<TurnEffort>,
+}
+
+impl EntreeEvenement {
+    fn du_resultat(&self, seq: i64) -> bool {
+        self.evenement.seq == seq && self.evenement.event_type == "result"
+    }
 }
 
 #[derive(Clone)]
@@ -642,6 +659,7 @@ pub(super) struct IndexChat {
     taches_illisibles: HashSet<Uuid>,
     /// session id → its events, ordered by seq.
     evenements: HashMap<Uuid, Vec<EntreeEvenement>>,
+    tours: effort::Tours,
     /// (scope, key) → LlmSetting node.
     reglages: HashMap<(String, String), EntreeReglage>,
     /// session id → its episode (one per session).
@@ -1026,34 +1044,55 @@ impl IndexChat {
             if purger_brouillon(db, noeud, rapport) {
                 continue;
             }
-            let Some(n) = db.get_node(noeud) else {
+            let Some(mut n) = db.get_node(noeud) else {
                 continue;
             };
+            if effort::achever(db, noeud, &|cle| n.get_property(cle).cloned()) {
+                rapport.mises_a_jour_achevees += 1;
+                let Some(achevee) = db.get_node(noeud) else {
+                    continue;
+                };
+                n = achevee;
+            }
             let get = |cle: &str| {
                 n.get_property(cle)
                     .filter(|v| !matches!(v, Value::Null))
                     .cloned()
             };
+            let mut illisible = |e: anyhow::Error| {
+                rapport
+                    .en_quarantaine
+                    .push(format!("nœud ChatEvent {noeud:?} : {e}"));
+            };
             match lire_evenement(&get) {
                 Ok(ev) if supprimees.contains_key(&ev.session_id) => {
                     supprimer_a_l_ouverture(db, noeud);
                 }
-                Ok(ev) => evenements.push((
-                    ev.session_id,
-                    EntreeEvenement {
+                Ok(evenement) => {
+                    let tour = effort::lire_tour(&get).unwrap_or_else(|e| {
+                        index.tours.illisibles += 1;
+                        illisible(e);
+                        None
+                    });
+                    let session = evenement.session_id;
+                    let entree = EntreeEvenement {
                         noeud,
-                        evenement: ev,
-                    },
-                )),
+                        evenement,
+                        tour,
+                    };
+                    evenements.push((session, entree));
+                }
                 Err(e) => {
-                    rapport
-                        .en_quarantaine
-                        .push(format!("nœud ChatEvent {noeud:?} : {e}"));
+                    index.tours.illisibles += usize::from(effort::a_un_tour(&get));
+                    illisible(e);
                 }
             }
         }
         evenements.sort_by(|a, b| a.1.evenement.seq.cmp(&b.1.evenement.seq));
         for (sid, e) in evenements {
+            if let Some(tour) = &e.tour {
+                index.tours.ajouter(tour);
+            }
             index.evenements.entry(sid).or_default().push(e);
         }
 
@@ -2137,6 +2176,27 @@ impl ChatStore for ObrainGraphStore {
         .await
     }
 
+    async fn update_chat_session_effort(&self, id: Uuid, effort: Option<&str>) -> Result<bool> {
+        self.choisir_l_effort(id, effort).await
+    }
+
+    async fn set_chat_session_effort_applied(&self, id: Uuid, applied: Option<&str>) -> Result<()> {
+        self.noter_l_effort_applique(id, applied).await
+    }
+
+    async fn record_turn_effort(
+        &self,
+        session_id: Uuid,
+        seq: i64,
+        turn: &TurnEffort,
+    ) -> Result<()> {
+        self.noter_l_effort_du_tour(session_id, seq, turn).await
+    }
+
+    async fn turn_effort_stalls(&self) -> Result<Vec<EffortStallRow>> {
+        self.tours_par_effort()
+    }
+
     async fn update_chat_session_provider(
         &self,
         id: Uuid,
@@ -2573,6 +2633,7 @@ impl ChatStore for ObrainGraphStore {
                     }
                 }
                 idx.evenements_ancre.remove(&id);
+                idx.oublier_les_tours(id);
                 idx.evenements.remove(&id);
                 idx.episodes.remove(&id);
                 Ok(true)
@@ -3032,6 +3093,7 @@ impl ChatStore for ObrainGraphStore {
                     nouvelles.push(EntreeEvenement {
                         noeud,
                         evenement: ev.clone(),
+                        tour: None,
                     });
                 }
                 w.rendre_durable()?;
@@ -3077,6 +3139,7 @@ impl ChatStore for ObrainGraphStore {
                 vec.push(EntreeEvenement {
                     noeud,
                     evenement: event.record,
+                    tour: None,
                 });
                 vec.sort_by(|a, b| a.evenement.seq.cmp(&b.evenement.seq));
                 Ok(())
@@ -3250,7 +3313,9 @@ impl ChatStore for ObrainGraphStore {
                     detacher(w, n)?;
                 }
                 w.rendre_durable()?;
-                w.index_mut()?.chat.evenements.remove(&session_id);
+                let mut etat = w.index_mut()?;
+                etat.chat.oublier_les_tours(session_id);
+                etat.chat.evenements.remove(&session_id);
                 Ok(())
             },
         )
@@ -3729,6 +3794,8 @@ mod tests {
     fn session(id: Uuid) -> ChatSessionNode {
         let now = Utc::now();
         ChatSessionNode {
+            effort: None,
+            effort_applied: None,
             id,
             cli_session_id: None,
             project_slug: Some("p".to_string()),

@@ -6340,6 +6340,45 @@ async fn the_historical_engine_completes_the_turn_it_ends_on_a_question() {
     );
 }
 
+/// The historical engine has no way to pass a reasoning effort: a conversation opened with
+/// one says so on its thread, and does not keep a choice nothing applies.
+#[tokio::test]
+async fn the_legacy_engine_says_it_takes_no_effort_and_keeps_none() {
+    let stage = Stage::new().await;
+    let cli = FakeClaude::new();
+    cli.transcript(0, &[streamed_text("hi"), result_ok("hi")]);
+    let answers: Arc<Answers> = Arc::default();
+    let fake = FakeOpenAi::start_for(json!([]), 900_000);
+    store_instance(&stage.graph, &instance(&fake, "none")).await;
+    consent(&stage.graph, "proj", "local", &fake.origin()).await;
+    let manager = stage.backend(&cli, &answers, ProviderPath::Legacy).await;
+    let mut req = request(None, Some("proj"), "default");
+    req.cwd = stage.cwd();
+    req.message = "hi".into();
+    req.effort = Some("high".into());
+    req.user_claims = Some(parity_person());
+    let sid = manager
+        .create_session(&req)
+        .await
+        .unwrap_or_else(|e| panic!("opening the session: {e:#}"))
+        .session_id;
+    let id = Uuid::parse_str(&sid).unwrap();
+    let said: Vec<Value> = stage
+        .graph
+        .get_chat_events(id, 0, 100)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "effort_changed")
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0]["requested"], "high");
+    assert_eq!(said[0]["reason"], "not_supported");
+    let node = stage.graph.get_chat_session(id).await.unwrap().unwrap();
+    assert_eq!(node.effort, None);
+}
+
 /// Targeted coverage of the legacy `stream_response` delta stamp: a streamed
 /// `content_block_delta` must reach the client carrying its turn id and a
 /// monotonic offset (not the misleading `seq: 0`).

@@ -1,3 +1,5 @@
+mod effort;
+
 use super::*;
 
 /// ABA (HOST-TOOLCHAIN): cache A0, a B1 build in flight, the setting back to A (A2). A hit
@@ -6199,6 +6201,7 @@ async fn test_resume_session_no_cli_session_id_starts_fresh() {
 
 fn runner_request(run_id: Uuid, plan_id: Uuid, task_id: Uuid) -> ChatRequest {
     ChatRequest {
+        effort: None,
         file_scope_lifted: false,
         access: None,
         routing_pool: None,
@@ -12614,6 +12617,8 @@ async fn test_chat_session_delete_nonexistent() {
 #[tokio::test]
 async fn test_chat_session_node_serialization() {
     let session = ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         file_scope_lifted: false,
         mirror_of: None,
         routing_pool: None,
@@ -12979,6 +12984,8 @@ async fn test_chat_session_conversation_id_survives_other_updates() {
 #[tokio::test]
 async fn test_chat_session_node_serialization_with_conversation_id() {
     let session = ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         file_scope_lifted: false,
         mirror_of: None,
         routing_pool: None,
@@ -13023,6 +13030,8 @@ async fn test_chat_session_node_serialization_with_conversation_id() {
 #[tokio::test]
 async fn test_chat_session_node_serialization_without_conversation_id() {
     let session = ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         file_scope_lifted: false,
         mirror_of: None,
         routing_pool: None,

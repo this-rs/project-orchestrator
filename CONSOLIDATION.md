@@ -40,7 +40,7 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 
 | # | Condition | Porte (GATES.md) | État |
 |---|---|---|---|
-| a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **en cours** — la jambe Neo4j tourne en CI ; sur obrain, 35 des 47 contrôles transverses tournent, **12 restent à couvrir** : ils attendent le graphe de code, `AFFECTS`, le compte des notes d'une tâche ou la suppression en cascade d'un projet |
+| a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **en cours** — la jambe Neo4j tourne en CI ; sur obrain, 36 des 48 contrôles transverses tournent, **12 restent à couvrir** : ils attendent le graphe de code, `AFFECTS`, le compte des notes d'une tâche ou la suppression en cascade d'un projet |
 | b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | non vérifié ici (côté obrain, plan O-VEC) |
 | c | Graphe migré, aller-retour vérifié | G7 | **en cours** — le migrateur réel est dans le dépôt (#1256) et démontré sur une base jetable de 13 nœuds ; **nanosecondes tronquées : non résolu, bascule bloquée** ; **non rejoué sur la copie complète** ; composants fail-closed de publication de la copie écrits mais non branchés (#1270) |
 | d | Double-run sans divergence de justesse | G9 | **non conçu** |

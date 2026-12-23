@@ -124,6 +124,7 @@ fn is_bookkeeping(event_type: &str) -> bool {
             // Settings changed on an idle session, and the announce of a (re)opened one.
             | "permission_mode_changed"
             | "model_changed"
+            | "effort_changed"
             | "auto_continue_state_changed"
             | "system_init"
             // Out of turn: the output of a background command or monitor (both engines
@@ -985,6 +986,7 @@ mod tests {
         // boot would otherwise write a false "restart" error into it).
         for after in [
             "model_changed",
+            "effort_changed",
             "permission_mode_changed",
             "auto_continue_state_changed",
             "system_init",

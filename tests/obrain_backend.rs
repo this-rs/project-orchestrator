@@ -5670,6 +5670,8 @@ mod with_the_feature {
         let parent = Uuid::new_v4();
         let child = Uuid::new_v4();
         let mk = |id: Uuid, spawned_by: Option<String>| ChatSessionNode {
+            effort: None,
+            effort_applied: None,
             id,
             cli_session_id: None,
             project_slug: Some("p".to_string()),

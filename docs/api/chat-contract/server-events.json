@@ -451,6 +451,49 @@
         }
       }
     },
+    "effort_changed": {
+      "examples": {
+        "full": {
+          "effort": "high",
+          "reason": "not_supported",
+          "requested": "xhigh",
+          "source": "user",
+          "type": "effort_changed"
+        },
+        "minimal": {
+          "effort": null,
+          "reason": null,
+          "requested": null,
+          "source": "default",
+          "type": "effort_changed"
+        }
+      },
+      "fields": {
+        "effort": {
+          "nullable": true,
+          "required": true,
+          "type": "string"
+        },
+        "reason": {
+          "nullable": true,
+          "required": true,
+          "type": "string"
+        },
+        "requested": {
+          "nullable": true,
+          "required": true,
+          "type": "string"
+        },
+        "source": {
+          "required": true,
+          "type": "string"
+        },
+        "type": {
+          "required": true,
+          "type": "string"
+        }
+      }
+    },
     "error": {
       "examples": {
         "full": {

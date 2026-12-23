@@ -596,7 +596,7 @@ impl PostStreamHandler {
             self.pending_messages
                 .lock()
                 .await
-                .push_back(PendingMessage::system_hint(reminder));
+                .push_back(PendingMessage::system_hint(reminder.text));
         }
     }
 
@@ -1363,6 +1363,13 @@ async fn session_pending_tasks(
     tasks
 }
 
+/// A reminder to queue ([`objective_reminder`]).
+pub(crate) struct ObjectiveReminder {
+    pub text: String,
+    /// One of the tasks it lists was started, not only planned.
+    pub task_in_progress: bool,
+}
+
 /// If the agent concluded without using *productive* tools and auto-continue
 /// didn't fire, the reminder of the pending tasks OF THIS SESSION to queue, and the
 /// counters updated — both engines ([`PostStreamHandler::handle_objective_tracking`],
@@ -1378,7 +1385,7 @@ pub(crate) async fn objective_reminder(
     counters: &ObjectiveCounters,
     turn: ObjectiveTurn,
     work_log_summary: String,
-) -> Option<String> {
+) -> Option<ObjectiveReminder> {
     // Once reminded (or reopened with the reminders spent), the store is read at the end
     // of each turn: real progress since the reference rearms the cooldown and the cap.
     if counters.enabled && counters.in_a_row.load(Ordering::Relaxed) > 0 {
@@ -1451,7 +1458,11 @@ pub(crate) async fn objective_reminder(
         pending_tasks,
         work_log_summary,
     };
-    let reminder = check_objective_reminder(&input)?;
+    let text = check_objective_reminder(&input)?;
+    let task_in_progress = input
+        .pending_tasks
+        .iter()
+        .any(|task| task.status == "in_progress");
     // The cooldown starts: the next turn reads 1, below the threshold, and is skipped.
     counters.turns_since.store(1, Ordering::Relaxed);
     counters.in_a_row.fetch_add(1, Ordering::Relaxed);
@@ -1470,7 +1481,10 @@ pub(crate) async fn objective_reminder(
     if let Some(now) = now {
         *counters.baseline.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     }
-    Some(reminder)
+    Some(ObjectiveReminder {
+        text,
+        task_in_progress,
+    })
 }
 
 // ── Pure logic for objective tracking (testable without Graph) ─────────

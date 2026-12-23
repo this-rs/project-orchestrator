@@ -2340,6 +2340,16 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/chat/sessions/{id}/routing",
             put(chat_handlers::set_session_routing),
         )
+        // How hard the model of THIS conversation thinks (`chat::effort`). Human only.
+        .route(
+            "/api/chat/sessions/{id}/effort",
+            put(chat_handlers::set_session_effort),
+        )
+        // The turns that stopped without a tool call, by the effort they ran at.
+        .route(
+            "/api/chat/effort/stalls",
+            get(chat_handlers::get_effort_stalls),
+        )
         // Continue the conversation on another provider (B-SW): a new session,
         // the earlier conversation relayed to it, the old one closed.
         .route(

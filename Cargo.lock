@@ -5141,7 +5141,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 [[package]]
 name = "nexus-claude"
 version = "0.5.0"
-source = "git+https://github.com/this-rs/nexus.git?rev=3eaa15a06d91bf6a0fccbe547df3f12816dc8486#3eaa15a06d91bf6a0fccbe547df3f12816dc8486"
+source = "git+https://github.com/this-rs/nexus.git?rev=49d2d218ccbce0b45924bef04f935c017325c3c3#49d2d218ccbce0b45924bef04f935c017325c3c3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -5169,7 +5169,7 @@ dependencies = [
 [[package]]
 name = "nexus-tools"
 version = "0.5.1"
-source = "git+https://github.com/this-rs/nexus.git?rev=3eaa15a06d91bf6a0fccbe547df3f12816dc8486#3eaa15a06d91bf6a0fccbe547df3f12816dc8486"
+source = "git+https://github.com/this-rs/nexus.git?rev=49d2d218ccbce0b45924bef04f935c017325c3c3#49d2d218ccbce0b45924bef04f935c017325c3c3"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
