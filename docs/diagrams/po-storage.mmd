@@ -14,6 +14,7 @@
 %%   src/obrain/note/vecteur.rs — embedding de note journalise par bloc ; filtre de portee avant score exact SIMD ; projection du meme index publie
 %%   src/obrain/vecteur.rs — format WAL des embeddings Note et Decision, lecture des formats historiques et produit scalaire SIMD
 %%   src/obrain/search.rs     — index textuel construit sur la meme base embarquee
+%%   src/obrain/trajectoire.rs — TrajectoryStore porte : une trajectoire est entiere ou absente, sa recherche compare tous les vecteurs
 %%   build/refus_obrain.rs     — genere, depuis les contrats, les impl de refus des traits non portes ; echoue si un impl ecrit a la main omet une methode
 %%   src/graph/{features,health,neighborhood,scores,topology}.rs — ce qu on conclut de ce qu un magasin a lu : une seule version, que les deux adaptateurs appliquent
 %%   src/neo4j/traits.rs       — trait GraphStore + StoreCapabilities (10 capacites)
@@ -46,16 +47,18 @@ flowchart TD
         OP["ProjectStore porte<br/>src/obrain/project.rs<br/>API Rust, index Uuid vers NodeId"]
         OV["NoteStore<br/>embedding, modele et date journalises ensemble<br/>portee avant score exact et projection"]
         OS["ObrainSearchStore<br/>index textuel de la meme base"]
-        OR["Contrats non portes : NonPorte<br/>impl generes depuis les contrats"]
+        OT["ObrainTrajectoryStore<br/>src/obrain/trajectoire.rs<br/>trajectoires du routage, dans la meme base"]
+        OR["Contrat a porter : NonPorte<br/>impl genere depuis le contrat, aucun aujourd'hui"]
         OG --> OP
         OG --> OV
         OG --> OS
+        OG --> OT
         OG --> OR
     end
     FAB -- "BackendKind::Obrain<br/>chemin absolu : storage.obrain_path, sans defaut ;<br/>creation : storage.obrain_create seulement" --> OG
     OG -. "est un" .-> G
     OS -. "est un" .-> S
-    OR -. "trajets de persistance encore refuses" .-> T
+    OT -. "est un" .-> T
 
     G -- "remet ce qu'il a lu" --> REGLES["regles communes aux adaptateurs<br/>src/graph/ : scores, sante, topologie, voisinage,<br/>graphes de fonctionnalites"]
 
