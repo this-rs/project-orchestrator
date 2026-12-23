@@ -61,10 +61,10 @@
 //! - **Orders are total**: the ids `set_retracted` and `set_contradiction` return are sorted
 //!   (Neo4j states no order), and two journal entries of one instant keep their creation order.
 //! - **`scope_entities` for a persona, and `personas_for_entities`,** walk `KNOWS`, `LINKED_TO`
-//!   and `AFFECTS` through files and functions. Nothing in this backend writes a `File` or a
-//!   `Function`, nor an edge to one. On a base that holds none, "this persona knows nothing" and
-//!   "this could not be stored" would read the same, so both refuse by name; on a base that
-//!   holds some (a migrated one) they answer what Neo4j answers on that graph. The scope of a
+//!   and `AFFECTS` through files and functions. This backend writes files and functions, and none of
+//!   these links to them yet. On a base where no persona knows any, "this persona knows nothing" and
+//!   "this could not be stored" would read the same, so both refuse by name; on a base where one
+//!   does (a migrated one) they answer what Neo4j answers on that graph. The scope of a
 //!   project or of a workspace is served on every base.
 //! - **`scope_entities` leaves out what is quarantined** (a note or a decision unreadable at
 //!   open), with a warning that gives the count, as the lists do: an allowed set that is short
@@ -1810,7 +1810,7 @@ impl ObrainGraphStore {
             let candidates = match scope {
                 ConsultScope::Persona(id) => match Voisin::Persona.trouver(db, etat, id)? {
                     Some(persona) => {
-                        refus_sans_code(db, M)?;
+                        refus_sans_savoir(db, M)?;
                         connues_de(db, etat, persona)?
                     }
                     None => Candidates::default(),
@@ -1870,7 +1870,7 @@ impl ObrainGraphStore {
             if entites.is_empty() {
                 return Ok(Vec::new()); // an unknown id is ignored, on any base
             }
-            refus_sans_code(db, "NoteStore::personas_for_entities")?;
+            refus_sans_savoir(db, "NoteStore::personas_for_entities")?;
             // Every edge is a path: two entities on one file count it twice.
             let mut poids: BTreeMap<Uuid, f64> = BTreeMap::new();
             for (entite, type_) in entites {
@@ -2012,17 +2012,17 @@ fn publier_consultation(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<ConsultRu
 
 const CODE: &[&str] = &["File", "Function"];
 
-/// Refuses, by name, what walks through the code on a base that holds none (module doc).
-fn refus_sans_code(db: &ObrainDB, methode: &'static str) -> Result<()> {
-    if CODE
-        .iter()
-        .any(|l| !db.store().nodes_by_label(l).is_empty())
-    {
-        return Ok(());
+/// Refuses, by name, what walks from the personas through the code on a base where none knows any
+/// (module doc).
+fn refus_sans_savoir(db: &ObrainDB, methode: &'static str) -> Result<()> {
+    for persona in db.store().nodes_by_label("Persona") {
+        if !code_lie(db, persona, SAIT)?.is_empty() {
+            return Ok(());
+        }
     }
     Err(anyhow::Error::new(NonPorte(methode)).context(
-        "la base ne contient ni fichier ni fonction, et le domaine du code n'est pas porté : ce \
-         qu'une persona connaît (KNOWS) n'a pas pu y être écrit, une réponse vide serait fausse",
+        "aucune persona de la base ne connaît (KNOWS) de fichier ni de fonction, et ce backend \
+         n'écrit pas encore ces liens : une réponse vide serait fausse",
     ))
 }
 

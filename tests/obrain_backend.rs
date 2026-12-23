@@ -14,6 +14,9 @@
 //! overridden by the environment FAILS naming the variable (it never passes
 //! without having checked).
 
+#[cfg(feature = "obrain-backend")]
+mod common;
+
 use project_orchestrator::storage::migrate::{Migrator, PerTypeCounts, ReadOnlyGate, DONE_MARKER};
 use project_orchestrator::storage::StorageBackend;
 use project_orchestrator::Config;
@@ -98,7 +101,7 @@ mod with_the_feature {
     use chrono::Utc;
     use obrain_common::types::Value;
     use project_orchestrator::neo4j::models::{
-        CommitNode, FileChangedInfo, FileNode, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
+        CommitNode, FileNode, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
     };
     use project_orchestrator::neo4j::traits::*;
     use project_orchestrator::obrain::{
@@ -2339,12 +2342,8 @@ mod with_the_feature {
             NonPorte("WorkspaceStore::compute_coupling_matrix")
         );
         assert_eq!(
-            not_ported(store.analyze_task_impact(id).await),
-            NonPorte("PlanStore::analyze_task_impact")
-        );
-        assert_eq!(
-            not_ported(store.count_co_change_pairs(id, 1).await),
-            NonPorte("CodeStore::count_co_change_pairs")
+            not_ported(store.list_processes(id).await),
+            NonPorte("CodeStore::list_processes")
         );
         assert_eq!(
             not_ported(store.propagate_structural_links(id).await),
@@ -2542,73 +2541,13 @@ mod with_the_feature {
             .any(|m| m.starts_with("ProtocolStore::") || m.starts_with("ProtocolRunStore::")));
     }
 
-    /// The commit methods that are not ported refuse by name, with their reason.
+    /// The one commit method that is not ported refuses by name.
     #[tokio::test]
     async fn commit_refusals_are_named() {
         let store = temporary(Durabilite::Wal).await;
-        let id = Uuid::new_v4();
-        assert_eq!(
-            not_ported(store.find_dependent_files("a.rs", 3, None).await),
-            NonPorte("CommitStore::find_dependent_files")
-        );
-        assert_eq!(
-            not_ported(store.find_impacted_files("a.rs", 3, None).await),
-            NonPorte("CommitStore::find_impacted_files")
-        );
-        assert_eq!(
-            not_ported(store.find_callers("a.rs::f", None).await),
-            NonPorte("CommitStore::find_callers")
-        );
-        assert_eq!(
-            not_ported(store.link_task_to_files(id, &[]).await),
-            NonPorte("CommitStore::link_task_to_files")
-        );
         assert_eq!(
             not_ported(store.ping_freshness_for_files(&[]).await),
             NonPorte("CommitStore::ping_freshness_for_files")
-        );
-        // The TOUCHES / CO_CHANGED machinery: no production code writes `File`
-        // on obrain, so served it would answer Ok while dropping every file.
-        let p = Uuid::new_v4();
-        assert_eq!(
-            not_ported(
-                store
-                    .create_commit_touches("h", &[touche("a.rs", Some(1), Some(1))])
-                    .await
-            ),
-            NonPorte("CommitStore::create_commit_touches")
-        );
-        assert_eq!(
-            not_ported(store.get_commit_files("h").await),
-            NonPorte("CommitStore::get_commit_files")
-        );
-        assert_eq!(
-            not_ported(store.get_file_history("a.rs", None).await),
-            NonPorte("CommitStore::get_file_history")
-        );
-        assert_eq!(
-            not_ported(store.compute_co_changed(p, None, 1, 100).await),
-            NonPorte("CommitStore::compute_co_changed")
-        );
-        assert_eq!(
-            not_ported(store.get_co_change_graph(p, 1, 100).await),
-            NonPorte("CommitStore::get_co_change_graph")
-        );
-        assert_eq!(
-            not_ported(store.get_file_co_changers("a.rs", 1, 100).await),
-            NonPorte("CommitStore::get_file_co_changers")
-        );
-        assert_eq!(
-            not_ported(store.compute_co_changed_transitive(p, 2, 0.1).await),
-            NonPorte("CommitStore::compute_co_changed_transitive")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .get_file_transitive_co_changers("a.rs", 0.1, 100)
-                    .await
-            ),
-            NonPorte("CommitStore::get_file_transitive_co_changers")
         );
     }
 
@@ -2618,14 +2557,6 @@ mod with_the_feature {
             message: format!("message {hash}"),
             author: "e2e".to_string(),
             timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap(),
-        }
-    }
-
-    fn touche(path: &str, additions: Option<i64>, deletions: Option<i64>) -> FileChangedInfo {
-        FileChangedInfo {
-            path: path.to_string(),
-            additions,
-            deletions,
         }
     }
 
@@ -4586,13 +4517,6 @@ mod with_the_feature {
     // CodeStore: the files, their membership, the project switches
     // ------------------------------------------------------------------
 
-    /// The file domain opened on `store` (test builds only): its writes and reads are
-    /// refused in production until the symbol writes are ported (see `code.rs`).
-    fn ouvert(store: ObrainGraphStore) -> ObrainGraphStore {
-        store.ouvrir_les_fichiers_pour_essai();
-        store
-    }
-
     fn a_file(path: &str, language: &str, project: Option<Uuid>) -> FileNode {
         FileNode {
             path: path.to_string(),
@@ -4609,14 +4533,13 @@ mod with_the_feature {
     /// by the CONTAINS edge BEFORE its limit, and membership is that edge, never the
     /// `project_id` property — the two conformance checks
     /// `check_project_scoped_suffix_lookup_filters_before_limit` and
-    /// `check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path`, here
-    /// because the file domain is closed outside test builds. Checked again after a
-    /// close and a reopen: the answer comes from the edges on disk.
+    /// `check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path`, checked again here after
+    /// a close and a reopen: the answer comes from the edges on disk.
     #[tokio::test]
     async fn project_file_membership_is_the_contains_edge_and_filters_before_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let suffix = "/tag/src/lib.rs";
         let wanted = a_project("suffix wanted");
         store.create_project(&wanted).await.unwrap();
@@ -4693,7 +4616,7 @@ mod with_the_feature {
         let store = check(store).await;
         store.close().await.unwrap();
         drop(store);
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         check(store).await;
     }
 
@@ -4705,7 +4628,7 @@ mod with_the_feature {
     async fn files_and_project_switches_survive_a_close_and_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let (p1, p2) = (a_project("code one"), a_project("code two"));
         store.create_project(&p1).await.unwrap();
         store.create_project(&p2).await.unwrap();
@@ -4806,7 +4729,7 @@ mod with_the_feature {
         store.close().await.unwrap();
         drop(store);
 
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         assert_eq!(
             *store.rapport_d_ouverture(),
             RapportOuverture::default(),
@@ -4889,7 +4812,7 @@ mod with_the_feature {
 
     /// A base written by something else: files linked by an edge, a file that does not
     /// decode, a draft, a file that holds a symbol. Open indexes what it can read, says
-    /// what it could not, and refuses to delete a file that would orphan a symbol.
+    /// what it could not, and deletes a file with its symbol.
     #[tokio::test]
     async fn a_foreign_base_is_indexed_quarantined_and_never_orphans_a_symbol() {
         let dir = tempfile::tempdir().unwrap();
@@ -4925,8 +4848,14 @@ mod with_the_feature {
                 db.create_edge(projet, good, "CONTAINS");
                 db.create_edge(projet, with_symbol, "CONTAINS");
                 db.create_edge(projet, bad, "CONTAINS");
-                let function =
-                    db.create_node_with_props(&["Function"], vec![("name", Value::from("f"))]);
+                let function = db.create_node_with_props(
+                    &["Function"],
+                    vec![
+                        ("id", Value::from("src/sym.rs:f:1")),
+                        ("name", Value::from("f")),
+                        ("file_path", Value::from("src/sym.rs")),
+                    ],
+                );
                 db.create_edge(with_symbol, function, "CONTAINS");
                 // A draft: a creation killed before its marker went.
                 let draft = file("src/draft.rs", "2026-03-04T05:06:07+00:00");
@@ -4934,7 +4863,7 @@ mod with_the_feature {
             })
             .await;
         }
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let rapport = store.rapport_d_ouverture();
         assert_eq!(rapport.brouillons_supprimes, 1, "{rapport:?}");
         assert_eq!(rapport.en_quarantaine.len(), 1, "{rapport:?}");
@@ -4949,119 +4878,46 @@ mod with_the_feature {
         );
         assert!(store.get_file("src/draft.rs").await.unwrap().is_none());
 
-        // Nothing is deleted when one of the files holds a symbol.
-        let refused = not_ported(store.delete_file("src/sym.rs").await);
-        assert_eq!(refused, NonPorte("CodeStore::delete_file (symboles)"));
-        // The quarantined src/bad.rs is contained and stale: refused by that name first.
+        // The quarantined src/bad.rs is contained and stale: nothing is deleted, not even the others.
         let refused = not_ported(store.delete_stale_files(pid, &[]).await);
         assert_eq!(
             refused,
             NonPorte("CodeStore::delete_stale_files (quarantaine)")
         );
-        let refused = not_ported(
-            store
-                .delete_stale_files(pid, &["src/bad.rs".to_string()])
-                .await,
-        );
-        assert_eq!(refused, NonPorte("CodeStore::delete_file (symboles)"));
         assert_eq!(store.count_project_files(pid).await.unwrap(), 2);
-        // A file with no symbol is deleted.
-        store.delete_file("src/good.rs").await.unwrap();
+        let names = store.get_file_symbol_names("src/sym.rs").await.unwrap();
+        assert_eq!(names.functions, ["f"]);
+        // A file goes with its symbol: nothing of it is left in the engine.
+        let nodes = store.noeuds_pour_mesure();
+        store.delete_file("src/sym.rs").await.unwrap();
+        assert_eq!(
+            store.noeuds_pour_mesure(),
+            nodes - 2,
+            "the file and its function"
+        );
         assert_eq!(
             store.get_project_file_paths(pid).await.unwrap(),
-            ["src/sym.rs"]
+            ["src/good.rs"]
         );
-        store.close().await.unwrap();
-    }
-
-    /// Findings 1 of both reviews: the sync writes the File WITH ITS HASH, then its
-    /// symbols. With the symbols refused, a served file write would store the hash and
-    /// the next sync would skip the file as unchanged, forever; and with no write, a
-    /// served read would answer empty on a base nothing can fill. So the whole file
-    /// domain refuses by name — two writes, eight reads — and nothing is written.
-    #[tokio::test]
-    async fn the_file_domain_refuses_whole_while_the_symbol_writes_do() {
-        let store = ObrainGraphStore::open_temporary().unwrap();
-        let p = a_project("sync");
-        store.create_project(&p).await.unwrap();
-        let noeuds = store.noeuds_pour_mesure();
-        let f = a_file("src/main.rs", "rust", Some(p.id));
-        assert_eq!(
-            not_ported(store.upsert_file(&f).await),
-            NonPorte("CodeStore::upsert_file")
-        );
-        assert_eq!(
-            not_ported(store.batch_upsert_files(std::slice::from_ref(&f)).await),
-            NonPorte("CodeStore::batch_upsert_files")
-        );
-        assert_eq!(
-            not_ported(store.batch_upsert_files(&[]).await),
-            NonPorte("CodeStore::batch_upsert_files"),
-            "even an empty batch: the refusal does not depend on the input"
-        );
-        // The symbol write the sync makes next refuses too: the pair is consistent.
-        assert_eq!(
-            not_ported(store.batch_upsert_functions(&[]).await),
-            NonPorte("CodeStore::batch_upsert_functions")
-        );
-        // The reads: never an empty answer that looks like "no files".
-        assert_eq!(
-            not_ported(store.get_file("src/main.rs").await),
-            NonPorte("CodeStore::get_file")
-        );
-        assert_eq!(
-            not_ported(store.get_file_language("src/main.rs").await),
-            NonPorte("CodeStore::get_file_language")
-        );
-        assert_eq!(
-            not_ported(store.find_files_by_path_suffix(".rs", 10).await),
-            NonPorte("CodeStore::find_files_by_path_suffix")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .find_project_files_by_path_suffix(p.id, ".rs", 10)
-                    .await
-            ),
-            NonPorte("CodeStore::find_project_files_by_path_suffix")
-        );
-        assert_eq!(
-            not_ported(store.project_contains_file(p.id, "src/main.rs").await),
-            NonPorte("CodeStore::project_contains_file"),
-            "never a `false` that looks like \"not in the project\""
-        );
-        assert_eq!(
-            not_ported(store.list_project_files(p.id).await),
-            NonPorte("CodeStore::list_project_files")
-        );
-        assert_eq!(
-            not_ported(store.count_project_files(p.id).await),
-            NonPorte("CodeStore::count_project_files")
-        );
-        assert_eq!(
-            not_ported(store.get_project_file_paths(p.id).await),
-            NonPorte("CodeStore::get_project_file_paths")
-        );
-        assert_eq!(
-            not_ported(store.get_language_stats().await),
-            NonPorte("CodeStore::get_language_stats")
-        );
-        assert_eq!(
-            not_ported(store.get_language_stats_for_project(p.id).await),
-            NonPorte("CodeStore::get_language_stats_for_project")
-        );
-        assert_eq!(store.noeuds_pour_mesure(), noeuds, "nothing written");
-        // What still serves is honest on a base with no files.
+        // Writing the file that did not decode repairs it: the same node, under the same project.
+        let nodes = store.noeuds_pour_mesure();
         store
-            .link_file_to_project("src/main.rs", p.id)
+            .upsert_file(&a_file("src/bad.rs", "rust", Some(pid)))
             .await
             .unwrap();
-        store.delete_file("src/main.rs").await.unwrap();
+        assert_eq!(store.noeuds_pour_mesure(), nodes, "repaired, not doubled");
+        assert_eq!(store.aretes_sortantes_du_projet_pour_essai(pid), Some(2));
         assert_eq!(
-            store.delete_stale_files(p.id, &[]).await.unwrap(),
-            (0, 0, vec![])
+            store.get_project_file_paths(pid).await.unwrap(),
+            ["src/bad.rs", "src/good.rs"]
         );
-        assert_eq!(store.noeuds_pour_mesure(), noeuds, "nothing written");
+        let (files, _, _) = store.delete_stale_files(pid, &[]).await.unwrap();
+        assert_eq!(files, 2);
+        store.close().await.unwrap();
+        drop(store);
+        let store = open(&base).await;
+        assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+        assert!(store.get_project_file_paths(pid).await.unwrap().is_empty());
         store.close().await.unwrap();
     }
 
@@ -5071,7 +4927,7 @@ mod with_the_feature {
     async fn a_link_crashed_before_its_edge_leaves_no_edge() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base");
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         let (p1, p2) = (a_project("link one"), a_project("link two"));
         store.create_project(&p1).await.unwrap();
         store.create_project(&p2).await.unwrap();
@@ -5087,7 +4943,7 @@ mod with_the_feature {
         );
         store.close().await.unwrap();
         drop(store);
-        let store = ouvert(open(&base).await);
+        let store = open(&base).await;
         assert_eq!(store.aretes_sortantes_du_projet_pour_essai(p2.id), Some(0));
         assert!(store.list_project_files(p2.id).await.unwrap().is_empty());
         store.link_file_to_project("src/a.rs", p2.id).await.unwrap();
@@ -5095,54 +4951,80 @@ mod with_the_feature {
         store.close().await.unwrap();
     }
 
-    /// Finding 2 of the review: obrain's `delete_node` detaches the edges BEFORE it
-    /// deletes the node, and `delete_stale_files` deletes several. A `false` is
-    /// therefore not "nothing written": the store goes indeterminate and refuses
-    /// everything, instead of answering an `Err` while the index still lists files
-    /// the base no longer holds.
+    /// A file that the index holds and the engine does not have (they disagree) is not deleted, nor is
+    /// any other of the same call. A deletion that stops once it has started leaves the store
+    /// indeterminate: it refuses everything, instead of serving a file the base no longer holds whole.
     #[tokio::test]
-    async fn a_deletion_the_engine_refuses_leaves_the_store_indeterminate() {
-        // delete_stale_files: the first file goes, the engine refuses the second.
-        let store = ouvert(ObrainGraphStore::open_temporary().unwrap());
+    async fn a_deletion_starts_only_if_it_can_end_and_a_cut_one_stops_the_store() {
+        let store = ObrainGraphStore::open_temporary().unwrap();
         let p = a_project("stale");
         store.create_project(&p).await.unwrap();
-        store
-            .batch_upsert_files(&[
-                a_file("src/a.rs", "rust", Some(p.id)),
-                a_file("src/b.rs", "rust", Some(p.id)),
-            ])
-            .await
-            .unwrap();
+        let files = ["src/a.rs", "src/b.rs"].map(|path| a_file(path, "rust", Some(p.id)));
+        store.batch_upsert_files(&files).await.unwrap();
         assert!(store.retirer_du_moteur_pour_essai("src/b.rs"));
-        let err = store.delete_stale_files(p.id, &[]).await.unwrap_err();
-        assert!(format!("{err:#}").contains("INDÉTERMINÉE"), "{err:#}");
-        // src/a.rs is gone from the base: the index must not keep serving it.
-        let lu = store.get_file("src/a.rs").await;
-        assert!(
-            lu.is_err(),
-            "the store still serves after a partial delete: {lu:?}"
-        );
-        assert!(store.count_project_files(p.id).await.is_err());
+        for err in [
+            store.delete_stale_files(p.id, &[]).await.unwrap_err(),
+            store.delete_file("src/b.rs").await.unwrap_err(),
+        ] {
+            assert!(
+                format!("{err:#}").contains("rien n'a été supprimé"),
+                "{err:#}"
+            );
+        }
+        assert!(store.get_file("src/a.rs").await.unwrap().is_some());
+        assert_eq!(store.count_project_files(p.id).await.unwrap(), 2);
 
-        // delete_file: one node, but its edges went before the refusal.
-        let store = ouvert(ObrainGraphStore::open_temporary().unwrap());
-        let p = a_project("one");
-        store.create_project(&p).await.unwrap();
-        store
-            .batch_upsert_files(&[a_file("src/a.rs", "rust", Some(p.id))])
-            .await
-            .unwrap();
-        assert!(store.retirer_du_moteur_pour_essai("src/a.rs"));
+        // The mark is on the file, its edges are not gone yet.
+        store.interrompre_au_prochain(Interruption::AvantEtape(2));
         let err = store.delete_file("src/a.rs").await.unwrap_err();
-        assert!(format!("{err:#}").contains("INDÉTERMINÉE"), "{err:#}");
-        let lu = store.list_project_files(p.id).await;
-        assert!(lu.is_err(), "the store still serves: {lu:?}");
+        assert!(
+            format!("{err:#}").contains("interruption injectée"),
+            "{err:#}"
+        );
+        let read = store.get_file("src/a.rs").await;
+        assert!(read.is_err(), "the store still serves: {read:?}");
+        assert!(store.count_project_files(p.id).await.is_err());
     }
 
-    /// Finding 3 of the review: a quarantined node's path stays known to the index.
-    /// A write on it would create a second File; deleting the indexed node of a
-    /// duplicated path would bring the duplicate back at the next open. Every write and
-    /// deletion on such a path refuses by name, writing nothing.
+    /// A node that does not decode, at the path of a file that does: a write would not know which one it
+    /// repairs. It refuses, whichever of the two was written first.
+    #[tokio::test]
+    async fn a_file_that_an_unreadable_node_doubles_is_not_written() {
+        for dates in [
+            ["yesterday", "2026-03-04T05:06:07+00:00"],
+            ["2026-03-04T05:06:07+00:00", "yesterday"],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base");
+            write_foreign(&base, move |db| {
+                for parsed in dates {
+                    db.create_node_with_props(
+                        &["File"],
+                        vec![
+                            ("path", Value::from("src/two.rs")),
+                            ("language", Value::from("rust")),
+                            ("hash", Value::from("h")),
+                            ("last_parsed", Value::from(parsed)),
+                        ],
+                    );
+                }
+            })
+            .await;
+            let store = open(&base).await;
+            assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
+            assert!(store.get_file("src/two.rs").await.unwrap().is_some());
+            assert_eq!(
+                not_ported(store.upsert_file(&a_file("src/two.rs", "rust", None)).await),
+                NonPorte("CodeStore::upsert_file (quarantaine)")
+            );
+        }
+    }
+
+    /// Finding 3 of the review: a quarantined node's path stays known to the index. Deleting the
+    /// indexed node of a duplicated path would bring the duplicate back at the next open, and a write
+    /// would have to choose one. Every write on such a path, and every deletion on a quarantined one,
+    /// refuses by name, writing nothing. (A write on the path of ONE node that does not decode repairs
+    /// it: `a_foreign_base_is_indexed_quarantined_and_never_orphans_a_symbol`.)
     #[tokio::test]
     async fn a_quarantined_path_refuses_every_write_and_deletion_and_nothing_comes_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -5178,6 +5060,11 @@ mod with_the_feature {
                 let dup2 = file("src/dup.rs", "dup-2", "2026-03-04T05:06:07+00:00");
                 // A file that does not decode, contained by the project.
                 let bad = file("src/bad.rs", "h", "yesterday");
+                // Two that do not at one path: neither is the one to repair.
+                for parsed in ["yesterday", "tomorrow"] {
+                    let worse = file("src/worse.rs", "h", parsed);
+                    db.create_edge(projet, worse, "CONTAINS");
+                }
                 db.create_edge(projet, ok, "CONTAINS");
                 db.create_edge(projet, dup1, "CONTAINS");
                 db.create_edge(projet, dup2, "CONTAINS");
@@ -5185,17 +5072,17 @@ mod with_the_feature {
             })
             .await;
         }
-        let store = ouvert(open(&base).await);
-        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 2);
+        let store = open(&base).await;
+        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 4);
         let indexed = store.get_file("src/dup.rs").await.unwrap().unwrap().hash;
         let noeuds = store.noeuds_pour_mesure();
         let degre = store.aretes_sortantes_du_projet_pour_essai(pid);
 
-        // A write on a quarantined path: no second File.
+        // A write on a path that several nodes have: no third File, no choice between them.
         assert_eq!(
             not_ported(
                 store
-                    .batch_upsert_files(&[a_file("src/bad.rs", "rust", Some(pid))])
+                    .batch_upsert_files(&[a_file("src/worse.rs", "rust", Some(pid))])
                     .await
             ),
             NonPorte("CodeStore::batch_upsert_files (quarantaine)")
@@ -5225,11 +5112,29 @@ mod with_the_feature {
             not_ported(store.link_file_to_project("src/bad.rs", pid).await),
             NonPorte("CodeStore::link_file_to_project (quarantaine)")
         );
+        // An import would go to one of the two.
+        for (from, to) in [("src/ok.rs", "src/dup.rs"), ("src/dup.rs", "src/ok.rs")] {
+            assert_eq!(
+                not_ported(store.create_import_relationship(from, to, "x").await),
+                NonPorte("CodeStore::create_import_relationship (quarantaine)")
+            );
+        }
+        // So would a function.
+        let function = crate::common::code_graph::a_function("src/dup.rs", "f", (1, 2));
+        let refused = store.upsert_function(&function).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("en quarantaine"));
         // Stale: src/bad.rs is contained and not valid; src/dup.rs is stale too.
         assert_eq!(
             not_ported(
                 store
-                    .delete_stale_files(pid, &["src/ok.rs".into(), "src/dup.rs".into()])
+                    .delete_stale_files(
+                        pid,
+                        &[
+                            "src/ok.rs".into(),
+                            "src/dup.rs".into(),
+                            "src/worse.rs".into()
+                        ]
+                    )
                     .await
             ),
             NonPorte("CodeStore::delete_stale_files (quarantaine)")
@@ -5237,7 +5142,14 @@ mod with_the_feature {
         assert_eq!(
             not_ported(
                 store
-                    .delete_stale_files(pid, &["src/ok.rs".into(), "src/bad.rs".into()])
+                    .delete_stale_files(
+                        pid,
+                        &[
+                            "src/ok.rs".into(),
+                            "src/bad.rs".into(),
+                            "src/worse.rs".into()
+                        ]
+                    )
                     .await
             ),
             NonPorte("CodeStore::delete_stale_files (quarantaine)")
@@ -5247,7 +5159,7 @@ mod with_the_feature {
             store
                 .delete_stale_files(
                     pid,
-                    &["src/ok.rs".into(), "src/bad.rs".into(), "src/dup.rs".into()]
+                    &["src/ok.rs", "src/bad.rs", "src/dup.rs", "src/worse.rs"].map(String::from)
                 )
                 .await
                 .unwrap(),
@@ -5258,8 +5170,8 @@ mod with_the_feature {
         assert_eq!(store.aretes_sortantes_du_projet_pour_essai(pid), degre);
         store.close().await.unwrap();
         drop(store);
-        let store = ouvert(open(&base).await);
-        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 2);
+        let store = open(&base).await;
+        assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 4);
         assert_eq!(store.noeuds_pour_mesure(), noeuds);
         assert_eq!(
             store.get_file("src/dup.rs").await.unwrap().unwrap().hash,
@@ -5283,7 +5195,7 @@ mod with_the_feature {
         let mut atteints = 0;
         for k in 1..=20 {
             let base = dir.path().join(format!("base-{k}"));
-            let store = ouvert(open(&base).await);
+            let store = open(&base).await;
             let p = a_project("crash");
             store.create_project(&p).await.unwrap();
             let f = a_file("src/lib.rs", "rust", Some(p.id));
@@ -5302,7 +5214,7 @@ mod with_the_feature {
             store.close().await.unwrap();
             drop(store);
 
-            let store = ouvert(open(&base).await);
+            let store = open(&base).await;
             let rapport = store.rapport_d_ouverture().clone();
             assert!(rapport.en_quarantaine.is_empty(), "k={k}: {rapport:?}");
             assert_eq!(
@@ -5363,7 +5275,6 @@ mod with_the_feature {
                 .unwrap()
                 .unwrap()
             };
-            store.ouvrir_les_fichiers_pour_essai();
             let mut log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -5430,7 +5341,7 @@ mod with_the_feature {
             child.kill().unwrap();
             child.wait().unwrap();
 
-            let store = ouvert(open(&base).await);
+            let store = open(&base).await;
             let rapport = store.rapport_d_ouverture().clone();
             assert!(
                 rapport.en_quarantaine.is_empty(),
@@ -5493,32 +5404,23 @@ mod with_the_feature {
         let store = ObrainGraphStore::open_temporary().unwrap();
         let p = Uuid::new_v4();
         assert_eq!(
-            not_ported(store.count_co_change_pairs(p, 1).await),
-            NonPorte("CodeStore::count_co_change_pairs")
-        );
-        assert_eq!(
-            not_ported(store.count_orphan_files(p).await),
-            NonPorte("CodeStore::count_orphan_files")
-        );
-        assert_eq!(
-            not_ported(store.get_class_hierarchy("T", 2).await),
-            NonPorte("CodeStore::get_class_hierarchy")
-        );
-        assert_eq!(
             not_ported(store.list_processes(p).await),
             NonPorte("CodeStore::list_processes")
         );
         assert_eq!(
-            not_ported(store.get_function_caller_count("f", None).await),
-            NonPorte("CodeStore::get_function_caller_count")
+            not_ported(store.get_code_health_report(p, 10).await),
+            NonPorte("CodeStore::get_code_health_report")
         );
         assert_eq!(
-            not_ported(store.cleanup_builtin_calls().await),
-            NonPorte("CodeStore::cleanup_builtin_calls")
+            not_ported(store.invalidate_computed_properties(p, &[]).await),
+            NonPorte("CodeStore::invalidate_computed_properties")
         );
-        let err = store.count_co_change_pairs(p, 1).await.unwrap_err();
-        assert!(format!("{err:#}").contains("CommitStore::compute_co_changed"));
-        assert_eq!(refusees_code().len(), 79);
+        let err = store.list_processes(p).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("l'analyse, non portée"),
+            "{err:#}"
+        );
+        assert_eq!(refusees_code().len(), 13);
         assert!(refusees_code().iter().all(|m| m.starts_with("CodeStore::")));
         assert!(refusees_code()
             .iter()

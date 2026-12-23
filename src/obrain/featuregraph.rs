@@ -2,8 +2,9 @@
 //!
 //! A feature graph is mostly a view on the code graph: its entities are `File`,
 //! `Function`, `Struct`, `Trait`… nodes reached by `INCLUDES_ENTITY`, and most of
-//! its methods walk `CALLS`/`IMPORTS` edges. The code domain is not ported, so
-//! only what reads or writes the node itself is served here.
+//! its methods walk `CALLS`/`IMPORTS` edges. The code graph is served (`code.rs`);
+//! what links a feature graph to it is not yet: only what reads or writes the node
+//! itself is served here.
 //!
 //! PORTED, with the semantics of `src/neo4j/feature_graph.rs`:
 //! - `create_feature_graph`, `get_feature_graph`, `list_feature_graphs`
@@ -12,7 +13,7 @@
 //!   `SCOPED_TO` edges included, see `persona.rs`);
 //! - `get_feature_graph_detail` for a graph that INCLUDES NOTHING: its entities
 //!   and relations are then honestly empty. A graph with `INCLUDES_ENTITY` edges
-//!   (a migrated base) is refused by name: listing them needs the code domain.
+//!   (a migrated base) is refused by name: listing them is not ported yet.
 //!
 //! REFUSED by name (`NonPorte`, listed in [`REFUSEES`]): adding or removing an
 //! entity, the auto-build and its refresh (call-graph BFS), the top entry
@@ -84,8 +85,8 @@ const APPARTIENT: &str = "BELONGS_TO";
 const INCLUT: &str = "INCLUDES_ENTITY";
 
 /// The methods of `FeatureGraphStore` refused on every call, as
-/// `FeatureGraphStore::<method>`: they read or write the code graph (files,
-/// functions, structs, traits and their CALLS/IMPORTS edges), a domain not ported.
+/// `FeatureGraphStore::<method>`: they read or write what links a feature graph to
+/// the code (files, functions, structs, traits and their CALLS/IMPORTS edges).
 pub const REFUSEES: &[&str] = &[
     "FeatureGraphStore::add_entity_to_feature_graph",
     "FeatureGraphStore::remove_entity_from_feature_graph",
@@ -100,8 +101,8 @@ pub const REFUSEES: &[&str] = &[
 /// Refuses a method of the feature-graph domain, by name, with its cause.
 fn refus<T>(methode: &'static str) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(
-        "lit ou écrit le graphe de code (fichiers, fonctions, structures, traits, arêtes \
-         CALLS/IMPORTS) : domaine non porté sur obrain",
+        "lit ou écrit ce qui lie un graphe de fonctionnalités au code (fichiers, fonctions, \
+         structures, traits, arêtes CALLS/IMPORTS) : pas encore porté sur obrain",
     ))
 }
 
@@ -398,7 +399,7 @@ impl FeatureGraphStore for ObrainGraphStore {
                 ))
                 .context(format!(
                     "le graphe {id} inclut {} entité(s) (arêtes INCLUDES_ENTITY) et {} arête(s) \
-                     illisible(s) : les décrire demande le domaine du code, non porté",
+                     illisible(s) : les décrire n'est pas encore porté",
                     e.entites, e.inconnues
                 )));
             }

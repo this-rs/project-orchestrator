@@ -1659,7 +1659,7 @@ impl AnalyticsStore for ObrainGraphStore {
     ) -> Result<usize> {
         self.agent_relacher(agent_id, rule, keep).await
     }
-    // REFUSED: reads `File` / `Function` / `Struct` / `Trait` / `Enum` by name; the code domain is refused whole (`code.rs`), so `false` would REFUTE a belief that Neo4j can confirm.
+    // REFUSED: reads `File` / `Function` / `Struct` / `Trait` / `Enum` by name; not read from the code graph yet, and `false` would REFUTE a belief that Neo4j can confirm.
     async fn entity_exists(
         &self,
         kind: &str,

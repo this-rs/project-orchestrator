@@ -10,9 +10,9 @@
 //!
 //! # What a note can be linked to
 //!
-//! Any entity of a ported domain: a commit by its hash, the others by their UUID, spelled as they
-//! are written (lowercase, hyphenated). A code entity, a process, a document is refused, by name:
-//! it may exist elsewhere, and answering `Ok` would lose the link without a word.
+//! Any entity of a ported domain but the code graph: a commit by its hash, the others by their UUID,
+//! spelled as they are written (lowercase, hyphenated). A code entity (not linked yet), a process, a
+//! document is refused, by name: it may exist, and answering `Ok` would lose the link without a word.
 //!
 //! # Rules
 //!

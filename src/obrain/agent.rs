@@ -73,7 +73,7 @@
 //! # What this file does NOT serve (refused by name in `analytics.rs`)
 //!
 //! `entity_exists`, `entities_linked` (they read `File`, `Function`, `Struct`, `Trait`,
-//! `Enum`: the code domain is refused whole, answering `false` would REFUTE a belief) and
+//! `Enum`: not read from the code graph yet, answering `false` would REFUTE a belief) and
 //! `ranked_foundation` (it counts `LINKED_TO` anchors on `File` and `SYNAPSE` edges).
 
 use std::collections::{HashMap, HashSet};

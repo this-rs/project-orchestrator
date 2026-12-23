@@ -1364,14 +1364,23 @@ async fn personas_are_ranked_by_what_they_know_of_the_entities() {
     near(store.personas_for_entities(&[]).await.unwrap(), &[]);
 }
 
-/// On a base without a file nor a function, what a persona knows could not be written here: an
-/// empty answer would be false, so the two readings that go through the code refuse by name. An
-/// unknown persona has an empty scope on any base, and a project's scope needs no code.
+/// On a base where no persona knows a file nor a function, what one knows could not be written here:
+/// an empty answer would be false, so the two readings that go through the code refuse by name, even
+/// with the code graph there. An unknown persona has an empty scope on any base, and a project's
+/// scope needs no code.
 #[tokio::test]
-async fn without_code_in_the_base_only_what_goes_through_it_refuses() {
+async fn without_a_persona_that_knows_the_code_only_what_goes_through_it_refuses() {
     let store = ObrainGraphStore::open_temporary().unwrap();
     let project = a_project("p");
     store.create_project(&project).await.unwrap();
+    let file = FileNode {
+        path: "/p/lib.rs".to_string(),
+        language: "rust".to_string(),
+        hash: "h".to_string(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    };
+    store.upsert_file(&file).await.unwrap();
     let persona = a_persona(Some(project.id), "p");
     store.create_persona(&persona).await.unwrap();
     let note = a_note(Some(project.id), "n");

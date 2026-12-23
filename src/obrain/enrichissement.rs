@@ -8,8 +8,8 @@
 //!   details, as the reference.
 //! - **Nothing partial.** A task with a step, a decision, a note or a session that opening could
 //!   not read refuses, by name.
-//! - The files are of the code domain, that is not ported: no session has any here, and a base
-//!   written elsewhere where one does refuses.
+//! - What links a session to the files it discussed is not ported yet: no session has any here, and
+//!   a base written elsewhere where one does refuses.
 //! - Order: the steps by `order, id`, as the reference; the sessions, for which it states none, by
 //!   `created_at, id`.
 
@@ -120,7 +120,7 @@ impl ObrainGraphStore {
                     if !discutes.is_empty() {
                         return Err(anyhow::Error::new(NonPorte(M)).context(format!(
                             "la session {} de la tâche {id} a discuté des fichiers (DISCUSSED) : \
-                             domaine code non porté",
+                             ces liens ne sont pas encore portés",
                             session.id
                         )));
                     }

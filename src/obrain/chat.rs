@@ -134,8 +134,7 @@ pub const REFUSEES: &[&str] = &[
     "ChatStore::backfill_spawned_by_edges",
     "ChatStore::revert_inferred_anchors",
     "ChatStore::backfill_discussed",
-    // DISCUSSED: most of its targets are code entities, whose domain is not ported:
-    // a relation could not be written without a phantom target.
+    // DISCUSSED: what links a session to the code graph (most of its targets) is not ported yet.
     "ChatStore::add_discussed",
     "ChatStore::get_session_entities",
     "ChatStore::get_discussed_co_changers",
@@ -3704,7 +3703,8 @@ impl ChatStore for ObrainGraphStore {
     ) -> Result<usize> {
         refus(
             "ChatStore::add_discussed",
-            "les cibles (File/Function/Struct/Trait/Enum/Plan/Task/Decision) ne sont pas portées",
+            "ce qui lie une session aux entités qu'elle a discutées (File, Function, Struct, Trait, \
+             Enum, Plan, Task, Decision) n'est pas encore porté",
         )
     }
 
@@ -3715,7 +3715,7 @@ impl ChatStore for ObrainGraphStore {
     ) -> Result<Vec<DiscussedEntity>> {
         refus(
             "ChatStore::get_session_entities",
-            "les cibles discutées ne sont pas portées",
+            "ce qui lie une session aux entités qu'elle a discutées n'est pas encore porté",
         )
     }
 
@@ -3727,12 +3727,9 @@ impl ChatStore for ObrainGraphStore {
     ) -> Result<Vec<crate::neo4j::models::CoChanger>> {
         refus(
             "ChatStore::get_discussed_co_changers",
-            "trois de ses entrées manquent : l'arête HAS_CHAT_SESSION (projet → session, non \
-             écrite ici), les liens DISCUSSED vers File (`add_discussed` est refusé : ses cibles \
-             — Function/Struct/Trait/Enum/Plan/Task/Decision — ne sont pas portées), et les nœuds \
-             File eux-mêmes, que le domaine code écrit et qui n'existe pas encore. L'arête \
-             CO_CHANGED a son code (`commit.rs`), mais elle est refusée elle aussi tant que \
-             File n'est pas écrit",
+            "deux de ses entrées manquent : l'arête HAS_CHAT_SESSION (projet → session, non \
+             écrite ici) et les liens DISCUSSED d'une session vers des fichiers (`add_discussed` est \
+             refusé)",
         )
     }
 

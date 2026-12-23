@@ -13,11 +13,10 @@
 //! `get_plan_dependency_graph`, `get_plan_critical_path`, `compute_waves`,
 //! `get_day_plan`, `set_day_plan`, `add_to_day`, `remove_from_day`.
 //!
-//! REFUSED by name ([`REFUS`], each with its cause): `assign_task` (the `Agent`
-//! node and its `WORKING_ON` edge), `analyze_task_impact` (`MODIFIES` and
-//! `IMPORTS` between `File` nodes: the code domain), `get_task_enrichment_counts`
-//! and `get_task_enrichment_data` (notes linked to a task, chat sessions spawned
-//! for it, files discussed: domains whose task side is not ported).
+//! The files that a task `MODIFIES` are read from the code graph (`code/changements.rs`).
+//!
+//! REFUSED by name ([`REFUS`], with its cause): `assign_task` (the `Agent`
+//! node and its `WORKING_ON` edge).
 //!
 //! # Layout (the Neo4j one)
 //!
@@ -76,9 +75,8 @@
 //! - Anything this index cannot account for refuses instead of answering partly:
 //!   an id reserved by a quarantined node, a plan or task whose base holds a node
 //!   or an edge the index could not read (`incomplets`), and a task or step
-//!   carrying an edge of an unported domain (`etrangeres`) for the reads and the
-//!   cascade that would reach it (`delete_task`, `delete_step`,
-//!   `get_task_with_full_details` for `MODIFIES`). No ported domain writes such an
+//!   carrying an edge of an unported domain (`etrangeres`) for the cascade that would
+//!   reach it (`delete_task`, `delete_step`). No ported domain writes such an
 //!   edge; only a migrated or foreign base can hold one.
 //!
 //! # Atomicity
@@ -126,7 +124,7 @@ use super::conversations::{self, Cible};
 use super::liens::{self, Lie};
 use super::note::ancres;
 use super::{
-    commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
+    code, commit, decision, plan, project, step, Ecriture, Etat, NonPorte, ObrainGraphStore,
     RapportOuverture,
 };
 use crate::neo4j::models::*;
@@ -141,8 +139,12 @@ pub(super) const A_TACHE: &str = "HAS_TASK";
 pub(super) const A_ETAPE: &str = "HAS_STEP";
 const A_DEPEND: &str = "DEPENDS_ON";
 const A_INCLUT: &str = "INCLUDES";
-/// What a task produced, read by the modules that write it.
-const PRODUIT: [(&str, &str); 2] = [(decision::ECLAIRE, "Decision"), (commit::RESOUT, "Commit")];
+/// What a task produced or changes, read by the modules that write it.
+const PRODUIT: [(&str, &str); 3] = [
+    (decision::ECLAIRE, "Decision"),
+    (commit::RESOUT, "Commit"),
+    (code::MODIFIE, "File"),
+];
 const EXECUTE: (&str, &str) = ("EXECUTES", "AgentExecution");
 /// The draft marker of a creation: present from its first record to its last.
 pub(super) const BROUILLON: &str = "_brouillon";
@@ -151,18 +153,12 @@ pub(super) const SUPPRESSION: &str = "_suppression";
 
 /// The task-and-step methods of `PlanStore` refused on every call, with their
 /// cause. Listed in `plan::REFUSEES` too (the accounting).
-pub const REFUS: &[(&str, &str)] = &[
-    (
-        "PlanStore::assign_task",
-        "l'assignation écrit l'arête WORKING_ON depuis le nœud Agent (`MATCH (a:Agent)`) : \
+pub const REFUS: &[(&str, &str)] = &[(
+    "PlanStore::assign_task",
+    "l'assignation écrit l'arête WORKING_ON depuis le nœud Agent (`MATCH (a:Agent)`) : \
          domaine Agent non porté ; répondre Ok sans rien écrire serait le no-op silencieux de \
          Neo4j quand l'agent manque, pas une assignation",
-    ),
-    (
-        "PlanStore::analyze_task_impact",
-        "lit les arêtes MODIFIES (Task→File) et IMPORTS (File→File) : domaine code non porté",
-    ),
-];
+)];
 
 /// The refusal of `methode`, with its cause from [`REFUS`].
 pub(super) fn refus<T>(methode: &'static str) -> Result<T> {
@@ -1361,31 +1357,13 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn tache_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>> {
+        let modifies_files = self.fichiers_de_la_tache(task_id).await?;
         self.lire(|_, etat| {
             let idx = &etat.taches;
             let Some(e) = idx.tache(task_id)? else {
                 return Ok(None);
             };
             idx.complet(task_id)?;
-            let hors: Vec<&String> = e
-                .etrangeres
-                .iter()
-                .filter(|a| a.starts_with("MODIFIES "))
-                .collect();
-            if !hors.is_empty() {
-                return Err(
-                    anyhow::Error::new(NonPorte("PlanStore::get_task_with_full_details")).context(
-                        format!(
-                            "la tâche {task_id} porte des arêtes d'un domaine non porté ({}) : \
-                             ses fichiers ne peuvent pas être lus ici",
-                            hors.iter()
-                                .map(|s| s.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ),
-                );
-            }
             let mut depends_on: Vec<Uuid> = idx
                 .deps
                 .get(&task_id)
@@ -1399,9 +1377,7 @@ impl ObrainGraphStore {
                 steps: step::etapes_triees(idx, task_id),
                 decisions: etat.decisions.de_la_tache(task_id)?,
                 depends_on,
-                // No ported domain can link a file to a task (see the module doc), and a
-                // foreign one refuses above: this is exact.
-                modifies_files: vec![],
+                modifies_files,
             }))
         })
     }

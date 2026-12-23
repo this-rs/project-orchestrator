@@ -655,6 +655,30 @@ pub(super) struct IndexProtocoles {
 }
 
 impl IndexProtocoles {
+    /// How many states and transitions the protocols of a project have, those that belong to no
+    /// project included (`lister_protocoles` answers these as well). One that opening could not read
+    /// refuses the count: it would be short.
+    pub(super) fn etats_et_transitions_du_projet(&self, projet: Uuid) -> Result<(i64, i64)> {
+        let du_projet = |id: &Uuid| {
+            let protocole = self.protocoles.get(id);
+            protocole.is_some_and(|p| p.valeur.project_id.is_none_or(|p| p == projet))
+        };
+        let illisible = self.hors_index.iter().filter_map(|(_, id)| *id);
+        if let Some(protocole) = illisible.into_iter().find(du_projet) {
+            bail!(
+                "protocole {protocole} : un de ses états ou une de ses transitions est en quarantaine \
+                 (nœud illisible à l'ouverture), le compte serait faux"
+            );
+        }
+        let etats = self
+            .etats
+            .values()
+            .filter(|e| du_projet(&e.valeur.protocol_id));
+        let transitions = self.transitions.values();
+        let transitions = transitions.filter(|t| du_projet(&t.valeur.protocol_id));
+        Ok((etats.count() as i64, transitions.count() as i64))
+    }
+
     /// Rebuilds the index from the nodes. Drafts are deleted; what does not
     /// decode, repeats an id, or names a protocol that is not there is named in
     /// the report and left untouched.

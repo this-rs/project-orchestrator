@@ -5,6 +5,7 @@
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 
+pub mod code_graph;
 pub mod harness;
 pub mod linked_entities;
 pub mod metamorphic;

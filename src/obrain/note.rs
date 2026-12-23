@@ -1243,7 +1243,8 @@ impl NoteStore for ObrainGraphStore {
     async fn propagate_structural_links(&self, _project_id: Uuid) -> Result<usize> {
         refus(
             "NoteStore::propagate_structural_links",
-            "propagation : parcourt IMPORTS/CALLS/CO_CHANGED, domaine code non porté",
+            "propagation : va par IMPORTS/CALLS/CO_CHANGED aux notes liées au code, liens qui ne sont \
+             pas encore portés",
         )
     }
 

@@ -35,8 +35,8 @@
 //!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`),
 //!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`) and
 //!   [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs`);
-//! - of [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs`), almost nothing: the code
-//!   graph is not ported.
+//! - [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs` and `code/`): the files, their symbols
+//!   and what links them; not what the analysis of the graph computes.
 //!
 //! # How obrain is used
 //!
@@ -102,6 +102,10 @@
 //! on the blocking pool. A few rare reads do wait for the writer, by choice
 //! (`ObrainGraphStore::lire_instantane`): they walk the edges in the engine, which a
 //! write changes BEFORE its fsync, and somebody acts on what they answer.
+//!
+//! The code graph is not in the indexes: a million symbols stay in the engine. Its reads are frequent
+//! and may be long, so they hold neither lock (`ObrainGraphStore::lire_le_graphe`): each checks, once
+//! done, that no write of the code graph took place meanwhile, and starts again otherwise.
 
 #[cfg(test)]
 mod admission_oracle;
@@ -189,7 +193,7 @@ pub fn methodes_portees() -> &'static [&'static str] {
 
 /// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
 /// (`note.rs`). A few more refuse only for a code entity (`note/ancres.rs`), two others on a base
-/// that holds no code (`epistemique.rs`).
+/// where no persona knows any code (`epistemique.rs`).
 pub fn refusees_note() -> &'static [&'static str] {
     note::REFUSEES
 }
@@ -574,17 +578,19 @@ pub struct RapportOuverture {
     pub brouillons_supprimes: usize,
     /// Deletions that had started and not finished (a `Workspace`, an `Environment`,
     /// a `Persona`, a `FeatureGraph`, a `Plan`, a `Commit`, a `Release`, a milestone, a
-    /// `ChatSession` or a `ProtocolRun` carrying the `_suppression` marker, `workspace.rs`,
+    /// `ChatSession`, a `ProtocolRun` or a `File` carrying the `_suppression` marker, `workspace.rs`,
     /// `release.rs`, `persona.rs`, `featuregraph.rs`, `liens.rs`, `chat.rs`,
-    /// `protocolrun.rs`): finished at open, the node and what it held.
+    /// `protocolrun.rs`, `code/nettoyage.rs`): finished at open, the node and what it held. So are the
+    /// transitive co-changes of a project whose computation was cut (`code/changements.rs`).
     pub suppressions_achevees: usize,
     /// Projects whose path trio (`root_path`, `declared_path`,
     /// `canonical_path`) was torn by an interrupted update: recomputed from
     /// `root_path`, which is written last.
     pub chemins_repares: usize,
     /// Updates cut after their update marker (`_maj`), of a `ProtocolRun`, of the nodes
-    /// of `analytics.rs` or of a `Persona`: finished from the marker (`protocolrun.rs`,
-    /// "Atomicity"). So are the links of a session (`conversations.rs`).
+    /// of `analytics.rs`, of a `Persona` or of a symbol: finished from the marker (`protocolrun.rs`,
+    /// "Atomicity"). So are a link that has properties (`trace.rs`) and the co-changes of a project
+    /// (`code/changements.rs`).
     pub mises_a_jour_achevees: usize,
     /// `Project` nodes this backend cannot address (no readable `id`/`name`/
     /// `slug`/`created_at`, or an id or slug already taken): left untouched,
@@ -593,6 +599,9 @@ pub struct RapportOuverture {
     /// Plans whose `unlink_plan_from_project` was interrupted after its marker:
     /// finished at open (`constraint.rs`).
     pub deliaisons_achevees: usize,
+    /// Files whose symbols were being written: their hash is emptied, so that the next sync reads them
+    /// again (`code/symboles.rs`).
+    pub fichiers_a_relire: usize,
     /// Search documents (`search.rs`) whose searchable text disagreed with their
     /// document (an update cut between the two writes): recomputed from the document.
     pub recherches_reparees: usize,
@@ -636,6 +645,9 @@ struct Interne {
     ferme: AtomicBool,
     /// The last durability step failed: what is on disk is unknown.
     indetermine: AtomicBool,
+    /// How many writes of the code graph have started or ended: odd while one is under way
+    /// ([`ObrainGraphStore::lire_le_graphe`]).
+    version_du_code: AtomicU64,
     ecritures: AtomicU64,
     /// Bytes of property values written since the last full flush
     /// ([`FLUSH_COMPLET_APRES_OCTETS`]).
@@ -709,6 +721,25 @@ struct Etat {
 
     liens: liens::IndexLiens,
     conversations: conversations::IndexConversations,
+}
+
+/// How many times a read of the code graph starts again before it waits for the writers.
+const ESSAIS_SANS_VERROU: usize = 3;
+
+/// A write of the code graph, from its first change to its durability.
+struct EcritureDuCode<'a>(&'a AtomicU64);
+
+impl<'a> EcritureDuCode<'a> {
+    fn commencer(version: &'a AtomicU64) -> Self {
+        version.fetch_add(1, Ordering::SeqCst);
+        Self(version)
+    }
+}
+
+impl Drop for EcritureDuCode<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// What a write closure is given: the engine, the indexes, and the durability
@@ -1126,8 +1157,14 @@ impl ObrainGraphStore {
                 chemin.display()
             )
         };
+        let mut inacheves = RapportOuverture::default();
+        // Before the projects: what they were being given is written on them.
+        code::changements::achever(&db, &mut inacheves);
         let (projets, mut rapport) =
             project::IndexProjets::reconstruire(&db).with_context(contexte)?;
+        rapport.mises_a_jour_achevees += inacheves.mises_a_jour_achevees;
+        rapport.suppressions_achevees += inacheves.suppressions_achevees;
+        rapport.en_quarantaine.extend(inacheves.en_quarantaine);
         rapport.suppressions_achevees +=
             liens::achever_les_suppressions(&db, liens::SUPPRIMES_AVEC_LEURS_LIENS)
                 + plan::achever_les_suppressions(&db, &projets);
@@ -1172,8 +1209,6 @@ impl ObrainGraphStore {
             })?;
         rapport.brouillons_supprimes += brouillons;
         rapport.en_quarantaine.extend(quarantaine);
-        // Before the commits: the code domain deletes the draft `File` nodes the commit
-        // scan would otherwise quarantine as "sans `path`".
         let code = code::IndexCode::reconstruire(&db, &projets, &mut rapport);
         let commits =
             commit::IndexCommits::reconstruire(&db, &mut rapport).with_context(contexte)?;
@@ -1248,6 +1283,7 @@ impl ObrainGraphStore {
                 etat: RwLock::new(etat),
                 ferme: AtomicBool::new(false),
                 indetermine: AtomicBool::new(false),
+                version_du_code: AtomicU64::new(0),
                 ecritures: AtomicU64::new(0),
                 octets_depuis_flush: AtomicU64::new(0),
                 flushs_complets: AtomicU64::new(0),
@@ -1382,6 +1418,75 @@ impl ObrainGraphStore {
         })
         .await
         .context("tâche bloquante obrain interrompue")?
+    }
+
+    /// Run a read of the code graph as ONE snapshot, on the blocking pool, holding nobody.
+    ///
+    /// `choisir` takes from the indexes what the walk needs, under their lock; `lire` then walks the
+    /// engine under none. A write of the code graph changes the engine before it is durable: a read
+    /// that one took place during, or that would start during one, is not answered. It starts again,
+    /// and after [`ESSAIS_SANS_VERROU`] times it waits for its turn as a writer does. Only the writes
+    /// that it could see count ([`Self::ecrire_le_code`]).
+    async fn lire_le_graphe<P, R, C, F>(&self, choisir: C, lire: F) -> Result<R>
+    where
+        R: Send + 'static,
+        C: Fn(&Etat) -> Result<P> + Send + 'static,
+        F: Fn(&ObrainDB, P) -> Result<R> + Send + 'static,
+    {
+        self.garde()?;
+        let interne = self.interne.clone();
+        tokio::task::spawn_blocking(move || {
+            let essayer = || {
+                let choisi = {
+                    let etat = interne
+                        .etat
+                        .read()
+                        .map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))?;
+                    choisir(&etat)?
+                };
+                lire(&interne.db, choisi)
+            };
+            for _ in 0..ESSAIS_SANS_VERROU {
+                ferme_ou_indetermine(&interne)?;
+                let avant = interne.version_du_code.load(Ordering::SeqCst);
+                if avant % 2 == 1 {
+                    break;
+                }
+                let lu = essayer();
+                if interne.version_du_code.load(Ordering::SeqCst) == avant {
+                    return lu;
+                }
+            }
+            let _ecrivain = interne
+                .ecrivain
+                .lock()
+                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            ferme_ou_indetermine(&interne)?;
+            essayer()
+        })
+        .await
+        .context("tâche bloquante obrain interrompue")?
+    }
+
+    /// [`Self::ecrire`] for what changes a file, a symbol, what links them, or a commit (the history of
+    /// a file tells it): the reads of the code graph know that it takes place.
+    async fn ecrire_le_code<R, F>(&self, f: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Ecriture<'_>) -> Result<R> + Send + 'static,
+    {
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let _en_cours = EcritureDuCode::commencer(&w.interne.version_du_code);
+                let rendu = f(w)?;
+                if !w.rendu_durable {
+                    w.rendre_durable()?;
+                }
+                Ok(rendu)
+            },
+        )
+        .await
     }
 
     /// Run a mutation on the blocking pool, as the one writer, and make it
@@ -1573,8 +1678,16 @@ mod tests {
     fn every_property_write_goes_through_the_single_pass_point() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/obrain");
         let mut fautes = Vec::new();
-        for entree in std::fs::read_dir(&dir).unwrap() {
-            let chemin = entree.unwrap().path();
+        let mut a_lire = vec![dir];
+        while let Some(chemin) = a_lire.pop() {
+            if chemin.is_dir() {
+                a_lire.extend(
+                    std::fs::read_dir(&chemin)
+                        .unwrap()
+                        .map(|e| e.unwrap().path()),
+                );
+                continue;
+            }
             let nom = chemin.file_name().unwrap().to_string_lossy().into_owned();
             // `mod.rs` holds the pass point; `mesure.rs` is the test-only bulk loader.
             if !nom.ends_with(".rs") || nom == "mod.rs" || nom == "mesure.rs" {

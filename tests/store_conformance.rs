@@ -51,6 +51,7 @@ use std::sync::Arc;
 /// The backend-agnostic checks. Each one is `async fn check_x(store: &dyn GraphStore)`,
 /// panics on the first violated expectation, and cleans up after itself.
 pub mod conformance {
+    use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
     use crate::common::linked_entities::{LinkedEntities, KINDS};
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
@@ -58,12 +59,13 @@ pub mod conformance {
     use project_orchestrator::ingress::{ExternalEvent, IngressOutcome};
     use project_orchestrator::neo4j::file_uid::PathPolicy;
     use project_orchestrator::neo4j::models::{
-        AlertNode, AlertSeverity, CommitNode, ComponentType, ComponentUpdate, ConstraintNode,
-        ConstraintType, DecisionNode, DecisionStatus, DeploymentNode, DeploymentStatus,
-        DerivedComponentWrite, EnvironmentKind, EnvironmentNode, FileNode, LinkedSessionInfo,
-        MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
-        ReleaseNode, ReleaseStatus, ResourceNode, ResourceType, SessionLinkKind, SessionLinkRow,
-        SessionWithLinks, StepNode, StepStatus, TaskDeletion, TaskNode, TaskStatus,
+        AlertNode, AlertSeverity, CoChangePair, CoChanger, CommitFileInfo, CommitNode,
+        ComponentType, ComponentUpdate, ConstraintNode, ConstraintType, DecisionNode,
+        DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite, EnvironmentKind,
+        EnvironmentNode, FileNode, LinkedSessionInfo, MilestoneNode, MilestoneStatus, PlanNode,
+        PlanStatus, ProjectNode, ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode,
+        ResourceType, SessionLinkKind, SessionLinkRow, SessionWithLinks, StepNode, StepStatus,
+        SymbolReferenceNode, TaskDeletion, TaskNode, TaskStatus, TraitNode, TransitiveCoChanger,
         WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::{
@@ -195,6 +197,1093 @@ pub mod conformance {
     }
 
     // ------------------------------------------------------------------
+    // The code graph (`tests/common/code_graph.rs`): two projects, as the sync writes them.
+    // ------------------------------------------------------------------
+
+    async fn a_written_code_base(store: &dyn GraphStore) -> CodeBase {
+        let base = CodeBase::new();
+        base.write(store).await.expect("the code base is written");
+        base
+    }
+
+    /// What a file declares and imports, in the order of its lines; writing it again changes nothing.
+    pub async fn check_a_file_says_what_it_holds(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        for round in ["written", "written again"] {
+            let names = store.get_file_symbol_names(&base.engine).await.unwrap();
+            let expected = ["build", "tune", "start", "helper"].map(|n| base.name(n));
+            assert_eq!(sorted(names.functions), sorted(expected), "{round}");
+            assert_eq!(names.structs, [base.name("Engine")], "{round}");
+            assert_eq!(names.traits, [base.name("Pilot")], "{round}");
+            assert_eq!(names.enums, [base.name("Mode")], "{round}");
+
+            let functions = store.get_file_functions_summary(&base.engine).await;
+            let functions = functions.unwrap();
+            let lines: Vec<u32> = functions.iter().map(|f| f.line).collect();
+            assert_eq!(lines, [22, 44, 62, 72], "{round}");
+            let start = &functions[2];
+            assert_eq!(
+                start.signature,
+                format!(
+                    "async fn {}(mode: {}, fast: bool) -> bool",
+                    base.name("start"),
+                    base.name("Mode")
+                )
+            );
+            assert!(start.is_public && start.is_async);
+            assert_eq!(start.complexity, 4);
+            assert_eq!(start.docstring.as_deref(), Some("Starts the engine."));
+            assert!(!functions[3].is_public, "a function without `pub`");
+            assert_eq!(
+                functions[3].signature,
+                format!("fn {}()", base.name("helper"))
+            );
+            assert_eq!(functions[3].docstring, None);
+
+            let structs = store.get_file_structs_summary(&base.model).await.unwrap();
+            let structs = structs
+                .iter()
+                .map(|s| (s.name.clone(), s.line, s.is_public));
+            let expected = [("Base", 1), ("Car", 7), ("SportsCar", 14)];
+            let expected = expected.map(|(name, line)| (base.name(name), line, true));
+            assert_eq!(structs.collect::<Vec<_>>(), expected, "{round}");
+
+            let imports = store.get_file_import_paths_list(&base.usage).await.unwrap();
+            assert_eq!(imports.len(), 2, "{round}: {imports:?}");
+            assert_eq!(imports[1], "serde::Serialize", "{round}");
+            let direct = store.get_file_direct_imports(&base.usage).await.unwrap();
+            let direct: Vec<_> = direct
+                .iter()
+                .map(|f| (&f.path, f.language.as_str()))
+                .collect();
+            assert_eq!(direct, [(&base.engine, "rust")], "{round}");
+            let file = store.get_file(&base.engine).await.unwrap().unwrap();
+            assert_eq!(file.hash, format!("hash of {}", base.engine), "{round}");
+
+            base.parsed().sync(store).await.unwrap();
+        }
+        // A file that the base does not have holds nothing.
+        let absent = format!("{}.absent", base.engine);
+        assert!(store
+            .get_file_functions_summary(&absent)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .get_file_import_paths_list(&absent)
+            .await
+            .unwrap()
+            .is_empty());
+        let names = store.get_file_symbol_names(&absent).await.unwrap();
+        assert!(names.functions.is_empty() && names.structs.is_empty());
+    }
+
+    /// A call goes to the function of its file, else to one of its project, else nowhere; the walks
+    /// start and end in the project that is asked for.
+    pub async fn check_a_call_stays_in_its_file_then_in_its_project(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        base.parsed().links(store).await.expect("twice is once");
+        let (here, there) = (Some(base.project.id), Some(base.other.id));
+        let (start, helper) = (base.name("start"), base.name("helper"));
+        let name = |n: &str| base.name(n);
+
+        let calls = store
+            .get_callers_with_confidence(&start, here)
+            .await
+            .unwrap();
+        let run = (
+            name("run"),
+            base.usage.clone(),
+            0.9,
+            "import-resolved".to_string(),
+        );
+        assert_eq!(calls, [run]);
+        let calls = store
+            .get_callers_with_confidence(&start, there)
+            .await
+            .unwrap();
+        let caller = (
+            name("caller"),
+            base.elsewhere.clone(),
+            0.85,
+            "same-file".to_string(),
+        );
+        assert_eq!(calls, [caller]);
+        // Each file has its own `helper`: `run` calls that of its file, `start` that of its own.
+        let calls = store
+            .get_callers_with_confidence(&helper, here)
+            .await
+            .unwrap();
+        let callers = calls.into_iter().map(|(caller, file, ..)| (caller, file));
+        assert_eq!(
+            sorted(callers),
+            sorted([
+                (name("run"), base.usage.clone()),
+                (start.clone(), base.engine.clone())
+            ])
+        );
+        let called = store.get_callees_with_confidence(&name("run"), here).await;
+        let called = called
+            .unwrap()
+            .into_iter()
+            .map(|(callee, file, ..)| (callee, file));
+        assert_eq!(
+            sorted(called),
+            sorted([
+                (helper.clone(), base.usage.clone()),
+                (start.clone(), base.engine.clone())
+            ]),
+            "a word of the language and an unknown name link nothing"
+        );
+        // The other project has no `helper`: its call found nothing.
+        assert_eq!(
+            store
+                .get_function_caller_count(&helper, there)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .get_function_caller_count(&helper, here)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store.get_function_caller_count(&start, None).await.unwrap(),
+            2
+        );
+
+        let callers = |depth, project| store.get_function_callers_by_name(&start, depth, project);
+        assert!(callers(0, here).await.unwrap().is_empty());
+        assert_eq!(callers(1, here).await.unwrap(), [name("run")]);
+        assert_eq!(
+            sorted(callers(2, here).await.unwrap()),
+            sorted([name("run"), name("report")])
+        );
+        assert_eq!(
+            sorted(callers(5, None).await.unwrap()),
+            sorted([name("run"), name("report"), name("caller")])
+        );
+        let report = name("report");
+        let callees = |depth| store.get_function_callees_by_name(&report, depth, here);
+        assert_eq!(callees(1).await.unwrap(), [name("run")]);
+        assert_eq!(
+            sorted(callees(2).await.unwrap()),
+            sorted([name("run"), start.clone(), helper.clone()])
+        );
+        // The `helper` of the other file is one more function of that name.
+        assert_eq!(callees(3).await.unwrap().len(), 4);
+
+        let run = id_of(&base.run());
+        let called = store.get_callees(&run, 1).await.unwrap();
+        let called = called
+            .into_iter()
+            .map(|f| (f.name, f.file_path, f.line_start));
+        assert_eq!(
+            sorted(called),
+            sorted([
+                (helper.clone(), base.usage.clone(), 22),
+                (start.clone(), base.engine.clone(), 62)
+            ])
+        );
+        assert_eq!(store.get_callees(&run, 2).await.unwrap().len(), 3);
+        let start_id = id_of(&base.start());
+        let callers = store.find_callers(&start_id, here).await.unwrap();
+        assert_eq!(callers.len(), 1);
+        assert_eq!((&callers[0].name, callers[0].line_end), (&name("run"), 12));
+        assert!(store
+            .find_callers(&start_id, there)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.find_callers(&start_id, None).await.unwrap().len(), 1);
+
+        // What nothing calls, and that calls.
+        let entries = store.get_entry_points(base.project.id, 10).await.unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["name"], serde_json::json!(name("report")));
+        assert_eq!(entries[0]["out_degree"], serde_json::json!(1));
+    }
+
+    /// A name is looked for in the project that is named: what only another one has is not found, nor is a
+    /// word of the language. A call that is said twice at once is one call, as it was said last.
+    pub async fn check_a_name_is_looked_for_in_its_project(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let here = Some(base.project.id);
+        let run = id_of(&base.run());
+        // A function, a class and an interface that only the other project has.
+        let (caller, distant, far) = (base.name("caller"), base.name("Distant"), base.name("Far"));
+        let mut elsewhere = base.parsed_elsewhere();
+        let class = a_struct(&base.elsewhere, &distant, (20, 30));
+        elsewhere.structs.push(class);
+        elsewhere.traits.push(TraitNode {
+            name: far.clone(),
+            file_path: base.elsewhere.clone(),
+            ..base.parsed().traits[0].clone()
+        });
+        elsewhere.sync(store).await.unwrap();
+        let import = format!("{}:2:serde::Serialize", base.usage);
+        let link = |project| {
+            let (run, caller) = (&run, &caller);
+            let (import, distant) = (&import, &distant);
+            async move {
+                store
+                    .create_call_relationship(run, caller, project, 0.5, "fuzzy-global")
+                    .await
+                    .unwrap();
+                store
+                    .create_imports_symbol_relationship(import, distant, project)
+                    .await
+                    .unwrap();
+                let callers = store.get_function_caller_count(caller, None).await;
+                let references = store.find_symbol_references(distant, 10, None).await;
+                (callers.unwrap(), references.unwrap().len())
+            }
+        };
+        assert_eq!(link(here).await, (0, 0));
+        assert_eq!(link(None).await, (1, 1), "in no project, anywhere");
+        // Nor is it one of this project, now that this project calls it.
+        let references = store.find_symbol_references(&caller, 10, here).await;
+        assert!(references.unwrap().is_empty());
+        let id = base.project.id.to_string();
+        let car = (base.name("Car"), base.model.clone());
+        store
+            .batch_create_extends_relationships(&[(
+                car.0.clone(),
+                car.1.clone(),
+                distant.clone(),
+                id.clone(),
+            )])
+            .await
+            .unwrap();
+        store
+            .batch_create_implements_relationships(&[(car.0, car.1, far.clone(), id)])
+            .await
+            .unwrap();
+        assert!(store.find_subclasses(&distant).await.unwrap().is_empty());
+        let types = store.find_interface_implementors(&far).await.unwrap();
+        assert!(types.is_empty(), "{types:?}");
+        let block = an_impl(&base.usage, &distant, None, (60, 70));
+        store.upsert_impl(&block).await.unwrap();
+        let blocks = store.get_type_impl_blocks_detailed(&distant).await;
+        assert!(blocks.unwrap().is_empty());
+
+        // Even when the project has a function of that name.
+        let println = code_graph::a_function(&base.usage, "println", (50, 51));
+        store.upsert_function(&println).await.unwrap();
+        let call = [a_call(&base.run(), "println", 0.9, "same-file")];
+        store
+            .batch_create_call_relationships(&call, here)
+            .await
+            .unwrap();
+        store
+            .create_call_relationship(&run, "println", here, 0.9, "same-file")
+            .await
+            .unwrap();
+        let called = store
+            .get_callees_with_confidence(&base.name("run"), here)
+            .await
+            .unwrap();
+        assert!(called.iter().all(|c| c.0 != "println"), "{called:?}");
+
+        let start = base.name("start");
+        let twice = [(0.2, "first"), (0.7, "last")];
+        let twice = twice.map(|(confidence, said)| a_call(&base.run(), &start, confidence, said));
+        store
+            .batch_create_call_relationships(&twice, here)
+            .await
+            .unwrap();
+        let callers = store.get_callers_with_confidence(&start, here).await;
+        let run = (
+            base.name("run"),
+            base.usage.clone(),
+            0.7,
+            "last".to_string(),
+        );
+        assert_eq!(callers.unwrap(), [run]);
+    }
+
+    /// A link from one project to the other: who asks about one of them is not told, who asks about none
+    /// in particular is.
+    pub async fn check_a_link_between_two_projects_is_of_neither(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let (engine, elsewhere) = (&base.engine, &base.elsewhere);
+        let (build, caller) = (&base.name("build"), &base.name("caller"));
+        let id = &format!("{engine}:{build}:22");
+        // What is said of the file, of its function, and of the one that will call it.
+        let said = |project| async move {
+            let names = |calls: Vec<(String, String, f64, String)>| {
+                let names = calls.into_iter().map(|(name, ..)| name);
+                names.collect::<Vec<_>>()
+            };
+            let references = store.find_symbol_references(build, 10, project).await;
+            let references = references.unwrap().into_iter().map(|r| r.file_path);
+            let count = store.get_function_caller_count(build, project).await;
+            let said = [
+                store
+                    .find_dependent_files(engine, 3, project)
+                    .await
+                    .unwrap(),
+                store.find_impacted_files(engine, 1, project).await.unwrap(),
+                references.collect(),
+                names(
+                    store
+                        .get_callers_with_confidence(build, project)
+                        .await
+                        .unwrap(),
+                ),
+                names(
+                    store
+                        .get_callees_with_confidence(caller, project)
+                        .await
+                        .unwrap(),
+                ),
+                store
+                    .get_function_callers_by_name(build, 1, project)
+                    .await
+                    .unwrap(),
+                store
+                    .get_function_callees_by_name(caller, 1, project)
+                    .await
+                    .unwrap(),
+                vec![format!("{} callers", count.unwrap())],
+            ];
+            said.map(sorted)
+        };
+        let projects = [Some(base.project.id), Some(base.other.id)];
+        let before = [said(projects[0]).await, said(projects[1]).await];
+        store
+            .create_import_relationship(elsewhere, engine, "engine")
+            .await
+            .unwrap();
+        store
+            .create_call_relationship(&id_of(&base.caller()), build, None, 0.5, "fuzzy-global")
+            .await
+            .unwrap();
+        assert_eq!([said(projects[0]).await, said(projects[1]).await], before);
+        let anywhere = said(None).await;
+        let one = "1 callers".to_string();
+        let new = [
+            elsewhere, elsewhere, elsewhere, caller, build, caller, build, &one,
+        ];
+        for (k, (said, new)) in anywhere.iter().zip(new).enumerate() {
+            assert!(said.contains(new), "{k}: {anywhere:?}");
+        }
+        // By its identifier, a function is told whatever its project: the callers are of the one asked for.
+        for (project, expected) in [(projects[0], 0), (projects[1], 1), (None, 1)] {
+            let callers = store.find_callers(id, project).await.unwrap();
+            assert_eq!(callers.len(), expected, "{project:?}");
+        }
+    }
+
+    /// What a file declares is told in the order of its lines, whatever the order it was written in, and a
+    /// name once; what nothing calls, from the function that calls the most.
+    pub async fn check_what_is_written_in_any_order_is_told_in_one(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let (twin, alone) = (base.name("twin"), base.name("alone"));
+        // From the last line to the first; two of one name, that call each other.
+        let functions = [(90, &alone), (60, &twin), (50, &twin)];
+        let functions = functions
+            .map(|(line, name)| code_graph::a_function(&base.usage, name, (line, line + 5)));
+        store.batch_upsert_functions(&functions).await.unwrap();
+        let mut calls: Vec<_> = functions
+            .iter()
+            .map(|f| a_call(f, &twin, 0.85, "same-file"))
+            .collect();
+        calls.push(a_call(
+            &functions[0],
+            &base.name("start"),
+            0.5,
+            "fuzzy-global",
+        ));
+        let here = Some(base.project.id);
+        store
+            .batch_create_call_relationships(&calls, here)
+            .await
+            .unwrap();
+        let summary = store.get_file_functions_summary(&base.usage).await.unwrap();
+        let lines: Vec<_> = summary.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [5, 14, 22, 50, 60, 90]);
+        let names = store.get_file_symbol_names(&base.usage).await.unwrap();
+        let expected = ["run", "report", "helper"].map(|n| base.name(n));
+        let expected = expected.into_iter().chain([twin.clone(), alone.clone()]);
+        assert_eq!(sorted(names.functions), sorted(expected));
+        let called = store.get_function_callees_by_name(&alone, 2, here).await;
+        let called = called.unwrap().into_iter().filter(|n| *n == twin);
+        assert_eq!(called.count(), 1, "one after the other, a name of one file");
+
+        let entries = |limit| async move {
+            let entries = store
+                .get_entry_points(base.project.id, limit)
+                .await
+                .unwrap();
+            let say = |e: serde_json::Value| (e["name"].clone(), e["out_degree"].clone());
+            entries.into_iter().map(say).collect::<Vec<_>>()
+        };
+        let expected = [(&alone, 2), (&base.name("report"), 1)]
+            .map(|(name, calls)| (serde_json::json!(name), serde_json::json!(calls)));
+        assert_eq!(entries(10).await, expected);
+        assert_eq!(entries(1).await, expected[..1]);
+        let connected = store
+            .get_most_connected_files_for_project(base.project.id, 2)
+            .await
+            .unwrap();
+        let connected: Vec<_> = connected.iter().map(|f| &f.path).collect();
+        assert_eq!(connected, [&base.engine, &base.model]);
+    }
+
+    /// What a change to a file reaches, the files nobody imports, and the import cycles.
+    pub async fn check_the_files_that_a_change_reaches(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let here = Some(base.project.id);
+        let both = sorted([base.usage.clone(), base.model.clone()]);
+        let dependents = store
+            .find_dependent_files(&base.engine, 3, here)
+            .await
+            .unwrap();
+        assert_eq!(sorted(dependents), both);
+        let elsewhere = store.find_dependent_files(&base.engine, 3, Some(base.other.id));
+        assert!(
+            elsewhere.await.unwrap().is_empty(),
+            "not a file of that project"
+        );
+        assert!(store
+            .find_dependent_files(&base.usage, 3, here)
+            .await
+            .unwrap()
+            .is_empty());
+        let reached = store
+            .find_impacted_files(&base.engine, 1, here)
+            .await
+            .unwrap();
+        assert_eq!(sorted(reached), both);
+
+        assert_eq!(
+            store.count_orphan_files(base.project.id).await.unwrap(),
+            1,
+            "README.md"
+        );
+        // One that nothing imports, but that holds functions.
+        assert_eq!(store.count_orphan_files(base.other.id).await.unwrap(), 0);
+        let connected = store
+            .get_most_connected_files_for_project(base.project.id, 10)
+            .await;
+        let connected = connected.unwrap();
+        let connected: Vec<_> = connected
+            .iter()
+            .map(|f| (&f.path, f.imports, f.dependents))
+            .collect();
+        assert_eq!(
+            connected,
+            [
+                (&base.engine, 0, 2),
+                (&base.model, 1, 0),
+                (&base.usage, 1, 0),
+                (&base.readme, 0, 0)
+            ]
+        );
+        let cycles = |id| store.get_circular_dependencies(id);
+        assert!(cycles(base.project.id).await.unwrap().is_empty());
+        store
+            .create_import_relationship(&base.engine, &base.usage, "crate::usage")
+            .await
+            .unwrap();
+        let cycle = vec![base.engine.clone(), base.usage.clone(), base.engine.clone()];
+        assert_eq!(cycles(base.project.id).await.unwrap(), [cycle]);
+        // Two steps back from the usage, by the engine.
+        let dependents = store
+            .find_dependent_files(&base.usage, 2, here)
+            .await
+            .unwrap();
+        let all = [base.engine.clone(), base.usage.clone(), base.model.clone()];
+        assert_eq!(sorted(dependents), sorted(all));
+    }
+
+    /// An `impl` block leads to its type, in its file or not, and to its trait, declared or not.
+    pub async fn check_the_types_and_their_traits(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let (engine, pilot) = (base.name("Engine"), base.name("Pilot"));
+        let tunable = base.name("Tunable");
+        let id = store.find_trait_by_name(&pilot).await.unwrap();
+        assert_eq!(id, Some(format!("{}:{pilot}", base.engine)));
+        let id = store.find_trait_by_name(&tunable).await.unwrap();
+        assert_eq!(id, Some(format!("external:trait:{}", base.outer_trait())));
+        assert_eq!(
+            store
+                .find_trait_by_name(&base.name("Nowhere"))
+                .await
+                .unwrap(),
+            None
+        );
+        let info = store.get_trait_info(&pilot).await.unwrap().unwrap();
+        assert_eq!((info.is_external, info.source), (false, None));
+        let info = store.get_trait_info(&tunable).await.unwrap().unwrap();
+        let source = base.outer_trait().split("::").next().map(str::to_string);
+        assert_eq!(
+            (info.is_external, info.source.clone()),
+            (true, source.clone())
+        );
+
+        assert_eq!(
+            store.find_trait_implementors(&pilot).await.unwrap(),
+            std::slice::from_ref(&engine)
+        );
+        for (name, line) in [(&pilot, 42), (&tunable, 52)] {
+            let found = store.get_trait_implementors_detailed(name).await.unwrap();
+            let found: Vec<_> = found
+                .iter()
+                .map(|i| (&i.type_name, &i.file_path, i.line))
+                .collect();
+            assert_eq!(found, [(&engine, &base.engine, line)]);
+        }
+        let traits = store.get_type_traits(&engine).await.unwrap();
+        assert_eq!(sorted(traits), sorted([pilot.clone(), tunable.clone()]));
+        let mut traits = store.get_type_trait_implementations(&engine).await.unwrap();
+        traits.sort_by_key(|t| t.is_external);
+        assert_eq!(traits.len(), 2);
+        assert_eq!(
+            (&traits[0].name, &traits[0].file_path),
+            (&pilot, &base.engine)
+        );
+        assert_eq!(
+            (&traits[1].name, traits[1].source.clone()),
+            (&tunable, source)
+        );
+        assert_eq!(traits[1].full_path, Some(base.outer_trait()));
+
+        let blocks = store.get_impl_blocks(&engine).await.unwrap();
+        let blocks = blocks.iter().map(|b| {
+            let name = b["trait_name"].as_str().map(str::to_string);
+            (b["start_line"].as_u64(), b["end_line"].as_u64(), name)
+        });
+        assert_eq!(
+            sorted(blocks),
+            [
+                (Some(20), Some(40), None),
+                (Some(42), Some(50), Some(pilot.clone())),
+                (Some(52), Some(60), Some(tunable))
+            ]
+        );
+        let mut blocks = store.get_type_impl_blocks_detailed(&engine).await.unwrap();
+        blocks.sort_by_key(|b| b.line_start);
+        let methods: Vec<_> = blocks.iter().map(|b| b.methods.clone()).collect();
+        assert_eq!(
+            methods,
+            [vec![base.name("build")], vec![base.name("tune")], vec![]]
+        );
+        let named: Vec<_> = blocks.iter().map(|b| b.trait_name.clone()).collect();
+        assert_eq!(named, [None, Some(pilot), Some(base.outer_trait())]);
+        // The block of another file of the project than the enum it is for.
+        let blocks = store
+            .get_type_impl_blocks_detailed(&base.name("Mode"))
+            .await
+            .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            (&blocks[0].file_path, blocks[0].line_start),
+            (&base.usage, 30)
+        );
+    }
+
+    /// What a class inherits from, what inherits from it, and who implements an interface.
+    pub async fn check_the_classes_and_what_they_inherit(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let line = |name: &str, depth: u32| serde_json::json!({"name": base.name(name), "path": base.model, "depth": depth});
+        let hierarchy = store
+            .get_class_hierarchy(&base.name("Car"), 3)
+            .await
+            .unwrap();
+        assert_eq!(hierarchy["type_name"], serde_json::json!(base.name("Car")));
+        assert_eq!(hierarchy["parents"], serde_json::json!([line("Base", 1)]));
+        assert_eq!(
+            hierarchy["children"],
+            serde_json::json!([line("SportsCar", 1)])
+        );
+        let far = store
+            .get_class_hierarchy(&base.name("SportsCar"), 3)
+            .await
+            .unwrap();
+        let parents = serde_json::json!([line("Car", 1), line("Base", 2)]);
+        assert_eq!(far["parents"], parents);
+        let near = store
+            .get_class_hierarchy(&base.name("SportsCar"), 1)
+            .await
+            .unwrap();
+        assert_eq!(near["parents"], serde_json::json!([line("Car", 1)]));
+
+        let classes = store.find_subclasses(&base.name("Base")).await.unwrap();
+        let classes: Vec<_> = classes
+            .iter()
+            .map(|c| (c["name"].clone(), c["depth"].clone(), c["direct"].clone()))
+            .collect();
+        let expected = [("Car", 1, true), ("SportsCar", 2, false)]
+            .map(|(n, depth, direct)| (base.name(n).into(), depth.into(), direct.into()));
+        assert_eq!(classes, expected);
+
+        let types = store.find_interface_implementors(&base.name("Pilot")).await;
+        let expected = serde_json::json!({"name": base.name("Car"), "path": base.model});
+        assert_eq!(types.unwrap(), [expected]);
+    }
+
+    /// Who calls a name, who imports it, who imports the file that declares it.
+    pub async fn check_the_references_to_a_symbol(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let here = Some(base.project.id);
+        let said = |refs: Vec<SymbolReferenceNode>| {
+            let say = |r: SymbolReferenceNode| (r.reference_type, r.file_path, r.line, r.context);
+            sorted(refs.into_iter().map(say))
+        };
+        let import = |file: &String| {
+            let context = format!("imports module {}", base.engine);
+            ("file_import".to_string(), file.clone(), 0, context)
+        };
+        let refs = store
+            .find_symbol_references(&base.name("Engine"), 10, here)
+            .await;
+        let imported = format!(
+            "imported via crate::engine::{{{}, {}}}",
+            base.name("Engine"),
+            base.name("Mode")
+        );
+        assert_eq!(
+            said(refs.unwrap()),
+            sorted([
+                ("import".to_string(), base.usage.clone(), 1, imported),
+                import(&base.usage),
+                import(&base.model)
+            ])
+        );
+        let refs = store
+            .find_symbol_references(&base.name("start"), 10, here)
+            .await;
+        let called = format!("called from {}", base.name("run"));
+        assert_eq!(
+            said(refs.unwrap()),
+            sorted([
+                ("call".to_string(), base.usage.clone(), 5, called),
+                import(&base.usage),
+                import(&base.model)
+            ])
+        );
+        // One of each kind at most.
+        let refs = store
+            .find_symbol_references(&base.name("start"), 1, here)
+            .await;
+        assert_eq!(refs.unwrap().len(), 2);
+        let there = Some(base.other.id);
+        let refs = store
+            .find_symbol_references(&base.name("start"), 10, there)
+            .await;
+        let called = format!("called from {}", base.name("caller"));
+        assert_eq!(
+            said(refs.unwrap()),
+            [("call".to_string(), base.elsewhere.clone(), 7, called)]
+        );
+    }
+
+    /// A file goes with its symbols and with what led to them; the files that are gone from the disk go
+    /// together, and are counted with their symbols.
+    pub async fn check_a_file_goes_with_its_symbols(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let here = Some(base.project.id);
+        let start = base.name("start");
+        store.delete_file(&base.usage).await.unwrap();
+        assert!(store.get_file(&base.usage).await.unwrap().is_none());
+        let left = store.get_function_caller_count(&start, here).await.unwrap();
+        assert_eq!(left, 0, "`run` went with its file");
+        assert!(store
+            .get_file_functions_summary(&base.usage)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .get_type_impl_blocks_detailed(&base.name("Mode"))
+            .await
+            .unwrap()
+            .is_empty());
+        let dependents = store
+            .find_dependent_files(&base.engine, 3, here)
+            .await
+            .unwrap();
+        assert_eq!(dependents, std::slice::from_ref(&base.model));
+        store.delete_file(&base.usage).await.expect("twice is once");
+
+        // The model has three classes, and README.md nothing.
+        let left = [base.engine.clone()];
+        let gone = store
+            .delete_stale_files(base.project.id, &left)
+            .await
+            .unwrap();
+        let expected = sorted([base.model.clone(), base.readme.clone()]);
+        assert_eq!((gone.0, gone.1, sorted(gone.2)), (2, 3, expected));
+        assert_eq!(
+            store.get_project_file_paths(base.project.id).await.unwrap(),
+            left
+        );
+        assert!(store
+            .find_subclasses(&base.name("Base"))
+            .await
+            .unwrap()
+            .is_empty());
+        let again = store
+            .delete_stale_files(base.project.id, &left)
+            .await
+            .unwrap();
+        assert_eq!(again, (0, 0, vec![]));
+        // Neither what is left nor the other project lost anything.
+        let functions = store
+            .get_file_functions_summary(&base.engine)
+            .await
+            .unwrap();
+        assert_eq!(functions.len(), 4);
+        let there = Some(base.other.id);
+        assert_eq!(
+            store
+                .get_function_caller_count(&start, there)
+                .await
+                .unwrap(),
+            1
+        );
+        // Written again, the file is linked again.
+        base.parsed().sync(store).await.unwrap();
+        assert_eq!(
+            store.get_function_caller_count(&start, here).await.unwrap(),
+            1
+        );
+        // Three functions, a block, and two imports that are not counted.
+        let left = [&base.engine, &base.model, &base.readme].map(String::clone);
+        let gone = store.delete_stale_files(base.project.id, &left).await;
+        assert_eq!(gone.unwrap(), (1, 4, vec![base.usage.clone()]));
+    }
+
+    /// What a commit touched, and the history of a file. A file that the base does not hold is left out;
+    /// a commit read again without its figures keeps those it had; what is deleted is not told any more.
+    pub async fn check_the_commits_say_what_they_touched(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let (engine, usage) = (&base.engine, &base.usage);
+        base.commit(store, 1, &[&[], &[usage], &[usage, engine]])
+            .await
+            .unwrap();
+        let first = base.a_commit(1).hash;
+        let written = [
+            touched(usage, Some(12), Some(3)),
+            touched("/code-graph/not/indexed.rs", Some(5), Some(5)),
+            touched(engine, Some(1), None),
+        ];
+        store.create_commit_touches(&first, &written).await.unwrap();
+        let said = |files: Vec<CommitFileInfo>| {
+            let say = |f: CommitFileInfo| (f.path, f.additions, f.deletions);
+            files.into_iter().map(say).collect::<Vec<_>>()
+        };
+        let line = |path: &String, additions, deletions| (path.clone(), additions, deletions);
+        assert_eq!(
+            said(store.get_commit_files(&first).await.unwrap()),
+            [line(engine, Some(1), None), line(usage, Some(12), Some(3))]
+        );
+        let again = [
+            touched(usage, None, None),
+            touched(engine, Some(2), Some(7)),
+        ];
+        store.create_commit_touches(&first, &again).await.unwrap();
+        assert_eq!(
+            said(store.get_commit_files(&first).await.unwrap()),
+            [
+                line(engine, Some(2), Some(7)),
+                line(usage, Some(12), Some(3))
+            ]
+        );
+
+        let history = store.get_file_history(usage, None).await.unwrap();
+        let commits = history.iter().map(|h| CommitNode {
+            hash: h.hash.clone(),
+            message: h.message.clone(),
+            author: h.author.clone(),
+            timestamp: h.timestamp,
+        });
+        let commits: Vec<_> = commits.map(|c| commit_fields(&c)).collect();
+        let latest_first = [3, 2, 1].map(|n| commit_fields(&base.a_commit(n)));
+        assert_eq!(commits, latest_first);
+        let figures = (history[2].additions, history[2].deletions);
+        assert_eq!(figures, (Some(12), Some(3)));
+        assert_eq!((history[0].additions, history[0].deletions), (None, None));
+        let latest = store.get_file_history(usage, Some(2)).await.unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].hash, base.a_commit(3).hash);
+
+        // What is not there says nothing.
+        assert!(store
+            .get_file_history("/code-graph/not/indexed.rs", None)
+            .await
+            .unwrap()
+            .is_empty());
+        let unknown = "no such commit";
+        store.create_commit_touches(unknown, &again).await.unwrap();
+        assert!(store.get_commit_files(unknown).await.unwrap().is_empty());
+        store.delete_commit(&base.a_commit(2).hash).await.unwrap();
+        let history = store.get_file_history(usage, None).await.unwrap();
+        let left: Vec<&String> = history.iter().map(|h| &h.hash).collect();
+        assert_eq!(left, [&base.a_commit(3).hash, &first]);
+        store.delete_file(engine).await.unwrap();
+        assert_eq!(
+            said(store.get_commit_files(&first).await.unwrap()),
+            [line(usage, Some(12), Some(3))]
+        );
+    }
+
+    /// `(file, file, count)` of each pair, in the order of the answer.
+    async fn the_pairs(
+        store: &dyn GraphStore,
+        project: Uuid,
+        min_count: i64,
+    ) -> Vec<(String, String, i64)> {
+        let pairs = store.get_co_change_graph(project, min_count, 100).await;
+        let pairs = pairs.unwrap();
+        assert!(pairs.iter().all(|p| p.last_at.is_some()));
+        assert_eq!(
+            store
+                .count_co_change_pairs(project, min_count)
+                .await
+                .unwrap() as usize,
+            pairs.len()
+        );
+        let say = |p: CoChangePair| (p.file_a, p.file_b, p.count);
+        pairs.into_iter().map(say).collect()
+    }
+
+    /// The files that commits touch together: the pairs seen often enough are kept, each computation
+    /// adds the commits since the last one, and only the strongest pairs stay.
+    pub async fn check_the_files_that_change_together(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let (readme, engine) = (&base.readme, &base.engine);
+        let (model, usage) = (&base.model, &base.usage);
+        let project = base.project.id;
+        let pair = |a: &String, b: &String, count| (a.clone(), b.clone(), count);
+        // In both orders, and with a file of the other project.
+        let commits: [&[&String]; 7] = [
+            &[usage, engine],
+            &[engine, usage],
+            &[usage, &base.elsewhere, engine],
+            &[engine, model],
+            &[model, engine],
+            &[usage, readme],
+            &[usage],
+        ];
+        base.commit(store, 1, &commits).await.unwrap();
+        assert_eq!(the_pairs(store, project, 0).await, []);
+
+        let counted = store.compute_co_changed(project, None, 2, 500).await;
+        assert_eq!(counted.unwrap(), 2);
+        let expected = [pair(engine, usage, 3), pair(engine, model, 2)];
+        assert_eq!(the_pairs(store, project, 1).await, expected);
+        assert_eq!(the_pairs(store, project, 3).await, expected[..1]);
+        let first = store.get_co_change_graph(project, 1, 1).await.unwrap();
+        assert_eq!((first.len(), first[0].count), (1, 3));
+        let dated = store.get_project(project).await.unwrap().unwrap();
+        assert!(dated.last_co_change_computed_at.is_some());
+        // From one file, whatever its side in the pair.
+        let with = |path: &str, min_count| {
+            let path = path.to_string();
+            async move {
+                let with = store.get_file_co_changers(&path, min_count, 10).await;
+                let say = |c: CoChanger| (c.path, c.count);
+                with.unwrap().into_iter().map(say).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            with(engine, 1).await,
+            [(usage.clone(), 3), (model.clone(), 2)]
+        );
+        assert_eq!(with(engine, 3).await, [(usage.clone(), 3)]);
+        assert_eq!(with(usage, 1).await, [(engine.clone(), 3)]);
+        assert_eq!(with(readme, 1).await, []);
+        assert_eq!(with("/code-graph/not/indexed.rs", 1).await, []);
+        // A file is of the project that it names, whichever else contains it.
+        let guest = base.elsewhere.as_str();
+        store.link_file_to_project(guest, project).await.unwrap();
+        // The other project has none of them, before its own computation as after.
+        assert_eq!(the_pairs(store, base.other.id, 0).await, []);
+        let counted = store.compute_co_changed(base.other.id, None, 1, 500).await;
+        assert_eq!(counted.unwrap(), 0);
+        assert_eq!(the_pairs(store, base.other.id, 0).await, []);
+
+        // Since the fifth commit: the sixth, that was not counted alone, and one more.
+        let commits: [&[&String]; 1] = [&[engine, &base.elsewhere, usage]];
+        base.commit(store, 8, &commits).await.unwrap();
+        let since = Some(base.a_commit(5).timestamp);
+        let counted = store.compute_co_changed(project, since, 1, 500).await;
+        assert_eq!(counted.unwrap(), 2);
+        assert_eq!(
+            the_pairs(store, project, 1).await,
+            [
+                pair(engine, usage, 4),
+                pair(engine, model, 2),
+                pair(readme, usage, 1)
+            ]
+        );
+        // Nothing new, and room for two pairs.
+        let since = Some(base.a_commit(8).timestamp);
+        let counted = store.compute_co_changed(project, since, 1, 2).await;
+        assert_eq!(counted.unwrap(), 0);
+        let expected = [pair(engine, usage, 4), pair(engine, model, 2)];
+        assert_eq!(the_pairs(store, project, 0).await, expected);
+        // A file goes with its pairs.
+        store.delete_file(model).await.unwrap();
+        assert_eq!(the_pairs(store, project, 0).await, expected[..1]);
+    }
+
+    /// The pairs that others lead to: through one file, or two when it is asked for; never one that is
+    /// a pair already. Of two paths of the same score, the first files. What no co-change leads to any
+    /// more goes.
+    pub async fn check_the_files_that_co_changes_lead_to(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let (readme, engine) = (&base.readme, &base.engine);
+        let (model, usage) = (&base.model, &base.usage);
+        let project = base.project.id;
+        // readme — usage — engine — model, the last one two times out of three.
+        let commits: [&[&String]; 8] = [
+            &[readme, usage],
+            &[readme, usage],
+            &[readme, usage],
+            &[usage, engine],
+            &[usage, engine],
+            &[usage, engine],
+            &[engine, model],
+            &[engine, model],
+        ];
+        base.commit(store, 1, &commits).await.unwrap();
+        let from = |path: &str, min_score| {
+            let path = path.to_string();
+            async move {
+                let from = store.get_file_transitive_co_changers(&path, min_score, 10);
+                let say = |c: TransitiveCoChanger| {
+                    let score = (c.score * 1000.0).round() as i64;
+                    (c.path, score, c.depth, c.via)
+                };
+                from.await.unwrap().into_iter().map(say).collect::<Vec<_>>()
+            }
+        };
+        let compute = |depth, min_score| async move {
+            let pairs = store.compute_co_changed_transitive(project, depth, min_score);
+            pairs.await.unwrap()
+        };
+        let line = |path: &String, score, depth, via: &[&String]| {
+            let via: Vec<String> = via.iter().map(|v| v.to_string()).collect();
+            (path.clone(), score, depth, via)
+        };
+        assert_eq!(compute(2, 0.1).await, 0, "no co-change was computed");
+        store
+            .compute_co_changed(project, None, 1, 500)
+            .await
+            .unwrap();
+        assert_eq!(compute(2, 0.1).await, 2);
+        let close = [line(engine, 1000, 2, &[usage])];
+        assert_eq!(from(readme, 0.1).await, close);
+        assert_eq!(from(model, 0.1).await, [line(usage, 667, 2, &[engine])]);
+        assert_eq!(from(usage, 0.1).await, [line(model, 667, 2, &[engine])]);
+        // One step further; `via` goes from the first path to the second, whoever asks.
+        assert_eq!(compute(3, 0.1).await, 3);
+        let far = line(model, 667, 3, &[usage, engine]);
+        assert_eq!(from(readme, 0.1).await, [close[0].clone(), far]);
+        assert_eq!(from(readme, 0.9).await, close);
+        assert_eq!(
+            from(model, 0.1).await,
+            [
+                line(readme, 667, 3, &[usage, engine]),
+                line(usage, 667, 2, &[engine])
+            ]
+        );
+        // A score that they do not reach, then no co-change at all: nothing is left of them.
+        assert_eq!(compute(3, 0.9).await, 1);
+        assert_eq!(from(model, 0.0).await, []);
+        store.compute_co_changed(project, None, 1, 0).await.unwrap();
+        assert_eq!(compute(2, 0.0).await, 0);
+        assert_eq!(from(readme, 0.0).await, []);
+
+        // From the readme to the usage by the engine or by the model.
+        let commits: [&[&String]; 4] = [
+            &[readme, model],
+            &[model, usage],
+            &[readme, engine],
+            &[engine, usage],
+        ];
+        base.commit(store, 11, &commits).await.unwrap();
+        let since = Some(base.a_commit(10).timestamp);
+        let counted = store.compute_co_changed(project, since, 1, 500).await;
+        assert_eq!(counted.unwrap(), 4);
+        // Three steps lead to no other pair: from the readme they come back to the engine or the model.
+        for depth in [2, 3] {
+            assert_eq!(compute(depth, 0.1).await, 2);
+            assert_eq!(from(readme, 0.1).await, [line(usage, 1000, 2, &[engine])]);
+            assert_eq!(from(engine, 0.1).await, [line(model, 1000, 2, &[readme])]);
+        }
+        // Two steps, however weak, before three: readme — engine — usage, where the engine and the readme
+        // go together one time for three of readme — model — engine — usage.
+        store.compute_co_changed(project, None, 1, 0).await.unwrap();
+        let (three, one) = (
+            [[readme, model], [model, engine], [engine, usage]],
+            [readme, engine],
+        );
+        let commits: Vec<[&String; 2]> = [three, three, three]
+            .concat()
+            .into_iter()
+            .chain([one])
+            .collect();
+        let commits: Vec<&[&String]> = commits.iter().map(|c| c.as_slice()).collect();
+        base.commit(store, 21, &commits).await.unwrap();
+        let since = Some(base.a_commit(20).timestamp);
+        let counted = store.compute_co_changed(project, since, 1, 500).await;
+        assert_eq!(counted.unwrap(), 4);
+        assert_eq!(compute(3, 0.1).await, 2);
+        assert_eq!(from(readme, 0.1).await, [line(usage, 333, 2, &[engine])]);
+        assert_eq!(from(usage, 0.5).await, [line(model, 1000, 2, &[engine])]);
+    }
+
+    /// The files that a task modifies, and those that import them.
+    pub async fn check_the_files_that_a_task_modifies(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let plan = a_plan(base.project.id, "files of a task", 1, at(0));
+        store.create_plan(&plan).await.unwrap();
+        let task = a_task(Some("a task that modifies files"));
+        store.create_task(plan.id, &task).await.unwrap();
+        let modified = || async {
+            let details = store.get_task_with_full_details(task.id).await.unwrap();
+            sorted(details.expect("the task exists").modifies_files)
+        };
+        let impact = || async { store.analyze_task_impact(task.id).await.unwrap() };
+        assert!(modified().await.is_empty() && impact().await.is_empty());
+        // A file that imports one that imports the engine.
+        store
+            .create_import_relationship(&base.elsewhere, &base.usage, "usage")
+            .await
+            .unwrap();
+        let files = [
+            base.readme.clone(),
+            base.engine.clone(),
+            "/code-graph/not/indexed.rs".to_string(),
+        ];
+        for _ in 0..2 {
+            store.link_task_to_files(task.id, &files).await.unwrap();
+        }
+        assert_eq!(modified().await, sorted(files[..2].to_vec()));
+        let by_the_engine = [&base.engine, &base.model, &base.usage, &base.elsewhere];
+        let reached = by_the_engine.into_iter().chain([&base.readme]).cloned();
+        assert_eq!(impact().await, sorted(reached));
+        // An unknown task links nothing.
+        store
+            .link_task_to_files(Uuid::new_v4(), &files)
+            .await
+            .unwrap();
+        store.delete_file(&base.engine).await.unwrap();
+        let left = std::slice::from_ref(&base.readme);
+        assert_eq!(modified().await, left);
+        assert_eq!(impact().await, left);
+        store.delete_plan(plan.id).await.unwrap();
+        assert!(store.get_file(&base.readme).await.unwrap().is_some());
+    }
+
+    // ------------------------------------------------------------------
     // 1. Uniqueness: File.path is global, Alert.dedup_key collapses.
     // ------------------------------------------------------------------
 
@@ -270,8 +1359,9 @@ pub mod conformance {
         );
 
         store.delete_file(&path).await.unwrap();
-        store.delete_project(a.id, &a.name).await.unwrap();
-        store.delete_project(b.id, &b.name).await.unwrap();
+        // No store deletes an alert, and obrain keeps a project as long as something is left beside it.
+        store.delete_project(a.id, &a.name).await.ok();
+        store.delete_project(b.id, &b.name).await.ok();
     }
 
     // ------------------------------------------------------------------
@@ -349,9 +1439,10 @@ pub mod conformance {
         assert_eq!(mine[0].id, proto.id, "the row left is the one upserted");
 
         assert!(store.delete_protocol(proto.id).await.unwrap());
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_plan(plan.id).await.unwrap();
         store.delete_file(&f1).await.unwrap();
         store.delete_file(&f2).await.unwrap();
+        store.delete_project(p.id, &p.name).await.unwrap();
     }
 
     /// The scope rule of the transverse library, on protocols — the one skills follow:
@@ -1428,6 +2519,11 @@ pub mod conformance {
             .unwrap());
 
         for p in &projects {
+            for path in store.get_project_file_paths(p.id).await.unwrap() {
+                store.delete_file(&path).await.unwrap();
+            }
+        }
+        for p in &projects {
             store.delete_project(p.id, &p.name).await.unwrap();
         }
     }
@@ -1467,6 +2563,8 @@ pub mod conformance {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].0, a_path, "ordered by path before the limit");
 
+        store.delete_file(&z_path).await.unwrap();
+        store.delete_file(&a_path).await.unwrap();
         store.delete_project(a.id, &a.name).await.unwrap();
         store.delete_project(b.id, &b.name).await.unwrap();
     }
@@ -2267,6 +3365,7 @@ pub mod conformance {
         let progress = store.get_task_step_progress(task.id).await.unwrap();
 
         assert!(store.delete_note(note.id).await.unwrap());
+        store.delete_plan(plan.id).await.unwrap();
         store.delete_project(p.id, &p.name).await.unwrap();
 
         assert_eq!(
@@ -11513,6 +12612,12 @@ conformance_suite!(
         check_atomic_increments,
         check_null_vs_empty_and_timestamp_roundtrip,
         check_effort_of_a_session_and_its_turns,
+        check_project_scoped_suffix_lookup_filters_before_limit,
+        check_membership_is_the_contains_edge_and_the_suffix_order_is_by_path,
+        check_uniqueness,
+        check_merge_idempotence,
+        check_absent_entity_matrix,
+        check_numeric_typing_preserved,
     ]
 );
 
@@ -11749,6 +12854,37 @@ note_link_checks!(mock_note_links, MockFactory);
 note_link_checks!(neo4j_note_links, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 note_link_checks!(obrain_note_links, ObrainFactory);
+
+/// The code graph (`CodeStore`): the symbols, what links them, what is read of it. Not on the mock: it
+/// holds a call by the name of the callee and no `impl` link, for the tests of the callers of the store.
+macro_rules! code_graph_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_file_says_what_it_holds,
+                check_a_call_stays_in_its_file_then_in_its_project,
+                check_a_name_is_looked_for_in_its_project,
+                check_a_link_between_two_projects_is_of_neither,
+                check_what_is_written_in_any_order_is_told_in_one,
+                check_the_files_that_a_change_reaches,
+                check_the_types_and_their_traits,
+                check_the_classes_and_what_they_inherit,
+                check_the_references_to_a_symbol,
+                check_a_file_goes_with_its_symbols,
+                check_the_commits_say_what_they_touched,
+                check_the_files_that_change_together,
+                check_the_files_that_co_changes_lead_to,
+                check_the_files_that_a_task_modifies,
+            ]
+        );
+    };
+}
+
+code_graph_checks!(neo4j_code_graph, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+code_graph_checks!(obrain_code_graph, ObrainFactory);
 
 /// The auth domain: users, refresh tokens and MCP tokens (`AuthStore`), on the
 /// same fixtures for every backend that has ported it (obrain: `src/obrain/auth.rs`).

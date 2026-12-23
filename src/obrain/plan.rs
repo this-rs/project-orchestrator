@@ -817,7 +817,7 @@ impl PlanStore for ObrainGraphStore {
     }
 
     async fn analyze_task_impact(&self, task_id: Uuid) -> Result<Vec<String>> {
-        task::refus("PlanStore::analyze_task_impact")
+        self.impact_de_la_tache(task_id).await
     }
 
     async fn find_blocked_tasks(&self, plan_id: Uuid) -> Result<Vec<(TaskNode, Vec<TaskNode>)>> {

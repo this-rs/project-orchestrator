@@ -196,7 +196,8 @@ pub struct MockGraphStore {
     /// Log of the grouped reads the cockpit aggregator performs, in order
     /// (query-count assertions: one entry per store call).
     pub read_log: std::sync::Mutex<Vec<&'static str>>,
-    /// Names of the reads that must fail (see `log_read`, and `list_all_triggers`).
+    /// Names of the reads that must fail (see `log_read`, `list_all_triggers` and
+    /// `count_project_files`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
     /// The private provenance of attributed events, by `(session, event)`: written in the
@@ -7976,6 +7977,10 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn count_project_files(&self, project_id: Uuid) -> Result<i64> {
+        let read = "count_project_files";
+        if self.fail_reads.lock().is_ok_and(|f| f.contains(read)) {
+            anyhow::bail!("injected failure of {read}");
+        }
         let pf = self.project_files.read().await;
         Ok(pf.get(&project_id).map(|p| p.len() as i64).unwrap_or(0))
     }

@@ -15,8 +15,8 @@
 //! - embedding writes, raw reads, backfill selection and exact vector search.
 //!
 //! REFUSED by name: `get_decisions_for_entity` and the `AFFECTS` edges, whose
-//! targets are code entities (`File`, `Function`, `Struct`, … — the code domain is
-//! not ported).
+//! targets are code entities (`File`, `Function`, `Struct`, …): what links a decision
+//! to the code graph is not ported yet.
 //!
 //! # Layout
 //!
@@ -1067,8 +1067,8 @@ impl DecisionStore for ObrainGraphStore {
     ) -> Result<Vec<DecisionNode>> {
         refus(
             "DecisionStore::get_decisions_for_entity",
-            "suit les arêtes AFFECTS vers des entités de code : domaine non porté ; les fichiers \
-             des tâches seuls donneraient une réponse partielle",
+            "suit les arêtes AFFECTS vers des entités de code : ces liens ne sont pas encore \
+             portés ; les fichiers des tâches seuls donneraient une réponse partielle",
         )
     }
 

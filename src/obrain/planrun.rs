@@ -23,8 +23,8 @@
 //!
 //! REFUSED by name (`NonPorte`, see [`REFUSEES`]), never answered empty:
 //! `get_all_pagerank_values`, `get_community_risk_vectors`,
-//! `get_all_risk_score_values`. They read the code graph (`File`, `Function`), not
-//! ported.
+//! `get_all_risk_score_values`. They read what the analysis writes on the code graph
+//! (`File`, `Function`), and it is not ported.
 //!
 //! # Layout
 //!
@@ -148,7 +148,8 @@ fn refus<T>(methode: &'static str, cause: &str) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(cause.to_string()))
 }
 
-const CAUSE_CODE: &str = "lit le graphe de code (File, Function), domaine non porté";
+const CAUSE_CODE: &str = "lit ce que l'analyse du graphe de code écrit sur ses nœuds (File, \
+     Function) : cette analyse n'est pas portée";
 
 // ============================================================================
 // Plan runs

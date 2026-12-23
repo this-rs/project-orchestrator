@@ -892,13 +892,11 @@ mod tests {
     use crate::neo4j::traits::*;
     use std::sync::Arc;
 
-    /// On obrain the file domain is refused by name (`src/obrain/code.rs`). A sync
-    /// must then FAIL, visibly: an error answer, no `last_synced`, nothing indexed in
-    /// Meilisearch — not a 200 that counts N "errors" and indexes files the graph will
-    /// never hold.
+    /// On obrain, a sync writes the graph, indexes what it wrote and dates the project, whose files the
+    /// list then counts.
     #[cfg(feature = "obrain-backend")]
     #[tokio::test]
-    async fn a_sync_on_obrain_stops_on_the_named_refusal_before_meilisearch() {
+    async fn a_sync_on_obrain_writes_the_graph_and_the_index() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
         let graph = Arc::new(crate::obrain::ObrainGraphStore::open_temporary().unwrap());
@@ -911,68 +909,40 @@ mod tests {
         graph.create_project(&project).await.unwrap();
         let state = crate::api::handlers::tests::mock_server_state_from(app).await;
 
-        let answer = sync_project(
-            State(state),
-            Path(project.slug.clone()),
-            Query(SyncProjectQuery::default()),
-        )
-        .await;
-        let Err(AppError::Internal(err)) = answer else {
-            panic!(
-                "a sync on obrain must fail, got {:?}",
-                answer.map(|j| j.0.files_synced)
-            );
+        let path = Path(project.slug.clone());
+        let query = Query(SyncProjectQuery::default());
+        let Ok(synced) = sync_project(State(state.clone()), path, query).await else {
+            panic!("a sync on obrain is served");
         };
-        assert_eq!(
-            err.chain()
-                .find_map(|c| c.downcast_ref::<crate::obrain::NonPorte>())
-                .copied(),
-            Some(crate::obrain::NonPorte("CodeStore::batch_upsert_files")),
-            "the refusal is named: {err:#}"
-        );
-        assert!(
-            meili.code_documents.read().await.is_empty(),
-            "nothing indexed in Meilisearch"
-        );
-        assert_eq!(
-            graph
-                .get_project(project.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .last_synced,
-            None,
-            "last_synced not set"
-        );
+        assert_eq!((synced.0.files_synced, synced.0.errors), (1, 0));
+        assert_eq!(meili.code_documents.read().await.len(), 1);
+        let query = Query(ProjectsListQuery::default());
+        let Ok(listed) = list_projects(State(state), query).await else {
+            panic!("the projects are listed on obrain");
+        };
+        let listed = &listed.0.items[0];
+        assert_eq!(listed.file_count, 1);
+        assert!(listed.last_synced.is_some());
     }
 
-    /// A count that cannot be read must not be displayed as 0. On obrain the file
-    /// domain refuses by name (`src/obrain/code.rs`), so `count_project_files`
-    /// answers a named refusal — and the list route must ANSWER IT, not render a
-    /// project with "0 files" that hides a hole in the portage.
-    ///
-    /// Red without the fix: the route returned 200 with `file_count == 0`.
-    #[cfg(feature = "obrain-backend")]
+    /// A count that cannot be read is an error: shown as 0 files, it would hide a hole.
     #[tokio::test]
-    async fn a_project_count_that_obrain_refuses_is_an_error_not_a_zero() {
-        let graph = Arc::new(crate::obrain::ObrainGraphStore::open_temporary().unwrap());
+    async fn a_project_count_that_fails_is_an_error_not_a_zero() {
+        let store = Arc::new(crate::neo4j::mock::MockGraphStore::new());
         let mut app = crate::test_helpers::mock_app_state();
-        app.neo4j = graph.clone();
-        let project = crate::test_helpers::test_project_named("obrain counts");
-        graph.create_project(&project).await.unwrap();
+        app.neo4j = store.clone();
+        let project = crate::test_helpers::test_project_named("counts");
+        store.create_project(&project).await.unwrap();
         let state = crate::api::handlers::tests::mock_server_state_from(app).await;
 
-        let answer = list_projects(State(state), Query(ProjectsListQuery::default())).await;
-        let Err(AppError::Internal(err)) = answer else {
-            panic!("un comptage refusé doit être une erreur, jamais 0");
+        let list = || list_projects(State(state.clone()), Query(ProjectsListQuery::default()));
+        assert!(list().await.is_ok());
+        let count = "count_project_files";
+        store.fail_reads.lock().unwrap().insert(count);
+        let Err(AppError::Internal(err)) = list().await else {
+            panic!("a count that fails must be an error");
         };
-        assert_eq!(
-            err.chain()
-                .find_map(|c| c.downcast_ref::<crate::obrain::NonPorte>())
-                .copied(),
-            Some(crate::obrain::NonPorte("CodeStore::count_project_files")),
-            "le refus est nommé : {err:#}"
-        );
+        assert!(format!("{err:#}").contains(count), "{err:#}");
     }
 
     #[test]

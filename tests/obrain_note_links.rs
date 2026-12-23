@@ -752,8 +752,8 @@ async fn context_of(s: &Arc<ObrainGraphStore>, e: &LinkedEntities) -> anyhow::Re
 }
 
 /// The context of a task is read whole: its steps, what its plan requires, its decisions, the notes
-/// of the task and of the plan, each of them once. A task linked to a file, which only a base
-/// written elsewhere has, refuses: the files are of the code, that is not ported.
+/// of the task and of the plan, each of them once. That of a task linked to a file refuses: what links
+/// a note to the code is not ported.
 #[tokio::test]
 async fn the_context_of_a_task_is_read_on_this_backend() {
     let dir = tempfile::tempdir().unwrap();
@@ -784,18 +784,18 @@ async fn the_context_of_a_task_is_read_on_this_backend() {
     expected.sort();
     assert_eq!(notes, expected);
 
-    s.close().await.unwrap();
-    drop(s);
-    let task = w.e.id(&EntityType::Task);
-    on_the_engine(&base, move |db| {
-        let file = db.create_node(&["File"]);
-        db.set_node_property(file, "path", Value::from("/src/lib.rs"));
-        db.create_edge(node_of(db, "Task", "id", &task), file, "MODIFIES");
-    })
-    .await;
-    let s = Arc::new(open(&base).await);
+    let file = FileNode {
+        path: "/src/lib.rs".into(),
+        language: "rust".into(),
+        hash: "h".into(),
+        last_parsed: Utc::now(),
+        project_id: Some(w.e.project.id),
+    };
+    s.upsert_file(&file).await.unwrap();
+    let files = [file.path];
+    s.link_task_to_files(w.e.task.id, &files).await.unwrap();
     let refusal = not_ported(context_of(&s, &w.e).await);
-    assert_eq!(refusal, NonPorte("PlanStore::get_task_with_full_details"));
+    assert_eq!(refusal, NonPorte("NoteStore::get_notes_for_entity"));
 }
 
 /// What could not be read of the sessions started for a task is named; files discussed, which only

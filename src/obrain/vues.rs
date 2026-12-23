@@ -132,7 +132,7 @@ impl ObrainGraphStore {
                         M,
                         format!(
                             "la décision {} porte une arête AFFECTS : ses relations visent \
-                             des entités de code, domaine non porté",
+                             des entités de code, et cette vue ne les décrit pas encore",
                             d.id
                         ),
                     );

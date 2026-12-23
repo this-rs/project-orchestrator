@@ -151,8 +151,8 @@ pub const REFUSEES: &[&str] = &[
 const CAUSE_SKILL: &str = "relation MASTERS vers une compétence : domaine Skill non porté";
 const CAUSE_PROTOCOLE: &str = "relation FOLLOWS vers un protocole : domaine Protocol non porté";
 const CAUSE_DECISION: &str = "relation USES vers une décision : domaine Decision non porté";
-const CAUSE_CODE: &str =
-    "relation KNOWS vers un fichier ou une fonction : domaine du code non porté";
+const CAUSE_CODE: &str = "relation KNOWS vers un fichier ou une fonction : ce lien vers le graphe \
+     de code n'est pas encore porté";
 const CAUSE_SYNAPSE: &str = "lit les SYNAPSE entre notes, non portées sur obrain";
 
 /// A refusal, by name, with its cause.
@@ -1260,14 +1260,14 @@ impl PersonaStore for ObrainGraphStore {
         refus(
             "PersonaStore::maintain_personas",
             "décroît et élague les KNOWS vers fichiers et fonctions, recalcule la cohésion sur \
-             le graphe de code : domaine du code non porté",
+             le graphe de code : ces liens ne sont pas encore portés",
         )
     }
 
     async fn detect_personas(&self, project_id: Uuid) -> Result<Vec<PersonaProposal>> {
         refus(
             "PersonaStore::detect_personas",
-            "lit les communautés Louvain des fichiers : domaine du code non porté",
+            "lit les communautés Louvain des fichiers : l'analyse du graphe de code n'est pas portée",
         )
     }
 
@@ -1278,7 +1278,7 @@ impl PersonaStore for ObrainGraphStore {
     ) -> Result<Vec<(Uuid, String)>> {
         refus(
             "PersonaStore::find_adjacent_personas",
-            "lit les KNOWS et le graphe IMPORTS des fichiers : domaine du code non porté",
+            "lit les KNOWS vers les fichiers : ces liens ne sont pas encore portés",
         )
     }
 
@@ -1297,7 +1297,8 @@ impl PersonaStore for ObrainGraphStore {
     ) -> Result<Vec<(Uuid, f64)>> {
         refus(
             "PersonaStore::find_relevant_personas_for_decision",
-            "lit les AFFECTS d'une décision et les KNOWS : domaines Decision et code non portés",
+            "lit les AFFECTS d'une décision et les KNOWS vers les fichiers : ces liens ne sont pas \
+             encore portés",
         )
     }
 
@@ -1338,15 +1339,15 @@ impl PersonaStore for ObrainGraphStore {
     ) -> Result<PersonaAffinityScore> {
         refus(
             "PersonaStore::compute_persona_affinity",
-            "Jaccard des KNOWS fichiers et densité de SYNAPSE entre notes : domaine du code et \
-             synapses non portés",
+            "Jaccard des KNOWS vers les fichiers et densité de SYNAPSE entre notes : ces liens ne \
+             sont pas encore portés",
         )
     }
 
     async fn merge_personas(&self, keep_id: Uuid, merge_id: Uuid) -> Result<()> {
         refus(
             "PersonaStore::merge_personas",
-            "transfère les KNOWS vers fichiers et fonctions : domaine du code non porté",
+            "transfère les KNOWS vers fichiers et fonctions : ces liens ne sont pas encore portés",
         )
     }
 
