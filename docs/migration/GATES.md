@@ -270,6 +270,23 @@ dans la consolidation** depuis la fusion de #1251, relu le 24/11/2026) : ouvertu
 5 ms → 21 ms. Barre non tenue. Une PR qui touche un chemin chaud doit livrer ses mesures à
 1 M et 5 M avant et après.
 
+**La base entière (23/12/2026).** `examples/obrain_echelle.rs` écrit, par les méthodes du contrat, une base aux
+comptes relevés en production le 11/11 (`docs/cartographie/20-reference-migration.md`), puis mesure dans un
+processus neuf son ouverture, sa mémoire et seize lectures.
+
+À un dixième de ces comptes (un serveur optimisé, 2 cœurs), avant et après que les événements des conversations
+restent dans la base :
+
+| | Avant | Après |
+|---|---|---|
+| ouvrir | 6,7 s | 0,5 s |
+| mémoire une fois ouverte | 667 Mo | 67 Mo |
+| les 200 derniers événements d'une conversation | 0,5 ms | 1,5 ms |
+| écrire un événement | 0,2 ms | 0,4 ms |
+
+Les autres lectures ne bougent pas : toutes répondent en moins de 5 ms. La plus lente est la recherche d'un mot
+dans le code d'un projet (4 ms).
+
 ### G9 — double-run
 
 Non conçue au 23/11/2026. **Conçue le 24/11/2026** (décision `859da3d6`) ; rien n'est encore implémenté.
