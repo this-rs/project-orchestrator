@@ -1,10 +1,9 @@
 //! `AnalyticsStore` on obrain: the profiles, the rules, the routing and the settings, here; the neural
 //! layer of the notes in `synapse.rs` (synapses, energy, scars, the deep-maintenance clock); the memory
 //! and its maintenance in `memoire.rs`; the agents in `agent.rs`, the views in `vues.rs`; what the
-//! personas learn in `persona/`; the analysis of the code in `code/`, and how a project goes in
-//! `bilans.rs`. `run_data_migrations` answers its documented "no migration". The others are refused by
-//! name in this very `impl` ([`REFUSEES`]): nothing here answers an empty or default value in place of a
-//! refusal. The sub-lots are in `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` : sous-lots").
+//! personas learn in `persona/`; the analysis of the code, its vectors and its rules in `code/`, and how a
+//! project goes in `bilans.rs`; what is around an entity in `voisinage.rs`, why things are in
+//! `causes.rs`. `run_data_migrations` answers its documented "no migration".
 //!
 //! # What serves here
 //!
@@ -1182,19 +1181,7 @@ impl ObrainGraphStore {
     }
 }
 
-pub(super) const REFUSEES: &[&str] = &[
-    "AnalyticsStore::find_bridge_subgraph",
-    "AnalyticsStore::check_topology_rules",
-    "AnalyticsStore::check_file_topology",
-    "AnalyticsStore::get_entity_neighborhood",
-    "AnalyticsStore::get_scoped_entity_neighborhood",
-    "AnalyticsStore::entity_exists",
-    "AnalyticsStore::entities_linked",
-    "AnalyticsStore::ranked_foundation",
-    "AnalyticsStore::schema_catalog",
-    "AnalyticsStore::causal_walk",
-    "AnalyticsStore::typed_path",
-];
+pub(super) const REFUSEES: &[&str] = &[];
 
 #[async_trait]
 #[allow(unused_variables, clippy::too_many_arguments)]
@@ -1490,10 +1477,12 @@ impl AnalyticsStore for ObrainGraphStore {
         Vec<crate::graph::models::BridgeRawNode>,
         Vec<crate::graph::models::BridgeRawEdge>,
     )> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::find_bridge_subgraph").into())
+        let relations = relation_types;
+        self.pont_entre(source, target, max_hops, relations, project_id)
+            .await
     }
     async fn check_topology_rules(&self, project_id: &str) -> Result<Vec<TopologyViolation>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::check_topology_rules").into())
+        self.infractions_du_projet(project_id).await
     }
     async fn check_file_topology(
         &self,
@@ -1501,18 +1490,18 @@ impl AnalyticsStore for ObrainGraphStore {
         file_path: &str,
         new_imports: &[String],
     ) -> Result<Vec<TopologyViolation>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::check_file_topology").into())
+        self.infractions_a_venir(project_id, file_path, new_imports)
+            .await
     }
-    // REFUSED: walks the neighbours of ANY entity, `File` and `Function` among them; no traversal was run against obrain.
     async fn get_entity_neighborhood(
         &self,
         center_type: &str,
         center_id: &str,
         params: &crate::graph::neighborhood::NeighborhoodParams,
     ) -> Result<Option<crate::graph::neighborhood::RawNeighborhood>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_entity_neighborhood").into())
+        let autour = self.voisinage(center_type, center_id, params, None).await?;
+        Ok(autour.map(Into::into))
     }
-    // REFUSED: same as `get_entity_neighborhood`, scoped.
     async fn get_scoped_entity_neighborhood(
         &self,
         center_type: &str,
@@ -1520,22 +1509,20 @@ impl AnalyticsStore for ObrainGraphStore {
         params: &crate::graph::neighborhood::NeighborhoodParams,
         filter: &crate::graph::neighborhood::ProjectFilter,
     ) -> Result<Option<crate::graph::neighborhood::ScopedNeighborhood>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::get_scoped_entity_neighborhood").into())
+        self.voisinage(center_type, center_id, params, Some(filter))
+            .await
     }
-    // REFUSED: `apoc` / `CALL` over every label and relationship of the base; not a query this backend runs.
     async fn schema_catalog(&self) -> Result<crate::graph::schema::SchemaCatalog> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::schema_catalog").into())
+        self.forme_du_graphe().await
     }
-    // REFUSED: a variable-length walk over every edge type; no GQL against obrain without having been run (`CONSOLIDATION.md`).
     async fn causal_walk(
         &self,
         label: &str,
         id: &str,
         max_depth: u32,
     ) -> Result<crate::graph::schema::CausalWalk> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::causal_walk").into())
+        self.marche_causale(label, id, max_depth).await
     }
-    // REFUSED: a variable-length path between two entities; same reason as `causal_walk`.
     async fn typed_path(
         &self,
         from_label: &str,
@@ -1544,7 +1531,8 @@ impl AnalyticsStore for ObrainGraphStore {
         to_id: &str,
         max_depth: u32,
     ) -> Result<crate::graph::schema::TypedPath> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::typed_path").into())
+        let (de, vers) = ((from_label, from_id), (to_label, to_id));
+        self.chaine_causale(de, vers, max_depth).await
     }
 
     // ---- sub-lot A11 ----
@@ -1624,16 +1612,14 @@ impl AnalyticsStore for ObrainGraphStore {
     ) -> Result<usize> {
         self.agent_relacher(agent_id, rule, keep).await
     }
-    // REFUSED: reads `File` / `Function` / `Struct` / `Trait` / `Enum` by name; not read from the code graph yet, and `false` would REFUTE a belief that Neo4j can confirm.
     async fn entity_exists(
         &self,
         kind: &str,
         name: &str,
         project_id: Option<Uuid>,
     ) -> Result<Option<bool>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::entity_exists").into())
+        self.entite_existe(kind, name, project_id).await
     }
-    // REFUSED: same as `entity_exists` (an edge between two code entities).
     async fn entities_linked(
         &self,
         from_kind: &str,
@@ -1643,7 +1629,8 @@ impl AnalyticsStore for ObrainGraphStore {
         to_name: &str,
         project_id: Option<Uuid>,
     ) -> Result<Option<bool>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::entities_linked").into())
+        let (de, vers) = ((from_kind, from_name), (to_kind, to_name));
+        self.entites_liees(de, edge, vers, project_id).await
     }
     async fn project_synced(&self, project_id: Uuid) -> Result<Option<bool>> {
         self.projet_synchronise(project_id)
@@ -1669,13 +1656,12 @@ impl AnalyticsStore for ObrainGraphStore {
     ) -> Result<crate::graph::rules::AgentKnowledge> {
         self.agent_connait(agent_id, project, limit)
     }
-    // REFUSED: counts `LINKED_TO` anchors on `File` and `SYNAPSE` edges (sub-lot A2), neither written here.
     async fn ranked_foundation(
         &self,
         project: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<crate::graph::rules::FoundationCandidate>> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::ranked_foundation").into())
+        self.socle(project, limit).await
     }
 
     // ---- sub-lot A12 ----

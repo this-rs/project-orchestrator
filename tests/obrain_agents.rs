@@ -24,8 +24,7 @@ use project_orchestrator::notes::models::{
 };
 use project_orchestrator::notes::Note;
 use project_orchestrator::obrain::{
-    methodes_qui_servent, refusees_analytics, Creation, Interruption, NonPorte, ObrainGraphStore,
-    MARQUEUR_PO, SCHEMA_PO,
+    Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::models::Protocol;
 use uuid::Uuid;
@@ -1554,91 +1553,6 @@ async fn pm_graph_data_serves_the_five_entity_kinds_and_refuses_the_commit_edges
         Some(&NonPorte("AnalyticsStore::get_pm_graph_data")),
         "{e:#}"
     );
-}
-
-// ============================================================================
-// The refusals
-// ============================================================================
-
-/// What this lot does not serve refuses by its own name, and is counted as refused.
-#[tokio::test]
-async fn the_eight_methods_left_refuse_by_name() {
-    use project_orchestrator::graph::neighborhood::{NeighborhoodParams, ProjectFilter};
-    let store = ObrainGraphStore::open_temporary().unwrap();
-    let id = Uuid::new_v4();
-    macro_rules! refuse {
-        ($call:expr, $name:literal) => {{
-            let e = $call.await.unwrap_err();
-            assert_eq!(
-                e.downcast_ref::<NonPorte>(),
-                Some(&NonPorte($name)),
-                "{e:#}"
-            );
-            assert!(refusees_analytics().contains(&$name));
-        }};
-    }
-    refuse!(
-        store.entity_exists("function", "f", None),
-        "AnalyticsStore::entity_exists"
-    );
-    refuse!(
-        store.entities_linked("function", "a", "CALLS", "function", "b", None),
-        "AnalyticsStore::entities_linked"
-    );
-    refuse!(
-        store.ranked_foundation(None, 5),
-        "AnalyticsStore::ranked_foundation"
-    );
-    refuse!(
-        store.get_entity_neighborhood(
-            "note",
-            "x",
-            &NeighborhoodParams::clamped(None, None, None, vec![])
-        ),
-        "AnalyticsStore::get_entity_neighborhood"
-    );
-    refuse!(
-        store.get_scoped_entity_neighborhood(
-            "note",
-            "x",
-            &NeighborhoodParams::clamped(None, None, None, vec![]),
-            &ProjectFilter::default()
-        ),
-        "AnalyticsStore::get_scoped_entity_neighborhood"
-    );
-    refuse!(store.schema_catalog(), "AnalyticsStore::schema_catalog");
-    refuse!(
-        store.causal_walk("Note", "x", 2),
-        "AnalyticsStore::causal_walk"
-    );
-    refuse!(
-        store.typed_path("Note", "a", "Note", "b", 3),
-        "AnalyticsStore::typed_path"
-    );
-    let _ = id;
-    // The fifteen ported methods are counted as serving.
-    let servent = methodes_qui_servent();
-    for m in [
-        "ensure_agent",
-        "backfill_agents",
-        "link_agent_authored",
-        "link_agent_lived",
-        "link_agent_knows",
-        "link_agent_uses",
-        "release_agent_knows",
-        "project_synced",
-        "list_assertion_notes",
-        "record_assertion_check",
-        "agent_knows",
-        "get_project_decisions_for_graph",
-        "get_pm_graph_data",
-        "get_chat_graph_data",
-        "get_project_constraints",
-    ] {
-        let name = format!("AnalyticsStore::{m}");
-        assert!(servent.contains(&name.as_str()), "{name}");
-        assert!(!refusees_analytics().contains(&name.as_str()), "{name}");
-    }
 }
 
 /// A decision quarantined at open (unreadable) but still attached by `HAS_DECISION`

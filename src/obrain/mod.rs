@@ -115,6 +115,7 @@ mod agent;
 mod analytics;
 mod auth;
 mod bilans;
+mod causes;
 mod chat;
 mod code;
 mod commit;
@@ -152,6 +153,7 @@ mod task;
 mod trace;
 mod trigger;
 mod vecteur;
+mod voisinage;
 mod vues;
 mod workspace;
 

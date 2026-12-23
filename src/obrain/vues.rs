@@ -40,10 +40,6 @@
 //!   (`priority DESC, id DESC`): the others are served in id order, the edges sorted by
 //!   `(type, source, target)`. A date (`target_date`) is decoded by the single decoder and
 //!   written RFC 3339 (the reference reads a string that a `datetime` does not give).
-//!
-//! Not here, refused by name in `analytics.rs`: the two neighbourhoods (they read any
-//! entity, `File` and `Function` among them), and `schema_catalog`, `causal_walk`,
-//! `typed_path`.
 
 use std::collections::BTreeSet;
 

@@ -84,15 +84,19 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::note::{ecrire_proprietes_de_note, supprimer_arete};
+use super::synapse::{aretes_de, refus_si_notes_en_quarantaine, SYNAPSE};
 use super::trigger::{
     charger, cle_reservee, creer_noeud, indexer, instant, refus_reserve, requise, texte,
     uuid_requis, Lecteur,
 };
-use super::{Ecriture, ObrainGraphStore, RapportOuverture};
-use crate::graph::rules::{AccountableProvenance, AgentKnowledge, KnowledgeScope, USABLE_LABELS};
+use super::{lire_l_etat, Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::graph::rules::{
+    rank_foundation, AccountableProvenance, AgentKnowledge, FoundationCandidate, KnowledgeScope,
+    FOUNDATION_CANDIDATE_BOUND, FOUNDATION_ENERGY, STRONG_LINK_MIN_WEIGHT, USABLE_LABELS,
+};
 use crate::neo4j::models::AgentBackfill;
 use crate::neo4j::traits::ChatStore;
-use crate::notes::models::{AssertionResult, NoteStatus, NoteType};
+use crate::notes::models::{AssertionResult, NoteImportance, NoteStatus, NoteType};
 use crate::notes::{provenance, Note};
 
 const AGENT: &str = "Agent";
@@ -616,6 +620,84 @@ impl ObrainGraphStore {
             },
         )
         .await
+    }
+
+    /// The notes that every agent starts from, in a project or in all of them, the first ones first: in
+    /// use, important, alive, and linked to files; of all the projects, those that hold in several of
+    /// them, or that belong to none. See `rules::rank_foundation`.
+    pub(super) async fn socle(
+        &self,
+        projet: Option<Uuid>,
+        limite: usize,
+    ) -> Result<Vec<FoundationCandidate>> {
+        const M: &str = "AnalyticsStore::ranked_foundation";
+        let candidates = self.lire_un_etat_du_graphe(0, move |interne| {
+            let (db, etat) = (&interne.db, lire_l_etat(interne)?);
+            refus_si_notes_en_quarantaine(&etat, M)?;
+            let importante =
+                |n: &Note| matches!(n.importance, NoteImportance::Critical | NoteImportance::High);
+            let mut retenues: Vec<(&Note, NodeId, usize)> = Vec::new();
+            for (note, noeud) in etat.notes.toutes_avec_noeud() {
+                let du_projet = projet.is_none() || note.project_id == projet;
+                let vive = note.status == NoteStatus::Active && note.energy >= FOUNDATION_ENERGY;
+                if !(du_projet && vive && importante(note)) {
+                    continue;
+                }
+                let fichiers = etat.notes.fichiers_de(db, note.id);
+                let projets = fichiers.iter().filter_map(|c| etat.code.projet_de(c));
+                let projets: HashSet<Uuid> = projets.collect();
+                let partout = projets.len() >= 2 || note.project_id.is_none();
+                if !fichiers.is_empty() && (projet.is_some() || partout) {
+                    retenues.push((note, noeud, fichiers.len()));
+                }
+            }
+            retenues.sort_by(|(a, ..), (b, ..)| {
+                let rang = |n: &Note| n.importance != NoteImportance::Critical;
+                let par_rang = rang(a).cmp(&rang(b));
+                let par_vie = par_rang.then_with(|| b.energy.total_cmp(&a.energy));
+                par_vie.then_with(|| a.id.cmp(&b.id))
+            });
+            if retenues.len() >= FOUNDATION_CANDIDATE_BOUND {
+                tracing::warn!(
+                    borne = FOUNDATION_CANDIDATE_BOUND,
+                    ?projet,
+                    "ranked_foundation : la borne est atteinte, des notes éligibles ne sont pas classées"
+                );
+                retenues.truncate(FOUNDATION_CANDIDATE_BOUND);
+            }
+            let mut candidates = Vec::with_capacity(retenues.len());
+            for (note, noeud, fichiers) in retenues {
+                let mut liees: HashSet<Uuid> = HashSet::new();
+                for sens in [Direction::Outgoing, Direction::Incoming] {
+                    for synapse in aretes_de(db, noeud, sens, SYNAPSE)? {
+                        let autre = match sens {
+                            Direction::Outgoing => synapse.vers,
+                            _ => synapse.de,
+                        };
+                        let autre = etat.notes.du_noeud(db, autre).filter(|id| *id != note.id);
+                        let en_usage = |id: &Uuid| {
+                            let statut = etat.notes.consulter(*id).map(|(n, ..)| n.status);
+                            matches!(
+                                statut,
+                                Some(NoteStatus::Active | NoteStatus::NeedsReview)
+                            )
+                        };
+                        if synapse.poids()? >= STRONG_LINK_MIN_WEIGHT {
+                            liees.extend(autre.filter(en_usage));
+                        }
+                    }
+                }
+                candidates.push(FoundationCandidate::measured(
+                    note.id,
+                    note.importance == NoteImportance::Critical,
+                    liees.len() as i64,
+                    fichiers as i64,
+                    note.energy,
+                ));
+            }
+            Ok(candidates)
+        });
+        Ok(rank_foundation(candidates.await?, limite))
     }
 
     pub(super) fn agent_connait(

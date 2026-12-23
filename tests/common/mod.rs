@@ -15,6 +15,7 @@ pub mod knowledge;
 pub mod linked_entities;
 pub mod metamorphic;
 pub mod on_obrain;
+pub mod paths;
 pub mod personas;
 pub mod throwaway;
 pub mod vectors;

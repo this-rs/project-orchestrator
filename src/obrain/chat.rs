@@ -816,6 +816,25 @@ impl IndexChat {
         Ok(lancees)
     }
 
+    pub(super) fn noeud_de_segment(&self, id: &str) -> Option<NodeId> {
+        let segments = self.segments.values();
+        segments.filter_map(|s| s.get(id)).map(|e| e.noeud).next()
+    }
+
+    /// The segments that the boundaries of a conversation lead to, from this one of its segments.
+    pub(super) fn segments_apres(&self, id: &str) -> Vec<NodeId> {
+        let Some((conversation, segments)) = self.segments.iter().find(|(_, s)| s.contains_key(id))
+        else {
+            return Vec::new();
+        };
+        let frontieres = self.frontieres.get(conversation).into_iter();
+        let apres = frontieres
+            .flat_map(|f| f.values())
+            .filter(|f| f.frontiere.from.as_str() == id);
+        let apres = apres.filter_map(|f| segments.get(f.frontiere.to.as_str()));
+        apres.map(|e| e.noeud).collect()
+    }
+
     /// The node of a session this backend serves.
     pub(super) fn noeud_de_session(&self, id: Uuid) -> Option<NodeId> {
         self.sessions.get(&id).map(|e| e.noeud)

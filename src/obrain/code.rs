@@ -75,6 +75,7 @@
 //! by name after a stop builds that index again, one pass over the names of the base (about 1 µs per
 //! node, measured).
 
+mod affirmations;
 mod analyse;
 mod aretes;
 mod cartes;
@@ -85,6 +86,7 @@ mod mesures;
 mod nettoyage;
 mod processus;
 mod symboles;
+mod topologie;
 mod vecteurs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -264,6 +266,11 @@ impl IndexCode {
 
     pub(super) fn noeud_de(&self, chemin: &str) -> Option<NodeId> {
         self.fichiers.get(chemin).map(|f| f.noeud)
+    }
+
+    /// The project that a file names.
+    pub(super) fn projet_de(&self, chemin: &str) -> Option<Uuid> {
+        self.fichiers.get(chemin)?.valeur.project_id
     }
 
     /// The other files of the directory of this path, those of its subdirectories apart.

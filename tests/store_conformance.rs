@@ -67,6 +67,7 @@ pub mod conformance {
     };
     pub use crate::common::knowledge::*;
     use crate::common::linked_entities::{LinkedEntities, KINDS};
+    pub use crate::common::paths::*;
     pub use crate::common::personas::{
         check_a_persona_grows, check_a_persona_is_linked_to_what_it_knows,
         check_a_project_stagnates, check_an_upkeep_merges_the_same_personas,
@@ -13057,6 +13058,33 @@ macro_rules! vector_checks {
 vector_checks!(neo4j_vectors, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 vector_checks!(obrain_vectors, ObrainFactory);
+
+/// What a store tells by following the links (`tests/common/paths.rs`; obrain: `src/obrain/voisinage.rs`,
+/// `causes.rs`, `code/topologie.rs`, `code/affirmations.rs`, `agent.rs`).
+macro_rules! path_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_what_is_around_an_entity,
+                check_the_strongest_links_are_followed,
+                check_what_belongs_to_an_entity_is_around_it,
+                check_a_walk_keeps_to_its_projects,
+                check_what_lies_between_two_files,
+                check_the_rules_of_the_topology,
+                check_why_things_are,
+                check_what_a_note_asserts_of_the_code,
+                check_the_notes_that_every_agent_starts_from,
+                check_the_shape_of_the_graph,
+            ]
+        );
+    };
+}
+
+path_checks!(neo4j_paths, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+path_checks!(obrain_paths, ObrainFactory);
 
 /// What only the obrain adapter does: what it writes is read back, identical, after a close and an open of
 /// the same base (the index is rebuilt from the base at open).

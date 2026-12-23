@@ -307,8 +307,8 @@ mod with_the_feature {
         // …and the rest of the storage refuses by name, graph and
         // trajectories alike.
         assert_eq!(
-            not_ported(backend.graph.schema_catalog().await),
-            NonPorte("AnalyticsStore::schema_catalog")
+            not_ported(backend.graph.backfill_often_follows().await),
+            NonPorte("FederationStore::backfill_often_follows")
         );
         // …the search store is the obrain one: ported, it answers (an empty index
         // says so with a count, not with a refusal).
@@ -2337,14 +2337,18 @@ mod with_the_feature {
         let store = temporary(Durabilite::Wal).await;
 
         assert_eq!(
-            not_ported(store.schema_catalog().await),
-            NonPorte("AnalyticsStore::schema_catalog")
+            not_ported(store.backfill_often_follows().await),
+            NonPorte("FederationStore::backfill_often_follows")
         );
         // The message is the stated one.
-        let msg = store.schema_catalog().await.unwrap_err().to_string();
+        let msg = store
+            .backfill_often_follows()
+            .await
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             msg,
-            "non porté sur le backend obrain : AnalyticsStore::schema_catalog"
+            "non porté sur le backend obrain : FederationStore::backfill_often_follows"
         );
     }
 
