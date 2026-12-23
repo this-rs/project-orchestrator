@@ -290,6 +290,7 @@ impl Neo4jClient {
                    t.signature_hex AS signature_hex,
                    toString(t.issued_at) AS issued_at,
                    t.reason AS reason
+            ORDER BY t.content_hash
             "#,
         );
 

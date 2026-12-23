@@ -76,7 +76,7 @@ impl Neo4jClient {
             "target_pattern",
             rule.target_pattern.clone().unwrap_or_default(),
         )
-        .param("threshold", rule.threshold.unwrap_or(0) as i64)
+        .param("threshold", rule.threshold.map(i64::from))
         .param("severity", rule.severity.to_string())
         .param("description", rule.description.clone());
 

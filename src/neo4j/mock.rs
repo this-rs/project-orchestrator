@@ -8345,15 +8345,10 @@ impl CodeStore for MockGraphStore {
 
     async fn get_type_traits(&self, type_name: &str) -> Result<Vec<String>> {
         let impls = self.impls_map.read().await;
-        let mut result = Vec::new();
-        for imp in impls.values() {
-            if imp.for_type == type_name {
-                if let Some(t) = &imp.trait_name {
-                    result.push(t.clone());
-                }
-            }
-        }
-        Ok(result)
+        let of_the_type = impls.values().filter(|imp| imp.for_type == type_name);
+        let traits: std::collections::BTreeSet<_> =
+            of_the_type.filter_map(|i| i.trait_name.clone()).collect();
+        Ok(traits.into_iter().collect())
     }
 
     async fn get_impl_blocks(&self, type_name: &str) -> Result<Vec<serde_json::Value>> {

@@ -430,6 +430,8 @@ pub async fn check_the_rules_of_the_topology(store: &dyn GraphStore) {
         let project = project.clone();
         async move {
             store.create_topology_rule(&rule).await.unwrap();
+            let kept = store.list_topology_rules(&project).await.unwrap();
+            assert_eq!(kept[0].threshold, rule.threshold);
             let breaches = store.check_topology_rules(&project).await.unwrap();
             assert!(breaches.iter().all(|b| b.rule_id == rule.id));
             store.delete_topology_rule(&rule.id).await.unwrap();
@@ -466,6 +468,8 @@ pub async fn check_the_rules_of_the_topology(store: &dyn GraphStore) {
     let calls = judge(to("src/model.py", rule(MustNotCall, "src/usage.rs"))).await;
     assert!(calls.is_empty(), "it calls the engine alone");
 
+    let few = judge(rule(MaxFanOut, "**")).await;
+    assert!(few.is_empty(), "twenty, when the rule says no number");
     let at_most = |threshold: u32, rule: TopologyRule| TopologyRule {
         threshold: Some(threshold),
         ..rule

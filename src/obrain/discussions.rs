@@ -39,7 +39,7 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::code::changements::changent_avec;
+use super::code::changements::{changent_avec, dire};
 use super::entites::{entite_du_noeud, est_un_symbole, etiquette, noeud_de, noeuds_de};
 use super::vues::{aretes_de_type, texte, voisins};
 use super::{trace, Ecriture, Etat, ObrainGraphStore};
@@ -257,7 +257,7 @@ impl ObrainGraphStore {
             for cible in &cibles {
                 let tenue = tenues.get(cible).copied();
                 let deja = tenue.map_or(0, |arete| fois(w.db, arete));
-                let maintenant = Utc::now().to_rfc3339();
+                let maintenant = dire(Utc::now());
                 let mut proprietes = vec![
                     (FOIS, Value::from(deja + 1)),
                     (VUE_LE, Value::from(maintenant.clone())),

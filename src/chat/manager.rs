@@ -16404,12 +16404,7 @@ impl ChatManager {
             });
         }
 
-        // Sort by best_score descending
-        results.sort_by(|a, b| {
-            b.best_score
-                .partial_cmp(&a.best_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        MessageSearchResult::rank(&mut results);
 
         // Limit to requested number of sessions
         results.truncate(limit);

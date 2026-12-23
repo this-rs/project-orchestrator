@@ -850,7 +850,7 @@ impl ObrainGraphStore {
         &self,
         nom: &str,
     ) -> Result<Vec<TypeTraitInfoNode>> {
-        self.blocs_du_type(nom, |db, _, traits| {
+        let traits = self.blocs_du_type(nom, |db, _, traits| {
             let decrire = |t: &NodeId| {
                 let lu = Lu::de(db, *t);
                 Ok(TypeTraitInfoNode {
@@ -862,8 +862,16 @@ impl ObrainGraphStore {
                 })
             };
             traits.iter().map(decrire).collect()
-        })
-        .await
+        });
+        let mut traits: Vec<TypeTraitInfoNode> = traits.await?;
+        traits.sort_by(|a, b| {
+            let dit = |t: &TypeTraitInfoNode| {
+                let ailleurs = t.full_path.clone().unwrap_or_default();
+                (t.name.clone(), ailleurs, t.file_path.clone())
+            };
+            dit(a).cmp(&dit(b))
+        });
+        Ok(traits)
     }
 
     pub(super) async fn blocs_impl(&self, nom: &str) -> Result<Vec<serde_json::Value>> {

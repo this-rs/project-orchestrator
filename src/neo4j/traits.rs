@@ -772,7 +772,7 @@ pub trait CodeStore: Send + Sync {
     /// Find types that implement a specific trait
     async fn find_trait_implementors(&self, trait_name: &str) -> Result<Vec<String>>;
 
-    /// Get all traits implemented by a type
+    /// Get all traits implemented by a type, each once, by name.
     async fn get_type_traits(&self, type_name: &str) -> Result<Vec<String>>;
 
     /// Get all impl blocks for a type
@@ -994,7 +994,7 @@ pub trait CodeStore: Send + Sync {
         trait_name: &str,
     ) -> Result<Vec<TraitImplementorNode>>;
 
-    /// Get all traits implemented by a type, with details
+    /// Get all traits implemented by a type, with details, by name.
     async fn get_type_trait_implementations(
         &self,
         type_name: &str,
