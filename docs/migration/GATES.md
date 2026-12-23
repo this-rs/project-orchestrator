@@ -48,7 +48,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Les 48 contrôles transverses de `all_checks!` tournent aussi sur obrain |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur obrain et sur une copie Neo4j | **manuel** | **à rejouer** sur la consolidation (dernière mesure : 16/11, branche antérieure) |
-| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | `tests/obrain_migrateur.rs` (`--ignored`, Neo4j jetable) + tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; **nanosecondes tronquées : non résolu, bascule bloquée** ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)**, non branché en CI (il faut un Neo4j) |
+| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | `tests/obrain_migrateur.rs` (`--ignored`, Neo4j jetable) + tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)**, non branché en CI (il faut un Neo4j) |
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** sur SearchStore (#1251) : ouverture, filtre par projet, suppression |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
 | G10 | retour arrière | une bascule qui ne perd aucune écriture en silence : le rollback rejoue ce qui a un inverse prouvé, refuse le reste par son nom et désigne le repli (restauration de sauvegarde) | tests de `storage::migrate` et `storage::mod` (fusionnés par #1248) | **rouge, conception arrêtée le 24/11 (`9bbbbbb1`)** : journal des écritures au point d'écriture unique + **refus nommé par domaine** + détection des écrivains inconnus (#1270, écrite non branchée) livrés en premier — le vert signifie « aucune perte silencieuse », pas « retour arrière à chaud dans tous les cas » ; rejeu des domaines à inverse prouvé ensuite |
@@ -155,7 +155,7 @@ vaut plus : elle portait sur une branche où les dates étaient mal lues.
 
 ### G7 — oracle de copie
 Copie jetable, comptes par type égaux, empreinte par label égale, zéro nœud en quarantaine,
-dates relues à la microseconde (troncature des nanosecondes non résolue : voir ci-dessous). C'est la porte que demande #1246. La spécification
+dates relues à la nanoseconde. C'est la porte que demande #1246. La spécification
 `obrain-migration-spec.md` est **hors dépôt** (à la racine du dossier de travail).
 
 Le migrateur réel est dans le dépôt : `src/storage/migrator/` (feature `obrain-backend`), branché
@@ -183,69 +183,15 @@ démontre pas une copie « strictement identique » à la source. Trois points p
    (test `a_copy_that_po_opens_in_quarantine_is_refused_though_counts_and_fingerprint_agree`).
    Le marqueur de base PO (`po-obrain-base`) doit exister pour cette ouverture ; il est retiré en
    cas de refus, et le marqueur de fin `.po-migration-done` n'est écrit qu'après.
-2. **Datetimes : la troncature à la microseconde vient de la représentation choisie et des
-   lecteurs, pas du stockage d'obrain.** Au rev épinglé `345d5ea7`, `Timestamp` stocke des
-   **nanosecondes** (`obrain-common/src/types/timestamp.rs` l.17) ; seul `ZonedDatetime` stocke des
-   microsecondes (`zoned_datetime.rs` l.16-17, champ `utc_micros` l.44). La copie convertit vers `ZonedDatetime`, et les
-   décodeurs de PO lisent par `as_micros` : c'est là que les nanosecondes se perdent. Une piste
-   « instant en `Timestamp` nanosecondes plus décalage » ne vaudrait que pour les `DateTime` à
-   décalage fixe : `DateTimeZoneId` (nom de fuseau) et `LocalDateTime` (sans fuseau) sont refusés
-   aujourd'hui et ne seraient pas préservés par elle. Rien n'est démontré sans perte. La troncature
-   actuelle est **comptée** (`CopyReport::sub_microsecond_datetimes`), journalisée (`tracing::warn!`, dont le texte « obrain stores no finer » est faux, comme les commentaires de `conv.rs` l.40 et l.213-215 et de `migrate.rs` l.300 : `Timestamp` stocke des nanosecondes)
-   et consignée dans le marqueur de fin (champ additif `narrowings.sub_microsecond_datetimes`). La
-   politique d'acceptation n'est PAS changée (`conv.rs` accepte la troncature), et **ce point n'est pas réglé** : la parité
-   des dates n'est pas démontrée. Prototype testé seulement (non branché) : un entier annexe
-   `<clé>__nanos` rend l'aller-retour exact. Il ne suffit pas à la parité : les décodeurs de PO
-   lisent la valeur principale en microsecondes ; tris, filtres, contraintes et mises à jour peuvent
-   ignorer le reliquat ou le laisser périmé. Manque, avant toute décision : un contrat versionné
-   par type (`Timestamp` / `ZonedDatetime`, offset compris), un traitement explicite des dates
-   imbriquées dans listes et cartes (encodage par chemin ou refus nommé), des tests par les
-   adaptateurs PO réels (lecture, écriture, comparaison, tri, mise à jour et suppression
-   atomiques, collisions de noms de propriété, dates avant 1970, bornes), une empreinte source →
-   valeur recomposée, et un **inventaire mesuré** des datetimes sub-microseconde sur une copie
-   figée de la source (non fait : aucune base réelle n'a été touchée). `chrono::Utc::now()` écrit
-   des nanosecondes : ne pas supposer le volume négligeable. **La bascule reste bloquée** sur ce
-   point jusqu'à décision explicite.
-   **Impact fonctionnel concret : les tombstones signés.** Le payload Ed25519 d'un tombstone
-   couvre `issued_at` à la nanoseconde (`src/sharing/tombstone.rs` l.144-145,
-   `SecondsFormat::Nanos`). Neo4j le stocke en `datetime` (nanosecondes,
-   `src/neo4j/sharing.rs` l.260-267). Le migrateur le tronque à la microseconde, et la relecture
-   par PO sur obrain (`lire_tombe`, `src/obrain/sharing.rs` l.215) passe par `date_optionnelle`
-   puis `as_micros` : une signature émise à une précision non alignée sur la microseconde
-   peut devenir **invalide après migration**. Les comptes et l'égalité à la microseconde ne le
-   voient pas. **Porte exigée** : un test de bout en bout sur base jetable qui signe un tombstone
-   à `.123456789`, le stocke dans Neo4j, migre, rouvre par PO et vérifie la signature et
-   l'autorité. Tant qu'une représentation et des lecteurs fidèles n'existent pas, la copie d'un
-   tombstone dont `issued_at` a des nanosecondes non multiples de 1000 doit être **refusée**
-   explicitement, et non acceptée.
-   **Fait (24/11/2026)** : le refus existe. `conv::SIGNED_INSTANTS` nomme les paires
-   `(label, propriété)` couvertes par une signature (`("Tombstone", "issued_at")` seule pour
-   l'instant) ; `note_signed_instant`, appelé par `props_of` pour chaque propriété d'un nœud,
-   compte dans `Losses::signed_instant_narrowed` un tel instant que la conversion tronquerait,
-   et `Losses::refusal` en fait une cause de refus nommée, vue dès la lecture des propriétés
-   (`check_no_refusal`). La troncature générale reste acceptée et comptée pour toute autre
-   propriété. Démontré sans Neo4j (`a_signed_tombstone_instant_with_nanoseconds_refuses_the_copy`,
-   `the_signed_instant_guard_refuses_only_what_a_signature_covers`,
-   `a_tombstone_row_with_nanoseconds_fails_the_early_check_and_a_note_row_does_not`). **Reste
-   dû** : le test de bout en bout sur base jetable (signature relue par PO après migration), et
-   la représentation fidèle qui permettra de lever ce refus. Un tombstone à nanosecondes dans la
-   source réelle rend donc la copie **impossible**, par son nom, jusque-là.
-   **Exception de représentation (D02b, 29/11/2026, PROPOSÉE — à prouver sur le vrai chemin
-   avant de compter comme levée).** `conv::signed_instant_text` : pour la seule paire
-   `("Tombstone", "issued_at")`, un DateTime Bolt devient le texte RFC 3339 UTC à la
-   nanoseconde (`…123456789Z`) et non un `ZonedDatetime`. C'est le texte que l'écrivain obrain
-   écrit déjà (`obrain/sharing.rs::proprietes_tombe`), que le signataire met dans le payload
-   (`sharing/tombstone.rs::build_signing_payload`) et que le lecteur obrain parse à pleine
-   précision (`obrain::date_valeur`, branche chaîne) : rien n'est perdu, rien n'est compté.
-   Aucune propriété compagnon, aucune conversion générale, `ZonedDatetime` inchangé. Le garde-fou
-   #1307 (`note_signed_instant`) est **conservé** : il refuse encore ce qui n'a pas de forme
-   exacte (nom de zone, datetime locale, année hors RFC 3339). Sémantique de requête et de tri :
-   aucune lecture ne trie ni ne filtre sur ce champ (`list_tombstones` : ordre par
-   `content_hash` côté obrain, sans ordre côté Neo4j ; `is_tombstoned` n'y touche pas).
-   Preuves : sans Neo4j, `conv/tombstone_exact.rs` (vrai `props_of`, vrai signataire, vrai
-   vérificateur, vrai écrivain et vrai lecteur obrain) ; sur le vrai chemin,
-   `tests/obrain_migrateur_tombstone.rs` (Neo4j jetable → migrateur → réouverture PO), **écrit,
-   non exécuté** à la date de ce paragraphe. Le refus ne se lève qu'une fois ce test passé.
+2. **Datetimes : la nanoseconde et le décalage sont gardés (23/12/2026).** Une date devient dans la copie le
+   texte que Neo4j en donne (`toString`, `conv::instant`) : les réponses qui montrent ce texte sont les mêmes
+   sur les deux bases, et les lecteurs de PO le relisent à pleine précision (`obrain::date_valeur`). Rien n'est tronqué : il n'y a plus de perte à compter, ni de
+   décision à prendre. Les types de date du moteur gardent moins : `ZonedDatetime` compte des microsecondes,
+   `Timestamp` n'a pas de décalage. C'était déjà la règle du seul `issued_at` d'un tombstone, que sa signature
+   couvre à la nanoseconde ; elle vaut pour toutes les dates. Un nom de fuseau et une date sans fuseau
+   refusent toujours la copie, par leur nom. Preuves sans Neo4j : `conv.rs`, `conv/oracle.rs`,
+   `conv/tombstone_exact.rs` ; sur le vrai chemin : `tests/obrain_migrateur_tombstone.rs`, et le banc de
+   parité (G6), qui compare les dates de toutes les routes.
 3. **Source non gelée.** La source est lue en direct, en plusieurs phases (identifiants, structure,
    propriétés) par plages parallèles. Le verrou `LOCK_SUFFIX` est un fichier local à la machine et
    `ReadOnlyGate` est interne au processus : ni l'un ni l'autre n'arrête un écrivain externe (autre

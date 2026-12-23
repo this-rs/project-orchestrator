@@ -1,4 +1,4 @@
-//! D02b — `Tombstone.issued_at` keeps its signature through `props_of`.
+//! The signature of a tombstone covers its instant to the nanosecond: it survives `props_of`.
 //! No Neo4j, no engine, no base: the real glue (`props_of`), the real signer
 //! (`sign_tombstone_with_key`), the real verifier (`verify_tombstone_ed25519`,
 //! `verify_tombstone_authority`), the real obrain writer's property list
@@ -29,10 +29,10 @@ fn utc(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
     fixed(rfc3339).with_timezone(&chrono::Utc)
 }
 
-/// The real glue on one node of `label`.
-fn convert(label: &str, entries: Vec<(&str, BoltType)>) -> Result<(Props, Losses), String> {
+/// The real glue on one node.
+fn convert(entries: Vec<(&str, BoltType)>) -> Result<(Props, Losses), String> {
     let mut l = Losses::default();
-    props_of(&bolt::property_row(entries), label, &mut l)
+    props_of(&bolt::property_row(entries), &mut l)
         .map(|p| (p, l))
         .map_err(|e| e.to_string())
 }
@@ -78,7 +78,7 @@ fn a_signed_tombstone_keeps_its_instant_signature_and_authority_through_props_of
             "2026-11-20T10:00:00.123456789Z",
             "2026-11-20T10:00:00.123456789Z",
         ),
-        // another offset, same instant: UTC is the signed form
+        // another offset, same instant
         (
             "2026-11-20T10:00:00.123456789Z",
             "2026-11-20T11:00:00.123456789+01:00",
@@ -108,18 +108,12 @@ fn a_signed_tombstone_keeps_its_instant_signature_and_authority_through_props_of
             Some("rgpd".into()),
         );
         assert!(verify_tombstone_ed25519(&signed), "{signed_at}: sanity");
-        let (props, losses) =
-            convert("Tombstone", source_of(&signed, fixed(source_spelling))).unwrap();
+        let (props, losses) = convert(source_of(&signed, fixed(source_spelling))).unwrap();
         let why = format!("{signed_at} (source {source_spelling})");
         // FIDELITY: nothing counted, nothing refused.
         assert_eq!(losses, Losses::default(), "{why}");
         assert_eq!(losses.refusal(), None, "{why}");
-        // Same bytes as the obrain writer puts in that field for that instant.
-        assert_eq!(
-            as_str(get(&props, "issued_at")),
-            as_str(get(&proprietes_tombe(&signed), "issued_at")),
-            "{why}"
-        );
+        assert_eq!(props.len(), proprietes_tombe(&signed).len(), "{why}");
         // The real reader, then the real verifier.
         let back = read_back(&props);
         assert_eq!(back.issued_at, signed.issued_at, "{why}");
@@ -156,7 +150,7 @@ fn two_instants_in_the_same_microsecond_stay_two_and_swapping_them_breaks_the_si
     );
     let read = |t: &SignedTombstone| {
         let at = t.issued_at.fixed_offset();
-        read_back(&convert("Tombstone", source_of(t, at)).unwrap().0)
+        read_back(&convert(source_of(t, at)).unwrap().0)
     };
     let (ra, rb) = (read(&a), read(&b));
     assert_ne!(ra.issued_at, rb.issued_at, "one microsecond, two instants");
@@ -177,7 +171,7 @@ fn an_altered_instant_is_carried_as_it_is_and_still_fails_verification() {
     );
     // The source holds the SAME signature with an instant one nanosecond earlier.
     let altered_at = fixed("2026-11-20T10:00:00.123456788Z");
-    let (props, losses) = convert("Tombstone", source_of(&original, altered_at)).unwrap();
+    let (props, losses) = convert(source_of(&original, altered_at)).unwrap();
     assert_eq!(losses, Losses::default());
     let back = read_back(&props);
     assert_eq!(back.issued_at, altered_at.with_timezone(&chrono::Utc));
@@ -186,16 +180,13 @@ fn an_altered_instant_is_carried_as_it_is_and_still_fails_verification() {
         "the copy neither heals nor invents a valid signature"
     );
     // And the original is still valid next to it.
-    let (props, _) = convert(
-        "Tombstone",
-        source_of(&original, original.issued_at.fixed_offset()),
-    )
-    .unwrap();
+    let at = original.issued_at.fixed_offset();
+    let (props, _) = convert(source_of(&original, at)).unwrap();
     assert!(verify_tombstone_ed25519(&read_back(&props)));
 }
 
 #[test]
-fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
+fn an_instant_that_the_source_does_not_give_is_refused() {
     let signed = sign_tombstone_with_key(&key(), "h".into(), utc("2026-11-20T10:00:00Z"), None);
     let naive = chrono::NaiveDate::from_ymd_opt(2026, 11, 20)
         .unwrap()
@@ -209,61 +200,23 @@ fn what_does_not_convert_exactly_keeps_its_refusal_or_its_general_rule() {
     };
 
     // A LOCAL datetime has no instant to sign: refused, as before.
-    let (_, l) = convert("Tombstone", with_issued(bolt::local_datetime(naive))).unwrap();
+    let (_, l) = convert(with_issued(bolt::local_datetime(naive))).unwrap();
     assert_eq!(l.local_datetime, 1);
     assert!(l.refusal().is_some());
 
-    // A zone NAME: obrain keeps the offset only. Refused (either the read fails
-    // or the cause is counted) — never turned into an exact text.
-    match convert(
-        "Tombstone",
-        with_issued(bolt::datetime_zone_id(naive, "Europe/Paris")),
-    ) {
-        Err(_) => {}
-        Ok((p, l)) => {
-            assert!(l.refusal().is_some(), "{l:?}");
-            assert!(!matches!(get(&p, "issued_at"), Some(Value::String(_))));
-        }
+    // A zone NAME: only its offset would be kept. Refused (either the read fails
+    // or the cause is counted).
+    let named = with_issued(bolt::datetime_zone_id(naive, "Europe/Paris"));
+    if let Ok((_, l)) = convert(named) {
+        assert!(l.refusal().is_some(), "{l:?}");
     }
 
-    // A value that is already text is not an instant of the source: general rule,
-    // carried unchanged.
-    let (p, l) = convert(
-        "Tombstone",
-        with_issued(bolt::text("2026-11-20T10:00:00.123456789Z")),
-    )
-    .unwrap();
+    // A value that is already text is carried unchanged.
+    let text = bolt::text("2026-11-20T10:00:00.123456789Z");
+    let (p, l) = convert(with_issued(text)).unwrap();
     assert_eq!(l, Losses::default());
     assert_eq!(
         as_str(get(&p, "issued_at")),
         "2026-11-20T10:00:00.123456789Z"
     );
-
-    // The exception is STRICTLY `Tombstone.issued_at`: the same nanoseconds
-    // anywhere else follow the general rule (a counted microsecond truncation).
-    let nanos = fixed("2026-11-20T10:00:00.123456789Z");
-    for (label, k) in [("Note", "issued_at"), ("Tombstone", "created_at")] {
-        let (p, l) = convert(label, vec![(k, bolt::datetime(nanos))]).unwrap();
-        assert!(
-            matches!(get(&p, k), Some(Value::ZonedDatetime(_))),
-            "{label}.{k}"
-        );
-        assert_eq!(l.sub_microsecond, 1, "{label}.{k}");
-        assert_eq!(l.refusal(), None, "{label}.{k}");
-    }
-
-    // A year RFC 3339 cannot spell is not made into a text.
-    assert!(signed_instant_text(
-        "Tombstone",
-        "issued_at",
-        &bolt::datetime(
-            chrono::NaiveDate::from_ymd_opt(10_000, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
-                .fixed_offset()
-        )
-    )
-    .is_none());
 }

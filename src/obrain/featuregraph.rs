@@ -107,7 +107,7 @@ fn lire_graphe(get: &dyn Fn(&str) -> Option<Value>) -> Result<FeatureGraphNode> 
         chaine(cle).ok_or_else(|| anyhow!("graphe de fonctionnalité {id} sans propriété `{cle}`"))
     };
     // The three stored shapes (ISO string, Timestamp, ZonedDatetime): the
-    // migrator writes `ZonedDatetime`, which a string-only read could not see.
+    // migrator wrote `ZonedDatetime`, which a string-only read could not see.
     let instant = |cle: &str| -> Result<DateTime<Utc>> {
         super::date_propriete(get, cle)?
             .ok_or_else(|| anyhow!("graphe de fonctionnalité {id} sans propriété `{cle}`"))

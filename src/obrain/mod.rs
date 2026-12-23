@@ -208,9 +208,9 @@ pub fn methodes_portees() -> &'static [&'static str] {
 }
 
 /// A stored date, decoded from the three shapes the corpus actually holds:
-/// an ISO 8601 string (what Neo4j worked with, and what this portage writes),
-/// a `Timestamp` (obrain's own `datetime()`), and a `ZonedDatetime` (what the
-/// migrator writes, faithful to Neo4j's zoned `DateTime`).
+/// an ISO 8601 string (what Neo4j worked with, what this portage writes, and the
+/// migrator with it), a `Timestamp` (obrain's own `datetime()`), and a
+/// `ZonedDatetime` (what the migrator wrote at first, to the microsecond only).
 ///
 /// `Ok(None)` means ABSENT: the caller decides what an absent date means, and
 /// matches Neo4j's own default where that default is documented.

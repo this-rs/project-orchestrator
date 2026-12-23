@@ -297,21 +297,11 @@ async fn counts_equal_switch_once_and_restart_without_a_copy() {
         Some(obrain_common::types::Value::Int64(9007199254740993))
     );
 
-    // Dates, to the microsecond: a datetime (+01:00, 123456 us), a date, and the
-    // project's `created_at` read back through PO's own store.
+    // Dates: a datetime as Neo4j says it (+01:00, 123456 us), a date, and the project's `created_at` read
+    // back through PO's own store.
     use obrain_common::types::Value;
-    let want = chrono::DateTime::parse_from_rfc3339("2026-11-20T10:00:00.123456+01:00").unwrap();
-    match int("when") {
-        Some(Value::ZonedDatetime(z)) => {
-            assert_eq!(
-                z.as_timestamp().as_nanos(),
-                want.timestamp_nanos_opt().unwrap()
-            );
-            assert_eq!(z.offset_seconds(), 3600);
-            assert_eq!(z.as_timestamp().as_nanos() % 1_000, 0);
-        }
-        other => panic!("`when` read back as {other:?}"),
-    }
+    let when = "2026-11-20T10:00:00.123456+01:00";
+    assert_eq!(int("when"), Some(Value::from(when)));
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     match int("day") {
@@ -323,11 +313,7 @@ async fn counts_equal_switch_once_and_restart_without_a_copy() {
         }
         other => panic!("`day` read back as {other:?}"),
     }
-    assert_eq!(
-        read.created_at.timestamp_micros(),
-        project.created_at.timestamp_micros(),
-        "created_at survives to the microsecond"
-    );
+    assert_eq!(read.created_at, project.created_at);
 
     // The target counts (engine counters) equal the source, type by type.
     let target = migrator().target_counts(&base).await.unwrap();

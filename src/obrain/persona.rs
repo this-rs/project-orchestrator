@@ -163,7 +163,7 @@ fn lire_persona(get: &dyn Fn(&str) -> Option<Value>) -> Result<PersonaNode> {
         .ok_or_else(|| anyhow!("nœud Persona sans propriété `id` lisible"))?;
     let name = chaine("name").ok_or_else(|| anyhow!("persona {id} sans propriété `name`"))?;
     // The three shapes a stored date can take, not only the string one: the
-    // migrator writes `ZonedDatetime`, and an `as_str()` read quarantined every
+    // migrator wrote `ZonedDatetime`, and an `as_str()` read quarantined every
     // migrated persona as if it had no `created_at` at all.
     let created_at = super::date_propriete(get, "created_at")?
         .ok_or_else(|| anyhow!("persona {id} sans `created_at`"))?;
