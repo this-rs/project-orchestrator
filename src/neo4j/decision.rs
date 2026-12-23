@@ -44,6 +44,15 @@ pub(crate) fn safe_entity_label(entity_type: &str) -> Result<&'static str> {
         })
 }
 
+/// What an entity is matched with: a relative path from a whole component on (`a.rs` is not the
+/// end of `data.rs`).
+fn matched_path(entity_id: &str, relative: bool) -> String {
+    match relative {
+        true => format!("/{entity_id}"),
+        false => entity_id.to_string(),
+    }
+}
+
 impl Neo4jClient {
     // ========================================================================
     // Decision operations
@@ -301,8 +310,8 @@ impl Neo4jClient {
     ///
     /// Finds decisions connected via:
     /// 1. Direct (Decision)-[:AFFECTS]->(entity) — if AFFECTS relations exist (P3)
-    /// 2. Indirect via task linkage — (Task)-[:INFORMED_BY]->(Decision)
-    ///    where the task's affected_files mention the entity path
+    /// 2. Indirect via task linkage — (Task)-[:INFORMED_BY]->(Decision): those of the task
+    ///    itself for a Task, those of the tasks whose affected_files mention the path for a File
     ///
     /// Returns up to `limit` decisions ordered by decided_at DESC.
     pub async fn get_decisions_for_entity(
@@ -340,11 +349,19 @@ impl Neo4jClient {
 
         // For affected_files (Path 2), also handle relative paths:
         // affected_files typically stores relative paths, so check both
-        // exact match and suffix match to cover all cases.
-        let affected_files_clause = if is_relative_file {
+        // exact match and suffix match to cover all cases. A relative one names a file
+        // of the project of its task.
+        let affected_files_clause = if entity_type == "Task" {
+            "WHERE t.id = $entity_id"
+        } else if is_relative_file {
             "WHERE $entity_id_raw IN t.affected_files\n               OR ANY(af IN t.affected_files WHERE af ENDS WITH $entity_id)"
         } else {
-            "WHERE $entity_id IN t.affected_files"
+            r#"WHERE $entity_id IN t.affected_files
+               OR (ANY(af IN t.affected_files WHERE $entity_id ENDS WITH '/' + af)
+                   AND EXISTS {
+                       MATCH (t)<-[:HAS_TASK]-(:Plan)<-[:HAS_PLAN]-(:Project)
+                             -[:CONTAINS]->(:File {path: $entity_id})
+                   })"#
         };
 
         let cypher = format!(
@@ -573,12 +590,14 @@ impl Neo4jClient {
         // entity_type ends up in a label position: only a known label may pass.
         let entity_type = safe_entity_label(entity_type)?;
 
-        let cypher = if entity_type == "File" && !entity_id.starts_with('/') {
+        let relative = entity_type == "File" && !entity_id.starts_with('/');
+        let entity_id = matched_path(entity_id, relative);
+        let cypher = if relative {
             format!(
                 r#"
                 MATCH (d:Decision)-[:AFFECTS]->(e:{}) WHERE e.path ENDS WITH $entity_id
                 AND ($status IS NULL OR d.status = $status)
-                RETURN d
+                RETURN DISTINCT d
                 ORDER BY d.decided_at DESC, d.id DESC
                 "#,
                 entity_type
@@ -597,7 +616,7 @@ impl Neo4jClient {
         };
 
         let q = query(&cypher)
-            .param("entity_id", entity_id.to_string())
+            .param("entity_id", entity_id)
             .param("status", status.to_string());
 
         let mut result = self.graph.execute(q).await?;
@@ -692,7 +711,8 @@ impl Neo4jClient {
         let label = etype.neo4j_label();
         let match_field = etype.match_property();
 
-        let cypher = if matches!(etype, EntityType::File) && !entity_id.starts_with('/') {
+        let relative = matches!(etype, EntityType::File) && !entity_id.starts_with('/');
+        let cypher = if relative {
             // Relative path: match against full absolute paths via ENDS WITH.
             format!(
                 r#"
@@ -719,7 +739,7 @@ impl Neo4jClient {
 
         let q = query(&cypher)
             .param("did", decision_id.to_string())
-            .param("eid", entity_id.to_string())
+            .param("eid", matched_path(entity_id, relative))
             .param("desc", impact_description.unwrap_or("").to_string());
 
         let mut result = self.graph.execute(q).await?;
@@ -752,7 +772,8 @@ impl Neo4jClient {
         let label = etype.neo4j_label();
         let match_field = etype.match_property();
 
-        let cypher = if matches!(etype, EntityType::File) && !entity_id.starts_with('/') {
+        let relative = matches!(etype, EntityType::File) && !entity_id.starts_with('/');
+        let cypher = if relative {
             format!(
                 r#"
                 MATCH (d:Decision {{id: $did}})-[r:AFFECTS]->(e:{label}) WHERE e.path ENDS WITH $eid
@@ -772,7 +793,7 @@ impl Neo4jClient {
 
         let q = query(&cypher)
             .param("did", decision_id.to_string())
-            .param("eid", entity_id.to_string());
+            .param("eid", matched_path(entity_id, relative));
 
         let mut result = self.graph.execute(q).await?;
         match result.next().await? {
@@ -805,8 +826,8 @@ impl Neo4jClient {
             r#"
             MATCH (d:Decision {id: $did})-[r:AFFECTS]->(e)
             RETURN labels(e)[0] AS entity_type,
-                   coalesce(e.path, e.id) AS entity_id,
-                   coalesce(e.name, e.path, e.id) AS entity_name,
+                   coalesce(e.path, e.id, e.hash) AS entity_id,
+                   coalesce(e.name, e.path, e.id, e.hash) AS entity_name,
                    r.impact_description AS impact_description
             ORDER BY entity_type, entity_id
             "#,

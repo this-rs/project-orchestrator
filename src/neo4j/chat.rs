@@ -2642,7 +2642,8 @@ impl Neo4jClient {
             }
         }
 
-        // For symbol types (Function, Struct, Trait, Enum): match on name
+        // For symbol types (Function, Struct, Trait, Enum): match on name, one symbol per
+        // name, of the project of the session when it has one.
         let symbol_types: &[(&str, &str, Vec<String>)] = &[
             ("Function", "name", functions),
             ("Struct", "name", structs),
@@ -2660,9 +2661,14 @@ impl Neo4jClient {
                 r#"
                 MATCH (s:ChatSession {{id: $session_id}})
                 UNWIND $ids AS sym_name
-                MATCH (e:{} {{name: sym_name}})
-                WITH s, e
-                LIMIT 1
+                CALL {{
+                    WITH s, sym_name
+                    MATCH (e:{} {{name: sym_name}})
+                    OPTIONAL MATCH (p:Project {{id: e.project_id}})-[:HAS_CHAT_SESSION]->(s)
+                    RETURN e
+                    ORDER BY p IS NOT NULL DESC, e.id
+                    LIMIT 1
+                }}
                 MERGE (s)-[r:DISCUSSED]->(e)
                 ON CREATE SET r.mention_count = 1,
                              r.first_mentioned_at = datetime(),
@@ -2767,18 +2773,8 @@ impl Neo4jClient {
             r#"
             MATCH (s:ChatSession {id: $session_id})-[r:DISCUSSED]->(e)
             RETURN
-              CASE
-                WHEN e:File THEN 'File'
-                WHEN e:Function THEN 'Function'
-                WHEN e:Struct THEN 'Struct'
-                WHEN e:Trait THEN 'Trait'
-                WHEN e:Enum THEN 'Enum'
-                ELSE 'Unknown'
-              END AS entity_type,
-              CASE
-                WHEN e:File THEN e.path
-                ELSE e.name
-              END AS entity_id,
+              labels(e)[0] AS entity_type,
+              coalesce(e.path, e.name, e.id) AS entity_id,
               r.mention_count AS mention_count,
               toString(r.last_mentioned_at) AS last_mentioned_at,
               CASE WHEN e:Function THEN e.file_path
@@ -2825,7 +2821,7 @@ impl Neo4jClient {
             WITH s ORDER BY s.created_at DESC, s.id DESC LIMIT $max_sessions
             MATCH (s)-[:DISCUSSED]->(f:File)
             WITH DISTINCT f
-            MATCH (f)-[cc:CO_CHANGED]->(f2:File)
+            MATCH (f)-[cc:CO_CHANGED]-(f2:File)
             WHERE cc.count >= 2
             AND NOT f2 = f
             WITH f2.path AS path, max(cc.count) AS count, max(toString(cc.last_at)) AS last_at
@@ -2860,7 +2856,7 @@ impl Neo4jClient {
     ///
     /// Returns `(sessions_processed, entities_found, relations_created)`.
     pub async fn backfill_discussed(&self) -> Result<(usize, usize, usize)> {
-        use crate::chat::entity_extractor;
+        use crate::chat::entity_extractor::entities_of_messages;
         use tracing::{debug, info};
 
         const BATCH_SIZE: usize = 100;
@@ -2897,40 +2893,7 @@ impl Neo4jClient {
 
                 let messages: Vec<String> = row.get("messages").unwrap_or_default();
 
-                // Extract entities from all messages in this session
-                let mut all_entities: Vec<(String, String)> = Vec::new();
-                let mut seen = std::collections::HashSet::new();
-
-                for msg_data in &messages {
-                    // Parse message JSON to get content
-                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(msg_data) {
-                        let content = data
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-
-                        if content.len() < 5 {
-                            continue;
-                        }
-
-                        let entities = entity_extractor::extract_entities(content);
-                        for e in entities {
-                            let label = match e.entity_type {
-                                entity_extractor::EntityType::File => "File",
-                                entity_extractor::EntityType::Function => "Function",
-                                entity_extractor::EntityType::Struct => "Struct",
-                                entity_extractor::EntityType::Trait => "Trait",
-                                entity_extractor::EntityType::Enum => "Enum",
-                                entity_extractor::EntityType::Symbol => "Function",
-                            };
-                            let key = (label.to_string(), e.identifier.clone());
-                            if seen.insert(key.clone()) {
-                                all_entities.push(key);
-                            }
-                        }
-                    }
-                }
-
+                let all_entities = entities_of_messages(&messages);
                 total_entities += all_entities.len();
 
                 if !all_entities.is_empty() {
@@ -3046,7 +3009,7 @@ impl Neo4jClient {
              UNWIND family AS s
              WITH DISTINCT s
              RETURN s.id AS id,
-                    coalesce(s.title, 'Sans titre') AS title,
+                    coalesce(s.title, 'Untitled') AS title,
                     s.model AS model,
                     coalesce(s.message_count, 0) AS message_count,
                     coalesce(s.total_cost_usd, 0.0) AS total_cost_usd,
