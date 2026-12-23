@@ -25,10 +25,12 @@ use nexus_claude::agent::{
     AgentEvent, AgentProvider, AgentSession, CancelScope, Capabilities, InterruptScope,
     PermissionDecision, PermissionScope, PolicyMode, ProviderError, TurnInput,
 };
+use nexus_claude::providers::claude_code::ClaudeCodeProvider;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use super::config::RetryConfig;
+use super::effort::{EffortAnswer, EffortLevel, EffortOrder};
 use super::manager::PermissionDeliveryError;
 use super::manager::{
     CancelTaskResult, CancelToolsResult, ChatManager, CANCEL_TASK_CAP, CANCEL_TASK_WINDOW_SECS,
@@ -663,6 +665,16 @@ pub fn kind_degraded(kind: nexus_claude::agent::ProviderKind, caps: &Capabilitie
     missing
 }
 
+/// Only the emitter of the matching result may retain this receipt. An
+/// out-of-band result must never steal the turn's measurement.
+type ResultWrite = (i64, tokio::sync::watch::Receiver<bool>);
+
+#[derive(Default)]
+struct AppliedWrite {
+    latest: std::sync::Mutex<Option<EffortLevel>>,
+    store: Mutex<()>,
+}
+
 /// What a turn of the agent engine did, for what the host does after it
 /// ([`TurnServices::after_turn`]) — what `stream_response` gathers for its
 /// post-stream steps.
@@ -714,6 +726,15 @@ pub struct TurnOutcome {
     /// `None` quand le fournisseur ne l'a pas rapporté ; jamais un zéro inventé. La mémoire du
     /// routeur s'en sert pour le tour suivant.
     pub prompt_tokens: Option<u64>,
+    /// Sequence and commit signal of the result. A late store write can outlive
+    /// the turn: attaching effort before the result exists silently loses it.
+    pub(crate) result_write: Option<ResultWrite>,
+    /// The turn ended by asking the person something: a question card, or a last line that
+    /// is a question.
+    pub ended_on_question: bool,
+    /// Something of the session still runs in the background (a task of the engine, a
+    /// sub-agent): the turn ended to wait for it.
+    pub background_running: bool,
 }
 
 /// Le préfixe d'un tour pour la mémoire du routeur : `context_tokens`, le préfixe du DERNIER
@@ -776,6 +797,33 @@ pub trait TurnServices: Send + Sync {
     async fn model_after_limit(&self, _session_id: &str, _limit: &ProviderError) -> Option<String> {
         None
     }
+    /// The reasoning effort the engine must be given before the turn that carries `shown`
+    /// (`chat::effort`). `from_person`: the person's message, not one of PO's own.
+    /// `None`: nobody chose one. Default: never.
+    async fn effort_order(
+        &self,
+        _session_id: &str,
+        _shown: &str,
+        _from_person: bool,
+    ) -> Option<EffortOrder> {
+        None
+    }
+    /// The provider's before-turn hook may still route away from the opening model.
+    fn effort_can_move(&self, _session_id: &str) -> bool {
+        false
+    }
+    /// Re-evaluate the original order, not a new message or a new segment.
+    fn effort_after_switch(&self, _model: &str) -> Option<EffortOrder> {
+        None
+    }
+    /// What came of the effort asked; the event to send, if the clients must know.
+    fn effort_answered(&self, _session_id: &str, _answer: EffortAnswer) -> Option<ChatEvent> {
+        None
+    }
+    /// The conversations this session opened (its sub-agents). Default: none.
+    async fn children(&self, _session_id: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// The turn's input, REDUCED, when the provider refused it because the context was
     /// too long: what can leave without losing the task, out and nothing else in.
     /// `None`: nothing to evict.
@@ -822,6 +870,13 @@ pub trait ProviderSource: Send + Sync {
         self.get(provider_id)
     }
 
+    /// The models `provider_id` is known to serve WITHOUT asking it anything: what the
+    /// Claude Code CLI listed when a session opened. Default: none.
+    fn known_models(&self, provider_id: &str) -> Vec<nexus_claude::agent::ModelInfo> {
+        let _ = provider_id;
+        Vec::new()
+    }
+
     /// The lifecycle hooks (`UserPromptSubmit`, `Stop`, `SubagentStop`, `Notification`,
     /// `SessionStart`) the HISTORICAL Claude Code engine serves, as the engine hands them to
     /// `agent_hooks::serve_lifecycle`. The agent engine gets its hooks through the provider's
@@ -848,6 +903,9 @@ struct AskedRequest {
     /// says nothing about it).
     turn: Option<u64>,
 }
+
+/// How long an engine may take to keep a reasoning effort before the turn goes without it.
+const EFFORT_BUDGET: Duration = Duration::from_secs(5);
 
 /// How many answered request ids a session keeps ([`AgentSessionHandle::answers_itself`]).
 const ANSWERED_KEPT: usize = 1024;
@@ -936,6 +994,12 @@ pub struct AgentSessionHandle {
     /// question, so this outlives the turn: it is cleared by the user's next message (the
     /// answer) and read by [`AgentSessionHandle::waiting_on_a_person`].
     question_open: AtomicBool,
+    /// The last effort this engine session kept, and the model it was for.
+    effort_sent: std::sync::Mutex<Option<(Option<EffortLevel>, String)>>,
+    /// Serialize slow confirmation writes; even an older writer reads the latest value.
+    applied_write: Arc<AppliedWrite>,
+    /// The opening model has no effort, but before_turn may still replace it.
+    pending_unsupported: AtomicBool,
     /// Cancelled when the session closes: ends what listens on its behalf (NATS).
     pub closed: tokio_util::sync::CancellationToken,
     /// Continue a turn that stopped on its turn limit: set when the session opens
@@ -1097,10 +1161,14 @@ impl AgentSessionHandle {
     }
 
     pub async fn emit(&self, event: ChatEvent) {
+        self.emit_tracked(event, &mut None).await;
+    }
+
+    async fn emit_tracked(&self, event: ChatEvent, result: &mut Option<ResultWrite>) {
         let timing = self.tool_clock.observe(&event, chrono::Utc::now());
-        let covered = self.emit_one(event).await;
+        let covered = self.emit_one(event, result).await;
         if let Some(timing) = timing {
-            self.emit_one(timing).await;
+            self.emit_one(timing, &mut None).await;
         }
         let Some((covered, cover)) = covered else {
             return;
@@ -1135,16 +1203,19 @@ impl AgentSessionHandle {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&covered);
                 let _ = self
-                    .emit_one(ChatEvent::PermissionDecision {
-                        id: covered,
-                        allow: true,
-                        scope: Some(if cover.lasting {
-                            PermissionAnswerScope::Always
-                        } else {
-                            PermissionAnswerScope::Session
-                        }),
-                        rule: Some(cover.rule),
-                    })
+                    .emit_one(
+                        ChatEvent::PermissionDecision {
+                            id: covered,
+                            allow: true,
+                            scope: Some(if cover.lasting {
+                                PermissionAnswerScope::Always
+                            } else {
+                                PermissionAnswerScope::Session
+                            }),
+                            rule: Some(cover.rule),
+                        },
+                        &mut None,
+                    )
                     .await;
             }
             // Left waiting: the user answers it.
@@ -1251,6 +1322,7 @@ impl AgentSessionHandle {
     async fn emit_one(
         &self,
         mut event: ChatEvent,
+        result: &mut Option<ResultWrite>,
     ) -> Option<(String, super::session_grants::Cover)> {
         self.touch();
         // Provenance of the pages read (`epistemic::web`): recorded from the whole result,
@@ -1290,6 +1362,31 @@ impl AgentSessionHandle {
                         "the active model could not be written on the session"
                     );
                 }
+            }
+        }
+        // The effort the engine confirmed is what the session node says, as its model.
+        if let (ChatEvent::EffortChanged { effort, .. }, Some(uuid)) = (&event, self.uuid) {
+            let state = Arc::clone(&self.applied_write);
+            *state.latest.lock().unwrap_or_else(|p| p.into_inner()) = *effort;
+            let graph = Arc::clone(&self.graph);
+            let budget = super::session_record::RECORD_WRITE_BUDGET;
+            let write = super::post_stream::spawn_write(
+                self.session_id.clone(),
+                "effort_applied",
+                async move {
+                    let _guard = state.store.lock().await;
+                    let latest = *state.latest.lock().unwrap_or_else(|p| p.into_inner());
+                    // Let a late write land without blocking newer writes indefinitely.
+                    tokio::time::timeout(
+                        budget * 2,
+                        graph
+                            .set_chat_session_effort_applied(uuid, latest.map(EffortLevel::as_str)),
+                    )
+                    .await?
+                },
+            );
+            if tokio::time::timeout(budget, write).await.is_err() {
+                tracing::warn!(session_id = %self.session_id, "saving the applied effort is late");
             }
         }
         // What only the session owner knows rides on `system_init`.
@@ -1436,6 +1533,11 @@ impl AgentSessionHandle {
                         .unwrap_or_default(),
                     created_at: chrono::Utc::now(),
                 };
+                let committed = matches!(event, ChatEvent::Result { .. }).then(|| {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    *result = Some((record.seq, rx));
+                    tx
+                });
                 // The store has no timeout of its own, and this write is on the turn's own
                 // path: one call that never answered held the whole turn — and past the
                 // provider's terminal event, nothing was left to free the session (measured
@@ -1456,6 +1558,8 @@ impl AgentSessionHandle {
                         async move {
                             if let Err(e) = graph.store_chat_events(uuid, vec![record]).await {
                                 tracing::warn!(error = %e, "storing a chat event failed");
+                            } else if let Some(tx) = committed {
+                                let _ = tx.send(true);
                             }
                             Ok(())
                         }
@@ -2323,6 +2427,7 @@ impl AgentSessionHandle {
                 }
             }
         }
+        self.apply_effort(shown, from_user).await;
         let input = turn_input(sent, &images);
         // RL5: the turn reserves at the gate before it leaves. A refusal is the typed error the
         // provider would have answered, so it travels the way a failed send always has.
@@ -2335,9 +2440,9 @@ impl AgentSessionHandle {
         // Keep this value even if the operation refuses an advertised positive.
         let image_evidence =
             (!images.is_empty()).then(|| ImageEvidence::from(self.session.capabilities()));
-        // A close while enrichment/admission awaited must not start a turn on
-        // an obsolete execution. The caller retains this exact provider handle.
-        if self.closed.is_cancelled() {
+        // Stop can arrive during image routing, effort discovery or admission,
+        // when there is no provider turn yet for interrupt() to cancel.
+        if self.closed.is_cancelled() || self.interrupted.load(Ordering::SeqCst) {
             self.settle_admission(super::turn_admission::Ending::NeverSent);
             return Ok(None);
         }
@@ -2369,6 +2474,129 @@ impl AgentSessionHandle {
         self.emit(ChatEvent::StreamingStatus { is_streaming: true })
             .await;
         Ok(Some((stream, input)))
+    }
+
+    /// Gives the engine the effort of the turn about to be sent, when it does not have it
+    /// already. What the engine made of it comes with the turn ([`Self::hear_effort`]). A
+    /// failure never holds the turn: it runs at the effort the engine has.
+    async fn apply_effort(&self, shown: &str, from_person: bool) {
+        let Some(services) = &self.services else {
+            return;
+        };
+        let order = services
+            .effort_order(&self.session_id, shown, from_person)
+            .await;
+        self.apply_effort_order(order).await;
+    }
+
+    async fn apply_effort_order(&self, order: Option<EffortOrder>) {
+        self.pending_unsupported.store(false, Ordering::SeqCst);
+        let answer = match order {
+            None => return,
+            Some(EffortOrder::NotSupported) => {
+                // Leaving the last model's sticky override in the SDK would
+                // still send it, even though we are about to report "unsupported".
+                let previous = self
+                    .effort_sent
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|(level, _)| level.is_some());
+                if previous {
+                    match tokio::time::timeout(
+                        EFFORT_BUDGET,
+                        self.session.set_reasoning_effort(None),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            *self.effort_sent.lock().unwrap_or_else(|p| p.into_inner()) = None
+                        }
+                        _ => {
+                            tracing::warn!(session_id = %self.session_id, "could not clear the previous model's effort")
+                        }
+                    }
+                }
+                if self
+                    .services
+                    .as_ref()
+                    .is_some_and(|s| s.effort_can_move(&self.session_id))
+                {
+                    // Only report the catalogue refusal if the turn actually
+                    // runs here and no provider notice supersedes it.
+                    self.pending_unsupported.store(true, Ordering::SeqCst);
+                    return;
+                }
+                EffortAnswer::NotSupported
+            }
+            Some(EffortOrder::Set { level, model }) => {
+                let order = Some((level, model));
+                let sent = || self.effort_sent.lock().unwrap_or_else(|p| p.into_inner());
+                if *sent() == order {
+                    return;
+                }
+                match tokio::time::timeout(EFFORT_BUDGET, self.session.set_reasoning_effort(level))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        *sent() = order;
+                        return;
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(session_id = %self.session_id, ?level, %error, "the reasoning effort was not taken");
+                        EffortAnswer::refused(&error)
+                    }
+                    Err(_) => {
+                        tracing::warn!(session_id = %self.session_id, ?level, "the engine did not take the reasoning effort in time");
+                        EffortAnswer::Failed
+                    }
+                }
+            }
+        };
+        self.say_effort(answer).await;
+    }
+
+    /// Tells the clients what came of the effort asked, when it changed something.
+    async fn say_effort(&self, answer: EffortAnswer) {
+        let event = self
+            .services
+            .as_ref()
+            .and_then(|services| services.effort_answered(&self.session_id, answer));
+        if let Some(event) = event {
+            self.emit(event).await;
+        }
+    }
+
+    /// Whether `event` is what the engine says of the effort asked; said to the clients.
+    async fn hear_effort(&self, event: &AgentEvent) -> bool {
+        let Some(answer) = EffortAnswer::of(event) else {
+            return false;
+        };
+        // The SDK can acknowledge clearing the old model's override
+        // before it says anything about the destination.
+        if !matches!(answer, EffortAnswer::Restored(_)) {
+            self.pending_unsupported.store(false, Ordering::SeqCst);
+        }
+        self.say_effort(answer).await;
+        true
+    }
+
+    /// Whether the session waits for something of its own: a background task of its engine,
+    /// or a sub-agent working in a conversation of its own.
+    async fn background_running(&self) -> bool {
+        if !self.active_background_tasks().await.is_empty() {
+            return true;
+        }
+        let (Some(services), Some(registry)) = (&self.services, self.registry.upgrade()) else {
+            return false;
+        };
+        let children = services.children(&self.session_id).await;
+        let sessions = registry.read().await;
+        children.iter().any(|id| {
+            sessions
+                .get(id)
+                .is_some_and(|child| child.is_streaming.load(Ordering::SeqCst))
+        })
     }
 
     /// Settles the turn admitted last at the gate (RL5), however it ended.
@@ -2409,6 +2637,12 @@ impl AgentSessionHandle {
                     .await;
                 outcome.auto_continue_allowed =
                     self.auto_continue_after(outcome.hit_turn_limit).await;
+                // Why a turn that called no tool stopped: only then does it matter.
+                if outcome.tools.is_empty() {
+                    outcome.ended_on_question = self.question_open.load(Ordering::SeqCst)
+                        || super::effort::ends_on_a_question(&outcome.assistant_text);
+                    outcome.background_running = self.background_running().await;
+                }
                 self.after_turn(&outcome).await;
             }
             let Some(next) = self.next_queued().await else {
@@ -2815,6 +3049,14 @@ impl AgentSessionHandle {
                 // refusal is one more failed call — the detector sees it, and the
                 // hold decides whether the turn goes on (its own budget bounds the
                 // loop) or ends here on the real cause.
+                if self.interrupted.load(Ordering::SeqCst) || self.closed.is_cancelled() {
+                    let stopped = interrupted_done();
+                    let chat_events = self.mapper.lock().await.map(&stopped);
+                    for chat_event in chat_events {
+                        self.emit(chat_event).await;
+                    }
+                    break;
+                }
                 match self.session.send_turn(input.clone()).await {
                     Ok(next) => {
                         stream = Some(next);
@@ -2970,10 +3212,29 @@ impl AgentSessionHandle {
                 if let AgentEvent::ProviderNotice { kind, data } = &event {
                     tracing::info!(kind = %kind, data = %data, "provider_notice");
                 }
+                if self.hear_effort(&event).await {
+                    continue;
+                }
+                if let AgentEvent::ModelChanged { model } = &event {
+                    if self.pending_unsupported.load(Ordering::SeqCst)
+                        && matches!(
+                            self.services
+                                .as_ref()
+                                .and_then(|s| s.effort_after_switch(model)),
+                            Some(EffortOrder::Set { .. })
+                        )
+                    {
+                        self.pending_unsupported.store(false, Ordering::SeqCst);
+                    }
+                }
+                if terminal && self.pending_unsupported.swap(false, Ordering::SeqCst) {
+                    self.say_effort(EffortAnswer::NotSupported).await;
+                }
                 let chat_events = self.mapper.lock().await.map(&event);
                 for chat_event in chat_events {
                     track_turn(&mut outcome, &mut tool_ids, &mut pending_tools, &chat_event);
-                    self.emit(chat_event).await;
+                    self.emit_tracked(chat_event, &mut outcome.result_write)
+                        .await;
                 }
                 if terminal {
                     // The turn is over as far as the provider is concerned; its TAIL
@@ -3015,7 +3276,13 @@ impl AgentSessionHandle {
                                     .set_model_after_limit(&model, switch_reason(&error))
                                     .await
                                 {
-                                    Ok(()) => continue,
+                                    Ok(()) => {
+                                        self.apply_effort_order(
+                                            services.effort_after_switch(&model),
+                                        )
+                                        .await;
+                                        continue;
+                                    }
                                     Err(switch_error) => {
                                         tracing::warn!(
                                             session_id = %self.session_id,
@@ -4110,6 +4377,9 @@ impl AgentRuntime {
             announced_background: std::sync::Mutex::new(Default::default()),
             interrupted: AtomicBool::new(false),
             question_open: AtomicBool::new(false),
+            effort_sent: std::sync::Mutex::new(None),
+            applied_write: Arc::default(),
+            pending_unsupported: AtomicBool::new(false),
             closed: tokio_util::sync::CancellationToken::new(),
             auto_continue: AtomicBool::new(false),
             auto_continue_count: std::sync::atomic::AtomicU32::new(0),
@@ -4265,7 +4535,13 @@ pub(crate) async fn emit_out_of_band(handle: &Arc<AgentSessionHandle>, events: V
     if events.iter().any(process_exited) {
         handle.provider_dead.store(true, Ordering::SeqCst);
     }
-    let events: Vec<AgentEvent> = events.into_iter().map(mask_agent_event).collect();
+    let mut kept = Vec::with_capacity(events.len());
+    for event in events {
+        if !handle.hear_effort(&event).await {
+            kept.push(mask_agent_event(event));
+        }
+    }
+    let events: Vec<AgentEvent> = kept;
     if let Some(services) = &handle.services {
         services.observe_out_of_turn(&handle.session_id, &events);
     }
@@ -4346,7 +4622,7 @@ pub struct BuiltinProviders {
     claude: std::sync::Mutex<(
         Option<String>,
         crate::chat::process_env::LaunchSnapshot,
-        Arc<dyn AgentProvider>,
+        Arc<ClaudeCodeProvider>,
     )>,
 }
 
@@ -4377,8 +4653,8 @@ impl BuiltinProviders {
         path: Option<String>,
         snapshot_path: Option<&str>,
         health_cwd: Option<&std::path::Path>,
-    ) -> Arc<dyn AgentProvider> {
-        use nexus_claude::providers::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
+    ) -> Arc<ClaudeCodeProvider> {
+        use nexus_claude::providers::claude_code::ClaudeCodeConfig;
         use nexus_claude::transport::spawn::LaunchContext;
         let mut config = ClaudeCodeConfig::default();
         // Preserve the configured spelling. A bare/relative CLI is resolved by
@@ -4433,7 +4709,15 @@ impl ProviderSource for BuiltinProviders {
                 ),
             );
         }
-        Some(Arc::clone(&built.2))
+        Some(Arc::clone(&built.2) as Arc<dyn AgentProvider>)
+    }
+
+    fn known_models(&self, provider_id: &str) -> Vec<nexus_claude::agent::ModelInfo> {
+        if provider_id != super::provider::resolver::CLAUDE_CODE {
+            return Vec::new();
+        }
+        let built = self.claude.lock().unwrap_or_else(|e| e.into_inner());
+        built.2.cli_models()
     }
 }
 
@@ -4455,6 +4739,10 @@ pub(crate) mod fake {
         pub permission_answers: StdMutex<Vec<(String, PermissionDecision)>>,
         pub interrupts: StdMutex<Vec<InterruptScope>>,
         pub models: StdMutex<Vec<String>>,
+        /// Every effort asked (`None`: back to the default).
+        pub efforts: StdMutex<Vec<Option<nexus_claude::agent::ReasoningEffort>>>,
+        /// `set_reasoning_effort` answers this error, as long as it is set.
+        pub fail_set_effort: StdMutex<Option<ProviderError>>,
         /// The next `set_model` fails with this error.
         pub fail_set_model: StdMutex<Option<ProviderError>>,
         pub modes: StdMutex<Vec<PolicyMode>>,
@@ -4629,6 +4917,16 @@ pub(crate) mod fake {
             self.state.models.lock().unwrap().push(model.to_string());
             Ok(())
         }
+        async fn set_reasoning_effort(
+            &self,
+            effort: Option<nexus_claude::agent::ReasoningEffort>,
+        ) -> Result<(), ProviderError> {
+            self.state.efforts.lock().unwrap().push(effort);
+            match self.state.fail_set_effort.lock().unwrap().clone() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
         async fn set_policy_mode(
             &self,
             mode: PolicyMode,
@@ -4685,6 +4983,14 @@ pub(crate) mod fake {
         /// The price basis `capabilities(model)` declares per model (`Unknown` for a model
         /// not listed, as before): what decides whether a spend cap can be held.
         pub model_cost: Arc<StdMutex<HashMap<String, nexus_claude::agent::CostBasis>>>,
+        /// What `catalog` answers (empty unless a test lists models).
+        pub catalog: Arc<StdMutex<Vec<ModelInfo>>>,
+        /// `catalog` fails with this error, as long as it is set.
+        pub fail_catalog: Arc<StdMutex<Option<ProviderError>>>,
+        /// The models `known_models` gives (none unless a test names some).
+        pub known: Arc<StdMutex<Vec<ModelInfo>>>,
+        /// `catalog` never answers.
+        pub hang_catalog: Arc<AtomicBool>,
     }
 
     impl FakeProvider {
@@ -4698,6 +5004,10 @@ pub(crate) mod fake {
                 health: Arc::new(StdMutex::new(None)),
                 open_delay: Arc::new(StdMutex::new(None)),
                 model_cost: Arc::new(StdMutex::new(HashMap::new())),
+                catalog: Arc::new(StdMutex::new(Vec::new())),
+                fail_catalog: Arc::new(StdMutex::new(None)),
+                hang_catalog: Arc::new(AtomicBool::new(false)),
+                known: Arc::new(StdMutex::new(Vec::new())),
             }
         }
         pub(crate) fn session(&self) -> Arc<FakeSession> {
@@ -4727,7 +5037,13 @@ pub(crate) mod fake {
                 .unwrap_or_else(|| ProviderHealth::ok(None))
         }
         async fn catalog(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-            Ok(Vec::new())
+            if self.hang_catalog.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if let Some(error) = self.fail_catalog.lock().unwrap().clone() {
+                return Err(error);
+            }
+            Ok(self.catalog.lock().unwrap().clone())
         }
         fn capabilities(&self, model: Option<&str>) -> Capabilities {
             // A local Claude Code takes MCP servers per session: the host gives it the
@@ -4778,6 +5094,10 @@ pub(crate) mod fake {
     impl ProviderSource for FakeProvider {
         fn get(&self, provider_id: &str) -> Option<Arc<dyn AgentProvider>> {
             (provider_id == "claude-code").then(|| Arc::new(self.clone()) as Arc<dyn AgentProvider>)
+        }
+
+        fn known_models(&self, _provider_id: &str) -> Vec<ModelInfo> {
+            self.known.lock().unwrap().clone()
         }
     }
 }
@@ -5220,17 +5540,30 @@ mod turn_race_tests {
     use std::sync::atomic::AtomicBool as StdAtomicBool;
     use tokio::sync::Notify;
 
-    /// Holds the first `prepare` until the test lets it go: the time an
-    /// enrichment of the knowledge graph takes.
+    /// Holds either enrichment or the later effort lookup until the test lets it go.
     #[derive(Default)]
     struct Gate {
         entered: Notify,
         release: Notify,
         passed: StdAtomicBool,
+        wait_for_effort: StdAtomicBool,
     }
 
     #[async_trait::async_trait]
     impl TurnServices for Gate {
+        async fn effort_order(
+            &self,
+            _session_id: &str,
+            _shown: &str,
+            _from_person: bool,
+        ) -> Option<EffortOrder> {
+            if self.wait_for_effort.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            None
+        }
+
         async fn prepare(
             &self,
             _session_id: &str,
@@ -5238,7 +5571,9 @@ mod turn_race_tests {
             sent: &str,
             _turn: &crate::refs::turn::TurnExpansion,
         ) -> String {
-            if !self.passed.swap(true, Ordering::SeqCst) {
+            if !self.wait_for_effort.load(Ordering::SeqCst)
+                && !self.passed.swap(true, Ordering::SeqCst)
+            {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
@@ -5306,7 +5641,17 @@ mod turn_race_tests {
     /// session stops streaming — the Claude Code engine breaks such a stream at once.
     #[tokio::test]
     async fn a_stop_while_a_turn_is_prepared_stops_that_turn() {
+        stop_before_send(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_effort_discovery_prevents_the_send() {
+        stop_before_send(true).await;
+    }
+
+    async fn stop_before_send(during_effort: bool) {
         let (provider, gate, handle) = rig().await;
+        gate.wait_for_effort.store(during_effort, Ordering::SeqCst);
         let first = {
             let handle = Arc::clone(&handle);
             tokio::spawn(async move { handle.send_message("first").await })
@@ -7896,6 +8241,8 @@ mod answered_tests {
         /// Models `model_after_limit` names, popped one per call (`Vec::default()` = no switch,
         /// which is what every other test gets).
         after_limit_models: StdMutex<Vec<String>>,
+        routing_from_plain: AtomicBool,
+        effort_answers: StdMutex<Vec<EffortAnswer>>,
         /// Inputs `adapt_context` returns, popped one per call (`Vec::default()` = nothing to
         /// evict, which is what every other test gets).
         evicted_inputs: StdMutex<Vec<TurnInput>>,
@@ -7937,6 +8284,29 @@ mod answered_tests {
             } else {
                 Some(models.remove(0))
             }
+        }
+        async fn effort_order(
+            &self,
+            _session_id: &str,
+            _shown: &str,
+            _from_person: bool,
+        ) -> Option<EffortOrder> {
+            self.routing_from_plain
+                .load(Ordering::SeqCst)
+                .then_some(EffortOrder::NotSupported)
+        }
+        fn effort_can_move(&self, _: &str) -> bool {
+            self.routing_from_plain.load(Ordering::SeqCst)
+        }
+        fn effort_answered(&self, _: &str, answer: EffortAnswer) -> Option<ChatEvent> {
+            self.effort_answers.lock().unwrap().push(answer);
+            None
+        }
+        fn effort_after_switch(&self, model: &str) -> Option<EffortOrder> {
+            Some(EffortOrder::Set {
+                level: Some(EffortLevel::Medium),
+                model: model.to_owned(),
+            })
         }
         async fn adapt_context(&self, _session_id: &str, _input: &TurnInput) -> Option<TurnInput> {
             let mut inputs = self.evicted_inputs.lock().unwrap();
@@ -8450,6 +8820,36 @@ mod answered_tests {
         seen
     }
 
+    #[tokio::test]
+    async fn effort_is_reported_for_the_routed_model_not_the_opening_one() {
+        let (provider, handle, host) = session(0).await;
+        host.routing_from_plain.store(true, Ordering::SeqCst);
+        let accepted = AgentEvent::ProviderNotice {
+            kind: "reasoning_effort_applied".into(),
+            data: serde_json::json!({"applied":"medium"}),
+        };
+        play_events(
+            &provider,
+            &handle,
+            vec![vec![
+                AgentEvent::ModelChanged { model: "m2".into() },
+                accepted,
+                done(false, None),
+            ]],
+        )
+        .await;
+        assert_eq!(
+            *host.effort_answers.lock().unwrap(),
+            [EffortAnswer::Applied(Some(EffortLevel::Medium))]
+        );
+        host.effort_answers.lock().unwrap().clear();
+        play_events(&provider, &handle, vec![vec![done(false, None)]]).await;
+        assert_eq!(
+            *host.effort_answers.lock().unwrap(),
+            [EffortAnswer::NotSupported]
+        );
+    }
+
     /// A2/D1: partial text then a transient 429 is retried — the prefix stays and
     /// the assistant content resumes on the same turn, which answers once.
     #[tokio::test]
@@ -8926,6 +9326,11 @@ mod answered_tests {
             provider.state.turns_started.lock().unwrap().len(),
             2,
             "the refused turn and its one replayed switch"
+        );
+        assert_eq!(
+            *provider.state.efforts.lock().unwrap(),
+            vec![Some(EffortLevel::Medium)],
+            "the replay uses the destination model's effort"
         );
         assert_eq!(
             host.seen(),

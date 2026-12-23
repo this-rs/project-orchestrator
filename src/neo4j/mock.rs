@@ -196,6 +196,8 @@ pub struct MockGraphStore {
     /// Names of the reads that must fail (see `log_read`, and `list_all_triggers`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
+    /// What each recorded turn ran at, by session and `result` event seq.
+    pub turn_efforts: RwLock<HashMap<(Uuid, i64), crate::chat::effort::TurnEffort>>,
     /// The `shell_moved` flag of each chat session (absent: never written).
     pub session_shell_moved: RwLock<HashMap<Uuid, bool>>,
     /// PlanRun states (Runner)
@@ -657,6 +659,7 @@ impl MockGraphStore {
             read_log: std::sync::Mutex::new(Vec::new()),
             fail_reads: std::sync::Mutex::new(std::collections::HashSet::new()),
             chat_events: RwLock::new(HashMap::new()),
+            turn_efforts: RwLock::new(HashMap::new()),
             session_shell_moved: RwLock::new(HashMap::new()),
             plan_runs: RwLock::new(HashMap::new()),
             frozen_active_plan_runs: std::sync::Mutex::new(None),
@@ -17273,6 +17276,76 @@ impl ChatStore for MockGraphStore {
         session.routed_by = routed_by.map(str::to_owned);
         session.updated_at = Utc::now();
         Ok(true)
+    }
+
+    async fn update_chat_session_effort(&self, id: Uuid, effort: Option<&str>) -> Result<bool> {
+        let mut sessions = self.chat_sessions.write().await;
+        let Some(session) = sessions.get_mut(&id) else {
+            return Ok(false);
+        };
+        session.effort = effort.map(str::to_owned);
+        session.updated_at = Utc::now();
+        Ok(true)
+    }
+
+    async fn set_chat_session_effort_applied(&self, id: Uuid, applied: Option<&str>) -> Result<()> {
+        if let Some(session) = self.chat_sessions.write().await.get_mut(&id) {
+            session.effort_applied = applied.map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    async fn record_turn_effort(
+        &self,
+        session_id: Uuid,
+        seq: i64,
+        turn: &crate::chat::effort::TurnEffort,
+    ) -> Result<()> {
+        // Like the graph: only on a stored `result` event.
+        let stored = self
+            .chat_events
+            .read()
+            .await
+            .get(&session_id)
+            .is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|e| e.seq == seq && e.event_type == "result")
+            });
+        if stored {
+            self.turn_efforts
+                .write()
+                .await
+                .insert((session_id, seq), turn.clone());
+        }
+        Ok(())
+    }
+
+    async fn turn_effort_stalls(&self) -> Result<Vec<crate::chat::effort::EffortStallRow>> {
+        let mut rows: std::collections::BTreeMap<_, (i64, i64, i64)> = Default::default();
+        for turn in self.turn_efforts.read().await.values() {
+            let row = rows
+                .entry((turn.effort.clone(), turn.source.clone(), turn.model.clone()))
+                .or_default();
+            row.0 += 1;
+            row.1 += i64::from(turn.tool_calls == 0);
+            row.2 += i64::from(turn.stalled);
+        }
+        Ok(rows
+            .into_iter()
+            .map(
+                |((effort, source, model), (turns, turns_without_tools, stalled))| {
+                    crate::chat::effort::EffortStallRow {
+                        effort,
+                        source,
+                        model,
+                        turns,
+                        turns_without_tools,
+                        stalled,
+                    }
+                },
+            )
+            .collect())
     }
 
     async fn update_chat_session_provider(

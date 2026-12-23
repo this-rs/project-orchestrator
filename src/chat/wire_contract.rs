@@ -21,6 +21,7 @@
 use crate::neo4j::traits::*;
 
 use crate::api::ws_chat_handler::WsChatClientMessage;
+use crate::chat::effort::{EffortLevel, EffortSource};
 use crate::chat::message_attachments::MessageAttachment;
 use crate::chat::types::{
     BackgroundTaskInfo, BackgroundTaskKind, BackgroundTool, ChatEvent, PendingQueueEntry,
@@ -50,7 +51,7 @@ const UPDATE_COMMAND: &str = "UPDATE_CHAT_CONTRACT=1 cargo test --lib chat::wire
 
 /// Every `ChatEvent` tag the examples must cover. Adding a variant means
 /// adding its tag here AND its examples in [`server_examples`].
-const EXPECTED_SERVER_TAGS: [&str; 41] = [
+const EXPECTED_SERVER_TAGS: [&str; 42] = [
     "active_tasks_update",
     "ask_user_question",
     "assistant_text",
@@ -62,6 +63,7 @@ const EXPECTED_SERVER_TAGS: [&str; 41] = [
     "compaction_recovery",
     "compaction_started",
     "conversation_relayed",
+    "effort_changed",
     "error",
     "model_changed",
     "pending_queue",
@@ -139,6 +141,7 @@ fn variant_tag(e: &ChatEvent) -> &'static str {
         ChatEvent::PermissionDecision { .. } => "permission_decision",
         ChatEvent::PermissionModeChanged { .. } => "permission_mode_changed",
         ChatEvent::ModelChanged { .. } => "model_changed",
+        ChatEvent::EffortChanged { .. } => "effort_changed",
         ChatEvent::CompactionStarted { .. } => "compaction_started",
         ChatEvent::CompactionRecovery { .. } => "compaction_recovery",
         ChatEvent::CompactBoundary { .. } => "compact_boundary",
@@ -608,6 +611,20 @@ fn server_examples() -> Vec<ServerExample> {
             model: s("example-model-large"),
             reason: None,
         }),
+        ServerExample::new(
+            ChatEvent::EffortChanged {
+                effort: Some(EffortLevel::High),
+                requested: Some(EffortLevel::Xhigh),
+                source: EffortSource::User,
+                reason: Some(s("not_supported")),
+            },
+            ChatEvent::EffortChanged {
+                effort: None,
+                requested: None,
+                source: EffortSource::Default,
+                reason: None,
+            },
+        ),
         ServerExample::same(ChatEvent::CompactionStarted { trigger: s("auto") }),
         ServerExample::same(ChatEvent::CompactionRecovery {
             hint_tokens: 1_850,

@@ -436,6 +436,11 @@ pub struct ChatRequest {
     /// conversation runs on ONE provider, moving it is `switch-provider`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_pool: Option<Vec<RoutingPoolEntry>>,
+    /// Reasoning effort of the conversation: `low`, `medium`, `high`, `xhigh`, `max`, or
+    /// `auto` (PO chooses, segment by segment). Absent: nothing is asked of the engine. Only
+    /// read when a conversation opens; later, `PUT /api/chat/sessions/{id}/effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Model alias set on the task (A16 level "task"). Internal.
     #[serde(skip)]
     pub task_alias: Option<String>,
@@ -1064,6 +1069,18 @@ pub enum ChatEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The engine confirmed another reasoning effort, or could not take the one asked
+    /// (`chat::effort`).
+    EffortChanged {
+        /// Level the engine confirmed; `null`: none, or it did not say.
+        effort: Option<super::effort::EffortLevel>,
+        /// Level asked, before the model's own limits; `null`: back to the default.
+        requested: Option<super::effort::EffortLevel>,
+        source: super::effort::EffortSource,
+        /// `segment_simple`, `segment_ordinary`, `segment_complex`, `stalled_turn` or
+        /// `not_supported`; `null` when there is nothing to explain.
+        reason: Option<String>,
+    },
     /// Context window compaction is starting (emitted via PreCompact hook)
     CompactionStarted {
         /// Compaction trigger: "auto" or "manual"
@@ -1453,6 +1470,7 @@ impl ChatEvent {
             ChatEvent::PermissionDecision { .. } => "permission_decision",
             ChatEvent::PermissionModeChanged { .. } => "permission_mode_changed",
             ChatEvent::ModelChanged { .. } => "model_changed",
+            ChatEvent::EffortChanged { .. } => "effort_changed",
             ChatEvent::CompactionStarted { .. } => "compaction_started",
             ChatEvent::CompactionRecovery { .. } => "compaction_recovery",
             ChatEvent::CompactBoundary { .. } => "compact_boundary",
@@ -1566,6 +1584,15 @@ impl ChatEvent {
             ChatEvent::ModelChanged { model, reason } => Some(format!(
                 "model_changed:{}:{}",
                 model,
+                reason.as_deref().unwrap_or("")
+            )),
+            ChatEvent::EffortChanged {
+                effort,
+                requested,
+                source,
+                reason,
+            } => Some(format!(
+                "effort_changed:{effort:?}:{requested:?}:{source:?}:{}",
                 reason.as_deref().unwrap_or("")
             )),
             ChatEvent::CompactionStarted { trigger } => {
@@ -1902,6 +1929,13 @@ pub struct ChatSession {
     /// The models PO may route this conversation among (`mixed`), as ticked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_pool: Option<Vec<RoutingPoolEntry>>,
+    /// Reasoning effort the person chose: `auto` or a level (`chat::effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Last level the engine confirmed. It can differ from `effort`: the model did not take
+    /// it, or no turn has run since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_applied: Option<String>,
     /// `"claude_code"` on a READ-ONLY mirror of a Claude Code sub-agent (`chat::mirror`,
     /// P18c): its thread is copied from its parent's stream, it has no process, a message
     /// sent to it is refused (409 `mirror_read_only`). Omitted for every other session.
@@ -3515,6 +3549,8 @@ mod tests {
     #[test]
     fn test_chat_session_serde_roundtrip() {
         let session = ChatSession {
+            effort: None,
+            effort_applied: None,
             has_owner: false,
             mirror_of: None,
             routing_mode: None,
@@ -3745,6 +3781,8 @@ mod tests {
     #[test]
     fn test_chat_session_with_workspace_and_add_dirs() {
         let session = ChatSession {
+            effort: None,
+            effort_applied: None,
             has_owner: false,
             mirror_of: None,
             routing_mode: None,

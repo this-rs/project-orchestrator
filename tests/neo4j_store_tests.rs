@@ -1245,6 +1245,8 @@ async fn test_segment_store_round_trips_and_replaces() {
 
 fn a_chat_session(project_slug: Option<&str>) -> ChatSessionNode {
     ChatSessionNode {
+        effort: None,
+        effort_applied: None,
         id: Uuid::new_v4(),
         cli_session_id: None,
         project_slug: project_slug.map(str::to_string),

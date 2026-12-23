@@ -3377,6 +3377,127 @@ pub mod conformance {
         drop_scope_fixture(store, f).await;
     }
 
+    /// The effort chosen and the effort applied are kept apart, each cleared alone; a turn
+    /// is recorded on its `result` event only, and the stalls are counted by effort.
+    pub async fn check_effort_of_a_session_and_its_turns(store: &dyn GraphStore) {
+        use project_orchestrator::chat::effort::TurnEffort;
+        use project_orchestrator::neo4j::models::ChatEventRecord;
+        // The report covers the whole store: this model names this run's rows.
+        let model = format!("conformance-{}", Uuid::new_v4());
+        let session = project_orchestrator::neo4j::models::ChatSessionNode {
+            effort: None,
+            effort_applied: None,
+            id: Uuid::new_v4(),
+            cli_session_id: None,
+            project_slug: None,
+            workspace_slug: None,
+            cwd: "/tmp/conformance".to_string(),
+            title: None,
+            model: model.clone(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            message_count: 0,
+            total_cost_usd: None,
+            conversation_id: None,
+            preview: None,
+            permission_mode: None,
+            add_dirs: None,
+            spawned_by: None,
+            provider_id: None,
+            routed_by: None,
+            capabilities: None,
+            engine: None,
+            resume_token: None,
+            execution_place: Default::default(),
+            project_inferred: false,
+            access: Default::default(),
+            owner: None,
+            file_scope_lifted: false,
+            mirror_of: None,
+            routing_pool: None,
+            routing_mode: None,
+        };
+        let id = session.id;
+        store.create_chat_session(&session).await.unwrap();
+        let read = || async {
+            let node = store.get_chat_session(id).await.unwrap().unwrap();
+            (node.effort, node.effort_applied)
+        };
+        assert_eq!(read().await, (None, None));
+        assert!(store
+            .update_chat_session_effort(id, Some("auto"))
+            .await
+            .unwrap());
+        store
+            .set_chat_session_effort_applied(id, Some("medium"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read().await,
+            (Some("auto".to_string()), Some("medium".to_string()))
+        );
+        assert!(store.update_chat_session_effort(id, None).await.unwrap());
+        assert_eq!(read().await, (None, Some("medium".to_string())));
+        store
+            .set_chat_session_effort_applied(id, None)
+            .await
+            .unwrap();
+        assert_eq!(read().await, (None, None), "cleared reads as absent");
+        assert!(
+            !store
+                .update_chat_session_effort(Uuid::new_v4(), Some("low"))
+                .await
+                .unwrap(),
+            "an unknown session is said"
+        );
+
+        let events = ["result", "assistant_text", "result", "result"]
+            .iter()
+            .zip(1..)
+            .map(|(event_type, seq)| ChatEventRecord {
+                id: Uuid::new_v4(),
+                session_id: id,
+                seq,
+                event_type: event_type.to_string(),
+                data: "{}".to_string(),
+                created_at: Utc::now(),
+            })
+            .collect();
+        store.store_chat_events(id, events).await.unwrap();
+        for (seq, effort, tool_calls, stalled) in [
+            (1, "low", 0, true),
+            (2, "low", 0, true),
+            (3, "low", 2, false),
+            (4, "high", 0, false),
+        ] {
+            let turn = TurnEffort {
+                effort: effort.to_string(),
+                source: "auto".to_string(),
+                model: model.clone(),
+                tool_calls,
+                stalled,
+            };
+            store.record_turn_effort(id, seq, &turn).await.unwrap();
+        }
+        let rows: Vec<_> = store
+            .turn_effort_stalls()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.model == model)
+            .map(|row| {
+                assert_eq!(row.source, "auto");
+                (row.effort, row.turns, row.turns_without_tools, row.stalled)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![("high".to_string(), 1, 1, 0), ("low".to_string(), 2, 1, 1)],
+            "the event that is not a `result` records nothing"
+        );
+        store.delete_chat_session(id).await.unwrap();
+    }
+
     /// An outcome moves energy and success rate, both bounded in [0, 1], and
     /// counts one activation.
     pub async fn check_record_persona_outcome(store: &dyn GraphStore) {
@@ -4054,6 +4175,7 @@ macro_rules! all_checks {
                 check_scope_entities_workspace_consent_exclusion,
                 check_personas_for_entities,
                 check_record_persona_outcome,
+                check_effort_of_a_session_and_its_turns,
                 check_milestone_counts_a_task_reached_twice_once,
                 check_project_progress_counts_the_pending_tasks,
                 check_project_dependencies_have_both_ends_in_the_project,

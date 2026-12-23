@@ -2225,6 +2225,7 @@ fn delegation_chat_request(
     default_mode: &str,
 ) -> Result<crate::chat::types::ChatRequest, crate::chat::envelope::EnvelopeError> {
     let mut request = crate::chat::types::ChatRequest {
+        effort: None,
         file_scope_lifted: false,
         access: None,
         routing_pool: None,
@@ -9096,6 +9097,9 @@ pub enum AppError {
     /// carries its own status, a stable `code`, the provider concerned and a
     /// suggested action (decision A29).
     Provider(Box<crate::chat::provider::errors::OpenFailure>),
+    /// The reasoning effort asked for a conversation was refused (400, or 404 without a
+    /// session): `{error, code, retryable}`, with `supported` when the model takes others.
+    Effort(crate::chat::effort::SessionEffortError),
     /// The `refs` of a chat message are malformed: HTTP 400 with the body
     /// `{error, code: "refs_invalid", reason, index?}` pinned by
     /// `tests/fixtures/refs/errors.json`. A variant of its own because every
@@ -9154,6 +9158,13 @@ impl IntoResponse for AppError {
                 let status = StatusCode::from_u16(failure.status)
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 return (status, Json(failure.to_json())).into_response();
+            }
+            AppError::Effort(refusal) => {
+                let status = match refusal {
+                    crate::chat::effort::SessionEffortError::NotFound => StatusCode::NOT_FOUND,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return (status, Json(refusal.to_json())).into_response();
             }
             AppError::RefsInvalid(body) => {
                 return (StatusCode::BAD_REQUEST, Json(*body)).into_response();

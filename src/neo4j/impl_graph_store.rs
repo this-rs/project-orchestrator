@@ -3681,6 +3681,35 @@ impl ChatStore for Neo4jClient {
             .await
     }
 
+    async fn update_chat_session_effort(
+        &self,
+        id: Uuid,
+        effort: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        self.update_chat_session_effort(id, effort).await
+    }
+
+    async fn set_chat_session_effort_applied(
+        &self,
+        id: Uuid,
+        applied: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.set_chat_session_effort_applied(id, applied).await
+    }
+
+    async fn record_turn_effort(
+        &self,
+        session_id: Uuid,
+        seq: i64,
+        turn: &crate::chat::effort::TurnEffort,
+    ) -> anyhow::Result<()> {
+        self.record_turn_effort(session_id, seq, turn).await
+    }
+
+    async fn turn_effort_stalls(&self) -> anyhow::Result<Vec<crate::chat::effort::EffortStallRow>> {
+        self.turn_effort_stalls().await
+    }
+
     async fn update_chat_session_provider(
         &self,
         id: Uuid,

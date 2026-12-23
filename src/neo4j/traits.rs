@@ -3533,6 +3533,25 @@ pub trait ChatStore: Send + Sync {
         routed_by: Option<&str>,
     ) -> Result<bool>;
 
+    /// Replace the reasoning effort chosen for ONE conversation (`auto` or a level, `None` =
+    /// cleared). `false` when the session does not exist.
+    async fn update_chat_session_effort(&self, id: Uuid, effort: Option<&str>) -> Result<bool>;
+
+    /// Record the reasoning effort an engine confirmed for a session (`None`: none).
+    async fn set_chat_session_effort_applied(&self, id: Uuid, applied: Option<&str>) -> Result<()>;
+
+    /// Record on the stored `result` event `seq` of a session what the turn it closes ran
+    /// at (`chat::effort::TurnEffort`). A missing event is not an error.
+    async fn record_turn_effort(
+        &self,
+        session_id: Uuid,
+        seq: i64,
+        turn: &crate::chat::effort::TurnEffort,
+    ) -> Result<()>;
+
+    /// The recorded turns grouped by effort, source and model.
+    async fn turn_effort_stalls(&self) -> Result<Vec<crate::chat::effort::EffortStallRow>>;
+
     /// Re-target a chat session IN PLACE to another provider (B-SW phase 1): set
     /// `provider_id`, `model`, `routed_by` and `engine`, and clear the provider-specific
     /// fields that do not survive a move across provider families (`resume_token`,

@@ -658,6 +658,9 @@ pub(crate) struct TurnRouter {
     /// its model may still change.
     moved_in: AtomicBool,
     predecided: Mutex<Option<PreDecided>>,
+    /// The session sets its sticky effort before this hook picks a model.
+    /// A new model can need a different level on this very turn.
+    effort: Mutex<std::sync::Weak<super::effort::EffortControl>>,
     /// The last decision asked for a turn, with the turn's index: the decision a change of
     /// model comes from, which the host marks not applied when the change cannot be sent
     /// ([`TurnRouter::decision_of_turn`]).
@@ -779,6 +782,15 @@ fn snapshot_last_turn(snapshot: &SegmentsSnapshot) -> Option<u32> {
 }
 
 impl TurnRouter {
+    pub(crate) fn can_route_model(&self) -> bool {
+        let routing = routing_of(self, &locked(&self.choice));
+        routing.auto && routing.model
+    }
+
+    pub(crate) fn bind_effort(&self, control: &Arc<super::effort::EffortControl>) {
+        *locked(&self.effort) = Arc::downgrade(control);
+    }
+
     pub(crate) fn new(spec: TurnRouterSpec) -> Self {
         // The relayed turn runs on the pair the move chose: nothing to ask. It is always the
         // target provider's FIRST turn (index 0, whatever the conversation's carried counter
@@ -835,6 +847,7 @@ impl TurnRouter {
             manual: AtomicBool::new(false),
             moved_in: AtomicBool::new(spec.moved_in),
             predecided: Mutex::new(predecided),
+            effort: Mutex::default(),
             decided: Mutex::new(None),
             last_message: Mutex::new(None),
             last_has_images: AtomicBool::new(false),
@@ -1467,7 +1480,18 @@ pub(crate) async fn directive_for_turn(router: &TurnRouter, ctx: &TurnContext) -
                 &pick.model,
                 class,
             );
-            TurnDirective::model(pick.model)
+            use super::effort::EffortOrder;
+            let directive = TurnDirective::model(pick.model.clone());
+            match locked(&router.effort)
+                .upgrade()
+                .and_then(|control| control.for_model(&pick.model))
+            {
+                Some(EffortOrder::Set {
+                    level: Some(level), ..
+                }) => directive.with_reasoning_effort(level),
+                Some(EffortOrder::NotSupported) => directive.without_reasoning_effort(),
+                _ => directive,
+            }
         }
         _ => TurnDirective::none(),
     }
@@ -3294,6 +3318,58 @@ mod provider_move_tests {
                 .ok()
                 .unwrap()
         })
+    }
+
+    #[tokio::test]
+    async fn the_routed_model_gets_its_own_effort_on_the_first_turn() {
+        use crate::chat::effort::{EffortCatalog, EffortControl, EffortLevel, EffortOrder};
+        let router = full_auto(picking_model("m2"));
+        let mut node = crate::test_helpers::test_chat_session(None);
+        node.model = "m".into();
+        node.effort = Some("high".into());
+        let catalog = Arc::new(EffortCatalog::default());
+        let mut first = nexus_claude::agent::ModelInfo::new("m");
+        first.supported_efforts = Some(Vec::new());
+        let mut second = nexus_claude::agent::ModelInfo::new("m2");
+        second.supported_efforts = Some(vec![EffortLevel::Medium, EffortLevel::High]);
+        catalog.keep("local", &[first, second]);
+        let control = Arc::new(EffortControl::new(catalog, None, "local", &node, None));
+        router.bind_effort(&control);
+        assert_eq!(
+            control.next_turn("go", true),
+            Some(EffortOrder::NotSupported)
+        );
+        let directive = directive_for_turn(&router, &TurnContext::new(1, "m")).await;
+        assert_eq!(directive.model.as_deref(), Some("m2"));
+        assert_eq!(directive.reasoning_effort, Some(EffortLevel::High));
+    }
+
+    #[tokio::test]
+    async fn a_routed_model_without_effort_must_not_inherit_the_previous_setting() {
+        use crate::chat::effort::{EffortCatalog, EffortControl, EffortLevel, EffortOrder};
+        let router = full_auto(picking_model("plain"));
+        let mut node = crate::test_helpers::test_chat_session(None);
+        node.model = "m".into();
+        node.effort = Some("high".into());
+        let catalog = Arc::new(EffortCatalog::default());
+        let mut first = nexus_claude::agent::ModelInfo::new("m");
+        first.supported_efforts = Some(vec![EffortLevel::High]);
+        let mut plain = nexus_claude::agent::ModelInfo::new("plain");
+        plain.supported_efforts = Some(Vec::new());
+        catalog.keep("local", &[first, plain]);
+        let control = Arc::new(EffortControl::new(catalog, None, "local", &node, None));
+        router.bind_effort(&control);
+        assert!(matches!(
+            control.next_turn("go", true),
+            Some(EffortOrder::Set {
+                level: Some(EffortLevel::High),
+                ..
+            })
+        ));
+        let directive = directive_for_turn(&router, &TurnContext::new(1, "m")).await;
+        assert_eq!(directive.model.as_deref(), Some("plain"));
+        assert!(directive.omit_reasoning_effort);
+        assert_eq!(directive.reasoning_effort, None);
     }
 
     #[tokio::test]

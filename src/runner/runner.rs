@@ -3772,6 +3772,7 @@ impl PlanRunner {
             None => None,
         };
         let request = ChatRequest {
+            effort: None,
             file_scope_lifted: false,
             access: None,
             routing_pool: None,
@@ -11148,6 +11149,7 @@ mod tests {
     fn only_the_runs_provider_falls_back_and_only_on_a_health_failure() {
         use nexus_claude::agent::ProviderError;
         let mut request = crate::chat::types::ChatRequest {
+            effort: None,
             file_scope_lifted: false,
             access: None,
             routing_pool: None,
