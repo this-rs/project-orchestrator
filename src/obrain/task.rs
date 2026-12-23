@@ -587,7 +587,7 @@ impl IndexTaches {
     }
 
     /// The tasks of a plan, in the plan-task order.
-    fn taches_du_plan(&self, plan: Uuid) -> Vec<&TaskNode> {
+    pub(super) fn taches_du_plan(&self, plan: Uuid) -> Vec<&TaskNode> {
         let mut v = self.taches_du_plan_brutes(plan);
         v.sort_by(|a, b| ordre_du_plan(a, b));
         v

@@ -5341,7 +5341,7 @@ mod with_the_feature {
             format!("{err:#}").contains("l'analyse, non portée"),
             "{err:#}"
         );
-        assert_eq!(refusees_code().len(), 13);
+        assert_eq!(refusees_code().len(), 12);
         assert!(refusees_code().iter().all(|m| m.starts_with("CodeStore::")));
         assert!(refusees_code()
             .iter()
@@ -6689,73 +6689,50 @@ mod with_the_feature {
         assert!(store.get_feature_graph(fg.id).await.unwrap().is_none());
     }
 
-    /// A persona creation, and a feature-graph creation, interrupted at every step
-    /// reopen to a consistent base: the draft is deleted with its edges, or the node
-    /// is whole when the commit point was passed.
+    /// A persona creation, and a feature-graph creation, cut before each of their engine writes: once
+    /// reopened nothing is left of it, and its id is free again.
     #[tokio::test]
     async fn an_interrupted_persona_or_feature_graph_creation_reopens_consistently() {
         let dir = tempfile::tempdir().unwrap();
-        let mut points = vec![Interruption::ApresLeNoeud, Interruption::ApresLeMarqueur];
-        points.extend((1..=25).map(Interruption::ApresLaPropriete));
-        points.extend([
-            Interruption::AvantLeRetraitDuMarqueur,
-            Interruption::ApresLeRetraitDuMarqueur,
-        ]);
-        let mut touches = 0;
-        for (k, point) in points.iter().copied().enumerate() {
-            for graphe in [false, true] {
-                let base = dir.path().join(format!("p-{k}-{graphe}"));
-                let store = open(&base).await;
-                let p = a_project("interrupted");
-                store.create_project(&p).await.unwrap();
-                let persona = a_persona(Some(p.id), "draft", 0.5);
-                let fg = a_feature_graph(p.id, "draft");
-                store.interrompre_au_prochain(point);
-                let issue = if graphe {
-                    store.create_feature_graph(&fg).await
-                } else {
-                    store.create_persona(&persona).await
+        let mut writes = Vec::new();
+        for graph in [false, true] {
+            let base = dir.path().join(format!("base-{graph}"));
+            let mut store = open(&base).await;
+            let p = a_project("interrupted");
+            store.create_project(&p).await.unwrap();
+            let persona = a_persona(Some(p.id), "draft", 0.5);
+            let fg = a_feature_graph(p.id, "draft");
+            for k in 1.. {
+                store.interrompre_au_prochain(Interruption::AvantEtape(k));
+                let created = match graph {
+                    true => store.create_feature_graph(&fg).await,
+                    false => store.create_persona(&persona).await,
                 };
-                if issue.is_ok() {
-                    store.close().await.unwrap();
-                    continue;
+                if created.is_ok() {
+                    writes.push(k - 1);
+                    break;
                 }
-                touches += 1;
-                assert!(store.get_persona(persona.id).await.unwrap().is_none());
-                assert!(store.get_feature_graph(fg.id).await.unwrap().is_none());
                 store.close().await.unwrap();
                 drop(store);
-
-                let store = open(&base).await;
-                let rapport = store.rapport_d_ouverture().clone();
-                assert!(rapport.en_quarantaine.is_empty(), "{point:?}: {rapport:?}");
-                let present = if graphe {
-                    store.get_feature_graph(fg.id).await.unwrap().is_some()
-                } else {
-                    store.get_persona(persona.id).await.unwrap().is_some()
+                store = open(&base).await;
+                let expected = RapportOuverture {
+                    brouillons_supprimes: usize::from(k > 1),
+                    ..Default::default()
                 };
-                if point == Interruption::ApresLeRetraitDuMarqueur {
-                    assert!(present, "{point:?}");
-                } else {
-                    assert_eq!(rapport.brouillons_supprimes, 1, "{point:?}: {rapport:?}");
-                    assert!(!present, "{point:?}");
-                    // The draft and its BELONGS_TO edge are gone: the id is free again.
-                    if graphe {
-                        store.create_feature_graph(&fg).await.unwrap();
-                    } else {
-                        store.create_persona(&persona).await.unwrap();
-                    }
-                }
-                store.close().await.unwrap();
+                assert_eq!(*store.rapport_d_ouverture(), expected, "{k}");
+                let (personas, _) = store.list_personas(p.id, None, 10, 0).await.unwrap();
+                let graphs = store.list_feature_graphs(None).await.unwrap();
+                assert!(personas.is_empty() && graphs.is_empty(), "{k}");
             }
+            store.close().await.unwrap();
         }
-        // Persona: 16 properties written here; feature graph: 9.
-        assert!(touches >= 30, "the points were reached: {touches}");
+        // The node, its marker, its properties, the edge to its project, the marker.
+        assert_eq!(writes, [2 + 16 + 2, 2 + 9 + 2]);
     }
 
-    /// A foreign base: unreadable Persona and FeatureGraph nodes are quarantined (named,
-    /// left untouched, their ids reserved); a persona that KNOWS a file and a graph that
-    /// INCLUDES an entity are served as nodes, and their code-dependent views refuse by name.
+    /// A foreign base: unreadable Persona and FeatureGraph nodes are quarantined (named, left untouched,
+    /// their ids reserved), and so is a file. A persona that knows this one is not told in part; a graph
+    /// that includes it says all that it reads of it.
     #[tokio::test]
     async fn foreign_persona_and_feature_graph_nodes_are_quarantined_or_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -6816,222 +6793,33 @@ mod with_the_feature {
         let err = store.create_feature_graph(&again).await.unwrap_err();
         assert!(format!("{err:#}").contains("réservé"), "{err:#}");
 
-        // The nodes are served; what would need the code graph refuses by name.
         assert!(store.get_persona(knows.id).await.unwrap().is_some());
+        let err = store.get_persona_subgraph(knows.id).await.unwrap_err();
+        assert!(format!("{err:#}").contains("partiel"), "{err:#}");
+        let listed = store.list_feature_graphs(Some(p.id)).await.unwrap();
+        assert_eq!(listed[0].entity_count, Some(1));
+        let detail = store.get_feature_graph_detail(fg.id).await.unwrap();
+        let entities = detail.unwrap().entities;
         assert_eq!(
-            not_ported(store.get_persona_subgraph(knows.id).await),
-            NonPorte("PersonaStore::get_persona_subgraph")
-        );
-        assert_eq!(
-            store.list_feature_graphs(Some(p.id)).await.unwrap()[0].entity_count,
-            Some(1)
-        );
-        assert_eq!(
-            not_ported(store.get_feature_graph_detail(fg.id).await),
-            NonPorte("FeatureGraphStore::get_feature_graph_detail")
+            (entities.len(), &*entities[0].entity_id),
+            (1, "/src/lib.rs")
         );
         // Deleting detaches every edge, the foreign ones included.
         assert!(store.delete_persona(knows.id).await.unwrap());
         assert!(store.delete_feature_graph(fg.id).await.unwrap());
     }
 
-    /// Every method of `persona::REFUSEES` and `featuregraph::REFUSEES` refuses by its
-    /// own name, and writes nothing.
-    #[tokio::test]
-    async fn persona_and_feature_graph_refusals_are_named() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("base");
-        let store = open(&base).await;
-        let p = a_project("refus");
-        store.create_project(&p).await.unwrap();
-        let a = a_persona(Some(p.id), "a", 0.5);
-        store.create_persona(&a).await.unwrap();
-        let fg = a_feature_graph(p.id, "fg");
-        store.create_feature_graph(&fg).await.unwrap();
-        let (id, x) = (a.id, Uuid::new_v4());
-        let cas: Vec<(NonPorte, &str)> = vec![
-            (
-                not_ported(store.add_persona_skill(id, x).await),
-                "PersonaStore::add_persona_skill",
-            ),
-            (
-                not_ported(store.remove_persona_skill(id, x).await),
-                "PersonaStore::remove_persona_skill",
-            ),
-            (
-                not_ported(store.add_persona_protocol(id, x).await),
-                "PersonaStore::add_persona_protocol",
-            ),
-            (
-                not_ported(store.remove_persona_protocol(id, x).await),
-                "PersonaStore::remove_persona_protocol",
-            ),
-            (
-                not_ported(store.add_persona_file(id, "src/a.rs", 0.5).await),
-                "PersonaStore::add_persona_file",
-            ),
-            (
-                not_ported(store.remove_persona_file(id, "src/a.rs").await),
-                "PersonaStore::remove_persona_file",
-            ),
-            (
-                not_ported(store.add_persona_function(id, "f", 0.5).await),
-                "PersonaStore::add_persona_function",
-            ),
-            (
-                not_ported(store.remove_persona_function(id, "f").await),
-                "PersonaStore::remove_persona_function",
-            ),
-            (
-                not_ported(store.add_persona_decision(id, x, 0.5).await),
-                "PersonaStore::add_persona_decision",
-            ),
-            (
-                not_ported(store.remove_persona_decision(id, x).await),
-                "PersonaStore::remove_persona_decision",
-            ),
-            (
-                not_ported(store.find_personas_for_file("src/a.rs", p.id).await),
-                "PersonaStore::find_personas_for_file",
-            ),
-            (
-                not_ported(store.get_all_persona_knows(p.id).await),
-                "PersonaStore::get_all_persona_knows",
-            ),
-            (
-                not_ported(store.maintain_personas(p.id).await),
-                "PersonaStore::maintain_personas",
-            ),
-            (
-                not_ported(store.detect_personas(p.id).await),
-                "PersonaStore::detect_personas",
-            ),
-            (
-                not_ported(store.find_adjacent_personas("src/a.rs", p.id).await),
-                "PersonaStore::find_adjacent_personas",
-            ),
-            (
-                not_ported(
-                    store
-                        .find_relevant_personas_for_note(&["src/a.rs".to_string()], p.id)
-                        .await,
-                ),
-                "PersonaStore::find_relevant_personas_for_note",
-            ),
-            (
-                not_ported(store.find_relevant_personas_for_decision(x, p.id).await),
-                "PersonaStore::find_relevant_personas_for_decision",
-            ),
-            (
-                not_ported(store.auto_link_decision_to_persona(id, x, 0.5).await),
-                "PersonaStore::auto_link_decision_to_persona",
-            ),
-            (
-                not_ported(store.auto_link_file_to_persona(id, "src/a.rs", 0.5).await),
-                "PersonaStore::auto_link_file_to_persona",
-            ),
-            (
-                not_ported(store.compute_persona_affinity(id, x).await),
-                "PersonaStore::compute_persona_affinity",
-            ),
-            (
-                not_ported(store.merge_personas(id, x).await),
-                "PersonaStore::merge_personas",
-            ),
-            (
-                not_ported(store.find_synapse_linked_personas(id).await),
-                "PersonaStore::find_synapse_linked_personas",
-            ),
-            (
-                not_ported(
-                    store
-                        .add_entity_to_feature_graph(fg.id, "file", "src/a.rs", None, Some(p.id))
-                        .await,
-                ),
-                "FeatureGraphStore::add_entity_to_feature_graph",
-            ),
-            (
-                not_ported(
-                    store
-                        .remove_entity_from_feature_graph(fg.id, "file", "src/a.rs")
-                        .await,
-                ),
-                "FeatureGraphStore::remove_entity_from_feature_graph",
-            ),
-            (
-                not_ported(
-                    store
-                        .auto_build_feature_graph("x", None, p.id, "main", 2, None, None)
-                        .await,
-                ),
-                "FeatureGraphStore::auto_build_feature_graph",
-            ),
-            (
-                not_ported(store.refresh_feature_graph(fg.id).await),
-                "FeatureGraphStore::refresh_feature_graph",
-            ),
-            (
-                not_ported(store.get_top_entry_functions(p.id, 5).await),
-                "FeatureGraphStore::get_top_entry_functions",
-            ),
-            (
-                not_ported(store.get_feature_graph_statistics(fg.id).await),
-                "FeatureGraphStore::get_feature_graph_statistics",
-            ),
-            (
-                not_ported(store.compare_feature_graphs(fg.id, x).await),
-                "FeatureGraphStore::compare_feature_graphs",
-            ),
-            (
-                not_ported(store.find_overlapping_feature_graphs(fg.id, 0.5).await),
-                "FeatureGraphStore::find_overlapping_feature_graphs",
-            ),
-        ];
-        let names: Vec<&str> = cas.iter().map(|(_, n)| *n).collect();
-        for (got, name) in cas {
-            assert_eq!(got, NonPorte(name));
-        }
-        // The test covers each listed refusal, and only them.
-        let listed: Vec<&str> = refusees_persona()
-            .iter()
-            .chain(refusees_featuregraph())
-            .copied()
-            .collect();
-        assert_eq!(names, listed);
-        // Written by hand (the build checks it), not counted as serving.
-        let written = methodes_portees();
-        let servent = methodes_qui_servent();
-        assert!(listed
-            .iter()
-            .all(|m| written.contains(m) && !servent.contains(m)));
-        let persona_served = servent
-            .iter()
-            .filter(|m| m.starts_with("PersonaStore::"))
-            .count();
-        let graph_served = servent
-            .iter()
-            .filter(|m| m.starts_with("FeatureGraphStore::"))
-            .count();
-        assert_eq!((persona_served, graph_served), (15, 5));
-        // Nothing was written by the refusals: after a reopen (the unresolved edges are
-        // only seen there), nothing is quarantined and nothing refuses that served before.
-        store.close().await.unwrap();
-        drop(store);
-        let store = open(&base).await;
-        let rapport = store.rapport_d_ouverture().clone();
-        assert_eq!(rapport, RapportOuverture::default(), "{rapport:?}");
-        let sg = store.get_persona_subgraph(id).await.unwrap();
-        assert_eq!(sg.stats.total_entities, 0);
-        let detail = store
-            .get_feature_graph_detail(fg.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(detail.entities.is_empty());
-        assert_eq!(
-            store.list_feature_graphs(Some(p.id)).await.unwrap()[0].entity_count,
-            Some(0)
-        );
+    /// The personas and the feature graphs are served whole: their tests are in `obrain_personas.rs`,
+    /// `obrain_feature_graphs.rs` and `store_conformance.rs`.
+    #[test]
+    fn no_method_of_the_personas_nor_of_the_feature_graphs_refuses() {
+        assert!(refusees_persona().is_empty() && refusees_featuregraph().is_empty());
+        let served = |of: &str| {
+            let served = methodes_qui_servent();
+            served.iter().filter(|m| m.starts_with(of)).count()
+        };
+        assert_eq!(served("PersonaStore::"), 37);
+        assert_eq!(served("FeatureGraphStore::"), 13);
     }
 
     /// A node of a foreign base, by label and properties (no `created_at`: unreadable).
@@ -7052,7 +6840,7 @@ mod with_the_feature {
     }
 
     /// A EXTENDS B EXTENDS C, C unreadable (quarantined): A's ancestors would read [B]
-    /// where Neo4j reads [B, C]. The subgraph of A and of B refuses by name.
+    /// where Neo4j reads [B, C]. The subgraph of A and of B refuses.
     #[tokio::test]
     async fn a_subgraph_whose_ancestor_extends_an_unreadable_persona_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -7074,15 +6862,12 @@ mod with_the_feature {
         let store = open(&base).await;
         assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
         for id in [a.id, b.id] {
-            assert_eq!(
-                not_ported(store.get_persona_subgraph(id).await),
-                NonPorte("PersonaStore::get_persona_subgraph"),
-                "{id}"
-            );
+            let err = store.get_persona_subgraph(id).await.unwrap_err();
+            assert!(format!("{err:#}").contains("quarantaine"), "{id}: {err:#}");
         }
     }
 
-    /// D, unreadable (quarantined), EXTENDS A: A's children would omit D. Refused by name.
+    /// D, unreadable (quarantined), EXTENDS A: A's children would omit D. Refused.
     #[tokio::test]
     async fn a_subgraph_with_an_unreadable_child_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -7100,22 +6885,20 @@ mod with_the_feature {
         .await;
         let store = open(&base).await;
         assert_eq!(store.rapport_d_ouverture().en_quarantaine.len(), 1);
-        assert_eq!(
-            not_ported(store.get_persona_subgraph(a.id).await),
-            NonPorte("PersonaStore::get_persona_subgraph")
-        );
+        let err = store.get_persona_subgraph(a.id).await.unwrap_err();
+        assert!(format!("{err:#}").contains("quarantaine"), "{err:#}");
     }
 
     /// A persona deletion, and a feature-graph deletion, interrupted after each of their
-    /// engine writes: the reopened base has finished the deletion. Never a node served
-    /// as whole with part of its edges gone.
+    /// engine writes, from the marker on: the reopened base has finished the deletion. Never a
+    /// node served as whole with part of its edges gone.
     #[tokio::test]
     async fn an_interrupted_persona_or_feature_graph_deletion_is_finished_at_open() {
         use project_orchestrator::notes::{Note, NoteType};
         let dir = tempfile::tempdir().unwrap();
         let mut atteints = 0;
         for graphe in [false, true] {
-            for k in 1..=8 {
+            for k in 2..=9 {
                 let base = dir.path().join(format!("del-{graphe}-{k}"));
                 let store = open(&base).await;
                 let p = a_project("deletion");

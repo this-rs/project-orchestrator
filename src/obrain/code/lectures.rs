@@ -40,7 +40,7 @@ use crate::obrain::vues::{texte, voisins};
 use crate::obrain::ObrainGraphStore;
 
 /// The files a project contains.
-type Fichiers = Arc<BTreeSet<String>>;
+pub(super) type Fichiers = Arc<BTreeSet<String>>;
 
 /// The scope of a read: the files of the project asked for, or no limit. A project that is not in the
 /// base contains nothing.
@@ -57,13 +57,13 @@ fn dans(fichiers: &Option<Fichiers>, chemin: &str) -> bool {
 // ============================================================================
 
 /// The properties of a node, read once.
-pub(super) struct Lu {
+pub(in crate::obrain) struct Lu {
     noeud: NodeId,
     lu: Option<obrain_core::graph::lpg::Node>,
 }
 
 impl Lu {
-    pub(super) fn de(db: &ObrainDB, noeud: NodeId) -> Self {
+    pub(in crate::obrain) fn de(db: &ObrainDB, noeud: NodeId) -> Self {
         Self {
             noeud,
             lu: db.get_node(noeud),
@@ -74,12 +74,12 @@ impl Lu {
         self.lu.as_ref()?.get_property(cle)
     }
 
-    fn texte(&self, cle: &str) -> Option<String> {
+    pub(in crate::obrain) fn texte(&self, cle: &str) -> Option<String> {
         self.valeur(cle)?.as_str().map(str::to_string)
     }
 
     /// A text that is stored `""` when there is none.
-    fn non_vide(&self, cle: &str) -> Option<String> {
+    pub(in crate::obrain) fn non_vide(&self, cle: &str) -> Option<String> {
         self.texte(cle).filter(|t| !t.is_empty())
     }
 
@@ -93,7 +93,12 @@ impl Lu {
         unsigned(lu.unwrap_or(0), u32::MAX)
     }
 
-    fn vrai(&self, cle: &str) -> bool {
+    /// The line of a symbol; none for what has none.
+    pub(in crate::obrain) fn ligne(&self, cle: &str) -> Option<u32> {
+        u32::try_from(self.valeur(cle)?.as_int64()?).ok()
+    }
+
+    pub(in crate::obrain) fn vrai(&self, cle: &str) -> bool {
         self.valeur(cle).and_then(Value::as_bool).unwrap_or(false)
     }
 
@@ -103,7 +108,7 @@ impl Lu {
         liste.map_or_else(Vec::new, |l| l.iter().filter_map(texte).collect())
     }
 
-    fn mesure(&self, cle: &str) -> Option<f64> {
+    pub(in crate::obrain) fn mesure(&self, cle: &str) -> Option<f64> {
         self.valeur(cle)?.as_float64()
     }
 }
@@ -206,7 +211,11 @@ fn nommes(db: &ObrainDB, nom: &str) -> Vec<NodeId> {
 }
 
 /// The functions of this name in the scope.
-fn fonctions_nommees(db: &ObrainDB, nom: &str, fichiers: &Option<Fichiers>) -> Vec<NodeId> {
+pub(super) fn fonctions_nommees(
+    db: &ObrainDB,
+    nom: &str,
+    fichiers: &Option<Fichiers>,
+) -> Vec<NodeId> {
     let homonymes = homonymes(db, nom).into_iter();
     homonymes
         .filter(|h| h.genre == Genre::Fonction && dans(fichiers, &h.fichier))
@@ -293,6 +302,22 @@ impl IndexCode {
             .filter(|h| h.genre.etiquette() == etiquette)
             .max_by_key(|h| (est_d_un_de(h), h.noeud))
             .map(|h| h.noeud)
+    }
+
+    /// The symbols of this name, by their label: those of a project, or of the whole base.
+    pub(in crate::obrain) fn symboles_nommes(
+        &self,
+        db: &ObrainDB,
+        etiquette: &str,
+        nom: &str,
+        projet: Option<Uuid>,
+    ) -> Vec<NodeId> {
+        let portee = projet.map(|projet| self.contenus_de(projet));
+        let nommes = homonymes(db, nom).into_iter();
+        nommes
+            .filter(|h| h.genre.etiquette() == etiquette && dans(&portee, &h.fichier))
+            .map(|h| h.noeud)
+            .collect()
     }
 
     /// Whether the file that this identifier starts with the path of has a node in quarantine.
@@ -1106,7 +1131,7 @@ impl ObrainGraphStore {
     }
 }
 
-fn fichiers_du_projet(etat: &Etat, projet: Uuid) -> Vec<NodeId> {
+pub(super) fn fichiers_du_projet(etat: &Etat, projet: Uuid) -> Vec<NodeId> {
     let chemins = etat.code.contenus.get(&projet).cloned().unwrap_or_default();
     let noeuds = chemins.iter().filter_map(|c| noeud_du_fichier(etat, c));
     noeuds.collect()

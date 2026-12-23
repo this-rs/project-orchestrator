@@ -52,8 +52,19 @@ use std::sync::Arc;
 /// panics on the first violated expectation, and cleans up after itself.
 pub mod conformance {
     use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
+    pub use crate::common::feature_graphs::{
+        check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_from_a_function,
+        check_feature_graphs_are_measured,
+    };
     pub use crate::common::knowledge::*;
     use crate::common::linked_entities::{LinkedEntities, KINDS};
+    pub use crate::common::personas::{
+        check_a_persona_grows, check_a_persona_is_linked_to_what_it_knows,
+        check_a_project_stagnates, check_an_upkeep_merges_the_same_personas,
+        check_personas_are_compared_and_merged, check_personas_are_kept_up,
+        check_the_personas_next_to_a_file, check_the_personas_that_a_file_concerns,
+        check_the_personas_that_a_text_concerns,
+    };
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
     use project_orchestrator::graph::rules::AccountableProvenance;
@@ -9373,9 +9384,10 @@ pub mod conformance {
         for path in &f.files {
             store.delete_file(path).await.unwrap();
         }
+        // Before its projects: obrain refuses to delete one as long as anything else is there.
+        store.delete_workspace(f.workspace.id).await.unwrap();
         store.delete_project(f.a.id, &f.a.name).await.unwrap();
         store.delete_project(f.b.id, &f.b.name).await.unwrap();
-        store.delete_workspace(f.workspace.id).await.unwrap();
     }
 
     fn sorted<T: Ord>(items: impl IntoIterator<Item = T>) -> Vec<T> {
@@ -12937,9 +12949,7 @@ auth_checks!(neo4j_auth, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 auth_checks!(obrain_auth, ObrainFactory);
 
-/// The persona and feature-graph domains: the node part, which every backend
-/// serves (the edges to the code graph are refused by name on obrain, see
-/// `tests/obrain_backend.rs`).
+/// The persona and feature-graph domains: the node part, which every backend serves.
 macro_rules! persona_featuregraph_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
@@ -12954,6 +12964,52 @@ persona_featuregraph_checks!(mock_persona_featuregraph, MockFactory);
 persona_featuregraph_checks!(neo4j_persona_featuregraph, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 persona_featuregraph_checks!(obrain_persona_featuregraph, ObrainFactory);
+
+/// The feature graphs and the code (`tests/common/feature_graphs.rs`; obrain: `src/obrain/featuregraph/`).
+/// Not on the mock: it has no graph.
+macro_rules! feature_graph_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_feature_graph_includes_the_code,
+                check_a_feature_graph_is_built_from_a_function,
+                check_feature_graphs_are_measured,
+            ]
+        );
+    };
+}
+
+feature_graph_checks!(neo4j_feature_graph, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+feature_graph_checks!(obrain_feature_graph, ObrainFactory);
+
+/// The personas and what they know (`tests/common/personas.rs`; obrain: `src/obrain/persona/`). Not on the
+/// mock: it has no graph.
+macro_rules! persona_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_persona_is_linked_to_what_it_knows,
+                check_the_personas_that_a_file_concerns,
+                check_the_personas_next_to_a_file,
+                check_the_personas_that_a_text_concerns,
+                check_a_persona_grows,
+                check_personas_are_compared_and_merged,
+                check_personas_are_kept_up,
+                check_an_upkeep_merges_the_same_personas,
+                check_a_project_stagnates,
+            ]
+        );
+    };
+}
+
+persona_checks!(neo4j_persona, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+persona_checks!(obrain_persona, ObrainFactory);
 
 /// What only the obrain adapter does: the refusals of the workspace methods it
 /// does not port are named (a `NonPorte` downcast), and what it writes is read
@@ -14277,10 +14333,7 @@ epistemic_checks!(neo4j_epistemic, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 epistemic_checks!(obrain_epistemic, ObrainFactory);
 
-// The consultations on obrain: the checks of `all_checks!` whose every write it serves. The
-// three `check_scope_entities_*` and `check_personas_for_entities` start by writing files,
-// functions and the edges to them, which it refuses; `tests/obrain_epistemique.rs` holds the same
-// expectations on a base where those edges are already there.
+// The consultations on obrain: those checks of `all_checks!`.
 #[cfg(feature = "obrain-backend")]
 conformance_suite!(
     obrain_consultation,
@@ -14291,6 +14344,10 @@ conformance_suite!(
         check_observation_sourced_from_a_graph_node,
         check_deduction_provenance_produced_by,
         check_record_persona_outcome,
+        check_scope_entities_consent_on_every_attached_project,
+        check_scope_entities_persona_and_project,
+        check_scope_entities_workspace_consent_exclusion,
+        check_personas_for_entities,
     ]
 );
 

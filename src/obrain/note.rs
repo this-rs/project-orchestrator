@@ -1135,53 +1135,47 @@ impl NoteStore for ObrainGraphStore {
     }
 
     async fn delete_note(&self, id: Uuid) -> Result<bool> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(e) = Self::entree_de(w, id)? else {
-                    return Ok(false);
-                };
-                let noeud = e.noeud;
-                // The marker first: from there, opening finishes a deletion that was cut, and
-                // never serves a note with part of its edges.
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let Some(e) = Self::entree_de(w, id)? else {
+                return Ok(false);
+            };
+            let noeud = e.noeud;
+            // The marker first: from there, opening finishes a deletion that was cut, and
+            // never serves a note with part of its edges.
+            w.etape()?;
+            w.poser(noeud, SUPPRESSION, Value::from(true));
+            // DETACH DELETE: every edge of the note goes with it, in both directions.
+            let aretes: Vec<EdgeId> =
+                w.db.store()
+                    .edges_from(noeud, Direction::Outgoing)
+                    .into_iter()
+                    .chain(w.db.store().edges_from(noeud, Direction::Incoming))
+                    .map(|(_, a)| a)
+                    .collect();
+            for a in aretes {
                 w.etape()?;
-                w.poser(noeud, SUPPRESSION, Value::from(true));
-                // DETACH DELETE: every edge of the note goes with it, in both directions.
-                let aretes: Vec<EdgeId> =
-                    w.db.store()
-                        .edges_from(noeud, Direction::Outgoing)
-                        .into_iter()
-                        .chain(w.db.store().edges_from(noeud, Direction::Incoming))
-                        .map(|(_, a)| a)
-                        .collect();
-                for a in aretes {
-                    w.etape()?;
-                    supprimer_arete(w, a, "delete_note")?;
-                }
-                w.etape()?;
-                let supprime = !w.suppression_de_noeud_refusee() && w.db.delete_node(noeud);
-                if !supprime {
-                    // The edges are already gone: what is on disk is no longer the state
-                    // before this call. Same contract as `apres_ecriture`: everything is
-                    // refused until a restart rebuilds the index from the base.
-                    w.interne
-                        .indetermine
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    bail!(
-                        "obrain a refusé la suppression du nœud {noeud:?} (note {id}) APRÈS la \
-                         suppression de ses arêtes : base indéterminée, redémarrer"
-                    );
-                }
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLaSuppression)?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.notes.oublier(id, noeud);
-                // The personas that USED this note lost that edge too (`persona.rs`).
-                etat.personas.oublier_note(id);
-                Ok(true)
-            },
-        )
+                supprimer_arete(w, a, "delete_note")?;
+            }
+            w.etape()?;
+            let supprime = !w.suppression_de_noeud_refusee() && w.db.delete_node(noeud);
+            if !supprime {
+                // The edges are already gone: what is on disk is no longer the state
+                // before this call. Same contract as `apres_ecriture`: everything is
+                // refused until a restart rebuilds the index from the base.
+                w.interne
+                    .indetermine
+                    .store(true, std::sync::atomic::Ordering::Release);
+                bail!(
+                    "obrain a refusé la suppression du nœud {noeud:?} (note {id}) APRÈS la \
+                     suppression de ses arêtes : base indéterminée, redémarrer"
+                );
+            }
+            #[cfg(any(test, feature = "mock-store"))]
+            w.point(Interruption::ApresLaSuppression)?;
+            w.rendre_durable()?;
+            w.index_mut()?.notes.oublier(id, noeud);
+            Ok(true)
+        })
         .await
     }
 

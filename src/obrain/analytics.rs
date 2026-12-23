@@ -1,14 +1,12 @@
-//! `AnalyticsStore` on obrain, in four sub-lots: A1 ("profiles, rules, routing, settings"),
-//! A2 delegated to `synapse.rs` ("the neural layer of the notes": synapses, energy, scars,
-//! the deep-maintenance clock), the memory-and-maintenance lot (`memoire.rs`), and the
-//! "agents and views" lot (`agent.rs`, `vues.rs`, 15 methods that delegate there): 81 of the
-//! 147 methods serve, `run_data_migrations` answers its documented "no migration", and the
-//! 65 others are refused by name in this very `impl` ([`REFUSEES`]). Nothing here answers an
-//! empty or default value in place of a
-//! refusal. The classification of the 145 methods into sub-lots is in
-//! `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` : sous-lots").
+//! `AnalyticsStore` on obrain: the profiles, the rules, the routing and the settings, here; the neural
+//! layer of the notes in `synapse.rs` (synapses, energy, scars, the deep-maintenance clock); the memory
+//! and its maintenance in `memoire.rs`; the agents in `agent.rs`, the views in `vues.rs`; what the
+//! personas learn in `persona/`. `run_data_migrations` answers its documented "no migration". The others
+//! are refused by name in this very `impl` ([`REFUSEES`]): nothing here answers an empty or default value
+//! in place of a refusal. The sub-lots are in `CONSOLIDATION.md` ("Portage d'`AnalyticsStore` :
+//! sous-lots").
 //!
-//! # What serves
+//! # What serves here
 //!
 //! - analysis profiles (`AnalysisProfile`, 4 methods) and topology rules
 //!   (`TopologyRule`, create / list / delete);
@@ -1202,10 +1200,6 @@ pub(super) const REFUSEES: &[&str] = &[
     "AnalyticsStore::batch_upsert_processes",
     "AnalyticsStore::batch_create_step_relationships",
     "AnalyticsStore::delete_project_processes",
-    "AnalyticsStore::auto_scope_to_feature_graphs",
-    "AnalyticsStore::compute_adaptive_thresholds",
-    "AnalyticsStore::auto_grow_file_knows",
-    "AnalyticsStore::propagate_knows_via_co_change",
     "AnalyticsStore::get_learning_health",
     "AnalyticsStore::find_bridge_subgraph",
     "AnalyticsStore::get_knowledge_density",
@@ -1585,13 +1579,13 @@ impl AnalyticsStore for ObrainGraphStore {
 
     // ---- sub-lot A11 ----
     async fn auto_scope_to_feature_graphs(&self, project_id: Uuid) -> Result<usize> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::auto_scope_to_feature_graphs").into())
+        self.cadrer_par_les_communautes(project_id).await
     }
     async fn compute_adaptive_thresholds(
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::persona::AdaptivePersonaThresholds> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::compute_adaptive_thresholds").into())
+        self.seuils_des_personas(project_id).await
     }
     async fn auto_grow_file_knows(
         &self,
@@ -1599,7 +1593,7 @@ impl AnalyticsStore for ObrainGraphStore {
         file_path: &str,
         weight: f64,
     ) -> Result<()> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::auto_grow_file_knows").into())
+        self.etendre_au_fichier(persona_id, file_path, weight).await
     }
     async fn propagate_knows_via_co_change(
         &self,
@@ -1607,7 +1601,8 @@ impl AnalyticsStore for ObrainGraphStore {
         file_path: &str,
         base_weight: f64,
     ) -> Result<usize> {
-        Err(crate::obrain::NonPorte("AnalyticsStore::propagate_knows_via_co_change").into())
+        self.etendre_par_les_changements(persona_id, file_path, base_weight)
+            .await
     }
     async fn rate_limited_energy_boost(
         &self,
@@ -2253,7 +2248,6 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
-        assert_eq!(REFUSEES.len(), 65);
     }
 
     /// The reserved keys of `trigger::cle_reservee` never collide on a value that

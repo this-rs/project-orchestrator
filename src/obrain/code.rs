@@ -81,11 +81,12 @@
 
 mod aretes;
 pub(super) mod changements;
+mod fonctionnalite;
 mod lectures;
 mod nettoyage;
 mod symboles;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -96,8 +97,10 @@ use obrain_engine::ObrainDB;
 use serde_json::json;
 use uuid::Uuid;
 
-pub(super) use self::aretes::{Demande, IMPORTE, MODIFIE};
+pub(super) use self::aretes::{Demande, IMPORTE, MODIFIE, RELATIONS_DU_CODE, TOUCHE};
 pub(super) use self::changements::CO_CHANGE;
+pub(super) use self::fonctionnalite::{autour_de, Etendue};
+pub(super) use self::lectures::Lu;
 
 use self::aretes::Portee;
 use self::nettoyage::SUPPRESSION;
@@ -142,7 +145,6 @@ pub const REFUSEES: &[&str] = &[
     "CodeStore::get_code_health_report",
     "CodeStore::compute_maintenance_snapshot",
     "CodeStore::compute_scaffolding_level",
-    "CodeStore::detect_global_stagnation",
     "CodeStore::get_node_gds_metrics",
     "CodeStore::get_project_percentiles",
     "CodeStore::get_top_bridges_by_betweenness",
@@ -169,8 +171,8 @@ struct Fichier {
 /// The files of the base, rebuilt at open.
 #[derive(Default)]
 pub(super) struct IndexCode {
-    /// `path → file`.
-    fichiers: HashMap<String, Fichier>,
+    /// `path → file`: the files of a directory follow one another.
+    fichiers: BTreeMap<String, Fichier>,
     /// `project → paths it CONTAINS` (sorted: the order of `list_project_files`). Shared with the reads
     /// of the graph, which keep it while they walk the engine.
     contenus: HashMap<Uuid, Arc<BTreeSet<String>>>,
@@ -265,6 +267,30 @@ impl IndexCode {
 
     pub(super) fn noeud_de(&self, chemin: &str) -> Option<NodeId> {
         self.fichiers.get(chemin).map(|f| f.noeud)
+    }
+
+    /// The other files of the directory of this path, those of its subdirectories apart.
+    pub(super) fn du_meme_dossier(&self, chemin: &str) -> Vec<NodeId> {
+        let Some((dossier, _)) = chemin.rsplit_once('/') else {
+            return Vec::new();
+        };
+        let dossier = format!("{dossier}/");
+        let mut trouves = Vec::new();
+        let mut suite = dossier.clone();
+        while let Some((autre, fichier)) = self.fichiers.range(suite..).next() {
+            let Some(reste) = autre.strip_prefix(&dossier) else {
+                break;
+            };
+            suite = match reste.split_once('/') {
+                // Past all the subdirectory at once: `0` comes right after `/`.
+                Some((sous_dossier, _)) => format!("{dossier}{sous_dossier}0"),
+                None => {
+                    trouves.extend((autre != chemin).then_some(fichier.noeud));
+                    format!("{autre}\0")
+                }
+            };
+        }
+        trouves
     }
 
     /// A path in quarantine that ends with this.
@@ -1417,8 +1443,8 @@ impl CodeStore for ObrainGraphStore {
         )
     }
 
-    async fn detect_global_stagnation(&self, _project_id: Uuid) -> Result<StagnationReport> {
-        refus("CodeStore::detect_global_stagnation", ANALYSE)
+    async fn detect_global_stagnation(&self, project_id: Uuid) -> Result<StagnationReport> {
+        self.stagnation_du_projet(project_id).await
     }
 
     async fn get_node_gds_metrics(

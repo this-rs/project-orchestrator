@@ -32,7 +32,7 @@ use anyhow::Result;
 use obrain_common::types::{NodeId, Value};
 use uuid::Uuid;
 
-use super::symboles::{commencer, finir, sorties, Contenu, Genre, Homonyme, Regard};
+use super::symboles::{commencer, finir, sorties, Contenu, Genre, Homonyme, Regard, POUR, REALISE};
 use super::Etat;
 use crate::neo4j::models::FileChangedInfo;
 use crate::obrain::task::ecritures;
@@ -46,8 +46,11 @@ pub(super) const IMPORTE_SYMBOLE: &str = "IMPORTS_SYMBOL";
 pub(super) const HERITE: &str = "EXTENDS";
 pub(super) const IMPLEMENTE: &str = "IMPLEMENTS";
 pub(super) const UTILISE: &str = "USES_TYPE";
-pub(super) const TOUCHE: &str = "TOUCHES";
+pub(in crate::obrain) const TOUCHE: &str = "TOUCHES";
 pub(in crate::obrain) const MODIFIE: &str = "MODIFIES";
+/// What links a file to a file, or a symbol to a symbol.
+pub(in crate::obrain) const RELATIONS_DU_CODE: [&str; 6] =
+    [APPELLE, IMPORTE, HERITE, IMPLEMENTE, REALISE, POUR];
 
 /// The types that an import, or the body of a function, may name.
 const TYPES: [Genre; 3] = [Genre::Structure, Genre::Enumeration, Genre::Trait];

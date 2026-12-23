@@ -1036,24 +1036,21 @@ impl SkillStore for ObrainGraphStore {
     }
 
     async fn delete_skill(&self, id: Uuid) -> Result<bool> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(e) = entree(w, id)? else {
-                    if w.index()?.skills.reserves.contains(&id) {
-                        bail!(
-                            "le skill {id} est sur disque mais en quarantaine (illisible à \
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let Some(e) = entree(w, id)? else {
+                if w.index()?.skills.reserves.contains(&id) {
+                    bail!(
+                        "le skill {id} est sur disque mais en quarantaine (illisible à \
                              l'ouverture) : il n'est pas supprimé à l'aveugle"
-                        );
-                    }
-                    return Ok(false);
-                };
-                liens::supprimer_avec_ses_liens(w, format!("le skill {id}"), e.noeud)?;
-                w.rendre_durable()?;
-                w.index_mut()?.skills.desinscrire(id);
-                Ok(true)
-            },
-        )
+                    );
+                }
+                return Ok(false);
+            };
+            liens::supprimer_avec_ses_liens(w, format!("le skill {id}"), e.noeud)?;
+            w.rendre_durable()?;
+            w.index_mut()?.skills.desinscrire(id);
+            Ok(true)
+        })
         .await
     }
 

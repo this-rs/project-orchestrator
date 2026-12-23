@@ -2,8 +2,8 @@
 //! shared contract is in `tests/store_conformance.rs` (`obrain_epistemic`,
 //! `obrain_consultation`). Here: the reopen, every write cut at every engine write then sent
 //! again, what an unreadable node makes refuse, the far ends that leave with their own domain,
-//! and the scopes on a base that holds files, functions and the edges to them. This backend
-//! cannot write those: the tests draw them in the engine, as a migration does.
+//! and the scopes on a base whose files, functions and the edges to them were drawn in the engine,
+//! as a migration leaves them.
 #![cfg(feature = "obrain-backend")]
 
 use std::path::Path;
@@ -23,10 +23,10 @@ use project_orchestrator::epistemic::{
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::models::NoteType;
-use project_orchestrator::notes::Note;
+use project_orchestrator::notes::{EntityType, Note};
 use project_orchestrator::obrain::{
     methodes_qui_servent, refusees_note, refusees_protocolrun, Creation, Durabilite, Interruption,
-    NonPorte, ObrainGraphStore, RapportOuverture, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
+    ObrainGraphStore, RapportOuverture, ValeurBrute, MARQUEUR_PO, SCHEMA_PO,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolRun};
 use project_orchestrator::reasoning::ReasoningTree;
@@ -1364,12 +1364,11 @@ async fn personas_are_ranked_by_what_they_know_of_the_entities() {
     near(store.personas_for_entities(&[]).await.unwrap(), &[]);
 }
 
-/// On a base where no persona knows a file nor a function, what one knows could not be written here:
-/// an empty answer would be false, so the two readings that go through the code refuse by name, even
-/// with the code graph there. An unknown persona has an empty scope on any base, and a project's
-/// scope needs no code.
+/// A persona that knows nothing of the code has an empty scope, as one that is not there, and nothing leads
+/// to it. From the first file it knows, what is linked to this one is in its scope and leads to it. The
+/// scope of a project needs no persona.
 #[tokio::test]
-async fn without_a_persona_that_knows_the_code_only_what_goes_through_it_refuses() {
+async fn a_persona_has_a_scope_from_the_first_file_it_knows() {
     let store = ObrainGraphStore::open_temporary().unwrap();
     let project = a_project("p");
     store.create_project(&project).await.unwrap();
@@ -1385,42 +1384,38 @@ async fn without_a_persona_that_knows_the_code_only_what_goes_through_it_refuses
     store.create_persona(&persona).await.unwrap();
     let note = a_note(Some(project.id), "n");
     store.create_note(&note).await.unwrap();
-
-    let e = store
-        .scope_entities(&ConsultScope::Persona(persona.id), &[])
+    store
+        .link_note_to_entity(note.id, &EntityType::File, &file.path, None, None)
         .await
-        .unwrap_err();
+        .unwrap();
+
+    let read = |scope: ConsultScope| {
+        let store = &store;
+        async move {
+            let scope = store.scope_entities(&scope, &[]).await.unwrap();
+            let led = store
+                .personas_for_entities(&[note.id, Uuid::new_v4()])
+                .await;
+            (scope, led.unwrap())
+        }
+    };
+    let of_the_note = found([note.id], []);
+    let nothing = (ScopeEntities::default(), vec![]);
+    assert_eq!(read(ConsultScope::Persona(persona.id)).await, nothing);
+    let of_the_project = (of_the_note.clone(), vec![]);
     assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("NoteStore::scope_entities"))
+        read(ConsultScope::Project(project.id)).await,
+        of_the_project
     );
-    let e = store.personas_for_entities(&[note.id]).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("NoteStore::personas_for_entities"))
-    );
-    // What does not go through the code is answered: nothing is known of an unknown id.
-    assert_eq!(
-        store
-            .personas_for_entities(&[Uuid::new_v4()])
-            .await
-            .unwrap(),
-        vec![]
-    );
-    assert_eq!(
-        store
-            .scope_entities(&ConsultScope::Persona(Uuid::new_v4()), &[])
-            .await
-            .unwrap(),
-        ScopeEntities::default()
-    );
-    assert_eq!(
-        store
-            .scope_entities(&ConsultScope::Project(project.id), &[])
-            .await
-            .unwrap(),
-        found([note.id], [])
-    );
+    store
+        .add_persona_file(persona.id, &file.path, 0.5)
+        .await
+        .unwrap();
+    let led = vec![(persona.id, 0.5)];
+    let known = (of_the_note, led.clone());
+    assert_eq!(read(ConsultScope::Persona(persona.id)).await, known);
+    let unknown = (ScopeEntities::default(), led);
+    assert_eq!(read(ConsultScope::Persona(Uuid::new_v4())).await, unknown);
 }
 
 /// What is in quarantine grants nothing, and still attaches: the project B, the plan or the task

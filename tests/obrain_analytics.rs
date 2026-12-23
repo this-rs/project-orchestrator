@@ -966,7 +966,7 @@ async fn the_other_sub_lots_refuse_by_name() {
         store.causal_walk("Note", "x", 2),
         "AnalyticsStore::causal_walk"
     );
-    assert_eq!(refusees_analytics().len(), 65);
+    assert_eq!(refusees_analytics().len(), 61);
     assert!(refusees_analytics()
         .iter()
         .all(|m| m.starts_with("AnalyticsStore::")));
@@ -976,10 +976,7 @@ async fn the_other_sub_lots_refuse_by_name() {
         .iter()
         .filter(|m| m.starts_with("AnalyticsStore::"))
         .count();
-    assert_eq!(
-        n, 82,
-        "the previous 80 methods plus the count and the archive of the dead ends"
-    );
+    assert_eq!(n, 147 - 61);
     // The one that cannot refuse says what it is.
     assert!(store.run_data_migrations().await.is_empty());
     assert!(store.health_check().await.unwrap());

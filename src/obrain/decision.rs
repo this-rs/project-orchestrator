@@ -421,6 +421,14 @@ impl IndexDecisions {
         self.par_id.get(&id).map(|e| e.noeud)
     }
 
+    /// Whether a decision still holds: proposed or accepted, accepted when it does not say.
+    pub(super) fn est_courante(&self, id: Uuid) -> bool {
+        self.par_id.get(&id).is_some_and(|e| {
+            let statut = e.statut.as_deref().unwrap_or("accepted");
+            ["proposed", "accepted"].contains(&statut)
+        })
+    }
+
     /// Whether a node of this id is on disk but was quarantined at open.
     pub(super) fn est_reservee(&self, id: Uuid) -> bool {
         self.reserves.contains(&id)

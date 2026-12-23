@@ -26,15 +26,16 @@
 //!   (`epistemique.rs`: sources, observations, deductions, their revision, the consultations
 //!   and the reasoning trees);
 //! - [`SkillStore`](crate::neo4j::traits::SkillStore) (`skill.rs`),
-//!   [`PersonaStore`](crate::neo4j::traits::PersonaStore) (`persona.rs`) and
+//!   [`PersonaStore`](crate::neo4j::traits::PersonaStore) (`persona.rs` and `persona/`) and
 //!   [`SharingStore`](crate::neo4j::traits::SharingStore) (`sharing.rs`);
+//! - [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs` and
+//!   `featuregraph/`);
 //! - [`AuthStore`](crate::neo4j::traits::AuthStore) (`auth.rs`),
 //!   [`FederationStore`](crate::neo4j::traits::FederationStore) (`federation.rs`), and in part
 //!   [`ChatStore`](crate::neo4j::traits::ChatStore) (`chat.rs`; what links a session to the
 //!   tasks, the plans and the runs in `conversations.rs`),
-//!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`),
-//!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`) and
-//!   [`FeatureGraphStore`](crate::neo4j::traits::FeatureGraphStore) (`featuregraph.rs`);
+//!   [`AnalyticsStore`](crate::neo4j::traits::AnalyticsStore) (`analytics.rs`) and
+//!   [`TriggerStore`](crate::neo4j::traits::TriggerStore) (`trigger.rs`);
 //! - [`CodeStore`](crate::neo4j::traits::CodeStore) (`code.rs` and `code/`): the files, their symbols
 //!   and what links them; not what the analysis of the graph computes.
 //!
@@ -194,8 +195,7 @@ pub fn methodes_portees() -> &'static [&'static str] {
 }
 
 /// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
-/// (`note.rs`). A few more refuse only for an entity whose domain is not ported (`entites.rs`), two
-/// others on a base where no persona knows any code (`epistemique.rs`).
+/// (`note.rs`). A few more refuse only for an entity whose domain is not ported (`entites.rs`).
 pub fn refusees_note() -> &'static [&'static str] {
     note::REFUSEES
 }
@@ -357,17 +357,12 @@ pub fn refusees_planrun() -> &'static [&'static str] {
     planrun::REFUSEES
 }
 
-/// The methods of `PersonaStore` refused on every call, as `PersonaStore::<method>`
-/// (`persona.rs`): skills, protocols, decisions, files and functions, and every
-/// matching that reads the code graph or the note synapses. `get_persona_subgraph`
-/// refuses only for a persona with an edge this backend does not resolve.
+/// The methods of `PersonaStore` refused on every call: none (`persona.rs`).
 pub fn refusees_persona() -> &'static [&'static str] {
     persona::REFUSEES
 }
 
-/// The methods of `FeatureGraphStore` refused on every call, as
-/// `FeatureGraphStore::<method>` (`featuregraph.rs`): they read or write the code
-/// graph. `get_feature_graph_detail` refuses only for a graph that includes entities.
+/// The methods of `FeatureGraphStore` refused on every call: none (`featuregraph.rs`).
 pub fn refusees_featuregraph() -> &'static [&'static str] {
     featuregraph::REFUSEES
 }
@@ -1226,10 +1221,8 @@ impl ObrainGraphStore {
         let executions = planrun::IndexExecutions::reconstruire(&db, &plans, &mut rapport)
             .with_context(contexte)?;
 
-        // After the notes: a persona's edges are resolved against the notes and the
-        // feature graphs.
         let graphes = featuregraph::IndexGraphes::reconstruire(&db, &mut rapport);
-        let personas = persona::IndexPersonas::reconstruire(&db, &notes, &graphes, &mut rapport);
+        let personas = persona::IndexPersonas::reconstruire(&db, &mut rapport);
 
         let recherche =
             search::IndexRecherche::reconstruire(&db, &mut rapport).with_context(contexte)?;

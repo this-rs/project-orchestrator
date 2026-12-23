@@ -906,114 +906,111 @@ impl ProtocolStore for ObrainGraphStore {
     }
 
     async fn delete_protocol(&self, id: Uuid) -> Result<bool> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let (noeud, etats, transitions, runs, etats_runtime, detaches) = {
-                    let etat = w.index()?;
-                    let Some(f) = etat.protocoles.protocoles.get(&id) else {
-                        return Ok(false);
-                    };
-                    // What the index does not serve, or reaches only by edge (module
-                    // doc): deleted WITH its edges, as Neo4j's DETACH DELETE.
-                    let mut detaches: Vec<NodeId> = etat
-                        .protocoles
-                        .hors_index
-                        .iter()
-                        .filter(|(_, p)| *p == Some(id))
-                        .map(|(n, _)| *n)
-                        .collect();
-                    let runs_hors_index = etat.runs.hors_index_du_protocole(id);
-                    detaches.extend(runs_hors_index.iter().map(|(_, n)| *n));
-                    let store = w.db.store();
-                    for (voisin, arete) in store
-                        .edges_from(f.noeud, Direction::Outgoing)
-                        .into_iter()
-                        .chain(store.edges_from(f.noeud, Direction::Incoming))
-                    {
-                        let Some(e) = w.db.get_edge(arete) else {
-                            continue;
-                        };
-                        let sortante = e.src == f.noeud;
-                        let suivie = match &*e.edge_type {
-                            "HAS_STATE" | "HAS_TRANSITION" => sortante,
-                            "INSTANCE_OF" => !sortante,
-                            _ => false,
-                        };
-                        if suivie && voisin != f.noeud {
-                            detaches.push(voisin);
-                        }
-                    }
-                    let etats: Vec<(Uuid, NodeId)> = etat
-                        .protocoles
-                        .etats
-                        .iter()
-                        .filter(|(_, e)| e.valeur.protocol_id == id)
-                        .map(|(i, e)| (*i, e.noeud))
-                        .collect();
-                    let transitions: Vec<(Uuid, NodeId)> = etat
-                        .protocoles
-                        .transitions
-                        .iter()
-                        .filter(|(_, t)| t.valeur.protocol_id == id)
-                        .map(|(i, t)| (*i, t.noeud))
-                        .collect();
-                    let (runs, etats_runtime) = etat.runs.du_protocole(id);
-                    // The runtime states of every run reached, served or not.
-                    let ids_runs: HashSet<Uuid> = runs
-                        .iter()
-                        .map(|(i, _)| *i)
-                        .chain(runs_hors_index.iter().filter_map(|(i, _)| *i))
-                        .collect();
-                    detaches.extend(etat.runs.etats_hors_index_des(&ids_runs));
-                    // A node the index serves is deleted in its own place below.
-                    let servis: HashSet<NodeId> = etats
-                        .iter()
-                        .chain(&transitions)
-                        .chain(&runs)
-                        .chain(&etats_runtime)
-                        .map(|(_, n)| *n)
-                        .collect();
-                    let mut vus = HashSet::new();
-                    detaches.retain(|n| !servis.contains(n) && vus.insert(*n));
-                    (f.noeud, etats, transitions, runs, etats_runtime, detaches)
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let (noeud, etats, transitions, runs, etats_runtime, detaches) = {
+                let etat = w.index()?;
+                let Some(f) = etat.protocoles.protocoles.get(&id) else {
+                    return Ok(false);
                 };
-                // The marker first, then the leaves, the protocol node last (module doc).
-                task::ecritures(w, |w| {
-                    // The nodes the index does not serve are marked too: once their edges are
-                    // gone, nothing else says they were of this protocol.
-                    for n in [&noeud].into_iter().chain(&detaches) {
-                        w.etape()?;
-                        w.poser(*n, SUPPRESSION, Value::from(true));
-                    }
-                    let servis = [&etats_runtime, &runs, &etats, &transitions];
-                    let servis = servis.into_iter().flatten().map(|(_, n)| n);
-                    for n in detaches.iter().chain(servis).chain([&noeud]) {
-                        supprimer_detache(w, *n)?;
-                    }
-                    Ok(())
-                })?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.runs.retirer(
-                    &runs.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-                    &etats_runtime.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-                );
-                for (i, _) in &etats {
-                    etat.protocoles.etats.remove(i);
-                }
-                for (i, _) in &transitions {
-                    etat.protocoles.transitions.remove(i);
-                }
-                let detaches: HashSet<NodeId> = detaches.into_iter().collect();
-                etat.protocoles
+                // What the index does not serve, or reaches only by edge (module
+                // doc): deleted WITH its edges, as Neo4j's DETACH DELETE.
+                let mut detaches: Vec<NodeId> = etat
+                    .protocoles
                     .hors_index
-                    .retain(|(n, _)| !detaches.contains(n));
-                etat.runs.oublier_hors_index(&detaches);
-                etat.protocoles.protocoles.remove(&id);
-                Ok(true)
-            },
-        )
+                    .iter()
+                    .filter(|(_, p)| *p == Some(id))
+                    .map(|(n, _)| *n)
+                    .collect();
+                let runs_hors_index = etat.runs.hors_index_du_protocole(id);
+                detaches.extend(runs_hors_index.iter().map(|(_, n)| *n));
+                let store = w.db.store();
+                for (voisin, arete) in store
+                    .edges_from(f.noeud, Direction::Outgoing)
+                    .into_iter()
+                    .chain(store.edges_from(f.noeud, Direction::Incoming))
+                {
+                    let Some(e) = w.db.get_edge(arete) else {
+                        continue;
+                    };
+                    let sortante = e.src == f.noeud;
+                    let suivie = match &*e.edge_type {
+                        "HAS_STATE" | "HAS_TRANSITION" => sortante,
+                        "INSTANCE_OF" => !sortante,
+                        _ => false,
+                    };
+                    if suivie && voisin != f.noeud {
+                        detaches.push(voisin);
+                    }
+                }
+                let etats: Vec<(Uuid, NodeId)> = etat
+                    .protocoles
+                    .etats
+                    .iter()
+                    .filter(|(_, e)| e.valeur.protocol_id == id)
+                    .map(|(i, e)| (*i, e.noeud))
+                    .collect();
+                let transitions: Vec<(Uuid, NodeId)> = etat
+                    .protocoles
+                    .transitions
+                    .iter()
+                    .filter(|(_, t)| t.valeur.protocol_id == id)
+                    .map(|(i, t)| (*i, t.noeud))
+                    .collect();
+                let (runs, etats_runtime) = etat.runs.du_protocole(id);
+                // The runtime states of every run reached, served or not.
+                let ids_runs: HashSet<Uuid> = runs
+                    .iter()
+                    .map(|(i, _)| *i)
+                    .chain(runs_hors_index.iter().filter_map(|(i, _)| *i))
+                    .collect();
+                detaches.extend(etat.runs.etats_hors_index_des(&ids_runs));
+                // A node the index serves is deleted in its own place below.
+                let servis: HashSet<NodeId> = etats
+                    .iter()
+                    .chain(&transitions)
+                    .chain(&runs)
+                    .chain(&etats_runtime)
+                    .map(|(_, n)| *n)
+                    .collect();
+                let mut vus = HashSet::new();
+                detaches.retain(|n| !servis.contains(n) && vus.insert(*n));
+                (f.noeud, etats, transitions, runs, etats_runtime, detaches)
+            };
+            // The marker first, then the leaves, the protocol node last (module doc).
+            task::ecritures(w, |w| {
+                // The nodes the index does not serve are marked too: once their edges are
+                // gone, nothing else says they were of this protocol.
+                for n in [&noeud].into_iter().chain(&detaches) {
+                    w.etape()?;
+                    w.poser(*n, SUPPRESSION, Value::from(true));
+                }
+                let servis = [&etats_runtime, &runs, &etats, &transitions];
+                let servis = servis.into_iter().flatten().map(|(_, n)| n);
+                for n in detaches.iter().chain(servis).chain([&noeud]) {
+                    supprimer_detache(w, *n)?;
+                }
+                Ok(())
+            })?;
+            w.rendre_durable()?;
+            let mut etat = w.index_mut()?;
+            etat.runs.retirer(
+                &runs.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+                &etats_runtime.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            );
+            for (i, _) in &etats {
+                etat.protocoles.etats.remove(i);
+            }
+            for (i, _) in &transitions {
+                etat.protocoles.transitions.remove(i);
+            }
+            let detaches: HashSet<NodeId> = detaches.into_iter().collect();
+            etat.protocoles
+                .hors_index
+                .retain(|(n, _)| !detaches.contains(n));
+            etat.runs.oublier_hors_index(&detaches);
+            etat.protocoles.protocoles.remove(&id);
+            Ok(true)
+        })
         .await
     }
 

@@ -89,6 +89,25 @@ pub(super) fn texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
     valeur.as_str().map(str::to_string)
 }
 
+/// How many edges of this type a node has, when the engine keeps the count.
+fn degre_tenu(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> Option<usize> {
+    let store = db.store();
+    let sortantes = || store.out_degree_by_type(noeud, Some(relation));
+    let entrantes = || store.in_degree_by_type(noeud, Some(relation));
+    let tenu = store.supports_typed_degree() && store.typed_degree_reliable(relation);
+    tenu.then(|| match sens {
+        Direction::Outgoing => sortantes(),
+        Direction::Incoming => entrantes(),
+        Direction::Both => sortantes() + entrantes(),
+    })
+}
+
+/// How many edges of this type a node has.
+pub(super) fn degre(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> usize {
+    let tenu = degre_tenu(db, noeud, sens, relation);
+    tenu.unwrap_or_else(|| aretes_de_type(db, noeud, sens, relation).len())
+}
+
 /// The edges of this type at a node, with the other end of each. A node may have many edges and none
 /// of this type: they are not walked, when the engine knows it.
 pub(super) fn aretes_de_type(
@@ -97,18 +116,10 @@ pub(super) fn aretes_de_type(
     sens: Direction,
     relation: &str,
 ) -> Vec<(NodeId, EdgeId)> {
-    let store = db.store();
-    let compte = |sens| match sens {
-        Direction::Outgoing => store.out_degree_by_type(noeud, Some(relation)),
-        _ => store.in_degree_by_type(noeud, Some(relation)),
-    };
-    let aucune = match sens {
-        Direction::Both => compte(Direction::Outgoing) + compte(Direction::Incoming) == 0,
-        sens => compte(sens) == 0,
-    };
-    if aucune && store.supports_typed_degree() && store.typed_degree_reliable(relation) {
+    if degre_tenu(db, noeud, sens, relation) == Some(0) {
         return Vec::new();
     }
+    let store = db.store();
     let du_type =
         |(_, arete): &(NodeId, EdgeId)| store.edge_type(*arete).as_deref() == Some(relation);
     let aretes = store.edges_from(noeud, sens).into_iter();

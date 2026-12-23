@@ -6,8 +6,11 @@
 use project_orchestrator::neo4j::traits::*;
 
 pub mod code_graph;
+pub mod feature_graphs;
 pub mod harness;
 pub mod knowledge;
 pub mod linked_entities;
 pub mod metamorphic;
+pub mod on_obrain;
+pub mod personas;
 pub mod throwaway;
