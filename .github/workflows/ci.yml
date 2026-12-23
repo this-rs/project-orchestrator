@@ -994,6 +994,14 @@ jobs:
           cargo test --features obrain-backend --lib obrain 2>&1 | tee /tmp/obrain-lib.log
           grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/obrain-lib.log
 
+      # Les deux côtés de la migration ensemble : une route servie par This lit une base Obrain. Seule,
+      # chaque feature garde ses propres contrôles (ce job, et « Unit Tests »).
+      - name: Run the This routes over an obrain base (both features)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend,this-mount --lib api::this_mount 2>&1 | tee /tmp/this-obrain.log
+          grep -E 'les_taches_d_un_plan_se_lisent_sur_obrain \.\.\. ok' /tmp/this-obrain.log
+
   # ==========================================================================
   # API Tests - Downloads pre-built binary, requires Neo4j and Meilisearch
   # ==========================================================================
