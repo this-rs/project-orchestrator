@@ -1039,7 +1039,9 @@ impl Neo4jClient {
             let order: i64 = row.get("step_order").unwrap_or(0);
             let description: String = row.get("description").unwrap_or_default();
             let status: String = row.get("status").unwrap_or_else(|_| "Pending".to_string());
+            // A step that has none holds an empty text.
             let verification: Option<String> = row.get("verification").ok();
+            let verification = verification.filter(|said| !said.is_empty());
 
             steps_map.entry(tid).or_default().push(StepSummary {
                 id: step_id,

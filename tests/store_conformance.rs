@@ -12144,7 +12144,7 @@ pub mod conformance {
             .steps
             .iter()
             .map(|s| {
-                let verification = s.verification.as_deref().filter(|v| !v.is_empty());
+                let verification = s.verification.as_deref();
                 (s.order, &*s.description, &*s.status, verification)
             })
             .collect();
