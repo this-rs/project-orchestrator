@@ -11,6 +11,7 @@ use chrono::{TimeZone, Utc};
 use common::knowledge::a_session;
 use common::on_obrain::{again, hurt, node_of, nothing_unread, open, refused};
 use obrain_common::types::Value;
+use obrain_core::graph::Direction;
 use project_orchestrator::chat::effort::TurnEffort;
 use project_orchestrator::neo4j::models::ChatEventRecord;
 use project_orchestrator::neo4j::traits::*;
@@ -145,8 +146,11 @@ async fn the_events_of_a_session_are_in_order_whenever_they_came() {
         store = again(&store, &path).await;
     }
 
+    // Those that were read are forgotten with them.
+    assert_eq!(store.count_chat_events(session).await.unwrap(), 6);
     store.delete_chat_events(session).await.unwrap();
     assert_eq!(store.count_chat_events(session).await.unwrap(), 0);
+    assert_eq!(store.get_latest_chat_event_seq(session).await.unwrap(), 0);
     let (store, left) = on_the_disk(store, &path).await;
     assert_eq!(left, 1, "that of the other session");
     assert_eq!(store.count_chat_events(other).await.unwrap(), 1);
@@ -326,6 +330,61 @@ async fn the_record_of_a_turn_and_its_count_never_part() {
     }
 }
 
+/// Its events deleted, a session has no turn left to count, now or when the base opens again, nor a link to
+/// what is gone; and a report without the turns of a session that does not read would be short.
+#[tokio::test]
+async fn the_turns_of_a_session_go_with_its_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let (mut store, session) = begun(&path).await;
+    let ended = vec![an_event(session, 1, "result")];
+    store.store_chat_events(session, ended).await.unwrap();
+    let low = a_turn("low", 0);
+    store.record_turn_effort(session, 1, &low).await.unwrap();
+    assert_eq!(turns(&store).await.len(), 1);
+    store.delete_chat_events(session).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(turns(&store).await, []);
+        store = again(&store, &path).await;
+    }
+
+    let named = session.to_string();
+    let store = hurt(store, &path, move |db| {
+        let session = node_of(db, "ChatSession", "id", &named);
+        let links = db.store().edges_from(session, Direction::Outgoing);
+        assert!(links.is_empty(), "{links:?}");
+        db.set_node_property(session, "id", Value::from("nobody"));
+    });
+    refused(store.await.turn_effort_stalls().await, "en quarantaine");
+}
+
+/// A session that has no preview takes its title and its preview from the first thing that was asked in it.
+#[tokio::test]
+async fn a_session_is_named_after_its_first_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, session) = begun(&dir.path().join("base")).await;
+    let silent = a_conversation(&store, "nobody spoke").await;
+    let asked = |seq, what: &str| ChatEventRecord {
+        data: serde_json::json!({ "content": what }).to_string(),
+        ..an_event(session, seq, "user_message")
+    };
+    let said = vec![
+        an_event(session, 1, "system_init"),
+        asked(2, "Where is the boat?"),
+        asked(5, "And the oars?"),
+    ];
+    store.store_chat_events(session, said).await.unwrap();
+    for expected in [1, 0] {
+        let named = store.backfill_chat_session_previews().await.unwrap();
+        assert_eq!(named, expected);
+        let session = store.get_chat_session(session).await.unwrap().unwrap();
+        let first = Some("Where is the boat?".to_string());
+        assert_eq!((&session.title, &session.preview), (&first, &first));
+    }
+    let silent = store.get_chat_session(silent).await.unwrap().unwrap();
+    assert_eq!(silent.title.as_deref(), Some("nobody spoke"));
+}
+
 /// A base copied from Neo4j has the events and what they recorded, not the counts; and what does not read
 /// there is told by the copy, not by the opening nor by a silence.
 #[tokio::test]
@@ -340,10 +399,9 @@ async fn a_copied_base_is_read_through_once() {
     ];
     let unreadable = events[1].id.to_string();
     store.store_chat_events(session, events).await.unwrap();
-    store
-        .store_chat_events(other, vec![an_event(other, 1, "user_message")])
-        .await
-        .unwrap();
+    let alone = an_event(other, 1, "user_message");
+    let without_a_rank = alone.id.to_string();
+    store.store_chat_events(other, vec![alone]).await.unwrap();
     store
         .record_turn_effort(session, 2, &a_turn("low", 3))
         .await
@@ -371,6 +429,15 @@ async fn a_copied_base_is_read_through_once() {
         store.reprendre_les_conversations().await,
         &session.to_string(),
     );
+
+    // An event without its rank is not what a stop left: it stays, and is told.
+    let store = hurt(store, &path, move |db| {
+        db.remove_node_property(node_of(db, "ChatEvent", "id", &without_a_rank), "seq");
+    });
+    let store = store.await;
+    refused(store.get_chat_events(other, 0, 10).await, "sans `seq`");
+    let (store, left) = on_the_disk(store, &path).await;
+    assert_eq!(left, 3);
 
     // A count that does not read: the report would be short.
     let named = session.to_string();

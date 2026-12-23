@@ -144,6 +144,17 @@ async fn what_is_said_is_read_in_its_order_and_found() {
         assert!(found(&store, "stuck", options).await.is_empty());
         store = again(&store, &path).await;
     }
+
+    // An answer that came after the next question: later than it, and of an earlier turn.
+    let late = said("f", "bread", (40, 0), "assistant", "One glass.");
+    store.recherche().store_message(&late).await.unwrap();
+    for (order, expected) in [
+        (MessageSort::CreatedAt, ["e", "c", "f"]),
+        (MessageSort::TurnIndex, ["e", "f", "c"]),
+    ] {
+        let first = GetMessagesOptions::new().sort_by(order).newest_first(false);
+        assert_eq!(read(&store, "bread", first).await, expected);
+    }
 }
 
 /// The messages of a turn are stored together: a stop leaves them all, or none.

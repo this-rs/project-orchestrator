@@ -620,6 +620,8 @@ type ParCreation = BTreeSet<Reverse<(DateTime<Utc>, Uuid)>>;
 pub(super) struct IndexChat {
     /// Ids of session nodes on disk that could not be read at open (quarantined).
     reserves: HashSet<Uuid>,
+    /// How many session nodes could not be read at open, those without a readable id too.
+    illisibles: usize,
     sessions: HashMap<Uuid, EntreeSession>,
     /// project slug → its sessions.
     par_projet: HashMap<String, ParCreation>,
@@ -671,7 +673,7 @@ fn ecarte_avant_hydratation(type_connu: Option<&str>) -> bool {
 impl IndexChat {
     /// Sessions on disk that could not be read at open (quarantined).
     pub(super) fn sessions_en_quarantaine(&self) -> usize {
-        self.reserves.len()
+        self.illisibles
     }
 
     /// The latest `updated_at` of the sessions bound to each project slug.
@@ -976,6 +978,7 @@ impl IndexChat {
         // Sessions, then their edges.
         for noeud in etiquettes::noeuds(db, SESSION) {
             let Some(n) = db.get_node(noeud) else {
+                index.illisibles += 1;
                 rapport
                     .en_quarantaine
                     .push(format!("nœud ChatSession {noeud:?} : illisible"));
@@ -1001,6 +1004,7 @@ impl IndexChat {
                 Ok(e) => {
                     let id = e.session.id;
                     if index.sessions.contains_key(&id) {
+                        index.illisibles += 1;
                         rapport
                             .en_quarantaine
                             .push(format!("nœud ChatSession {noeud:?} : id déjà pris"));
@@ -1012,6 +1016,7 @@ impl IndexChat {
                 }
                 Err(e) => {
                     index.reserves.extend(id());
+                    index.illisibles += 1;
                     vus.push((noeud, None));
                     rapport
                         .en_quarantaine
