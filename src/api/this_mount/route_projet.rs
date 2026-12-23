@@ -245,8 +245,7 @@ pub(crate) mod tests {
     use crate::neo4j::{ChampTri, SensTri};
     use crate::orchestrator::{FileWatcher, Orchestrator};
     use crate::test_helpers::{
-        mock_app_state_with_graph, mock_neural_router, test_auth_config, test_project_named,
-        test_task,
+        mock_app_state, mock_neural_router, test_auth_config, test_project_named, test_task,
     };
     use crate::AuthConfig;
     use axum::body::Body;
@@ -383,16 +382,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// Un `ServerState` PO sur le mock, avec l'authentification demandée.
+    /// Un `ServerState` PO sur ce store, avec l'authentification demandée.
     pub(crate) async fn etat_po(
         auth: Option<AuthConfig>,
-        graph: Arc<MockGraphStore>,
+        graph: Arc<dyn GraphStore>,
     ) -> OrchestratorState {
-        let orchestrator = Arc::new(
-            Orchestrator::new(mock_app_state_with_graph(graph))
-                .await
-                .expect("orchestrateur de test"),
-        );
+        let mut app = mock_app_state();
+        app.neo4j = graph;
+        let orchestrator = Orchestrator::new(app).await;
+        let orchestrator = Arc::new(orchestrator.expect("orchestrateur de test"));
         let watcher = Arc::new(RwLock::new(FileWatcher::new(orchestrator.clone())));
         Arc::new(ServerState {
             orchestrator,
@@ -878,6 +876,63 @@ pub(crate) mod tests {
         assert_eq!(body["pagination"]["total_pages"], json!(1));
         assert_eq!(ids(&body).len(), 5);
         assert_eq!(b.appels(), 2);
+    }
+
+    /// Les deux features ensemble : le vrai composeur et le vrai lecteur du store, sur une base Obrain fermée
+    /// puis rouverte. Un plan n'a que ses tâches, dans son projet ; un couple qui ne va pas ensemble est
+    /// introuvable, et personne ne lit sans jeton.
+    #[cfg(feature = "obrain-backend")]
+    #[tokio::test]
+    async fn les_taches_d_un_plan_se_lisent_sur_obrain() {
+        use crate::obrain::{Creation, ObrainGraphStore};
+        let dossier = tempfile::tempdir().unwrap();
+        let ouvrir = |creation| {
+            let base = dossier.path().join("base");
+            tokio::task::spawn_blocking(move || ObrainGraphStore::open(base, creation).unwrap())
+        };
+        let store = ouvrir(Creation::Permise).await.unwrap();
+        let mut attendus = Vec::new();
+        for nom in ["Projet A", "Projet B"] {
+            let projet = test_project_named(nom);
+            store.create_project(&projet).await.unwrap();
+            let (titre, moi) = (nom.to_string(), "banc".to_string());
+            let plan = PlanNode::new_for_project(titre, moi.clone(), moi, 1, projet.id);
+            store.create_plan(&plan).await.unwrap();
+            let mut taches = Vec::new();
+            for priorite in [3, 2, 1] {
+                let mut tache = test_task();
+                tache.priority = Some(priorite);
+                store.create_task(plan.id, &tache).await.unwrap();
+                taches.push(json!(tache.id));
+            }
+            attendus.push((projet.id, plan.id, taches));
+        }
+        store.close().await.unwrap();
+        drop(store);
+
+        let store = Arc::new(ouvrir(Creation::Interdite).await.unwrap());
+        let po = etat_po(Some(test_auth_config()), store).await;
+        let app = mount_if_enabled_with_state(routeur_po_de_forme(), true, &po);
+        let jeton = jeton();
+        for (projet, plan, taches) in &attendus {
+            let uri = url(*projet, Some(*plan), "&sort=-priority");
+            let (status, body, _) = appel(&app, &uri, Some(&jeton)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(&ids(&body), taches);
+            assert_eq!(body["pagination"]["total"], json!(taches.len()));
+            let lignes = body["data"].as_array().unwrap();
+            assert!(lignes.iter().all(|ligne| ligne["plan"] == json!(plan)));
+            let (status, body, _) = appel(&app, &uri, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        }
+        let [(projet_a, plan_a, _), (projet_b, plan_b, _)] = &attendus[..] else {
+            unreachable!("deux projets");
+        };
+        for (projet, plan) in [(projet_a, plan_b), (projet_b, plan_a)] {
+            let uri = url(*projet, Some(*plan), "");
+            let (status, body, _) = appel(&app, &uri, Some(&jeton)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        }
     }
 
     /// Le VRAI composeur (`mount_if_enabled_with_state`) : l'arbre This du pin ET la route PO
