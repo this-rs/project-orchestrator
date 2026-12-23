@@ -128,7 +128,7 @@ use super::{decision, note, persona, project, Ecriture, Etat, ObrainGraphStore, 
 use crate::neo4j::models::DecisionNode;
 use crate::neurons::forgetting::DecayPolicy;
 use crate::notes::coactivation::plan_pairs;
-use crate::notes::{Note, PROJECT_DORMANT_AFTER_DAYS};
+use crate::notes::{EntityType, Note, PROJECT_DORMANT_AFTER_DAYS};
 
 pub(super) const SYNAPSE: &str = "SYNAPSE";
 pub(super) const OUBLIE: &str = "FORGOTTEN";
@@ -1271,14 +1271,27 @@ impl ObrainGraphStore {
         &self,
         projet: Uuid,
     ) -> Result<Vec<(String, String, String)>> {
-        self.lire(move |db, etat| {
+        self.lire_le_graphe_indexe(move |db, etat| {
             refus_si_notes_en_quarantaine(etat, "get_project_note_entity_links")?;
             let mut v: Vec<(String, String, String)> = Vec::new();
-            for (note, cible, entite) in etat.notes.liens_du_projet(etat, projet)? {
+            for (note, genre, cible, entite) in etat.notes.liens_du_projet(db, etat, projet)? {
+                // The kinds that the Cypher names; `unknown` for any other.
+                let nomme = matches!(
+                    genre,
+                    EntityType::File
+                        | EntityType::Function
+                        | EntityType::Struct
+                        | EntityType::Trait
+                        | EntityType::Enum
+                );
+                let genre = if nomme {
+                    genre.to_string()
+                } else {
+                    "unknown".to_string()
+                };
                 // `COALESCE(e.path, e.id, ...)`: the target's `path` property when it has
                 // one, else its id (the hash of a commit, for which Neo4j gives its internal
-                // number). The type is `unknown`: none of these is one of the code entities
-                // (File, Function, Struct, Trait, Enum) the Cypher names.
+                // number).
                 let id = match propriete(db, cible, "path")? {
                     Some(p) => p
                         .as_str()
@@ -1288,12 +1301,13 @@ impl ObrainGraphStore {
                 };
                 // Neo4j drops a row with an empty id or entity id.
                 if !id.is_empty() {
-                    v.push((note.to_string(), "unknown".to_string(), id));
+                    v.push((note.to_string(), genre, id));
                 }
             }
             v.sort();
             Ok(v)
         })
+        .await
     }
 
     // ---- energy and scars --------------------------------------------------

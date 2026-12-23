@@ -324,6 +324,15 @@ impl LinkedEntities {
         }
     }
 
+    /// Deletes everything.
+    pub async fn remove(&self, store: &dyn GraphStore) {
+        for kind in &KINDS {
+            self.delete_one(store, kind).await.unwrap();
+        }
+        let project = &self.project;
+        store.delete_project(project.id, &project.name).await.ok();
+    }
+
     pub fn id(&self, kind: &EntityType) -> String {
         let id = match kind {
             EntityType::Project => self.project.id,

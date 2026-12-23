@@ -31,10 +31,12 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::aretes::{APPELLE, HERITE, IMPLEMENTE, IMPORTE, IMPORTE_SYMBOLE};
-use super::symboles::{enfants, est_externe, homonymes, sorties, texte, Genre, POUR, REALISE};
-use super::{Etat, Fichier};
+use super::symboles::{enfants, est_externe, homonymes, sorties, Genre, Homonyme, POUR, REALISE};
+use super::{Etat, Fichier, IndexCode};
+use crate::neo4j::client::Neo4jClient;
 use crate::neo4j::models::*;
 use crate::neo4j::unsigned::unsigned;
+use crate::obrain::vues::{texte, voisins};
 use crate::obrain::ObrainGraphStore;
 
 /// The files a project contains.
@@ -134,45 +136,6 @@ fn fonction(db: &ObrainDB, noeud: NodeId) -> Result<FunctionNode> {
 // ============================================================================
 // Walks
 // ============================================================================
-
-/// The nodes at the other end of the edges of this type, each once.
-pub(super) fn voisins(
-    db: &ObrainDB,
-    noeud: NodeId,
-    sens: Direction,
-    relation: &str,
-) -> Vec<(NodeId, EdgeId)> {
-    let mut voisins = aretes(db, noeud, sens, relation);
-    voisins.sort_unstable();
-    voisins.dedup_by_key(|(noeud, _)| *noeud);
-    voisins
-}
-
-/// The edges of this type at a node, with the other end of each. A file has as many edges as it has
-/// symbols: one that has none of this type is not walked, when the engine knows it.
-pub(super) fn aretes(
-    db: &ObrainDB,
-    noeud: NodeId,
-    sens: Direction,
-    relation: &str,
-) -> Vec<(NodeId, EdgeId)> {
-    let store = db.store();
-    let compte = |sens| match sens {
-        Direction::Outgoing => store.out_degree_by_type(noeud, Some(relation)),
-        _ => store.in_degree_by_type(noeud, Some(relation)),
-    };
-    let aucune = match sens {
-        Direction::Both => compte(Direction::Outgoing) + compte(Direction::Incoming) == 0,
-        sens => compte(sens) == 0,
-    };
-    if aucune && store.supports_typed_degree() && store.typed_degree_reliable(relation) {
-        return Vec::new();
-    }
-    let du_type =
-        |(_, arete): &(NodeId, EdgeId)| store.edge_type(*arete).as_deref() == Some(relation);
-    let aretes = store.edges_from(noeud, sens).into_iter();
-    aretes.filter(du_type).collect()
-}
 
 /// What `pas` steps at most reach, the nearest first. A node one starts from is reached when a path
 /// comes back to it.
@@ -292,15 +255,68 @@ fn designe(db: &ObrainDB, fichiers: &[NodeId], genre: Genre, id: &str) -> Option
     du_genre.find(|n| texte(db, *n, "id").as_deref() == Some(id))
 }
 
+/// What the identifier of a trait that no file declares starts with.
+const EXTERNE: &str = "external:trait:";
+
+impl IndexCode {
+    /// The node of a symbol, by its label and its identifier.
+    pub(in crate::obrain) fn symbole_de(
+        &self,
+        db: &ObrainDB,
+        etiquette: &str,
+        id: &str,
+    ) -> Option<NodeId> {
+        let genre = Genre::TOUS
+            .into_iter()
+            .find(|g| g.etiquette() == etiquette)?;
+        if let Some(chemin) = id.strip_prefix(EXTERNE).filter(|_| genre == Genre::Trait) {
+            let (nom, _) = Neo4jClient::parse_trait_path(chemin);
+            let traits = homonymes(db, &nom).into_iter().map(|h| h.noeud);
+            return traits
+                .filter(|n| Genre::du_noeud(db, *n) == Some(genre))
+                .find(|n| texte(db, *n, "id").as_deref() == Some(id));
+        }
+        designe(db, &self.fichiers_possibles(id), genre, id)
+    }
+
+    /// The symbol of this name, by its label: of several, one of these projects, then the last written.
+    pub(in crate::obrain) fn symbole_nomme(
+        &self,
+        db: &ObrainDB,
+        etiquette: &str,
+        nom: &str,
+        projets: &[Uuid],
+    ) -> Option<NodeId> {
+        let est_d_un_de = |h: &Homonyme| h.projet.parse().is_ok_and(|p| projets.contains(&p));
+        let trouves = homonymes(db, nom).into_iter();
+        trouves
+            .filter(|h| h.genre.etiquette() == etiquette)
+            .max_by_key(|h| (est_d_un_de(h), h.noeud))
+            .map(|h| h.noeud)
+    }
+
+    /// Whether the file that this identifier starts with the path of has a node in quarantine.
+    pub(in crate::obrain) fn est_dans_un_ecarte(&self, id: &str) -> bool {
+        let mut coupes = id.match_indices(':').rev();
+        coupes.any(|(fin, _)| self.est_ecarte(&id[..fin]))
+    }
+
+    /// The files that an identifier may start with the path of.
+    fn fichiers_possibles(&self, id: &str) -> Vec<NodeId> {
+        let coupes = id.match_indices(':').rev();
+        coupes
+            .filter_map(|(fin, _)| self.noeud_de(&id[..fin]))
+            .collect()
+    }
+}
+
 /// The files that an identifier may start with the path of.
 fn fichiers_possibles(etat: &Etat, id: &str) -> Vec<NodeId> {
-    let coupes = id.match_indices(':').rev();
-    let fichiers = coupes.filter_map(|(fin, _)| etat.code.fichiers.get(&id[..fin]));
-    fichiers.map(|f| f.noeud).collect()
+    etat.code.fichiers_possibles(id)
 }
 
 pub(super) fn noeud_du_fichier(etat: &Etat, chemin: &str) -> Option<NodeId> {
-    etat.code.fichiers.get(chemin).map(|f| f.noeud)
+    etat.code.noeud_de(chemin)
 }
 
 // ============================================================================

@@ -655,6 +655,11 @@ pub(super) struct IndexProtocoles {
 }
 
 impl IndexProtocoles {
+    /// The skill that a protocol belongs to.
+    pub(super) fn skill_de(&self, id: Uuid) -> Option<Uuid> {
+        self.protocoles.get(&id)?.valeur.skill_id
+    }
+
     /// How many states and transitions the protocols of a project have, those that belong to no
     /// project included (`lister_protocoles` answers these as well). One that opening could not read
     /// refuses the count: it would be short.

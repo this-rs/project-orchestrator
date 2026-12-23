@@ -4,11 +4,6 @@
 //!
 //! Reference: `src/neo4j/commit.rs`, `src/neo4j/code.rs`.
 //!
-//! # What is refused by name ([`REFUSEES`])
-//!
-//! `ping_freshness_for_files`: it dates the notes linked to files, and the note domain links a note to
-//! every ported entity but to no code yet (`note/ancres.rs`): no note could be found from a file.
-//!
 //! # Divergences from Neo4j, named
 //!
 //! - A commit whose `hash`/`message`/`author`/`timestamp` is missing, or whose
@@ -61,7 +56,7 @@ use uuid::Uuid;
 use super::code::Demande;
 use super::liens::Lie;
 use super::project::CO_CHANGEMENTS_CALCULES;
-use super::{task, trace, Ecriture, NonPorte, ObrainGraphStore, RapportOuverture};
+use super::{task, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CommitStore;
 
@@ -70,8 +65,8 @@ pub(super) const RESULTAT: &str = "RESULTED_IN";
 pub(super) const RESOUT: &str = "RESOLVED_BY";
 const BROUILLON: &str = "_brouillon";
 
-/// The methods of `CommitStore` refused on every call, as `CommitStore::<method>`.
-pub const REFUSEES: &[&str] = &["CommitStore::ping_freshness_for_files"];
+/// The methods of `CommitStore` refused on every call, as `CommitStore::<method>`: none is left.
+pub const REFUSEES: &[&str] = &[];
 
 /// The refusal of a hash reserved by a quarantined node (see `IndexCommits::reserves`).
 fn refus_reserve<T>(methode: &'static str, hash: &str) -> Result<T> {
@@ -81,11 +76,6 @@ fn refus_reserve<T>(methode: &'static str, hash: &str) -> Result<T> {
          depuis l'ouverture (illisible, ou second nœud du même hash). Il n'est ni lu, ni repris, \
          ni écrasé, ni supprimé : réparer la base à la main"
     ))
-}
-
-/// Refuses a method of the commit domain that obrain does not port, by name.
-fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(raison))
 }
 
 /// The domain value of a `Commit` node from a property lookup.
@@ -607,12 +597,8 @@ impl CommitStore for ObrainGraphStore {
             .await
     }
 
-    async fn ping_freshness_for_files(&self, _file_paths: &[String]) -> Result<usize> {
-        refus(
-            "CommitStore::ping_freshness_for_files",
-            "date les notes liées à des fichiers, et ce backend n'écrit pas encore ces liens : \
-             répondre zéro serait une fausse réussite",
-        )
+    async fn ping_freshness_for_files(&self, file_paths: &[String]) -> Result<usize> {
+        self.dater_les_notes_des_fichiers(file_paths).await
     }
 
     async fn compute_co_changed(

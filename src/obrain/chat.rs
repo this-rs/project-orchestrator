@@ -21,7 +21,8 @@
 //!   The tree / root / children reads use the `spawned_by` JSON (the canonical
 //!   source, as the mock and the Neo4j fallback agree); the edge is kept for
 //!   `get_run_sessions` and for the rows of `get_session_link_rows`.
-//! - What links a session to a task, a plan or a run: `conversations.rs`.
+//! - What links a session to a task, a plan or a run: `conversations.rs`; to what it is about:
+//!   `discussions.rs`.
 //!
 //! Edges NOT written, each a named divergence:
 //!
@@ -35,8 +36,7 @@
 //!   edge best effort at `save_session_episode`; the agent domain is not ported,
 //!   so nothing is written and nothing is refused (an episode is worth more than
 //!   the edge that names it, as on Neo4j);
-//! - `HAS_CHAT_SESSION` (project → session): read only by refused methods
-//!   (`get_discussed_co_changers`).
+//! - `HAS_CHAT_SESSION` (project → session): the sessions of a project are those that carry its slug.
 //!
 //! # Creations
 //!
@@ -83,6 +83,7 @@
 //!   of an episode is therefore neither written nor served
 //!   (`list_session_episodes` reads the payload, which has no vector, as on Neo4j).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -106,9 +107,9 @@ use crate::chat::provider::cognitive::segment::{Boundary, Segment};
 use crate::chat::provider::policy::SessionAccess;
 use crate::episodes::models::Episode;
 use crate::neo4j::models::{
-    ChatEventRecord, ChatSessionNode, DiscussedEntity, ExecutionPlace, ExecutionPlaceEvent,
-    ExecutionPlaceEventKind, LinkedSessionInfo, PlansTaskGraph, ProjectWorkspaceRow, SessionInfo,
-    SessionLinkRow, SessionTreeNode, SessionWithLinks,
+    ChatEventRecord, ChatSessionNode, CoChanger, DiscussedEntity, ExecutionPlace,
+    ExecutionPlaceEvent, ExecutionPlaceEventKind, LinkedSessionInfo, PlansTaskGraph,
+    ProjectWorkspaceRow, SessionInfo, SessionLinkRow, SessionTreeNode, SessionWithLinks,
 };
 use crate::neo4j::traits::ChatStore;
 
@@ -133,11 +134,6 @@ pub const REFUSEES: &[&str] = &[
     "ChatStore::backfill_project_anchors",
     "ChatStore::backfill_spawned_by_edges",
     "ChatStore::revert_inferred_anchors",
-    "ChatStore::backfill_discussed",
-    // DISCUSSED: what links a session to the code graph (most of its targets) is not ported yet.
-    "ChatStore::add_discussed",
-    "ChatStore::get_session_entities",
-    "ChatStore::get_discussed_co_changers",
     // Embedding search: obrain does not journal vector values (see module doc).
     "ChatStore::search_episodes_by_embedding",
 ];
@@ -644,12 +640,17 @@ struct EntreeLieu {
     evenement: ExecutionPlaceEvent,
 }
 
+/// Sessions, the last created first.
+type ParCreation = BTreeSet<Reverse<(DateTime<Utc>, Uuid)>>;
+
 /// The index of the chat domain.
 #[derive(Default)]
 pub(super) struct IndexChat {
     /// Ids of session nodes on disk that could not be read at open (quarantined).
     reserves: HashSet<Uuid>,
     sessions: HashMap<Uuid, EntreeSession>,
+    /// project slug → its sessions.
+    par_projet: HashMap<String, ParCreation>,
     /// parent session id → child session ids (SPAWNED_BY edge).
     enfants_de: HashMap<Uuid, BTreeSet<Uuid>>,
     /// parent session id → how many of its children could not be read at open.
@@ -745,6 +746,45 @@ impl IndexChat {
     pub(super) fn origine(&self, id: Uuid) -> Option<(Uuid, Option<Uuid>, Option<Uuid>)> {
         let parent = self.sessions.get(&id)?.parent.as_ref()?;
         Some((parent.parent_id, parent.run_id, parent.task_id))
+    }
+
+    /// The sessions that carry this project slug, with their node, the last created first.
+    pub(super) fn du_projet(
+        &self,
+        slug: &str,
+    ) -> impl Iterator<Item = (&ChatSessionNode, NodeId)> + '_ {
+        let siennes = self.par_projet.get(slug).into_iter().flatten();
+        let entrees = siennes.filter_map(|Reverse((_, id))| self.sessions.get(id));
+        entrees.map(|e| (&e.session, e.noeud))
+    }
+
+    /// The sessions started from this one.
+    pub(super) fn lancees_par(&self, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+        self.enfants_de.get(&id).into_iter().flatten().copied()
+    }
+
+    /// The sessions in which someone or an agent said something, the first created first.
+    pub(super) fn qui_ont_des_messages(&self) -> Vec<Uuid> {
+        let parlent = self.sessions.values();
+        let parlent = parlent.filter(|e| self.messages(e.session.id).next().is_some());
+        let mut parlent: Vec<_> = parlent
+            .map(|e| (e.session.created_at, e.session.id))
+            .collect();
+        parlent.sort_unstable();
+        parlent.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// What was said in a session, in order.
+    pub(super) fn messages_de(&self, session: Uuid) -> Vec<String> {
+        self.messages(session).cloned().collect()
+    }
+
+    fn messages(&self, session: Uuid) -> impl Iterator<Item = &String> {
+        let siens = self.evenements.get(&session).into_iter().flatten();
+        let siens = siens.map(|e| &e.evenement);
+        siens
+            .filter(|e| matches!(e.event_type.as_str(), "user_message" | "assistant_text"))
+            .map(|e| &e.data)
     }
 
     /// The sessions started for these tasks (`SPAWNED_BY {task_id}`), the oldest first. `Err` when
@@ -898,6 +938,10 @@ impl IndexChat {
         if let Some(p) = &e.parent {
             self.enfants_de.entry(p.parent_id).or_default().insert(id);
         }
+        if let Some(slug) = &e.session.project_slug {
+            let siennes = self.par_projet.entry(slug.clone()).or_default();
+            siennes.insert(Reverse((e.session.created_at, id)));
+        }
         self.sessions.insert(id, e);
     }
 
@@ -908,6 +952,14 @@ impl IndexChat {
                 s.remove(&id);
                 if s.is_empty() {
                     self.enfants_de.remove(&p.parent_id);
+                }
+            }
+        }
+        if let Some(slug) = &e.session.project_slug {
+            if let Some(siennes) = self.par_projet.get_mut(slug) {
+                siennes.remove(&Reverse((e.session.created_at, id)));
+                if siennes.is_empty() {
+                    self.par_projet.remove(slug);
                 }
             }
         }
@@ -2566,78 +2618,75 @@ impl ChatStore for ObrainGraphStore {
     }
 
     async fn delete_chat_session(&self, id: Uuid) -> Result<bool> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let Some(entree) = Self::entree_session_de(w, id)? else {
-                    return Ok(false);
-                };
-                let noeud = entree.noeud;
-                let (ancres, restes, enfants) = {
-                    let etat = w.index()?;
-                    let idx = &etat.chat;
-                    let siennes = idx.ancres_par_session.get(&id).into_iter().flatten();
-                    let siennes = siennes.filter_map(|aid| idx.ancres.get(aid));
-                    let (mut ancres, mut restes) = (Vec::new(), Vec::new());
-                    for e in siennes {
-                        let cible = e.ancre.target_type.as_str().to_string();
-                        ancres.push((e.ancre.id, (cible, e.ancre.target_id.clone())));
-                        restes.push(e.noeud);
-                    }
-                    let journal = idx.evenements_ancre.get(&id).into_iter().flatten();
-                    restes.extend(journal.map(|e| e.noeud));
-                    restes.extend(idx.episodes.get(&id).map(|e| e.noeud));
-                    let evenements = idx.evenements.get(&id).into_iter().flatten();
-                    restes.extend(evenements.map(|e| e.noeud));
-                    let enfants: Vec<Uuid> = idx
-                        .enfants_de
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .collect();
-                    (ancres, restes, enfants)
-                };
-                w.verifier_vivants(&[noeud], &format!("suppression de la session {id}"))?;
-                // The marker, what the session holds, then the session. Its links go with it,
-                // and the SPAWNED_BY edge of its children (DETACH DELETE).
-                ecritures(w, |w| {
-                    w.etape()?;
-                    w.poser(noeud, SUPPRESSION, Value::from(true));
-                    for reste in restes {
-                        detacher(w, reste)?;
-                    }
-                    detacher(w, noeud)
-                })?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                etat.conversations.oublier_session(id);
-                let idx = &mut etat.chat;
-                for eid in enfants {
-                    if let Some(mut e) = idx.desinscrire_session(eid) {
-                        e.parent = None;
-                        idx.inscrire_session(e);
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let Some(entree) = Self::entree_session_de(w, id)? else {
+                return Ok(false);
+            };
+            let noeud = entree.noeud;
+            let (ancres, restes, enfants) = {
+                let etat = w.index()?;
+                let idx = &etat.chat;
+                let siennes = idx.ancres_par_session.get(&id).into_iter().flatten();
+                let siennes = siennes.filter_map(|aid| idx.ancres.get(aid));
+                let (mut ancres, mut restes) = (Vec::new(), Vec::new());
+                for e in siennes {
+                    let cible = e.ancre.target_type.as_str().to_string();
+                    ancres.push((e.ancre.id, (cible, e.ancre.target_id.clone())));
+                    restes.push(e.noeud);
+                }
+                let journal = idx.evenements_ancre.get(&id).into_iter().flatten();
+                restes.extend(journal.map(|e| e.noeud));
+                restes.extend(idx.episodes.get(&id).map(|e| e.noeud));
+                let evenements = idx.evenements.get(&id).into_iter().flatten();
+                restes.extend(evenements.map(|e| e.noeud));
+                let enfants: Vec<Uuid> = idx
+                    .enfants_de
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                (ancres, restes, enfants)
+            };
+            w.verifier_vivants(&[noeud], &format!("suppression de la session {id}"))?;
+            // The marker, what the session holds, then the session. Its links go with it,
+            // and the SPAWNED_BY edge of its children (DETACH DELETE).
+            ecritures(w, |w| {
+                w.etape()?;
+                w.poser(noeud, SUPPRESSION, Value::from(true));
+                for reste in restes {
+                    detacher(w, reste)?;
+                }
+                detacher(w, noeud)
+            })?;
+            w.rendre_durable()?;
+            let mut etat = w.index_mut()?;
+            etat.conversations.oublier_session(id);
+            let idx = &mut etat.chat;
+            for eid in enfants {
+                if let Some(mut e) = idx.desinscrire_session(eid) {
+                    e.parent = None;
+                    idx.inscrire_session(e);
+                }
+            }
+            idx.desinscrire_session(id);
+            idx.ancres_par_session.remove(&id);
+            // Only THIS session's anchors leave the target pages, by their key.
+            for (aid, cible) in ancres {
+                idx.ancres.remove(&aid);
+                if let Some(s) = idx.ancres_par_cible.get_mut(&cible) {
+                    s.remove(&aid);
+                    if s.is_empty() {
+                        idx.ancres_par_cible.remove(&cible);
                     }
                 }
-                idx.desinscrire_session(id);
-                idx.ancres_par_session.remove(&id);
-                // Only THIS session's anchors leave the target pages, by their key.
-                for (aid, cible) in ancres {
-                    idx.ancres.remove(&aid);
-                    if let Some(s) = idx.ancres_par_cible.get_mut(&cible) {
-                        s.remove(&aid);
-                        if s.is_empty() {
-                            idx.ancres_par_cible.remove(&cible);
-                        }
-                    }
-                }
-                idx.evenements_ancre.remove(&id);
-                idx.oublier_les_tours(id);
-                idx.evenements.remove(&id);
-                idx.episodes.remove(&id);
-                Ok(true)
-            },
-        )
+            }
+            idx.evenements_ancre.remove(&id);
+            idx.oublier_les_tours(id);
+            idx.evenements.remove(&id);
+            idx.episodes.remove(&id);
+            Ok(true)
+        })
         .await
     }
 
@@ -3671,6 +3720,36 @@ impl ChatStore for ObrainGraphStore {
         self.graphe_des_plans(plan_ids)
     }
 
+    async fn add_discussed(
+        &self,
+        session_id: Uuid,
+        entities: &[(String, String)],
+    ) -> Result<usize> {
+        self.discuter(session_id, entities).await
+    }
+
+    async fn get_session_entities(
+        &self,
+        session_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<DiscussedEntity>> {
+        self.entites_discutees(session_id, project_id).await
+    }
+
+    async fn get_discussed_co_changers(
+        &self,
+        project_id: Uuid,
+        max_sessions: i64,
+        max_results: i64,
+    ) -> Result<Vec<CoChanger>> {
+        self.changent_avec_les_discussions(project_id, max_sessions, max_results)
+            .await
+    }
+
+    async fn backfill_discussed(&self) -> Result<(usize, usize, usize)> {
+        self.relire_les_discussions().await
+    }
+
     // ------------------------------------------------------------------
     // Refused by name
     // ------------------------------------------------------------------
@@ -3692,50 +3771,6 @@ impl ChatStore for ObrainGraphStore {
     async fn revert_inferred_anchors(&self) -> Result<usize> {
         refus(
             "ChatStore::revert_inferred_anchors",
-            "migration non portée (jamais exécutée au démarrage)",
-        )
-    }
-
-    async fn add_discussed(
-        &self,
-        _session_id: Uuid,
-        _entities: &[(String, String)],
-    ) -> Result<usize> {
-        refus(
-            "ChatStore::add_discussed",
-            "ce qui lie une session aux entités qu'elle a discutées (File, Function, Struct, Trait, \
-             Enum, Plan, Task, Decision) n'est pas encore porté",
-        )
-    }
-
-    async fn get_session_entities(
-        &self,
-        _session_id: Uuid,
-        _project_id: Option<Uuid>,
-    ) -> Result<Vec<DiscussedEntity>> {
-        refus(
-            "ChatStore::get_session_entities",
-            "ce qui lie une session aux entités qu'elle a discutées n'est pas encore porté",
-        )
-    }
-
-    async fn get_discussed_co_changers(
-        &self,
-        _project_id: Uuid,
-        _max_sessions: i64,
-        _max_results: i64,
-    ) -> Result<Vec<crate::neo4j::models::CoChanger>> {
-        refus(
-            "ChatStore::get_discussed_co_changers",
-            "deux de ses entrées manquent : l'arête HAS_CHAT_SESSION (projet → session, non \
-             écrite ici) et les liens DISCUSSED d'une session vers des fichiers (`add_discussed` est \
-             refusé)",
-        )
-    }
-
-    async fn backfill_discussed(&self) -> Result<(usize, usize, usize)> {
-        refus(
-            "ChatStore::backfill_discussed",
             "migration non portée (jamais exécutée au démarrage)",
         )
     }

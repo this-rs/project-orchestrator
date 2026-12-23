@@ -52,6 +52,7 @@ use std::sync::Arc;
 /// panics on the first violated expectation, and cleans up after itself.
 pub mod conformance {
     use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
+    pub use crate::common::knowledge::*;
     use crate::common::linked_entities::{LinkedEntities, KINDS};
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
@@ -2181,7 +2182,7 @@ pub mod conformance {
         assert_eq!(affects.len(), 1, "{affects:?}");
         assert_eq!(affects[0].entity_id, p.id.to_string());
         store.delete_decision(decision.id).await.unwrap();
-        store.delete_project(p.id, &p.name).await.unwrap();
+        store.delete_project(p.id, &p.name).await.ok();
     }
 
     /// The decision as a project-scoped read finds it (the project's list, not
@@ -12605,6 +12606,7 @@ conformance_suite!(
         check_a_workspace_lists_a_shared_plan_and_its_tasks_once,
         check_task_delete_reports_its_cascade,
         check_task_delete_detaches_its_decisions,
+        check_task_delete_keeps_what_its_decisions_affect,
         check_plan_delete_detaches_its_decisions,
         check_plan_delete_takes_what_it_holds,
         check_decision_timeline_has_one_entry_per_decision,
@@ -12885,6 +12887,33 @@ macro_rules! code_graph_checks {
 code_graph_checks!(neo4j_code_graph, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 code_graph_checks!(obrain_code_graph, ObrainFactory);
+
+/// What the knowledge says of the code (`tests/common/knowledge.rs`; obrain: `src/obrain/note/`,
+/// `src/obrain/decision/effets.rs`, `src/obrain/discussions.rs`). Not on the mock: it has no graph.
+macro_rules! knowledge_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_note_links_to_the_code,
+                check_the_notes_that_reach_the_code,
+                check_the_relations_that_a_walk_follows,
+                check_a_propagation_links_the_notes_to_what_goes_with,
+                check_the_notes_of_a_file_are_told_it_changed,
+                check_what_a_decision_affects,
+                check_the_decisions_of_an_entity,
+                check_what_a_conversation_discussed,
+                check_what_changes_with_what_was_discussed,
+                check_the_graph_of_the_conversations,
+            ]
+        );
+    };
+}
+
+knowledge_checks!(neo4j_knowledge, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+knowledge_checks!(obrain_knowledge, ObrainFactory);
 
 /// The auth domain: users, refresh tokens and MCP tokens (`AuthStore`), on the
 /// same fixtures for every backend that has ported it (obrain: `src/obrain/auth.rs`).

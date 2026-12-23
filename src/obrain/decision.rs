@@ -1,9 +1,6 @@
 //! `DecisionStore` on obrain — the decision NODE, the task or the project it is
-//! attached to, and its supersession. A PARTIAL port: each method is either
-//! written here or refused by name (`NonPorte`) with the reason in its context.
-//! Nothing is answered with an empty or default value in place of a refusal.
-//!
-//! PORTED here, with the Neo4j semantics of `src/neo4j/decision.rs`:
+//! attached to, and its supersession, with the Neo4j semantics of
+//! `src/neo4j/decision.rs`:
 //! - `create_decision` (a decision of a task), `create_decision_global`,
 //!   `get_decision`, `update_decision`, `delete_decision`;
 //! - `get_decision_project_id` and `get_decision_project_ids`: the project that
@@ -12,11 +9,8 @@
 //! - `supersede_decision`, the `SUPERSEDES` edge between two decisions;
 //! - the lists: `list_decisions_by_status`, `get_all_decisions_with_task_id`,
 //!   `get_decision_timeline`;
-//! - embedding writes, raw reads, backfill selection and exact vector search.
-//!
-//! REFUSED by name: `get_decisions_for_entity` and the `AFFECTS` edges, whose
-//! targets are code entities (`File`, `Function`, `Struct`, …): what links a decision
-//! to the code graph is not ported yet.
+//! - embedding writes, raw reads, backfill selection and exact vector search;
+//! - what a decision affects, and the decisions of an entity: `decision/effets.rs`.
 //!
 //! # Layout
 //!
@@ -126,13 +120,15 @@ use super::vecteur::{Embedding, VecteurStocke};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{
-    plan, project, synapse, task, Ecriture, Etat, NonPorte, ObrainGraphStore, RapportOuverture,
+    plan, project, synapse, task, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture,
 };
 use crate::episodes::distill_models::SharingConsent;
 use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
 use crate::neo4j::traits::DecisionStore;
+
+pub(super) mod effets;
 
 const LABEL: &str = "Decision";
 const BROUILLON: &str = "_brouillon";
@@ -141,24 +137,8 @@ pub(super) const ECLAIRE: &str = "INFORMED_BY";
 const SUCCEDE: &str = "SUPERSEDES";
 const BLOC_EMBEDDING: &str = "_po_decision_embedding_v1";
 
-/// The methods of `DecisionStore` refused on every call, by name. Listed here so
-/// the accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can
-/// tell a refusal from a port.
-pub const REFUSEES: &[&str] = &[
-    // Reads the files of the tasks, which are ported, and the AFFECTS edges, which are not.
-    "DecisionStore::get_decisions_for_entity",
-    // AFFECTS edges: their targets are code entities (File, Function, Struct, …), not
-    // ported, so an edge could not be written without a phantom target, nor read back.
-    "DecisionStore::get_decisions_affecting",
-    "DecisionStore::add_decision_affects",
-    "DecisionStore::remove_decision_affects",
-    "DecisionStore::list_decision_affects",
-];
-
-/// A refusal, by name, with the reason it is not ported.
-fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
-    Err(anyhow::Error::new(NonPorte(methode)).context(raison))
-}
+/// The methods of `DecisionStore` refused on every call, by name: none is left.
+pub const REFUSEES: &[&str] = &[];
 
 /// The properties a creation writes, as Neo4j names them; the values are Neo4j's,
 /// except `decided_at`, a string here and a `datetime` there.
@@ -419,6 +399,8 @@ struct Illisible {
 #[derive(Default)]
 pub(super) struct IndexDecisions {
     par_id: HashMap<Uuid, EntreeDecision>,
+    /// The decisions of a task.
+    par_tache: HashMap<Uuid, BTreeSet<Uuid>>,
     /// Ids of nodes that are on disk but could not be read at open (quarantined):
     /// reserved, so a later creation refuses rather than overwrites what is there.
     reserves: HashSet<Uuid>,
@@ -462,12 +444,29 @@ impl IndexDecisions {
     /// Publish an entry returned by [`poser_proprietes_de_decision`], AFTER the
     /// durability step of the write that made it.
     pub(super) fn publier_entree(&mut self, e: EntreeDecision) {
+        self.desinscrire(e.decision.id);
+        for tache in &e.attaches.taches {
+            let siennes = self.par_tache.entry(*tache).or_default();
+            siennes.insert(e.decision.id);
+        }
         self.par_id.insert(e.decision.id, e);
+    }
+
+    fn desinscrire(&mut self, id: Uuid) {
+        let taches = self.par_id.remove(&id).map(|e| e.attaches.taches);
+        for tache in taches.into_iter().flatten() {
+            if let Some(siennes) = self.par_tache.get_mut(&tache) {
+                siennes.remove(&id);
+                if siennes.is_empty() {
+                    self.par_tache.remove(&tache);
+                }
+            }
+        }
     }
 
     /// A deleted decision is gone, with its links.
     fn oublier(&mut self, id: Uuid) {
-        self.par_id.remove(&id);
+        self.desinscrire(id);
         self.remplacees.remove(&id);
         for anciennes in self.remplacees.values_mut() {
             anciennes.remove(&id);
@@ -568,6 +567,9 @@ impl IndexDecisions {
 
     /// The tasks are gone, their decisions are not ([`Detachement`]).
     pub(super) fn oublier_taches(&mut self, taches: &HashSet<Uuid>, d: &Detachement) {
+        for tache in taches {
+            self.par_tache.remove(tache);
+        }
         for (id, projets) in &d.decisions {
             if let Some(e) = self.par_id.get_mut(id) {
                 e.attaches.taches.retain(|t| !taches.contains(t));
@@ -606,8 +608,10 @@ impl IndexDecisions {
                 raisons.join(" ; ")
             );
         }
-        let siennes = |e: &&EntreeDecision| de_l_une(&e.attaches);
-        let mut v: Vec<&EntreeDecision> = self.par_id.values().filter(siennes).collect();
+        let ids = taches.iter().filter_map(|t| self.par_tache.get(t));
+        let ids: BTreeSet<&Uuid> = ids.flatten().collect();
+        let entrees = ids.into_iter().filter_map(|id| self.par_id.get(id));
+        let mut v: Vec<&EntreeDecision> = entrees.collect();
         v.sort_by(|a, b| plus_recente(b, a));
         Ok(v)
     }
@@ -675,6 +679,7 @@ impl IndexDecisions {
             taches.taches.iter().map(|(id, e)| (e.noeud, *id)).collect();
         let mut index = Self::default();
         for noeud in store.nodes_by_label(LABEL) {
+            trace::achever(db, noeud, rapport);
             let Some(n) = db.get_node(noeud) else {
                 let raison = format!("nœud Decision {noeud:?} : illisible");
                 let attaches = Attaches::lire(db, projets, &taches, noeud);
@@ -721,7 +726,7 @@ impl IndexDecisions {
                 continue;
             }
             synapse::supprimer_creations_coupees(db, noeud, rapport);
-            index.par_id.insert(id, entree);
+            index.publier_entree(entree);
         }
         let de_noeud: HashMap<NodeId, Uuid> =
             index.par_id.iter().map(|(id, e)| (e.noeud, *id)).collect();
@@ -1013,63 +1018,57 @@ impl DecisionStore for ObrainGraphStore {
     }
 
     async fn delete_decision(&self, decision_id: Uuid) -> Result<()> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                Self::refuser_si_reserve(w, decision_id, "delete_decision")?;
-                let Some(e) = Self::entree_decision(w, decision_id)? else {
-                    // Neo4j's DETACH DELETE on an unknown id is a silent no-op.
-                    return Ok(());
-                };
-                let noeud = e.noeud;
-                // The draft marker first: from here a crash leaves a draft, which
-                // opening deletes with whatever edges remain (see the module doc).
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            Self::refuser_si_reserve(w, decision_id, "delete_decision")?;
+            let Some(e) = Self::entree_decision(w, decision_id)? else {
+                // Neo4j's DETACH DELETE on an unknown id is a silent no-op.
+                return Ok(());
+            };
+            let noeud = e.noeud;
+            // The draft marker first: from here a crash leaves a draft, which
+            // opening deletes with whatever edges remain (see the module doc).
+            w.etape()?;
+            w.poser(noeud, BROUILLON, Value::from(true));
+            // DETACH DELETE: every edge of the decision goes with it, both ways.
+            let aretes: Vec<EdgeId> =
+                w.db.store()
+                    .edges_from(noeud, Direction::Outgoing)
+                    .into_iter()
+                    .chain(w.db.store().edges_from(noeud, Direction::Incoming))
+                    .map(|(_, a)| a)
+                    .collect();
+            for a in aretes {
                 w.etape()?;
-                w.poser(noeud, BROUILLON, Value::from(true));
-                // DETACH DELETE: every edge of the decision goes with it, both ways.
-                let aretes: Vec<EdgeId> =
-                    w.db.store()
-                        .edges_from(noeud, Direction::Outgoing)
-                        .into_iter()
-                        .chain(w.db.store().edges_from(noeud, Direction::Incoming))
-                        .map(|(_, a)| a)
-                        .collect();
-                for a in aretes {
-                    w.etape()?;
-                    w.db.delete_edge(a);
-                }
-                w.etape()?;
-                if !w.db.delete_node(noeud) {
-                    w.interne
-                        .indetermine
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    bail!(
-                        "obrain a refusé la suppression du nœud {noeud:?} (décision \
+                w.db.delete_edge(a);
+            }
+            w.etape()?;
+            if !w.db.delete_node(noeud) {
+                w.interne
+                    .indetermine
+                    .store(true, std::sync::atomic::Ordering::Release);
+                bail!(
+                    "obrain a refusé la suppression du nœud {noeud:?} (décision \
                          {decision_id}) APRÈS la suppression de ses arêtes : base indéterminée, \
                          redémarrer"
-                    );
-                }
-                #[cfg(any(test, feature = "mock-store"))]
-                w.point(Interruption::ApresLaSuppression)?;
-                w.rendre_durable()?;
-                w.index_mut()?.decisions.oublier(decision_id);
-                Ok(())
-            },
-        )
+                );
+            }
+            #[cfg(any(test, feature = "mock-store"))]
+            w.point(Interruption::ApresLaSuppression)?;
+            w.rendre_durable()?;
+            w.index_mut()?.decisions.oublier(decision_id);
+            Ok(())
+        })
         .await
     }
 
     async fn get_decisions_for_entity(
         &self,
-        _entity_type: &str,
-        _entity_id: &str,
-        _limit: u32,
+        entity_type: &str,
+        entity_id: &str,
+        limit: u32,
     ) -> Result<Vec<DecisionNode>> {
-        refus(
-            "DecisionStore::get_decisions_for_entity",
-            "suit les arêtes AFFECTS vers des entités de code : ces liens ne sont pas encore \
-             portés ; les fichiers des tâches seuls donneraient une réponse partielle",
-        )
+        self.decisions_de_l_entite(entity_type, entity_id, limit)
+            .await
     }
 
     async fn set_decision_embedding(
@@ -1211,50 +1210,37 @@ impl DecisionStore for ObrainGraphStore {
 
     async fn get_decisions_affecting(
         &self,
-        _entity_type: &str,
-        _entity_id: &str,
-        _status_filter: Option<&str>,
+        entity_type: &str,
+        entity_id: &str,
+        status_filter: Option<&str>,
     ) -> Result<Vec<DecisionNode>> {
-        refus(
-            "DecisionStore::get_decisions_affecting",
-            "lit les arêtes AFFECTS vers des entités de code (File, Function, …) : \
-             domaine non porté",
-        )
+        self.decisions_qui_affectent(entity_type, entity_id, status_filter)
+            .await
     }
 
     async fn add_decision_affects(
         &self,
-        _decision_id: Uuid,
-        _entity_type: &str,
-        _entity_id: &str,
-        _impact_description: Option<&str>,
+        decision_id: Uuid,
+        entity_type: &str,
+        entity_id: &str,
+        impact_description: Option<&str>,
     ) -> Result<()> {
-        refus(
-            "DecisionStore::add_decision_affects",
-            "écrit une arête AFFECTS vers une entité de code (File, Function, …) : \
-             domaine non porté, l'arête ne pourrait pas être écrite sans cible fantôme",
-        )
+        self.affecter(decision_id, entity_type, entity_id, impact_description)
+            .await
     }
 
     async fn remove_decision_affects(
         &self,
-        _decision_id: Uuid,
-        _entity_type: &str,
-        _entity_id: &str,
+        decision_id: Uuid,
+        entity_type: &str,
+        entity_id: &str,
     ) -> Result<()> {
-        refus(
-            "DecisionStore::remove_decision_affects",
-            "retire une arête AFFECTS vers une entité de code (File, Function, …) : \
-             domaine non porté",
-        )
+        self.ne_plus_affecter(decision_id, entity_type, entity_id)
+            .await
     }
 
-    async fn list_decision_affects(&self, _decision_id: Uuid) -> Result<Vec<AffectsRelation>> {
-        refus(
-            "DecisionStore::list_decision_affects",
-            "lit les arêtes AFFECTS vers des entités de code (File, Function, …) : \
-             domaine non porté",
-        )
+    async fn list_decision_affects(&self, decision_id: Uuid) -> Result<Vec<AffectsRelation>> {
+        self.effets_de_la_decision(decision_id).await
     }
 
     async fn supersede_decision(&self, new_decision_id: Uuid, old_decision_id: Uuid) -> Result<()> {

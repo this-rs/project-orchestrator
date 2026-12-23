@@ -25,10 +25,11 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::aretes::{APPELLE, HERITE, IMPLEMENTE, IMPORTE, IMPORTE_SYMBOLE, UTILISE};
-use super::symboles::{enfants, homonymes, supprimer_un_symbole, texte, Genre, POUR, REALISE};
+use super::symboles::{enfants, homonymes, supprimer_un_symbole, Genre, POUR, REALISE};
 use super::{IndexCode, CONTIENT, ETIQUETTE_FICHIER};
 use crate::neo4j::traits::FeatureGraphStore;
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
+use crate::obrain::vues::texte;
 use crate::obrain::{Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::parser::noise_filter::builtin_names;
 

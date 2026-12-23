@@ -118,7 +118,9 @@ mod commit;
 mod constraint;
 mod conversations;
 mod decision;
+mod discussions;
 mod enrichissement;
+mod entites;
 mod epistemique;
 mod featuregraph;
 mod federation;
@@ -192,15 +194,14 @@ pub fn methodes_portees() -> &'static [&'static str] {
 }
 
 /// The methods of `NoteStore` refused on every call, as `NoteStore::<method>`
-/// (`note.rs`). A few more refuse only for a code entity (`note/ancres.rs`), two others on a base
-/// where no persona knows any code (`epistemique.rs`).
+/// (`note.rs`). A few more refuse only for an entity whose domain is not ported (`entites.rs`), two
+/// others on a base where no persona knows any code (`epistemique.rs`).
 pub fn refusees_note() -> &'static [&'static str] {
     note::REFUSEES
 }
 
 /// The methods of `CommitStore` refused on every call, as
-/// `CommitStore::<method>` (`commit.rs`): the dependency analysis (the code
-/// graph), the task links, and the freshness ping over `Note → File` links.
+/// `CommitStore::<method>` (`commit.rs`): none is left.
 pub fn refusees_commit() -> &'static [&'static str] {
     commit::REFUSEES
 }
@@ -218,8 +219,7 @@ pub fn refusees_chat() -> &'static [&'static str] {
 }
 
 /// The methods of `DecisionStore` refused on every call, as
-/// `DecisionStore::<method>` (`decision.rs`): the task-bound creation, the
-/// AFFECTS edges to code entities, and the three embedding methods.
+/// `DecisionStore::<method>` (`decision.rs`): none is left.
 pub fn refusees_decision() -> &'static [&'static str] {
     decision::REFUSEES
 }
@@ -633,6 +633,12 @@ fn ferme_ou_indetermine(interne: &Interne) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The indexes, to read them.
+fn lire_l_etat(interne: &Interne) -> Result<std::sync::RwLockReadGuard<'_, Etat>> {
+    let etat = interne.etat.read();
+    etat.map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))
 }
 
 struct Interne {
@@ -1433,20 +1439,38 @@ impl ObrainGraphStore {
         C: Fn(&Etat) -> Result<P> + Send + 'static,
         F: Fn(&ObrainDB, P) -> Result<R> + Send + 'static,
     {
+        self.lire_un_etat_du_graphe(ESSAIS_SANS_VERROU, move |interne| {
+            let choisi = choisir(&*lire_l_etat(interne)?)?;
+            lire(&interne.db, choisi)
+        })
+        .await
+    }
+
+    /// [`Self::lire_le_graphe`] for a walk that needs the indexes all along. They are held while it
+    /// runs, and a writer waits for it to publish: for a short one.
+    async fn lire_le_graphe_indexe<R, F>(&self, lire: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: Fn(&ObrainDB, &Etat) -> Result<R> + Send + 'static,
+    {
+        self.lire_un_etat_du_graphe(ESSAIS_SANS_VERROU, move |interne| {
+            lire(&interne.db, &*lire_l_etat(interne)?)
+        })
+        .await
+    }
+
+    /// [`Self::lire_le_graphe`], for a read that takes the indexes when it wants them. Without a try
+    /// (`essais` is 0), it waits for its turn at once: for what the writes of the code graph do not say.
+    async fn lire_un_etat_du_graphe<R, F>(&self, essais: usize, lire: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: Fn(&Interne) -> Result<R> + Send + 'static,
+    {
         self.garde()?;
         let interne = self.interne.clone();
         tokio::task::spawn_blocking(move || {
-            let essayer = || {
-                let choisi = {
-                    let etat = interne
-                        .etat
-                        .read()
-                        .map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))?;
-                    choisir(&etat)?
-                };
-                lire(&interne.db, choisi)
-            };
-            for _ in 0..ESSAIS_SANS_VERROU {
+            let essayer = || lire(&interne);
+            for _ in 0..essais {
                 ferme_ou_indetermine(&interne)?;
                 let avant = interne.version_du_code.load(Ordering::SeqCst);
                 if avant % 2 == 1 {

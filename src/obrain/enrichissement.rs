@@ -8,19 +8,17 @@
 //!   details, as the reference.
 //! - **Nothing partial.** A task with a step, a decision, a note or a session that opening could
 //!   not read refuses, by name.
-//! - What links a session to the files it discussed is not ported yet: no session has any here, and
-//!   a base written elsewhere where one does refuses.
-//! - Order: the steps by `order, id`, as the reference; the sessions, for which it states none, by
-//!   `created_at, id`.
+//! - Order: the steps by `order, id`, the files by mentions then path, as the reference; the sessions,
+//!   for which it states none, by `created_at, id`.
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use obrain_core::graph::Direction;
+use obrain_common::types::NodeId;
 use uuid::Uuid;
 
-use super::vues::aretes_de_type;
-use super::{step, Etat, NonPorte, ObrainGraphStore};
+use super::discussions::fichiers_discutes;
+use super::{step, Etat, ObrainGraphStore};
 use crate::neo4j::models::StepStatus;
 use crate::neo4j::plan::{
     StepSummary, TaskEnrichmentCounts, TaskEnrichmentData, TaskSessionSummary,
@@ -83,13 +81,14 @@ impl ObrainGraphStore {
         })
     }
 
-    pub(super) fn details_des_taches(
+    pub(super) async fn details_des_taches(
         &self,
         ids: &[String],
     ) -> Result<HashMap<String, TaskEnrichmentData>> {
         const M: &str = "PlanStore::get_task_enrichment_data";
-        self.lire(|db, etat| {
-            let connues = connues(etat, ids)?;
+        let ids = ids.to_vec();
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let connues = connues(etat, &ids)?;
             let mut comptes = compter(etat, &connues, M)?;
             let mut details: HashMap<String, TaskEnrichmentData> = ids
                 .iter()
@@ -113,25 +112,18 @@ impl ObrainGraphStore {
                         verification: s.verification,
                     })
                     .collect();
-                for lancee in sessions.remove(&id).unwrap_or_default() {
-                    let session = lancee.session;
-                    let discutes =
-                        aretes_de_type(db, lancee.noeud, Direction::Outgoing, "DISCUSSED");
-                    if !discutes.is_empty() {
-                        return Err(anyhow::Error::new(NonPorte(M)).context(format!(
-                            "la session {} de la tâche {id} a discuté des fichiers (DISCUSSED) : \
-                             ces liens ne sont pas encore portés",
-                            session.id
-                        )));
-                    }
-                    detail.sessions.push(TaskSessionSummary {
-                        session_id: session.id.to_string(),
-                        title: session.title.clone(),
-                        child_count: lancee.enfants,
-                    });
-                }
+                let lancees = sessions.remove(&id).unwrap_or_default();
+                let noeuds: Vec<NodeId> = lancees.iter().map(|l| l.noeud).collect();
+                detail.discussed_files = fichiers_discutes(db, etat, &noeuds)?;
+                let resumer = |l: crate::obrain::chat::Lancee<'_>| TaskSessionSummary {
+                    session_id: l.session.id.to_string(),
+                    title: l.session.title.clone(),
+                    child_count: l.enfants,
+                };
+                detail.sessions = lancees.into_iter().map(resumer).collect();
             }
             Ok(details)
         })
+        .await
     }
 }

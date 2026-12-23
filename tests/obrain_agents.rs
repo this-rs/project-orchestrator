@@ -1082,8 +1082,8 @@ fn a_decision(at_s: i64, text: &str) -> DecisionNode {
 }
 
 /// `get_project_decisions_for_graph`: the project's decisions in `(decided_at, id)` order,
-/// each with an empty `AFFECTS` list (none can be written here), the other project's
-/// decisions out; a migrated `AFFECTS` or `INFORMED_BY` edge refuses by name.
+/// each with what it affects, the other project's decisions out. One that affects what could not be
+/// read refuses, for its project alone.
 #[tokio::test]
 async fn project_decisions_for_the_graph_are_exact_or_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -1116,6 +1116,15 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
         vec![early.id, late.id]
     );
     assert!(got.iter().all(|(_, a)| a.is_empty()));
+    let of_q = q.id.to_string();
+    store
+        .add_decision_affects(late.id, "Project", &of_q, None)
+        .await
+        .unwrap();
+    let affects = store.get_project_decisions_for_graph(p.id).await.unwrap();
+    assert!(affects[0].1.is_empty());
+    assert_eq!(affects[1].1[0].entity_id, of_q);
+    assert_eq!(affects[1].1[0].entity_name.as_ref(), Some(&q.name));
     assert_eq!(got[0].0.description, "early");
     assert_eq!(got[0].0.alternatives, vec!["a".to_string()]);
     assert!(store
@@ -1126,14 +1135,14 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
     store.close().await.unwrap();
     drop(store);
 
-    // A decision of THIS project carrying AFFECTS: refused. One of ANOTHER project: served.
-    let (lid, oid) = (late.id, other.id);
+    // A decision of THIS project that affects a file with neither hash nor language: refused. One of
+    // ANOTHER project: served.
+    let lid = late.id;
     with_engine(&base, move |db| {
         let d = node_of(db, "Decision", lid);
         let t = db.create_node(&["File"]);
         db.set_node_property(t, "path", Value::from("a.rs"));
         db.create_edge(d, t, "AFFECTS");
-        let _ = oid;
     })
     .await;
     let store = open(&base).await;
@@ -1141,11 +1150,7 @@ async fn project_decisions_for_the_graph_are_exact_or_refused() {
         .get_project_decisions_for_graph(p.id)
         .await
         .unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("AnalyticsStore::get_project_decisions_for_graph")),
-        "{e:#}"
-    );
+    assert!(format!("{e:#}").contains("partielle"), "{e:#}");
     assert_eq!(
         store
             .get_project_decisions_for_graph(q.id)
@@ -1311,17 +1316,21 @@ async fn project_constraints_follow_the_reference_edge_not_has_plan() {
         .is_empty());
 }
 
-/// `get_chat_graph_data` is exact for a base with no `DISCUSSED` edge (none can be written
-/// here), and refuses by name when a session carries one.
+/// `get_chat_graph_data` shows the sessions of the project that discussed something; the edges of a base
+/// written elsewhere as those of this one.
 #[tokio::test]
-async fn chat_graph_data_is_empty_or_refused() {
+async fn chat_graph_data_shows_what_was_discussed() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let store = open(&base).await;
     let p = a_project();
     store.create_project(&p).await.unwrap();
     let sid = Uuid::new_v4();
-    store.create_chat_session(&a_session(sid)).await.unwrap();
+    let session = ChatSessionNode {
+        project_slug: Some(p.slug.clone()),
+        ..a_session(sid)
+    };
+    store.create_chat_session(&session).await.unwrap();
     let (s, d) = store.get_chat_graph_data(p.id, 10).await.unwrap();
     assert!(s.is_empty() && d.is_empty());
     let n = a_note(None, "discussed", 0);
@@ -1336,12 +1345,14 @@ async fn chat_graph_data_is_empty_or_refused() {
     })
     .await;
     let store = open(&base).await;
-    let e = store.get_chat_graph_data(p.id, 10).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("AnalyticsStore::get_chat_graph_data")),
-        "{e:#}"
+    let (s, d) = store.get_chat_graph_data(p.id, 10).await.unwrap();
+    assert_eq!((s.len(), d.len()), (1, 1));
+    let said = (
+        d[0].entity_type.as_str(),
+        &d[0].entity_id,
+        d[0].mention_count,
     );
+    assert_eq!(said, ("Note", &nid.to_string(), 3));
 }
 
 fn a_task(title: &str, priority: i32) -> TaskNode {

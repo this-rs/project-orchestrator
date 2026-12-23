@@ -2346,8 +2346,8 @@ mod with_the_feature {
             NonPorte("CodeStore::list_processes")
         );
         assert_eq!(
-            not_ported(store.propagate_structural_links(id).await),
-            NonPorte("NoteStore::propagate_structural_links")
+            not_ported(store.propagate_semantic_links(id, 0.5).await),
+            NonPorte("NoteStore::propagate_semantic_links")
         );
         // The message is the stated one.
         let msg = store
@@ -2539,16 +2539,6 @@ mod with_the_feature {
         assert!(!methodes_refusees()
             .iter()
             .any(|m| m.starts_with("ProtocolStore::") || m.starts_with("ProtocolRunStore::")));
-    }
-
-    /// The one commit method that is not ported refuses by name.
-    #[tokio::test]
-    async fn commit_refusals_are_named() {
-        let store = temporary(Durabilite::Wal).await;
-        assert_eq!(
-            not_ported(store.ping_freshness_for_files(&[]).await),
-            NonPorte("CommitStore::ping_freshness_for_files")
-        );
     }
 
     fn commit(hash: &str, secs: i64) -> CommitNode {
@@ -3118,8 +3108,8 @@ mod with_the_feature {
             .is_err());
     }
 
-    /// What the note domain refuses, refuses by name and before any write: a link to a
-    /// code entity, and what its notes are.
+    /// What the note domain refuses, refuses by name and before any write: a link to an entity whose
+    /// domain is not ported, and what its notes are.
     #[tokio::test]
     async fn note_refusals_are_named_and_write_nothing() {
         use project_orchestrator::neo4j::traits::NoteStore;
@@ -3129,17 +3119,13 @@ mod with_the_feature {
         store.create_project(&p).await.unwrap();
 
         assert_eq!(
-            not_ported(
-                store
-                    .get_notes_for_entity(&EntityType::File, "src/lib.rs")
-                    .await
-            ),
+            not_ported(store.get_notes_for_entity(&EntityType::Process, "p").await),
             NonPorte("NoteStore::get_notes_for_entity")
         );
         assert_eq!(
             not_ported(
                 store
-                    .get_propagated_notes(&EntityType::File, "a.rs", 2, 0.0, None, None, false)
+                    .get_propagated_notes(&EntityType::Module, "m", 2, 0.0, None, None, false)
                     .await
             ),
             NonPorte("NoteStore::get_propagated_notes")
@@ -3154,7 +3140,7 @@ mod with_the_feature {
         assert_eq!(
             not_ported(
                 store
-                    .link_note_to_entity(n.id, &EntityType::File, "src/lib.rs", None, None)
+                    .link_note_to_entity(n.id, &EntityType::Process, "p", None, None)
                     .await
             ),
             NonPorte("NoteStore::link_note_to_entity")
@@ -3841,71 +3827,6 @@ mod with_the_feature {
             .await
             .unwrap()
             .is_empty());
-    }
-
-    /// Les méthodes non portées de `DecisionStore` refusent par leur nom.
-    #[tokio::test]
-    async fn decision_refusals_are_named_and_write_nothing() {
-        use project_orchestrator::neo4j::models::{DecisionNode, DecisionStatus};
-        use project_orchestrator::neo4j::traits::DecisionStore;
-        let store = temporary(Durabilite::Wal).await;
-        // A project and a decision already there: the count below is not trivially 0.
-        let p = a_project("decision-refus");
-        store.create_project(&p).await.unwrap();
-        store
-            .create_decision_global(&a_decision("déjà là"), Some(p.id))
-            .await
-            .unwrap();
-        let avant = store.noeuds_pour_mesure();
-        let d = DecisionNode {
-            id: Uuid::new_v4(),
-            description: "x".to_string(),
-            rationale: "y".to_string(),
-            alternatives: vec![],
-            chosen_option: None,
-            decided_by: "alice".to_string(),
-            decided_at: Utc::now(),
-            status: DecisionStatus::Proposed,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        };
-        assert_eq!(
-            not_ported(store.get_decisions_for_entity("File", "src/x.rs", 5).await),
-            NonPorte("DecisionStore::get_decisions_for_entity")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .get_decisions_affecting("File", "src/x.rs", None)
-                    .await
-            ),
-            NonPorte("DecisionStore::get_decisions_affecting")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .add_decision_affects(d.id, "File", "src/x.rs", None)
-                    .await
-            ),
-            NonPorte("DecisionStore::add_decision_affects")
-        );
-        assert_eq!(
-            not_ported(
-                store
-                    .remove_decision_affects(d.id, "File", "src/x.rs")
-                    .await
-            ),
-            NonPorte("DecisionStore::remove_decision_affects")
-        );
-        assert_eq!(
-            not_ported(store.list_decision_affects(d.id).await),
-            NonPorte("DecisionStore::list_decision_affects")
-        );
-        // Les refus n'ont rien écrit : ni la décision, ni aucun autre nœud.
-        assert!(store.get_decision(d.id).await.unwrap().is_none());
-        assert_eq!(store.noeuds_pour_mesure(), avant);
     }
 
     /// A decision creation interrupted at each of its points reopens to no decision

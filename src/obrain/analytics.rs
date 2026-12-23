@@ -2209,7 +2209,7 @@ impl AnalyticsStore for ObrainGraphStore {
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(DecisionNode, Vec<AffectsRelation>)>> {
-        self.vue_decisions(project_id)
+        self.vue_decisions(project_id).await
     }
     async fn get_pm_graph_data(
         &self,
@@ -2223,7 +2223,7 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
         limit: usize,
     ) -> Result<(Vec<ChatGraphSession>, Vec<ChatGraphDiscussed>)> {
-        self.vue_discussions(project_id)
+        self.vue_des_conversations(project_id, limit).await
     }
     async fn get_project_constraints(
         &self,

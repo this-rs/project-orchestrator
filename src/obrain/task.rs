@@ -111,7 +111,7 @@
 //! durable (the WAL fsync of `mod.rs`).
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{NaiveDate, Utc};
@@ -437,6 +437,8 @@ struct EntreeJour {
 pub(super) struct IndexTaches {
     pub(super) taches: HashMap<Uuid, EntreeTache>,
     par_plan: HashMap<Uuid, HashSet<Uuid>>,
+    /// The tasks that say a file of this name among theirs: the last component of the path.
+    par_fichier: HashMap<String, BTreeSet<Uuid>>,
     pub(super) etapes: HashMap<Uuid, EntreeEtape>,
     pub(super) par_tache: HashMap<Uuid, HashSet<Uuid>>,
     /// task → (the task it depends on → the `DEPENDS_ON` edge).
@@ -454,17 +456,52 @@ pub(super) struct IndexTaches {
     jours_incomplets: HashMap<(Uuid, String), Vec<String>>,
 }
 
+/// The last component of a path.
+fn nom_du_fichier(chemin: &str) -> &str {
+    chemin.rsplit('/').next().unwrap_or(chemin)
+}
+
 impl IndexTaches {
     fn inscrire_tache(&mut self, e: EntreeTache) {
         self.par_plan.entry(e.plan).or_default().insert(e.tache.id);
+        self.nommer_les_fichiers(&e.tache);
         self.taches.insert(e.tache.id, e);
     }
 
     /// A new decoded state of a task already indexed.
     fn publier_tache(&mut self, id: Uuid, tache: TaskNode) {
+        self.oublier_les_fichiers(id);
+        self.nommer_les_fichiers(&tache);
         if let Some(e) = self.taches.get_mut(&id) {
             e.tache = tache;
         }
+    }
+
+    fn nommer_les_fichiers(&mut self, tache: &TaskNode) {
+        for chemin in &tache.affected_files {
+            let taches = self.par_fichier.entry(nom_du_fichier(chemin).to_string());
+            taches.or_default().insert(tache.id);
+        }
+    }
+
+    fn oublier_les_fichiers(&mut self, id: Uuid) {
+        let tache = self.taches.get(&id).map(|e| &e.tache);
+        for chemin in tache.into_iter().flat_map(|t| &t.affected_files) {
+            let nom = nom_du_fichier(chemin);
+            if let Some(taches) = self.par_fichier.get_mut(nom) {
+                taches.remove(&id);
+                if taches.is_empty() {
+                    self.par_fichier.remove(nom);
+                }
+            }
+        }
+    }
+
+    /// The tasks that say a file of the same name as this one among theirs.
+    pub(super) fn par_nom_de_fichier(&self, chemin: &str) -> impl Iterator<Item = &TaskNode> {
+        let taches = self.par_fichier.get(nom_du_fichier(chemin));
+        let taches = taches.into_iter().flatten();
+        taches.filter_map(|id| self.taches.get(id).map(|e| &e.tache))
     }
 
     pub(super) fn inscrire_etape(&mut self, e: EntreeEtape) {
@@ -488,6 +525,7 @@ impl IndexTaches {
         for etape in self.par_tache.remove(&id).unwrap_or_default() {
             self.etapes.remove(&etape);
         }
+        self.oublier_les_fichiers(id);
         if let Some(e) = self.taches.remove(&id) {
             if let Some(s) = self.par_plan.get_mut(&e.plan) {
                 s.remove(&id);
@@ -1558,22 +1596,19 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn tache_supprimer(&self, task_id: Uuid) -> Result<TaskDeletion> {
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let suppression = {
-                    let etat = w.index()?;
-                    let methode = "PlanStore::delete_task (cascade)";
-                    SuppressionDeTaches::preparer(w.db, &etat, HashSet::from([task_id]), methode)?
-                };
-                if suppression.taches.is_empty() {
-                    return Ok(TaskDeletion::default());
-                }
-                ecritures(w, |w| suppression.ecrire(w))?;
-                w.rendre_durable()?;
-                Ok(suppression.oublier(&mut *w.index_mut()?))
-            },
-        )
+        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+            let suppression = {
+                let etat = w.index()?;
+                let methode = "PlanStore::delete_task (cascade)";
+                SuppressionDeTaches::preparer(w.db, &etat, HashSet::from([task_id]), methode)?
+            };
+            if suppression.taches.is_empty() {
+                return Ok(TaskDeletion::default());
+            }
+            ecritures(w, |w| suppression.ecrire(w))?;
+            w.rendre_durable()?;
+            Ok(suppression.oublier(&mut *w.index_mut()?))
+        })
         .await
     }
 

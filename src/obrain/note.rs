@@ -23,7 +23,8 @@
 //! - the pass that ages the notes (`update_staleness_scores`) refuses when a note
 //!   could not be read at open, as the other passes over the notes do.
 //!
-//! What a note is linked to, and what comes back from it, is in `note/ancres.rs`.
+//! What a note is linked to is in `note/ancres.rs`, what reaches an entity through the graph in
+//! `note/parcours.rs`, and the links that a propagation draws in `note/propagation.rs`.
 //!
 //! # Reads are served from memory, a write is visible once durable
 //!
@@ -62,6 +63,7 @@ use crate::epistemic::model::{
     ConsultOutcome, ConsultRun, ConsultRunUpdate, ConsultScope, ConsultTrace, ScopeEntities,
 };
 use crate::epistemic::{Deduction, Ingestion, Observation, RevisionRecord, Source, Standing};
+use crate::neo4j::client::Neo4jClient;
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::traits::NoteStore;
 use crate::notes::provenance;
@@ -71,6 +73,8 @@ use crate::notes::{
 };
 
 pub(super) mod ancres;
+mod parcours;
+mod propagation;
 mod vecteur;
 
 const LABEL: &str = "Note";
@@ -80,8 +84,8 @@ const SUCCEDE: &str = "SUPERSEDES";
 
 /// The methods of `NoteStore` refused on every call, by name. Listed here so the
 /// accounting of `tests/obrain_backend.rs` and `methodes_qui_servent` can tell a
-/// refusal from a port. Those that write or read a link, and `get_propagated_notes`, are
-/// ported and refuse for a code entity (`ancres.rs`); they are not listed.
+/// refusal from a port. Those that write or read a link are ported, and refuse for an entity whose
+/// domain is not (`entites.rs`); they are not listed.
 pub const REFUSEES: &[&str] = &[
     "NoteStore::create_document",
     "NoteStore::get_document",
@@ -96,11 +100,6 @@ pub const REFUSEES: &[&str] = &[
     "NoteStore::unlink_document_from_entity",
     "NoteStore::get_documents_for_entity",
     "NoteStore::link_note_to_document",
-    "NoteStore::propagate_structural_links",
-    "NoteStore::propagate_high_level_links",
-    "NoteStore::propagate_note_via_feature_graph",
-    "NoteStore::propagate_note_via_skill",
-    "NoteStore::propagate_note_via_protocol",
     "NoteStore::propagate_semantic_links",
     "NoteStore::semantic_anchor_note",
 ];
@@ -461,10 +460,12 @@ pub(super) struct IndexNotes {
     par_projet: HashMap<Uuid, BTreeSet<Uuid>>,
     /// Notes with no project (`project_id` absent).
     globales: BTreeSet<Uuid>,
-    /// The notes linked to a node.
-    par_cible: HashMap<NodeId, BTreeSet<Uuid>>,
+    /// The notes linked to a node, in their [`ancres::Rang`].
+    par_cible: HashMap<NodeId, BTreeSet<ancres::Rang>>,
     /// The nodes linked by a note that could not be read at open.
     cibles_illisibles: HashSet<NodeId>,
+    /// The nodes that a note is linked to, and that no domain served at open.
+    cibles_non_servies: HashSet<NodeId>,
     /// The links met while the notes are read at open, until [`ancres::resoudre`] takes them.
     aretes: Vec<ancres::Arete>,
     /// `Note` nodes left on disk at open because they could not be read (quarantined):
@@ -522,8 +523,9 @@ impl IndexNotes {
                 self.globales.insert(id);
             }
         }
+        let rang = ancres::Rang::de(&e);
         for l in &e.liens {
-            self.par_cible.entry(l.cible).or_default().insert(id);
+            self.par_cible.entry(l.cible).or_default().insert(rang);
         }
         self.par_id.insert(id, e);
     }
@@ -544,9 +546,10 @@ impl IndexNotes {
                 self.globales.remove(&id);
             }
         }
+        let rang = ancres::Rang::de(&e);
         for l in &e.liens {
             if let Some(s) = self.par_cible.get_mut(&l.cible) {
-                s.remove(&id);
+                s.remove(&rang);
                 if s.is_empty() {
                     self.par_cible.remove(&l.cible);
                 }
@@ -576,7 +579,7 @@ impl IndexNotes {
     fn oublier(&mut self, id: Uuid, noeud: NodeId) {
         self.desinscrire(id);
         for source in self.par_cible.remove(&noeud).unwrap_or_default() {
-            if let Some(e) = self.par_id.get_mut(&source) {
+            if let Some(e) = self.par_id.get_mut(&source.note()) {
                 e.liens.retain(|l| l.cible != noeud);
                 e.non_resolus -= e.doublons.remove(&noeud).unwrap_or(0);
             }
@@ -1240,48 +1243,31 @@ impl NoteStore for ObrainGraphStore {
             .await
     }
 
-    async fn propagate_structural_links(&self, _project_id: Uuid) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_structural_links",
-            "propagation : va par IMPORTS/CALLS/CO_CHANGED aux notes liées au code, liens qui ne sont \
-             pas encore portés",
-        )
+    async fn propagate_structural_links(&self, project_id: Uuid) -> Result<usize> {
+        self.propager_par_le_code(project_id).await
     }
 
-    async fn propagate_high_level_links(&self, _project_id: Uuid) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_high_level_links",
-            "propagation : FeatureGraph/Skill/Protocol, domaines non portés",
-        )
+    async fn propagate_high_level_links(&self, project_id: Uuid) -> Result<usize> {
+        self.propager_par_les_ensembles(project_id).await
     }
 
     async fn propagate_note_via_feature_graph(
         &self,
-        _note_id: Uuid,
-        _feature_graph_id: &str,
+        note_id: Uuid,
+        feature_graph_id: &str,
     ) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_note_via_feature_graph",
-            "propagation : domaine FeatureGraph non porté",
-        )
+        self.propager_la_note(note_id, EntityType::FeatureGraph, feature_graph_id)
+            .await
     }
 
-    async fn propagate_note_via_skill(&self, _note_id: Uuid, _skill_id: &str) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_note_via_skill",
-            "propagation : domaine Skill non porté",
-        )
+    async fn propagate_note_via_skill(&self, note_id: Uuid, skill_id: &str) -> Result<usize> {
+        self.propager_la_note(note_id, EntityType::Skill, skill_id)
+            .await
     }
 
-    async fn propagate_note_via_protocol(
-        &self,
-        _note_id: Uuid,
-        _protocol_id: &str,
-    ) -> Result<usize> {
-        refus(
-            "NoteStore::propagate_note_via_protocol",
-            "propagation : domaine Protocol non porté",
-        )
+    async fn propagate_note_via_protocol(&self, note_id: Uuid, protocol_id: &str) -> Result<usize> {
+        self.propager_la_note(note_id, EntityType::Protocol, protocol_id)
+            .await
     }
 
     async fn propagate_semantic_links(
@@ -1325,21 +1311,30 @@ impl NoteStore for ObrainGraphStore {
         entity_type: &EntityType,
         entity_id: &str,
     ) -> Result<Vec<Note>> {
-        self.notes_de_l_entite(entity_type, entity_id)
+        self.notes_de_l_entite(entity_type, entity_id).await
     }
 
     async fn get_propagated_notes(
         &self,
         entity_type: &EntityType,
         entity_id: &str,
-        _max_depth: u32,
+        max_depth: u32,
         min_score: f64,
         relation_types: Option<&[String]>,
         source_project_id: Option<Uuid>,
         force_cross_project: bool,
     ) -> Result<Vec<PropagatedNote>> {
         let perimetre = PropagationScope::from_params(source_project_id, force_cross_project);
-        self.notes_propagees(entity_type, entity_id, min_score, relation_types, perimetre)
+        let relations = Neo4jClient::propagation_relations(relation_types);
+        self.notes_propagees(
+            entity_type,
+            entity_id,
+            max_depth,
+            min_score,
+            relations,
+            perimetre,
+        )
+        .await
     }
 
     async fn get_workspace_notes_for_project(
@@ -1533,7 +1528,7 @@ impl NoteStore for ObrainGraphStore {
     }
 
     async fn get_note_anchors(&self, note_id: Uuid) -> Result<Vec<NoteAnchor>> {
-        self.ancres_de_la_note(note_id)
+        self.ancres_de_la_note(note_id).await
     }
 
     async fn set_note_embedding(

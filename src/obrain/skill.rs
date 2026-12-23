@@ -620,6 +620,12 @@ impl IndexSkills {
         self.par_id.get(&id).map(|e| e.noeud)
     }
 
+    /// The notes that are members of a skill.
+    pub(super) fn notes_de(&self, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+        let e = self.par_id.get(&id);
+        e.into_iter().flat_map(|e| e.notes.keys().copied())
+    }
+
     fn inscrire(&mut self, e: EntreeSkill) {
         let id = e.skill.id;
         for n in e.notes.keys() {

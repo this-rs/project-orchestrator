@@ -82,7 +82,7 @@ const BROUILLON: &str = "_brouillon";
 /// carries it at open has its deletion finished there.
 const SUPPRESSION: &str = "_suppression";
 const APPARTIENT: &str = "BELONGS_TO";
-const INCLUT: &str = "INCLUDES_ENTITY";
+pub(super) const INCLUT: &str = "INCLUDES_ENTITY";
 
 /// The methods of `FeatureGraphStore` refused on every call, as
 /// `FeatureGraphStore::<method>`: they read or write what links a feature graph to
@@ -232,6 +232,15 @@ impl IndexGraphes {
     /// The node of a feature graph this backend holds (for `SCOPED_TO`).
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {
         self.par_id.get(&id).map(|e| e.noeud)
+    }
+
+    /// The feature graphs of a project, by identifier.
+    pub(super) fn du_projet(&self, projet: Uuid) -> Vec<(Uuid, NodeId)> {
+        let graphes = self.par_id.values();
+        let siens = graphes.filter(|e| e.graphe.project_id == projet);
+        let mut siens: Vec<_> = siens.map(|e| (e.graphe.id, e.noeud)).collect();
+        siens.sort_unstable();
+        siens
     }
 
     /// Rebuilds the index: drafts are deleted with their edges, what cannot be

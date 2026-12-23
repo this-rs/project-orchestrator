@@ -125,9 +125,7 @@
 //! (attached by the `HAS_DECISION` edge, `src/obrain/decision.rs:28`) nor on a `Commit`. Neo4j's
 //! `MATCH (d:Decision) WHERE d.project_id = $pid` (`src/neo4j/analytics.rs:2504`) selects the same
 //! empty set. The port keeps that behaviour instead of diverging silently: the defect is on both
-//! sides and is tracked as a follow-up. The `AFFECTS` half is real, though: this backend cannot
-//! write an `AFFECTS` edge (the decision domain refuses it, its targets are not ported), so a base
-//! created here holds no `AFFECTS` at all — but the count above cannot see them either way.
+//! sides and is tracked as a follow-up.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};

@@ -56,6 +56,7 @@ use crate::neo4j::symbol_key::{
     stable_type_key,
 };
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
+use crate::obrain::vues::texte;
 use crate::obrain::{trace, Ecriture, ObrainGraphStore, RapportOuverture};
 
 /// On a file: its symbols are being written.
@@ -301,14 +302,6 @@ impl Symbole {
 // ============================================================================
 // What is read
 // ============================================================================
-
-/// A property of a node, when it is a text.
-pub(super) fn texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
-    let valeur = db
-        .store()
-        .get_node_property(noeud, &PropertyKey::new(cle))?;
-    valeur.as_str().map(str::to_string)
-}
 
 /// The symbols of a file, those that a stop cut included.
 pub(super) fn enfants(db: &ObrainDB, fichier: NodeId) -> Vec<(NodeId, Genre)> {

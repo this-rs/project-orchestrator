@@ -53,15 +53,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::aretes::{IMPORTE, MODIFIE, TOUCHE};
-use super::lectures::{aretes, atteints, noeud_du_fichier, voisins, Lu};
+use super::lectures::{atteints, noeud_du_fichier, Lu};
 use super::{cibles, Etat, CONTIENT};
 use crate::neo4j::models::*;
 use crate::obrain::commit::commit_du_moteur;
 use crate::obrain::project::{poser_horodatage, CO_CHANGEMENTS_CALCULES};
 use crate::obrain::task::ecritures;
+use crate::obrain::vues::{aretes_de_type, voisins};
 use crate::obrain::{Ecriture, ObrainGraphStore, RapportOuverture};
 
-const CO_CHANGE: &str = "CO_CHANGED";
+pub(in crate::obrain) const CO_CHANGE: &str = "CO_CHANGED";
 const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
 
 /// On a project: the computation of its co-changes that is being written ([`Calcul`]).
@@ -129,7 +130,7 @@ impl Fichiers {
     fn paires(&self, db: &ObrainDB, projet: Uuid, relation: &str) -> BTreeMap<Paire, Vec<EdgeId>> {
         let mut paires: BTreeMap<Paire, Vec<EdgeId>> = BTreeMap::new();
         for (de, noeud) in self.noeuds.iter().enumerate() {
-            for (autre, arete) in aretes(db, *noeud, Direction::Outgoing, relation) {
+            for (autre, arete) in aretes_de_type(db, *noeud, Direction::Outgoing, relation) {
                 let Some(vers) = self.rangs.get(&autre).copied() else {
                     continue;
                 };
@@ -216,7 +217,7 @@ impl Calcul {
                 est_du_projet(db, *arete, self.projet)
                     || propriete(db, *arete, "project_id").is_none()
             };
-            let aretes = aretes(db, a, Direction::Both, CO_CHANGE).into_iter();
+            let aretes = aretes_de_type(db, a, Direction::Both, CO_CHANGE).into_iter();
             let entre_eux = aretes.filter(|(autre, _)| *autre == b).map(|(_, a)| a);
             entre_eux.filter(sienne).collect::<BTreeSet<EdgeId>>()
         };
@@ -610,7 +611,7 @@ impl ObrainGraphStore {
                 Ok(noeud_du_fichier(etat, &chemin))
             },
             move |db, fichier| {
-                let lies = fichier.map(|f| aretes(db, f, Direction::Both, relation));
+                let lies = fichier.map(|f| aretes_de_type(db, f, Direction::Both, relation));
                 let lies = lies.into_iter().flatten();
                 lies.map(|(autre, arete)| decrire(db, Lu::de(db, autre).requis("path")?, arete))
                     .collect()
@@ -645,6 +646,37 @@ impl ObrainGraphStore {
         )
         .await
     }
+}
+
+/// The files that change with one of these, `compte_min` times at least: how many times with the one they
+/// change the most with, and when for the last time. The strongest first, then the greatest path.
+pub(in crate::obrain) fn changent_avec(
+    db: &ObrainDB,
+    fichiers: &BTreeSet<NodeId>,
+    compte_min: i64,
+    limite: i64,
+) -> Result<Vec<CoChanger>> {
+    let mut forts: BTreeMap<NodeId, (i64, Option<String>)> = BTreeMap::new();
+    for fichier in fichiers {
+        for (autre, arete) in aretes_de_type(db, *fichier, Direction::Both, CO_CHANGE) {
+            let compte = compte(db, arete)?;
+            if compte >= compte_min {
+                let (fois, quand) = forts.entry(autre).or_default();
+                *fois = compte.max(*fois);
+                *quand = vu_le(db, arete)?.max(quand.take());
+            }
+        }
+    }
+    let dire = |(noeud, (count, last_at))| {
+        Ok(CoChanger {
+            path: Lu::de(db, noeud).requis("path")?,
+            count,
+            last_at,
+        })
+    };
+    let mut forts = forts.into_iter().map(dire).collect::<Result<Vec<_>>>()?;
+    forts.sort_by(|a, b| (b.count, &b.path).cmp(&(a.count, &a.path)));
+    Ok(limiter(forts, limite))
 }
 
 // ============================================================================
@@ -779,7 +811,7 @@ pub(in crate::obrain) fn achever(db: &ObrainDB, rapport: &mut RapportOuverture) 
         if lu.get_property(PARTIELS).is_some() {
             let id = lu.get_property("id").and_then(|v| v.as_str()?.parse().ok());
             for fichier in cibles(db, projet, CONTIENT) {
-                let paires = aretes(db, fichier, Direction::Outgoing, CO_CHANGE_TRANSITIF);
+                let paires = aretes_de_type(db, fichier, Direction::Outgoing, CO_CHANGE_TRANSITIF);
                 for (_, arete) in paires {
                     // Those of the project, and the one that the stop left without it.
                     let sienne = id.is_none_or(|id| est_du_projet(db, arete, id));

@@ -166,6 +166,10 @@ impl IndexProjets {
         self.par_id.get(&id).map(|e| e.noeud)
     }
 
+    pub(super) fn id_du_slug(&self, slug: &str) -> Option<Uuid> {
+        self.par_slug.get(slug).copied()
+    }
+
     /// Is there a project of this id? Read by the other domains' creations (a
     /// release, an environment, a milestone belongs to a project).
     pub(super) fn contient(&self, id: Uuid) -> bool {

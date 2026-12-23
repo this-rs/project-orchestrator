@@ -41,7 +41,7 @@ use crate::parser::noise_filter::is_builtin_call;
 use crate::parser::FunctionCall;
 
 pub(super) const APPELLE: &str = "CALLS";
-pub(super) const IMPORTE: &str = "IMPORTS";
+pub(in crate::obrain) const IMPORTE: &str = "IMPORTS";
 pub(super) const IMPORTE_SYMBOLE: &str = "IMPORTS_SYMBOL";
 pub(super) const HERITE: &str = "EXTENDS";
 pub(super) const IMPLEMENTE: &str = "IMPLEMENTS";

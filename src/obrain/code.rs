@@ -71,9 +71,9 @@
 //!   exists (the cascade over files is not ported): that refusal is already there, it
 //!   counts every node of the base.
 //!
-//! Costs: a get is a hash lookup; `list_project_files` is O(k) in the project's files;
-//! `find_files_by_path_suffix` and the global statistics are O(F log F) over all files
-//! (they scan the index, as the Neo4j query scans the label); a batch of n files is O(n)
+//! Costs: a get is a hash lookup; `list_project_files` is O(k) in the project's files; a file is found
+//! by the end of its path among those of its name (among the names, when that end has no `/`); the
+//! global statistics scan the index, as the Neo4j query scans the label; a batch of n files is O(n)
 //! engine writes and one fsync. Open adds one scan of the `File` label, and none of the symbols. A
 //! symbol is found among those of its file, or by its name through the engine's index: the first search
 //! by name after a stop builds that index again, one pass over the names of the base (about 1 µs per
@@ -96,7 +96,8 @@ use obrain_engine::ObrainDB;
 use serde_json::json;
 use uuid::Uuid;
 
-pub(super) use self::aretes::{Demande, MODIFIE};
+pub(super) use self::aretes::{Demande, IMPORTE, MODIFIE};
+pub(super) use self::changements::CO_CHANGE;
 
 use self::aretes::Portee;
 use self::nettoyage::SUPPRESSION;
@@ -175,6 +176,8 @@ pub(super) struct IndexCode {
     contenus: HashMap<Uuid, Arc<BTreeSet<String>>>,
     /// `project → paths of the files that name it`: their `project_id`, whatever contains them.
     nommes: HashMap<Uuid, BTreeSet<String>>,
+    /// `name of a file → paths of the files that have it`: a path is found by its end.
+    par_nom: HashMap<String, BTreeSet<String>>,
     /// The paths of the quarantined nodes (a duplicate, or a node that does not
     /// decode but has a readable path). Every deletion on them refuses, and every write on a duplicate.
     quarantaine: HashSet<String>,
@@ -213,17 +216,70 @@ impl IndexCode {
         let (chemin, projet) = (fichier.valeur.path.clone(), fichier.valeur.project_id);
         self.desinscrire(&chemin);
         self.fichiers.insert(chemin.clone(), fichier);
+        let du_nom = self.par_nom.entry(nom_du_chemin(&chemin).to_string());
+        du_nom.or_default().insert(chemin.clone());
         if let Some(projet) = projet {
             self.nommes.entry(projet).or_default().insert(chemin);
         }
     }
 
     fn desinscrire(&mut self, chemin: &str) {
-        let projet = self.fichiers.remove(chemin);
-        let projet = projet.and_then(|f| f.valeur.project_id);
+        let Some(fichier) = self.fichiers.remove(chemin) else {
+            return;
+        };
+        let nom = nom_du_chemin(chemin);
+        if let Some(du_nom) = self.par_nom.get_mut(nom) {
+            du_nom.remove(chemin);
+            if du_nom.is_empty() {
+                self.par_nom.remove(nom);
+            }
+        }
+        let projet = fichier.valeur.project_id;
         if let Some(nommes) = projet.and_then(|p| self.nommes.get_mut(&p)) {
             nommes.remove(chemin);
         }
+    }
+
+    /// The paths that end with this, in order. Those of one name of file, when there is a `/` in it.
+    pub(super) fn finissant_par(&self, fin: &str) -> Vec<String> {
+        let mut trouves: Vec<&String> = match fin.contains('/') {
+            true => {
+                let du_nom = self.par_nom.get(nom_du_chemin(fin));
+                du_nom.into_iter().flatten().collect()
+            }
+            false => {
+                let noms = self.par_nom.iter().filter(|(nom, _)| nom.ends_with(fin));
+                noms.flat_map(|(_, chemins)| chemins).collect()
+            }
+        };
+        trouves.retain(|chemin| chemin.ends_with(fin));
+        trouves.sort_unstable();
+        trouves.into_iter().cloned().collect()
+    }
+
+    /// Whether one of these projects contains this file.
+    pub(super) fn est_d_un_de(&self, projets: &[Uuid], chemin: &str) -> bool {
+        let mut contenus = projets.iter().filter_map(|p| self.contenus.get(p));
+        contenus.any(|c| c.contains(chemin))
+    }
+
+    pub(super) fn noeud_de(&self, chemin: &str) -> Option<NodeId> {
+        self.fichiers.get(chemin).map(|f| f.noeud)
+    }
+
+    /// A path in quarantine that ends with this.
+    pub(super) fn ecarte_finissant_par(&self, fin: &str) -> Option<&String> {
+        self.quarantaine.iter().find(|c| c.ends_with(fin))
+    }
+
+    /// Whether a node of this path is in quarantine.
+    pub(super) fn est_ecarte(&self, chemin: &str) -> bool {
+        self.quarantaine.contains(chemin)
+    }
+
+    /// The files that this project contains.
+    pub(super) fn contenus_de(&self, projet: Uuid) -> Arc<BTreeSet<String>> {
+        self.contenus.get(&projet).cloned().unwrap_or_default()
     }
 
     /// The files that name this project, in path order.
@@ -364,6 +420,10 @@ impl IndexCode {
             rapport.fichiers_a_relire += 1;
         }
     }
+}
+
+fn nom_du_chemin(chemin: &str) -> &str {
+    chemin.rsplit('/').next().unwrap_or(chemin)
 }
 
 /// Where the edges of this type that leave a node lead.
@@ -592,7 +652,7 @@ impl ObrainGraphStore {
     /// that say the same hold the same. Test builds only.
     ///
     /// Panics when the count that the engine keeps of the edges of a node, by type, is not what the walk
-    /// of its edges gives: the reads trust it (`lectures::aretes`).
+    /// of its edges gives: the reads trust it (`vues::aretes_de_type`).
     #[doc(hidden)]
     pub fn graphe_de_code_pour_essai(&self) -> Vec<String> {
         let db = &self.interne.db;
@@ -630,7 +690,7 @@ impl ObrainGraphStore {
                     *comptes.entry(relation.to_string()).or_default() += 1;
                 }
                 for (relation, compte) in comptes {
-                    let lues = lectures::aretes(db, *noeud, sens, &relation).len();
+                    let lues = super::vues::aretes_de_type(db, *noeud, sens, &relation).len();
                     assert_eq!(lues, compte, "{nom} : arêtes {relation} ({sens:?})");
                 }
             }
@@ -747,16 +807,9 @@ impl CodeStore for ObrainGraphStore {
         limit: usize,
     ) -> Result<Vec<(String, Option<Uuid>)>> {
         self.lire(|_, etat| {
-            let mut v: Vec<(String, Option<Uuid>)> = etat
-                .code
-                .fichiers
-                .values()
-                .filter(|f| f.valeur.path.ends_with(suffix))
-                .map(|f| (f.valeur.path.clone(), f.valeur.project_id))
-                .collect();
-            v.sort();
-            v.truncate(limit);
-            Ok(v)
+            let trouves = etat.code.finissant_par(suffix).into_iter().take(limit);
+            let projet = |chemin: &String| etat.code.fichiers.get(chemin)?.valeur.project_id;
+            Ok(trouves.map(|c| (c.clone(), projet(&c))).collect())
         })
     }
 
@@ -773,14 +826,9 @@ impl CodeStore for ObrainGraphStore {
             if !etat.projets.contient(project_id) {
                 return Ok(Vec::new());
             }
-            let contenus = etat.code.contenus.get(&project_id);
-            Ok(contenus
-                .iter()
-                .flat_map(|s| s.iter())
-                .filter(|p| p.ends_with(suffix))
-                .take(limit)
-                .cloned()
-                .collect())
+            let trouves = etat.code.finissant_par(suffix).into_iter();
+            let du_projet = trouves.filter(|c| etat.code.est_d_un_de(&[project_id], c));
+            Ok(du_projet.take(limit).collect())
         })
     }
 
