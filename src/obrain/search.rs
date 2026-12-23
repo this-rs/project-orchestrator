@@ -615,6 +615,21 @@ pub struct Rebatis {
     pub fichiers: usize,
 }
 
+/// Some of the documents that are searched, for the way back to Meilisearch (`storage::migrator`).
+pub(crate) enum Documents {
+    Code(Vec<CodeDocument>),
+    Decisions(Vec<DecisionDocument>),
+    Notes(Vec<NoteDocument>),
+    Messages(Vec<MessageDocument>),
+}
+
+/// Where they are: [`ObrainSearchStore::sections`] tells them apart, [`ObrainSearchStore::documents`] reads
+/// those of one.
+pub(crate) struct Section {
+    genre: Genre,
+    noeuds: Vec<NodeId>,
+}
+
 /// The last document of an id wins, as in a Meilisearch batch.
 fn preparer<D: Document>(docs: &[D]) -> Result<Vec<Prepare>> {
     let mut ordre: Vec<String> = Vec::new();
@@ -730,6 +745,36 @@ impl ObrainSearchStore {
         ObrainGraphStore {
             interne: Arc::clone(&self.interne),
         }
+    }
+
+    /// All the documents of the base, `au_plus` in a section.
+    pub(crate) fn sections(&self, au_plus: usize) -> Result<Vec<Section>> {
+        self.graphe().lire(|_, etat| {
+            let mut sections = Vec::new();
+            for genre in GENRES {
+                let documents = etat.recherche.corpus(genre).docs.values();
+                let mut noeuds: Vec<NodeId> = documents.map(|e| e.noeud).collect();
+                noeuds.sort_unstable();
+                let noeuds = noeuds.chunks(au_plus).map(<[NodeId]>::to_vec);
+                sections.extend(noeuds.map(|noeuds| Section { genre, noeuds }));
+            }
+            Ok(sections)
+        })
+    }
+
+    pub(crate) fn documents(&self, section: &Section) -> Result<Documents> {
+        fn lus<D: Document>(db: &ObrainDB, noeuds: &[NodeId]) -> Result<Vec<D>> {
+            let lus = noeuds.iter().map(|noeud| document_lu(db, *noeud));
+            lus.filter_map(Result::transpose).collect()
+        }
+        self.graphe().lire(|db, _| {
+            Ok(match section.genre {
+                Genre::Code => Documents::Code(lus(db, &section.noeuds)?),
+                Genre::Decision => Documents::Decisions(lus(db, &section.noeuds)?),
+                Genre::Note => Documents::Notes(lus(db, &section.noeuds)?),
+                Genre::Message => Documents::Messages(lus(db, &section.noeuds)?),
+            })
+        })
     }
 
     /// Index (insert or replace by id) `docs`: one writer section, one fsync, the

@@ -16,7 +16,9 @@
 //!   ([`run_startup_migration`]): a durable marker ([`DONE_MARKER`]) written in
 //!   the target AFTER a passed verification makes the migration happen once; a
 //!   target that holds data without the marker is a named refusal; a migration
-//!   is serialized across processes by a file lock ([`LOCK_SUFFIX`]).
+//!   is serialized across processes by a file lock ([`LOCK_SUFFIX`]);
+//! - the **way back** ([`run_return`]): the whole target is given to an empty
+//!   source, verified, then marked ([`RETURNED_MARKER`]): it is not served again.
 //!
 //! Where the gate is observable: the production factory raises the PROCESS
 //! gate ([`process_gate`]) inside `AppState::new`, and `start_server` builds the
@@ -50,8 +52,13 @@ pub const DONE_MARKER: &str = ".po-migration-done";
 /// the source. Its presence leaves the return to `default` unproved.
 pub const ROLLBACK_MARKER: &str = ".po-migration-rolled-back";
 
-/// Version of the [`DONE_MARKER`] content. 2: the copy has the dates to the nanosecond. One that an
-/// older version marked may have cut them to the microsecond: it is refused, and made again.
+/// The file that says, inside the target directory, that all it holds was given back to the source and
+/// verified there: what is written since is in the source, and this target is served no more.
+pub const RETURNED_MARKER: &str = ".po-returned";
+
+/// Version of the content of [`DONE_MARKER`] and of [`RETURNED_MARKER`]. 2: the copy has the dates to the
+/// nanosecond. One that an older version marked may have cut them to the microsecond: it is refused, and
+/// made again.
 const MARKER_VERSION: u64 = 2;
 
 /// Suffix of the lock file that serializes a migration across processes. It
@@ -310,6 +317,23 @@ pub trait Migrator: Send + Sync {
     async fn complete(&self, _dest: &Path) -> anyhow::Result<()> {
         Ok(())
     }
+    /// The way back: writes all that `from` holds in the source, which must be empty, and reads it there
+    /// again. An error leaves `from` as it was.
+    async fn give_back(&self, from: &Path) -> anyhow::Result<GivenBack> {
+        anyhow::bail!("nothing here gives {} back", from.display())
+    }
+    /// Refuses a source that is not the one that was given it all: `to` is [`GivenBack::to`].
+    async fn was_given_here(&self, _to: &serde_json::Value) -> anyhow::Result<()> {
+        anyhow::bail!("nothing here tells one source from another")
+    }
+}
+
+/// What a way back gave.
+#[derive(Debug, Clone, Default)]
+pub struct GivenBack {
+    pub counts: PerTypeCounts,
+    /// What tells where it is from any other place.
+    pub to: serde_json::Value,
 }
 
 /// The migrator wired in a build without the `obrain-backend` feature (and in
@@ -432,12 +456,35 @@ pub(crate) fn holds_anything(dest: &Path) -> anyhow::Result<bool> {
 }
 
 /// A configured target with migration or rollback traces cannot clear a
-/// return to `default`. This is a read-only refusal, shared by config rollback
-/// and direct selection. It does not inspect or open the graph.
+/// return to `default`, unless all it holds was given back ([`run_return`]).
+/// This is a read-only refusal, shared by config rollback and direct selection.
+/// It does not inspect or open the graph.
 pub(super) fn verifier_retour_default(dest: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
-    lire_autorite_cible(dest)
-        .with_context(|| format!("storage rollback refused for {}", dest.display()))
+    if read_marker(dest, RETURNED_MARKER)?.is_some() {
+        return Ok(());
+    }
+    lire_autorite_cible(dest).with_context(|| {
+        format!(
+            "storage rollback refused for {}: Neo4j lacks what was written since the switch. To \
+             go back with all of it, name a Neo4j and a Meilisearch that are empty, and set \
+             storage.migration.from to 'obrain'",
+            dest.display()
+        )
+    })
+}
+
+/// A target that was given back is served no more: what is written since is in the source.
+pub(super) fn refuse_returned(dest: &Path) -> anyhow::Result<()> {
+    if let Some(marker) = read_marker(dest, RETURNED_MARKER)? {
+        anyhow::bail!(
+            "storage backend refused: all that {} held was given back to Neo4j ({}), where the \
+             writes are since then. To leave Neo4j again, empty this directory and migrate again",
+            dest.display(),
+            marker["verified_at"].as_str().unwrap_or("date unknown")
+        );
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -550,36 +597,48 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Write the [`DONE_MARKER`] durably: a non-empty JSON body (version, source,
-/// target, time, the VERIFIED counts), written to a temporary file, fsynced,
-/// renamed, and the directory fsynced.
-fn write_marker(dest: &Path, req: &MigrationRequest, counts: &PerTypeCounts) -> anyhow::Result<()> {
+/// Write a marker ([`DONE_MARKER`], [`RETURNED_MARKER`]) durably: a non-empty JSON body (version,
+/// where the data comes from and goes to, time, the VERIFIED counts), written to a temporary file,
+/// fsynced, renamed, and the directory fsynced.
+fn write_marker(
+    dest: &Path,
+    name: &str,
+    (source, target): (&str, &str),
+    (counts, given_to): (&PerTypeCounts, Option<&serde_json::Value>),
+) -> anyhow::Result<()> {
     use std::io::Write;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "version": MARKER_VERSION,
-        "source": req.source,
-        "target": req.target,
+        "source": source,
+        "target": target,
         "verified_at": chrono::Utc::now().to_rfc3339(),
         "nodes": counts.nodes,
         "relationships": counts.relationships,
     });
-    let tmp = dest.join(format!("{DONE_MARKER}.tmp"));
+    if let Some(given_to) = given_to {
+        body["given_to"] = given_to.clone();
+    }
+    let tmp = dest.join(format!("{name}.tmp"));
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(&body)?)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, dest.join(DONE_MARKER))?;
+    std::fs::rename(&tmp, dest.join(name))?;
     sync_dir(dest)?;
     Ok(())
 }
 
-/// Read the [`DONE_MARKER`] of `dest`: `Ok(None)` when absent, `Ok(Some(_))`
-/// when present AND valid. An empty, unreadable or foreign marker is a named
+/// Read a marker of `dest` ([`DONE_MARKER`], [`RETURNED_MARKER`]): `Ok(None)` when absent,
+/// `Ok(Some(_))` when present AND valid. An empty, unreadable or foreign marker is a named
 /// refusal, never "migrated": a crash between the rename and the flush, or a
 /// hand-made file, must not make PO serve a target that was never verified.
-fn read_marker(dest: &Path) -> anyhow::Result<Option<serde_json::Value>> {
-    let path = dest.join(DONE_MARKER);
+fn read_marker(dest: &Path, name: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    let path = dest.join(name);
+    let remedy = || match name == RETURNED_MARKER {
+        true => returned_marker_remedy(&path),
+        false => marker_remedy(dest),
+    };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -587,7 +646,7 @@ fn read_marker(dest: &Path) -> anyhow::Result<Option<serde_json::Value>> {
             "storage migration refused: the marker {} cannot be read ({e}); the target is not \
              served on an unreadable marker. {}",
             path.display(),
-            marker_remedy(dest)
+            remedy()
         ),
     };
     let invalid = |why: &str| {
@@ -595,7 +654,7 @@ fn read_marker(dest: &Path) -> anyhow::Result<Option<serde_json::Value>> {
             "storage migration refused: the marker {} is invalid ({why}); the target is not \
              served on a marker that does not prove a verified migration. {}",
             path.display(),
-            marker_remedy(dest)
+            remedy()
         )
     };
     if bytes.is_empty() {
@@ -623,6 +682,16 @@ fn marker_remedy(dest: &Path) -> String {
          untouched) and restart, which migrates again; or start on the source meanwhile with \
          STORAGE_MIGRATION_ROLLBACK=true (storage.migration.rollback: true)",
         dest.display()
+    )
+}
+
+/// What to do about a marker that does not prove that the base was given back.
+fn returned_marker_remedy(marker: &Path) -> String {
+    format!(
+        "To recover: remove {}, which leaves the base as it is, empty the Neo4j and the \
+         Meilisearch that it was to be given to, and restart with storage.migration.from = \
+         'obrain'",
+        marker.display()
     )
 }
 
@@ -762,12 +831,12 @@ pub async fn run_startup_migration(
     // marker is read first, so `serve` and `sync` started together on a migrated
     // target both start. It is read AGAIN under the lock below, because another
     // process may finish its migration while this one waits for the lock.
-    if read_marker(&dest)?.is_some() {
-        return Ok(served(dest));
+    if read_marker(&dest, DONE_MARKER)?.is_some() {
+        return served(dest);
     }
     let _lock = MigrationLock::acquire(&dest)?;
-    if read_marker(&dest)?.is_some() {
-        return Ok(served(dest));
+    if read_marker(&dest, DONE_MARKER)?.is_some() {
+        return served(dest);
     }
     if holds_anything(&dest)? {
         anyhow::bail!(
@@ -780,7 +849,8 @@ pub async fn run_startup_migration(
     }
     match copy_and_verify(req, &dest, migrator).await {
         Ok(counts) => {
-            write_marker(&dest, req, &counts).map_err(|e| {
+            let way = (req.source.as_str(), req.target.as_str());
+            write_marker(&dest, DONE_MARKER, way, (&counts, None)).map_err(|e| {
                 anyhow::anyhow!(
                     "storage migration refused: verified, but the marker {DONE_MARKER} could not \
                      be written in {}: {e}",
@@ -814,20 +884,88 @@ pub async fn run_startup_migration(
     }
 }
 
-/// The outcome of a start that serves an already migrated target; reads the
-/// rollback trace (and consumes it, so the loud warning is given once).
-fn served(dest: PathBuf) -> StartupOutcome {
+/// Whether `from` was given back already. A source that is not the one that was given it is refused: PO would
+/// serve it without what `from` held.
+async fn given_already(from: &Path, migrator: &dyn Migrator) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    let Some(marker) = read_marker(from, RETURNED_MARKER)? else {
+        return Ok(false);
+    };
+    let here = migrator.was_given_here(&marker["given_to"]).await;
+    here.with_context(|| {
+        format!(
+            "storage way back refused: {} was given back already, on {}, and not to what is named \
+             now. Name the Neo4j and the Meilisearch that have it; or remove {} to give it back again, \
+             without what was written there since",
+            from.display(),
+            marker["verified_at"].as_str().unwrap_or("an unknown date"),
+            from.join(RETURNED_MARKER).display()
+        )
+    })?;
+    Ok(true)
+}
+
+/// The way back: all that the target `from` holds is given to the source, which must be empty, and
+/// verified there; then `from` is marked ([`RETURNED_MARKER`]), and served no more. One that was
+/// given back to this source already is left alone.
+///
+/// Nothing of `from` changes before the marker, so a way back that fails can be tried again, once the
+/// source is emptied of what it wrote there. The caller holds `_held` until the source is built.
+pub async fn run_return(
+    from: &Path,
+    migrator: &dyn Migrator,
+    _held: &ReadOnlyScope,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if given_already(from, migrator).await? {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        holds_anything(from)?,
+        "storage way back refused: {} holds no base to give back",
+        from.display()
+    );
+    let _lock = MigrationLock::acquire(from)?;
+    if given_already(from, migrator).await? {
+        return Ok(());
+    }
+    let given = migrator.give_back(from).await.with_context(|| {
+        format!(
+            "storage way back failed: {} is as it was, and can be served or given back again; what \
+             was written in the source must be emptied first",
+            from.display()
+        )
+    })?;
+    let given = (&given.counts, Some(&given.to));
+    write_marker(from, RETURNED_MARKER, ("obrain", "default"), given).with_context(|| {
+        format!(
+            "all was given back and verified, but {} could not be marked with {RETURNED_MARKER}",
+            from.display()
+        )
+    })
+}
+
+/// The outcome of a start that serves an already migrated target, with the
+/// rollback trace when there is one: a trace that cannot be read refuses the
+/// start. It stays until the target is served, so that a start that fails does
+/// not lose the warning.
+fn served(dest: PathBuf) -> anyhow::Result<StartupOutcome> {
     let trace = dest.join(ROLLBACK_MARKER);
-    let after_rollback = std::fs::read_to_string(&trace).ok().map(|since| {
-        let _ = std::fs::remove_file(&trace);
-        since.trim().to_string()
-    });
-    StartupOutcome::ServeTarget {
+    let after_rollback = match std::fs::read_to_string(&trace) {
+        Ok(since) => Some(since.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => anyhow::bail!(
+            "storage migration refused: the trace {} cannot be read ({e}). It says since when the \
+             source was written, which this target lacks: read it, then remove it",
+            trace.display()
+        ),
+    };
+    Ok(StartupOutcome::ServeTarget {
         dest,
         already_migrated: true,
         after_rollback,
         scratch: None,
-    }
+    })
 }
 
 /// A short, bounded summary of the mismatches for the logged reason.
@@ -963,6 +1101,10 @@ mod tests {
         extra: bool,
         fail_copy: bool,
         fail_complete: bool,
+        fail_give_back: bool,
+        given_back: std::sync::Mutex<Vec<PathBuf>>,
+        /// The name of the source.
+        is: &'static str,
         /// The source's counts move during the copy (an external writer).
         drift: bool,
         reads: std::sync::atomic::AtomicUsize,
@@ -979,6 +1121,9 @@ mod tests {
                 extra: false,
                 fail_copy: false,
                 fail_complete: false,
+                fail_give_back: false,
+                given_back: Default::default(),
+                is: "one",
                 drift: false,
                 reads: Default::default(),
                 probe_lock: false,
@@ -1038,6 +1183,20 @@ mod tests {
             anyhow::ensure!(!self.fail_complete, "no room left");
             Ok(std::fs::write(dest.join("completed"), "")?)
         }
+        async fn was_given_here(&self, to: &serde_json::Value) -> anyhow::Result<()> {
+            anyhow::ensure!(to == self.is, "this is {}, that was {to}", self.is);
+            Ok(())
+        }
+        async fn give_back(&self, from: &Path) -> anyhow::Result<GivenBack> {
+            assert!(self.gate.is_read_only(), "nobody writes meanwhile");
+            assert!(MigrationLock::acquire(from).is_err(), "nor migrates");
+            self.given_back.lock().unwrap().push(from.to_path_buf());
+            anyhow::ensure!(!self.fail_give_back, "that Neo4j holds 3 nodes");
+            Ok(GivenBack {
+                counts: self.src.clone(),
+                to: self.is.into(),
+            })
+        }
     }
 
     fn data() -> PerTypeCounts {
@@ -1059,6 +1218,114 @@ mod tests {
             StartupOutcome::StayOnSource { reason } => reason,
             other => panic!("expected StayOnSource, got {other:?}"),
         }
+    }
+
+    fn a_base(root: &Path) -> PathBuf {
+        let base = root.join("base");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("substrate.meta"), "a base").unwrap();
+        base
+    }
+
+    /// What was written since the switch goes back once; the base stays, and is served no more.
+    #[tokio::test]
+    async fn a_base_is_given_back_once_and_served_no_more() {
+        let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let base = a_base(root.path());
+        let (fake, held) = (Fake::new(&gate, data()), gate.enter());
+        let refused = format!("{:#}", verifier_retour_default(&base).unwrap_err());
+        assert!(refused.contains("storage.migration.from"), "{refused}");
+        refuse_returned(&base).unwrap();
+        for _ in 0..2 {
+            run_return(&base, &fake, &held).await.unwrap();
+        }
+        assert_eq!(
+            *fake.given_back.lock().unwrap(),
+            std::slice::from_ref(&base)
+        );
+        let marker = read_marker(&base, RETURNED_MARKER).unwrap().unwrap();
+        assert_eq!(
+            (&marker["source"], &marker["nodes"]["Note"]),
+            (&"obrain".into(), &7.into())
+        );
+        assert!(base.join("substrate.meta").exists());
+        verifier_retour_default(&base).unwrap();
+        let refused = refuse_returned(&base).unwrap_err().to_string();
+        assert!(refused.contains("given back to Neo4j"), "{refused}");
+    }
+
+    /// What was given to one source is not in another, which would be served without it.
+    #[tokio::test]
+    async fn a_base_that_was_given_back_elsewhere_is_a_named_refusal() {
+        let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let base = a_base(root.path());
+        let (mut fake, held) = (Fake::new(&gate, data()), gate.enter());
+        run_return(&base, &fake, &held).await.unwrap();
+        let marker = std::fs::read(base.join(RETURNED_MARKER)).unwrap();
+        fake.is = "another";
+        let refused = format!("{:#}", run_return(&base, &fake, &held).await.unwrap_err());
+        assert!(
+            refused.contains("this is another") && refused.contains(RETURNED_MARKER),
+            "{refused}"
+        );
+        assert_eq!(fake.given_back.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(base.join(RETURNED_MARKER)).unwrap(), marker);
+        fake.is = "one";
+        run_return(&base, &fake, &held).await.unwrap();
+        assert_eq!(fake.given_back.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_way_back_that_fails_leaves_the_base_as_it_was() {
+        let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let base = a_base(root.path());
+        let (mut fake, held) = (Fake::new(&gate, data()), gate.enter());
+        fake.fail_give_back = true;
+        let failed = format!("{:#}", run_return(&base, &fake, &held).await.unwrap_err());
+        assert!(
+            failed.contains("holds 3 nodes") && failed.contains("emptied first"),
+            "{failed}"
+        );
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        refuse_returned(&base).unwrap();
+        fake.fail_give_back = false;
+        run_return(&base, &fake, &held).await.unwrap();
+        assert!(refuse_returned(&base).is_err());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_given_back_of_what_is_not_a_base() {
+        let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let (fake, held) = (Fake::new(&gate, data()), gate.enter());
+        let (absent, empty) = (root.path().join("absent/base"), root.path().join("empty"));
+        std::fs::create_dir(&empty).unwrap();
+        for base in [&absent, &empty] {
+            let refused = run_return(base, &fake, &held)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("holds no base"), "{refused}");
+        }
+        assert!(
+            !root.path().join("absent").exists(),
+            "nothing is created there"
+        );
+
+        let base = a_base(root.path());
+        std::fs::write(base.join(RETURNED_MARKER), "").unwrap();
+        let answers = [
+            run_return(&base, &fake, &held).await,
+            verifier_retour_default(&base),
+            refuse_returned(&base),
+        ];
+        for refused in answers.map(|answer| answer.unwrap_err().to_string()) {
+            assert!(refused.contains("is invalid (empty file)"), "{refused}");
+            assert!(
+                refused.contains("which leaves the base as it is"),
+                "{refused}"
+            );
+        }
+        assert!(fake.given_back.lock().unwrap().is_empty());
     }
 
     /// DEFECT C. The copy faithfully holds what it read at the start, so the
@@ -1529,7 +1796,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("base");
         migrated(&gate, &dest).await;
-        let marker = read_marker(&dest).unwrap().expect("valid marker");
+        let marker = read_marker(&dest, DONE_MARKER)
+            .unwrap()
+            .expect("valid marker");
         assert_eq!(marker["version"], 2);
         assert_eq!(marker["nodes"]["Note"], 7);
         assert_eq!(marker["relationships"]["LINKED_TO"], 4);
@@ -1566,7 +1835,7 @@ mod tests {
     /// A trace written by an older binary is still reported on the existing
     /// v1 target-serving path. This fixture does not perform a rollback.
     #[tokio::test]
-    async fn serving_the_target_after_a_rollback_is_reported_once() {
+    async fn the_trace_of_a_rollback_is_reported_until_the_target_is_served() {
         let gate = ReadOnlyGate::new();
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("base");
@@ -1589,26 +1858,24 @@ mod tests {
 
         std::fs::write(dest.join(ROLLBACK_MARKER), "2026-11-29T00:00:00Z").unwrap();
 
-        let after = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro)
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            let after = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro)
+                .await
+                .unwrap();
+            assert!(
+                matches!(&after, StartupOutcome::ServeTarget { after_rollback: Some(t), .. } if !t.is_empty()),
+                "{after:?}"
+            );
+        }
+
+        std::fs::write(dest.join(ROLLBACK_MARKER), [0xff]).unwrap();
+        let refused = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro).await;
+        let refused = refused.unwrap_err().to_string();
         assert!(
-            matches!(&after, StartupOutcome::ServeTarget { after_rollback: Some(t), .. } if !t.is_empty()),
-            "{after:?}"
+            refused.contains(ROLLBACK_MARKER) && refused.contains("cannot be read"),
+            "{refused}"
         );
-        let again = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro)
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                again,
-                StartupOutcome::ServeTarget {
-                    after_rollback: None,
-                    ..
-                }
-            ),
-            "the warning is given once"
-        );
+        assert_eq!(std::fs::read(dest.join(ROLLBACK_MARKER)).unwrap(), [0xff]);
     }
 
     /// Regression (operational trap): a failed non-disposable copy left data in

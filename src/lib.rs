@@ -299,8 +299,8 @@ pub struct MigrationYamlConfig {
     /// > false.
     pub disposable: Option<bool>,
     /// The source backend whose data must be carried over to the requested
-    /// target (only `"default"` today). Unset = no migration: the requested
-    /// backend is built as is. The per-type (nodes + links) source == target
+    /// target: `"default"` to `obrain`, or `"obrain"` back to `default`. Unset =
+    /// no migration: the requested backend is built as is. The source == target
     /// verification is NOT configurable: it always gates the switch.
     /// Priority: env var (STORAGE_MIGRATION_FROM) > YAML > unset.
     pub from: Option<String>,

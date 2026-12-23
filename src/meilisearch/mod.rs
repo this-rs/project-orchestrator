@@ -3,12 +3,14 @@
 use crate::neo4j::traits::*;
 
 pub mod client;
+mod give_back;
 mod impl_search_store;
 pub mod indexes;
 mod messages;
 pub mod traits;
 
 pub use client::MeiliClient;
+pub use give_back::{Index, Indexes};
 pub use messages::KeptMessages;
 pub use traits::SearchStore;
 

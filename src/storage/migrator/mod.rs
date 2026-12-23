@@ -1,5 +1,5 @@
 //! The real data copy of the startup switch: Neo4j → obrain
-//! (feature `obrain-backend`). It implements [`Migrator`], the seam
+//! (feature `obrain-backend`), and the way back (`retour.rs`). It implements [`Migrator`], the seam
 //! `storage::migrate::run_startup_migration` drives; the gate, the per-type
 //! verification, the marker and the decision stay in `migrate.rs`.
 //!
@@ -41,15 +41,19 @@
 //! those that PO does not hold in numbers share one ([`crate::obrain::etiquettes`]).
 
 mod conv;
+mod dates;
+mod retour;
 mod target;
 
-use super::migrate::{Migrator, PerTypeCounts};
+use super::migrate::{GivenBack, Migrator, PerTypeCounts};
 use crate::meilisearch::KeptMessages;
 use crate::obrain::ObrainSearchStore;
 use anyhow::{Context, Result};
 use conv::{import_value, Losses};
+use dates::{Dates, Place};
 use neo4rs::{query, BoltType, ConfigBuilder, Graph, Row};
 use nexus_claude::memory::MemoryProvider;
+use obrain_common::types::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -90,6 +94,7 @@ pub struct Neo4jToObrain {
     messages: Option<(String, String)>,
     after_write: Option<AfterWrite>,
     before_properties: Option<BeforeProperties>,
+    during_return: Option<DuringReturn>,
 }
 
 /// A TEST SEAM: awaited after the identifiers and the structure are read and
@@ -103,6 +108,10 @@ pub type BeforeProperties =
 /// never sets it.
 pub type AfterWrite = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
 
+/// A TEST SEAM: told each step of a way back once it is done, which an error stops there. Production never
+/// sets it.
+pub type DuringReturn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
 impl Neo4jToObrain {
     pub fn new(uri: &str, user: &str, password: &str) -> Self {
         Self {
@@ -113,12 +122,19 @@ impl Neo4jToObrain {
             messages: None,
             after_write: None,
             before_properties: None,
+            during_return: None,
         }
     }
 
     /// Install the test seam [`BeforeProperties`].
     pub fn with_before_properties(mut self, hook: BeforeProperties) -> Self {
         self.before_properties = Some(hook);
+        self
+    }
+
+    /// Install the test seam [`DuringReturn`].
+    pub fn with_during_return(mut self, hook: DuringReturn) -> Self {
+        self.during_return = Some(hook);
         self
     }
 
@@ -147,6 +163,15 @@ impl Neo4jToObrain {
     pub fn with_tuning(mut self, tuning: Tuning) -> Self {
         self.tuning = tuning;
         self
+    }
+
+    fn way_back<'a>(&'a self, graph: &'a Graph) -> retour::To<'a> {
+        retour::To {
+            graph,
+            tuning: &self.tuning,
+            search: self.messages.as_ref(),
+            during: self.during_return.as_ref(),
+        }
     }
 
     async fn connect(&self) -> Result<Graph> {
@@ -186,7 +211,12 @@ async fn counts(graph: &Graph, cypher: &str) -> Result<BTreeMap<String, usize>> 
     Ok(out)
 }
 
-fn props_of(row: &Row, losses: &mut Losses) -> Result<Props> {
+/// The properties of a row; `each` is told every value, and whether it is a date in Neo4j.
+fn props_of(
+    row: &Row,
+    losses: &mut Losses,
+    mut each: impl FnMut(&str, &Value, bool),
+) -> Result<Props> {
     // A row that does not carry its properties as a map is a FAILED READ, not an
     // entity without properties: reading it as empty would make the fingerprint
     // agree on a loss.
@@ -199,9 +229,18 @@ fn props_of(row: &Row, losses: &mut Losses) -> Result<Props> {
     for (k, v) in &map.value {
         let value = import_value(k.value.as_str(), v, losses)
             .map_err(|e| anyhow::anyhow!("property '{}': {e}", k.value))?;
+        each(&k.value, &value, is_a_date(v));
         props.push((intern(&k.value), value));
     }
     Ok(props)
+}
+
+fn is_a_date(value: &BoltType) -> bool {
+    match value {
+        BoltType::DateTime(_) => true,
+        BoltType::List(list) => matches!(list.value.first(), Some(BoltType::DateTime(_))),
+        _ => false,
+    }
 }
 
 /// Property keys interned once per process: the engine's bulk API takes `&str`,
@@ -307,8 +346,8 @@ impl Names {
     }
 }
 
-/// One node batch read: first slot, properties, losses, fingerprint by label.
-type NodeBatch = (u32, Vec<Props>, Losses, BTreeMap<String, Print>);
+/// One node batch read: first slot, properties, losses, fingerprint by label, dates.
+type NodeBatch = (u32, Vec<Props>, Losses, BTreeMap<String, Print>, Dates);
 
 struct RelRead {
     id: i64,
@@ -331,14 +370,14 @@ fn check_no_refusal(losses: &Losses) -> Result<()> {
 
 /// The copy proper: the source `graph` into the empty directory `dest`. Returns
 /// the fingerprint the source side computed, and the number of node and link
-/// slots written.
+/// slots written. What the source had as dates is written beside the base.
 async fn copy_into(
     graph: &Graph,
     tuning: &Tuning,
     before_properties: Option<&BeforeProperties>,
     dest: &Path,
 ) -> Result<(Prints, u64, u64, Losses)> {
-    let mut losses = Losses::default();
+    let (mut losses, mut dates) = (Losses::default(), Dates::default());
     let mut expected = Prints::default();
     let (parallel, width, batch) = (
         tuning.parallel.max(1),
@@ -394,18 +433,24 @@ async fn copy_into(
     let types = Arc::new(Names::default());
     let t2 = types.clone();
     let process = Arc::new(
-        move |_i: usize, rows: Vec<Row>| -> Result<(Vec<RelRead>, Losses)> {
+        move |_i: usize, rows: Vec<Row>| -> Result<(Vec<RelRead>, Losses, Dates)> {
             let (mut v, mut losses) = (Vec::with_capacity(rows.len()), Losses::default());
+            let mut dates = Dates::default();
             for row in &rows {
+                let (id, kind): (i64, String) = (row.get("i")?, row.get("t")?);
+                let (of, number) = (kind.as_str(), id as u64);
+                let note = |key: &str, value: &Value, dated: bool| {
+                    dates.note_of_link(Place { of, number, key }, value, dated)
+                };
                 v.push(RelRead {
-                    id: row.get("i")?,
+                    id,
                     src: row.get("s")?,
                     dst: row.get("d")?,
-                    kind: t2.index(&row.get::<String>("t")?)?,
-                    props: props_of(row, &mut losses)?,
+                    kind: t2.index(&kind)?,
+                    props: props_of(row, &mut losses, note)?,
                 });
             }
-            Ok((v, losses))
+            Ok((v, losses, dates))
         },
     );
     let mut rels: Vec<RelRead> = Vec::new();
@@ -418,13 +463,19 @@ async fn copy_into(
             process,
         );
         while let Some(r) = rx.recv().await {
-            let (v, l) = r?;
+            let (v, l, d) = r?;
             rels.extend(v);
             losses.add(&l);
+            dates.add(d);
             check_no_refusal(&losses)?;
         }
     }
     rels.sort_unstable_by_key(|r| r.id);
+    // From here on, a link is known by its slot in the base.
+    dates.renumber_the_links(|id| {
+        let rank = rels.binary_search_by_key(&(id as i64), |r| r.id);
+        rank.map_or(id, |rank| rank as u64 + 1)
+    });
     let type_names = types.list();
     let slot = |id: i64| {
         node_ids
@@ -491,7 +542,7 @@ async fn copy_into(
         let size = batch.min(ids2.len() - first);
         let mut packet: Vec<Props> = vec![Props::new(); size];
         let mut seen = vec![false; size];
-        let mut losses = Losses::default();
+        let (mut losses, mut dates) = (Losses::default(), Dates::default());
         for row in &rows {
             let id: i64 = row.get("i")?;
             let rank = ids2.binary_search(&id).map_err(|_| {
@@ -501,7 +552,11 @@ async fn copy_into(
                 (first..first + size).contains(&rank),
                 "node {id} answered outside its batch"
             );
-            packet[rank - first] = props_of(row, &mut losses)?;
+            let (of, number) = (ln2[lk2[rank] as usize].as_str(), rank as u64 + 1);
+            let note = |key: &str, value: &Value, dated: bool| {
+                dates.note_of_node(Place { of, number, key }, value, dated)
+            };
+            packet[rank - first] = props_of(row, &mut losses, note)?;
             seen[rank - first] = true;
         }
         // The source is read live, not frozen: a node deleted since phase A is
@@ -523,13 +578,14 @@ async fn copy_into(
                 props,
             ));
         }
-        Ok((first as u32 + 1, packet, losses, prints))
+        Ok((first as u32 + 1, packet, losses, prints, dates))
     });
     if nb > 0 {
         let mut rx = read_ranges(graph, prop_query, batches, parallel, process);
         while let Some(r) = rx.recv().await {
-            let (first, packet, l, prints) = r?;
+            let (first, packet, l, prints, d) = r?;
             losses.add(&l);
+            dates.add(d);
             check_no_refusal(&losses)?;
             for (name, p) in prints {
                 expected.nodes.entry(name).or_default().add(p);
@@ -560,6 +616,7 @@ async fn copy_into(
     let w = Arc::try_unwrap(writer)
         .map_err(|_| anyhow::anyhow!("internal: the target writer is still shared"))?;
     tokio::task::spawn_blocking(move || w.finish()).await??;
+    dates.write_beside(dest)?;
     Ok((expected, n_nodes, n_links, losses))
 }
 
@@ -680,6 +737,23 @@ impl Migrator for Neo4jToObrain {
         Ok(())
     }
 
+    async fn give_back(&self, from: &Path) -> Result<GivenBack> {
+        use crate::obrain::{Creation, ObrainGraphStore};
+        let graph = self.connect().await?;
+        let from = from.to_path_buf();
+        let store =
+            tokio::task::spawn_blocking(move || ObrainGraphStore::open(from, Creation::Interdite))
+                .await??;
+        let given = retour::give_back(&self.way_back(&graph), &store).await?;
+        store.close().await?;
+        Ok(given)
+    }
+
+    async fn was_given_here(&self, to: &serde_json::Value) -> Result<()> {
+        let graph = self.connect().await?;
+        retour::was_given_here(&self.way_back(&graph), to).await
+    }
+
     async fn target_counts(&self, dest: &Path) -> Result<PerTypeCounts> {
         let dest = dest.to_path_buf();
         let (nodes, links) =
@@ -718,10 +792,14 @@ mod tests {
     fn a_row_whose_properties_are_not_a_map_fails_instead_of_reading_empty() {
         let mut l = Losses::default();
         let not_a_map = row(&["p"], vec![BoltType::Integer(neo4rs::BoltInteger::new(1))]);
-        let err = props_of(&not_a_map, &mut l).unwrap_err().to_string();
+        let err = props_of(&not_a_map, &mut l, |_, _, _| ())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not a map"), "{err}");
         let absent = row(&["i"], vec![BoltType::Integer(neo4rs::BoltInteger::new(1))]);
-        let err = props_of(&absent, &mut l).unwrap_err().to_string();
+        let err = props_of(&absent, &mut l, |_, _, _| ())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("cannot be read"), "{err}");
         let empty = row(
             &["p"],
@@ -729,7 +807,7 @@ mod tests {
                 value: Default::default(),
             })],
         );
-        assert!(props_of(&empty, &mut l).unwrap().is_empty());
+        assert!(props_of(&empty, &mut l, |_, _, _| ()).unwrap().is_empty());
     }
 
     // ── The checks that follow the write, without Neo4j ───────────────────

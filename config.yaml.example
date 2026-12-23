@@ -96,6 +96,11 @@ meilisearch:
 #   obrain_create: false             # STORAGE_OBRAIN_CREATE env override; true = create the base if the
 #                                    # directory is absent or empty (otherwise refused, so that a typo
 #                                    # in obrain_path cannot become a new empty base)
+#   migration:
+#     from: "default"                # STORAGE_MIGRATION_FROM env override. With backend obrain: copy Neo4j into
+#                                    # obrain_path once, verified, then serve the copy. With backend default,
+#                                    # "obrain" is the way back: give all that obrain_path holds to a Neo4j and
+#                                    # a Meilisearch that are empty, verified, then serve them.
 
 # -----------------------------------------------------------------------------
 # Events — chat transport selection

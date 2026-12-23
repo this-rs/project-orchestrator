@@ -220,6 +220,73 @@ pub(super) fn instant(c: chrono::DateTime<chrono::FixedOffset>) -> Result<Value,
     }
 }
 
+/// The way back: a value of an obrain base, as Neo4j is given it; none for no value. A text is a date again
+/// when it is `dated`, and reads as one: an empty one, which obrain has for no date, is no value. A value that
+/// Neo4j cannot hold is refused by name.
+pub(super) fn given_back(value: &Value, dated: bool) -> Result<Option<BoltType>, String> {
+    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
+    let offset = |seconds| FixedOffset::east_opt(seconds).ok_or(format!("offset of {seconds} s"));
+    Ok(Some(match value {
+        Value::Null => return Ok(None),
+        Value::String(text) if dated && text.is_empty() => return Ok(None),
+        Value::Bool(x) => (*x).into(),
+        Value::Int64(x) => (*x).into(),
+        Value::Float64(x) => (*x).into(),
+        Value::String(text) if dated => match DateTime::parse_from_rfc3339(text) {
+            Ok(date) => date.into(),
+            Err(_) => text.as_str().into(),
+        },
+        Value::String(text) => text.as_str().into(),
+        Value::Bytes(x) => x.as_ref().into(),
+        Value::List(list) => {
+            let each = list
+                .iter()
+                .map(|value| given_back(value, dated)?.ok_or("a list with no value in it".into()));
+            each.collect::<Result<Vec<BoltType>, String>>()?.into()
+        }
+        Value::Vector(floats) => {
+            let floats: Vec<f64> = floats.iter().map(|x| f64::from(*x)).collect();
+            floats.into()
+        }
+        Value::Timestamp(t) => DateTime::from_timestamp_nanos(t.as_nanos())
+            .fixed_offset()
+            .into(),
+        Value::ZonedDatetime(z) => {
+            let instant = DateTime::from_timestamp_nanos(z.as_timestamp().as_nanos());
+            instant.with_timezone(&offset(z.offset_seconds())?).into()
+        }
+        Value::Date(d) => {
+            let (year, month, day) = d.to_ymd();
+            let date = NaiveDate::from_ymd_opt(year, month, day);
+            date.ok_or(format!("the date {year}-{month}-{day}"))?.into()
+        }
+        Value::Time(t) => {
+            let (seconds, nanos) = (t.as_nanos() / 1_000_000_000, t.nanosecond());
+            let time = NaiveTime::from_num_seconds_from_midnight_opt(seconds as u32, nanos);
+            let time = time.ok_or("a time outside the day")?;
+            match t.offset_seconds() {
+                Some(seconds) => (time, offset(seconds)?).into(),
+                None => time.into(),
+            }
+        }
+        Value::Duration(d) => {
+            let (seconds, nanos) = (
+                d.nanos().div_euclid(1_000_000_000),
+                d.nanos().rem_euclid(1_000_000_000),
+            );
+            BoltType::Duration(neo4rs::BoltDuration::new(
+                d.months().into(),
+                d.days().into(),
+                seconds.into(),
+                nanos.into(),
+            ))
+        }
+        Value::Map(_) | Value::Path { .. } => {
+            return Err("Neo4j has no property of this kind".into())
+        }
+    }))
+}
+
 #[cfg(test)]
 mod oracle;
 
@@ -289,6 +356,60 @@ mod tests {
         for c in [far, chrono::DateTime::UNIX_EPOCH.with_timezone(&odd)] {
             assert!(instant(c).is_err(), "{c}");
         }
+    }
+
+    /// What comes from Neo4j and goes back to it is the same value of the same type.
+    #[test]
+    fn a_value_that_goes_back_is_the_one_that_came() {
+        let moment =
+            chrono::DateTime::parse_from_rfc3339("2026-11-20T10:00:00.123456789+01:00").unwrap();
+        let naive = moment.naive_local();
+        let duration = |months: i64, days: i64, seconds: i64, nanos: i64| {
+            let [months, days, seconds, nanos] =
+                [months, days, seconds, nanos].map(BoltInteger::new);
+            BoltType::Duration(neo4rs::BoltDuration::new(months, days, seconds, nanos))
+        };
+        for (given, dated) in [
+            (BoltType::from(true), false),
+            (BoltType::from(-3_i64), false),
+            (BoltType::from(0.1_f64), false),
+            (BoltType::from("2026-11-20T10:00:00Z"), false),
+            (BoltType::from(moment), true),
+            (BoltType::from(vec![moment, moment]), true),
+            (BoltType::from(naive.date()), false),
+            (BoltType::from(naive.time()), false),
+            (BoltType::from((naive.time(), *moment.offset())), false),
+            (duration(14, 3, 5, 7), false),
+            (duration(-1, 0, -2, 999_999_999), false),
+            (BoltType::from(vec![1_u8, 2]), false),
+            (floats(&[0.5, -1.25]), false),
+            (
+                BoltType::from(vec!["one".to_string(), "two".to_string()]),
+                false,
+            ),
+        ] {
+            let mut l = Losses::default();
+            for key in ["embedding", "another"] {
+                let held = import_value(key, &given, &mut l).unwrap();
+                let back = given_back(&held, dated).unwrap();
+                assert_eq!(back, Some(given.clone()), "{key}: {held:?}");
+            }
+            assert_eq!(l, Losses::default());
+        }
+        assert_eq!(given_back(&Value::Null, false), Ok(None));
+        assert_eq!(given_back(&Value::from(""), true), Ok(None));
+        assert_eq!(given_back(&Value::from(""), false), Ok(Some("".into())));
+    }
+
+    #[test]
+    fn what_neo4j_cannot_hold_does_not_go_back() {
+        let nothing_in_it = Value::List(vec![Value::Null].into());
+        let map = Value::Map(Arc::new(BTreeMap::new()));
+        for held in [nothing_in_it, map] {
+            assert!(given_back(&held, false).is_err(), "{held:?}");
+        }
+        let text = given_back(&Value::from("not known"), true).unwrap();
+        assert_eq!(text, Some("not known".into()), "a text where dates are");
     }
 
     fn floats(xs: &[f64]) -> BoltType {
