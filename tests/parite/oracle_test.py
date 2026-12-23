@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""L'oracle refuse ce qui n'est pas une preuve : chaque test abîme un relevé, et la route doit devenir rouge.
+
+    python3 tests/parite/oracle_test.py
+"""
+import copy
+import unittest
+
+import exceptions as admis
+from lectures import lisible, trie
+from oracle import ecarts, juger, rapprocher
+
+ROUTE = "/api/tasks"
+RECHERCHE = "/api/code/search"
+MOTEURS = {"[].score": "une échelle"}
+
+
+def lu(reponse, codes=(200,) * 5, variable=()):
+    return {"codes": list(codes), "reponse": reponse, "variable": list(variable), "mediane_ms": 1.0}
+
+
+def trouves(*notes_et_chemins):
+    """La réponse d'une recherche dans le code : ses résultats, à plat et classés."""
+    hits = [{"document": {"path": chemin, "imports": ["b", "a"]}, "score": note} for note, chemin in notes_et_chemins]
+    classes = [{"path": chemin, "rank": n, "score": note} for n, (note, chemin) in enumerate(notes_et_chemins, 1)]
+    return {"hits": hits, "ranked": {"items": classes, "total_candidates": len(hits)}}
+
+
+class Oracle(unittest.TestCase):
+    def jugement(self, source, copie, route=ROUTE):
+        """La classe de cette route, et si elle passe."""
+        ((_, classe, raison, _),) = juger({route: source}, {route: copie}, [route])
+        return classe, raison is not None
+
+    def refuse(self, classe, source, copie, route=ROUTE):
+        self.assertEqual(self.jugement(source, copie, route), (classe, False))
+
+    def admet(self, classe, source, copie, route=ROUTE):
+        self.assertEqual(self.jugement(source, copie, route), (classe, True))
+
+    def test_les_memes_reponses_passent(self):
+        dites = lu({"items": [{"id": "a", "note": 0.3}], "total": 1})
+        self.admet("identique", dites, copy.deepcopy(dites))
+
+    def test_une_reponse_est_lue_a_six_chiffres_et_sans_tirage(self):
+        cite = '<untrusted_data id="{}" source="note">'
+        dite = {"note": 0.1 + 0.2, "prompt": cite.format("0123456789abcdef" * 2), "total": 1234567890}
+        relue = {"note": 0.3, "prompt": cite.format("fedcba9876543210" * 2), "total": 1234567890}
+        self.assertEqual(lisible(dite), lisible(relue))
+        self.assertNotEqual(lisible({"note": 0.300001}), lisible({"note": 0.3}))
+        self.assertNotEqual(lisible(cite.format("a" * 32)), lisible(cite.format("a" * 31)))
+
+    def test_ce_qui_manque_a_une_reponse_se_voit(self):
+        entier = {"types": ["CALLS", "DEPENDS_ON"], "volumes": {"CALLS": 7, "DEPENDS_ON": 4}}
+        perdu = copy.deepcopy(entier)
+        del perdu["volumes"]["DEPENDS_ON"]
+        self.refuse("valeur", lu(entier), lu(perdu), "/api/graph/schema")
+        perdu["volumes"]["DEPENDS_ON"] = 3
+        self.refuse("valeur", lu(entier), lu(perdu), "/api/graph/schema")
+
+    def test_deux_pannes_ne_sont_pas_un_accord(self):
+        panne = lu({"error": "la même"}, (500,) * 5)
+        self.refuse("panne", panne, panne)
+        self.refuse("panne", lu(["a"]), panne)
+
+    def test_un_code_qui_change_se_voit(self):
+        self.refuse("instable", lu(["a"]), lu(["a"], (200, 408, 200, 200, 200)))
+        self.refuse("instable", lu(["a"], (200, 200, 200, 200, 503)), lu(["a"]))
+
+    def test_un_refus_doit_etre_celui_qui_est_ecrit(self):
+        absente = lu({"error": "absente"}, (404,) * 5)
+        self.refuse("état", absente, absente)
+        attendue = next(route for route, (code, _) in admis.NEGATIFS.items() if code == 404)
+        self.admet("refus attendu", absente, absente, attendue)
+        self.refuse("valeur", absente, lu({"error": "autre"}, (404,) * 5), attendue)
+        self.refuse("état", lu(["a"]), lu(["a"]), attendue)
+        self.refuse("état", lu(["a"]), absente)
+
+    def test_deux_reponses_vides_ne_prouvent_rien(self):
+        vide = lu({"items": [], "total": 0, "limit": 50, "offset": 0, "has_more": False})
+        self.refuse("muette", vide, vide)
+        dite_muette = next(iter(admis.MUETTES))
+        self.admet("muette", vide, vide, dite_muette)
+        self.refuse("exception", lu(["a"]), lu(["a"]), dite_muette)
+        self.refuse("valeur", lu(["a"]), vide, dite_muette)
+
+    def test_une_route_qui_n_est_pas_lue_se_voit(self):
+        ((_, classe, raison, _),) = juger({}, {ROUTE: lu(["a"])}, [ROUTE])
+        self.assertEqual((classe, raison), ("manque", None))
+
+    def test_un_ordre_n_est_admis_que_la_ou_rien_ne_range(self):
+        dans_l_ordre, dans_l_autre = lu({"edges": ["a", "b"]}), lu({"edges": ["b", "a"]})
+        self.refuse("ordre", dans_l_ordre, dans_l_autre)
+        self.admet("ordre", dans_l_ordre, dans_l_autre, "/api/projects/{slug}/graph")
+
+    def test_ce_qui_change_d_une_lecture_a_l_autre_se_voit(self):
+        self.admet("identique", lu([{"age_secs": 1, "id": "a"}], variable=["[].age_secs"]), lu([{"age_secs": 9, "id": "a"}]))
+        self.refuse("instable", lu([{"id": "a"}], variable=["[].id"]), lu([{"id": "a"}]))
+        self.refuse("instable", lu(["a"]), lu(["a"], variable=["[] rangé autrement"]))
+
+    def test_la_premiere_reponse_d_une_recherche_est_la_meme(self):
+        source = lu(trouves((0.99, "a"), (0.4, "b"), (0.4, "c")))
+        self.admet("identique", source, lu(trouves((1.0, "a"), (0.5, "b"), (0.3, "c"))), RECHERCHE)
+        self.admet("ordre", source, lu(trouves((1.0, "a"), (0.5, "c"), (0.3, "b"))), RECHERCHE)
+        self.refuse("classement", source, lu(trouves((1.0, "b"), (0.5, "a"), (0.3, "c"))), RECHERCHE)
+        self.refuse("classement", source, lu(trouves((0.5, "a"), (0.5, "b"), (0.3, "c"))), RECHERCHE)
+        self.refuse("classement", source, lu(trouves((0.5, "a"), (0.3, "b"), (0.4, "c"))), RECHERCHE)
+        self.refuse("valeur", source, lu(trouves((1.0, "a"), (0.5, "b"))), RECHERCHE)
+        seule = lu(trouves((1.0, "a")))
+        self.refuse("classement", seule, seule, RECHERCHE)
+
+    def test_la_copie_dit_tout_ce_que_neo4j_a_vu(self):
+        route = "/api/graph/schema"
+        une, deux = {"edge": "CALLS", "from": "Function"}, {"edge": "IMPORTS", "from": "File"}
+        source = lu({"types": ["CALLS"], "edges": [une]}, variable=[".edges", ".edges[].edge"])
+        self.admet("identique", source, lu({"types": ["CALLS"], "edges": [deux, une]}), route)
+        self.refuse("valeur", source, lu({"types": ["CALLS"], "edges": [deux]}), route)
+        self.refuse("valeur", source, lu({"types": ["CALLS"]}), route)
+
+    def test_une_force_qui_s_use_reste_proche(self):
+        route = "/api/code/health"
+        source, copie, loin = (lu({"neural_metrics": {"avg_energy": e}, "files": 3}) for e in (0.741572, 0.741588, 0.742026))
+        self.admet("identique", source, copie, route)
+        self.refuse("valeur", source, loin, route)
+        self.refuse("valeur", source, copie, ROUTE)
+
+    def test_ce_qui_differe_est_montre(self):
+        lue = {"id": 1, "liste": [{"nom": "a", "tags": ["x", "y"]}, {"nom": "b", "tags": []}]}
+        self.assertEqual(list(ecarts(lue, copy.deepcopy(lue))), [])
+        autre = {"id": 1, "liste": [{"nom": "a", "tags": ["y", "x"]}, {"nom": "b", "tags": []}]}
+        self.assertEqual(list(ecarts(lue, autre)), [".liste[].tags : les mêmes éléments, dans un autre ordre"])
+        sans = {"id": 1, "liste": lue["liste"][:1]}
+        self.assertEqual(list(ecarts(lue, sans)), ['.liste : 2 éléments / 1 éléments, dont {"nom": "b", "tags": []} / rien'])
+
+    def test_une_force_est_rapprochee_de_celle_du_meme_lien(self):
+        route, proches = "/api/graph/neighborhood", admis.PROCHES["/api/graph/neighborhood"]
+        source, usee, autre = (
+            {"edges": [{"source": de, "weight": force} for de, force in liens]}
+            for liens in ((("a", 0.7), ("b", 0.8), ("c", 0.9)), (("b", 0.80001), ("c", 0.90001), ("a", 0.70001)), (("b", 0.80001), ("c", 0.90001), ("d", 0.70001)))
+        )
+        self.assertEqual(trie(rapprocher(source, usee, proches)), trie(source))
+        self.refuse("valeur", lu(source), lu(autre), route)
+        dits = list(ecarts(source, rapprocher(source, autre, proches)))
+        self.assertEqual(dits, ['.edges[].source : "a" / "d"', ".edges[].weight : 0.7 / 0.70001"])
+
+    def test_un_texte_qui_enumere_est_lu_ligne_a_ligne(self):
+        route = "/api/plans/{plan_id}/tasks/{task_id}/prompt"
+        source, copie, autre = (lu({"prompt": "\n".join(dites)}) for dites in (["# Code", "a", "b"], ["# Code", "b", "a"], ["# Code", "a", "c"]))
+        self.admet("identique", source, source, route)
+        self.admet("ordre", source, copie, route)
+        self.refuse("valeur", source, autre, route)
+        self.refuse("valeur", source, copie)
+
+    def test_un_champ_tu_est_la_des_deux_cotes(self):
+        route = "/api/skills/{skill_id}/export"
+        source, copie, sans = (lu({"nom": "a", "signature": s}) for s in ({"content_hash": 1}, {"content_hash": 2}, {}))
+        self.admet("identique", source, copie, route)
+        self.refuse("valeur", source, sans, route)
+
+    def test_la_vue_classee_est_comparee_aussi(self):
+        source, copie = (lu(trouves((0.99, "a"), (0.4, "b"))) for _ in range(2))
+        copie["reponse"]["ranked"]["items"][1]["path"] = "c"
+        self.refuse("valeur", source, copie, RECHERCHE)
+
+    def test_chaque_exception_a_sa_raison(self):
+        raisons = [raison for table in (admis.HORS_DONNEES, admis.MUETTES, admis.ORDRES) for raison in table.values()]
+        raisons += [raison for _, raison in admis.NEGATIFS.values()]
+        tables = (admis.CHAMPS, admis.PROCHES, admis.PARTIELLES)
+        raisons += [raison for table in tables for champs in table.values() for raison in champs.values()]
+        self.assertTrue(all(raisons))
+        self.assertFalse(admis.MUETTES.keys() & admis.NEGATIFS.keys() | admis.HORS_DONNEES.keys() & admis.MUETTES.keys())
+
+
+if __name__ == "__main__":
+    unittest.main()
