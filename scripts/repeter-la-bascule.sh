@@ -138,19 +138,22 @@ trap finir EXIT
 trap 'exit 130' INT TERM HUP
 enlever
 MEMOIRE="$(memoire)"
-BASE="$(pris "$VRAI_NEO4J" /data)" DOCUMENTS="$(pris "$VRAI_MEILISEARCH" /meili_data)"
+DONNEES="$(pris "$VRAI_NEO4J" /data)" DOCUMENTS="$(pris "$VRAI_MEILISEARCH" /meili_data)"
 CHEZ_DOCKER="$(docker exec "$VRAI_NEO4J" df -kP /data | libre)"
-[ "$CHEZ_DOCKER" -gt $(((BASE + DOCUMENTS) * 6 / 5)) ] ||
-  refuser "$(en_go $((BASE + DOCUMENTS))) à copier, et Docker n'a plus que $(en_go "$CHEZ_DOCKER")"
+[ "$CHEZ_DOCKER" -gt $(((DONNEES + DOCUMENTS) * 6 / 5)) ] ||
+  refuser "$(en_go $((DONNEES + DOCUMENTS))) à copier, et Docker n'a plus que $(en_go "$CHEZ_DOCKER")"
 mkdir -p "$2"
 DOSSIER="$(cd "$2" && pwd)"
-# Les copies, la base Obrain, et une deuxième pendant le retour.
-IL_FAUT=$((BASE + DOCUMENTS + BASE * 3)) ICI="$(df -kP "$DOSSIER" | libre)"
+# Les copies, puis la base Obrain et une deuxième pendant le retour. Neo4j garde aussi un journal, qu'elles n'ont pas.
+IL_FAUT=$((DONNEES + DOCUMENTS + 3 * $(pris "$VRAI_NEO4J" /data/databases))) ICI="$(df -kP "$DOSSIER" | libre)"
 [ "$ICI" -gt $IL_FAUT ] || refuser "il faut $(en_go $IL_FAUT) de libre là où est $DOSSIER, et il y en a $(en_go "$ICI")"
+# PO raccourcit son journal quand il repart (`scripts/launchd/po-supervise.sh`).
+JOURNAL="${3:+$DOSSIER/jour.log}"
+[ -z "$JOURNAL" ] || cp "$3" "$JOURNAL"
 # Un Mac laissé seul s'endort.
 ! command -v caffeinate > /dev/null || caffeinate -i -w $$ &
 
-dire "Copier les données : $(en_go "$BASE") de Neo4j, $(en_go "$DOCUMENTS") de Meilisearch"
+dire "Copier les données : $(en_go "$DONNEES") de Neo4j, $(en_go "$DOCUMENTS") de Meilisearch"
 # Depuis quand ils sont arrêtés.
 ARRETES=$SECONDS
 docker stop -t 300 "$VRAI_NEO4J" "$VRAI_MEILISEARCH" > /dev/null
@@ -160,21 +163,20 @@ copier "$VRAI_MEILISEARCH" /meili_data "$COPIE_MEILISEARCH"
 demarrer
 
 export NEO4J_URI=bolt://127.0.0.1:27687 MEILISEARCH_URL=http://127.0.0.1:27700
-repeter() { python3 "$RACINE/tests/parite/parite_rest.py" repeter "$1" "$PROGRAMME" "$DOSSIER" ${JOURNAL:+"$JOURNAL"}; }
-PROGRAMME="$1" JOURNAL='' ETAT=0
+PROGRAMME="$1" ETAT=0
+repeter() { python3 "$RACINE/tests/parite/parite_rest.py" repeter "$1" "$PROGRAMME" "$DOSSIER" ${2:+"$2"}; }
 dire "Copier la base dans Obrain, relire, comparer"
 repeter copie
-JOURNAL="${3:-}"
 if [ -n "$JOURNAL" ]; then
   dire "Poser les lectures du journal aux deux bases"
-  repeter lectures || ETAT=1
+  repeter lectures "$JOURNAL" || ETAT=1
 fi
 
 dire "Tout rendre à un Neo4j et à un Meilisearch vides"
 enlever
 demarrer
 [ -z "${AVANT_LE_RETOUR:-}" ] || cypher "$COPIE_NEO4J" < "$AVANT_LE_RETOUR"
-repeter retour || ETAT=1
+repeter retour "$JOURNAL" || ETAT=1
 
 dire "Fini : $DOSSIER/repetition.md. La base Obrain, dans le même dossier, peut être supprimée avec lui"
 exit $ETAT

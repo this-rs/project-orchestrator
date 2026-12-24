@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Un faux `docker` : l'état dans un fichier, et les réponses que le vrai donne au script de répétition."""
+import json, os, signal, subprocess, sys, time
+E = os.environ["FAUX_ETAT"]
+def lire():
+    try: return json.load(open(E))
+    except FileNotFoundError: return {"conteneurs": {}, "volumes": [], "appels": []}
+def garder(e): json.dump(e, open(E, "w"))
+e, a = lire(), sys.argv[1:]; e["appels"].append(a); garder(e); c = e["conteneurs"]
+def fini(texte="", code=0):
+    if texte: print(texte)
+    garder(e); sys.exit(code)
+quoi = a[0]
+if quoi == "info": fini("16777216000" if "MemTotal" in " ".join(a) else "")
+if quoi == "stats": fini("\n".join(f"{n} {v['mem']} / 15.62GiB" for n, v in c.items() if v["tourne"]))
+if quoi == "inspect":
+    f, n = a[2], a[3]
+    if n not in c: print(f"Error: No such object: {n}", file=sys.stderr); fini(code=1)
+    fini({"{{.State.Running}}": "true" if c[n]["tourne"] else "false", "{{.Image}}": "sha256:" + c[n]["image"]}.get(f, "\n".join(c[n]["env"]) + "\n"))
+if quoi == "exec":
+    b = a[1:]; env = {}
+    while b[0].startswith("-"):
+        if b[0] == "-e": env[b[1]] = os.environ[b[1]]; b = b[2:]
+        else: b = b[1:]
+    n, *b = b
+    if not c.get(n, {}).get("tourne"): print("container is not running", file=sys.stderr); fini(code=1)
+    if b[0] == "du": fini(f"{ {'/data': 2000000, '/data/databases': 900000}.get(b[2], 50000)}\t{b[2]}")
+    if b[0] == "df": fini(f"Filesystem     1024-blocks      Used Available Capacity Mounted on\noverlay          61202244  11202244  50000000      19% {b[2]}")
+    if b[0] == "cypher-shell":
+        if "neo4j/" + env["NEO4J_PASSWORD"] != c[n]["compte"]: print("The client is unauthorized due to authentication failure.", file=sys.stderr); fini(code=1)
+        q = sys.stdin.read(); c[n].setdefault("cypher", []).append(q)
+        if "listConnections" in q: fini("qui, count(*)" + ("\n" + os.environ["RELIE"] if os.environ.get("RELIE") else ""))
+        fini("1\n1")
+if quoi in ("stop", "start"):
+    if quoi == "stop": time.sleep(float(os.environ.get("LENT", "0")))
+    for n in a[1:]:
+        if n in c: c[n]["tourne"] = quoi == "start"; print(n)
+    fini()
+if quoi == "volume":
+    if a[1] == "create": e["volumes"].append(a[2]); fini(a[2])
+    absents = [v for v in a[2:] if v not in e["volumes"]]; e["volumes"] = [v for v in e["volumes"] if v not in a[2:]]; fini(code=1 if absents else 0)
+if quoi == "rm":
+    for n in [x for x in a[1:] if not x.startswith("-")]:
+        if n in c:
+            if c[n].get("pid"): os.kill(c[n]["pid"], signal.SIGTERM)
+            del c[n]
+    fini()
+if quoi == "logs": fini("journal")
+if quoi == "run":
+    if "--rm" in a:
+        source = a[a.index("--volumes-from") + 1].split(":")[0]
+        assert not c[source]["tourne"], "copié en marche"
+        fini()
+    n = a[a.index("--name") + 1]; port = [x for x in a if x.startswith("127.0.0.1:")][0].split(":")[1]
+    env = open(a[a.index("--env-file") + 1]).read().split("\n")
+    v = {"tourne": True, "image": a[-1], "env": env, "compte": os.environ.get("NEO4J_AUTH", ""), "mem": "1GiB", "args": a}
+    if port == "27700":
+        v["pid"] = subprocess.Popen(["/usr/bin/python3", "-c", "import http.server as h\nclass S(h.BaseHTTPRequestHandler):\n  def do_GET(s): s.send_response(200); s.end_headers()\n  def log_message(s,*a): pass\nh.HTTPServer(('127.0.0.1',27700),S).serve_forever()"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True).pid
+    c[n] = v; e["volumes"].append(n); fini("0123456789ab")
+print("inconnu :", a, file=sys.stderr); sys.exit(125)

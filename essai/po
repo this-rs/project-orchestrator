@@ -1,0 +1,14 @@
+#!/usr/bin/python3
+"""Un faux PO, sans rien d'autre que ce qu'un Mac a d'origine."""
+import http.server, os, pathlib, sys
+port, e = int(sys.argv[sys.argv.index("--port") + 1]), os.environ
+print({k: e.get(k) for k in ("STORAGE_BACKEND", "STORAGE_MIGRATION_FROM", "NEO4J_URI", "NEO4J_USER", "MEILISEARCH_URL")}, flush=True)
+if e.get("ECHOUE") and e["ECHOUE"] == e.get("STORAGE_MIGRATION_FROM"): print("la copie a échoué", flush=True); sys.exit(1)
+if e["STORAGE_BACKEND"] == "obrain":
+    b = pathlib.Path(e["STORAGE_OBRAIN_PATH"]); b.mkdir(exist_ok=True); (b / "page").write_bytes(b"x" * 1000000)
+    print("storage backend: obrain", flush=True)
+elif e.get("STORAGE_MIGRATION_FROM") == "obrain": print("storage way back: Neo4j holds all", flush=True)
+class S(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers(); self.wfile.write(b'{"items":[{"id":"a","name":"b"}],"total":1}')
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", port), S).serve_forever()
