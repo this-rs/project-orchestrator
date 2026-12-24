@@ -4,6 +4,7 @@ mêmes données, rendent les mêmes réponses.
 
     parite_rest.py peupler  <url> <dépôt> <monde.json> [<suffixe>]
     parite_rest.py attendre <url>
+    parite_rest.py completer <url> <monde.json>
     parite_rest.py relever  <url> <monde.json> <relevé.json>
     parite_rest.py comparer <relevé de la source> <relevé de la copie> [<rapport.md>]
     parite_rest.py formes   <forme de la source> <forme de la base rendue>
@@ -18,6 +19,8 @@ donné, ce qui l'entoure, et des conversations avec le modèle de `modele_d_essa
 est refusée. Il parle au nom d'un compte que la configuration du serveur doit connaître (`serveur_po.py`).
 
 `attendre` rend la main quand l'analyse du code de chaque projet a suivi sa dernière synchronisation.
+
+`completer` remet au monde ce que l'entretien d'un démarrage a pu en défaire.
 
 `relever` lit toutes les routes GET de `docs/parity/inventory.tsv`, avec leurs paramètres (`lectures.py`).
 
@@ -49,7 +52,7 @@ import sys
 
 from formes import formes, schema
 from lectures import relever
-from monde import attendre, peupler
+from monde import attendre, completer, peupler
 from oracle import comparer
 from rejouer import rejouer
 from repetition import repeter
@@ -57,6 +60,7 @@ from repetition import repeter
 COMMANDES = {
     "peupler": (peupler, 3, 4),
     "attendre": (attendre, 1, 1),
+    "completer": (completer, 2, 2),
     "relever": (relever, 3, 3),
     "comparer": (comparer, 2, 3),
     "formes": (formes, 2, 2),

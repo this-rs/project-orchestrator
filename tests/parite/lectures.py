@@ -7,7 +7,7 @@ import urllib.parse
 from collections import Counter
 from pathlib import Path
 
-from monde import DANS_LE_CODE, DANS_LES_CONVERSATIONS, DANS_LES_DECISIONS, DANS_LES_NOTES, JOUR
+from monde import DANS_LE_CODE, DANS_LES_CONVERSATIONS, DANS_LES_DECISIONS, DANS_LES_NOTES, JOUR, avec_ses_notes
 from serveur_po import demander
 from vecteurs_d_essai import CHIFFRE, chiffrer
 
@@ -171,20 +171,6 @@ def variables(a, b, ou=""):
             return {f"{ou}[] rangé autrement"}
         return {v for x, y in zip(a, b) for v in variables(x, y, f"{ou}[]")}
     return {ou}
-
-
-def avec_ses_notes(url, ids):
-    """L'entretien fond parfois le skill du monde dans un autre, qui prend ses notes, ou le vide : on lit alors celui qui a la
-    note du monde, et à défaut le premier qui tient quelque chose."""
-    def membres(skill):
-        dits = demander("GET", f"{url}/api/skills/{skill}/members")[1]
-        return {membre["id"] for genre in ("notes", "decisions") for membre in dits.get(genre, [])}
-
-    if ids["proche"] not in membres(ids["skill"]):
-        skills = demander("GET", f"{url}/api/skills?project_id={ids['projet']}&limit=100")[1].get("items", [])
-        tenus = {skill["id"]: membres(skill["id"]) for skill in skills}
-        choix = [skill for skill, tient in tenus.items() if ids["proche"] in tient] + [skill for skill, tient in tenus.items() if tient]
-        ids["skill"] = (choix or [ids["skill"]])[0]
 
 
 def relever(url, monde, sortie):

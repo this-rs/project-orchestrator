@@ -83,6 +83,7 @@ if [ "${3:-}" = retour ]; then
   arreter "$PORT_COPIE"
   # Un démarrage de plus : ce qu'il range ou recalcule est fait avant que tout revienne, et non deux fois après.
   lancer "$PORT_COPIE" avant-rangee STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant-rangee "$URL_COPIE"
+  banc completer "$URL_COPIE" "$DOSSIER/monde-bis.json"
   arreter "$PORT_COPIE"
   cp -r "$DOSSIER/base" "$DOSSIER/temoin"
   lancer "$PORT" rendue STORAGE_BACKEND=default STORAGE_OBRAIN_PATH="$DOSSIER/base" STORAGE_MIGRATION_FROM=obrain
@@ -108,6 +109,7 @@ banc peupler "$URL" "$RACINE" "$DOSSIER/monde.json"
 arreter "$PORT"
 # Un démarrage de plus, pour que la copie parte d'une base rangée comme la source le sera.
 lancer "$PORT" source-rangee; calme source-rangee "$URL"
+banc completer "$URL" "$DOSSIER/monde.json"
 arreter "$PORT"
 # Son journal garde les lectures, que `repeter` pose de nouveau.
 lancer "$PORT_COPIE" copie STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base" STORAGE_MIGRATION_FROM=default \
