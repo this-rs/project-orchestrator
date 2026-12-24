@@ -1,10 +1,11 @@
-# neo4rs 0.8.0 — local copy, negative one-byte integers read with their sign
+# neo4rs 0.8.0 — local copy: negative one-byte integers read with their sign, and no answer given to another query
 
-This directory is **the crates.io crate `neo4rs 0.8.0` plus one upstream commit,
-[`15ddd40f` "Fix tiny int handling" (neo4j-labs/neo4rs#252)][fix], applied
-verbatim** (and one lint attribute, see "What changed"). It is wired in by the `[patch.crates-io]` block at the bottom of the
-root `Cargo.toml`. It exists for one reason, and it should disappear as soon as
-that reason is gone.
+This directory is **the crates.io crate `neo4rs 0.8.0` plus two corrections**:
+the upstream commit [`15ddd40f` "Fix tiny int handling" (neo4j-labs/neo4rs#252)][fix],
+applied verbatim, and a connection that a dropped query left behind is not
+reused (and one lint attribute, see "What changed"). It is wired in by the
+`[patch.crates-io]` block at the bottom of the root `Cargo.toml`. It should
+disappear as soon as a release carries both.
 
 ## Why
 
@@ -47,6 +48,30 @@ a value merely read and written back earns no marker, and the repair touches onl
 `None`, `PortableState` does not carry the field, no API body deserialises a
 `ProtocolState`); the day one does, it is already covered.
 
+## A dropped query answered the next one
+
+A future is dropped when a browser cuts its request (the server drops the
+handler), when a timeout expires, when a task is aborted. The pool then took back
+the connection, with the answer of the query still on its way. Before the next
+use it sent `RESET` and read ONE message as the answer to it: the first of those
+that were owed to the dropped query. Every later answer on that connection was
+read one query too late:
+
+- the next read found **no row**, for a node that is there: a 404, a count of 0, a
+  "does not exist yet, so create it";
+- the next write was told as **done** when the server refused it at the end, as a
+  constraint does;
+- a query dropped in the middle of an answer left half a message, and the next one
+  **waited for ever**.
+
+Seen on 2026-12-24 in `Parité REST`: a conversation that had just answered was
+"not found" at its second message. Now a connection counts the requests whose
+answer was not read to its end, and the pool does not take it back while there is
+one: it opens another. Upstream corrected the same on its main branch, by reading
+these answers before the `RESET` (`ConnectionManager::recycle`).
+
+## No release to move to
+
 There is no upstream release to move to without changing the backend:
 
 | neo4rs | carries #252 | note |
@@ -74,15 +99,17 @@ diff -ru /tmp/neo4rs-0.8.0/src vendor/neo4rs/src
 diff -ru /tmp/neo4rs-0.8.0/include vendor/neo4rs/include
 ```
 
-Expected output — the three files of the upstream commit, one local line, and
-nothing in `include/`:
+Expected output — the three files of the upstream commit, two of ours, one local
+line, and nothing in `include/`:
 
 1. `src/types/integer.rs`: `marker as i64` → `(marker as i8) as i64` (the fix),
    and three assertions added to the crate's `should_deserialize_integer`
    (`0x00` → 0, `0xF0` → -16, `0x7F` → 127).
 2. `src/messages/pull.rs` and `src/messages/discard.rs`: the crate's tests
    expected `255` for `n` and `qid`; they now expect `-1`.
-3. `src/lib.rs`, local and not upstream: `#![allow(warnings, clippy::all)]` at
+3. `src/connection.rs` and `src/pool.rs`: the count of the answers that are owed
+   (`Connection::unanswered`), and `recycle` that refuses the connection.
+4. `src/lib.rs`, local and not upstream: `#![allow(warnings, clippy::all)]` at
    the top. Cargo builds a registry crate with `--cap-lints allow` and a path
    crate without it, so the 16 warnings of 0.8.0 on today's toolchain
    (deprecated chrono calls, dead code) would otherwise appear in every build
@@ -116,10 +143,14 @@ driver tests fail (the integers -16..=-1 come back 240..=255, a state without
 timeout is read `Some(255)`); against this copy they pass. It runs in the
 `integration-tests` and `coverage` jobs of the CI.
 
+`cargo test --test neo4j_dropped_query` needs no Neo4j: a server of its own answers
+late, on purpose. Against the published 0.8.0 its two tests fail. It runs in the
+`unit-tests` job.
+
 ## How to remove it
 
 When the backend moves to a published `neo4rs` that contains #252 (0.9.0-rc.7
-or later, in practice the 0.9.0 release):
+or later, in practice the 0.9.0 release) and passes `tests/neo4j_dropped_query.rs`:
 
 1. delete `vendor/neo4rs/`,
 2. delete the `[patch.crates-io]` block and the `"vendor/neo4rs"` entry of
@@ -127,7 +158,8 @@ or later, in practice the 0.9.0 release):
 3. drop the `COPY vendor ./vendor/` line of the `Dockerfile` and restore the
    first line of `.cargo/config.toml`,
 4. bump `neo4rs` (the API changes are the real work of that step),
-5. keep `tests/neo4j_integer_fidelity.rs`: it is what says whether the next
-   driver reads integers correctly.
+5. keep `tests/neo4j_integer_fidelity.rs` and `tests/neo4j_dropped_query.rs`: they
+   say whether the next driver reads integers correctly, and gives each query its
+   own answer.
 
 [fix]: https://github.com/neo4j-labs/neo4rs/commit/15ddd40f0203963791295e5a0d893e56b4610708

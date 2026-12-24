@@ -38,8 +38,9 @@ toml = "1.1"
 # Neo4j
 # neo4rs comes from a local copy: see the [patch.crates-io] block at the bottom
 # of this file and vendor/neo4rs/PATCH.md. The published 0.8.0 reads the
-# one-byte negative integers (-16..=-1) as 240..=255, and the only releases
-# that fix it are 0.9 release candidates with a different API.
+# one-byte negative integers (-16..=-1) as 240..=255 and gives the answer of a
+# dropped query to the next one; the only releases that fix the first are 0.9
+# release candidates with a different API.
 neo4rs = "0.8"
 
 # Logging
