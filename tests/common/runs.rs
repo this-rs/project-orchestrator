@@ -1,10 +1,11 @@
-//! What was run, on any backend: the runs of a plan, and the protocols with their runs.
+//! What was run, on any backend: the runs of a plan, and the protocols with their runs. And what a project
+//! plans, as its graph shows it.
 //!
 //! A store shared by several tests holds the runs of the others: a list of all of them is read for those
 //! of the check.
 
 use chrono::{DateTime, TimeZone, Utc};
-use project_orchestrator::neo4j::models::{ProjectNode, WorkspaceNode};
+use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
 use project_orchestrator::protocol::{
     Protocol, ProtocolRun, ProtocolState, ProtocolTransition, RunStatus, RuntimeState,
@@ -335,4 +336,119 @@ pub async fn check_when_a_project_was_maintained(store: &dyn GraphStore) {
     assert!(last().await.unwrap() > begun);
     let deleted = store.delete_project(project.id, &project.name);
     deleted.await.unwrap();
+}
+
+/// What a project plans, as its graph shows it: each thing with what it is, linked to what it is part of.
+/// And what its plans are bound to.
+pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
+    let [project, other] = [a_project(store, None).await, a_project(store, None).await];
+    let plan = |project: Uuid, title: &str, priority| PlanNode {
+        title: title.to_string(),
+        priority,
+        ..super::analysis::a_plan(project)
+    };
+    let first = plan(project.id, &"é".repeat(90), 9);
+    let second = plan(project.id, "second", 1);
+    let theirs = plan(other.id, "theirs", 5);
+    for plan in [&second, &first, &theirs] {
+        store.create_plan(plan).await.unwrap();
+    }
+    let [before, after, elsewhere] = ["before", "after", "elsewhere"].map(|title| {
+        let mut task = TaskNode::new("what to do".to_string());
+        task.title = Some(title.to_string());
+        task
+    });
+    let after = TaskNode {
+        priority: Some(3),
+        status: TaskStatus::InProgress,
+        ..after
+    };
+    let step = StepNode {
+        id: Uuid::new_v4(),
+        order: 2,
+        description: "a step".to_string(),
+        status: StepStatus::Pending,
+        verification: None,
+        created_at: at(0),
+        updated_at: None,
+        completed_at: None,
+        execution_context: None,
+        persona: None,
+    };
+    for (plan, task) in [(&first, &before), (&first, &after), (&theirs, &elsewhere)] {
+        store.create_task(plan.id, task).await.unwrap();
+    }
+    store.create_step(before.id, &step).await.unwrap();
+    store
+        .add_task_dependency(after.id, before.id)
+        .await
+        .unwrap();
+    let constraint = |description: &str| ConstraintNode {
+        id: Uuid::new_v4(),
+        constraint_type: ConstraintType::Security,
+        description: description.to_string(),
+        enforced_by: Some("ci".to_string()),
+    };
+    let mut bound = [
+        (constraint("a"), first.id),
+        (constraint("b"), first.id),
+        (constraint("c"), second.id),
+    ];
+    bound.sort_by_key(|(c, _)| c.id.to_string());
+    for (constraint, plan) in &bound {
+        store.create_constraint(*plan, constraint).await.unwrap();
+    }
+    let of_theirs = constraint("theirs");
+    let created = store.create_constraint(theirs.id, &of_theirs);
+    created.await.unwrap();
+
+    let (nodes, edges) = store.get_pm_graph_data(project.id, 100).await.unwrap();
+    let told = |id: Uuid, kind, label: &str, status, priority: Option<i32>, order: Option<u32>| {
+        let attributes = json!({"status": status, "priority": priority, "order": order,
+                                "target_date": null, "version": null});
+        json!({"id": id, "node_type": kind, "label": label, "attributes": attributes})
+    };
+    let short = format!("{}…", "é".repeat(79));
+    let mut wanted = vec![
+        told(first.id, "plan", &short, "InProgress", Some(9), None),
+        told(second.id, "plan", "second", "InProgress", Some(1), None),
+        told(before.id, "task", "before", "Pending", Some(0), None),
+        told(after.id, "task", "after", "InProgress", Some(3), None),
+        told(step.id, "step", "a step", "Pending", None, Some(2)),
+    ];
+    let mut read: Vec<_> = nodes.iter().map(json_of).collect();
+    assert_eq!(read[..2], wanted[..2], "the plans, the most pressing first");
+    for told in [&mut read, &mut wanted] {
+        told.sort_by_key(|n| n["id"].to_string());
+    }
+    assert_eq!(read, wanted);
+    let mut links: Vec<_> = edges
+        .iter()
+        .map(|e| (&*e.rel_type, e.source.clone(), e.target.clone()))
+        .collect();
+    links.sort();
+    let link = |kind, from: Uuid, to: Uuid| (kind, from.to_string(), to.to_string());
+    let mut wanted = vec![
+        link("DEPENDS_ON", after.id, before.id),
+        link("HAS_STEP", before.id, step.id),
+        link("HAS_TASK", first.id, before.id),
+        link("HAS_TASK", first.id, after.id),
+    ];
+    wanted.sort();
+    assert_eq!(links, wanted);
+    let (none, links) = store.get_pm_graph_data(Uuid::new_v4(), 100).await.unwrap();
+    assert!(none.is_empty() && links.is_empty());
+
+    let told = store.get_project_constraints(project.id).await.unwrap();
+    assert_eq!(json_of(&told), json_of(&bound));
+    let none = store.get_project_constraints(Uuid::new_v4()).await.unwrap();
+    assert!(none.is_empty());
+
+    for plan in [first.id, second.id, theirs.id] {
+        store.delete_plan(plan).await.unwrap();
+    }
+    for project in [&project, &other] {
+        let deleted = store.delete_project(project.id, &project.name);
+        deleted.await.unwrap();
+    }
 }

@@ -278,17 +278,14 @@ fn plan_du_noeud(db: &ObrainDB, plans: &plan::IndexPlans, noeud: NodeId) -> Opti
 }
 
 impl IndexContraintes {
-    /// The constraints held by a plan (`CONSTRAINED_BY`), in `id` order. For the graph read of
-    /// `agent.rs`.
-    pub(super) fn du_plan(&self, plan: Uuid) -> Vec<ConstraintNode> {
-        let mut v: Vec<ConstraintNode> = self
-            .par_id
-            .values()
-            .filter(|e| e.plan == Some(plan))
-            .map(|e| e.contrainte.clone())
-            .collect();
-        v.sort_by_key(|c| c.id);
-        v
+    /// The constraints of these plans (`CONSTRAINED_BY`), each with its plan.
+    pub(super) fn des_plans<'a>(
+        &'a self,
+        plans: &'a BTreeSet<Uuid>,
+    ) -> impl Iterator<Item = (&'a ConstraintNode, Uuid)> + 'a {
+        let avec_plan = |e: &'a EntreeContrainte| Some((&e.contrainte, e.plan?));
+        let toutes = self.par_id.values().filter_map(avec_plan);
+        toutes.filter(|(_, plan)| plans.contains(plan))
     }
 
     pub(super) fn noeud_de(&self, id: Uuid) -> Option<NodeId> {

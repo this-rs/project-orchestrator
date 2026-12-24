@@ -13247,6 +13247,7 @@ macro_rules! run_checks {
                 check_the_runs_of_every_protocol,
                 check_the_states_made_for_a_run,
                 check_when_a_project_was_maintained,
+                check_what_a_project_plans,
             ]
         );
     };
