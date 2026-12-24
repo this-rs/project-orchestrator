@@ -109,6 +109,9 @@ pub async fn check_a_skill_is_kept_as_written(store: &dyn GraphStore) {
     }
     let nobody = a_skill(Some(mine), "nobody", 0.0, SkillStatus::Active);
     assert!(store.update_skill(&nobody).await.is_err());
+    let nowhere = a_skill(Some(Uuid::new_v4()), "nowhere", 0.0, SkillStatus::Active);
+    assert!(store.create_skill(&nowhere).await.is_err());
+    assert!(store.get_skill(nowhere.id).await.unwrap().is_none());
 
     // Used, it says when and how many times.
     let begun = Utc::now() - Duration::minutes(1);

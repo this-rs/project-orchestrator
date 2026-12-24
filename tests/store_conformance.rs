@@ -5720,7 +5720,7 @@ pub mod conformance {
                 Some(NoteImportance::Critical),
                 Some(NoteStatus::NeedsReview),
                 Some(vec!["t".into()]),
-                Some(0.75),
+                Some(1.0),
             )
             .await
             .unwrap()
@@ -5729,7 +5729,7 @@ pub mod conformance {
         assert_eq!(u.importance, NoteImportance::Critical);
         assert_eq!(u.status, NoteStatus::NeedsReview);
         assert_eq!(u.tags, vec!["t".to_string()]);
-        assert!((u.staleness_score - 0.75).abs() < 1e-12);
+        assert_eq!(u.staleness_score, 1.0, "a whole number is still a score");
         assert!(store
             .update_note(Uuid::new_v4(), Some("x".into()), None, None, None, None)
             .await
