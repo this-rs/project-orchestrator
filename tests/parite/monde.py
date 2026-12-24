@@ -278,6 +278,9 @@ def les_notes(m):
     for n in range(6):
         corps = {"project_id": m.projet, "note_type": "pattern", "content": m.dit("Porter :", dire(500), str(n)), "importance": "high"}
         m.proches.append(m.creer("proche", "/api/notes", corps))
+    # Un skill dit à quel code tiennent ses notes, et se réveille sur ces fichiers.
+    for note in m.proches[:2]:
+        m.ecrire("POST", f"/api/notes/{note}/links", {"entity_type": "file", "entity_id": m.fichier})
     # Des notes de personne : elles valent pour tous les projets.
     communes = []
     for n in range(4):
