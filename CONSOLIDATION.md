@@ -122,7 +122,13 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 5. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).
 6. **O-SOAK → O-FLIP** : servir sur Obrain une fois la répétition verte ; aucune bascule avant que G4 et G6 à G11 le soient (`docs/migration/GATES.md`, fin).
 
-Hors chemin critique : **O-THISRS-1** (socle this-rs monté sous `/_this` à côté d'axum ; plan écrit, aucun conflit de version d'axum/tower/tokio ; la dépendance par chemin de this-rs vers obrain et vite-rs est le vrai risque en CI), O-THISRS-2/3, O-NATS-OUT, O-COG, O-REACTIVE.
+**this-rs, un domaine à la fois (O-THISRS-2)** : un domaine quitte `src/api/` pour `src/modules/`, où il est un module this-rs. Son API ne change pas : ses tests passent tels quels, et l'inventaire (`docs/parity/inventory.tsv`) garde ses chemins. La ligne `# counts` de l'inventaire dit combien de routes y sont (`module_routes`), et combien il y en a en tout.
+
+| Domaine | Routes | Depuis |
+|---|---|---|
+| environnements et déploiements | 5 sur 499 | 24/12 |
+
+Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
 ## Ce dont PO dépend dans obrain (dépôt `obrain-db/obrain`)
 
