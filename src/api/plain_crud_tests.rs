@@ -1,5 +1,6 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
-//! milestones, the workspaces with their resources and their components, and the commits: statuses, bodies, events.
+//! milestones, the workspaces with their resources and their components, the commits, and the triggers on an event:
+//! statuses, bodies, events.
 //! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
@@ -940,4 +941,103 @@ async fn the_commits() {
         let said = api.get(&format!("/api/files/{of}")).await;
         assert_eq!(said, (400, json!(why)), "{of}");
     }
+}
+
+#[tokio::test]
+async fn the_event_triggers() {
+    let mut api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let all = "/api/event-triggers";
+    let nothing = json!({"total": 0, "enabled": 0, "disabled": 0, "by_entity_type": []});
+    assert_eq!(api.get(all).await, (200, json!([])));
+    assert_eq!(api.get(&format!("{all}/stats")).await, (200, nothing));
+
+    // The least that makes one: it is on, and waits for nothing.
+    let [protocol, mine, theirs] = [(); 3].map(|_| Uuid::new_v4());
+    let asked = json!({"name": "all of it", "protocol_id": protocol});
+    let (status, whole) = api.ask("POST", all, Some(asked)).await;
+    let id = whole["id"].clone();
+    let one = format!("{all}/{}", id.as_str().unwrap());
+    let made = json!({
+        "id": id, "name": "all of it", "protocol_id": protocol, "entity_type_pattern": null,
+        "action_pattern": null, "payload_conditions": null, "cooldown_secs": 0, "enabled": true,
+        "project_scope": null, "created_at": whole["created_at"], "updated_at": whole["created_at"],
+    });
+    assert_eq!((status, &whole), (200, &made));
+    let payload = json!({"name": "all of it", "protocol_id": protocol});
+    api.told("trigger", "created", &id, payload, None);
+    assert_eq!(api.get(&one).await, (200, whole.clone()));
+
+    let asked = json!({
+        "name": "done", "protocol_id": protocol, "entity_type_pattern": "task", "action_pattern": "updated",
+        "payload_conditions": {"status": ["completed"]}, "cooldown_secs": 60, "enabled": false, "project_scope": mine,
+    });
+    let (_, scoped) = api.ask("POST", all, Some(asked.clone())).await;
+    for (field, value) in asked.as_object().unwrap() {
+        assert_eq!(&scoped[field], value, "{field}");
+    }
+    // The last written first, and those of every project with those of one.
+    assert_eq!(api.get(all).await, (200, json!([scoped, whole])));
+    let of = |project: Uuid| format!("{all}?project_id={project}");
+    assert_eq!(api.get(&of(mine)).await, (200, json!([scoped, whole])));
+    assert_eq!(api.get(&of(theirs)).await, (200, json!([whole])));
+    let (_, mut stats) = api.get(&format!("{all}/stats")).await;
+    let kinds = stats["by_entity_type"].as_array_mut().unwrap();
+    kinds.sort_by_key(|kind| kind["entity_type"].to_string());
+    let kinds = json!([{"entity_type": "*", "count": 1}, {"entity_type": "task", "count": 1}]);
+    let two = json!({"total": 2, "enabled": 1, "disabled": 1, "by_entity_type": kinds});
+    assert_eq!(stats, two);
+
+    // What is told changes, the rest stays.
+    let change = json!({"name": "renamed", "entity_type_pattern": "plan", "cooldown_secs": 5, "project_scope": theirs});
+    let done = (200, json!({"ok": true}));
+    assert_eq!(api.ask("PUT", &one, Some(change.clone())).await, done);
+    api.told("trigger", "updated", &id, Value::Null, None);
+    let (_, now) = api.get(&one).await;
+    for (field, value) in change.as_object().unwrap() {
+        assert_eq!(&now[field], value, "{field}");
+    }
+    assert_eq!(now["protocol_id"], json!(protocol));
+    assert_eq!(now["enabled"], true);
+    // And `null` takes away: a pattern, the conditions, the project.
+    let whichever = format!("{all}/{}", scoped["id"].as_str().unwrap());
+    let wider = json!({"entity_type_pattern": null, "action_pattern": null, "payload_conditions": null, "project_scope": null});
+    assert_eq!(api.ask("PUT", &whichever, Some(wider)).await, done);
+    let (_, now) = api.get(&whichever).await;
+    for field in [
+        "entity_type_pattern",
+        "action_pattern",
+        "payload_conditions",
+        "project_scope",
+    ] {
+        assert_eq!(now[field], Value::Null, "{field}");
+    }
+    assert_eq!(now["cooldown_secs"], 60);
+
+    for (switch, on) in [("disable", false), ("enable", true)] {
+        let said = api.ask("POST", &format!("{one}/{switch}"), None).await;
+        assert_eq!(said, (200, json!({"ok": true, "enabled": on})));
+        api.told("trigger", "updated", &id, json!({"enabled": on}), None);
+        assert_eq!(api.get(&one).await.1["enabled"], on);
+    }
+
+    assert_eq!(api.ask("DELETE", &one, None).await, done);
+    api.told("trigger", "deleted", &id, Value::Null, None);
+    let none = |id: &str| error(StatusCode::NOT_FOUND, &format!("Trigger {id} not found"));
+    let gone = none(id.as_str().unwrap());
+    assert_eq!(api.get(&one).await, gone);
+    assert_eq!(api.ask("PUT", &one, Some(json!({}))).await, gone);
+    assert_eq!(api.ask("DELETE", &one, None).await, gone);
+    for switch in ["enable", "disable"] {
+        assert_eq!(
+            api.ask("POST", &format!("{one}/{switch}"), None).await,
+            gone
+        );
+    }
+
+    let nameless = json!({ "protocol_id": protocol });
+    assert_eq!(api.ask("POST", all, Some(nameless)).await.0, 422);
+    let aimless = json!({"name": "x"});
+    assert_eq!(api.ask("POST", all, Some(aimless)).await.0, 422);
+    assert_eq!(api.get(&format!("{all}/none")).await.0, 400);
+    assert_eq!(api.get(&format!("{all}?project_id=none")).await.0, 400);
 }
