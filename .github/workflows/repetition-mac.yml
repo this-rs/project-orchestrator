@@ -45,7 +45,9 @@ jobs:
           chmod +x meilisearch && ./meilisearch --version
           mv "neo4j-community-$NEO4J_VERSION" neo4j
           cp neo4j/labs/apoc-*-core.jar neo4j/plugins/
+          # Ce que l'image Docker règle d'elle-même quand on lui demande APOC.
           cat >> neo4j/conf/neo4j.conf <<'CONF'
+          dbms.security.procedures.unrestricted=apoc.*
           dbms.security.auth_enabled=false
           server.bolt.listen_address=127.0.0.1:17687
           server.http.listen_address=127.0.0.1:17474
@@ -110,6 +112,12 @@ jobs:
           done
           repeter retour "$RUNNER_TEMP/parite/copie.log" || etat=1
           exit $etat
+
+      - name: Ce que les serveurs disent de leurs erreurs
+        if: failure()
+        run: |
+          grep -hE "ERROR|panicked" "$RUNNER_TEMP"/parite/*.log "$RUNNER_TEMP"/repetition/*.log |
+            sed $'s/\x1b\\[[0-9;]*m//g' | cut -c1-600 | sort -u | head -40 || true
 
       - name: Publier les mesures
         if: always()
