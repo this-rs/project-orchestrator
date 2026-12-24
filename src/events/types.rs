@@ -30,7 +30,7 @@ pub enum EntityType {
     Step,
     /// Architectural decision record — emitters: handlers.rs (Created, Linked via AFFECTS)
     Decision,
-    /// Plan constraint (performance, security, etc.) — emitters: handlers.rs
+    /// Plan constraint (performance, security, etc.) — emitters: modules/constraints.rs
     Constraint,
     /// Git commit record — emitters: handlers.rs (Created, Linked to Task/Plan)
     Commit,
@@ -70,13 +70,13 @@ pub enum EntityType {
     FeatureGraph,
     /// Cognitive snapshot from protocol run — emitters: episode_handlers.rs (Created)
     Episode,
-    /// Edge/fusion weight preset — emitters: profile_handlers.rs (Created, Deleted)
+    /// Edge/fusion weight preset — emitters: modules/analysis_profiles.rs (Created, Deleted)
     AnalysisProfile,
     /// Automated plan trigger (schedule/webhook/event) — emitters: handlers.rs (Created, Updated, Deleted)
     Trigger,
     /// Graph topology constraint rule — emitters: code_handlers.rs (Created, Deleted)
     TopologyRule,
-    /// Lifecycle hook (automatic action on status change) — emitters: handlers.rs (Created, Updated, Deleted)
+    /// Lifecycle hook (automatic action on status change) — emitters: modules/lifecycle_hooks.rs (Created, Updated, Deleted)
     LifecycleHook,
     /// Learning system — emitters: reactions.rs (PatternsDetected after episode analysis)
     Learning,

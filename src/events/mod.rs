@@ -29,7 +29,7 @@
 //! | Task              | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | handlers.rs                   |
 //! | Step              | —       | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
 //! | Decision          | ✅      | —       | —       | ✅     | ✅       | —      | —             | handlers.rs (AFFECTS)         |
-//! | Constraint        | ✅      | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
+//! | Constraint        | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/constraints.rs        |
 //! | Commit            | ✅      | —       | —       | ✅     | —        | —      | —             | handlers.rs                   |
 //! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
 //! | Milestone         | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
@@ -49,7 +49,7 @@
 //! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | protocol_handlers.rs          |
 //! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
-//! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | profile_handlers.rs           |
+//! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
 //! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
 //! | TopologyRule      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //!

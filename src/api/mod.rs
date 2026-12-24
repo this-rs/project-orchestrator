@@ -42,7 +42,6 @@ mod permission_ws_tests;
 pub mod persona_handlers;
 #[cfg(test)]
 mod plain_crud_tests;
-pub mod profile_handlers;
 pub mod project_handlers;
 pub mod protocol_handlers;
 #[cfg(test)]

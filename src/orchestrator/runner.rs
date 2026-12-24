@@ -4887,36 +4887,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         Ok(())
     }
 
-    /// Update a constraint and emit event
-    pub async fn update_constraint(
-        &self,
-        constraint_id: Uuid,
-        description: Option<String>,
-        constraint_type: Option<ConstraintType>,
-        enforced_by: Option<String>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_constraint(constraint_id, description, constraint_type, enforced_by)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Constraint,
-            CrudAction::Updated,
-            constraint_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a constraint and emit event
-    pub async fn delete_constraint(&self, constraint_id: Uuid) -> Result<()> {
-        self.neo4j().delete_constraint(constraint_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Constraint,
-            CrudAction::Deleted,
-            constraint_id.to_string(),
-        ));
-        Ok(())
-    }
-
     // --- Commits ---
 
     /// Create a commit and emit event
@@ -6361,25 +6331,6 @@ mod tests {
     async fn test_delete_decision_emits_event() {
         let (orch, mut rx) = orch_with_bus().await;
         orch.delete_decision(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_update_constraint_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.update_constraint(Uuid::new_v4(), Some("desc".into()), None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Constraint);
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_constraint_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_constraint(Uuid::new_v4()).await.unwrap();
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.action, CrudAction::Deleted);
     }

@@ -22,7 +22,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{create, delete, list, read, serve, update};
-use super::{Create, Delete, Domain, Entity, List, NoFilter, Read, Result, Update, Written};
+use super::{
+    Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
+};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams};
 use crate::events::{CrudAction, CrudEvent, EntityType};
@@ -168,6 +170,12 @@ impl Environments {
     }
 }
 
+impl Resource for Environments {
+    /// A project.
+    type Parent = Uuid;
+    type Id = Uuid;
+}
+
 impl List for Environments {
     type Filter = NoFilter;
     type Answer = Vec<EnvironmentNode>;
@@ -295,6 +303,12 @@ impl Delete for Environments {
 /// deployment, in one aggregate query.
 struct Matrix(Arc<dyn GraphStore>);
 
+impl Resource for Matrix {
+    /// A project.
+    type Parent = Uuid;
+    type Id = Uuid;
+}
+
 impl List for Matrix {
     type Filter = NoFilter;
     type Answer = Vec<DeploymentMatrixEntry>;
@@ -310,6 +324,12 @@ impl List for Matrix {
 // ============================================================================
 
 struct Deployments(Arc<dyn GraphStore>);
+
+impl Resource for Deployments {
+    /// An environment.
+    type Parent = Uuid;
+    type Id = Uuid;
+}
 
 impl List for Deployments {
     type Filter = PaginationParams;

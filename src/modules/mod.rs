@@ -1,9 +1,9 @@
 //! The domains of PO that this-rs serves.
 //!
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
-//! of the framework puts them together ([`routes`]). It knows nothing of HTTP: it implements the
-//! operations that it has ([`List`], [`Read`], [`Create`], [`Update`], [`Delete`]), and the handlers
-//! below, the same for every domain, turn them into the API of PO.
+//! of the framework puts them together ([`routes`]). It implements the operations that it has
+//! ([`List`], [`Read`], [`Create`], [`Update`], [`Change`], [`Delete`]), and the handlers below, the
+//! same for every domain, turn them into the API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -16,7 +16,10 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+mod analysis_profiles;
+mod constraints;
 mod environments;
+mod lifecycle_hooks;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -29,7 +32,6 @@ use serde::{Deserialize, Serialize};
 use this::prelude::{
     EntityDescriptor, EntityRegistry, InMemoryLinkService, LinksConfig, Module, ServerBuilder,
 };
-use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudEvent, EventEmitter, HybridEmitter};
@@ -43,7 +45,13 @@ use crate::events::{CrudEvent, EventEmitter, HybridEmitter};
 /// the first would be gone without a word. Nothing here depends on the configuration: a test is enough
 /// to know that the server starts.
 pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
-    build(vec![environments::domain(state)])
+    let domains = vec![
+        environments::domain(state),
+        constraints::domain(state),
+        lifecycle_hooks::domain(state),
+        analysis_profiles::domain(state),
+    ];
+    build(domains)
         .expect("the domains of PO register with this-rs")
         .with_state(())
 }
@@ -148,53 +156,74 @@ struct Written<T> {
     event: CrudEvent,
 }
 
+/// How a resource is named in the path of its routes.
+trait Resource: Send + Sync + 'static {
+    /// What its list is of, and what a new one goes under: `()` when that is nothing.
+    type Parent: DeserializeOwned + Send;
+    type Id: DeserializeOwned + Send;
+}
+
 /// `GET` of what a parent has.
-trait List: Send + Sync + 'static {
+trait List: Resource {
     /// The query string.
     type Filter: DeserializeOwned + Send;
     type Answer: Serialize;
 
     fn list(
         &self,
-        parent: Uuid,
+        parent: Self::Parent,
         filter: Self::Filter,
     ) -> impl Future<Output = Result<Self::Answer>> + Send;
 }
 
 /// `GET` of one.
-trait Read: Send + Sync + 'static {
+trait Read: Resource {
     type Answer: Serialize;
 
-    fn read(&self, id: Uuid) -> impl Future<Output = Result<Self::Answer>> + Send;
+    fn read(&self, id: Self::Id) -> impl Future<Output = Result<Self::Answer>> + Send;
 }
 
 /// `POST` under a parent.
-trait Create: Send + Sync + 'static {
+trait Create: Resource {
     type Request: DeserializeOwned + Send;
     type Answer: Serialize;
+    /// The status of a creation: most of the API of PO says 200.
+    const CREATED: StatusCode = StatusCode::OK;
 
     fn create(
         &self,
-        parent: Uuid,
+        parent: Self::Parent,
         request: Self::Request,
     ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
 }
 
 /// `PATCH` of one, which answers it as it is now.
-trait Update: Send + Sync + 'static {
+trait Update: Resource {
     type Request: DeserializeOwned + Send;
     type Answer: Serialize;
 
     fn update(
         &self,
-        id: Uuid,
+        id: Self::Id,
         request: Self::Request,
     ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
 }
 
+/// `PATCH` of one, which answers that it is done, and nothing of it.
+trait Change: Resource {
+    type Request: DeserializeOwned + Send;
+    const CHANGED: StatusCode = StatusCode::NO_CONTENT;
+
+    fn change(
+        &self,
+        id: Self::Id,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+}
+
 /// `DELETE` of one.
-trait Delete: Send + Sync + 'static {
-    fn delete(&self, id: Uuid) -> impl Future<Output = Result<CrudEvent>> + Send;
+trait Delete: Resource {
+    fn delete(&self, id: Self::Id) -> impl Future<Output = Result<CrudEvent>> + Send;
 }
 
 /// A list without a filter: what the query string holds is ignored.
@@ -229,7 +258,7 @@ fn serve<R>(state: &OrchestratorState, resource: R) -> Served<R> {
 
 async fn list<R: List>(
     State(served): State<Served<R>>,
-    Path(parent): Path<Uuid>,
+    Path(parent): Path<R::Parent>,
     Query(filter): Query<R::Filter>,
 ) -> Result<Json<R::Answer>> {
     Ok(Json(served.resource.list(parent, filter).await?))
@@ -237,24 +266,24 @@ async fn list<R: List>(
 
 async fn read<R: Read>(
     State(served): State<Served<R>>,
-    Path(id): Path<Uuid>,
+    Path(id): Path<R::Id>,
 ) -> Result<Json<R::Answer>> {
     Ok(Json(served.resource.read(id).await?))
 }
 
 async fn create<R: Create>(
     State(served): State<Served<R>>,
-    Path(parent): Path<Uuid>,
+    Path(parent): Path<R::Parent>,
     Json(request): Json<R::Request>,
-) -> Result<Json<R::Answer>> {
+) -> Result<(StatusCode, Json<R::Answer>)> {
     let written = served.resource.create(parent, request).await?;
     served.events.emit(written.event);
-    Ok(Json(written.answer))
+    Ok((R::CREATED, Json(written.answer)))
 }
 
 async fn update<R: Update>(
     State(served): State<Served<R>>,
-    Path(id): Path<Uuid>,
+    Path(id): Path<R::Id>,
     Json(request): Json<R::Request>,
 ) -> Result<Json<R::Answer>> {
     let written = served.resource.update(id, request).await?;
@@ -262,9 +291,20 @@ async fn update<R: Update>(
     Ok(Json(written.answer))
 }
 
+async fn change<R: Change>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+    Json(request): Json<R::Request>,
+) -> Result<StatusCode> {
+    served
+        .events
+        .emit(served.resource.change(id, request).await?);
+    Ok(R::CHANGED)
+}
+
 async fn delete<R: Delete>(
     State(served): State<Served<R>>,
-    Path(id): Path<Uuid>,
+    Path(id): Path<R::Id>,
 ) -> Result<StatusCode> {
     served.events.emit(served.resource.delete(id).await?);
     Ok(StatusCode::NO_CONTENT)

@@ -20,7 +20,6 @@ use super::network_tools_handlers;
 use super::neural_routing_handlers;
 use super::note_handlers;
 use super::persona_handlers;
-use super::profile_handlers;
 use super::project_handlers;
 use super::protocol_handlers;
 use super::provider_handlers;
@@ -913,28 +912,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/webhooks/{trigger_id}",
             post(handlers::receive_webhook),
         )
-        // Constraints
-        .route(
-            "/api/plans/{plan_id}/constraints",
-            get(handlers::get_plan_constraints).post(handlers::add_constraint),
-        )
-        .route(
-            "/api/constraints/{constraint_id}",
-            get(handlers::get_constraint)
-                .patch(handlers::update_constraint)
-                .delete(handlers::delete_constraint),
-        )
-        // Lifecycle Hooks
-        .route(
-            "/api/lifecycle-hooks",
-            get(handlers::list_lifecycle_hooks).post(handlers::create_lifecycle_hook),
-        )
-        .route(
-            "/api/lifecycle-hooks/{hook_id}",
-            get(handlers::get_lifecycle_hook)
-                .patch(handlers::update_lifecycle_hook)
-                .delete(handlers::delete_lifecycle_hook),
-        )
         // Plan ↔ Session linking
         .route(
             "/api/plans/{plan_id}/sessions",
@@ -1621,19 +1598,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Read-only views of the measured schema and of a causal path between two nodes
         .route("/api/graph/schema", get(graph_handlers::get_schema_catalog))
         .route("/api/graph/path", get(graph_handlers::get_typed_path))
-        // ================================================================
-        // Analysis Profiles
-        // ================================================================
-        .route(
-            "/api/analysis-profiles",
-            get(profile_handlers::list_analysis_profiles)
-                .post(profile_handlers::create_analysis_profile),
-        )
-        .route(
-            "/api/analysis-profiles/{profile_id}",
-            get(profile_handlers::get_analysis_profile)
-                .delete(profile_handlers::delete_analysis_profile),
-        )
         // ================================================================
         // Skills (Neural Skills)
         // ================================================================
