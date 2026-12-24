@@ -97,28 +97,6 @@ fn is_write_method(method: &axum::http::Method) -> bool {
         || *method == Method::DELETE
 }
 
-/// `GET /api/tasks/{task_id}/plan`: the plan a task belongs to, or 404.
-///
-/// `task(action: "enrich")` used to demand a `plan_id` the task already carries
-/// (issue #1189 §6); the MCP tool resolves it through this route.
-async fn get_task_plan(
-    axum::extract::State(state): axum::extract::State<OrchestratorState>,
-    axum::extract::Path(task_id): axum::extract::Path<uuid::Uuid>,
-) -> Result<axum::Json<serde_json::Value>, handlers::AppError> {
-    let plan_id = state
-        .orchestrator
-        .neo4j_arc()
-        .get_task_plan_id(task_id)
-        .await
-        .map_err(handlers::AppError::Internal)?
-        .ok_or_else(|| {
-            handlers::AppError::NotFound(format!("Task {task_id} belongs to no plan"))
-        })?;
-    Ok(axum::Json(
-        serde_json::json!({ "task_id": task_id, "plan_id": plan_id }),
-    ))
-}
-
 /// Create the API router with public + protected route groups.
 ///
 /// Frontend serving behavior depends on the build:
@@ -906,16 +884,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/plans/{plan_id}/sessions",
             get(chat_handlers::get_plan_sessions),
         )
-        // Tasks (global listing)
-        .route("/api/tasks", get(handlers::list_all_tasks))
-        // Tasks (plan-scoped)
-        .route("/api/plans/{plan_id}/tasks", post(handlers::add_task))
-        .route(
-            "/api/tasks/{task_id}",
-            get(handlers::get_task)
-                .patch(handlers::update_task)
-                .delete(handlers::delete_task),
-        )
         // Day plan — a user's ordered per-day task list, server-side and shared.
         .route(
             "/api/day-plan",
@@ -929,38 +897,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/tasks/{task_id}/sessions",
             get(chat_handlers::get_task_sessions),
-        )
-        // Task dependencies
-        .route(
-            "/api/tasks/{task_id}/dependencies",
-            post(handlers::add_task_dependencies),
-        )
-        .route(
-            "/api/tasks/{task_id}/dependencies/{dep_id}",
-            axum::routing::delete(handlers::remove_task_dependency),
-        )
-        .route(
-            "/api/tasks/{task_id}/blockers",
-            get(handlers::get_task_blockers),
-        )
-        .route(
-            "/api/tasks/{task_id}/blocking",
-            get(handlers::get_tasks_blocked_by),
-        )
-        // Steps
-        .route(
-            "/api/tasks/{task_id}/steps",
-            get(handlers::get_task_steps).post(handlers::add_step),
-        )
-        .route(
-            "/api/tasks/{task_id}/steps/progress",
-            get(handlers::get_step_progress),
-        )
-        .route(
-            "/api/steps/{step_id}",
-            get(handlers::get_step)
-                .patch(handlers::update_step)
-                .delete(handlers::delete_step),
         )
         // Context
         .route(
@@ -1001,7 +937,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/tasks/{task_id}/execution-places",
             get(super::execution_place_handlers::list_execution_place_events),
         )
-        .route("/api/tasks/{task_id}/plan", get(get_task_plan))
         // Pre-enrichment pipeline
         .route("/api/plans/{plan_id}/enrich", post(handlers::enrich_plan))
         .route(

@@ -301,9 +301,9 @@ impl Create for Milestones {
         written.map_err(under("Project", project_id))?;
         let payload = json!({"title": milestone.title, "description": milestone.description});
         Ok(Written {
-            event: event(milestone.id, CrudAction::Created)
+            events: vec![event(milestone.id, CrudAction::Created)
                 .with_payload(payload)
-                .with_project_id(project_id.to_string()),
+                .with_project_id(project_id.to_string())],
             answer: milestone,
         })
     }
@@ -322,7 +322,7 @@ pub struct UpdateMilestoneRequest {
 impl Change for Milestones {
     type Request = UpdateMilestoneRequest;
 
-    async fn change(&self, id: Uuid, req: UpdateMilestoneRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: Uuid, req: UpdateMilestoneRequest) -> Result<Vec<CrudEvent>> {
         let told = match &req.status {
             Some(new) => {
                 let before = self.0.get_milestone(id).await.ok().flatten();
@@ -343,7 +343,7 @@ impl Change for Milestones {
                 req.description,
             )
             .await?;
-        Ok(told)
+        Ok(vec![told])
     }
 }
 
@@ -392,10 +392,10 @@ pub struct AddTaskToMilestoneRequest {
 impl Add for Tasks {
     type Request = AddTaskToMilestoneRequest;
 
-    async fn add(&self, milestone: Uuid, req: AddTaskToMilestoneRequest) -> Result<CrudEvent> {
+    async fn add(&self, milestone: Uuid, req: AddTaskToMilestoneRequest) -> Result<Vec<CrudEvent>> {
         self.0.add_task_to_milestone(milestone, req.task_id).await?;
-        Ok(event(milestone, CrudAction::Linked)
-            .with_related(EntityType::Task, req.task_id.to_string()))
+        Ok(vec![event(milestone, CrudAction::Linked)
+            .with_related(EntityType::Task, req.task_id.to_string())])
     }
 }
 
@@ -417,12 +417,16 @@ pub struct LinkPlanToMilestoneRequest {
 impl Add for Plans {
     type Request = LinkPlanToMilestoneRequest;
 
-    async fn add(&self, milestone: Uuid, req: LinkPlanToMilestoneRequest) -> Result<CrudEvent> {
+    async fn add(
+        &self,
+        milestone: Uuid,
+        req: LinkPlanToMilestoneRequest,
+    ) -> Result<Vec<CrudEvent>> {
         self.0
             .link_plan_to_milestone(req.plan_id, milestone)
             .await?;
-        Ok(event(milestone, CrudAction::Linked)
-            .with_related(EntityType::Plan, req.plan_id.to_string()))
+        Ok(vec![event(milestone, CrudAction::Linked)
+            .with_related(EntityType::Plan, req.plan_id.to_string())])
     }
 }
 

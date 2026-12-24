@@ -166,9 +166,9 @@ impl Create for Releases {
         let written = self.0.create_release(&release).await;
         written.map_err(under("Project", project_id))?;
         Ok(Written {
-            event: event(release.id, CrudAction::Created)
+            events: vec![event(release.id, CrudAction::Created)
                 .with_payload(json!({"version": release.version, "title": release.title}))
-                .with_project_id(project_id.to_string()),
+                .with_project_id(project_id.to_string())],
             answer: release,
         })
     }
@@ -187,7 +187,7 @@ pub struct UpdateReleaseRequest {
 impl Change for Releases {
     type Request = UpdateReleaseRequest;
 
-    async fn change(&self, id: Uuid, req: UpdateReleaseRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: Uuid, req: UpdateReleaseRequest) -> Result<Vec<CrudEvent>> {
         let told = match &req.status {
             Some(new) => {
                 let before = self.0.get_release(id).await.ok().flatten();
@@ -208,7 +208,7 @@ impl Change for Releases {
                 req.description,
             )
             .await?;
-        Ok(told)
+        Ok(vec![told])
     }
 }
 
@@ -240,10 +240,10 @@ pub struct AddTaskToReleaseRequest {
 impl Add for Tasks {
     type Request = AddTaskToReleaseRequest;
 
-    async fn add(&self, release: Uuid, req: AddTaskToReleaseRequest) -> Result<CrudEvent> {
+    async fn add(&self, release: Uuid, req: AddTaskToReleaseRequest) -> Result<Vec<CrudEvent>> {
         self.0.add_task_to_release(release, req.task_id).await?;
-        Ok(event(release, CrudAction::Linked)
-            .with_related(EntityType::Task, req.task_id.to_string()))
+        Ok(vec![event(release, CrudAction::Linked)
+            .with_related(EntityType::Task, req.task_id.to_string())])
     }
 }
 
@@ -265,10 +265,12 @@ pub struct AddCommitToReleaseRequest {
 impl Add for Commits {
     type Request = AddCommitToReleaseRequest;
 
-    async fn add(&self, release: Uuid, req: AddCommitToReleaseRequest) -> Result<CrudEvent> {
+    async fn add(&self, release: Uuid, req: AddCommitToReleaseRequest) -> Result<Vec<CrudEvent>> {
         let hash = req.commit_hash;
         self.0.add_commit_to_release(release, &hash).await?;
-        Ok(event(release, CrudAction::Linked).with_payload(json!({ "commit_hash": hash })))
+        Ok(vec![
+            event(release, CrudAction::Linked).with_payload(json!({ "commit_hash": hash }))
+        ])
     }
 }
 

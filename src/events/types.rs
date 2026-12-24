@@ -22,11 +22,11 @@ pub enum EntityType {
     Project,
     /// Development objective — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged)
     Plan,
-    /// Unit of work within a plan — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged)
+    /// Unit of work within a plan — emitters: modules/tasks.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Task,
     /// A user's ordered per-day task list — emitters: handlers.rs (Updated, Linked, Unlinked)
     DayPlan,
-    /// Atomic sub-step within a task — emitters: handlers.rs (Updated, Deleted)
+    /// Atomic sub-step within a task — emitters: modules/tasks.rs (Created, Updated, Deleted, StatusChanged)
     Step,
     /// Architectural decision record — emitters: modules/decisions.rs (Created, Updated, Deleted)
     Decision,
@@ -147,6 +147,7 @@ pub struct RelatedEntity {
 ///
 /// Sent to WebSocket clients for real-time UI updates.
 /// Must be Clone for `tokio::sync::broadcast`.
+#[must_use = "a change whose event is dropped is one that nobody hears of"]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrudEvent {
     /// The type of entity that was mutated

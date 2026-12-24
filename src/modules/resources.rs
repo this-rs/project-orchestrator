@@ -168,8 +168,8 @@ impl Create for Resources {
         };
         self.0.create_resource(&resource).await?;
         Ok(Written {
-            event: event(resource.id, CrudAction::Created)
-                .with_payload(json!({ "name": resource.name })),
+            events: vec![event(resource.id, CrudAction::Created)
+                .with_payload(json!({ "name": resource.name }))],
             answer: resource.into(),
         })
     }
@@ -188,7 +188,7 @@ pub struct UpdateResourceRequest {
 impl Change for Resources {
     type Request = UpdateResourceRequest;
 
-    async fn change(&self, id: String, req: UpdateResourceRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: String, req: UpdateResourceRequest) -> Result<Vec<CrudEvent>> {
         let id = read_id(&id, "resource")?;
         let found = self
             .0
@@ -202,7 +202,7 @@ impl Change for Resources {
             )
             .await?;
         match found {
-            true => Ok(event(id, CrudAction::Updated)),
+            true => Ok(vec![event(id, CrudAction::Updated)]),
             false => Err(AppError::NotFound(format!("Resource {id} not found"))),
         }
     }
@@ -240,7 +240,7 @@ impl Add for Projects {
     type Request = LinkResourceRequest;
     const ADDED: StatusCode = StatusCode::CREATED;
 
-    async fn add(&self, resource: String, req: LinkResourceRequest) -> Result<CrudEvent> {
+    async fn add(&self, resource: String, req: LinkResourceRequest) -> Result<Vec<CrudEvent>> {
         let resource = read_id(&resource, "resource")?;
         let project = read_id(&req.project_id, "project")?;
         let relation = req.relation.to_lowercase();
@@ -257,7 +257,8 @@ impl Add for Projects {
                 return Err(AppError::BadRequest(why.into()));
             }
         }
-        Ok(event(resource, CrudAction::Linked)
-            .with_payload(json!({ "project_id": project, "link_type": relation })))
+        Ok(vec![event(resource, CrudAction::Linked).with_payload(
+            json!({ "project_id": project, "link_type": relation }),
+        )])
     }
 }

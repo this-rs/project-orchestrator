@@ -145,7 +145,10 @@ impl Sign for OfTask {
             (told, _) => Some(told),
         };
         follow(store, answer.id, project, run.flatten()).await;
-        Ok(Written { answer, event })
+        Ok(Written {
+            answer,
+            events: vec![event],
+        })
     }
 }
 
@@ -178,7 +181,10 @@ impl Sign for Decisions {
         })?;
         let store = self.0.orchestrator.neo4j_arc();
         follow(store, answer.id, project, run).await;
-        Ok(Written { answer, event })
+        Ok(Written {
+            answer,
+            events: vec![event],
+        })
     }
 }
 
@@ -284,13 +290,13 @@ struct UpdateDecisionRequest {
 impl Change for Decisions {
     type Request = UpdateDecisionRequest;
 
-    async fn change(&self, id: Uuid, req: UpdateDecisionRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: Uuid, req: UpdateDecisionRequest) -> Result<Vec<CrudEvent>> {
         let store = self.0.orchestrator.neo4j();
         let (description, rationale) = (req.description, req.rationale);
         store
             .update_decision(id, description, rationale, req.chosen_option, req.status)
             .await?;
-        Ok(event(id, CrudAction::Updated))
+        Ok(vec![event(id, CrudAction::Updated)])
     }
 }
 
@@ -565,7 +571,7 @@ impl Act for Supersedes {
         let now = json!({"status": "superseded", "superseded_by": new});
         Ok(Written {
             answer: StatusCode::NO_CONTENT,
-            event: event(old, CrudAction::Updated).with_payload(now),
+            events: vec![event(old, CrudAction::Updated).with_payload(now)],
         })
     }
 }

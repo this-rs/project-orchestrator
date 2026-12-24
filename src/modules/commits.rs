@@ -173,7 +173,7 @@ impl Create for Commits {
             told = told.with_project_id(id.to_string());
         }
         Ok(Written {
-            event: told,
+            events: vec![told],
             answer: CreateCommitResponse {
                 commit,
                 sync_triggered,
@@ -315,10 +315,12 @@ impl List for OfTask {
 impl Add for OfTask {
     type Request = LinkCommitRequest;
 
-    async fn add(&self, task: Uuid, req: LinkCommitRequest) -> Result<CrudEvent> {
+    async fn add(&self, task: Uuid, req: LinkCommitRequest) -> Result<Vec<CrudEvent>> {
         let hash = req.commit_hash;
         self.0.link_commit_to_task(&hash, task).await?;
-        Ok(event(&hash, CrudAction::Linked).with_related(EntityType::Task, task.to_string()))
+        Ok(vec![
+            event(&hash, CrudAction::Linked).with_related(EntityType::Task, task.to_string())
+        ])
     }
 }
 
@@ -341,10 +343,12 @@ impl List for OfPlan {
 impl Add for OfPlan {
     type Request = LinkCommitRequest;
 
-    async fn add(&self, plan: Uuid, req: LinkCommitRequest) -> Result<CrudEvent> {
+    async fn add(&self, plan: Uuid, req: LinkCommitRequest) -> Result<Vec<CrudEvent>> {
         let hash = req.commit_hash;
         self.0.link_commit_to_plan(&hash, plan).await?;
-        Ok(event(&hash, CrudAction::Linked).with_related(EntityType::Plan, plan.to_string()))
+        Ok(vec![
+            event(&hash, CrudAction::Linked).with_related(EntityType::Plan, plan.to_string())
+        ])
     }
 }
 

@@ -2,8 +2,9 @@
 //!
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
 //! of the framework puts them together ([`routes`]). It implements the operations that it has
-//! ([`List`], [`Read`], [`Create`], [`Sign`], [`Add`], [`Update`], [`Change`], [`Delete`], [`Draw`],
-//! [`Erase`], [`Run`], [`Act`]), and the handlers below, the same for every domain, turn them into the API of PO.
+//! ([`List`], [`Read`], [`Create`], [`Sign`], [`Add`], [`Update`], [`Change`], [`Amend`], [`Delete`],
+//! [`Draw`], [`Erase`], [`Run`], [`Act`]), and the handlers below, the same for every domain, turn them into the
+//! API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -27,16 +28,19 @@ mod lifecycle_hooks;
 pub mod milestones;
 mod releases;
 pub mod resources;
+mod tasks;
 pub mod workspace_milestones;
 mod workspaces;
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use this::prelude::{
@@ -74,6 +78,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         commits::domain(state),
         event_triggers::domain(state),
         decisions::domain(state),
+        tasks::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -173,11 +178,11 @@ impl Module for Domain {
 /// An operation of a domain: its error is the one that the API answers.
 type Result<T> = std::result::Result<T, AppError>;
 
-/// What a write did: the answer of the API, and the event that its clients receive. They come together,
-/// so that a write cannot forget its event.
+/// What a write did: the answer of the API, and the events that its clients receive, one most often. They come
+/// together, so that a write cannot forget them.
 struct Written<T> {
     answer: T,
-    event: CrudEvent,
+    events: Vec<CrudEvent>,
 }
 
 /// How a resource is named in the path of its routes.
@@ -251,6 +256,22 @@ impl Caller {
     async fn author(&self, state: &OrchestratorState, otherwise: &str) -> String {
         caller_author(state, self.claims.as_ref(), &self.headers, otherwise).await
     }
+
+    /// The conversation that asks: the MCP server names it, nobody else does.
+    fn conversation(&self) -> Option<&str> {
+        self.headers.get("x-session-id")?.to_str().ok()
+    }
+}
+
+impl<S: Sync> FromRequestParts<S> for Caller {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> std::result::Result<Self, Infallible> {
+        Ok(Self {
+            claims: parts.extensions.get().cloned(),
+            headers: parts.headers.clone(),
+        })
+    }
 }
 
 /// `POST` under a parent, which answers that it is done, and nothing of it: a link, most often.
@@ -262,7 +283,7 @@ trait Add: Resource {
         &self,
         parent: Self::Parent,
         request: Self::Request,
-    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+    ) -> impl Future<Output = Result<Vec<CrudEvent>>> + Send;
 }
 
 /// `PATCH` of one, which answers it as it is now.
@@ -286,7 +307,19 @@ trait Change: Resource {
         &self,
         id: Self::Id,
         request: Self::Request,
-    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+    ) -> impl Future<Output = Result<Vec<CrudEvent>>> + Send;
+}
+
+/// [`Change`], when it matters who asks for it.
+trait Amend: Resource {
+    type Request: DeserializeOwned + Send;
+
+    fn amend(
+        &self,
+        id: Self::Id,
+        request: Self::Request,
+        by: Caller,
+    ) -> impl Future<Output = Result<Vec<CrudEvent>>> + Send;
 }
 
 /// `DELETE` of one.
@@ -374,6 +407,14 @@ impl<R> Clone for Served<R> {
     }
 }
 
+impl<R> Served<R> {
+    fn tell(&self, events: impl IntoIterator<Item = CrudEvent>) {
+        for event in events {
+            self.events.emit(event);
+        }
+    }
+}
+
 fn serve<R>(state: &OrchestratorState, resource: R) -> Served<R> {
     Served {
         resource: Arc::new(resource),
@@ -403,7 +444,7 @@ async fn create<R: Create>(
     Json(request): Json<R::Request>,
 ) -> Result<(StatusCode, Json<R::Answer>)> {
     let written = served.resource.create(parent, request).await?;
-    served.events.emit(written.event);
+    served.tell(written.events);
     Ok((R::CREATED, Json(written.answer)))
 }
 
@@ -412,9 +453,7 @@ async fn add<R: Add>(
     Path(parent): Path<R::Parent>,
     Json(request): Json<R::Request>,
 ) -> Result<StatusCode> {
-    served
-        .events
-        .emit(served.resource.add(parent, request).await?);
+    served.tell(served.resource.add(parent, request).await?);
     Ok(R::ADDED)
 }
 
@@ -424,7 +463,7 @@ async fn update<R: Update>(
     Json(request): Json<R::Request>,
 ) -> Result<Json<R::Answer>> {
     let written = served.resource.update(id, request).await?;
-    served.events.emit(written.event);
+    served.tell(written.events);
     Ok(Json(written.answer))
 }
 
@@ -433,17 +472,25 @@ async fn change<R: Change>(
     Path(id): Path<R::Id>,
     Json(request): Json<R::Request>,
 ) -> Result<StatusCode> {
-    served
-        .events
-        .emit(served.resource.change(id, request).await?);
+    served.tell(served.resource.change(id, request).await?);
     Ok(R::CHANGED)
+}
+
+async fn amend<R: Amend>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+    by: Caller,
+    Json(request): Json<R::Request>,
+) -> Result<StatusCode> {
+    served.tell(served.resource.amend(id, request, by).await?);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete<R: Delete>(
     State(served): State<Served<R>>,
     Path(id): Path<R::Id>,
 ) -> Result<StatusCode> {
-    served.events.emit(served.resource.delete(id).await?);
+    served.tell([served.resource.delete(id).await?]);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -456,21 +503,18 @@ async fn run<R: Run>(
 
 async fn act<R: Act>(State(served): State<Served<R>>, Path(id): Path<R::Id>) -> Result<Response> {
     let written = served.resource.act(id).await?;
-    served.events.emit(written.event);
+    served.tell(written.events);
     Ok(written.answer.into_response())
 }
 
 async fn sign<R: Sign>(
     State(served): State<Served<R>>,
     Path(parent): Path<R::Parent>,
-    claims: Option<Extension<Claims>>,
-    headers: HeaderMap,
+    by: Caller,
     Json(request): Json<R::Request>,
 ) -> Result<Json<R::Answer>> {
-    let claims = claims.map(|Extension(claims)| claims);
-    let by = Caller { claims, headers };
     let written = served.resource.sign(parent, request, by).await?;
-    served.events.emit(written.event);
+    served.tell(written.events);
     Ok(Json(written.answer))
 }
 

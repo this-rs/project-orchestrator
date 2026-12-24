@@ -280,13 +280,13 @@ async fn written(path: &Path) -> Written {
         .await
         .unwrap();
     let task = json!({"title": "a task", "description": ""});
-    let task = plans
+    let (task, _) = plans
         .add_task(plan.id, from_value(task).unwrap())
         .await
         .unwrap();
     let decision = |what: &str, project: Option<Uuid>| json!({"description": what, "rationale": "because", "project_id": project});
     let of_task = from_value(decision("of the task", None)).unwrap();
-    plans
+    let _ = plans
         .add_decision(task.id, of_task, "someone")
         .await
         .unwrap();
@@ -295,7 +295,7 @@ async fn written(path: &Path) -> Written {
         decision("of nobody", None),
     ] {
         let free = from_value(free).unwrap();
-        plans.add_decision_global(free, "someone").await.unwrap();
+        let _ = plans.add_decision_global(free, "someone").await.unwrap();
     }
     Written {
         store,

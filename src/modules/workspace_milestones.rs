@@ -251,8 +251,8 @@ impl Create for Milestones {
         };
         self.0.create_workspace_milestone(&milestone).await?;
         Ok(Written {
-            event: event(milestone.id, CrudAction::Created)
-                .with_payload(json!({ "title": milestone.title })),
+            events: vec![event(milestone.id, CrudAction::Created)
+                .with_payload(json!({ "title": milestone.title }))],
             answer: milestone.into(),
         })
     }
@@ -287,7 +287,7 @@ impl Update for Milestones {
         let gone = || AppError::NotFound(format!("Workspace milestone {id} not found"));
         Ok(Written {
             answer: now.ok_or_else(gone)?.into(),
-            event: event(id, CrudAction::Updated),
+            events: vec![event(id, CrudAction::Updated)],
         })
     }
 }
@@ -413,13 +413,15 @@ impl Add for Tasks {
     type Request = AddTaskRequest;
     const ADDED: StatusCode = StatusCode::CREATED;
 
-    async fn add(&self, milestone: String, req: AddTaskRequest) -> Result<CrudEvent> {
+    async fn add(&self, milestone: String, req: AddTaskRequest) -> Result<Vec<CrudEvent>> {
         let milestone = read_id(&milestone, "milestone")?;
         let task = read_id(&req.task_id, "task")?;
         self.0
             .add_task_to_workspace_milestone(milestone, task)
             .await?;
-        Ok(event(milestone, CrudAction::Linked).with_payload(json!({ "task_id": task })))
+        Ok(vec![
+            event(milestone, CrudAction::Linked).with_payload(json!({ "task_id": task }))
+        ])
     }
 }
 
@@ -442,13 +444,15 @@ impl Add for Plans {
     type Request = AddPlanRequest;
     const ADDED: StatusCode = StatusCode::CREATED;
 
-    async fn add(&self, milestone: String, req: AddPlanRequest) -> Result<CrudEvent> {
+    async fn add(&self, milestone: String, req: AddPlanRequest) -> Result<Vec<CrudEvent>> {
         let milestone = read_id(&milestone, "milestone")?;
         let plan = read_id(&req.plan_id, "plan")?;
         self.0
             .link_plan_to_workspace_milestone(plan, milestone)
             .await?;
-        Ok(event(milestone, CrudAction::Linked).with_payload(json!({ "plan_id": plan })))
+        Ok(vec![
+            event(milestone, CrudAction::Linked).with_payload(json!({ "plan_id": plan }))
+        ])
     }
 }
 

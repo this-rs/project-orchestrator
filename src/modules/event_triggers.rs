@@ -137,7 +137,7 @@ impl Create for Triggers {
         self.0.create_event_trigger(&trigger).await?;
         let payload = json!({"name": trigger.name, "protocol_id": trigger.protocol_id});
         Ok(Written {
-            event: event(trigger.id, CrudAction::Created).with_payload(payload),
+            events: vec![event(trigger.id, CrudAction::Created).with_payload(payload)],
             answer: trigger,
         })
     }
@@ -189,7 +189,7 @@ impl Update for Triggers {
         }
         Ok(Written {
             answer: json!({ "ok": true }),
-            event: event(id, CrudAction::Updated),
+            events: vec![event(id, CrudAction::Updated)],
         })
     }
 }
@@ -204,7 +204,7 @@ impl Act for Triggers {
         }
         Ok(Written {
             answer: Json(json!({ "ok": true })),
-            event: event(id, CrudAction::Deleted),
+            events: vec![event(id, CrudAction::Deleted)],
         })
     }
 }
@@ -233,7 +233,7 @@ impl Act for Switch {
         }
         Ok(Written {
             answer: Json(json!({"ok": true, "enabled": on})),
-            event: event(id, CrudAction::Updated).with_payload(json!({ "enabled": on })),
+            events: vec![event(id, CrudAction::Updated).with_payload(json!({ "enabled": on }))],
         })
     }
 }

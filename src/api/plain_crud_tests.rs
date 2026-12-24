@@ -1,6 +1,6 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
-//! milestones, the workspaces with their resources and their components, the commits, the triggers on an event, and the
-//! decisions: statuses, bodies, events.
+//! milestones, the workspaces with their resources and their components, the commits, the triggers on an event, the
+//! decisions, and the tasks with their steps: statuses, bodies, events.
 //! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
@@ -1244,4 +1244,384 @@ async fn the_decisions() {
     let searched = api.get(&format!("{all}/search?q=this-rs")).await;
     assert_eq!(searched, (200, json!([])));
     assert_eq!(api.get(&format!("{all}/none")).await.0, 400);
+}
+
+#[tokio::test]
+async fn the_tasks() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, plan) = (test_project(), test_plan());
+    graph.create_project(&project).await.unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    graph
+        .link_plan_to_project(plan.id, project.id)
+        .await
+        .unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let one = |task: &Value| format!("/api/tasks/{}", task["id"].as_str().unwrap());
+    let of_plan = format!("/api/plans/{}/tasks", plan.id);
+
+    // What is not said is empty.
+    let asked = json!({"description": "port the plans"});
+    let (status, first) = api.ask("POST", &of_plan, Some(asked)).await;
+    let bare = json!({
+        "id": first["id"], "title": null, "description": "port the plans", "status": "pending",
+        "assigned_to": null, "priority": null, "tags": [], "acceptance_criteria": [], "affected_files": [],
+        "estimated_complexity": null, "actual_complexity": null, "due_date": null, "estimated_minutes": null,
+        "created_at": first["created_at"], "updated_at": first["created_at"], "started_at": null, "completed_at": null,
+        "frustration_score": 0.0,
+    });
+    assert_eq!((status, &first), (200, &bare));
+    let says = json!({"title": null, "plan_id": plan.id});
+    api.told("task", "created", &first["id"], says, None);
+
+    // With all that can be said, the steps and the tasks that it waits for.
+    let asked = json!({
+        "title": "tasks", "description": "port the tasks", "priority": 7, "tags": ["this-rs", "api"],
+        "acceptance_criteria": ["same api"], "affected_files": ["src/modules/tasks.rs"],
+        "depends_on": [first["id"]], "steps": [{"description": "read"}, {"description": "write", "verification": "ci"}],
+        "estimated_complexity": 3, "due_date": "2027-01-15", "estimated_minutes": 90,
+    });
+    let (status, mut second) = api.ask("POST", &of_plan, Some(asked.clone())).await;
+    assert_eq!(status, 200);
+    for (said, value) in asked.as_object().unwrap() {
+        if !["depends_on", "steps"].contains(&said.as_str()) {
+            assert_eq!(&second[said], value, "{said}");
+        }
+    }
+    let says = json!({"title": "tasks", "plan_id": plan.id});
+    api.told("task", "created", &second["id"], says, None);
+    let (status, whole) = api.get(&one(&second)).await;
+    assert_eq!((status, &whole["task"]), (200, &second));
+    assert_eq!(whole["depends_on"], json!([first["id"]]));
+    let empty = (&whole["decisions"], &whole["modifies_files"]);
+    assert_eq!(empty, (&json!([]), &json!([])));
+    let steps = whole["steps"].as_array().unwrap().iter();
+    let steps: Vec<Value> = steps
+        .map(|s| json!([s["order"], s["description"], s["verification"], s["status"]]))
+        .collect();
+    let told = json!([[0, "read", null, "pending"], [1, "write", "ci", "pending"]]);
+    assert_eq!(json!(steps), told);
+
+    // All of them, each with its plan: by priority, then the first created.
+    let listed = |task: &Value| {
+        let mut item = task.clone();
+        item["plan_id"] = json!(plan.id);
+        item["plan_title"] = json!(plan.title);
+        item["plan_status"] = json!("draft");
+        item
+    };
+    let page = |tasks: &[&Value], total: usize, limit: usize, offset: usize, more: bool| {
+        let items: Vec<Value> = tasks.iter().map(|task| listed(task)).collect();
+        let page = json!({"items": items, "total": total, "limit": limit, "offset": offset, "has_more": more});
+        (200, page)
+    };
+    let both = page(&[&second, &first], 2, 50, 0, false);
+    assert_eq!(api.get("/api/tasks").await, both);
+    let turned = api.get("/api/tasks?sort_by=priority&sort_order=asc").await;
+    assert_eq!(turned, page(&[&first, &second], 2, 50, 0, false));
+    let cut = api.get("/api/tasks?limit=1&offset=0").await;
+    assert_eq!(cut, page(&[&second], 2, 1, 0, true));
+    for only_second in [
+        "priority_min=5".to_string(),
+        "tags=this-rs,api".to_string(),
+        format!("status=pending&priority_min=1&project_id={}", project.id),
+        format!("priority_max=9&priority_min=2&plan_id={}", plan.id),
+    ] {
+        let found = api.get(&format!("/api/tasks?{only_second}")).await;
+        assert_eq!(found, page(&[&second], 1, 50, 0, false), "{only_second}");
+    }
+    for nothing in [
+        "status=completed",
+        "tags=nowhere",
+        "assigned_to=nobody",
+        "workspace_slug=nowhere",
+    ] {
+        let found = api.get(&format!("/api/tasks?{nothing}")).await;
+        assert_eq!(found, page(&[], 0, 50, 0, false), "{nothing}");
+    }
+    let too_many = error(StatusCode::BAD_REQUEST, "limit cannot exceed 100");
+    assert_eq!(api.get("/api/tasks?limit=101").await, too_many);
+    let sideways = error(
+        StatusCode::BAD_REQUEST,
+        "sort_order must be 'asc' or 'desc'",
+    );
+    assert_eq!(api.get("/api/tasks?sort_order=up").await, sideways);
+
+    // Its plan, what it waits for and what waits for it.
+    let of = |task: &Value, what: &str| format!("{}/{what}", one(task));
+    let its_plan = json!({"task_id": second["id"], "plan_id": plan.id});
+    assert_eq!(api.get(&of(&second, "plan")).await, (200, its_plan));
+    assert_eq!(
+        api.get(&of(&second, "blockers")).await,
+        (200, json!([first]))
+    );
+    assert_eq!(api.get(&of(&second, "blocking")).await, (200, json!([])));
+    assert_eq!(
+        api.get(&of(&first, "blocking")).await,
+        (200, json!([second]))
+    );
+    let edge = format!(
+        "{}/{}",
+        of(&second, "dependencies"),
+        first["id"].as_str().unwrap()
+    );
+    let to_first = json!({"depends_on": first["id"]});
+    assert_eq!(api.ask("DELETE", &edge, None).await, (204, Value::Null));
+    api.told("task", "unlinked", &second["id"], to_first.clone(), None);
+    assert_eq!(api.get(&of(&second, "blockers")).await, (200, json!([])));
+    let again = json!({"depends_on": [first["id"]]});
+    let linked = api
+        .ask("POST", &of(&second, "dependencies"), Some(again))
+        .await;
+    assert_eq!(linked, (204, Value::Null));
+    api.told("task", "linked", &second["id"], to_first, None);
+    assert_eq!(
+        api.get(&of(&second, "blockers")).await,
+        (200, json!([first]))
+    );
+
+    // It waits for nothing that is not there, nor for itself.
+    let nobody = Uuid::new_v4();
+    let no_task = format!("Task {nobody} not found");
+    let itself = second["id"].as_str().unwrap();
+    let itself = format!("Task {itself} would wait for itself");
+    for (waited, refused) in [
+        (json!(nobody), error(StatusCode::NOT_FOUND, &no_task)),
+        (
+            second["id"].clone(),
+            error(StatusCode::BAD_REQUEST, &itself),
+        ),
+    ] {
+        let asked = json!({"depends_on": [waited]});
+        let more = of(&second, "dependencies");
+        assert_eq!(api.ask("POST", &more, Some(asked)).await, refused);
+    }
+    let waits = json!({"description": "d", "depends_on": [nobody]});
+    let refused = api.ask("POST", &of_plan, Some(waits)).await;
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_task));
+    assert_eq!(api.get("/api/tasks").await, both);
+
+    // What is told changes, the rest stays. Clients are told what was asked.
+    let change = json!({
+        "title": "all the tasks", "assigned_to": "me", "tags": ["api"], "actual_complexity": 5,
+        "acceptance_criteria": ["same api", "same events"], "affected_files": ["src/modules/mod.rs"],
+        "due_date": "2027-02-01", "estimated_minutes": 45,
+    });
+    let changed = api.ask("PATCH", &one(&second), Some(change.clone())).await;
+    assert_eq!(changed, (204, Value::Null));
+    api.said("task", "updated", &second["id"], |e| {
+        let mut told = change.as_object().unwrap().iter();
+        told.all(|(said, value)| e["payload"][said] == *value)
+    });
+    let (_, whole) = api.get(&one(&second)).await;
+    for (said, value) in change.as_object().unwrap() {
+        second[said] = value.clone();
+    }
+    second["updated_at"] = whole["task"]["updated_at"].clone();
+    assert!(second["updated_at"].is_string());
+    assert_eq!(whole["task"], second);
+
+    // Where it stands: what it was, and what it is.
+    let started = json!({"status": "in_progress"});
+    let changed = api.ask("PATCH", &one(&second), Some(started)).await;
+    assert_eq!(changed, (204, Value::Null));
+    let from_to = json!({"old_status": "pending", "new_status": "in_progress"});
+    api.told("task", "status_changed", &second["id"], from_to, None);
+    let (_, whole) = api.get(&one(&second)).await;
+    assert_eq!(whole["task"]["status"], "in_progress");
+    assert!(whole["task"]["started_at"].is_string());
+
+    // The agent that works on it says that it is done: told like any other change.
+    let done = json!({"task_id": second["id"], "success": true, "summary": "ported"});
+    let heard = api.ask("POST", "/api/wake", Some(done)).await;
+    assert_eq!(heard, (200, json!({"acknowledged": true})));
+    api.said("task", "updated", &second["id"], |e| {
+        e["payload"]["status"] == "completed"
+    });
+    let (_, whole) = api.get(&one(&second)).await;
+    assert_eq!(whole["task"]["status"], "completed");
+
+    // The model that works on it, by the name of an alias.
+    let unknown = json!({"model_alias": "nobody"});
+    let refused = api.ask("PATCH", &one(&first), Some(unknown)).await;
+    let why = "model_alias 'nobody' is not defined (see /api/chat/model-aliases)";
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    let cleared = json!({"model_alias": ""});
+    let cleared = api.ask("PATCH", &one(&first), Some(cleared)).await;
+    assert_eq!(cleared, (204, Value::Null));
+
+    // What goes with it, and what stays.
+    let (_, decision) = api
+        .ask(
+            "POST",
+            &of(&second, "decisions"),
+            Some(json!({"description": "d", "rationale": "r"})),
+        )
+        .await;
+    let gone = json!({
+        "deleted": true, "steps_deleted": 2, "decisions_deleted": 0, "deleted_decision_ids": [],
+        "detached_decision_ids": [decision["id"]],
+    });
+    assert_eq!(api.ask("DELETE", &one(&second), None).await, (200, gone));
+    api.told("task", "deleted", &second["id"], Value::Null, None);
+    let (_, kept) = api.get("/api/decisions?status=proposed").await;
+    let mut of_project = decision;
+    of_project["project_id"] = json!(project.id);
+    assert_eq!(kept["items"], json!([of_project]));
+    let gone = json!({
+        "deleted": true, "steps_deleted": 0, "decisions_deleted": 0, "deleted_decision_ids": [],
+        "detached_decision_ids": [],
+    });
+    assert_eq!(api.ask("DELETE", &one(&first), None).await, (200, gone));
+
+    // What is not there.
+    let none = error(StatusCode::NOT_FOUND, "Task not found");
+    assert_eq!(api.get(&one(&second)).await, none);
+    let refused = api
+        .ask(
+            "PATCH",
+            &format!("/api/tasks/{nobody}"),
+            Some(json!({"title": "x"})),
+        )
+        .await;
+    let lost = format!("Task not found: {nobody}");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &lost));
+    let refused = api.get(&format!("/api/tasks/{nobody}/plan")).await;
+    let lost = format!("Task {nobody} belongs to no plan");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &lost));
+    let content = json!({"description": "d"});
+    let of_nobody = format!("/api/plans/{nobody}/tasks");
+    let refused = api.ask("POST", &of_nobody, Some(content)).await;
+    let no_plan = format!("Plan {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_plan));
+    assert_eq!(api.ask("POST", &of_plan, Some(json!({}))).await.0, 422);
+    assert_eq!(api.get("/api/tasks/none").await.0, 400);
+}
+
+#[tokio::test]
+async fn the_steps_of_a_task() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (plan, task) = (test_plan(), test_task());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let of_task = format!("/api/tasks/{}/steps", task.id);
+    let progress = format!("{of_task}/progress");
+    assert_eq!(api.get(&of_task).await, (200, json!([])));
+    let none = json!({"completed": 0, "total": 0, "percentage": 0.0});
+    assert_eq!(api.get(&progress).await, (200, none));
+
+    // One after the other.
+    let mut steps = Vec::new();
+    for (order, asked) in [
+        json!({"description": "read"}),
+        json!({"description": "write", "verification": "ci"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, step) = api.ask("POST", &of_task, Some(asked.clone())).await;
+        let whole = json!({
+            "id": step["id"], "order": order, "description": asked["description"], "status": "pending",
+            "verification": asked["verification"], "created_at": step["created_at"], "updated_at": step["created_at"],
+            "completed_at": null,
+        });
+        assert_eq!((status, &step), (200, &whole));
+        let says = json!({"task_id": task.id, "order": order});
+        api.told("step", "created", &step["id"], says, None);
+        steps.push(step);
+    }
+    assert_eq!(api.get(&of_task).await, (200, json!(steps)));
+    let one = |step: &Value| format!("/api/steps/{}", step["id"].as_str().unwrap());
+    assert_eq!(api.get(&one(&steps[0])).await, (200, steps[0].clone()));
+
+    // What is told changes.
+    let change = json!({"description": "read it all"});
+    let changed = api.ask("PATCH", &one(&steps[0]), Some(change)).await;
+    assert_eq!(changed, (204, Value::Null));
+    let says = json!({"description": "read it all", "status": null, "verification": null});
+    api.told("step", "updated", &steps[0]["id"], says, None);
+    let (_, read) = api.get(&one(&steps[0])).await;
+    assert_eq!(read["description"], "read it all");
+
+    // Where it stands: what it was, and what it is.
+    let done = json!({"status": "completed"});
+    let changed = api.ask("PATCH", &one(&steps[0]), Some(done)).await;
+    assert_eq!(changed, (204, Value::Null));
+    let says = json!({
+        "old_status": "pending", "new_status": "completed", "task_id": task.id, "plan_id": plan.id,
+    });
+    api.told("step", "status_changed", &steps[0]["id"], says, None);
+    let (_, read) = api.get(&one(&steps[0])).await;
+    assert!(read["status"] == "completed" && read["completed_at"].is_string());
+    let half = json!({"completed": 1, "total": 2, "percentage": 50.0});
+    assert_eq!(api.get(&progress).await, (200, half));
+
+    let gone = api.ask("DELETE", &one(&steps[0]), None).await;
+    assert_eq!(gone, (204, Value::Null));
+    api.told("step", "deleted", &steps[0]["id"], Value::Null, None);
+    assert_eq!(api.get(&of_task).await, (200, json!([steps[1]])));
+
+    // The next one goes after the last, not in the place of the one that is gone.
+    let more = json!({"description": "say"});
+    let (_, next) = api.ask("POST", &of_task, Some(more)).await;
+    assert_eq!(next["order"], 2);
+
+    // What is not there.
+    let none = error(StatusCode::NOT_FOUND, "Step not found");
+    assert_eq!(api.get(&one(&steps[0])).await, none);
+    let nobody = Uuid::new_v4();
+    let content = Some(json!({"description": "d"}));
+    let refused = api
+        .ask("PATCH", &format!("/api/steps/{nobody}"), content.clone())
+        .await;
+    let lost = format!("Step not found: {nobody}");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &lost));
+    let of_nobody = format!("/api/tasks/{nobody}/steps");
+    let refused = api.ask("POST", &of_nobody, content).await;
+    let no_task = format!("Task {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_task));
+    assert_eq!(api.ask("POST", &of_task, Some(json!({}))).await.0, 422);
+    assert_eq!(api.get("/api/steps/none").await.0, 400);
+}
+
+/// The prompt of a task is kept with it, and the agent that takes the task is given that one.
+#[tokio::test]
+async fn the_prompt_of_a_task_goes_when_the_task_changes() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (plan, task) = (test_plan(), test_task());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let (step, gone) = (test_step(0, "a step"), test_step(1, "too many"));
+    graph.create_step(task.id, &step).await.unwrap();
+    graph.create_step(task.id, &gone).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let kept = || async {
+        let task = graph.get_task(task.id).await.unwrap();
+        task.unwrap().prompt_cache
+    };
+    let of_task = format!("/api/tasks/{}", task.id);
+    let of_step = format!("/api/steps/{}", step.id);
+    let of_gone = format!("/api/steps/{}", gone.id);
+    let another = format!("{of_task}/steps");
+    for (method, uri, body) in [
+        ("PATCH", &of_task, json!({"acceptance_criteria": ["new"]})),
+        ("PATCH", &of_task, json!({"description": "new"})),
+        ("PATCH", &of_step, json!({"status": "skipped"})),
+        ("PATCH", &of_step, json!({"description": "new"})),
+        ("POST", &another, json!({"description": "another"})),
+        ("DELETE", &of_gone, Value::Null),
+    ] {
+        let old = graph.update_task_enrichment(task.id, None, None, Some("the old one"));
+        old.await.unwrap();
+        let (status, _) = api.ask(method, uri, Some(body.clone())).await;
+        assert!(status == 200 || status == 204, "{method} {uri}");
+        assert_eq!(kept().await, None, "{method} {uri} {body}");
+    }
+    // It does not say where the task stands.
+    let good = graph.update_task_enrichment(task.id, None, None, Some("still good"));
+    good.await.unwrap();
+    let started = json!({"status": "in_progress"});
+    assert_eq!(api.ask("PATCH", &of_task, Some(started)).await.0, 204);
+    assert_eq!(kept().await.as_deref(), Some("still good"));
 }
