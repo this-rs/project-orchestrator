@@ -40,14 +40,14 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 
 ## Vue d'ensemble
 
-| # | Porte | Ce qu'elle prouve | Où elle tourne | État réel (relu le 24/11/2026 pour G9 et G10 ; 20/11 ailleurs) |
+| # | Porte | Ce qu'elle prouve | Où elle tourne | État réel (relu le 24/12/2026) |
 |---|---|---|---|---|
-| G1 | containment | la branche contient `origin/main` | CI, Lint & Format | **non contenue à l'instant de la mesure** (23/11/2026, 23:05 UTC, après `git fetch origin`) : `origin/main` a des commits absents de `origin/consolidation/obrain-default` ; commande et nombres dans `CONSOLIDATION.md`, règle 2. Vert après #1253 (20/11), puis `main` a avancé |
+| G1 | containment | la branche contient `origin/main` | CI, Lint & Format | **verte** (24/12/2026) : `main` est descendu le 22/12 (#1507, #1509) |
 | G2 | cliquet des traits portés | le cliquet est exactement l'ensemble des traits portés **selon le compilateur**, et il ne rétrécit pas | CI : Obrain backend (test du cliquet) + Lint & Format (`migration-gate --strict --base`) | **22 / 22** portés, et plus aucune méthode ne refuse à chaque appel depuis le 23/12 ; `SearchStore` porté (#1251, barre de performance non tenue, G8) |
 | G3 | défaut neo4j | détecteur sur la source : le défaut reste Neo4j (définition, fabrique, câblage, déploiement) | CI, Lint & Format (même commande) | **conforme** ; détecteur, pas preuve de comportement (angles morts listés) |
 | G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Les 48 contrôles transverses de `all_checks!` tournent aussi sur obrain |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
-| G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 268 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
+| G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 271 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **verte sur les bases jetables** : celle des tests, et celle que PO remplit par ses routes (45 000 nœuds, 190 000 liens) ; comptes par type, empreinte par label, zéro quarantaine, dates à la nanoseconde. La source n'est pas gelée pendant la copie : PO doit être seul à y écrire. **Non rejoué sur la copie complète (33 Go)** |
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
@@ -173,6 +173,9 @@ rapport. Moins d'écarts parce que plus d'exceptions n'est pas un progrès. Ce s
 - les listes que la requête de Neo4j ne range pas ;
 - ce qui suit la première réponse d'une recherche de mots : deux moteurs le rangent autrement ;
 - la forme du graphe, que Neo4j lit sur des nœuds tirés au sort : la copie doit en dire au moins autant ;
+- les voisins que Neo4j cherche à peu près, une fois la base rendue : Obrain peut en donner d'autres, au moins aussi
+  nombreux et aussi proches, rang par rang. La question n'y parle qu'aux vecteurs (`vecteurs_d_essai.py::chiffrer`) :
+  PO mêle les deux recherches par le rang que chacune donne, et un voisin manqué y change la note de tous ;
 - les forces qui s'usent avec le temps (énergie d'une note, poids d'une synapse) : elles restent proches, à trois
   dix-millièmes ;
 - les champs qui disent l'instant, ou la note qu'un moteur donne ;
@@ -182,7 +185,7 @@ rapport. Moins d'écarts parce que plus d'exceptions n'est pas un progrès. Ce s
 L'oracle a ses propres tests (`oracle_test.py`) : chacun abîme un relevé, et la route doit devenir rouge.
 
 Le tableau est dans le résumé de l'exécution, avec la durée médiane de chaque route sur les deux bases. Le 24/12, les
-257 routes comparées demandent ensemble 120 s à Neo4j, et 8 s à sa copie dans Obrain.
+260 routes comparées demandent ensemble 73 à 108 s à Neo4j, selon la machine, et 7 à 8 s à sa copie dans Obrain.
 
 Les index de vecteurs de ce Neo4j sont exacts (`index.cypher`). Ceux que PO crée arrondissent les nombres et ne
 comparent pas tout : une recherche par le sens n'y donne pas toujours ses plus proches réponses. Obrain compare tout.
@@ -324,8 +327,9 @@ python3 tests/parite/parite_rest.py rejouer <url de la source> <url de la copie>
 ```
 
 Chaque réponse est comparée comme celles de G6 (`oracle.py`), avec les mêmes exceptions écrites. Un vrai trafic a aussi
-des réponses vides, des refus et des recherches sans premier : ils passent quand ils sont les mêmes des deux côtés. La
-commande finit en échec s'il reste une divergence.
+des réponses vides, des refus et des recherches sans premier : ils passent quand ils sont les mêmes des deux côtés. Une
+recherche par le sens y est posée en mots : là où Neo4j a manqué un voisin, seules la première note et le nombre de
+réponses se jugent encore. La commande finit en échec s'il reste une divergence.
 
 **Ce qui le prouve.** Le job `Parité REST` rejoue les lectures du banc sur les deux bases, par les commandes de la
 répétition (plus bas).
