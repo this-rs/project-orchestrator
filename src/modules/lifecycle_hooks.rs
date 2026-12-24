@@ -15,7 +15,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{change, create, delete, list, read, serve};
-use super::{Change, Create, Delete, Domain, Entity, List, Read, Resource, Result, Written};
+use super::{
+    Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
+};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::lifecycle::{CreateLifecycleHookRequest, LifecycleHook, UpdateLifecycleHookRequest};
@@ -69,9 +71,10 @@ impl List for Hooks {
 }
 
 impl Read for Hooks {
+    type Filter = NoFilter;
     type Answer = LifecycleHook;
 
-    async fn read(&self, id: Uuid) -> Result<LifecycleHook> {
+    async fn read(&self, id: Uuid, _: NoFilter) -> Result<LifecycleHook> {
         let found = self.0.get_lifecycle_hook(id).await?;
         found.ok_or_else(|| AppError::NotFound("Lifecycle hook not found".into()))
     }

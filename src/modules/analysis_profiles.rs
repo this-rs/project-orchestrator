@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{create, delete, list, read, serve};
-use super::{Create, Delete, Domain, Entity, List, Read, Resource, Result, Written};
+use super::{Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::graph::models::{AnalysisProfile, FusionWeights};
@@ -67,9 +67,10 @@ impl List for Profiles {
 }
 
 impl Read for Profiles {
+    type Filter = NoFilter;
     type Answer = AnalysisProfile;
 
-    async fn read(&self, id: String) -> Result<AnalysisProfile> {
+    async fn read(&self, id: String, _: NoFilter) -> Result<AnalysisProfile> {
         let found = self.0.get_analysis_profile(&id).await?;
         found.ok_or_else(|| AppError::NotFound(format!("Analysis profile '{id}' not found")))
     }

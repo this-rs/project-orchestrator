@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{change, create, delete, list, read, serve};
+use super::{change, create, delete, list, read, serve, under};
 use super::{
     Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
@@ -70,9 +70,10 @@ impl List for Constraints {
 }
 
 impl Read for Constraints {
+    type Filter = NoFilter;
     type Answer = ConstraintNode;
 
-    async fn read(&self, id: Uuid) -> Result<ConstraintNode> {
+    async fn read(&self, id: Uuid, _: NoFilter) -> Result<ConstraintNode> {
         let found = self.0.get_constraint(id).await?;
         found.ok_or_else(|| AppError::NotFound("Constraint not found".into()))
     }
@@ -89,13 +90,7 @@ impl Create for Constraints {
     ) -> Result<Written<ConstraintNode>> {
         let constraint = ConstraintNode::new(req.constraint_type, req.description, req.enforced_by);
         let written = self.0.create_constraint(plan_id, &constraint).await;
-        written.map_err(|e| {
-            if e.to_string().contains("not found in Neo4j") {
-                AppError::NotFound(format!("Plan {plan_id} not found"))
-            } else {
-                AppError::Internal(e)
-            }
-        })?;
+        written.map_err(under("Plan", plan_id))?;
         let kind = constraint.constraint_type.to_string();
         Ok(Written {
             event: Self::event(constraint.id, CrudAction::Created)

@@ -186,9 +186,10 @@ impl List for Environments {
 }
 
 impl Read for Environments {
+    type Filter = NoFilter;
     type Answer = EnvironmentNode;
 
-    async fn read(&self, id: Uuid) -> Result<EnvironmentNode> {
+    async fn read(&self, id: Uuid, _: NoFilter) -> Result<EnvironmentNode> {
         environment(&*self.0, id).await
     }
 }

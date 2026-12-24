@@ -3,7 +3,6 @@
 use crate::neo4j::traits::*;
 
 use crate::api::{
-    workspace_handlers::{MilestonePlanSummary, MilestoneStepSummary, MilestoneTaskSummary},
     PaginatedResponse, PaginationParams, PriorityFilter, SearchFilter, StatusFilter, TagsFilter,
 };
 use crate::auth::extractor::AuthUser;
@@ -11,10 +10,10 @@ use crate::chat::ChatManager;
 use crate::events::{ChatTransport, EventEmitter, HybridEmitter};
 use crate::graph::algorithms::add_thermal_noise;
 use crate::identity::InstanceIdentity;
+use crate::modules::milestones::MilestoneProgress;
 use crate::neo4j::models::{
     AffectsRelation, CommitNode, DecisionNode, DecisionStatus, DecisionTimelineEntry,
-    MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ReleaseNode, StepNode, TaskNode,
-    TaskStatus, TaskWithPlan,
+    MilestoneNode, PlanNode, PlanStatus, ReleaseNode, StepNode, TaskNode, TaskStatus, TaskWithPlan,
 };
 use crate::neo4j::plan::{compute_file_conflicts, WaveComputationResult};
 
@@ -6503,363 +6502,8 @@ pub async fn acknowledge_alert(
 }
 
 // ============================================================================
-// Milestones
+// Progress
 // ============================================================================
-
-/// Request to create a milestone
-#[derive(Deserialize)]
-pub struct CreateMilestoneRequest {
-    pub title: String,
-    pub description: Option<String>,
-    pub target_date: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// Create a milestone for a project
-pub async fn create_milestone(
-    State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
-    Json(req): Json<CreateMilestoneRequest>,
-) -> Result<Json<MilestoneNode>, AppError> {
-    let milestone = MilestoneNode {
-        id: Uuid::new_v4(),
-        title: req.title,
-        description: req.description,
-        status: MilestoneStatus::Open,
-        target_date: req.target_date,
-        closed_at: None,
-        created_at: chrono::Utc::now(),
-        project_id,
-    };
-
-    state.orchestrator.create_milestone(&milestone).await?;
-    state.event_bus.emit_created(
-        crate::events::EntityType::Milestone,
-        &milestone.id.to_string(),
-        serde_json::json!({"title": &milestone.title, "description": &milestone.description}),
-        Some(project_id.to_string()),
-    );
-    Ok(Json(milestone))
-}
-
-/// List milestones for a project
-/// Query parameters for listing milestones
-#[derive(Debug, Deserialize, Default)]
-pub struct MilestonesListQuery {
-    #[serde(flatten)]
-    pub pagination: PaginationParams,
-    #[serde(flatten)]
-    pub status_filter: StatusFilter,
-}
-
-pub async fn list_milestones(
-    State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
-    Query(query): Query<MilestonesListQuery>,
-) -> Result<Json<PaginatedResponse<MilestoneNode>>, AppError> {
-    query.pagination.validate().map_err(AppError::BadRequest)?;
-
-    let (milestones, total) = state
-        .orchestrator
-        .neo4j()
-        .list_milestones_filtered(
-            project_id,
-            query.status_filter.to_vec(),
-            query.pagination.validated_limit(),
-            query.pagination.offset,
-            query.pagination.sort_by.as_deref(),
-            &query.pagination.sort_order,
-        )
-        .await?;
-
-    Ok(Json(PaginatedResponse::new(
-        milestones,
-        total,
-        query.pagination.validated_limit(),
-        query.pagination.offset,
-    )))
-}
-
-/// Request to update a milestone
-#[derive(Deserialize)]
-pub struct UpdateMilestoneRequest {
-    pub status: Option<MilestoneStatus>,
-    pub target_date: Option<chrono::DateTime<chrono::Utc>>,
-    pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub title: Option<String>,
-    pub description: Option<String>,
-}
-
-/// Update a milestone
-pub async fn update_milestone(
-    State(state): State<OrchestratorState>,
-    Path(milestone_id): Path<Uuid>,
-    Json(req): Json<UpdateMilestoneRequest>,
-) -> Result<StatusCode, AppError> {
-    let status_change = if let Some(ref new_status_val) = req.status {
-        let old_status = state
-            .orchestrator
-            .neo4j()
-            .get_milestone(milestone_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|m| m.status.to_string())
-            .unwrap_or_default();
-        let new_status = new_status_val.to_string();
-        Some((old_status, new_status))
-    } else {
-        None
-    };
-    let payload = serde_json::json!({
-        "title": &req.title,
-        "description": &req.description,
-    });
-    state
-        .orchestrator
-        .update_milestone(
-            milestone_id,
-            req.status,
-            req.target_date,
-            req.closed_at,
-            req.title,
-            req.description,
-        )
-        .await?;
-    if let Some((old_status, new_status)) = status_change {
-        state.event_bus.emit_status_changed(
-            crate::events::EntityType::Milestone,
-            &milestone_id.to_string(),
-            &old_status,
-            &new_status,
-            None,
-        );
-    } else {
-        state.event_bus.emit_updated(
-            crate::events::EntityType::Milestone,
-            &milestone_id.to_string(),
-            payload,
-            None,
-        );
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Delete a milestone
-pub async fn delete_milestone(
-    State(state): State<OrchestratorState>,
-    Path(milestone_id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
-    state.orchestrator.delete_milestone(milestone_id).await?;
-    state.event_bus.emit_deleted(
-        crate::events::EntityType::Milestone,
-        &milestone_id.to_string(),
-        None,
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Request to add a task to a milestone
-#[derive(Deserialize)]
-pub struct AddTaskToMilestoneRequest {
-    pub task_id: Uuid,
-}
-
-/// Add a task to a milestone
-pub async fn add_task_to_milestone(
-    State(state): State<OrchestratorState>,
-    Path(milestone_id): Path<Uuid>,
-    Json(req): Json<AddTaskToMilestoneRequest>,
-) -> Result<StatusCode, AppError> {
-    state
-        .orchestrator
-        .add_task_to_milestone(milestone_id, req.task_id)
-        .await?;
-    state.event_bus.emit_linked(
-        crate::events::EntityType::Milestone,
-        &milestone_id.to_string(),
-        crate::events::EntityType::Task,
-        &req.task_id.to_string(),
-        None,
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Request body for linking a plan to a milestone
-#[derive(Deserialize)]
-pub struct LinkPlanToMilestoneRequest {
-    pub plan_id: Uuid,
-}
-
-/// Link a plan to a project milestone
-pub async fn link_plan_to_milestone(
-    State(state): State<OrchestratorState>,
-    Path(milestone_id): Path<Uuid>,
-    Json(req): Json<LinkPlanToMilestoneRequest>,
-) -> Result<StatusCode, AppError> {
-    state
-        .orchestrator
-        .link_plan_to_milestone(req.plan_id, milestone_id)
-        .await?;
-    state.event_bus.emit_linked(
-        crate::events::EntityType::Milestone,
-        &milestone_id.to_string(),
-        crate::events::EntityType::Plan,
-        &req.plan_id.to_string(),
-        None,
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Unlink a plan from a project milestone
-pub async fn unlink_plan_from_milestone(
-    State(state): State<OrchestratorState>,
-    Path((milestone_id, plan_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, AppError> {
-    state
-        .orchestrator
-        .unlink_plan_from_milestone(plan_id, milestone_id)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Milestone details response
-#[derive(Serialize)]
-pub struct MilestoneDetailsResponse {
-    pub milestone: MilestoneNode,
-    pub plans: Vec<MilestonePlanSummary>,
-    pub tasks: Vec<TaskNode>,
-    pub progress: MilestoneProgressResponse,
-}
-
-/// Query parameters for GET /api/milestones/:id
-#[derive(Deserialize)]
-pub struct MilestoneGetQuery {
-    /// Include the flat top-level tasks list in the response (default: true for backward compat).
-    /// The hierarchical plans → tasks → steps are always returned regardless.
-    pub include_tasks: Option<bool>,
-}
-
-/// Get milestone details
-pub async fn get_milestone(
-    State(state): State<OrchestratorState>,
-    Path(milestone_id): Path<Uuid>,
-    Query(query): Query<MilestoneGetQuery>,
-) -> Result<Json<MilestoneDetailsResponse>, AppError> {
-    let neo4j = state.orchestrator.neo4j();
-    let include_tasks = query.include_tasks.unwrap_or(true);
-
-    // Fetch milestone node — use lightweight query when flat tasks are not needed
-    let (milestone, flat_tasks) = if include_tasks {
-        let (m, tasks) = neo4j
-            .get_milestone_details(milestone_id)
-            .await?
-            .ok_or(AppError::NotFound("Milestone not found".into()))?;
-        (m, tasks)
-    } else {
-        let m = neo4j
-            .get_milestone(milestone_id)
-            .await?
-            .ok_or(AppError::NotFound("Milestone not found".into()))?;
-        (m, vec![])
-    };
-
-    // Always load plans → tasks → steps hierarchy
-    let tasks_with_plan = neo4j.get_milestone_tasks_with_plans(milestone_id).await?;
-
-    let (total, completed, in_progress, pending) =
-        neo4j.get_milestone_progress(milestone_id).await?;
-
-    let percentage = if total > 0 {
-        (completed as f64 / total as f64) * 100.0
-    } else {
-        0.0
-    };
-
-    let mut steps_map = neo4j.get_milestone_steps_batch(milestone_id).await?;
-
-    let mut plan_order: Vec<Uuid> = Vec::new();
-    let mut plan_map: std::collections::HashMap<
-        Uuid,
-        (String, Option<String>, Vec<MilestoneTaskSummary>),
-    > = std::collections::HashMap::new();
-
-    for twp in tasks_with_plan {
-        let steps = steps_map
-            .remove(&twp.task.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| MilestoneStepSummary {
-                id: s.id.to_string(),
-                order: s.order,
-                description: s.description,
-                status: serde_json::to_value(&s.status)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-                verification: s.verification,
-            })
-            .collect();
-
-        let task_summary = MilestoneTaskSummary {
-            id: twp.task.id.to_string(),
-            title: twp.task.title,
-            description: twp.task.description,
-            status: serde_json::to_value(&twp.task.status)
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_string(),
-            priority: twp.task.priority,
-            tags: twp.task.tags,
-            created_at: twp.task.created_at.to_rfc3339(),
-            completed_at: twp.task.completed_at.map(|dt| dt.to_rfc3339()),
-            steps,
-        };
-
-        let entry = plan_map.entry(twp.plan_id).or_insert_with(|| {
-            plan_order.push(twp.plan_id);
-            (twp.plan_title.clone(), twp.plan_status.clone(), vec![])
-        });
-        entry.2.push(task_summary);
-    }
-
-    let plans: Vec<MilestonePlanSummary> = plan_order
-        .into_iter()
-        .filter_map(|pid| {
-            let (title, status, tasks) = plan_map.remove(&pid)?;
-            Some(MilestonePlanSummary {
-                id: pid.to_string(),
-                title,
-                status,
-                tasks,
-            })
-        })
-        .collect();
-
-    Ok(Json(MilestoneDetailsResponse {
-        milestone,
-        plans,
-        tasks: flat_tasks,
-        progress: MilestoneProgressResponse {
-            total,
-            completed,
-            in_progress,
-            pending,
-            percentage,
-        },
-    }))
-}
-
-/// Milestone progress response
-#[derive(Serialize)]
-pub struct MilestoneProgressResponse {
-    pub total: u32,
-    pub completed: u32,
-    pub in_progress: u32,
-    pub pending: u32,
-    pub percentage: f64,
-}
 
 /// Query parameters for GET /api/progress
 #[derive(Debug, Deserialize)]
@@ -6916,32 +6560,6 @@ pub async fn get_progress_batch(
             })
             .collect(),
     ))
-}
-
-/// Get milestone progress
-pub async fn get_milestone_progress(
-    State(state): State<OrchestratorState>,
-    Path(milestone_id): Path<Uuid>,
-) -> Result<Json<MilestoneProgressResponse>, AppError> {
-    let (total, completed, in_progress, pending) = state
-        .orchestrator
-        .neo4j()
-        .get_milestone_progress(milestone_id)
-        .await?;
-
-    let percentage = if total > 0 {
-        (completed as f64 / total as f64) * 100.0
-    } else {
-        0.0
-    };
-
-    Ok(Json(MilestoneProgressResponse {
-        total,
-        completed,
-        in_progress,
-        pending,
-        percentage,
-    }))
 }
 
 // ============================================================================
@@ -8392,7 +8010,7 @@ pub async fn predict_plan_run(
 pub struct RoadmapMilestone {
     pub milestone: MilestoneNode,
     pub tasks: Vec<TaskNode>,
-    pub progress: MilestoneProgressResponse,
+    pub progress: MilestoneProgress,
 }
 
 /// Release with tasks and commits for roadmap view
@@ -8442,23 +8060,10 @@ pub async fn get_project_roadmap(
     let milestone_nodes = neo4j.list_project_milestones(project_id).await?;
     let mut milestones = Vec::new();
     for m in milestone_nodes {
-        let tasks = neo4j.get_milestone_tasks(m.id).await?;
-        let (total, completed, in_progress, pending) = neo4j.get_milestone_progress(m.id).await?;
-        let percentage = if total > 0 {
-            (completed as f64 / total as f64) * 100.0
-        } else {
-            0.0
-        };
         milestones.push(RoadmapMilestone {
+            tasks: neo4j.get_milestone_tasks(m.id).await?,
+            progress: neo4j.get_milestone_progress(m.id).await?.into(),
             milestone: m,
-            tasks,
-            progress: MilestoneProgressResponse {
-                total,
-                completed,
-                in_progress,
-                pending,
-                percentage,
-            },
         });
     }
 
@@ -11967,7 +11572,6 @@ pub(crate) mod tests {
     // ================================================================
 
     use crate::api::routes::create_router;
-    use crate::neo4j::models::MilestoneStatus;
     use crate::orchestrator::{FileWatcher, Orchestrator};
     use crate::test_helpers::{
         mock_app_state, test_bearer_token, test_milestone, test_plan, test_project, test_step,
@@ -12208,57 +11812,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), HttpStatus::BAD_REQUEST);
-    }
-
-    #[test]
-    fn test_milestone_details_response_serialization() {
-        let milestone = MilestoneNode {
-            id: uuid::Uuid::new_v4(),
-            project_id: uuid::Uuid::new_v4(),
-            title: "Test".to_string(),
-            description: Some("Description".to_string()),
-            status: MilestoneStatus::Open,
-            target_date: None,
-            closed_at: None,
-            created_at: chrono::Utc::now(),
-        };
-        let response = MilestoneDetailsResponse {
-            milestone,
-            plans: vec![],
-            tasks: vec![],
-            progress: MilestoneProgressResponse {
-                total: 5,
-                completed: 3,
-                in_progress: 1,
-                pending: 1,
-                percentage: 60.0,
-            },
-        };
-        let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["progress"]["total"], 5);
-        assert_eq!(json["progress"]["completed"], 3);
-        assert_eq!(json["progress"]["in_progress"], 1);
-        assert_eq!(json["progress"]["pending"], 1);
-        assert_eq!(json["progress"]["percentage"], 60.0);
-        assert!(json["plans"].is_array());
-        assert!(json["tasks"].is_array());
-    }
-
-    #[test]
-    fn test_milestone_progress_response_fields() {
-        let response = MilestoneProgressResponse {
-            total: 10,
-            completed: 4,
-            in_progress: 3,
-            pending: 3,
-            percentage: 40.0,
-        };
-        let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["total"], 10);
-        assert_eq!(json["completed"], 4);
-        assert_eq!(json["in_progress"], 3);
-        assert_eq!(json["pending"], 3);
-        assert_eq!(json["percentage"], 40.0);
     }
 
     // ================================================================

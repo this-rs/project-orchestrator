@@ -20,6 +20,7 @@ mod analysis_profiles;
 mod constraints;
 mod environments;
 mod lifecycle_hooks;
+pub mod milestones;
 mod releases;
 
 use std::future::Future;
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use this::prelude::{
     EntityDescriptor, EntityRegistry, InMemoryLinkService, LinksConfig, Module, ServerBuilder,
 };
+use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudEvent, EventEmitter, HybridEmitter};
@@ -52,6 +54,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         lifecycle_hooks::domain(state),
         analysis_profiles::domain(state),
         releases::domain(state),
+        milestones::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -180,9 +183,15 @@ trait List: Resource {
 
 /// `GET` of one.
 trait Read: Resource {
+    /// The query string.
+    type Filter: DeserializeOwned + Send;
     type Answer: Serialize;
 
-    fn read(&self, id: Self::Id) -> impl Future<Output = Result<Self::Answer>> + Send;
+    fn read(
+        &self,
+        id: Self::Id,
+        filter: Self::Filter,
+    ) -> impl Future<Output = Result<Self::Answer>> + Send;
 }
 
 /// `POST` under a parent.
@@ -239,9 +248,17 @@ trait Delete: Resource {
     fn delete(&self, id: Self::Id) -> impl Future<Output = Result<CrudEvent>> + Send;
 }
 
-/// A list without a filter: what the query string holds is ignored.
+/// A read without a filter: what the query string holds is ignored.
 #[derive(Deserialize)]
 struct NoFilter {}
+
+/// What a write under a parent answers when the store refuses it: 404 when the parent is not there.
+fn under(kind: &'static str, id: Uuid) -> impl FnOnce(anyhow::Error) -> AppError {
+    move |refused| match refused.to_string().contains("not found in Neo4j") {
+        true => AppError::NotFound(format!("{kind} {id} not found")),
+        false => AppError::Internal(refused),
+    }
+}
 
 // ============================================================================
 // The API of PO over them
@@ -280,8 +297,9 @@ async fn list<R: List>(
 async fn read<R: Read>(
     State(served): State<Served<R>>,
     Path(id): Path<R::Id>,
+    Query(filter): Query<R::Filter>,
 ) -> Result<Json<R::Answer>> {
-    Ok(Json(served.resource.read(id).await?))
+    Ok(Json(served.resource.read(id, filter).await?))
 }
 
 async fn create<R: Create>(

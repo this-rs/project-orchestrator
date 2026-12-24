@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, serve};
-use super::{Add, Change, Create, Delete, Domain, Entity, List, Read, Resource, Result, Written};
+use super::{add, change, create, delete, list, read, serve, under};
+use super::{
+    Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
+};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
@@ -117,9 +119,10 @@ pub struct ReleaseDetailsResponse {
 }
 
 impl Read for Releases {
+    type Filter = NoFilter;
     type Answer = ReleaseDetailsResponse;
 
-    async fn read(&self, id: Uuid) -> Result<ReleaseDetailsResponse> {
+    async fn read(&self, id: Uuid, _: NoFilter) -> Result<ReleaseDetailsResponse> {
         let found = self.0.get_release_details(id).await?;
         let (release, tasks, commits) =
             found.ok_or_else(|| AppError::NotFound("Release not found".into()))?;
@@ -161,13 +164,7 @@ impl Create for Releases {
             project_id,
         };
         let written = self.0.create_release(&release).await;
-        written.map_err(|e| {
-            if e.to_string().contains("not found in Neo4j") {
-                AppError::NotFound(format!("Project {project_id} not found"))
-            } else {
-                AppError::Internal(e)
-            }
-        })?;
+        written.map_err(under("Project", project_id))?;
         Ok(Written {
             event: event(release.id, CrudAction::Created)
                 .with_payload(json!({"version": release.version, "title": release.title}))

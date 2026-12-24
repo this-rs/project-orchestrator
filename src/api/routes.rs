@@ -787,11 +787,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/vault/agent/available",
             get(vault_handlers::agent_available),
         )
-        // Milestones (by project_id)
-        .route(
-            "/api/projects/{project_id}/milestones",
-            get(handlers::list_milestones).post(handlers::create_milestone),
-        )
         // Roadmap (aggregated view), by id or by slug
         .route(
             "/api/projects/{project}/roadmap",
@@ -1077,30 +1072,7 @@ fn protected_routes() -> Router<OrchestratorState> {
         )
         // Sync
         .route("/api/sync", post(handlers::sync_directory))
-        // Milestones
-        .route(
-            "/api/milestones/{milestone_id}",
-            get(handlers::get_milestone)
-                .patch(handlers::update_milestone)
-                .delete(handlers::delete_milestone),
-        )
-        .route(
-            "/api/milestones/{milestone_id}/tasks",
-            post(handlers::add_task_to_milestone),
-        )
-        .route(
-            "/api/milestones/{milestone_id}/plans",
-            post(handlers::link_plan_to_milestone),
-        )
-        .route(
-            "/api/milestones/{milestone_id}/plans/{plan_id}",
-            delete(handlers::unlink_plan_from_milestone),
-        )
         .route("/api/progress", get(handlers::get_progress_batch))
-        .route(
-            "/api/milestones/{milestone_id}/progress",
-            get(handlers::get_milestone_progress),
-        )
         // Commits
         .route("/api/commits", post(handlers::create_commit))
         .route(
