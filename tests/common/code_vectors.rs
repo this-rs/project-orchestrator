@@ -16,6 +16,7 @@ use super::analysis::a_plan;
 use super::code_graph::{a_file, a_function, CodeBase};
 use super::knowledge::{a_dated_decision, a_full_note, a_session};
 use super::vectors::{close, Around};
+use super::whole;
 
 fn at(seconds: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
@@ -525,11 +526,7 @@ pub async fn check_what_waits_for_a_synapse(store: &dyn GraphStore) {
         let ids = notes.into_iter().map(|n| n.id);
         ids.filter(|id| all.contains(id)).collect()
     };
-    let (lacking, total) = store
-        .list_notes_without_embedding(1_000_000, 0)
-        .await
-        .unwrap();
-    assert_eq!(lacking.len(), total);
+    let lacking = whole(|| store.list_notes_without_embedding(1_000_000, 0)).await;
     assert_eq!(ids(lacking), [without]);
     let waiting = |limit, offset, project| async move {
         let waiting = store.list_notes_needing_synapses(limit, offset, project);

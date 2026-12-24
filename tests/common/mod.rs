@@ -27,3 +27,18 @@ pub mod throwaway;
 pub mod trajectories;
 pub mod triggers;
 pub mod vectors;
+
+/// A list over the whole base, once its total is its own. Neo4j counts, then lists, and the tests that run
+/// beside this one write in the same base: something may come or go in between.
+pub async fn whole<T, F>(list: impl Fn() -> F) -> Vec<T>
+where
+    F: std::future::Future<Output = anyhow::Result<(Vec<T>, usize)>>,
+{
+    for _ in 0..100 {
+        let (told, total) = list().await.unwrap();
+        if told.len() == total {
+            return told;
+        }
+    }
+    panic!("the total is never that of the list")
+}
