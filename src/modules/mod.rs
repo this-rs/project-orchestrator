@@ -3,8 +3,8 @@
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
 //! of the framework puts them together ([`routes`]). It implements the operations that it has
 //! ([`List`], [`Read`], [`Create`], [`Sign`], [`Add`], [`Update`], [`Change`], [`Amend`], [`Delete`],
-//! [`Draw`], [`Erase`], [`Run`], [`Act`]), and the handlers below, the same for every domain, turn them into the
-//! API of PO.
+//! [`Remove`], [`Draw`], [`Erase`], [`Run`], [`Act`]), and the handlers below, the same for every domain, turn them
+//! into the API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -27,6 +27,7 @@ mod environments;
 mod event_triggers;
 mod lifecycle_hooks;
 pub mod milestones;
+mod personas;
 pub(crate) mod plans;
 mod releases;
 pub mod resources;
@@ -83,6 +84,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         tasks::domain(state),
         plans::domain(state),
         day_plan::domain(state),
+        personas::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -331,11 +333,28 @@ trait Delete: Resource {
     fn delete(&self, id: Self::Id) -> impl Future<Output = Result<CrudEvent>> + Send;
 }
 
-/// `POST` that asks for nothing more than what its path says: a computation, which answers what it did.
+/// `DELETE` under a parent, of what the request says: a name that does not fit in a path.
+trait Remove: Resource {
+    type Request: DeserializeOwned + Send;
+
+    fn remove(
+        &self,
+        parent: Self::Parent,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+}
+
+/// `POST` that asks for nothing more than what its path and its query say: a computation, which answers what it did.
 trait Run: Resource {
+    /// The query string.
+    type Filter: DeserializeOwned + Send;
     type Answer: Serialize;
 
-    fn run(&self, on: Self::Parent) -> impl Future<Output = Result<Self::Answer>> + Send;
+    fn run(
+        &self,
+        on: Self::Parent,
+        filter: Self::Filter,
+    ) -> impl Future<Output = Result<Self::Answer>> + Send;
 }
 
 /// `POST` of an edge of the graph, from what the path names to what the request does. Those who look at the graph are
@@ -498,11 +517,21 @@ async fn delete<R: Delete>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn remove<R: Remove>(
+    State(served): State<Served<R>>,
+    Path(parent): Path<R::Parent>,
+    Json(request): Json<R::Request>,
+) -> Result<StatusCode> {
+    served.tell([served.resource.remove(parent, request).await?]);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn run<R: Run>(
     State(served): State<Served<R>>,
     Path(on): Path<R::Parent>,
+    Query(filter): Query<R::Filter>,
 ) -> Result<Json<R::Answer>> {
-    Ok(Json(served.resource.run(on).await?))
+    Ok(Json(served.resource.run(on, filter).await?))
 }
 
 async fn act<R: Act>(State(served): State<Served<R>>, Path(id): Path<R::Id>) -> Result<Response> {

@@ -382,9 +382,10 @@ impl List for Topology {
 /// From the source trees of its projects, as after each sync: this is for who will not wait for the next one.
 /// Nothing changes when there is nothing new.
 impl Run for Topology {
+    type Filter = NoFilter;
     type Answer = DerivationOutcome;
 
-    async fn run(&self, slug: String) -> Result<DerivationOutcome> {
+    async fn run(&self, slug: String, _: NoFilter) -> Result<DerivationOutcome> {
         let workspace = workspace(&*self.0, &slug).await?;
         Ok(derive_and_store_workspace(self.0.clone(), workspace.id).await?)
     }
