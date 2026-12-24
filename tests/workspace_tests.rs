@@ -65,6 +65,7 @@ fn test_config() -> Config {
         storage_backend: project_orchestrator::storage::DEFAULT_BACKEND.to_string(),
         storage_obrain_path: None,
         storage_migration: project_orchestrator::StorageMigrationConfig::default(),
+        read_only: false,
         storage_obrain_create: false,
         log: Default::default(),
         neural_routing: Default::default(),

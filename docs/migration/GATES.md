@@ -327,11 +327,11 @@ Chaque réponse est comparée comme celles de G6 (`oracle.py`), avec les mêmes 
 des réponses vides, des refus et des recherches sans premier : ils passent quand ils sont les mêmes des deux côtés. La
 commande finit en échec s'il reste une divergence.
 
-**Ce qui le prouve.** Le job `Parité REST` rejoue sur les deux serveurs les lectures que le journal de la copie a gardées.
+**Ce qui le prouve.** Le job `Parité REST` rejoue les lectures du banc sur les deux bases, par les commandes de la
+répétition (plus bas).
 
-**Ce qui reste** : un vrai jour, sur la copie de la vraie base. Garder le journal d'un jour ; arrêter PO ; faire la copie ;
-démarrer un PO sur chacune des deux bases, et rejouer. Le journal nomme des personnes, des projets et ce qu'elles
-cherchent : il ne va pas dans le dépôt.
+**Ce qui reste** : un vrai jour, sur la copie de la vraie base. Le journal nomme des personnes, des projets et ce
+qu'elles cherchent : il ne va pas dans le dépôt.
 
 **La conception du 24/11 (`859da3d6`) est remplacée.** Son premier niveau comparait des requêtes Cypher traduites pour
 Obrain : l'adaptateur n'en envoie aucune. Le deuxième posait chaque lecture à l'autre moteur, en direct. Or aucune
@@ -386,6 +386,34 @@ rejeu, et le refus des domaines sans inverse prouvé. Elle écartait la recopie 
 second chemin de migration avant de pouvoir livrer quoi que ce soit. Ce chemin existe maintenant, il ne demande
 aucun journal, et un écrivain inconnu ne lui échappe pas : tout ce que la base tient est rendu, qui que ce soit
 qui l'ait écrit. Il n'y a plus de cas où le retour est une simple variable : PO écrit dès son premier démarrage.
+
+### La répétition de la bascule (G7 à G10, sur la vraie base)
+
+Tout ce que la CI prouve sur une petite base se joue sur une copie de la vraie, en trois commandes. Il faut :
+
+- le journal d'un jour de PO, gardé avec `RUST_LOG=info,tower_http=debug` ;
+- une copie du Neo4j et une du Meilisearch, prises PO arrêté et servies sur d'autres ports que ceux qui servent ;
+- pour la troisième, un Neo4j et un Meilisearch vides ;
+- PO compilé avec Obrain : `cargo build --release --features obrain-backend` ;
+- de la place : environ 12 Go pour la base Obrain, et autant pendant le retour.
+
+```
+export NEO4J_URI=<la copie> NEO4J_USER=… NEO4J_PASSWORD=… MEILISEARCH_URL=<la copie> MEILISEARCH_KEY=…
+repeter() { python3 tests/parite/parite_rest.py repeter "$1" target/release/orchestrator <dossier> "${@:2}"; }
+
+repeter copie                 # copie, relit, compare ; combien de temps, de mémoire, de disque
+repeter lectures <journal>    # le jour rejoué sur Neo4j et sur sa copie, chaque divergence classée
+export NEO4J_URI=<le Neo4j vide> MEILISEARCH_URL=<le Meilisearch vide>
+repeter retour <journal>      # rend tout, relit, compare, et rejoue le jour encore
+```
+
+`<dossier>/repetition.md` garde les mesures. Chaque commande finit en échec si quelque chose diffère.
+
+**Rien ne part deux fois.** Les PO de la répétition démarrent avec `serve --read-only` : ils refusent toute écriture, et ne
+lancent ni plan programmé, ni tour d'agent interrompu, ni déclencheur, ni serveur MCP, ni entretien. Sans cela, un second
+PO sur les mêmes données referait ce que le premier a commencé. Une adresse sur le port de ce qui sert est refusée.
+
+La CI joue ces mêmes commandes à chaque PR qui touche la copie ou le banc, sur la petite base.
 
 ### G11 — stabilité des tests
 `kill9_during_creations…` échouait au hasard, de trois façons :
