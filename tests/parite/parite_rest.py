@@ -3,6 +3,7 @@
 mêmes données, rendent les mêmes réponses.
 
     parite_rest.py peupler  <url> <dépôt> <monde.json> [<suffixe>]
+    parite_rest.py attendre <url>
     parite_rest.py relever  <url> <monde.json> <relevé.json>
     parite_rest.py comparer <relevé de la source> <relevé de la copie> [<rapport.md>]
     parite_rest.py formes   <forme de la source> <forme de la base rendue>
@@ -12,6 +13,8 @@ mêmes données, rendent les mêmes réponses.
 donné, ce qui l'entoure, et des conversations avec le modèle de `modele_d_essai.py`. Il échoue si une écriture
 est refusée. Il parle au nom d'un compte que la configuration du serveur doit connaître (`serveur_po.py`).
 
+`attendre` rend la main quand l'analyse du code de chaque projet a suivi sa dernière synchronisation.
+
 `relever` lit toutes les routes GET de `docs/parity/inventory.tsv`, avec leurs paramètres (`lectures.py`).
 
 `comparer` classe chaque route (`oracle.py`), et finit en échec s'il reste un écart sans raison écrite
@@ -19,6 +22,7 @@ est refusée. Il parle au nom d'un compte que la configuration du serveur doit c
 
     identique         la même réponse, et elle dit quelque chose
     ordre             les mêmes éléments, dans un autre ordre
+    approchée         d'autres voisins, au moins aussi proches : Neo4j les cherche à peu près
     valeur            une réponse différente
     classement        la première réponse d'une recherche n'est pas la même, ou n'est pas seule devant
     état, panne       deux codes HTTP différents, ou une erreur du serveur, même des deux côtés
@@ -35,11 +39,12 @@ import sys
 
 from formes import formes, schema
 from lectures import relever
-from monde import peupler
+from monde import attendre, peupler
 from oracle import comparer
 
 COMMANDES = {
     "peupler": (peupler, 3, 4),
+    "attendre": (attendre, 1, 1),
     "relever": (relever, 3, 3),
     "comparer": (comparer, 2, 3),
     "formes": (formes, 2, 2),

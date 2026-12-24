@@ -57,9 +57,11 @@ lancer() {
 declare -A PO
 arreter() { local port; for port in "$@"; do kill "${PO[$port]}"; wait "${PO[$port]}" 2> /dev/null || true; done; }
 
-# Le serveur range au démarrage ce qui a vieilli, et le dit : il a fini quand son journal se tait.
+# calme <journal> <url> : le serveur range au démarrage ce qui a vieilli, et le dit : il a fini quand son journal se
+# tait. L'analyse du code, elle, ne dit rien tant qu'elle dure.
 calme() {
   local journal="$DOSSIER/$1.log" taille=-1 depuis=0
+  banc attendre "$2"
   for _ in $(seq 300); do
     if [ "$(stat -c %s "$journal")" = "$taille" ]; then
       depuis=$((depuis + 1)); [ "$depuis" -ge 15 ] && return
@@ -76,11 +78,11 @@ banc() { python3 "$BANC/parite_rest.py" "$@"; }
 if [ "${3:-}" = retour ]; then
   # La base copiée reçoit un second monde, écrit sur Obrain seul ; puis tout revient.
   git clone -q "$RACINE" "$DOSSIER/depot-bis"
-  lancer "$PORT_COPIE" avant STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant
+  lancer "$PORT_COPIE" avant STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant "$URL_COPIE"
   banc peupler "$URL_COPIE" "$DOSSIER/depot-bis" "$DOSSIER/monde-bis.json" -bis
   arreter "$PORT_COPIE"
   # Un démarrage de plus : ce qu'il range ou recalcule est fait avant que tout revienne, et non deux fois après.
-  lancer "$PORT_COPIE" avant-rangee STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant-rangee
+  lancer "$PORT_COPIE" avant-rangee STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant-rangee "$URL_COPIE"
   arreter "$PORT_COPIE"
   cp -r "$DOSSIER/base" "$DOSSIER/temoin"
   lancer "$PORT" rendue STORAGE_BACKEND=default STORAGE_OBRAIN_PATH="$DOSSIER/base" STORAGE_MIGRATION_FROM=obrain
@@ -88,7 +90,7 @@ if [ "${3:-}" = retour ]; then
     { echo "rien n'est revenu :" >&2; tail -50 "$DOSSIER/rendue.log" >&2; exit 1; }
   # La même base, comme elle était, servie par Obrain au même moment.
   lancer "$PORT_COPIE" temoin STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/temoin"
-  calme rendue; calme temoin
+  calme rendue "$URL"; calme temoin "$URL_COPIE"
   for monde in monde monde-bis; do
     banc relever "$URL_COPIE" "$DOSSIER/$monde.json" "$DOSSIER/$monde-avant.json"
     banc relever "$URL" "$DOSSIER/$monde.json" "$DOSSIER/$monde-rendu.json"
@@ -101,18 +103,18 @@ if [ "${3:-}" = retour ]; then
   exit $etat
 fi
 
-lancer "$PORT" source; calme source
+lancer "$PORT" source; calme source "$URL"
 banc peupler "$URL" "$RACINE" "$DOSSIER/monde.json"
 arreter "$PORT"
 # Un démarrage de plus, pour que la copie parte d'une base rangée comme la source le sera.
-lancer "$PORT" source-rangee; calme source-rangee
+lancer "$PORT" source-rangee; calme source-rangee "$URL"
 arreter "$PORT"
 lancer "$PORT_COPIE" copie STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base" STORAGE_MIGRATION_FROM=default
 grep -q '"storage_backend":"obrain"\|storage backend: obrain' "$DOSSIER/copie.log" ||
   { echo "la copie n'est pas servie :" >&2; tail -50 "$DOSSIER/copie.log" >&2; exit 1; }
 # La source repart au même moment : ce qui s'use avec le temps s'use autant des deux côtés.
 lancer "$PORT" source-relue
-calme copie; calme source-relue
+calme copie "$URL_COPIE"; calme source-relue "$URL"
 banc relever "$URL_COPIE" "$DOSSIER/monde.json" "$DOSSIER/copie.json"
 banc relever "$URL" "$DOSSIER/monde.json" "$DOSSIER/source.json"
 arreter "$PORT" "$PORT_COPIE"

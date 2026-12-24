@@ -14,6 +14,8 @@ from lectures import routes_lues, trie
 # Deux nombres sont proches quand ils ne diffèrent pas de plus que cela, en proportion : les deux serveurs démarrent à
 # quelques secondes l'un de l'autre, et ce qui en vient additionne l'usure de plusieurs liens.
 PROCHE = 3e-4
+# De combien, au plus, Neo4j arrondit la note d'un voisin.
+ARRONDI = 0.01
 # Une route est dite plus lente quand la copie met plus du double, et au moins tant de millisecondes.
 LENTE_MS = 20
 PAGE = {"limit", "offset", "page", "page_size"}
@@ -120,6 +122,27 @@ def tetes(route, source, copie, tus):
         yield from (f"première de {ecart}" for ecart in ecarts(*premieres, ou or "la réponse"))
 
 
+def pas_mieux(source, copie):
+    """Ce qui empêche d'admettre d'autres voisins que ceux de Neo4j. Ceux d'Obrain sont ce qu'on a demandé, au moins aussi
+    nombreux et aussi proches, rang par rang, et ceux que les deux donnent sont dits pareil."""
+    source, copie = ({voisin["note"]["id"]: voisin for voisin in liste} for liste in (source, copie))
+    if source.keys() == copie.keys():
+        yield "les voisins sont les mêmes"
+    projets = [{voisin["note"].get("project_id") for voisin in cote.values()} for cote in (source, copie)]
+    etats = {voisin["note"].get("status") for voisin in copie.values()}
+    if projets[1] - projets[0] or etats - admis.CHERCHEES:
+        yield f"Obrain donne ce qu'on n'a pas demandé : {sorted(projets[1] - projets[0])} {sorted(etats - admis.CHERCHEES)}"
+    # Neo4j arrondit : un voisin que les deux donnent compte pour la note qu'Obrain lui donne.
+    notes = [sorted((copie.get(qui, voisin)["score"] for qui, voisin in cote.items()), reverse=True) for cote in (source, copie)]
+    if len(notes[0]) > len(notes[1]) or any(b < a - PROCHE * abs(a) for a, b in zip(*notes)):
+        yield f"les voisins sont moins proches sur Obrain : {notes[0]} / {notes[1]}"
+    for commun in sorted(source.keys() & copie.keys()):
+        yield from ecarts(source[commun]["note"], copie[commun]["note"], "voisin")
+        deux = [cote[commun]["score"] for cote in (source, copie)]
+        if abs(deux[0] - deux[1]) > ARRONDI:
+            yield f"voisin.score : {deux[0]} / {deux[1]}"
+
+
 def classer(route, source, copie):
     """La classe d'une route, et ce qui la justifie."""
     codes = [sorted(set(r["codes"])) for r in (source, copie)]
@@ -152,7 +175,11 @@ def classer(route, source, copie):
         return "valeur", [f"un champ que l'on ne compare pas manque d'un côté : {sorted(vus[0] ^ vus[1])[:5]}"]
     b = rapprocher(a, b, proches)
     if trie(a) != trie(b):
-        return "valeur", list(ecarts(trie(a), trie(b)))[:5]
+        dits = list(ecarts(trie(a), trie(b)))
+        if route not in admis.APPROCHEES:
+            return "valeur", dits[:5]
+        mal = list(pas_mieux(*(r.get("voisins", r["reponse"]) for r in (source, copie))))
+        return "valeur" if mal else "approchée", (mal + dits)[:5]
     if attendu != 200:
         return "refus attendu", [f"{avant} : {raison}"]
     if not dit(source["reponse"]):
@@ -185,7 +212,7 @@ def juger(source, copie, routes):
             classe, dits = classer(route, source[route], copie[route])
             if classe in ("identique", "ordre") and route in admis.MUETTES:
                 classe, dits = "exception", ["dite muette, elle répond : à retirer de MUETTES"]
-            admises = {"muette": admis.MUETTES, "ordre": admis.ORDRES}
+            admises = {"muette": admis.MUETTES, "ordre": admis.ORDRES, "approchée": admis.APPROCHEES}
             raison = "" if classe in ("identique", "refus attendu") else admises.get(classe, {}).get(route)
             yield route, classe, raison, dits
 

@@ -123,6 +123,36 @@ class Oracle(unittest.TestCase):
         self.refuse("valeur", source, lu({"types": ["CALLS"], "edges": [deux]}), route)
         self.refuse("valeur", source, lu({"types": ["CALLS"]}), route)
 
+    def test_d_autres_voisins_sont_admis_s_ils_sont_au_moins_aussi_proches(self):
+        route, a, b, c, d = "/api/notes/search-semantic", ("a", 0.9), ("b", 0.8), ("c", 0.7), ("d", 0.6)
+
+        def voisins(*proches, **autres):
+            note = {"project_id": "p", "status": "active"} | autres
+            return lu([{"note": {"id": qui, "content": f"note {qui}", **note}, "score": score} for qui, score in proches])
+
+        source, mieux = voisins(a, b, d), voisins(a, b, c)
+        self.admet("identique", source, source, route)
+        self.admet("approchée", source, mieux, route)
+        self.admet("approchée", source, voisins(a, b, c, d), route)
+        self.refuse("valeur", mieux, source, route)
+        self.refuse("valeur", source, voisins(a, b), route)
+        self.refuse("valeur", source, mieux)
+        for dite in (source, mieux):
+            for champ, autre in (("content", "autre"), ("project_id", "q"), ("status", "archived")):
+                for rang in (0, 2):
+                    autrement = copy.deepcopy(dite)
+                    autrement["reponse"][rang]["note"][champ] = autre
+                    admise = (dite, champ, rang) == (mieux, "content", 2)
+                    self.assertEqual(self.jugement(source, autrement, route)[1], admise, (champ, rang))
+        # Neo4j arrondit un peu la note d'un voisin, pas beaucoup.
+        self.admet("approchée", source, voisins(("a", 0.899), ("b", 0.801), c), route)
+        self.refuse("valeur", source, voisins(("a", 0.95), b, c), route)
+        # Ce qui part de voisins ne diffère que s'ils diffèrent.
+        route, une, autre = "/api/notes/neurons/search", lu({"results": ["a"]}), lu({"results": ["b"]})
+        self.refuse("valeur", *(dite | {"voisins": source["reponse"]} for dite in (une, autre)), route)
+        self.refuse("valeur", une | {"voisins": mieux["reponse"]}, autre | {"voisins": source["reponse"]}, route)
+        self.admet("approchée", une | {"voisins": source["reponse"]}, autre | {"voisins": mieux["reponse"]}, route)
+
     def test_une_force_qui_s_use_reste_proche(self):
         route = "/api/code/health"
         source, copie, loin = (lu({"neural_metrics": {"avg_energy": e}, "files": 3}) for e in (0.741572, 0.741588, 0.742026))
@@ -169,7 +199,7 @@ class Oracle(unittest.TestCase):
         self.refuse("valeur", source, copie, RECHERCHE)
 
     def test_chaque_exception_a_sa_raison(self):
-        raisons = [raison for table in (admis.HORS_DONNEES, admis.MUETTES, admis.ORDRES) for raison in table.values()]
+        raisons = [raison for table in (admis.HORS_DONNEES, admis.MUETTES, admis.ORDRES, admis.APPROCHEES) for raison in table.values()]
         raisons += [raison for _, raison in admis.NEGATIFS.values()]
         tables = (admis.CHAMPS, admis.PROCHES, admis.PARTIELLES)
         raisons += [raison for table in tables for champs in table.values() for raison in champs.values()]
@@ -199,7 +229,7 @@ class Formes(unittest.TestCase):
             texte = texte.replace(cela, ceci)
         return self.jugement(formes, self.SOURCE, texte)
 
-    def test_la_forme_que_l_adaptateur_n_ecrit_pas_se_voit(self):
+    def test_ce_qui_manque_a_la_base_rendue_et_ce_que_l_adaptateur_n_ecrit_pas_se_voient(self):
         self.assertEqual(self.rendue(), 0)
         # Un nœud de plus, qui a ce que tous ont, et pas ce qui peut manquer.
         self.assertEqual(self.rendue(("Note|2|", "Note|3|"), ("created_at|2|", "created_at|3|")), 0)
@@ -211,6 +241,9 @@ class Formes(unittest.TestCase):
             ("propriete|Note owner|1|STRING", "propriete|Note owner|1|STRING\npropriete|Note autre|1|STRING"),
             ("lien|Note SYNAPSE Note|1|", "lien|Note SYNAPSE Note|1|\nlien|Note SYNAPSE Function|1|"),
             ("lien|Function CALLS Function|9|", "noeuds|Autre|1|"),
+            ("lien|Function CALLS Function|9|", "lien|Function CALLS Function|8|"),
+            ("noeuds|Function|2000|\n", ""),
+            ("noeuds|Function|2000|", "noeuds|Function|1999|"),
             ("FLOAT", "INTEGER"),
         ):
             with self.subTest(change):

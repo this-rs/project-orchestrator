@@ -3,6 +3,7 @@ import json
 import random
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from serveur_po import demander
@@ -123,6 +124,20 @@ def peupler(url, depot, sortie, suffixe=""):
     Path(sortie).write_text(json.dumps(monde, indent=1, ensure_ascii=False))
     print(f"{len(m.durees)} écritures, {len(m.refus)} refusées")
     return 1 if m.refus else 0
+
+
+def attendre(url):
+    """L'analyse du code de chaque projet a suivi sa dernière synchronisation : sinon un démarrage la refait."""
+    lire = lambda chemin: demander("GET", f"{url}/api/workspaces{chemin}")[1]
+    quand = lambda projet, cle: datetime.fromisoformat(projet.get(cle) or "1970-01-01T00:00:00Z")
+    for _ in range(300):
+        projets = [projet for espace in lire("?limit=100")["items"] for projet in lire(f"/{espace['slug']}/projects")]
+        en_retard = [p["slug"] for p in projets if quand(p, "analytics_computed_at") < quand(p, "last_synced")]
+        if not en_retard:
+            return 0
+        time.sleep(2)
+    print(f"l'analyse n'a pas suivi : {', '.join(en_retard)}", file=sys.stderr)
+    return 1
 
 
 def le_code(m):

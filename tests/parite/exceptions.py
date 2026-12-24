@@ -105,6 +105,14 @@ CLASSEES = {
 # La copie doit en dire au moins autant.
 PARTIELLES = {"/api/graph/schema": {".edges": "Neo4j tire au sort les nœuds qu'il regarde, à chaque fois"}}
 
+# --- ce que la source cherche à peu près ---------------------------------------------------------------------
+
+# Là où les deux réponses diffèrent, les voisins que donne Obrain sont au moins aussi nombreux et aussi proches.
+VOISINS = "l'index de vecteurs de Neo4j manque parfois un voisin, Obrain les compare tous"
+APPROCHEES = {"/api/notes/neurons/search": VOISINS, "/api/notes/search-semantic": VOISINS}
+# Les états des notes que l'on cherche.
+CHERCHEES = {"active", "needs_review"}
+
 # --- les nombres qui restent proches, à trois dix-millièmes --------------------------------------------------
 
 USURE = "cette force s'use avec le temps, et les deux serveurs n'ont pas démarré à la même seconde"

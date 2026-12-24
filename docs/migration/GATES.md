@@ -367,8 +367,8 @@ n'est jamais touché. Le désigner est refusé (il n'est pas vide), et y revenir
 
 **Ce qui le prouve.** Le job `Parité REST` : après la comparaison de G6, la copie reçoit un second monde (938
 écritures) puis revient dans le même Neo4j, vidé. Les mêmes routes, lues avant sur Obrain et après sur Neo4j,
-rendent les mêmes réponses pour les deux mondes ; les types des propriétés et les liens sont ceux qu'écrit
-l'adaptateur. `tests/obrain_migrateur.rs`
+rendent les mêmes réponses pour les deux mondes. Chaque étiquette, chaque propriété et chaque lien de la source revient
+au moins autant de fois, et ce qui s'y ajoute a la forme de ce qu'écrit l'adaptateur. `tests/obrain_migrateur.rs`
 (`what_was_written_since_the_switch_goes_back_to_an_empty_neo4j`) : refus d'un Neo4j qui n'est pas vide, puis
 retour d'un projet venu de Neo4j et de ce qui lui a été ajouté depuis ; un texte qui a la forme d'une date revient
 en texte, à côté de vraies dates. Au même endroit, un retour coupé après un lot de nœuds, après un lot de liens,
