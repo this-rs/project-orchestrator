@@ -169,14 +169,17 @@ def variables(a, b, ou=""):
 
 
 def avec_ses_notes(url, ids):
-    """L'entretien fond parfois le skill du monde dans un autre, qui prend ses notes : c'est alors lui qu'on lit."""
-    def les_a(skill):
-        notes = demander("GET", f"{url}/api/skills/{skill}/members")[1].get("notes", [])
-        return any(note["id"] == ids["proche"] for note in notes)
+    """L'entretien fond parfois le skill du monde dans un autre, qui prend ses notes, ou le vide : on lit alors celui qui a la
+    note du monde, et à défaut le premier qui tient quelque chose."""
+    def membres(skill):
+        dits = demander("GET", f"{url}/api/skills/{skill}/members")[1]
+        return {membre["id"] for genre in ("notes", "decisions") for membre in dits.get(genre, [])}
 
-    if not les_a(ids["skill"]):
+    if ids["proche"] not in membres(ids["skill"]):
         skills = demander("GET", f"{url}/api/skills?project_id={ids['projet']}&limit=100")[1].get("items", [])
-        ids["skill"] = next((skill["id"] for skill in skills if les_a(skill["id"])), ids["skill"])
+        tenus = {skill["id"]: membres(skill["id"]) for skill in skills}
+        choix = [skill for skill, tient in tenus.items() if ids["proche"] in tient] + [skill for skill, tient in tenus.items() if tient]
+        ids["skill"] = (choix or [ids["skill"]])[0]
 
 
 def relever(url, monde, sortie):

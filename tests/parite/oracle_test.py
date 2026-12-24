@@ -7,6 +7,7 @@ import contextlib
 import copy
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest import mock
 
 import exceptions as admis
 from formes import formes, schema
-from lectures import lisible, trie
+from lectures import avec_ses_notes, lisible, trie
 from oracle import ecarts, juger, rapprocher
 from rejouer import adresses, relever_deux_fois, routeur, verdict
 
@@ -314,6 +315,23 @@ class Rejeu(unittest.TestCase):
         self.assertEqual(posees[2], "/api/notes/search-semantic?query=vent+marin&limit=20")
         self.assertEqual((lue["voisins"], lue["en_mots"]), ([{"id": posees[2]}], True))
         self.assertEqual((len(posees), "voisins" in seule, seule["en_mots"]), (5, False, False))
+
+    def test_le_skill_lu_est_celui_qui_a_la_note_du_monde(self):
+        note, autre = ({"notes": [{"id": qui}]} for qui in ("n", "m"))
+        vide = {"notes": [], "decisions": []}
+        for tenus, choisi in (
+            ({"a": note, "b": note}, "a"), ({"a": vide, "b": autre, "c": note}, "c"),
+            ({"a": autre, "b": vide, "c": {"decisions": [{"id": "d"}]}}, "a"), ({"a": vide, "b": vide, "c": autre}, "c"),
+            ({"a": vide, "b": vide}, "a"),
+        ):
+            def demander(_, adresse, tenus=tenus):
+                skill = re.search("/skills/(.)/", adresse)
+                return 200, tenus[skill[1]] if skill else {"items": [{"id": qui} for qui in tenus]}, 1.0
+
+            ids = {"skill": "a", "projet": "p", "proche": "n"}
+            with mock.patch("lectures.demander", demander):
+                avec_ses_notes("", ids)
+            self.assertEqual(ids["skill"], choisi, tenus)
 
     def test_un_instant_qui_n_a_pas_change_entre_deux_lectures_est_tu(self):
         dites = {"source": {"now_ms": 7, "enfants": [{"age_secs": 3, "nom": "a"}]},
