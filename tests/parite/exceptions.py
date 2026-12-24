@@ -46,6 +46,8 @@ MUETTES = {
 # Le même refus des deux côtés : son code, sa raison.
 NEGATIFS = {
     "/api/chat/team": (403, "réservée à une conversation"),
+    "/api/epistemic/{id}/standing": (400, "aucune route ne donne l'identifiant d'une observation : `tests/store_conformance.rs` "
+                                          "compare les deux adaptateurs là-dessus"),
     "/api/execution-places/{placement_id}": (404, SANS_AGENT),
     "/api/mcp-federation/servers/{id}": (404, SANS_SERVEUR_MCP),
     "/api/mcp-federation/servers/{id}/tools": (404, SANS_SERVEUR_MCP),
@@ -78,7 +80,7 @@ ORDRES = {
     "/api/plans/{plan_id}/tasks/{task_id}/context": APRES_LA_PREMIERE,
     "/api/plans/{plan_id}/tasks/{task_id}/prompt": APRES_LA_PREMIERE,
     "/api/plans/{plan_id}/waves": SANS_ORDRE,
-    "/api/projects/{project_id}/roadmap": SANS_ORDRE,
+    "/api/projects/{project}/roadmap": SANS_ORDRE,
     "/api/projects/{slug}/embeddings/projection": SANS_ORDRE,
     "/api/projects/{slug}/graph": SANS_ORDRE,
     "/api/releases/{release_id}": SANS_ORDRE,
