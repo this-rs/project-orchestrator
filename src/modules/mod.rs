@@ -2,8 +2,8 @@
 //!
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
 //! of the framework puts them together ([`routes`]). It implements the operations that it has
-//! ([`List`], [`Read`], [`Create`], [`Update`], [`Change`], [`Delete`]), and the handlers below, the
-//! same for every domain, turn them into the API of PO.
+//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`]), and the handlers
+//! below, the same for every domain, turn them into the API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -20,6 +20,7 @@ mod analysis_profiles;
 mod constraints;
 mod environments;
 mod lifecycle_hooks;
+mod releases;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         constraints::domain(state),
         lifecycle_hooks::domain(state),
         analysis_profiles::domain(state),
+        releases::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -197,6 +199,17 @@ trait Create: Resource {
     ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
 }
 
+/// `POST` under a parent, which answers that it is done, and nothing of it: a link, most often.
+trait Add: Resource {
+    type Request: DeserializeOwned + Send;
+
+    fn add(
+        &self,
+        parent: Self::Parent,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+}
+
 /// `PATCH` of one, which answers it as it is now.
 trait Update: Resource {
     type Request: DeserializeOwned + Send;
@@ -279,6 +292,17 @@ async fn create<R: Create>(
     let written = served.resource.create(parent, request).await?;
     served.events.emit(written.event);
     Ok((R::CREATED, Json(written.answer)))
+}
+
+async fn add<R: Add>(
+    State(served): State<Served<R>>,
+    Path(parent): Path<R::Parent>,
+    Json(request): Json<R::Request>,
+) -> Result<StatusCode> {
+    served
+        .events
+        .emit(served.resource.add(parent, request).await?);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn update<R: Update>(

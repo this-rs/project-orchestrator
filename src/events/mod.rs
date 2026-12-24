@@ -31,7 +31,7 @@
 //! | Decision          | ✅      | —       | —       | ✅     | ✅       | —      | —             | handlers.rs (AFFECTS)         |
 //! | Constraint        | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/constraints.rs        |
 //! | Commit            | ✅      | —       | —       | ✅     | —        | —      | —             | handlers.rs                   |
-//! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
+//! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | modules/releases.rs           |
 //! | Milestone         | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
 //! | Environment       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/environments.rs       |
 //! | Deployment        | ✅      | ✅      | —       | —      | —        | —      | ✅            | modules/environments.rs       |

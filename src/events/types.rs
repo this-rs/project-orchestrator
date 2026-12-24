@@ -34,7 +34,7 @@ pub enum EntityType {
     Constraint,
     /// Git commit record — emitters: handlers.rs (Created, Linked to Task/Plan)
     Commit,
-    /// Deliverable version — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged, Linked)
+    /// Deliverable version — emitters: modules/releases.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Release,
     /// Progress marker — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Milestone,

@@ -755,11 +755,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/trajectories/{id}",
             get(trajectory_handlers::get_trajectory),
         )
-        // Releases (by project_id)
-        .route(
-            "/api/projects/{project_id}/releases",
-            get(handlers::list_releases).post(handlers::create_release),
-        )
         // Self-update actions (status is public, in GET /api/version → `update`).
         // Human sessions only: install swaps the binary, restart ends every session.
         .route("/api/update/check", post(update_handlers::check_update))
@@ -1082,25 +1077,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         )
         // Sync
         .route("/api/sync", post(handlers::sync_directory))
-        // Releases
-        .route(
-            "/api/releases/{release_id}",
-            get(handlers::get_release)
-                .patch(handlers::update_release)
-                .delete(handlers::delete_release),
-        )
-        .route(
-            "/api/releases/{release_id}/tasks",
-            post(handlers::add_task_to_release),
-        )
-        .route(
-            "/api/releases/{release_id}/commits",
-            post(handlers::add_commit_to_release),
-        )
-        .route(
-            "/api/releases/{release_id}/commits/{commit_sha}",
-            delete(handlers::remove_commit_from_release),
-        )
         // Milestones
         .route(
             "/api/milestones/{milestone_id}",
