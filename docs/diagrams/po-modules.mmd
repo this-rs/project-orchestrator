@@ -4,13 +4,13 @@
 %% ---
 %% PROUVE : comment un domaine de PO est servi par this-rs sans que l'API de PO change (O-THISRS-2).
 %%   Un domaine est un module this-rs : il déclare ses entités et les routes de chacune ; le registre du
-%%   cadre les assemble, et PO les met SOUS ses propres couches. Sept traits disent ce qu'un domaine sait
-%%   faire, et sept handlers communs à tous en font l'API de PO.
+%%   cadre les assemble, et PO les met SOUS ses propres couches. Huit traits disent ce qu'un domaine sait
+%%   faire, et huit handlers communs à tous en font l'API de PO.
 %% ---
 %% SOURCES LUES :
-%%   src/modules/mod.rs (routes, build, Domain, Entity, Resource, List/Read/Create/Add/Update/Change/Delete,
+%%   src/modules/mod.rs (routes, build, Domain, Entity, Resource, List/Read/Create/Add/Update/Change/Delete/Run,
 %%   Written, Served), src/modules/{environments,constraints,lifecycle_hooks,analysis_profiles,releases,milestones,
-%%   workspace_milestones}.rs,
+%%   workspace_milestones,resources,components}.rs,
 %%   src/api/routes.rs (create_router_with_gate_configured), xtask/src/parity.rs (MODULES_SOURCE) ;
 %%   this-rs au pin : src/server/entity_registry.rs (EntityRegistry::build_routes_with),
 %%   src/server/builder.rs (register_module, build_host).
@@ -36,8 +36,8 @@ flowchart TD
     COUCHES --> REG
 
     subgraph MOD["src/modules/"]
-        HTTP["sept handlers communs : list, read, create, add, update, change, delete<br/>mêmes statuts, mêmes corps que l'API d'avant"]
-        DOM["un domaine : ce qu'il sait faire (List, Read, Create, Add, Update, Change, Delete), et ses règles<br/>environnements, contraintes, crochets, profils d'analyse, versions, jalons (projets et espaces de travail)"]
+        HTTP["huit handlers communs : list, read, create, add, update, change, delete, run<br/>mêmes statuts, mêmes corps que l'API d'avant"]
+        DOM["un domaine : ce qu'il sait faire (List, Read, Create, Add, Update, Change, Delete, Run), et ses règles<br/>environnements, contraintes, crochets, profils d'analyse, versions, jalons (projets et espaces de travail),<br/>ressources et composants d'un espace de travail"]
         HTTP --> DOM
         DOM -- "Written : la réponse ET l'événement<br/>une écriture ne peut pas oublier le sien" --> HTTP
     end

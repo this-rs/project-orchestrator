@@ -131,6 +131,8 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | versions d'un projet, avec leurs tâches et leurs commits | 5 | 24/12 |
 | jalons d'un projet, avec leurs plans et leurs tâches | 6 | 24/12 |
 | jalons d'un espace de travail, avec leurs plans et leurs tâches | 7 | 24/12 |
+| ressources que les projets d'un espace partagent | 3 | 24/12 |
+| composants d'un espace de travail, et sa topologie | 7 | 24/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
