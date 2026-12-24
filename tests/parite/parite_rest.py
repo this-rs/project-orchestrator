@@ -9,6 +9,9 @@ mêmes données, rendent les mêmes réponses.
     parite_rest.py formes   <forme de la source> <forme de la base rendue>
     parite_rest.py schema   <forme de la source> <relevé de la copie>
     parite_rest.py rejouer  <url de la source> <url de la copie> <journal> [<rapport.md>]
+    parite_rest.py repeter  copie    <orchestrator> <dossier>
+    parite_rest.py repeter  lectures <orchestrator> <dossier> <journal>
+    parite_rest.py repeter  retour   <orchestrator> <dossier> <journal>
 
 `peupler` écrit un monde par les routes du serveur (`monde.py`) : un projet dont le code est celui du dépôt
 donné, ce qui l'entoure, et des conversations avec le modèle de `modele_d_essai.py`. Il échoue si une écriture
@@ -38,6 +41,9 @@ de la source (`formes.py`).
 
 `rejouer` pose aux deux serveurs les lectures qu'un journal de PO a gardées, celles d'un vrai jour par exemple
 (`rejouer.py`), et finit en échec s'ils ne sont pas d'accord.
+
+`repeter` joue la bascule entière sur une copie de la vraie base, et la mesure : la copie, un jour de lectures sur les
+deux, le retour (`repetition.py`).
 """
 import sys
 
@@ -46,6 +52,7 @@ from lectures import relever
 from monde import attendre, peupler
 from oracle import comparer
 from rejouer import rejouer
+from repetition import repeter
 
 COMMANDES = {
     "peupler": (peupler, 3, 4),
@@ -55,6 +62,7 @@ COMMANDES = {
     "formes": (formes, 2, 2),
     "schema": (schema, 2, 2),
     "rejouer": (rejouer, 3, 4),
+    "repeter": (repeter, 3, 4),
 }
 
 if __name__ == "__main__":

@@ -109,7 +109,7 @@ arreter "$PORT"
 # Un démarrage de plus, pour que la copie parte d'une base rangée comme la source le sera.
 lancer "$PORT" source-rangee; calme source-rangee "$URL"
 arreter "$PORT"
-# Son journal garde les lectures, que `rejouer` pose de nouveau.
+# Son journal garde les lectures, que `repeter` pose de nouveau.
 lancer "$PORT_COPIE" copie STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base" STORAGE_MIGRATION_FROM=default \
   RUST_LOG=info,tower_http=debug
 grep -q '"storage_backend":"obrain"\|storage backend: obrain' "$DOSSIER/copie.log" ||
@@ -119,8 +119,5 @@ lancer "$PORT" source-relue
 calme copie "$URL_COPIE"; calme source-relue "$URL"
 banc relever "$URL_COPIE" "$DOSSIER/monde.json" "$DOSSIER/copie.json"
 banc relever "$URL" "$DOSSIER/monde.json" "$DOSSIER/source.json"
-etat=0
-banc comparer "$DOSSIER/source.json" "$DOSSIER/copie.json" "$DOSSIER/rapport.md" || etat=1
-banc rejouer "$URL" "$URL_COPIE" "$DOSSIER/copie.log" "$DOSSIER/rejeu.md" || etat=1
 arreter "$PORT" "$PORT_COPIE"
-exit $etat
+banc comparer "$DOSSIER/source.json" "$DOSSIER/copie.json" "$DOSSIER/rapport.md"

@@ -149,12 +149,35 @@ jobs:
           python3 tests/parite/parite_rest.py formes "$RUNNER_TEMP/forme-source.txt" "$RUNNER_TEMP/forme-rendue.txt" || etat=1
           exit $etat
 
+      # Les commandes à jouer sur une copie de la vraie base. Ici, sur celle qui vient d'être rendue, et avec les
+      # lectures du banc.
+      - name: Répéter la bascule de bout en bout (G7 à G10)
+        if: success() || failure()
+        env:
+          BASE: ${{ job.services.neo4j.id }}
+          NEO4J_URI: bolt://127.0.0.1:17687
+          MEILISEARCH_URL: http://127.0.0.1:17700
+          MEILISEARCH_KEY: test-master-key
+        run: |
+          repeter() { python3 tests/parite/parite_rest.py repeter "$1" target/debug/orchestrator "$RUNNER_TEMP/repetition" "${@:2}"; }
+          etat=0
+          repeter copie
+          repeter lectures "$RUNNER_TEMP/parite/copie.log" || etat=1
+          docker exec "$BASE" cypher-shell \
+            'MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 10000 ROWS'
+          for index in code decisions notes nexus_messages; do
+            curl -sf -X DELETE -H 'authorization: Bearer test-master-key' "http://127.0.0.1:17700/indexes/$index"
+          done
+          repeter retour "$RUNNER_TEMP/parite/copie.log" || etat=1
+          exit $etat
+
       - name: Publier le tableau des écarts
         if: always()
         run: |
-          for tableau in rapport rejeu monde-retour monde-bis-retour; do
+          for tableau in parite/rapport parite/monde-retour parite/monde-bis-retour \
+            repetition/repetition repetition/rejeu repetition/rejeu-retour; do
             printf '\n## %s\n\n' "$tableau"
-            cat "$RUNNER_TEMP/parite/$tableau.md" || true
+            cat "$RUNNER_TEMP/$tableau.md" || true
           done | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Garder les relevés

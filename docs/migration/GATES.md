@@ -48,11 +48,11 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Les 48 contrôles transverses de `all_checks!` tournent aussi sur obrain |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 268 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
-| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)** |
+| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **verte sur les bases jetables** : celle des tests, et celle que PO remplit par ses routes (45 000 nœuds, 190 000 liens) ; comptes par type, empreinte par label, zéro quarantaine, dates à la nanoseconde. La source n'est pas gelée pendant la copie : PO doit être seul à y écrire. **Non rejoué sur la copie complète (33 Go)** |
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
-| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
+| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **verte** (24/12) : vingt passages de suite, aucun échec |
 
 ## Détail des portes automatisées
 
@@ -327,11 +327,11 @@ Chaque réponse est comparée comme celles de G6 (`oracle.py`), avec les mêmes 
 des réponses vides, des refus et des recherches sans premier : ils passent quand ils sont les mêmes des deux côtés. La
 commande finit en échec s'il reste une divergence.
 
-**Ce qui le prouve.** Le job `Parité REST` rejoue sur les deux serveurs les lectures que le journal de la copie a gardées.
+**Ce qui le prouve.** Le job `Parité REST` rejoue les lectures du banc sur les deux bases, par les commandes de la
+répétition (plus bas).
 
-**Ce qui reste** : un vrai jour, sur la copie de la vraie base. Garder le journal d'un jour ; arrêter PO ; faire la copie ;
-démarrer un PO sur chacune des deux bases, et rejouer. Le journal nomme des personnes, des projets et ce qu'elles
-cherchent : il ne va pas dans le dépôt.
+**Ce qui reste** : un vrai jour, sur la copie de la vraie base. Le journal nomme des personnes, des projets et ce
+qu'elles cherchent : il ne va pas dans le dépôt.
 
 **La conception du 24/11 (`859da3d6`) est remplacée.** Son premier niveau comparait des requêtes Cypher traduites pour
 Obrain : l'adaptateur n'en envoie aucune. Le deuxième posait chaque lecture à l'autre moteur, en direct. Or aucune
@@ -387,6 +387,34 @@ second chemin de migration avant de pouvoir livrer quoi que ce soit. Ce chemin e
 aucun journal, et un écrivain inconnu ne lui échappe pas : tout ce que la base tient est rendu, qui que ce soit
 qui l'ait écrit. Il n'y a plus de cas où le retour est une simple variable : PO écrit dès son premier démarrage.
 
+### La répétition de la bascule (G7 à G10, sur la vraie base)
+
+Tout ce que la CI prouve sur une petite base se joue sur une copie de la vraie, en trois commandes. Il faut :
+
+- le journal d'un jour de PO, gardé avec `RUST_LOG=info,tower_http=debug` ;
+- une copie du Neo4j et une du Meilisearch, prises PO arrêté et servies sur d'autres ports que ceux qui servent ;
+- pour la troisième, un Neo4j et un Meilisearch vides ;
+- PO compilé avec Obrain : `cargo build --release --features obrain-backend` ;
+- de la place : environ 12 Go pour la base Obrain, et autant pendant le retour.
+
+```
+export NEO4J_URI=<la copie> NEO4J_USER=… NEO4J_PASSWORD=… MEILISEARCH_URL=<la copie> MEILISEARCH_KEY=…
+repeter() { python3 tests/parite/parite_rest.py repeter "$1" target/release/orchestrator <dossier> "${@:2}"; }
+
+repeter copie                 # copie, relit, compare ; combien de temps, de mémoire, de disque
+repeter lectures <journal>    # le jour rejoué sur Neo4j et sur sa copie, chaque divergence classée
+export NEO4J_URI=<le Neo4j vide> MEILISEARCH_URL=<le Meilisearch vide>
+repeter retour <journal>      # rend tout, relit, compare, et rejoue le jour encore
+```
+
+`<dossier>/repetition.md` garde les mesures. Chaque commande finit en échec si quelque chose diffère.
+
+**Rien ne part deux fois.** Les PO de la répétition démarrent avec `serve --read-only` : ils refusent toute écriture, et ne
+lancent ni plan programmé, ni tour d'agent interrompu, ni déclencheur, ni serveur MCP, ni entretien. Sans cela, un second
+PO sur les mêmes données referait ce que le premier a commencé. Une adresse sur le port de ce qui sert est refusée.
+
+La CI joue ces mêmes commandes à chaque PR qui touche la copie ou le banc, sur la petite base.
+
 ### G11 — stabilité des tests
 `kill9_during_creations…` échouait au hasard, de trois façons :
 - le garde-fou de timing (« no kill landed inside a creation over 12 rounds ») et un `unwrap()` sur une ligne
@@ -398,7 +426,13 @@ qui l'ait écrit. Il n'y a plus de cas où le retour est une simple variable : P
   `src/obrain/refus_muets.rs`, `a_stop_before_a_new_page_of_texts_loses_nothing_that_comes_after`.
 
 `obrain::chat::tests::c5_empreinte_publie_le_updated_at_ecrit` attendait 5 ms que l'horloge avance : il part
-maintenant d'une date passée. Reste à mesurer les suites en boucle : une porte instable ne prouve rien.
+maintenant d'une date passée.
+
+**La mesure.** `scripts/boucle-obrain.sh` joue toutes les suites d'Obrain plusieurs fois de suite (celles de `tests/`, la
+part d'Obrain de `tests/store_conformance.rs`, les tests de la bibliothèque), et dit quel test a échoué et combien de
+fois. Le workflow `Stabilité des suites Obrain` en fait vingt passages. Il prend des heures : il part quand on pose
+l'étiquette `boucle-obrain` sur une PR.
+Le 24/12/2026 : vingt passages de suite, quatre minutes chacun, aucun échec (run 51476798826).
 
 Le job Obrain backend exécute `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou`
 avec une horloge déterministe. Le test vérifie la prise du verrou au moment de lire l'heure ainsi que

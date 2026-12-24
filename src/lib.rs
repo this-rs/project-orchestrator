@@ -1358,6 +1358,10 @@ pub struct Config {
     /// per-type verification). See [`crate::storage::migrate`].
     pub storage_migration: StorageMigrationConfig,
 
+    /// Answer reads, and nothing else (`serve --read-only`): writes are refused, and nothing runs on its own. For a
+    /// second PO beside the one that works, on a copy of its base: it must not start its plans a second time.
+    pub read_only: bool,
+
     /// Whether the obrain backend may create its base. Priority: env var
     /// (STORAGE_OBRAIN_CREATE=true|1) > YAML (storage.obrain_create) > false.
     pub storage_obrain_create: bool,
@@ -1563,6 +1567,7 @@ impl Config {
             // Startup migration flags (env var > YAML > defaults). Rollback and
             // disposable default to false; the per-type verification gate to true.
             storage_migration,
+            read_only: false,
             storage_obrain_create: match std::env::var("STORAGE_OBRAIN_CREATE") {
                 Ok(v) => v == "true" || v == "1",
                 Err(_) => yaml.storage.obrain_create.unwrap_or(false),
@@ -2061,6 +2066,14 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         report
     };
 
+    // A read-only engine answers, and does nothing of its own: what would start is skipped below, by name.
+    let read_only = config.read_only;
+    const READ_ONLY: &str = "read-only server";
+    if read_only {
+        // It hears nothing of the other instances, and tells them nothing.
+        config.nats_url = None;
+    }
+
     // Held until this function returns, which an engine never does while it
     // serves: a second engine on the same data fails here, before any effect.
     let _instance_lock = match &options.instance_lock {
@@ -2304,7 +2317,11 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         let mut w = orchestrator::FileWatcher::new(orchestrator.clone());
 
         // Only auto-register projects that have watch_enabled=true (default for existing projects)
-        match orchestrator.neo4j().list_projects().await {
+        let watched = match read_only {
+            true => Ok(Vec::new()),
+            false => orchestrator.neo4j().list_projects().await,
+        };
+        match watched {
             Ok(projects) => {
                 let mut registered = 0usize;
                 let mut skipped = 0usize;
@@ -2739,13 +2756,15 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         {
             api::routing_handlers::set_routing_store(Some(store));
         }
-        cm.start_cleanup_task();
-        // A session whose segment is Done (its mission is over) leaves the live set (SEG-1).
-        cm.start_done_release_task();
-        cm.start_dead_cli_watchdog();
-        // A turn waiting on a tool result that will never come (issue #1056): nothing else
-        // ends it — the stop watchdog needs a stop, the dead-CLI one needs a dead process.
-        cm.start_lost_tool_result_watchdog();
+        if !read_only {
+            cm.start_cleanup_task();
+            // A session whose segment is Done (its mission is over) leaves the live set (SEG-1).
+            cm.start_done_release_task();
+            cm.start_dead_cli_watchdog();
+            // A turn waiting on a tool result that will never come (issue #1056): nothing else
+            // ends it — the stop watchdog needs a stop, the dead-CLI one needs a dead process.
+            cm.start_lost_tool_result_watchdog();
+        }
         tracing::info!("Chat manager initialized");
         boot.done("chat");
         Some(cm)
@@ -2756,7 +2775,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // and updates it if the config is stale (e.g., was SSE mode from an older version).
     // Only when Claude Code is on this machine: without it, ~/.claude is left alone (M1).
     boot.start("claude_mcp");
-    {
+    if read_only {
+        boot.skip("claude_mcp", READ_ONLY);
+    } else {
         let setup_config = setup_claude::SetupConfig {
             mcp_server_path: chat::ChatConfig::detect_mcp_server_path_public(),
             server_port: config.server_port,
@@ -2825,12 +2846,18 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     let protocol_emitter: Option<Arc<dyn events::EventEmitter>> =
         Some(event_bus.clone() as Arc<dyn events::EventEmitter>);
     boot.start("protocol_recovery");
-    match crate::protocol::hooks::recover_orphaned_runs(
-        orchestrator.neo4j_arc(),
-        protocol_emitter.clone(),
-    )
-    .await
-    {
+    let recovered = match read_only {
+        true => Ok(0),
+        false => {
+            crate::protocol::hooks::recover_orphaned_runs(
+                orchestrator.neo4j_arc(),
+                protocol_emitter.clone(),
+            )
+            .await
+        }
+    };
+    match recovered {
+        Ok(_) if read_only => boot.skip("protocol_recovery", READ_ONLY),
         Ok(count) => {
             if count > 0 {
                 tracing::info!("Protocol recovery: marked {count} orphaned run(s) as failed");
@@ -2848,10 +2875,15 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // Spawn the protocol scheduler (hourly evaluation of scheduled protocols)
     let protocol_emitter_for_reconcile = protocol_emitter.clone();
-    crate::protocol::hooks::spawn_protocol_scheduler(orchestrator.neo4j_arc(), protocol_emitter);
+    if !read_only {
+        crate::protocol::hooks::spawn_protocol_scheduler(
+            orchestrator.neo4j_arc(),
+            protocol_emitter,
+        );
+    }
 
     // Name, once per protocol, every protocol whose `schedule` the scheduler ignores.
-    {
+    if !read_only {
         let store = orchestrator.neo4j_arc();
         tokio::spawn(async move {
             crate::protocol::hooks::unrecognized_schedules(&*store).await;
@@ -2861,7 +2893,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // Plan runner: resume what can be resumed, then reconcile. Reconciliation closes
     // every `running` PlanRun / AgentExecution this process does not drive (boot, then
     // every RECONCILE_INTERVAL), so a "running" state is always a real one.
-    {
+    if read_only {
+        boot.skip("runs", READ_ONLY);
+    } else {
         let graph = orchestrator.neo4j_arc();
         // The plan runner decides each attempt through the same router, with the
         // candidates of the chat manager. Installed once for the process.
@@ -2943,6 +2977,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // vault lets the providers read their keys. The startup never waits for a person.
     boot.start("chat_turns");
     match chat_manager.as_ref() {
+        _ if read_only => boot.skip("chat_turns", READ_ONLY),
         None => boot.skip("chat_turns", "no chat manager"),
         Some(cm) => match cm.scan_interrupted_turns().await {
             Err(e) => boot.fail("chat_turns", e),
@@ -2976,7 +3011,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // Boot trigger providers (Schedule + Event) for automatic plan execution
     boot.start("triggers");
-    if let Some(cm) = chat_manager.as_ref() {
+    if read_only {
+        boot.skip("triggers", READ_ONLY);
+    } else if let Some(cm) = chat_manager.as_ref() {
         use runner::TriggerProvider; // for setup() method
         let graph = orchestrator.neo4j_arc();
         let engine = Arc::new(runner::TriggerEngine::new(graph.clone()));
@@ -3037,7 +3074,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // Boot HeartbeatEngine — background daemon for periodic health checks.
     // Runs independently of chat sessions (like ScheduleProvider).
-    {
+    if read_only {
+        boot.skip("migrations", READ_ONLY);
+    } else {
         use heartbeat::checks::belief_revision::BeliefRevisionCheck;
         use heartbeat::checks::{
             architecture_drift::ArchitectureDriftCheck, consolidation::ConsolidationCheck,
@@ -3212,7 +3251,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // ── EventReactor: build, register built-in reactions, and spawn ──
     boot.start("reactor");
-    {
+    if read_only {
+        boot.skip("reactor", READ_ONLY);
+    } else {
         let builder = events::ReactorBuilder::new(
             reactor_receiver,
             server_state.clone() as Arc<dyn std::any::Any + Send + Sync>,
@@ -3240,7 +3281,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     }
 
     // Seed builtin lifecycle hooks
-    {
+    if !read_only {
         let orch = server_state.orchestrator.clone();
         tokio::spawn(async move {
             match orch.neo4j().list_lifecycle_hooks(None).await {
@@ -3277,7 +3318,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     }
 
     // Bootstrap MCP federated servers from Neo4j (non-blocking)
-    {
+    if !read_only {
         let registry = mcp_registry.clone();
         let orch = server_state.orchestrator.clone();
         tokio::spawn(async move {
@@ -3443,6 +3484,11 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     }
 
     // Create router
+    if read_only {
+        // Until the process ends.
+        std::mem::forget(storage::migrate::process_gate().enter());
+        tracing::warn!("Read-only server: writes are refused, and nothing runs on its own");
+    }
     let app = api::create_router(server_state);
 
     if let Some(warning) = addr
@@ -3468,7 +3514,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // chat default of `true` is about the desktop updater), and even then it
     // only stages the new binary on disk for standalone deployments — the
     // running process is never restarted automatically.
-    let _ = update::service::start_global(config.chat_auto_update_app == Some(true));
+    let _ = update::service::start_global(config.chat_auto_update_app == Some(true) && !read_only);
 
     // Desktop: serve the private MCP channel over this engine's router. Its handshake is
     // the session's signed token with auth ON, a minted token with auth OFF; both are

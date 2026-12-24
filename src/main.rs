@@ -36,6 +36,11 @@ enum Commands {
         /// Path to the frontend dist/ directory (overrides config.yaml)
         #[arg(long)]
         frontend_path: Option<String>,
+
+        /// Answer reads, and nothing else: writes are refused, and no plan, trigger, agent turn, watcher or upkeep
+        /// starts. For a second server on a copy of a base, beside the one that works
+        #[arg(long)]
+        read_only: bool,
     },
 
     /// Sync a directory to the knowledge base
@@ -144,7 +149,9 @@ async fn run() -> Result<()> {
             port,
             no_frontend,
             frontend_path,
+            read_only,
         } => {
+            config.read_only = read_only;
             // --port flag overrides config.yaml; if neither is set, default to 8080
             if let Some(p) = port {
                 config.server_port = p;

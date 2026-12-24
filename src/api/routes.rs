@@ -56,15 +56,14 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
-/// Refuse every mutating route with a named 503 while the storage-migration
-/// gate is read-only (`storage.migration` in flight, see
-/// [`crate::storage::migrate`]). Read routes and non-mutating methods
-/// (GET/HEAD/OPTIONS) pass through untouched, so an instance mid-migration can
-/// still answer health and reads, but never modify the source or the target.
+/// Refuse every mutating route with a named 503 while the gate is read-only: for
+/// good on a server started with `serve --read-only`, or while a
+/// `storage.migration` is in flight (see [`crate::storage::migrate`]). Read
+/// routes and non-mutating methods (GET/HEAD/OPTIONS) pass through untouched.
 ///
-/// In production the router is built after the startup migration finished
-/// (`AppState::new` returns first), so this guard is a second line: it makes
-/// any route that ever coexists with a migration refuse by name.
+/// The router is built after the startup migration finished (`AppState::new`
+/// returns first), so for a migration this guard is a second line: it makes
+/// any route that ever coexists with one refuse by name.
 async fn read_only_guard(
     axum::extract::State(gate): axum::extract::State<crate::storage::migrate::ReadOnlyGate>,
     req: axum::extract::Request,
@@ -72,13 +71,17 @@ async fn read_only_guard(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    if gate.is_read_only() && is_write_method(req.method()) {
+    let path = req.uri().path();
+    // One signs in to read. A conversation is written through its socket, which opens with a GET.
+    let signs_in = matches!(path, "/auth/login" | "/auth/refresh");
+    let writes = is_write_method(req.method()) || path.starts_with("/ws/chat/");
+    if gate.is_read_only() && writes && !signs_in {
         let status = axum::http::StatusCode::from_u16(crate::storage::migrate::READ_ONLY_STATUS)
             .unwrap_or(axum::http::StatusCode::SERVICE_UNAVAILABLE);
         return (
             status,
             axum::Json(serde_json::json!({
-                "error": "migration in progress — writes are refused",
+                "error": "this server is read-only for now: a migration is in progress, or it was started so",
                 "code": crate::storage::migrate::READ_ONLY_CODE,
             })),
         )
@@ -3573,6 +3576,17 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+        // One signs in to read: this one is refused for its password.
+        let sign_in = Request::post("/auth/login").header("content-type", "application/json");
+        let who = r#"{"email":"nobody@example.com","password":"none"}"#;
+        let sign_in = sign_in.body(Body::from(who)).unwrap();
+        let (status, _) = status_and_code(guarded_app(&gate).await, sign_in).await;
+        assert_ne!(status, 503);
+        // A conversation is written through its socket.
+        let socket = Request::get("/ws/chat/11111111-1111-1111-1111-111111111111");
+        let socket = socket.body(Body::empty()).unwrap();
+        let (status, _) = status_and_code(guarded_app(&gate).await, socket).await;
+        assert_eq!(status, 503);
 
         // Leaving the read-only state lets writes through again.
         drop(scope);
