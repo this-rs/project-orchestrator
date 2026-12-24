@@ -115,7 +115,7 @@ La branche va vers `main` par **#1324**, un brouillon dont la description dit o�
 
 Fait depuis la dernière version de cette liste : fusion des correctifs obrain dont PO dépend (tous fusionnés, voir le tableau plus bas), `SearchStore` (**O-SEARCH**, #1251), migrateur dans le dépôt (#1256), **magasin de trajectoires** (`ObrainTrajectoryStore`, `src/obrain/trajectoire.rs`), cliquet des traits portés (G2).
 
-1. **Répéter la bascule sur la copie complète** (G6, G7, G9, G10) : trois commandes copient la base dans Obrain, rejouent un jour de lectures sur les deux, puis rendent tout à un Neo4j vide (`docs/migration/GATES.md`, « La répétition de la bascule »). La CI les joue sur une petite base ; il faut la machine où est la vraie.
+1. **Répéter la bascule sur la vraie base** (G6, G7, G9, G10) : une commande en prend une copie, la porte dans Obrain, rejoue un jour de lectures sur les deux, puis rend tout à un Neo4j vide (`docs/migration/GATES.md`, « La répétition de la bascule »). La CI la joue sur une petite base ; il faut la machine où est la vraie.
 2. **Ce qui croît encore avec la base** (G8) : l'ouverture (7 s à 3,9 millions de nœuds), la lecture des noms du code en arrière-plan (6 s), une recherche de vecteur sans projet (28 ms).
 3. **Stabilité des tests** (G11) : vingt passages de suite le 24/12. Poser l'étiquette `boucle-obrain` sur une PR les rejoue.
 4. **Épingles** : `pins.toml` dit celles de `this` et d'`obrain`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.

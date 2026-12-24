@@ -1,13 +1,14 @@
 name: La bascule sur un Mac
 
 # La vraie base est sur un Mac : c'est là que la bascule se répète (docs/migration/GATES.md, « La répétition de la
-# bascule »), et les autres jobs sont sous Linux. Ici, sur Apple Silicon, les suites d'Obrain, la comparaison des
-# lectures (G6), puis les trois commandes, avec le Python et les outils qu'un Mac a d'origine. Deux heures : à la
-# demande, en posant l'étiquette `mac` sur une PR.
+# bascule »), et les autres jobs sont sous Linux. À la demande, en posant une étiquette sur une PR :
+# - `mac` : sur Apple Silicon, les suites d'Obrain, la comparaison des lectures (G6), puis les étapes de la répétition,
+#   avec le Python et les outils qu'un Mac a d'origine. Deux heures ;
+# - `po-obrain-mac` : le PO de la répétition, compilé ici pour que le Mac n'ait rien à compiler.
 on:
   pull_request:
     types: [labeled]
-    branches: ["consolidation/**"]
+    branches: [main, "consolidation/**"]
   workflow_dispatch:
 
 permissions:
@@ -51,13 +52,13 @@ jobs:
           dbms.security.auth_enabled=false
           server.bolt.listen_address=127.0.0.1:17687
           server.http.listen_address=127.0.0.1:17474
-          server.memory.heap.initial_size=1g
-          server.memory.heap.max_size=1g
+          server.memory.heap.initial_size=512m
+          server.memory.heap.max_size=2g
           server.memory.pagecache.size=512m
           CONF
           echo "JAVA_HOME=$JAVA_HOME_21_arm64" >> "$GITHUB_ENV"
           JAVA_HOME="$JAVA_HOME_21_arm64" neo4j/bin/neo4j --version
-          # `parite.sh`, le banc de la CI, demande un bash et des outils récents. Les trois commandes, non.
+          # `parite.sh`, le banc de la CI, demande un bash et des outils récents. La répétition, non.
           brew install --quiet bash coreutils
           sw_vers; sysctl -n machdep.cpu.brand_string hw.memsize; /usr/bin/python3 --version; df -h /
 
@@ -93,11 +94,13 @@ jobs:
           export PATH="$(brew --prefix)/bin:$(brew --prefix coreutils)/libexec/gnubin:$PATH"
           tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
 
-      # Avec ce qu'un Mac a d'origine, comme chez celui qui les jouera.
+      # Avec ce qu'un Mac a d'origine, comme chez celui qui les jouera. Ces Mac n'ont pas Docker : les étapes que
+      # `scripts/repeter-la-bascule.sh` enchaîne se jouent ici une à une.
       - name: Répéter la bascule de bout en bout (G7 à G10)
         if: success() || failure()
         run: |
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          /bin/bash -n scripts/repeter-la-bascule.sh
           repeter() {
             /usr/bin/python3 tests/parite/parite_rest.py repeter "$1" target/debug/orchestrator \
               "$RUNNER_TEMP/repetition" "${@:2}"
@@ -138,3 +141,30 @@ jobs:
             ${{ runner.temp }}/repetition/*.*
           retention-days: 7
           if-no-files-found: ignore
+
+  binaire:
+    name: Compiler PO avec Obrain pour un Mac
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'po-obrain-mac'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      # Une archive : un artefact perd le droit d'exécuter.
+      - name: Compiler
+        run: |
+          cargo build --release --locked --features obrain-backend --bin orchestrator
+          target/release/orchestrator --help > /dev/null
+          tar czf po-obrain-mac.tar.gz -C target/release orchestrator
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-obrain-mac
+          path: po-obrain-mac.tar.gz
+          retention-days: 30
+          if-no-files-found: error
