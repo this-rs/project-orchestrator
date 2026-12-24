@@ -63,7 +63,7 @@ cypher() { docker exec -i -e NEO4J_USERNAME -e NEO4J_PASSWORD "$1" cypher-shell 
 attendre() {
   local essais=0
   until echo 'RETURN 1;' | cypher "$1" > /dev/null 2>&1 &&
-    docker exec "$2" curl -sf http://localhost:7700/health > /dev/null 2>&1; do
+    docker exec "$2" curl -sf -m 5 http://127.0.0.1:7700/health > /dev/null 2>&1; do
     essais=$((essais + 1))
     if [ $essais -ge 300 ] || [ "$(docker inspect -f '{{.State.Running}}' "$1")" != true ]; then
       docker logs --tail 40 "$1" >&2
@@ -95,11 +95,16 @@ memoire() {
   echo "$reste"
 }
 
-# copier <conteneur> <chemin> <volume>
+# copier <conteneur> <chemin> <volume> : ses données, dans un volume ou dans le conteneur lui-même.
 copier() {
+  local image volumes
+  image="$(docker inspect -f '{{.Image}}' "$1")"
+  volumes="$(docker inspect -f ' {{range .Mounts}}{{.Destination}} {{end}}' "$1")"
   docker volume create "$3" > /dev/null
-  docker run --rm --volumes-from "$1:ro" -v "$3:/copie" --entrypoint cp "$(docker inspect -f '{{.Image}}' "$1")" \
-    -a "$2/." /copie/
+  case "$volumes" in
+    *" $2 "*) docker run --rm --volumes-from "$1:ro" -v "$3:/copie" --entrypoint cp "$image" -a "$2/." /copie/ ;;
+    *) docker cp "$1:$2/." - | docker run --rm -i -v "$3:/copie" --entrypoint tar "$image" -xf - -C /copie ;;
+  esac
 }
 
 # Un Neo4j et un Meilisearch comme les vrais, sur les volumes de la copie.
