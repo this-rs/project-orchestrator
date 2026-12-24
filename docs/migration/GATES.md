@@ -190,6 +190,11 @@ Le tableau est dans le résumé de l'exécution, avec la durée médiane de chaq
 Les index de vecteurs de ce Neo4j sont exacts (`index.cypher`). Ceux que PO crée arrondissent les nombres et ne
 comparent pas tout : une recherche par le sens n'y donne pas toujours ses plus proches réponses. Obrain compare tout.
 
+**Un champ vide des deux côtés ne prouve rien.** Le 24/12, le skill du banc n'avait aucune note attachée à un fichier :
+les deux serveurs ne donnaient aucune ancre, et personne n'a vu qu'Obrain n'en donnait jamais. Le rapport énumère donc,
+route par route, les champs que ce monde laisse vides. `monde.py` en remplit le plus possible ; il reste ceux qui
+demandent un agent au travail, un vrai modèle ou un serveur branché.
+
 Ce que la porte ne dit pas : le monde est petit (une base de production compte 4 millions de nœuds : G8). Les
 vecteurs et le modèle de langage sont factices (`vecteurs_d_essai.py`, `modele_d_essai.py`), déterministes pour que
 les deux serveurs lisent la même chose. Et les routes que ce monde ne remplit pas (passages d'un plan, exécutions

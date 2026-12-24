@@ -51,8 +51,11 @@ def parametres(monde):
     }
     de_id = {debut: ids[nom] for debut, nom in de_id.items()}
     de_id |= {"/api/chat/providers": "essai", "/api/agent/providers": "essai"}
-    # Les routes qui parlent d'une autre tâche que les autres.
-    suivante = {"/api/tasks/{task_id}/blockers": {"task_id": ids["tache_suivante"]}}
+    # Les routes qui parlent d'une autre tâche, ou d'un autre skill, que les autres.
+    suivante = {
+        "/api/tasks/{task_id}/blockers": {"task_id": ids["tache_suivante"]},
+        "/api/skills/{skill_id}/health": {"skill_id": ids["skill_recu"]},
+    }
 
     projet = {"project_slug": slug, "project_id": ids["projet"]}
     cherches = [ids.get(mots, mots) for mots in (DANS_LE_CODE, DANS_LES_NOTES, DANS_LES_DECISIONS)]
@@ -99,6 +102,8 @@ def parametres(monde):
         "/api/hooks/resolve-project": {"path": depot, "cwd": depot},
         "/api/hooks/session-context": {"path": depot, "cwd": depot},
         "/api/knowledge/pinned-notes": {"project_slug": None, "project_id": None},
+        # Les notes qui servent, `/api/projects/{project_id}/notes` les donne.
+        "/api/notes": {"status": "obsolete,archived"},
         "/api/notes/context": entite,
         "/api/notes/context-knowledge": entite,
         "/api/notes/neurons/search": voisines,

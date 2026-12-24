@@ -25,8 +25,6 @@ SANS_SERVEUR_MCP = "aucun serveur MCP n'est branché ici"
 SANS_REGLAGE = "personne n'a réglé cela ici"
 # La même réponse vide des deux côtés.
 MUETTES = {
-    "/api/chat/model-aliases": SANS_REGLAGE,
-    "/api/chat/roles": SANS_REGLAGE,
     "/api/chat/runs/{run_id}/costs": SANS_AGENT,
     "/api/chat/runs/{run_id}/sessions": SANS_AGENT,
     "/api/chat/search-engines": SANS_REGLAGE,
@@ -169,9 +167,13 @@ CHAMPS = {
 JAMAIS_LUE = "aucune requête ne la lit : Obrain ne l'écrit pas"
 FORMES = {
     "Decision SYNAPSE Decision": "deux décisions assez proches pour être reliées : seul le second monde en a",
+    "File analytics_updated_at": JAMAIS_LUE,
     "File churn_updated_at": JAMAIS_LUE,
+    "File fabric_analytics_updated_at": JAMAIS_LUE,
     "File knowledge_density_updated_at": JAMAIS_LUE,
     "File risk_updated_at": JAMAIS_LUE,
+    "File structural_dna_updated_at": JAMAIS_LUE,
+    "File structural_fingerprint_updated_at": JAMAIS_LUE,
     "File uid": "l'adaptateur de Neo4j la donne à un fichier qui n'en a pas, à sa prochaine lecture (`upsert_file`)",
     "Persona updated_at": "l'adaptateur de Neo4j écrit cette date tantôt en texte, tantôt en date, et lit les deux",
 }

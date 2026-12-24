@@ -10,6 +10,7 @@ from serveur_po import demander
 
 MODELE = "http://127.0.0.1:18182"
 JOUR = "2026-12-24"
+ECHEANCE = "2027-01-15T00:00:00Z"
 
 # Ce qu'on cherche : deux mots chaque fois. Plusieurs textes disent le premier, un seul dit aussi le second,
 # et aucun ne dit le second sans le premier. Deux moteurs de recherche trouvent alors les mêmes textes et
@@ -83,11 +84,11 @@ class Monde:
             return self.refuser(f"{code} POST {chemin} : {str(lu)[:300]}")
         return (lu.get("document") or lu).get("id")
 
-    def converser(self, projet, depot, *messages):
+    def converser(self, projet, depot, *messages, **autres):
         """Une conversation, tenue jusqu'à la réponse au dernier message."""
         premier, *suite = messages
         demande = {"message": premier, "project_slug": projet, "cwd": depot, "provider": "essai"}
-        demande |= {"model": "essai", "permission_mode": "bypassPermissions"}
+        demande |= {"model": "essai", "permission_mode": "bypassPermissions"} | autres
         ouverte = self.ecrire("POST", "/api/chat/sessions", demande).get("session_id")
         for tour, suivant in enumerate([*suite, None], 1):
             fin = time.monotonic() + 120
@@ -141,7 +142,8 @@ def attendre(url):
 
 
 def le_code(m):
-    m.projet = m.creer("projet", "/api/projects", {"name": m.slug.upper(), "slug": m.slug, "root_path": m.depot})
+    projet = {"name": m.slug.upper(), "slug": m.slug, "root_path": m.depot, "description": "le projet du banc"}
+    m.projet = m.creer("projet", "/api/projects", projet)
     voisin = m.slug.replace("po", "voisin")
     m.creer("voisin", "/api/projects", {"name": voisin, "slug": voisin, "root_path": f"/tmp/{voisin}"})
     m.de = {"project_id": m.projet, "project_slug": m.slug}
@@ -166,20 +168,27 @@ def le_code(m):
     for regle in regles:
         m.ecrire("POST", "/api/code/topology/rules", {"project_slug": m.slug, "description": "une règle", **regle})
     fusion = dict.fromkeys(("structural", "co_change", "knowledge", "pagerank", "bridge"), 0.2)
-    poids = {"name": "mien", "edge_weights": {"IMPORTS": 1.0}, "fusion_weights": fusion}
+    poids = {"name": "mien", "description": "les imports", "edge_weights": {"IMPORTS": 1.0}, "fusion_weights": fusion}
     m.creer("profil", "/api/analysis-profiles", {"project_id": m.projet, **poids})
 
 
 def l_espace(m):
-    m.creer("espace", "/api/workspaces", {"name": m.espace.title(), "slug": m.espace})
+    m.creer("espace", "/api/workspaces", {"name": m.espace.title(), "slug": m.espace, "metadata": {"tenu": "par le banc"}})
+    m.ecrire("PATCH", f"/api/workspaces/{m.espace}", {"description": "ce qui va ensemble"})
     for un in (m.projet, m.ids["voisin"]):
         m.ecrire("POST", f"/api/workspaces/{m.espace}/projects", {"project_id": un})
-    m.creer("jalon_espace", f"/api/workspaces/{m.espace}/milestones", {"title": "Bascule", "tags": ["obrain"]})
-    contrat = {"name": "API", "resource_type": "ApiContract", "file_path": "docs/api/reference.md"}
+    jalons = f"/api/workspaces/{m.espace}/milestones"
+    bascule = {"title": "Bascule", "description": "Obrain sert", "target_date": ECHEANCE, "tags": ["obrain"]}
+    m.creer("jalon_espace", jalons, bascule)
+    clos = m.creer("jalon_espace_clos", jalons, {"title": "Copie"})
+    m.ecrire("PATCH", f"/api/workspace-milestones/{clos}", {"status": "closed"})
+    contrat = {"name": "API", "resource_type": "ApiContract", "file_path": "docs/api/reference.md", "version": "3.1"}
+    contrat |= {"url": "https://example.org/api", "format": "openapi", "description": "ce que PO répond", "metadata": {"tenu": "à jour"}}
     contrat = m.creer("ressource", f"/api/workspaces/{m.espace}/resources", contrat)
     m.ecrire("POST", f"/api/resources/{contrat}/projects", {"project_id": m.projet, "relation": "implements"})
     composants = f"/api/workspaces/{m.espace}/components"
-    serveur = m.creer("composant", composants, {"name": "Serveur", "component_type": "Service", "tags": ["rust"]})
+    serveur = {"name": "Serveur", "component_type": "Service", "tags": ["rust"], "description": "répond aux agents"}
+    serveur = m.creer("composant", composants, serveur | {"runtime": "launchd", "config": {"port": 8080}})
     base = m.creer("base", composants, {"name": "Base", "component_type": "Database"})
     m.ecrire("PUT", f"/api/components/{serveur}/project", {"project_id": m.projet})
     lien = {"depends_on_id": base, "protocol": "embarquée", "required": True}
@@ -191,13 +200,21 @@ def l_espace(m):
 def les_reglages(m):
     """Un modèle de langage, et ce qu'une personne règle."""
     modele = {"id": "essai", "kind": "openai_compatible", "label": "Essai", "base_url": f"{MODELE}/v1"}
-    modele |= {"default_model": "essai", "cost_source": "unknown", "credential_ref": "none"}
+    modele |= {"default_model": "essai", "cost_source": "unknown", "credential_ref": "none", "context_window": 200000}
     if m.slug == "po":
         m.ecrire("POST", "/api/chat/providers", modele)
         m.ecrire("PUT", "/api/chat/llm-consents", {"provider_id": "essai", "origin": MODELE})
     m.ecrire("PUT", f"/api/projects/{m.slug}/llm-consent", {"provider_id": "essai", "origin": MODELE})
     m.ecrire("PUT", f"/api/projects/{m.slug}/llm-roles", {"executor": {"provider": "essai", "model": "essai"}})
+    m.ecrire("PUT", f"/api/projects/{m.slug}/network-tools/origins", {"origin": "https://example.org"})
+    plafonds = {"per_task_usd": 1.0, "per_run_usd": 9.0, "per_task_tokens": 100000, "per_run_tokens": 900000}
+    essai = {"provider": "essai", "model": "essai"}
+    m.ecrire("PUT", "/api/chat/model-aliases", [{"alias": "banc", **essai}])
+    m.ecrire("PUT", "/api/chat/roles", {"executor": essai})
+    regle = {"mode": "off", "rules": {"runner.simple": "banc"}, "fallback": ["banc"], "caps": plafonds}
+    m.ecrire("PUT", "/api/chat/model-policy", regle)
     crochet = {"name": f"prévenir {m.slug}", "scope": "task", "on_status": "completed", "action_type": "emit_alert"}
+    crochet |= {"description": "une alerte par tâche finie", "action_config": {"level": "warning"}}
     m.creer("crochet", "/api/lifecycle-hooks", {**crochet, "project_id": m.projet})
     # Une tâche ne dit pas son projet quand son état change : seul un crochet de tous les projets l'entend.
     m.creer("crochet_commun", "/api/lifecycle-hooks", crochet)
@@ -207,7 +224,8 @@ def les_plans(m):
     m.plans, m.taches = [], []
     for n in range(20):
         corps = {"title": f"Plan {n}", "description": "porter un domaine", "priority": n, "project_id": m.projet}
-        corps["constraints"] = [{"constraint_type": "performance", "description": "rien ne croît avec N"}]
+        contrainte = {"constraint_type": "performance", "description": "rien ne croît avec N", "enforced_by": "un banc"}
+        corps["constraints"] = [contrainte]
         m.plans.append(m.creer("plan", "/api/plans", corps))
     # Le contexte d'une tâche cherche dans le code ce que disent son titre et sa description.
     cherche = dict(zip(("title", "description"), DANS_LE_CODE.split()))
@@ -217,19 +235,27 @@ def les_plans(m):
             "description": "écrire, tester, relire",
             "priority": n % 10,
             "tags": ["obrain", f"t{n % 7}"],
-            "acceptance_criteria": ["les tests passent"] * (n % 3),
+            "acceptance_criteria": ["les tests passent"] * ((n + 1) % 3),
             "affected_files": [m.fichier],
-            "steps": [{"description": "un"}, {"description": "deux"}],
+            "estimated_complexity": n % 10 + 1,
+            "estimated_minutes": 30,
+            "due_date": ECHEANCE[:10],
+            "steps": [{"description": "un", "verification": "relu"}, {"description": "deux"}],
             "depends_on": [m.taches[n - 20]] if n >= 20 else None,
         }
         corps |= cherche if n == 0 else {}
         m.taches.append(m.creer("tache", f"/api/plans/{m.plans[n % 20]}/tasks", corps))
     m.ids |= {"plan": m.plans[0], "tache": m.taches[0], "tache_suivante": m.taches[20]}
     m.ids["etape"] = m.lire(f"/api/tasks/{m.taches[0]}/steps", "steps")[0].get("id")
+    m.ecrire("PATCH", f"/api/steps/{m.ids['etape']}", {"status": "completed"})
     for n, tache in enumerate(m.taches[:60]):
-        for statut in ("in_progress", "completed" if n % 9 else "failed"):
-            m.ecrire("PATCH", f"/api/tasks/{tache}", {"status": statut})
-    contrainte = {"constraint_type": "security", "description": "rien en clair"}
+        m.ecrire("PATCH", f"/api/tasks/{tache}", {"status": "in_progress", "assigned_to": f"agent-{n % 3}"})
+        fini = {"status": "completed" if n % 9 else "failed", "actual_complexity": n % 10 + 1}
+        m.ecrire("PATCH", f"/api/tasks/{tache}", fini)
+    # Un plan en cours, sur une tâche : ce que dit le contexte d'une session.
+    m.ecrire("PATCH", f"/api/plans/{m.plans[1]}", {"status": "in_progress"})
+    m.ecrire("PATCH", f"/api/tasks/{m.taches[61]}", {"status": "in_progress"})
+    contrainte = {"constraint_type": "security", "description": "rien en clair", "enforced_by": "la relecture"}
     m.creer("contrainte", f"/api/plans/{m.plans[0]}/constraints", contrainte)
     m.creer("declencheur_de_plan", f"/api/plans/{m.plans[0]}/triggers", {"trigger_type": "webhook", "config": {}})
     m.ecrire("PUT", "/api/day-plan", {"date": JOUR, "ids": m.taches[:3]})
@@ -279,8 +305,17 @@ def les_notes(m):
         corps = {"project_id": m.projet, "note_type": "pattern", "content": m.dit("Porter :", dire(500), str(n)), "importance": "high"}
         m.proches.append(m.creer("proche", "/api/notes", corps))
     # Un skill dit à quel code tiennent ses notes, et se réveille sur ces fichiers.
-    for note in m.proches[:2]:
+    for note in m.proches:
         m.ecrire("POST", f"/api/notes/{note}/links", {"entity_type": "file", "entity_id": m.fichier})
+    # Une affirmation sur le code, et une note qui en remplace une autre, attachée au code qu'elle a lu.
+    regle = {"check_type": "exists", "target": f"file:{m.fichier}"}
+    affirmation = {"project_id": m.projet, "note_type": "assertion", "content": m.dit("Le module des notes existe.")}
+    m.creer("affirmation", "/api/notes", affirmation | {"assertion_rule": regle})
+    lue = {"entity_type": "file", "entity_id": m.fichier, "signature_hash": "5" * 64, "body_hash": "b" * 64}
+    revue = {"project_id": m.projet, "note_type": "tip", "content": m.dit("Note 14, revue :", dire(14)), "anchors": [lue]}
+    m.creer("note", f"/api/notes/{m.notes[14]}/supersede", revue | {"importance": "high", "tags": ["obrain", "revue"]})
+    m.ecrire("POST", f"/api/notes/{m.notes[15]}/confirm")
+    m.ecrire("POST", f"/api/notes/{m.notes[16]}/invalidate", {"reason": "le code a changé"})
     # Des notes de personne : elles valent pour tous les projets.
     communes = []
     for n in range(4):
@@ -291,8 +326,12 @@ def les_notes(m):
 
 
 def les_livraisons(m):
-    release = m.creer("release", f"/api/projects/{m.projet}/releases", {"version": "1.0.0", "title": "Première"})
-    jalon = m.creer("jalon", f"/api/projects/{m.projet}/milestones", {"title": "Jalon"})
+    release = {"version": "1.0.0", "title": "Première", "description": "tout ce qui est porté", "target_date": ECHEANCE}
+    release = m.creer("release", f"/api/projects/{m.projet}/releases", release)
+    jalons = f"/api/projects/{m.projet}/milestones"
+    jalon = m.creer("jalon", jalons, {"title": "Jalon", "description": "une étape", "target_date": ECHEANCE})
+    clos = m.creer("jalon_clos", jalons, {"title": "Fini"})
+    m.ecrire("PATCH", f"/api/milestones/{clos}", {"status": "closed", "closed_at": f"{JOUR}T08:30:00Z"})
     for tache in m.taches[:30]:
         for porteur in (f"releases/{release}", f"milestones/{jalon}", f"workspace-milestones/{m.ids['jalon_espace']}"):
             m.ecrire("POST", f"/api/{porteur}/tasks", {"task_id": tache})
@@ -302,7 +341,9 @@ def les_livraisons(m):
     m.ecrire("POST", "/api/commits", corps)
     for porteur in (f"tasks/{m.taches[0]}", f"plans/{m.plans[0]}", f"releases/{release}"):
         m.ecrire("POST", f"/api/{porteur}/commits", {"commit_hash": m.commit})
-    recette = {"name": "recette", "kind": "staging"}
+    m.ecrire("PATCH", f"/api/releases/{release}", {"status": "released", "released_at": f"{JOUR}T09:00:00Z"})
+    recette = {"name": "recette", "kind": "staging", "url": "https://recette.example.org", "description": "avant la production"}
+    recette["config"] = {"replicas": 2}
     recette = m.creer("environnement", f"/api/projects/{m.projet}/environments", recette)
     for etat in ("failed", "succeeded"):
         corps = {"version": "1.0.0", "commit_sha": m.commit, "status": etat, "notes": etat}
@@ -311,7 +352,7 @@ def les_livraisons(m):
 
 def les_competences(m):
     """Les skills, les personas et les graphes de fonctionnalités."""
-    corps = {"project_id": m.projet, "name": "Porter un domaine", "tags": ["obrain"]}
+    corps = {"project_id": m.projet, "name": "Porter un domaine", "tags": ["obrain"], "description": "d'un moteur à l'autre"}
     m.skill = m.creer("skill", "/api/skills", corps)
     motif = {"pattern_type": "regex", "pattern_value": "porter", "confidence_threshold": 0.5}
     m.ecrire("PUT", f"/api/skills/{m.skill}", {"trigger_patterns": [motif]})
@@ -319,16 +360,22 @@ def les_competences(m):
     for genre, membre in membres:
         m.ecrire("POST", f"/api/skills/{m.skill}/members", {"entity_type": genre, "entity_id": membre})
     m.creer("publie", "/api/registry/publish", {"skill_id": m.skill, "project_id": m.projet})
+    # Le même, reçu par un autre projet.
+    paquet = demander("GET", f"{m.url}/api/skills/{m.skill}/export")[1]
+    recu = m.ecrire("POST", "/api/skills/import", {"project_id": m.ids["voisin"], "package": paquet})
+    m.ids["skill_recu"] = recu.get("skill_id")
 
     corps = {"name": "démarrage", "project_id": m.projet, "entry_function": "start_server", "depth": 3}
     graphe = m.creer("graphe", "/api/feature-graphs/auto-build", corps)
-    main = m.creer("graphe_main", "/api/feature-graphs", {"name": "à la main", "project_id": m.projet})
-    for genre, entite in (("file", m.fichier), ("function", "start_server")):
+    main = {"name": "à la main", "description": "ce que quelqu'un y met", "project_id": m.projet}
+    main = m.creer("graphe_main", "/api/feature-graphs", main)
+    for genre, entite in (("file", m.fichier), ("function", "start_server"), ("struct", "AssertionRule")):
         m.ecrire("POST", f"/api/feature-graphs/{main}/entities", {"entity_type": genre, "entity_id": entite})
 
     ancien = m.creer("persona_mere", "/api/personas", {"project_id": m.projet, "name": "Ancienne", "description": "d'avant"})
     m.creer("persona_commune", "/api/personas", {"name": f"De partout {m.slug}", "description": "sans projet"})
-    corps = {"project_id": m.projet, "name": "Porteur", "description": "porte les domaines"}
+    corps = {"project_id": m.projet, "name": "Porteur", "description": "porte les domaines", "complexity_default": "medium"}
+    corps |= {"timeout_secs": 600, "max_cost_usd": 1.5, "model_preference": "essai", "system_prompt_override": "Tu portes."}
     m.persona = persona = m.creer("persona", "/api/personas", corps)
     m.ecrire("POST", f"/api/personas/{persona}/files", {"file_path": m.fichier, "weight": 0.8})
     m.ecrire("POST", f"/api/personas/{persona}/functions", {"function_name": "start_server", "weight": 0.7})
@@ -338,9 +385,12 @@ def les_competences(m):
 
 
 def les_protocoles(m):
-    etats = [{"name": "debut", "state_type": "start"}, {"name": "fin", "state_type": "terminal"}]
-    passage = [{"from_state": "debut", "to_state": "fin", "trigger": "ok"}]
-    relire = {"project_id": m.projet, "name": "Relire", "states": etats, "transitions": passage}
+    debut = {"name": "debut", "state_type": "start", "description": "on ouvre", "action": "lire le diff"}
+    debut |= {"prompt_fragment": "Lis d'abord.", "available_tools": ["Read"], "forbidden_actions": ["Bash"]}
+    etats = [debut, {"name": "fin", "state_type": "terminal"}]
+    passage = [{"from_state": "debut", "to_state": "fin", "trigger": "ok", "guard": "tout est lu"}]
+    relire = {"project_id": m.projet, "name": "Relire", "description": "une relecture", "states": etats, "transitions": passage}
+    relire["relevance_vector"] = {"phase": 0.7, "structure": 0.4, "domain": 0.5, "resource": 0.6, "lifecycle": 0.8}
     relire = m.ids["protocole"] = m.ecrire("POST", "/api/protocols/compose", relire).get("protocol_id")
     fini = m.creer("run_fini", f"/api/protocols/{relire}/runs", {"task_id": m.taches[0]})
     m.ecrire("POST", f"/api/protocols/runs/{fini}/transition", {"trigger": "ok"})
@@ -350,10 +400,13 @@ def les_protocoles(m):
                 {"from_state": "relecture", "to_state": "fin", "trigger": "ok"}]
     publier = {"project_id": m.projet, "name": "Publier", "states": etats, "transitions": passages}
     publier = m.ecrire("POST", "/api/protocols/compose", publier).get("protocol_id")
-    m.creer("run", f"/api/protocols/{publier}/runs", {"plan_id": m.plans[0]})
+    m.creer("run", f"/api/protocols/{publier}/runs", {"plan_id": m.plans[0], "task_id": m.taches[1]})
     m.ecrire("POST", f"/api/protocols/runs/{m.ids['run']}/transition", {"trigger": "relire"})
     m.ecrire("POST", f"/api/personas/{m.persona}/protocols/{relire}", {"weight": 0.9})
-    corps = {"name": f"à la relecture {m.slug}", "protocol_id": relire, "entity_type_pattern": "Task"}
+    m.ecrire("PUT", f"/api/protocols/{relire}", {
+        "trigger_mode": "event", "trigger_config": {"events": ["post_import"], "conditions": ["toujours"]}})
+    corps = {"name": f"à la relecture {m.slug}", "protocol_id": relire, "entity_type_pattern": "Task", "project_scope": m.projet}
+    corps |= {"action_pattern": "StatusChanged", "payload_conditions": {"new_status": "blocked"}}
     m.creer("declencheur", "/api/event-triggers", corps)
 
 
@@ -366,6 +419,11 @@ def le_partage(m):
 
 
 def le_reste(m):
+    # Le protocole que PO cherche par son nom : une RFC y ouvre un passage.
+    etats = [{"name": "draft", "state_type": "start"}, {"name": "accepted", "state_type": "terminal"}]
+    passage = [{"from_state": "draft", "to_state": "accepted", "trigger": "accept"}]
+    vie = {"project_id": m.projet, "name": "rfc-lifecycle", "states": etats, "transitions": passage}
+    m.ecrire("POST", "/api/protocols/compose", vie)
     corps = {"title": "Un index par domaine", "tags": ["obrain"], "project_id": m.projet}
     corps["sections"] = [{"title": "Pourquoi", "content": "lire sans toucher la base"}]
     m.creer("rfc", "/api/rfcs", corps)
@@ -386,11 +444,14 @@ def le_reste(m):
 def les_conversations(m):
     commun, seul = m.cherches(DANS_LES_CONVERSATIONS)
     ouverte = m.ids["conversation"] = m.converser(m.slug, m.depot, m.dit(f"Où est écrit le {commun} ?"), "Et les index ?")
-    m.ids["autre_conversation"] = m.converser(m.slug, m.depot, m.dit(f"La {seul} dit-elle où est le {commun} ?"))
+    ailleurs = {"workspace_slug": m.espace, "add_dirs": [f"{m.depot}/src/plan"]}
+    autre = m.dit(f"La {seul} dit-elle où est le {commun} ?")
+    m.ids["autre_conversation"] = m.converser(m.slug, m.depot, autre, **ailleurs)
     for genre, porteur in (("Plan", m.plans[0]), ("Task", m.taches[0])):
         m.ecrire("POST", f"/api/chat/sessions/{ouverte}/associate", {"entity_type": genre, "entity_id": porteur})
     parle_de = [{"entity_type": "File", "entity_id": m.fichier}, {"entity_type": "Function", "entity_id": "start_server"}]
     m.ecrire("POST", f"/api/chat/sessions/{ouverte}/discussed", {"entities": parle_de})
     for genre, cible, roles in (("plan", m.plans[0], ["focus"]), ("note", m.notes[0], ["mention"])):
         ancre = {"target_type": genre, "target_id": cible, "roles": roles, "snapshot_name": genre}
+        ancre |= {"snapshot_path": m.fichier, "snapshot_type": "gotcha", "rev": m.commit}
         m.ecrire("POST", f"/api/chat/sessions/{ouverte}/anchors", ancre)
