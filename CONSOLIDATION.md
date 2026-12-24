@@ -128,6 +128,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 |---|---|---|
 | environnements et déploiements | 5 | 24/12 |
 | contraintes d'un plan, crochets de cycle de vie, profils d'analyse | 6 | 24/12 |
+| versions d'un projet, avec leurs tâches et leurs commits | 5 | 24/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
