@@ -52,7 +52,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
-| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **@@G11@@** |
+| G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **verte** (24/12) : vingt passages de suite, aucun échec |
 
 ## Détail des portes automatisées
 
@@ -432,7 +432,7 @@ maintenant d'une date passée.
 part d'Obrain de `tests/store_conformance.rs`, les tests de la bibliothèque), et dit quel test a échoué et combien de
 fois. Le workflow `Stabilité des suites Obrain` en fait vingt passages. Il prend des heures : il part quand on pose
 l'étiquette `boucle-obrain` sur une PR.
-@@BOUCLE@@
+Le 24/12/2026 : vingt passages de suite, quatre minutes chacun, aucun échec (run 51476798826).
 
 Le job Obrain backend exécute `obrain::auth::tests::la_consommation_prend_l_heure_sous_le_verrou`
 avec une horloge déterministe. Le test vérifie la prise du verrou au moment de lire l'heure ainsi que
