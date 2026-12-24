@@ -767,7 +767,7 @@ pub mod conformance {
             assert_eq!(found, [(&engine, &base.engine, line)]);
         }
         let traits = store.get_type_traits(&engine).await.unwrap();
-        assert_eq!(sorted(traits), sorted([pilot.clone(), tunable.clone()]));
+        assert_eq!(traits, sorted([pilot.clone(), tunable.clone()]));
         let mut traits = store.get_type_trait_implementations(&engine).await.unwrap();
         traits.sort_by_key(|t| t.is_external);
         assert_eq!(traits.len(), 2);

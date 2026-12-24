@@ -51,7 +51,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)** |
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s) et la première recherche d'un appelant (6 s) croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
-| G10 | retour arrière | une bascule qui ne perd aucune écriture en silence : le rollback rejoue ce qui a un inverse prouvé, refuse le reste par son nom et désigne le repli (restauration de sauvegarde) | tests de `storage::migrate` et `storage::mod` (fusionnés par #1248) | **rouge, conception arrêtée le 24/11 (`9bbbbbb1`)** : journal des écritures au point d'écriture unique + **refus nommé par domaine** + détection des écrivains inconnus (#1270, écrite non branchée) livrés en premier — le vert signifie « aucune perte silencieuse », pas « retour arrière à chaud dans tous les cas » ; rejeu des domaines à inverse prouvé ensuite |
+| G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
 
 ## Détail des portes automatisées
@@ -173,8 +173,8 @@ rapport. Moins d'écarts parce que plus d'exceptions n'est pas un progrès. Ce s
 - les listes que la requête de Neo4j ne range pas ;
 - ce qui suit la première réponse d'une recherche de mots : deux moteurs le rangent autrement ;
 - la forme du graphe, que Neo4j lit sur des nœuds tirés au sort : la copie doit en dire au moins autant ;
-- les forces qui s'usent avec le temps (énergie d'une note, poids d'une synapse) : elles restent proches, à un
-  dix-millième ;
+- les forces qui s'usent avec le temps (énergie d'une note, poids d'une synapse) : elles restent proches, à trois
+  dix-millièmes ;
 - les champs qui disent l'instant, ou la note qu'un moteur donne ;
 - les routes que ce monde ne remplit pas, parce qu'aucun agent n'y exécute de plan ;
 - celles qui parlent du serveur ou de sa machine, et non de la base.
@@ -338,77 +338,51 @@ PO, donc une divergence d'écriture est un bug de PO, pas un sujet de double-run
 (conformité des stores) et G7 (oracle de copie) qui la couvrent.
 
 ### G10 — retour arrière
-Fusionné par #1248 (`src/storage/migrate.rs`, `src/storage/mod.rs`).
 
-**Sélection de la source** par variable de configuration : implémentée et testée avec un
-migrateur factice. La source n'est jamais modifiée par PO (par contrat du trait
-`Migrator`).
+**Revenir, c'est tout rendre (23/12/2026).** Une base Obrain où PO a écrit est rendue entière à un Neo4j et à un
+Meilisearch **vides**, puis PO sert ce Neo4j. Rien n'est à rejouer, et aucun domaine n'est refusé.
 
-**Écritures post-bascule** : les écritures faites sur obrain après la bascule ne sont ni
-recopiées ni réconciliées vers Neo4j — elles sont **perdues** pour la source. Cette perte
-est annoncée dans le message de rollback (le marqueur `.po-migration-rolled-back` ne porte
-qu'un horodatage et signale l'autre sens : les écritures faites sur la source pendant le
-rollback manquent à la cible si on la ressert). Un rollback sans `from` est refusé si la cible
-contient des données (`rollback_without_from_refuses_a_non_empty_obrain_target`,
-`storage::mod`), mais la perte reste :
-- **non détectée** par comparaison de contenu ;
-- **non testée** sur des données réelles (aucun test ne crée d'écriture après la bascule
-  pour vérifier qu'elle manque côté source) ;
-- pas de test de bout en bout avec le vrai migrateur.
+```
+STORAGE_BACKEND=default
+STORAGE_MIGRATION_FROM=obrain
+STORAGE_OBRAIN_PATH=<la base>
+NEO4J_URI=<un Neo4j vide>  MEILISEARCH_URL=<un Meilisearch vide>
+```
 
-**Décision du 24/11/2026 (`9bbbbbb1`) : réconciliation fail-closed PAR DOMAINE.** Chaque domaine est
-recopié vers Neo4j s'il a un inverse prouvé, et **refusé nommément** sinon. La recopie inverse
-complète et la double écriture ont été écartées : la première exige un second chemin de migration
-avant de pouvoir livrer quoi que ce soit ; la seconde crée deux vérités que la v0.0.1 d'obrain ne
-sait pas tenir, faute de transactions concurrentes.
+Au démarrage, PO (`src/storage/migrator/retour.rs`) :
+1. ouvre la base comme il l'ouvre pour servir : une écriture qu'un arrêt a coupée est finie ou retirée, et
+   personne d'autre n'écrit ;
+2. écrit chaque nœud et chaque lien comme l'adaptateur Neo4j les aurait écrits : les dates redeviennent des
+   dates (`dates.rs` : celles de l'adaptateur, et celles qu'avait la base copiée), les vecteurs reprennent leur
+   nom, et les liens qu'Obrain ne garde que comme un nom sont tirés (`retour/forme.rs`) ;
+3. relit tout Neo4j et compare, étiquette par étiquette et lien par lien, avec les empreintes de la copie aller ;
+4. rend à Meilisearch les documents de la recherche et ce qui s'est dit dans les conversations ;
+5. marque la base (`.po-returned`), avec le Neo4j qui l'a reçue, puis sert ce Neo4j. La base n'est plus servie : les
+   écritures sont dans Neo4j. Un démarrage de plus ne rend rien, et un autre Neo4j, ou un Meilisearch qui n'a rien
+   reçu, est refusé.
 
-**Ce qui est livré en premier, et qui rend la porte verte :** le journal des écritures + le **refus
-nommé systématique**, sans aucun rejeu. Le retour arrière cesse d'être une variable de configuration
-dès la première écriture post-bascule, et le dit. C'est un comportement vrai, borné et testable — pas
-une reconnaissance de perte.
+Un échec ou un arrêt, où qu'il tombe, empêche PO de démarrer et ne change rien à la base : PO la sert encore avec
+`STORAGE_BACKEND=obrain`, ou la rend de nouveau une fois le Neo4j vidé. L'ancien Neo4j, celui d'avant la bascule,
+n'est jamais touché. Le désigner est refusé (il n'est pas vide), et y revenir sans rien rendre aussi, comme avant.
 
-Les quatre pièces, et ce que chacune empêche :
-1. **Journal des écritures applicatives.** obrain n'expose pas de flux d'écritures réutilisable (son
-   WAL est interne, non rejouable vers un autre moteur) : la traçabilité s'accroche donc au **point
-   d'écriture unique de PO** (une porte par domaine : `ObrainGraphStore` et ses sous-traits). Chaque
-   écriture réussie ajoute une ligne append-only avec domaine, opération, clé et horodatage monotone,
-   `fsync` au commit — même discipline que `writer_lease` de **this-rs** (`this/src/storage/writer_lease.rs`, dépôt voisin, hors de celui-ci).
-2. **Rejeu idempotent, dans l'ordre du journal**, `MERGE` sur la clé du domaine, avec vérification
-   après rejeu (compte par type + échantillon relu). Un domaine sans inverse prouvé ne rejoue pas :
-   il **refuse par son nom** (`RollbackRefused { domaines_non_couverts, premiere_ecriture }`).
-3. **Détection des écrivains inconnus** : empreinte logique de publication relue en lecture seule (les
-   composants fail-closed de #1270 existent mais ne sont pas branchés). Sans elle, un binaire
-   antérieur écrirait sans journal et le refus serait contourné par le silence.
-4. **Marqueur de rollback en deux temps** (début, fin) portant la liste des domaines et l'horodatage
-   du journal : un rejeu interrompu est repris à l'ouverture suivante, jamais rejoué à l'aveugle ni
-   perdu.
+**Ce qui le prouve.** Le job `Parité REST` : après la comparaison de G6, la copie reçoit un second monde (938
+écritures) puis revient dans le même Neo4j, vidé. Les mêmes routes, lues avant sur Obrain et après sur Neo4j,
+rendent les mêmes réponses pour les deux mondes. Chaque étiquette, chaque propriété et chaque lien de la source revient
+au moins autant de fois, et ce qui s'y ajoute a la forme de ce qu'écrit l'adaptateur. `tests/obrain_migrateur.rs`
+(`what_was_written_since_the_switch_goes_back_to_an_empty_neo4j`) : refus d'un Neo4j qui n'est pas vide, puis
+retour d'un projet venu de Neo4j et de ce qui lui a été ajouté depuis ; un texte qui a la forme d'une date revient
+en texte, à côté de vraies dates. Au même endroit, un retour coupé après un lot de nœuds, après un lot de liens,
+après la relecture ou après les documents : la base est intacte, rien n'est servi, et le retour se refait en entier.
+`storage::migrate` et `storage::mod` : le retour se fait une fois, un échec laisse la base telle quelle, un marqueur
+illisible est un refus.
 
-**Tests exigés** :
-- `rollback_before_any_post_flip_write_is_a_config_variable` — aucune écriture post-bascule : la
-  source est resélectionnée, cible et source intactes ;
-- `rollback_refuses_when_a_post_flip_write_exists` — une écriture après bascule puis un rollback :
-  refus **nommé**, avec le domaine et l'horodatage de la première écriture, et la source **non
-  modifiée** ;
-- `unknown_writer_blocks_rollback` — empreinte modifiée par un autre binaire : refus ;
-- `interruption_during_replay_resumes_without_duplicate` — coupure au milieu du rejeu, reprise,
-  aucun doublon ;
-- `rollback_with_proven_inverse_replays_in_journal_order_and_is_idempotent` — un domaine à inverse
-  prouvé, rejoué deux fois : même état, zéro doublon.
+**Ce qui n'est pas encore prouvé** : la durée sur la base entière, et l'exercice sur une vraie copie.
 
-**État de la porte** : rouge tant que les quatre pièces ne sont pas là et que les tests **1, 2 et 3**
-ne passent pas. Les tests **4** (reprise après interruption) et **5** (rejeu idempotent d'un domaine)
-**ne conditionnent pas le vert** : ils conditionnent le PREMIER DOMAINE RECOPIÉ, donc
-l'élargissement. Un vert obtenu sur « refus nommé seulement » est un vert honnête, mais il ne dit pas
-que le retour arrière fonctionne à chaud.
-
-**Ce que « vert » veut dire, et ce que ça ne veut pas dire.** Vert = **aucune perte silencieuse** : le
-rollback rejoue les domaines dont l'inverse est prouvé et, pour tous les autres, il **refuse par son
-nom** et désigne le repli. Il ne veut pas dire « retour arrière = une variable, dans tous les cas » :
-à la première bascule, le repli des domaines non couverts est la **restauration de sauvegarde** —
-procédure écrite et exercée sur une copie — et c'est ce que la décision `9bbbbbb1` appelle « le repli
-livré à la première bascule ». La ligne « e » de la porte de bascule de `CONSOLIDATION.md` doit donc
-se lire avec cette réserve : tant que les domaines ne sont pas recopiés, revenir en arrière est une
-restauration, pas un basculement de variable, et la décision de basculer se prend en le sachant.
+**La conception du 24/11 (`9bbbbbb1`) est remplacée.** Elle prévoyait un journal des écritures par domaine, leur
+rejeu, et le refus des domaines sans inverse prouvé. Elle écartait la recopie entière parce qu'il aurait fallu un
+second chemin de migration avant de pouvoir livrer quoi que ce soit. Ce chemin existe maintenant, il ne demande
+aucun journal, et un écrivain inconnu ne lui échappe pas : tout ce que la base tient est rendu, qui que ce soit
+qui l'ait écrit. Il n'y a plus de cas où le retour est une simple variable : PO écrit dès son premier démarrage.
 
 ### G11 — stabilité des tests
 `kill9_during_creations…` échouait au hasard, de trois façons :

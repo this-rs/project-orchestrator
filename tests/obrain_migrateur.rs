@@ -15,23 +15,27 @@
 //! own Neo4j client is READ BACK by PO's obrain store; (2) the switch happens
 //! once — a restart serves the target on its marker without calling the
 //! migrator; (3) an injected discrepancy leaves PO on the source with the cause
-//! named, and writes no marker.
+//! named, and writes no marker; (4) what was written since the switch goes back
+//! to an empty Neo4j, where PO's own client reads what obrain read.
 
 #![cfg(feature = "obrain-backend")]
 
 use neo4rs::{query, ConfigBuilder, Graph};
 use project_orchestrator::neo4j::client::Neo4jClient;
-use project_orchestrator::neo4j::models::{ProjectNode, ProjectProfile};
+use project_orchestrator::neo4j::models::*;
+use project_orchestrator::neo4j::traits::*;
+use project_orchestrator::notes::{EntityType, Note, NoteType};
 use project_orchestrator::obrain::{Creation, ObrainGraphStore, RapportOuverture};
 use project_orchestrator::storage::migrate::{
-    run_startup_migration, MigrationRequest, Migrator, PerTypeCounts, ReadOnlyGate, StartupOutcome,
-    DONE_MARKER,
+    run_return, run_startup_migration, MigrationRequest, Migrator, PerTypeCounts, ReadOnlyGate,
+    ReadOnlyScope, StartupOutcome, DONE_MARKER, RETURNED_MARKER,
 };
 use project_orchestrator::storage::migrator::Neo4jToObrain;
 use project_orchestrator::storage::StorageBackend;
 use project_orchestrator::Config;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The ONLY sources these tests accept: a loopback Neo4j on a port dedicated to
@@ -155,9 +159,10 @@ async fn seed() -> ProjectNode {
                   when: datetime('2026-11-20T10:00:00.123456+01:00'), \
                   exact: datetime('2026-11-20T10:00:00.123456789+01:00'), day: date('2026-11-20'), \
                   l: [1, -2, 3], vec: [0.5, 0.25]}) \
-         CREATE (b:Probe {k: 'b', note: 'é\u{1F600}'}) \
+         CREATE (b:Probe {k: 'b', note: 'é\u{1F600}', exact: '2026-11-20T10:00:00.123456789+01:00'}) \
          CREATE (c:Other {k: 'c'}) \
-         CREATE (a)-[:LINKS {w: -7, tag: 'x'}]->(b) \
+         CREATE (a)-[:LINKS {w: -7, tag: 'x', at: datetime('2026-11-20T10:00:00Z')}]->(b) \
+         CREATE (b)-[:LINKS {w: 1, tag: 'y', at: '2026-11-20T10:00:00Z'}]->(c) \
          CREATE (b)-[:LINKS]->(c)",
     )
     .await;
@@ -235,7 +240,7 @@ async fn counts_equal_switch_once_and_restart_without_a_copy() {
     let source = migrator().source_counts().await.unwrap();
     println!("SOURCE per type: {source:?}");
     assert_eq!(source.nodes["Probe"], 2);
-    assert_eq!(source.relationships["LINKS"], 2);
+    assert_eq!(source.relationships["LINKS"], 3);
     let first = Counting {
         inner: migrator(),
         calls: AtomicUsize::new(0),
@@ -495,4 +500,225 @@ async fn a_node_deleted_during_the_copy_fails_it_by_name() {
         "{reason}"
     );
     assert!(!base.join(DONE_MARKER).exists());
+}
+
+async fn opened(base: &Path) -> ObrainGraphStore {
+    let base = base.to_path_buf();
+    let open = move || ObrainGraphStore::open(base, Creation::Interdite);
+    tokio::task::spawn_blocking(open).await.unwrap().unwrap()
+}
+
+/// What is written on obrain after the switch: things of the project that came from Neo4j, tied to it by a
+/// link here and by a name there.
+struct Since {
+    project: Uuid,
+    plan: PlanNode,
+    note: Note,
+    vector: Vec<f32>,
+    release: ReleaseNode,
+    milestone: MilestoneNode,
+}
+
+impl Since {
+    fn new(project: Uuid) -> Self {
+        let at = chrono::DateTime::from_timestamp(1_790_000_000, 123_456_789).unwrap();
+        let of = |what: serde_json::Value| {
+            let common =
+                serde_json::json!({"id": Uuid::new_v4(), "project_id": project, "created_at": at});
+            let mut all = common.as_object().unwrap().clone();
+            all.extend(what.as_object().unwrap().clone());
+            serde_json::Value::Object(all)
+        };
+        let plan = serde_json::json!({"title": "since", "description": "written on obrain", "priority": 3,
+            "status": "draft", "created_by": "someone"});
+        let release = serde_json::json!({"version": "2.0", "title": "since", "status": "planned"});
+        let milestone = serde_json::json!({"title": "since", "status": "open"});
+        let mut note = Note::new(
+            Some(project),
+            NoteType::Tip,
+            "said since".into(),
+            "someone".into(),
+        );
+        note.created_at = at;
+        Self {
+            project,
+            plan: serde_json::from_value(of(plan)).unwrap(),
+            note,
+            vector: (0..768).map(|n| 1.0 / (n + 3) as f32).collect(),
+            release: serde_json::from_value(of(release)).unwrap(),
+            milestone: serde_json::from_value(of(milestone)).unwrap(),
+        }
+    }
+
+    async fn write(&self, store: &dyn GraphStore) {
+        store.create_plan(&self.plan).await.unwrap();
+        store.create_note(&self.note).await.unwrap();
+        let project = self.project.to_string();
+        store
+            .link_note_to_entity(self.note.id, &EntityType::Project, &project, None, None)
+            .await
+            .unwrap();
+        store
+            .set_note_embedding(self.note.id, &self.vector, "a model")
+            .await
+            .unwrap();
+        store.create_release(&self.release).await.unwrap();
+        store.create_milestone(&self.milestone).await.unwrap();
+        store
+            .link_plan_to_project(self.plan.id, self.project)
+            .await
+            .unwrap();
+    }
+
+    /// All of it, as PO reads it.
+    async fn read(&self, store: &dyn GraphStore) -> serde_json::Value {
+        serde_json::json!({
+            "project": store.get_project(self.project).await.unwrap(),
+            "plan": store.get_plan(self.plan.id).await.unwrap(),
+            "plans of the project": store.list_project_plans(self.project).await.unwrap(),
+            "note": store.get_note(self.note.id).await.unwrap(),
+            "anchors": store.get_note_anchors(self.note.id).await.unwrap(),
+            "vector": store.get_note_embedding(self.note.id).await.unwrap(),
+            "release": store.get_release(self.release.id).await.unwrap(),
+            "releases of the project": store.list_project_releases(self.project).await.unwrap(),
+            "milestones of the project": store.list_project_milestones(self.project).await.unwrap(),
+        })
+    }
+}
+
+/// What PO knows nothing of: each value as Neo4j says it, with its type.
+async fn unknown_to_po(g: &Graph) -> Vec<String> {
+    let mut said = Vec::new();
+    for cypher in [
+        "MATCH (n) WHERE n:Probe OR n:Other UNWIND keys(n) AS k \
+         RETURN n.k + ' ' + k + ' ' + valueType(n[k]) + ' ' + toStringOrNull(n[k]) AS s ORDER BY s",
+        "MATCH (n:Probe) RETURN n.k + ' ' + reduce(s = '', x IN n.l + n.vec | s + ' ' + toString(x)) AS s ORDER BY s",
+        "MATCH (a)-[r:LINKS]->(b) RETURN a.k + b.k + coalesce(toString(r.w) + r.tag + valueType(r.at) \
+         + toString(r.at), '') AS s ORDER BY s",
+        "MATCH (p:Project)-[r:HAS_RELEASE]->(n) WHERE r.kept IS NOT NULL RETURN n.version + ' ' + r.kept AS s",
+    ] {
+        let mut rows = g.execute(query(cypher)).await.unwrap();
+        while let Some(row) = rows.next().await.unwrap() {
+            said.extend(row.get::<Option<String>>("s").unwrap());
+        }
+    }
+    said
+}
+
+/// Copies the seeded Neo4j into a new base.
+async fn switch(base: &Path, held: &ReadOnlyScope) {
+    let switched = run_startup_migration(&request(base), &migrator(), held).await;
+    let switched = switched.unwrap();
+    assert!(
+        matches!(switched, StartupOutcome::ServeTarget { .. }),
+        "{switched:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a throwaway Neo4j: PO_MIGRATION_TEST_NEO4J"]
+async fn what_was_written_since_the_switch_goes_back_to_an_empty_neo4j() {
+    let project = seed().await.id;
+    let (since, mut before) = (Since::new(project), Since::new(project));
+    before.release.version = "1.0".into();
+    let g = graph().await;
+    // A link that obrain keeps as a name, with something on it that PO does not write.
+    let client = Neo4jClient::new(&uri(), "", "").await.unwrap();
+    client.create_release(&before.release).await.unwrap();
+    run(
+        &g,
+        "MATCH (:Project)-[r:HAS_RELEASE]->() SET r.kept = 'as it was'",
+    )
+    .await;
+    let unknown = unknown_to_po(&g).await;
+    assert!(
+        unknown.len() > 15 && unknown.iter().any(|said| said.ends_with(" as it was")),
+        "{unknown:?}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let gate = ReadOnlyGate::new();
+    let held = gate.enter();
+    switch(&base, &held).await;
+    let store = opened(&base).await;
+    since.write(&store).await;
+    let read = since.read(&store).await;
+    store.close().await.unwrap();
+
+    // Neo4j still has what it had at the switch: nothing is written over it.
+    let refused = run_return(&base, &migrator(), &held).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("goes into an empty one"),
+        "{refused:#}"
+    );
+    assert!(!base.join(RETURNED_MARKER).exists());
+    wipe(&g).await;
+    run_return(&base, &migrator(), &held).await.unwrap();
+    assert!(base.join(RETURNED_MARKER).exists());
+
+    assert_eq!(unknown_to_po(&g).await, unknown);
+    assert_eq!(since.read(&client).await, read);
+
+    // Given back once: this Neo4j is served again as it is, and no other in its place.
+    run_return(&base, &migrator(), &held).await.unwrap();
+    let marker = std::fs::read_to_string(base.join(RETURNED_MARKER)).unwrap();
+    let mut marker: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    marker["given_to"]["neo4j"] = "another".into();
+    std::fs::write(base.join(RETURNED_MARKER), marker.to_string()).unwrap();
+    let refused = run_return(&base, &migrator(), &held).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("that one was another"),
+        "{refused:#}"
+    );
+    assert_eq!(unknown_to_po(&g).await, unknown);
+}
+
+/// A way back that stops, wherever it does, leaves the base as it was: PO serves it again, or gives it back once
+/// Neo4j is emptied of what it was given.
+#[tokio::test]
+#[ignore = "needs a throwaway Neo4j: PO_MIGRATION_TEST_NEO4J"]
+async fn a_way_back_that_stops_is_made_again_from_the_same_base() {
+    let since = Since::new(seed().await.id);
+    let g = graph().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let gate = ReadOnlyGate::new();
+    let held = gate.enter();
+    switch(&base, &held).await;
+    let store = opened(&base).await;
+    since.write(&store).await;
+    let read = since.read(&store).await;
+    store.close().await.unwrap();
+    wipe(&g).await;
+
+    for stop in [
+        "a batch of nodes",
+        "a batch of links",
+        "the comparison",
+        "the documents",
+    ] {
+        let hook = Arc::new(move |step: &str| {
+            anyhow::ensure!(step != stop, "stopped after {step}");
+            Ok(())
+        });
+        let stopping = migrator().with_during_return(hook);
+        let stopped = run_return(&base, &stopping, &held).await.unwrap_err();
+        assert!(
+            format!("{stopped:#}").contains(&format!("stopped after {stop}")),
+            "{stopped:#}"
+        );
+        assert!(!base.join(RETURNED_MARKER).exists(), "{stop}");
+        let again = run_return(&base, &migrator(), &held).await.unwrap_err();
+        assert!(
+            format!("{again:#}").contains("goes into an empty one"),
+            "{stop}: {again:#}"
+        );
+        let store = opened(&base).await;
+        assert_eq!(since.read(&store).await, read, "{stop}");
+        store.close().await.unwrap();
+        wipe(&g).await;
+    }
+    run_return(&base, &migrator(), &held).await.unwrap();
+    let client = Neo4jClient::new(&uri(), "", "").await.unwrap();
+    assert_eq!(since.read(&client).await, read);
 }

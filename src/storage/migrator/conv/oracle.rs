@@ -40,7 +40,7 @@ fn bolt_dt(rfc3339: &str) -> BoltType {
 fn convert(entries: Vec<(&str, BoltType)>) -> (Props, Losses) {
     let row = bolt::property_row(entries);
     let mut l = Losses::default();
-    let props = props_of(&row, &mut l).expect("the case is convertible");
+    let props = props_of(&row, &mut l, |_, _, _| ()).expect("the case is convertible");
     (props, l)
 }
 

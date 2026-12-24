@@ -489,7 +489,9 @@ impl FileWatcher {
 
     /// Get currently watched paths
     pub async fn watched_paths(&self) -> Vec<PathBuf> {
-        self.watched_paths.read().await.iter().cloned().collect()
+        let mut paths: Vec<PathBuf> = self.watched_paths.read().await.iter().cloned().collect();
+        paths.sort_unstable();
+        paths
     }
 
     /// Get the number of registered projects
@@ -2522,7 +2524,9 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(watcher.watched_paths().await.len(), 2);
+        let mut both = vec![path1.clone(), path2.clone()];
+        both.sort();
+        assert_eq!(watcher.watched_paths().await, both);
         assert_eq!(watcher.registered_project_count().await, 2);
 
         // Call the real method

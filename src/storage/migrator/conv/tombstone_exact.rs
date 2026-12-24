@@ -32,7 +32,7 @@ fn utc(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
 /// The real glue on one node.
 fn convert(entries: Vec<(&str, BoltType)>) -> Result<(Props, Losses), String> {
     let mut l = Losses::default();
-    props_of(&bolt::property_row(entries), &mut l)
+    props_of(&bolt::property_row(entries), &mut l, |_, _, _| ())
         .map(|p| (p, l))
         .map_err(|e| e.to_string())
 }

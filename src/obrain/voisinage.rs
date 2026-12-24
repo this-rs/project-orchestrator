@@ -9,7 +9,7 @@
 //! - A walk reads the edges of the nodes that it goes through, never those of the others.
 //! - With the synapses, it waits for the write under way, and holds the next one: a synapse that is being
 //!   written has no weight yet.
-//! - What this backend keeps as a property and Neo4j as an edge ([`TENUS`]) is an edge here too.
+//! - What this backend keeps as a name and Neo4j as an edge (`tenus.rs`) is an edge here too.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,6 +21,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::entites::{etiquette, noeud_de};
+use super::tenus::LINKS;
 use super::vues::{en_nombre, texte, voisins};
 use super::{etiquettes, lire_l_etat, Etat, ObrainGraphStore};
 use crate::episodes::distill_models::SharingConsent;
@@ -32,69 +33,6 @@ use crate::notes::EntityType;
 
 /// How many times a walk without the synapses starts again when the code changes under it.
 const ESSAIS: usize = 3;
-
-/// A link that one of its ends holds as a property.
-struct Tenu {
-    relation: &'static str,
-    /// The label of each end, in the direction of the edge that Neo4j has.
-    de: &'static str,
-    vers: &'static str,
-    /// The end that holds it, and the property.
-    par_le_depart: bool,
-    cle: &'static str,
-}
-
-const TENUS: &[Tenu] = &[
-    Tenu {
-        relation: "HAS_PLAN",
-        de: "Project",
-        vers: "Plan",
-        par_le_depart: false,
-        cle: "project_id",
-    },
-    Tenu {
-        relation: "HAS_MILESTONE",
-        de: "Project",
-        vers: "Milestone",
-        par_le_depart: false,
-        cle: "project_id",
-    },
-    Tenu {
-        relation: "HAS_RELEASE",
-        de: "Project",
-        vers: "Release",
-        par_le_depart: false,
-        cle: "project_id",
-    },
-    Tenu {
-        relation: "HAS_CHAT_SESSION",
-        de: "Project",
-        vers: "ChatSession",
-        par_le_depart: false,
-        cle: "project_slug",
-    },
-    Tenu {
-        relation: "HAS_STATE",
-        de: "Protocol",
-        vers: "ProtocolState",
-        par_le_depart: false,
-        cle: "protocol_id",
-    },
-    Tenu {
-        relation: "BELONGS_TO",
-        de: "Protocol",
-        vers: "Project",
-        par_le_depart: true,
-        cle: "project_id",
-    },
-    Tenu {
-        relation: "BELONGS_TO_SKILL",
-        de: "Protocol",
-        vers: "Skill",
-        par_le_depart: true,
-        cle: "skill_id",
-    },
-];
 
 /// What a walk reads of a node.
 fn proprietes(n: &Node) -> NodeProps {
@@ -172,25 +110,16 @@ fn liens_tenus(
     relations: &HashSet<&'static str>,
 ) -> Vec<(NodeId, &'static str, bool)> {
     let mut liens = Vec::new();
-    for tenu in TENUS.iter().filter(|t| relations.contains(t.relation)) {
-        let porteur = if tenu.par_le_depart {
-            tenu.de
-        } else {
-            tenu.vers
-        };
-        let porte = if tenu.par_le_depart {
-            tenu.vers
-        } else {
-            tenu.de
-        };
+    for tenu in LINKS.iter().filter(|t| relations.contains(t.kind)) {
+        let (porteur, porte, sort) = (tenu.holder, tenu.other.0, !tenu.towards_the_holder);
         if genre.label == porteur {
-            let nomme = texte(db, noeud, tenu.cle).filter(|nom| !nom.is_empty());
+            let nomme = texte(db, noeud, tenu.key).filter(|nom| !nom.is_empty());
             let autre = nomme.and_then(|nom| noeud_nomme(etat, porte, &nom));
-            liens.extend(autre.map(|autre| (autre, tenu.relation, tenu.par_le_depart)));
+            liens.extend(autre.map(|autre| (autre, tenu.kind, sort)));
         }
         if genre.label == porte {
             let porteurs = porteurs_de(db, etat, noeud, porteur, porte).into_iter();
-            liens.extend(porteurs.map(|autre| (autre, tenu.relation, !tenu.par_le_depart)));
+            liens.extend(porteurs.map(|autre| (autre, tenu.kind, !sort)));
         }
     }
     liens
@@ -249,10 +178,12 @@ fn porteurs_de(
             let siens = protocoles.filter(|p| p.valeur.project_id == Some(id));
             siens.map(|p| p.noeud).collect()
         }
-        _ => {
+        (_, "Skill") => {
             let siens = protocoles.filter(|p| p.valeur.skill_id == Some(id));
             siens.map(|p| p.noeud).collect()
         }
+        // No layer has the others (`REL_LAYERS`).
+        _ => Vec::new(),
     }
 }
 

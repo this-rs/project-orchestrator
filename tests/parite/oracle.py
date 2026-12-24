@@ -11,8 +11,11 @@ from pathlib import Path
 import exceptions as admis
 from lectures import routes_lues, trie
 
-# Deux nombres sont proches quand ils ne diffèrent pas de plus que cela, en proportion.
-PROCHE = 1e-4
+# Deux nombres sont proches quand ils ne diffèrent pas de plus que cela, en proportion : les deux serveurs démarrent à
+# quelques secondes l'un de l'autre, et ce qui en vient additionne l'usure de plusieurs liens.
+PROCHE = 3e-4
+# De combien, au plus, Neo4j arrondit la note d'un voisin.
+ARRONDI = 0.01
 # Une route est dite plus lente quand la copie met plus du double, et au moins tant de millisecondes.
 LENTE_MS = 20
 PAGE = {"limit", "offset", "page", "page_size"}
@@ -119,6 +122,27 @@ def tetes(route, source, copie, tus):
         yield from (f"première de {ecart}" for ecart in ecarts(*premieres, ou or "la réponse"))
 
 
+def pas_mieux(source, copie):
+    """Ce qui empêche d'admettre d'autres voisins que ceux de Neo4j. Ceux d'Obrain sont ce qu'on a demandé, au moins aussi
+    nombreux et aussi proches, rang par rang, et ceux que les deux donnent sont dits pareil."""
+    source, copie = ({voisin["note"]["id"]: voisin for voisin in liste} for liste in (source, copie))
+    if source.keys() == copie.keys():
+        yield "les voisins sont les mêmes"
+    projets = [{voisin["note"].get("project_id") for voisin in cote.values()} for cote in (source, copie)]
+    etats = {voisin["note"].get("status") for voisin in copie.values()}
+    if projets[1] - projets[0] or etats - admis.CHERCHEES:
+        yield f"Obrain donne ce qu'on n'a pas demandé : {sorted(projets[1] - projets[0])} {sorted(etats - admis.CHERCHEES)}"
+    # Neo4j arrondit : un voisin que les deux donnent compte pour la note qu'Obrain lui donne.
+    notes = [sorted((copie.get(qui, voisin)["score"] for qui, voisin in cote.items()), reverse=True) for cote in (source, copie)]
+    if len(notes[0]) > len(notes[1]) or any(b < a - PROCHE * abs(a) for a, b in zip(*notes)):
+        yield f"les voisins sont moins proches sur Obrain : {notes[0]} / {notes[1]}"
+    for commun in sorted(source.keys() & copie.keys()):
+        yield from ecarts(source[commun]["note"], copie[commun]["note"], "voisin")
+        deux = [cote[commun]["score"] for cote in (source, copie)]
+        if abs(deux[0] - deux[1]) > ARRONDI:
+            yield f"voisin.score : {deux[0]} / {deux[1]}"
+
+
 def classer(route, source, copie):
     """La classe d'une route, et ce qui la justifie."""
     codes = [sorted(set(r["codes"])) for r in (source, copie)]
@@ -141,7 +165,7 @@ def classer(route, source, copie):
         dite = list(sous(copie["reponse"], ou))
         manque = [v for v in sous(source["reponse"], ou) if v not in dite]
         if manque:
-            return "valeur", [f"{ou} : la copie ne dit pas {json.dumps(manque[:3], ensure_ascii=False)}"]
+            return "valeur", [f"{ou} : Obrain ne dit pas {json.dumps(manque[:3], ensure_ascii=False)}"]
 
     # Un instant qui change d'une lecture à l'autre est tu où qu'il soit.
     instants = {v for r in (source, copie) for v in r["variable"] if v.split(".")[-1] in admis.INSTANTS}
@@ -151,7 +175,11 @@ def classer(route, source, copie):
         return "valeur", [f"un champ que l'on ne compare pas manque d'un côté : {sorted(vus[0] ^ vus[1])[:5]}"]
     b = rapprocher(a, b, proches)
     if trie(a) != trie(b):
-        return "valeur", list(ecarts(trie(a), trie(b)))[:5]
+        dits = list(ecarts(trie(a), trie(b)))
+        if route not in admis.APPROCHEES:
+            return "valeur", dits[:5]
+        mal = list(pas_mieux(*(r.get("voisins", r["reponse"]) for r in (source, copie))))
+        return "valeur" if mal else "approchée", (mal + dits)[:5]
     if attendu != 200:
         return "refus attendu", [f"{avant} : {raison}"]
     if not dit(source["reponse"]):
@@ -165,11 +193,11 @@ def classer(route, source, copie):
 def durees(source, copie, lues):
     """Le temps des mêmes lectures sur les deux bases, et les routes où la copie est plus lente."""
     sommes = [sum(releve[r]["mediane_ms"] for r in lues) for releve in (source, copie)]
-    yield f"Les {len(lues)} routes comparées, durées médianes cumulées : {sommes[0]:.0f} ms sur la source, {sommes[1]:.0f} ms sur la copie."
+    yield f"Les {len(lues)} routes comparées, durées médianes cumulées : {sommes[0]:.0f} ms sur Neo4j, {sommes[1]:.0f} ms sur Obrain."
     lentes = [(copie[r]["mediane_ms"], source[r]["mediane_ms"], r) for r in lues]
     lentes = [d for d in lentes if d[0] >= LENTE_MS and d[0] > 2 * d[1]]
     if lentes:
-        yield from ("", "| Plus lente sur la copie | Source | Copie |", "|---|---|---|")
+        yield from ("", "| Plus lente sur Obrain | Neo4j | Obrain |", "|---|---|---|")
         yield from (f"| `{r}` | {avant:.1f} ms | {apres:.1f} ms |" for apres, avant, r in sorted(lentes, reverse=True))
 
 
@@ -184,7 +212,7 @@ def juger(source, copie, routes):
             classe, dits = classer(route, source[route], copie[route])
             if classe in ("identique", "ordre") and route in admis.MUETTES:
                 classe, dits = "exception", ["dite muette, elle répond : à retirer de MUETTES"]
-            admises = {"muette": admis.MUETTES, "ordre": admis.ORDRES}
+            admises = {"muette": admis.MUETTES, "ordre": admis.ORDRES, "approchée": admis.APPROCHEES}
             raison = "" if classe in ("identique", "refus attendu") else admises.get(classe, {}).get(route)
             yield route, classe, raison, dits
 
@@ -198,13 +226,13 @@ def comparer(source, copie, rapport=None):
 
     texte = [", ".join(f"{n} {classe}" for classe, n in comptes.most_common()) + f" ; {len(routes)} routes.", ""]
     texte.append(f"**{len(restent)} à expliquer.**" if restent else "Aucun écart sans raison écrite.")
-    texte += ["", "| Route | Classe | Raison | Source / copie |", "|---|---|---|---|"]
+    texte += ["", "| Route | Classe | Raison | Neo4j / Obrain |", "|---|---|---|---|"]
     for route, classe, raison, dits in sorted(juges, key=lambda j: (j[2] is not None, j[1], j[0])):
         if classe != "identique":
             texte.append(f"| `{route}` | {classe} | {'**à expliquer**' if raison is None else raison} | {'<br>'.join(dits)} |")
     comparees = {route for route, classe, _, _ in juges if classe not in ("hors des données", "manque")}
-    tables = (("Champs qui ne sont pas comparés", admis.CHAMPS), ("Champs comparés à un dix-millième", admis.PROCHES),
-              ("Listes dont la copie doit dire au moins autant", admis.PARTIELLES))
+    tables = (("Champs qui ne sont pas comparés", admis.CHAMPS), ("Champs comparés à trois dix-millièmes", admis.PROCHES),
+              ("Listes dont Obrain doit dire au moins autant", admis.PARTIELLES))
     for titre, table in tables:
         texte += ["", f"{titre} :", ""]
         for route in sorted(comparees & table.keys()):

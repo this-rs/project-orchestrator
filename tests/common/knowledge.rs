@@ -779,7 +779,9 @@ pub async fn check_what_a_conversation_discussed(store: &dyn GraphStore) {
     let files: Vec<_> = of_project.iter().map(|d| d.file_path.as_ref()).collect();
     let engine = Some(&c.engine);
     assert_eq!(files, [None, Some(&c.usage), engine, engine]);
-    assert!(of_project.iter().all(|d| d.last_mentioned_at.is_some()));
+    // As Neo4j tells a date, whatever base it was written in.
+    let told = |at: &Option<String>| at.as_deref().is_some_and(|at| at.ends_with('Z'));
+    assert!(of_project.iter().all(|d| told(&d.last_mentioned_at)));
     assert!(discussed(Some(c.other.id)).await.is_empty());
     let all = discussed(None).await;
     assert_eq!(all.len(), 5);

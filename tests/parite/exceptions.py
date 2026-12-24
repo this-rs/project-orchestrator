@@ -105,7 +105,15 @@ CLASSEES = {
 # La copie doit en dire au moins autant.
 PARTIELLES = {"/api/graph/schema": {".edges": "Neo4j tire au sort les nœuds qu'il regarde, à chaque fois"}}
 
-# --- les nombres qui restent proches, à un dix-millième ------------------------------------------------------
+# --- ce que la source cherche à peu près ---------------------------------------------------------------------
+
+# Là où les deux réponses diffèrent, les voisins que donne Obrain sont au moins aussi nombreux et aussi proches.
+VOISINS = "l'index de vecteurs de Neo4j manque parfois un voisin, Obrain les compare tous"
+APPROCHEES = {"/api/notes/neurons/search": VOISINS, "/api/notes/search-semantic": VOISINS}
+# Les états des notes que l'on cherche.
+CHERCHEES = {"active", "needs_review"}
+
+# --- les nombres qui restent proches, à trois dix-millièmes --------------------------------------------------
 
 USURE = "cette force s'use avec le temps, et les deux serveurs n'ont pas démarré à la même seconde"
 PROCHES = {
@@ -152,4 +160,16 @@ CHAMPS = {
     "/api/admin/detect-stagnation/{project_id}": {".commits_48h": FENETRE},
     "/api/runner/cost-breakdown": {".from": FENETRE, ".to": FENETRE},
     "/api/skills/{skill_id}/export": {".signature.content_hash": SIGNEE, ".signature.signature_hex": SIGNEE},
+}
+
+# --- la forme de la base rendue (`formes.py`) ----------------------------------------------------------------
+
+JAMAIS_LUE = "aucune requête ne la lit : Obrain ne l'écrit pas"
+FORMES = {
+    "Decision SYNAPSE Decision": "deux décisions assez proches pour être reliées : seul le second monde en a",
+    "File churn_updated_at": JAMAIS_LUE,
+    "File knowledge_density_updated_at": JAMAIS_LUE,
+    "File risk_updated_at": JAMAIS_LUE,
+    "File uid": "l'adaptateur de Neo4j la donne à un fichier qui n'en a pas, à sa prochaine lecture (`upsert_file`)",
+    "Persona updated_at": "l'adaptateur de Neo4j écrit cette date tantôt en texte, tantôt en date, et lit les deux",
 }

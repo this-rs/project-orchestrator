@@ -15,6 +15,8 @@ INVENTAIRE = Path(__file__).resolve().parents[2] / "docs/parity/inventory.tsv"
 PERSONNE = "00000000-0000-0000-0000-000000000000"
 # La seule lecture qui écrit : elle renforce, sans l'attendre, les synapses des notes du chemin qu'elle montre.
 ECRIVENT = {"/api/code/bridge"}
+# D'où part une réponse, quand ce sont des voisins : la route qui les donne, et combien elle en prend.
+VOISINS_DE = {"/api/notes/neurons/search": ("/api/notes/search-semantic", 20)}
 # PO entoure un texte qui n'est pas de lui d'un identifiant tiré au hasard, pour qu'il ne puisse pas se fermer.
 TIRAGE = re.compile(r'(untrusted_data id=\\?")[0-9a-f]{32}')
 
@@ -52,7 +54,8 @@ def parametres(monde):
     suivante = {"/api/tasks/{task_id}/blockers": {"task_id": ids["tache_suivante"]}}
 
     projet = {"project_slug": slug, "project_id": ids["projet"]}
-    cherche = [{"q": mots, "query": mots, "limit": 5} for mots in (DANS_LE_CODE, DANS_LES_NOTES, DANS_LES_DECISIONS)]
+    cherches = [ids.get(mots, mots) for mots in (DANS_LE_CODE, DANS_LES_NOTES, DANS_LES_DECISIONS)]
+    cherche = [{"q": mots, "query": mots, "limit": 5} for mots in cherches]
     code, notes, decisions = cherche
     entite = {"entity_type": "file", "entity_id": un}
     fichier = {"path": un, "file_path": un}
@@ -60,7 +63,7 @@ def parametres(monde):
         "/api/alerts": {"project_slug": None, "project_id": None},
         "/api/chat/anchored-sessions": {"target_type": "plan", "target_id": ids["plan"]},
         "/api/chat/permission-rules": {"project_slug": None, "project_id": None, "project": slug},
-        "/api/chat/search": {"q": DANS_LES_CONVERSATIONS, "project_slug": None},
+        "/api/chat/search": {"q": ids[DANS_LES_CONVERSATIONS], "project_slug": None},
         "/api/code/bridge": {"source": un, "target": deux},
         "/api/code/callgraph": {"function": "create_router"},
         "/api/code/class-hierarchy": {"type_name": "BaseEssai"},
@@ -107,11 +110,11 @@ def parametres(monde):
         "/api/registry/search": code | {"q": "domaine", "query": "domaine"},
     }
 
-    def remplir(route):
+    def remplir(route, **autres):
         ici = chemin | suivante.get(route, {})
         ici["slug"] = monde["espace"] if route.startswith("/api/workspaces") else slug
         ici["id"] = next((qui for debut, qui in de_id.items() if route.startswith(debut)), PERSONNE)
-        params = {cle: v for cle, v in (projet | requete.get(route, {})).items() if v is not None}
+        params = {cle: v for cle, v in (projet | requete.get(route, {}) | autres).items() if v is not None}
         plein = re.sub(r"\{([^}]+)\}", lambda trouve: str(ici.get(trouve.group(1), PERSONNE)), route)
         return plein + "?" + urllib.parse.urlencode(params)
 
@@ -146,11 +149,27 @@ def variables(a, b, ou=""):
     return {ou}
 
 
+def avec_ses_notes(url, ids):
+    """L'entretien fond parfois le skill du monde dans un autre, qui prend ses notes : c'est alors lui qu'on lit."""
+    def les_a(skill):
+        notes = demander("GET", f"{url}/api/skills/{skill}/members")[1].get("notes", [])
+        return any(note["id"] == ids["proche"] for note in notes)
+
+    if not les_a(ids["skill"]):
+        skills = demander("GET", f"{url}/api/skills?project_id={ids['projet']}&limit=100")[1].get("items", [])
+        ids["skill"] = next((skill["id"] for skill in skills if les_a(skill["id"])), ids["skill"])
+
+
 def relever(url, monde, sortie):
     """Chaque route cinq fois, en deux passages : un âge en secondes ne change pas entre deux lectures de suite.
     Celles qui écrivent sont lues après les autres."""
-    remplir = parametres(json.loads(Path(monde).read_text()))
+    monde = json.loads(Path(monde).read_text())
+    avec_ses_notes(url, monde["ids"])
+    remplir = parametres(monde)
     releve = {route: {"chemin": remplir(route), "codes": [], "durees": [], "variable": set()} for route in routes_lues()}
+    for route, (voisins, combien) in VOISINS_DE.items():
+        code, lus, _ = demander("GET", url + remplir(voisins, limit=combien))
+        releve[route]["voisins"] = lisible(lus) if code == 200 else []
     groupes = [[r for r in releve if r not in ECRIVENT], [r for r in releve if r in ECRIVENT]]
     for groupe in groupes:
         for r in [releve[route] for lectures in (3, 2) for route in groupe for _ in range(lectures)]:

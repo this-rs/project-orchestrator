@@ -2740,6 +2740,7 @@ impl Neo4jClient {
             r#"
             MATCH (type {name: $type_name})<-[:IMPLEMENTS_FOR]-(i:Impl)-[:IMPLEMENTS_TRAIT]->(t:Trait)
             RETURN DISTINCT t.name AS name
+            ORDER BY name
             "#,
         )
         .param("type_name", type_name);
@@ -3874,6 +3875,7 @@ impl Neo4jClient {
                    t.file_path AS file_path,
                    t.is_external AS is_external,
                    t.source AS source
+            ORDER BY trait_name, coalesce(full_path, ''), coalesce(file_path, '')
             "#,
         )
         .param("type_name", type_name);

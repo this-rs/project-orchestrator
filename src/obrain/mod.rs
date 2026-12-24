@@ -157,6 +157,7 @@ mod step;
 mod suppression;
 mod synapse;
 mod task;
+pub(crate) mod tenus;
 mod trace;
 mod trajectoire;
 mod trigger;
@@ -1314,6 +1315,12 @@ impl ObrainGraphStore {
         &self.interne.chemin
     }
 
+    /// The engine under this store, for the way back to Neo4j (`storage::migrator`), which reads all that
+    /// it holds.
+    pub(crate) fn moteur(&self) -> &ObrainDB {
+        &self.interne.db
+    }
+
     /// What opening found and repaired.
     pub fn rapport_d_ouverture(&self) -> &RapportOuverture {
         &self.interne.rapport
@@ -1581,6 +1588,7 @@ impl GraphStore for ObrainGraphStore {
     }
 }
 
+pub(crate) use search::Documents;
 pub use search::{ObrainSearchStore, Rebatis};
 pub use trajectoire::ObrainTrajectoryStore;
 

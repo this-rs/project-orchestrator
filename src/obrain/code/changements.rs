@@ -74,7 +74,7 @@ const PARTIELS: &str = "_co_changements_transitifs";
 const FICHIERS_MAX: usize = 50;
 
 /// "Now", as Neo4j's `toString(datetime())` writes it.
-fn dire(date: DateTime<Utc>) -> String {
+pub(in crate::obrain) fn dire(date: DateTime<Utc>) -> String {
     date.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 

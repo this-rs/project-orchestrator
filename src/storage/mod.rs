@@ -69,13 +69,15 @@ enum BackendKind {
 
 /// What [`StorageBackend::resolve_kind`] chose: the backend, the configuration
 /// to build it with (its obrain path is the verified target), the scratch
-/// directory of a disposable run (owned by the store that serves it) and the
-/// read-only scope, held until the backend is built.
+/// directory of a disposable run (owned by the store that serves it), the
+/// read-only scope, held until the backend is built, and the trace of a rollback
+/// that was reported, which goes once the backend is built.
 struct Chosen {
     kind: BackendKind,
     config: Config,
     scratch: Option<tempfile::TempDir>,
     read_only: Option<migrate::ReadOnlyScope>,
+    reported: Option<std::path::PathBuf>,
 }
 
 /// Resolve the backend to build from its configuration value. Pure selection:
@@ -90,6 +92,12 @@ fn select_backend(storage_backend: &str) -> Result<BackendKind> {
              ['{DEFAULT_BACKEND}', '{MEMORY_BACKEND}', '{OBRAIN_BACKEND}']"
         ),
     }
+}
+
+/// The directory of the obrain base, when the configuration names one.
+fn obrain_dir(config: &Config) -> Option<std::path::PathBuf> {
+    let path = config.storage_obrain_path.as_deref()?.trim();
+    (!path.is_empty()).then(|| std::path::PathBuf::from(crate::expand_tilde(path)))
 }
 
 /// Refuse to serve `path` while a publication of it is unfinished (D03): a staging
@@ -169,14 +177,14 @@ impl StorageBackend {
         // migration gate (G3) tripwire looks for — the check is a refusal that
         // runs first, not a change to which backend the default builds.
         if matches!(chosen.kind, BackendKind::Default) {
-            if let Some(path) = chosen
-                .config
-                .storage_obrain_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                migrate::verifier_retour_default(std::path::Path::new(&crate::expand_tilde(path)))?;
+            if let Some(path) = obrain_dir(&chosen.config) {
+                migrate::verifier_retour_default(&path)?;
+            }
+        }
+        // Nor an obrain base that was given back: the writes are in Neo4j since then.
+        if matches!(chosen.kind, BackendKind::Obrain) {
+            if let Some(path) = obrain_dir(&chosen.config) {
+                migrate::refuse_returned(&path)?;
             }
         }
         let built = match chosen.kind {
@@ -184,6 +192,11 @@ impl StorageBackend {
             BackendKind::Memory => Self::memory_backend(&chosen.config).await,
             BackendKind::Obrain => Self::obrain_backend(&chosen.config, chosen.scratch).await,
         };
+        if let Some(trace) = chosen.reported.filter(|_| built.is_ok()) {
+            if let Err(e) = std::fs::remove_file(&trace) {
+                tracing::warn!(trace = %trace.display(), "storage: this trace stays, and is reported again: {e}");
+            }
+        }
         drop(chosen.read_only);
         built
     }
@@ -192,8 +205,10 @@ impl StorageBackend {
     /// one is configured (`storage.migration.from`). See
     /// [`migrate::run_startup_migration`] for the rules; in short:
     ///
-    /// - the only migration is `default` → `obrain` (any other target is a
+    /// - the migration is `default` → `obrain` (any other target is a
     ///   named refusal: copying into an in-memory store makes no sense);
+    /// - `obrain` → `default` is the way back ([`migrate::run_return`]): it gives
+    ///   the whole base to an empty Neo4j, once, or refuses to start;
     /// - a target already migrated (its marker) is served without a copy;
     /// - a rollback can stay on the source when the configured target has no
     ///   unresolved authority or rollback trace;
@@ -232,6 +247,7 @@ impl StorageBackend {
             config: config.clone(),
             scratch: None,
             read_only: None,
+            reported: None,
         };
 
         let Some(from) = mig.from.as_deref() else {
@@ -244,19 +260,13 @@ impl StorageBackend {
                 // An empty or absent target has nothing to lose.
                 let held = match requested == BackendKind::Obrain {
                     false => None,
-                    true => config
-                        .storage_obrain_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .and_then(|p| {
-                            let dir = std::path::PathBuf::from(crate::expand_tilde(p));
-                            match migrate::holds_anything(&dir) {
-                                Ok(false) => None,
-                                Ok(true) => Some(format!("{} is not empty", dir.display())),
-                                Err(e) => Some(format!("{e:#}")),
-                            }
-                        }),
+                    true => {
+                        obrain_dir(config).and_then(|dir| match migrate::holds_anything(&dir) {
+                            Ok(false) => None,
+                            Ok(true) => Some(format!("{} is not empty", dir.display())),
+                            Err(e) => Some(format!("{e:#}")),
+                        })
+                    }
                 };
                 if let Some(why) = held {
                     bail!(
@@ -275,8 +285,35 @@ impl StorageBackend {
             }
             return Ok(plain(requested));
         };
-        if select_backend(from)? != BackendKind::Default {
-            bail!("storage.migration.from = '{from}': only the '{DEFAULT_BACKEND}' source can be migrated from");
+        let source = select_backend(from)?;
+        if source == BackendKind::Obrain && requested == BackendKind::Default {
+            if mig.rollback {
+                bail!(
+                    "storage.migration.rollback stays on the source as it was; the way back \
+                     (storage.migration.from = '{OBRAIN_BACKEND}') gives it all that was written \
+                     since: ask for one of the two"
+                );
+            }
+            let Some(base) = obrain_dir(config) else {
+                bail!("storage way back refused: storage.obrain_path does not name the base to give back");
+            };
+            #[cfg(feature = "obrain-backend")]
+            refuse_unfinished_publication(&base)?;
+            let scope = gate.enter();
+            migrate::run_return(&base, migrator, &scope).await?;
+            tracing::info!(base = %base.display(),
+                "storage: Neo4j was given all that the obrain base held — serving it");
+            return Ok(Chosen {
+                read_only: Some(scope),
+                ..plain(requested)
+            });
+        }
+        if source != BackendKind::Default {
+            bail!(
+                "storage.migration.from = '{from}' with storage.backend = '{}': a migration goes \
+                 from '{DEFAULT_BACKEND}' to '{OBRAIN_BACKEND}', or back",
+                config.storage_backend
+            );
         }
         if requested == BackendKind::Default {
             return Ok(plain(requested));
@@ -297,12 +334,7 @@ impl StorageBackend {
             target: config.storage_backend.clone(),
             rollback: mig.rollback,
             disposable: mig.disposable,
-            configured_dest: config
-                .storage_obrain_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(|p| std::path::PathBuf::from(crate::expand_tilde(p))),
+            configured_dest: obrain_dir(config),
         };
         match migrate::run_startup_migration(&request, migrator, &scope).await? {
             migrate::StartupOutcome::ServeTarget {
@@ -311,7 +343,7 @@ impl StorageBackend {
                 after_rollback,
                 scratch,
             } => {
-                if let Some(since) = after_rollback {
+                if let Some(since) = &after_rollback {
                     tracing::error!(since = %since, target = %dest.display(),
                         "storage: serving the migrated target again after a rollback — every write \
                          made on the source (Neo4j) since the rollback is NOT in this target and is \
@@ -331,6 +363,7 @@ impl StorageBackend {
                     config: built,
                     scratch,
                     read_only: Some(scope),
+                    reported: after_rollback.map(|_| dest.join(migrate::ROLLBACK_MARKER)),
                 })
             }
             migrate::StartupOutcome::StayOnSource { reason } => {
@@ -344,6 +377,7 @@ impl StorageBackend {
                     config: config.clone(),
                     scratch: None,
                     read_only: Some(scope),
+                    reported: None,
                 })
             }
         }
@@ -626,6 +660,7 @@ mod tests {
         gate: ReadOnlyGate,
         lose: usize,
         copied: std::sync::atomic::AtomicBool,
+        given_back: std::sync::atomic::AtomicUsize,
     }
     fn data() -> PerTypeCounts {
         PerTypeCounts {
@@ -658,12 +693,26 @@ mod tests {
                 relationships,
             })
         }
+        async fn give_back(&self, _: &std::path::Path) -> Result<migrate::GivenBack> {
+            assert!(self.gate.is_read_only());
+            self.given_back
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(migrate::GivenBack {
+                counts: data(),
+                to: "here".into(),
+            })
+        }
+        async fn was_given_here(&self, to: &serde_json::Value) -> Result<()> {
+            anyhow::ensure!(to == "here", "{to}");
+            Ok(())
+        }
     }
     fn scripted(gate: &ReadOnlyGate, lose: usize) -> Scripted {
         Scripted {
             gate: gate.clone(),
             lose,
             copied: Default::default(),
+            given_back: Default::default(),
         }
     }
 
@@ -679,6 +728,107 @@ mod tests {
             from: Some("default".to_string()),
         };
         c
+    }
+
+    /// From obrain to the default backend: all that was written comes along, and the default serves.
+    #[tokio::test]
+    async fn the_way_back_is_the_migration_from_obrain_to_the_default() {
+        let (gate, dir) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let mut config = migrating_config(DEFAULT_BACKEND, dir.path());
+        config.storage_migration.from = Some(OBRAIN_BACKEND.to_string());
+        let base = dir.path().join("target");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("substrate.meta"), "a base").unwrap();
+        let script = scripted(&gate, 0);
+        let given = || script.given_back.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..2 {
+            let chosen = StorageBackend::resolve_kind(&config, &script, &gate);
+            let chosen = chosen.await.unwrap();
+            assert_eq!(chosen.kind, BackendKind::Default);
+            assert!(gate.is_read_only(), "until Neo4j is served");
+            drop(chosen);
+            assert_eq!((given(), gate.is_read_only()), (1, false));
+        }
+        assert!(base.join(migrate::RETURNED_MARKER).exists());
+
+        // The default serves without asking for it again; obrain does not serve that base.
+        config.storage_migration.from = None;
+        let chosen = StorageBackend::resolve_kind(&config, &script, &gate);
+        assert_eq!(chosen.await.unwrap().kind, BackendKind::Default);
+        config.storage_backend = OBRAIN_BACKEND.to_string();
+        for from in [None, Some(DEFAULT_BACKEND.to_string())] {
+            std::fs::write(
+                base.join(DONE_MARKER),
+                r#"{"version": 2, "nodes": {}, "relationships": {}}"#,
+            )
+            .unwrap();
+            config.storage_migration.from = from;
+            let refused = StorageBackend::from_config_in(&config, &script, &gate).await;
+            let refused = refused.err().unwrap().to_string();
+            assert!(refused.contains("given back to Neo4j"), "{refused}");
+        }
+    }
+
+    /// The warning that writes stayed on the source goes with the first start that serves the target, not with
+    /// one that fails.
+    #[cfg(feature = "obrain-backend")]
+    #[tokio::test]
+    async fn the_trace_of_a_rollback_goes_once_obrain_is_served() {
+        use crate::obrain::{Creation, ObrainGraphStore};
+        let (gate, dir) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let config = migrating_config(OBRAIN_BACKEND, dir.path());
+        let base = dir.path().join("target");
+        std::fs::create_dir(&base).unwrap();
+        let trace = base.join(migrate::ROLLBACK_MARKER);
+        let marker = base.join(DONE_MARKER);
+        let mark = || {
+            std::fs::write(&trace, "2026-11-29T00:00:00Z").unwrap();
+            std::fs::write(
+                &marker,
+                r#"{"version": 2, "nodes": {}, "relationships": {}}"#,
+            )
+            .unwrap();
+        };
+        mark();
+        let script = scripted(&gate, 0);
+        let start = || StorageBackend::from_config_in(&config, &script, &gate);
+        assert!(start().await.is_err(), "there is no base in it");
+        assert!(trace.exists());
+
+        std::fs::remove_file(&trace).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let store = ObrainGraphStore::open(&base, Creation::Permise).unwrap();
+        store.close().await.unwrap();
+        drop(store);
+        mark();
+        start().await.unwrap();
+        assert!(!trace.exists());
+    }
+
+    #[tokio::test]
+    async fn a_way_back_that_says_two_things_or_names_no_base_is_refused() {
+        let (gate, dir) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let mut both = migrating_config(DEFAULT_BACKEND, dir.path());
+        both.storage_migration.from = Some(OBRAIN_BACKEND.to_string());
+        let mut nameless = both.clone();
+        nameless.storage_obrain_path = None;
+        both.storage_migration.rollback = true;
+        let mut elsewhere = migrating_config(MEMORY_BACKEND, dir.path());
+        elsewhere.storage_migration.from = Some(OBRAIN_BACKEND.to_string());
+        let script = scripted(&gate, 0);
+        for (config, why) in [
+            (both, "ask for one of the two"),
+            (nameless, "does not name the base"),
+            (elsewhere, "or back"),
+        ] {
+            let refused = StorageBackend::resolve_kind(&config, &script, &gate).await;
+            let refused = refused.err().unwrap().to_string();
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert_eq!(
+            script.given_back.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
