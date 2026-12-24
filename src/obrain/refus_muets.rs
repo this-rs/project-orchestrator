@@ -1,7 +1,7 @@
 //! What the engine refuses without a word to its caller.
 //!
 //! Its setters answer nothing. A value that its files refuse stays in memory, is read back as if it had
-//! been written, and is gone at the next start; its log alone says so (obrain rev 7bf000f,
+//! been written, and is gone at the next start; its log alone says so (obrain rev 28d68d1,
 //! `poser_propriete_noeud`). `Ecriture::poser` asks here whether a value is where a start will look for
 //! it, and a write that misses one is not acknowledged.
 //!
