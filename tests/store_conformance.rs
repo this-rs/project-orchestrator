@@ -60,6 +60,7 @@ pub mod conformance {
     };
     use crate::common::code_graph::{self, a_call, a_struct, an_impl, id_of, touched, CodeBase};
     pub use crate::common::code_vectors::*;
+    pub use crate::common::conversations::*;
     pub use crate::common::documents::*;
     pub use crate::common::feature_graphs::{
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_from_a_function,
@@ -79,7 +80,15 @@ pub mod conformance {
         check_a_project_goes_with_its_work, check_a_shared_decision_stays_with_the_other_project,
         check_a_shared_plan_stays_with_the_other_projects, check_the_code_goes_with_its_project,
     };
-    pub use crate::common::sharing::check_a_history_is_that_of_its_project;
+    pub use crate::common::runs::*;
+    pub use crate::common::sharing::{
+        check_a_history_is_that_of_its_project, check_what_was_agreed_to_share,
+    };
+    pub use crate::common::skills::*;
+    pub use crate::common::triggers::{
+        check_the_alerts_that_wait, check_the_hooks_on_a_status, check_the_triggers_of_a_plan,
+        check_the_triggers_that_an_event_fires,
+    };
     use crate::common::vectors::{mix, orthogonalise, random_orthonormal_pair, DIM};
     use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::future::join_all;
@@ -304,6 +313,52 @@ pub mod conformance {
             .is_empty());
         let names = store.get_file_symbol_names(&absent).await.unwrap();
         assert!(names.functions.is_empty() && names.structs.is_empty());
+    }
+
+    /// The language of a file, the files of each language, and those that others import or that import the
+    /// most, whole numbers of a project or of the whole base.
+    pub async fn check_the_languages_and_the_most_linked_files(store: &dyn GraphStore) {
+        let base = a_written_code_base(store).await;
+        let of = |path: &str| {
+            let path = path.to_string();
+            async move { store.get_file_language(&path).await.unwrap() }
+        };
+        assert_eq!(of(&base.engine).await.as_deref(), Some("rust"));
+        assert_eq!(of(&base.model).await.as_deref(), Some("python"));
+        assert_eq!(of("no file").await, None);
+        let mine = store.get_language_stats_for_project(base.project.id).await;
+        let mine: Vec<_> = mine
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.language, s.file_count))
+            .collect();
+        let [rust, markdown, python] = [("rust", 2), ("markdown", 1), ("python", 1)]
+            .map(|(language, count)| (language.to_string(), count));
+        assert_eq!(mine, [rust, markdown, python]);
+        let all = store.get_language_stats().await.unwrap();
+        let all: HashMap<_, _> = all
+            .into_iter()
+            .map(|s| (s.language, s.file_count))
+            .collect();
+        assert!(all["rust"] >= 3 && all["python"] >= 1, "{all:?}");
+
+        let linked = store.get_most_connected_files_detailed(1_000_000).await;
+        let mine = [&base.engine, &base.usage, &base.model, &base.readme];
+        let linked: Vec<_> = linked
+            .unwrap()
+            .into_iter()
+            .filter(|f| mine.contains(&&f.path))
+            .map(|f| (f.path, f.imports, f.dependents, f.pagerank, f.community_id))
+            .collect();
+        let told =
+            |path: &String, imports, dependents| (path.clone(), imports, dependents, None, None);
+        let wanted = [
+            told(&base.engine, 0, 2),
+            told(&base.model, 1, 0),
+            told(&base.usage, 1, 0),
+            told(&base.readme, 0, 0),
+        ];
+        assert_eq!(linked, wanted);
     }
 
     /// A call goes to the function of its file, else to one of its project, else nowhere; the walks
@@ -4217,6 +4272,28 @@ pub mod conformance {
             .unwrap();
     }
 
+    /// The settings of a project change alone, within their bounds, and are taken back.
+    pub async fn check_the_settings_of_a_project(store: &dyn GraphStore) {
+        let mut p = a_project("settings");
+        p.description = Some("kept".to_string());
+        store.create_project(&p).await.unwrap();
+        for (watched, level, energy, kept) in [
+            (true, Some(3), Some(0.25), (Some(3), Some(0.25))),
+            (false, Some(9), Some(-1.0), (Some(4), Some(0.0))),
+            (true, None, None, (None, None)),
+        ] {
+            for id in [p.id, Uuid::new_v4()] {
+                store.set_watch_enabled(id, watched).await.unwrap();
+                store.set_scaffolding_override(id, level).await.unwrap();
+                store.set_default_note_energy(id, energy).await.unwrap();
+            }
+            p.watch_enabled = watched;
+            (p.scaffolding_override, p.default_note_energy) = kept;
+            assert_eq!(fields(&stored(store, p.id).await), fields(&p));
+        }
+        store.delete_project(p.id, &p.name).await.unwrap();
+    }
+
     /// Neo4j keeps no absent description: a project created without one, or
     /// whose description is cleared, reads back `Some("")`.
     pub async fn check_project_absent_description_reads_empty(store: &dyn GraphStore) {
@@ -4784,6 +4861,24 @@ pub mod conformance {
             finished_at: None,
         };
         store.create_deployment(&dep).await.unwrap();
+        let running = Some(DeploymentStatus::Running);
+        let (end, why) = (Some(at(80)), Some("« why »".to_string()));
+        for id in [dep.id, Uuid::new_v4()] {
+            let update = store.update_deployment(id, running, None, None);
+            update.await.unwrap();
+            let update = store.update_deployment(id, None, end, why.clone());
+            update.await.unwrap();
+            let nothing = store.update_deployment(id, None, None, None);
+            nothing.await.unwrap();
+        }
+        let wanted = DeploymentNode {
+            status: DeploymentStatus::Running,
+            finished_at: end,
+            notes: why,
+            ..dep.clone()
+        };
+        let got = store.get_deployment(dep.id).await.unwrap().unwrap();
+        assert_eq!(json(&got), json(&wanted));
         store.delete_environment(early.id).await.unwrap();
         assert!(store.get_environment(early.id).await.unwrap().is_none());
         assert!(
@@ -6099,6 +6194,14 @@ pub mod conformance {
             .await
             .unwrap()
             .is_none());
+
+        let email = format!("opened-{}@example.test", Uuid::new_v4());
+        let opened = store.create_password_user(&email, "opened", "its hash");
+        let opened = opened.await.unwrap();
+        assert_eq!((&*opened.email, &*opened.name), (&*email, "opened"));
+        assert_eq!(opened.password_hash.as_deref(), Some("its hash"));
+        let read = store.get_user_by_email_and_provider(&email, "password");
+        assert_eq!(read.await.unwrap().map(|u| u.id), Some(opened.id));
 
         let o = a_user(AuthProvider::Oidc, "merge-oidc", at(0));
         store.upsert_user(&o).await.unwrap();
@@ -12632,6 +12735,7 @@ macro_rules! project_checks {
                 check_project_roundtrip,
                 check_project_list_order,
                 check_project_update,
+                check_the_settings_of_a_project,
                 check_project_absent_description_reads_empty,
                 check_project_creation_keeps_only_creation_fields,
                 check_project_timestamps,
@@ -12860,6 +12964,7 @@ macro_rules! code_graph_checks {
             $factory,
             [
                 check_a_file_says_what_it_holds,
+                check_the_languages_and_the_most_linked_files,
                 check_a_call_stays_in_its_file_then_in_its_project,
                 check_a_name_is_looked_for_in_its_project,
                 check_a_link_between_two_projects_is_of_neither,
@@ -12901,6 +13006,8 @@ macro_rules! knowledge_checks {
                 check_what_a_conversation_discussed,
                 check_what_changes_with_what_was_discussed,
                 check_the_graph_of_the_conversations,
+                check_the_notes_that_assert_are_checked_in_turn,
+                check_the_knowledge_that_is_linked_to_nothing,
             ]
         );
     };
@@ -13056,6 +13163,8 @@ macro_rules! vector_checks {
                 check_the_code_is_found_by_its_vectors,
                 check_a_note_goes_to_the_files_near_it,
                 check_the_conversations_are_found_by_their_vectors,
+                check_the_decisions_are_found_by_their_vectors,
+                check_what_waits_for_a_synapse,
                 check_the_end_of_a_task_judges_its_notes,
             ]
         );
@@ -13093,10 +13202,93 @@ path_checks!(neo4j_paths, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 path_checks!(obrain_paths, ObrainFactory);
 
+/// What a store keeps of a conversation (`tests/common/conversations.rs`; obrain: `src/obrain/chat.rs`).
+/// Not on the mock: it has no link between two conversations.
+macro_rules! conversation_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_the_conversations_of_a_project,
+                check_a_conversation_keeps_what_it_is_told,
+                check_the_lineage_of_a_conversation,
+                check_a_lineage_is_followed_ten_links_away,
+                check_the_conversations_of_a_run,
+                check_the_events_of_a_conversation,
+                check_the_anchors_of_a_conversation,
+                check_where_a_task_ran,
+                check_the_settings_of_the_models,
+                check_the_segments_of_a_conversation,
+            ]
+        );
+    };
+}
+
+conversation_checks!(neo4j_conversations, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+conversation_checks!(obrain_conversations, ObrainFactory);
+
+/// What starts by itself, and what was run (`tests/common/triggers.rs`, `runs.rs`; obrain:
+/// `src/obrain/planrun.rs`, `trigger.rs`, `protocol.rs`, `protocolrun.rs`). Not on the mock: it keeps half
+/// of it.
+macro_rules! run_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_the_triggers_of_a_plan,
+                check_the_triggers_that_an_event_fires,
+                check_the_hooks_on_a_status,
+                check_the_alerts_that_wait,
+                check_the_runs_of_a_plan,
+                check_what_makes_a_protocol,
+                check_the_runs_of_every_protocol,
+                check_the_states_made_for_a_run,
+                check_when_a_project_was_maintained,
+            ]
+        );
+    };
+}
+
+run_checks!(neo4j_runs, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+run_checks!(obrain_runs, ObrainFactory);
+
+/// The skills of a project (`tests/common/skills.rs`; obrain: `src/obrain/skill.rs`). Not on the mock: it
+/// purges nothing.
+macro_rules! skill_checks {
+    ($backend:ident, $factory:ident) => {
+        conformance_suite!(
+            $backend,
+            $factory,
+            [
+                check_a_skill_is_kept_as_written,
+                check_the_skills_of_a_project,
+                check_the_skills_are_ranked,
+                check_the_skills_that_nothing_holds_go,
+                check_a_published_skill_counts_who_takes_it,
+            ]
+        );
+    };
+}
+
+skill_checks!(neo4j_skills, Neo4jFactory);
+#[cfg(feature = "obrain-backend")]
+skill_checks!(obrain_skills, ObrainFactory);
+
 /// What was shared, for the stores that keep it: the mock does not.
 macro_rules! sharing_checks {
     ($module:ident, $factory:ident) => {
-        conformance_suite!($module, $factory, [check_a_history_is_that_of_its_project]);
+        conformance_suite!(
+            $module,
+            $factory,
+            [
+                check_a_history_is_that_of_its_project,
+                check_what_was_agreed_to_share,
+            ]
+        );
     };
 }
 

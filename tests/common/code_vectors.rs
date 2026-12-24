@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::analysis::a_plan;
 use super::code_graph::{a_file, a_function, CodeBase};
-use super::knowledge::{a_full_note, a_session};
+use super::knowledge::{a_dated_decision, a_full_note, a_session};
 use super::vectors::{close, Around};
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -223,6 +223,18 @@ pub async fn check_the_conversations_are_found_by_their_vectors(store: &dyn Grap
     let without = an_episode(mine.id, silent.id, None);
     assert!(store.save_session_episode(&without).await.unwrap());
 
+    // Told without a question, the last collected first, and without their vector.
+    let told = |limit: usize| async move {
+        let told = store.list_session_episodes(mine.id, limit).await.unwrap();
+        assert!(told.iter().all(|e| e.embedding.is_none()));
+        told.iter().map(|e| e.id).collect::<Vec<_>>()
+    };
+    let mut of_mine = [&kept[0], &kept[1], &without];
+    of_mine.sort_by_key(|e| std::cmp::Reverse((e.collected_at, e.id)));
+    let of_mine = of_mine.map(|e| e.id);
+    assert_eq!(told(10).await, of_mine);
+    assert_eq!(told(2).await, of_mine[..2]);
+
     let question = &around.question;
     let search = |limit: usize| async move {
         let found = store.search_episodes_by_embedding(mine.id, question, limit);
@@ -378,4 +390,188 @@ pub async fn many_files(store: &dyn GraphStore, project: Uuid, count: usize) -> 
         paths.push(path);
     }
     paths
+}
+
+/// A decision is found by what it is about, the nearest first: those of a project, or of the whole base.
+/// A vector given again takes the place of the first.
+pub async fn check_the_decisions_are_found_by_their_vectors(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.create(store).await.unwrap();
+    let around = Around::new();
+    let mut tasks = Vec::new();
+    for project in [&c.project, &c.other] {
+        let plan = a_plan(project.id);
+        store.create_plan(&plan).await.unwrap();
+        let task = TaskNode::new("decides".to_string());
+        store.create_task(plan.id, &task).await.unwrap();
+        tasks.push((plan.id, task.id));
+    }
+    let [near, far, elsewhere, without] =
+        [("near", 0), ("far", 0), ("elsewhere", 1), ("without", 0)]
+            .map(|(name, of)| (a_dated_decision(name, 0), tasks[of].1));
+    let all = [&near, &far, &elsewhere, &without];
+    for (decision, task) in all {
+        store.create_decision(*task, decision).await.unwrap();
+    }
+    let vector = |id| store.get_decision_embedding(id);
+    assert_eq!(vector(near.0.id).await.unwrap(), None);
+    for (id, cos) in [
+        (near.0.id, 0.1),
+        (near.0.id, 0.9),
+        (far.0.id, 0.5),
+        (elsewhere.0.id, 1.0),
+        (Uuid::new_v4(), 0.99),
+    ] {
+        let given = store.set_decision_embedding(id, &around.at(cos), "m").await;
+        given.unwrap();
+    }
+    assert_eq!(vector(near.0.id).await.unwrap(), Some(around.at(0.9)));
+    let waiting = store.get_decisions_without_embedding().await.unwrap();
+    let waiting: Vec<_> = waiting
+        .into_iter()
+        .filter(|(id, ..)| all.iter().any(|(d, _)| d.id == *id))
+        .collect();
+    let told = |d: &DecisionNode| (d.id, d.description.clone(), d.rationale.clone());
+    assert_eq!(waiting, [told(&without.0)]);
+
+    let question = &around.question;
+    let found = |limit: usize, project: Option<Uuid>| async move {
+        let project = project.map(|p| p.to_string());
+        let found = store.search_decisions_by_vector(question, limit, project.as_deref());
+        let found = found.await.unwrap();
+        found
+            .into_iter()
+            .map(|(d, score)| (d.description, score))
+            .collect::<Vec<_>>()
+    };
+    let mine = Some(c.project.id);
+    let of_mine = found(10, mine).await;
+    assert!(
+        close(of_mine[0].1, 0.9) && close(of_mine[1].1, 0.5),
+        "{of_mine:?}"
+    );
+    let names = |found: Vec<(String, f64)>| found.into_iter().map(|(d, _)| d).collect::<Vec<_>>();
+    assert_eq!(names(of_mine), ["near", "far"]);
+    assert_eq!(names(found(1, mine).await), ["near"]);
+    assert_eq!(names(found(2, None).await), ["elsewhere", "near"]);
+
+    for (decision, _) in all {
+        store.delete_decision(decision.id).await.unwrap();
+    }
+    for (plan, _) in tasks {
+        store.delete_plan(plan).await.unwrap();
+    }
+    for project in [&c.project, &c.other] {
+        store
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+    }
+}
+
+/// The notes and the decisions that have a vector and no link to another wait for one. Linked by how near
+/// they are, each is told from the other; the notes of a project make a graph of them.
+pub async fn check_what_waits_for_a_synapse(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.create(store).await.unwrap();
+    let mine = c.project.id;
+    let around = Around::new();
+    let dated = |content: &str, seconds| Note {
+        created_at: at(seconds),
+        ..a_full_note(mine, content)
+    };
+    let mut notes = ["b", "a", "archived", "no vector"].map(|n| dated(n, 0));
+    notes[0].tags = vec!["é".to_string()];
+    notes[1].created_at = at(1);
+    let theirs = a_full_note(c.other.id, "theirs");
+    for note in notes.iter().chain([&theirs]) {
+        store.create_note(note).await.unwrap();
+    }
+    let decision = a_dated_decision("decided", 0);
+    store.create_decision_global(&decision, None).await.unwrap();
+    let [b, a, archived, without] = [0, 1, 2, 3].map(|n: usize| notes[n].id);
+    for (id, cos) in [(b, 1.0), (a, 0.5), (archived, 0.4), (theirs.id, 0.3)] {
+        store
+            .set_note_embedding(id, &around.at(cos), "m")
+            .await
+            .unwrap();
+    }
+    store
+        .set_decision_embedding(decision.id, &around.at(0.2), "m")
+        .await
+        .unwrap();
+    store
+        .update_note(archived, None, None, Some(NoteStatus::Archived), None, None)
+        .await
+        .unwrap();
+
+    let points = |limit| store.get_note_embeddings_for_project(mine, limit);
+    let mut told = points(10).await.unwrap();
+    let mut wanted = [b, a];
+    wanted.sort();
+    assert_eq!(told.iter().map(|p| p.id).collect::<Vec<_>>(), wanted);
+    told.sort_by_key(|p| p.content_preview.clone());
+    assert_eq!(told[1].embedding, around.at(1.0));
+    let of_b = (&*told[1].note_type, &*told[1].importance, told[1].energy);
+    assert_eq!(of_b, ("tip", "critical", 1.0));
+    assert_eq!(
+        (&told[1].tags, &*told[1].content_preview),
+        (&notes[0].tags, "b")
+    );
+    assert_eq!(points(1).await.unwrap().len(), 1);
+
+    let all = [b, a, archived, without, theirs.id];
+    let ids = |notes: Vec<Note>| -> Vec<Uuid> {
+        let ids = notes.into_iter().map(|n| n.id);
+        ids.filter(|id| all.contains(id)).collect()
+    };
+    let (lacking, total) = store
+        .list_notes_without_embedding(1_000_000, 0)
+        .await
+        .unwrap();
+    assert_eq!(lacking.len(), total);
+    assert_eq!(ids(lacking), [without]);
+    let waiting = |limit, offset, project| async move {
+        let waiting = store.list_notes_needing_synapses(limit, offset, project);
+        let (notes, total) = waiting.await.unwrap();
+        (ids(notes), total)
+    };
+    assert_eq!(waiting(10, 0, Some(mine)).await, (vec![b, a], 2));
+    assert_eq!(waiting(1, 1, Some(mine)).await, (vec![a], 2));
+    assert_eq!(waiting(0, 0, Some(mine)).await, (vec![], 2));
+    let decisions = || async {
+        let waiting = store.list_decisions_needing_synapses(1_000_000, 0).await;
+        let (decisions, _) = waiting.unwrap();
+        decisions.iter().any(|d| d.id == decision.id)
+    };
+    assert!(decisions().await);
+
+    let near = [(a, 0.75), (decision.id, 0.6), (Uuid::new_v4(), 0.9)];
+    let linked = store.create_cross_entity_synapses(b, &near).await;
+    assert_eq!(linked.unwrap(), 4, "one each way");
+    let again = store.create_cross_entity_synapses(a, &[(b, 0.5)]).await;
+    assert_eq!(again.unwrap(), 2);
+    assert_eq!(store.create_cross_entity_synapses(b, &[]).await.unwrap(), 0);
+    let told = |id| store.get_cross_entity_synapses(id);
+    let decided = (decision.id, 0.6, "Decision".to_string());
+    let note = |id, weight| (id, weight, "Note".to_string());
+    assert_eq!(told(b).await.unwrap(), [decided, note(a, 0.5)]);
+    assert_eq!(told(decision.id).await.unwrap(), [note(b, 0.6)]);
+    assert!(told(without).await.unwrap().is_empty());
+    assert_eq!(waiting(10, 0, Some(mine)).await, (vec![], 0));
+    assert!(!decisions().await);
+    let graph = |least| async move {
+        let mut graph = store.get_synapse_graph(mine, least).await.unwrap();
+        graph.sort_by(|x, y| x.0.cmp(&y.0));
+        graph
+    };
+    let (from, to) = (a.min(b).to_string(), a.max(b).to_string());
+    let both = [(from.clone(), to.clone(), 0.5), (to, from, 0.5)];
+    assert_eq!(graph(0.4).await, both);
+    assert!(graph(0.5).await.is_empty(), "stronger than");
+
+    store.delete_decision(decision.id).await.unwrap();
+    for id in all {
+        store.delete_note(id).await.unwrap();
+    }
 }

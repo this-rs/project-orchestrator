@@ -8,7 +8,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
 use project_orchestrator::notes::{
-    EntityType, Note, NoteAnchor, NoteImportance, NoteStatus, NoteType, PropagatedNote,
+    AssertionResult, EntityType, Note, NoteAnchor, NoteImportance, NoteStatus, NoteType,
+    PropagatedNote,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolState};
 use project_orchestrator::skills::SkillNode;
@@ -1016,4 +1017,99 @@ pub async fn check_the_graph_of_the_conversations(store: &dyn GraphStore) {
         store.delete_chat_session(session.id).await.unwrap();
     }
     e.remove(store).await;
+}
+
+/// The notes that assert something are checked in turn, the one that waited the longest first. The check
+/// is kept, and what it changes when it says so.
+pub async fn check_the_notes_that_assert_are_checked_in_turn(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.create(store).await.unwrap();
+    let dated = |content: &str, seconds| Note {
+        created_at: at(seconds),
+        ..a_full_note(c.project.id, content)
+    };
+    let rule = serde_json::json!({"check_type": "exists", "target": "file:src/lib.rs"});
+    let ruled = Note {
+        assertion_rule: Some(serde_json::from_value(rule).unwrap()),
+        ..dated("has a rule", 2)
+    };
+    let said = Note {
+        note_type: NoteType::Assertion,
+        ..dated("says that it asserts", 1)
+    };
+    let quiet = dated("asserts nothing", 0);
+    let all = [&ruled, &said, &quiet];
+    for note in all {
+        store.create_note(note).await.unwrap();
+    }
+    let turns = || async {
+        let turns = store.list_assertion_notes(1_000_000).await.unwrap();
+        let turns = turns.into_iter().map(|n| n.id);
+        let turns = turns.filter(|id| all.iter().any(|n| n.id == *id));
+        turns.collect::<Vec<_>>()
+    };
+    assert_eq!(turns().await, [said.id, ruled.id]);
+
+    let checked = |passed, message: &str| AssertionResult {
+        passed,
+        message: message.to_string(),
+        details: Some(serde_json::json!({"seen": ["é", 1]})),
+        checked_at: at(50),
+    };
+    let (kept, broken) = (checked(true, "there"), checked(false, "gone"));
+    let record =
+        |id, result, status, reason| store.record_assertion_check(id, result, status, reason);
+    record(said.id, &kept, None, None).await.unwrap();
+    assert_eq!(turns().await, [ruled.id, said.id]);
+    let stale = Some(NoteStatus::NeedsReview);
+    let recorded = record(ruled.id, &broken, stale, Some("« gone »"));
+    recorded.await.unwrap();
+    record(Uuid::new_v4(), &broken, stale, None).await.unwrap();
+    assert_eq!(turns().await, [said.id, ruled.id]);
+    for (note, result, status, reason) in [
+        (&said, &kept, NoteStatus::Active, None),
+        (&ruled, &broken, NoteStatus::NeedsReview, Some("« gone »")),
+    ] {
+        let read = store.get_note(note.id).await.unwrap().unwrap();
+        let json = |r: &AssertionResult| serde_json::to_value(r).unwrap();
+        assert_eq!(json(&read.last_assertion_result.unwrap()), json(result));
+        assert_eq!(
+            (read.status, read.revision_reason.as_deref()),
+            (status, reason)
+        );
+    }
+    delete(store, &all).await;
+}
+
+/// The knowledge of a project that is linked to nothing: its notes, and the skills that nothing makes.
+pub async fn check_the_knowledge_that_is_linked_to_nothing(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.write(store).await.unwrap();
+    let project = c.project.id;
+    let [alone, on_code, theirs] = [
+        a_full_note(project, &"é".repeat(100)),
+        a_full_note(project, "on the code"),
+        a_full_note(c.other.id, "theirs"),
+    ];
+    store.create_note(&alone).await.unwrap();
+    store.create_note(&theirs).await.unwrap();
+    linked_to(store, &on_code, EntityType::File, &c.engine).await;
+    let [made, empty] = ["made", "empty"].map(|name| SkillNode::new(Some(project), name));
+    for skill in [&made, &empty] {
+        store.create_skill(skill).await.unwrap();
+    }
+    let added = store.add_skill_member(made.id, "note", on_code.id);
+    added.await.unwrap();
+    let told = store.audit_knowledge_gaps(project).await.unwrap();
+    let line = |id: Uuid, text: &str| format!("{} — {text}", &id.to_string()[..8]);
+    assert_eq!(told.orphan_notes, [line(alone.id, &"é".repeat(80))]);
+    assert_eq!(told.skills_without_members, [line(empty.id, "empty")]);
+    let totals = (told.orphan_notes_total, told.skills_without_members_total);
+    assert_eq!((totals, told.total_gaps), ((1, 1), 2));
+    let linked = |t: &RelTypeCount| t.rel_type == "LINKED_TO" && t.count >= 1;
+    assert!(told.relationship_type_counts.iter().any(linked));
+    for skill in [&made, &empty] {
+        store.delete_skill(skill.id).await.unwrap();
+    }
+    delete(store, &[&alone, &on_code, &theirs]).await;
 }

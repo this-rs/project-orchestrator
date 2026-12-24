@@ -141,6 +141,12 @@ divergence listée est corrigée (« now conforms »), ce qui force à retirer l
   dont `obrain_transverse`, et aucun test `mock_` ni `neo4j_`.
 - En local sans Neo4j, la jambe Neo4j passe sans s'exécuter : seule la CI fait foi.
 
+Un contrôle prépare ses données par les méthodes du trait, jamais en posant une propriété. Le 24/12, une suite d'Obrain
+posait le vecteur d'une décision sous la forme de Neo4j : elle passait, alors qu'aucune décision écrite par Obrain
+n'était trouvée. Des quelque 580 méthodes que PO appelle, une vingtaine n'ont pas de contrôle commun. Ce sont des
+passages sur toute la base (oubli, entretien, migrations), qui toucheraient les autres tests d'un Neo4j partagé ;
+chaque stockage a les siens.
+
 ### G5 — refus nommés : les tests unitaires de `src/obrain/`
 Le job Obrain backend exécute les tests de bibliothèque dont le nom contient `obrain`, et
 échoue si aucun test n'a tourné. Un test de route ou d'orchestrateur réservé à Obrain porte
