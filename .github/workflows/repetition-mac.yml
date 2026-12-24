@@ -51,8 +51,8 @@ jobs:
           dbms.security.auth_enabled=false
           server.bolt.listen_address=127.0.0.1:17687
           server.http.listen_address=127.0.0.1:17474
-          server.memory.heap.initial_size=1g
-          server.memory.heap.max_size=1g
+          server.memory.heap.initial_size=512m
+          server.memory.heap.max_size=2g
           server.memory.pagecache.size=512m
           CONF
           echo "JAVA_HOME=$JAVA_HOME_21_arm64" >> "$GITHUB_ENV"
