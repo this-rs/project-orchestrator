@@ -308,8 +308,7 @@ fn lire_projet(get: &dyn Fn(&str) -> Option<Value>) -> Result<ProjectNode> {
             .and_then(|v| v.as_float64())
             .filter(|&v| v < 1.0),
         scaffolding_override: get("scaffolding_override")
-            .and_then(|v| v.as_int64())
-            .map(|v| v as u8),
+            .and_then(|v| u8::try_from(v.as_int64()?).ok()),
         sharing_policy: chaine("sharing_policy").and_then(|s| serde_json::from_str(&s).ok()),
         watch_enabled: get("watch_enabled")
             .and_then(|v| v.as_bool())
