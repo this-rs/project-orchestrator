@@ -275,7 +275,7 @@ async fn written(path: &Path) -> Written {
 
     let plans = PlanManager::new(store.clone(), search);
     let plan = json!({"title": "a plan", "description": "", "project_id": here});
-    let plan = plans
+    let (plan, _) = plans
         .create_plan(from_value(plan).unwrap(), "someone")
         .await
         .unwrap();

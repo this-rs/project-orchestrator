@@ -21,11 +21,13 @@ mod analysis_profiles;
 mod commits;
 pub mod components;
 mod constraints;
+mod day_plan;
 pub(crate) mod decisions;
 mod environments;
 mod event_triggers;
 mod lifecycle_hooks;
 pub mod milestones;
+pub(crate) mod plans;
 mod releases;
 pub mod resources;
 mod tasks;
@@ -79,6 +81,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         event_triggers::domain(state),
         decisions::domain(state),
         tasks::domain(state),
+        plans::domain(state),
+        day_plan::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

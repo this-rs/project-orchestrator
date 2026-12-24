@@ -108,7 +108,7 @@ La branche va vers `main` par **#1324**, un brouillon dont la description dit o�
 | Disque : la copie complète pesait 35 Go sur obrain contre 12 Go sur Neo4j le 15/11 (`props.v2` ×5,3). Une base de la même taille, écrite par PO le 23/12, en pèse 12 (G8) ; à relever sur la vraie copie | obrain **#181**, tâche PO DISQUE-x3 | G7 |
 | Cypher d'obrain : traversées multi-sauts et agrégats de voisinage 1 000 à 24 000× plus lents que Neo4j | obrain **#189** (ouverte) | G8 |
 | Contrats de livraison de la couche harnais ↔ frontend ↔ providers (reprise durable, garanties WASM/natif, événements, autorisations, matrice providers, livraison reproductible, contexte cognitif) | this-rs **#284 à #290** (toutes ouvertes), suivies par l'issue PO **#1246** (qualification transverse, propriétaire unique par mécanisme, porte de livraison) | hors des portes G1 à G11 |
-| Module `plan` de this-rs : descripteur, CRUD, adaptateur, écran dérivé | this-rs `main` (#234, #235, #236, fusionnées) ; **PO ne le consomme pas** : ses plans et ses tâches restent servis par `src/api/`. T02 lot 1 (port natif `list_plan_tasks_scoped` Obrain et Neo4j, tri typé, descripteur effectif de `task`, garde d'accès) en revue, branche `feat/t02-lot1-port-plan-tasks` (PR brouillon) : 34/34 sur les quatre corpus mesurés au SHA 5e973c42 (rapport du coordinateur), témoin Neo4j jetable compilé mais non exécuté. La couche REST est un lot à part | O-MODULE-PLAN |
+| Module `plan` de this-rs : descripteur, CRUD, adaptateur, écran dérivé | this-rs `main` (#234, #235, #236, fusionnées) ; **PO ne le consomme pas** : ses plans et ses tâches ont leurs propres domaines this-rs (`src/modules/plans.rs`, `src/modules/tasks.rs`), à ses chemins et avec ses réponses. T02 lot 1 (port natif `list_plan_tasks_scoped` Obrain et Neo4j, tri typé, descripteur effectif de `task`, garde d'accès) en revue, branche `feat/t02-lot1-port-plan-tasks` (PR brouillon) : 34/34 sur les quatre corpus mesurés au SHA 5e973c42 (rapport du coordinateur), témoin Neo4j jetable compilé mais non exécuté. La couche REST est un lot à part | O-MODULE-PLAN |
 | Copie Neo4j de référence (27688) à recréer ou verrouiller en lecture seule | tâche COPIE-REFERENCE | G6, G7 |
 
 ### À faire, dans l'ordre du chemin critique
@@ -138,6 +138,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | déclencheurs qui lancent un protocole quand un événement arrive | 5 | 24/12 |
 | décisions, ce qu'elles changent et celles qu'elles remplacent | 10 | 24/12 |
 | tâches, ce qu'elles attendent, et leurs étapes | 11 | 25/12 |
+| plans, leur projet, et l'ordre de leurs tâches ; journée de chacun | 9 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

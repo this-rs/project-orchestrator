@@ -772,34 +772,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // ================================================================
         // Plans (global or legacy)
         // ================================================================
-        .route(
-            "/api/plans",
-            get(handlers::list_plans).post(handlers::create_plan),
-        )
-        .route(
-            "/api/plans/{plan_id}",
-            get(handlers::get_plan)
-                .patch(handlers::update_plan_status)
-                .delete(handlers::delete_plan),
-        )
-        .route(
-            "/api/plans/{plan_id}/project",
-            axum::routing::put(handlers::link_plan_to_project)
-                .delete(handlers::unlink_plan_from_project),
-        )
-        .route(
-            "/api/plans/{plan_id}/next-task",
-            get(handlers::get_next_task),
-        )
-        .route(
-            "/api/plans/{plan_id}/dependency-graph",
-            get(handlers::get_plan_dependency_graph),
-        )
-        .route(
-            "/api/plans/{plan_id}/critical-path",
-            get(handlers::get_plan_critical_path),
-        )
-        .route("/api/plans/{plan_id}/waves", get(handlers::get_plan_waves))
         // Runner
         .route("/api/plans/{plan_id}/run", post(handlers::run_plan))
         .route(
@@ -883,15 +855,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/plans/{plan_id}/sessions",
             get(chat_handlers::get_plan_sessions),
-        )
-        // Day plan — a user's ordered per-day task list, server-side and shared.
-        .route(
-            "/api/day-plan",
-            get(handlers::get_day_plan).put(handlers::set_day_plan),
-        )
-        .route(
-            "/api/day-plan/tasks/{task_id}",
-            post(handlers::add_to_day).delete(handlers::remove_from_day),
         )
         // Task ↔ Session linking
         .route(

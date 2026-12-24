@@ -52,17 +52,10 @@ impl PlanManager {
         self
     }
 
-    /// Sends the events that a write answered, to those who follow what changes.
+    /// Sends the events that a write answered, to those who follow what changes: nobody, without an emitter.
     pub fn tell(&self, events: impl IntoIterator<Item = CrudEvent>) {
-        for event in events {
-            self.emit(event);
-        }
-    }
-
-    /// Emit a CRUD event (no-op if event_emitter is None)
-    fn emit(&self, event: CrudEvent) {
         if let Some(emitter) = &self.event_emitter {
-            emitter.emit(event);
+            events.into_iter().for_each(|event| emitter.emit(event));
         }
     }
 
@@ -70,50 +63,42 @@ impl PlanManager {
     // Plan operations
     // ========================================================================
 
-    /// Create a new plan
-    pub async fn create_plan(&self, req: CreatePlanRequest, created_by: &str) -> Result<PlanNode> {
-        let plan = if let Some(project_id) = req.project_id {
-            PlanNode::new_for_project(
-                req.title,
-                req.description,
-                created_by.to_string(),
-                req.priority.unwrap_or(0),
-                project_id,
-            )
-        } else {
-            PlanNode::new(
-                req.title,
-                req.description,
-                created_by.to_string(),
-                req.priority.unwrap_or(0),
-            )
+    /// Create a new plan, with the events that say so: its caller sends them
+    pub async fn create_plan(
+        &self,
+        req: CreatePlanRequest,
+        created_by: &str,
+    ) -> Result<(PlanNode, Vec<CrudEvent>)> {
+        let (by, priority) = (created_by.to_string(), req.priority.unwrap_or(0));
+        let plan = match req.project_id {
+            Some(project_id) => {
+                PlanNode::new_for_project(req.title, req.description, by, priority, project_id)
+            }
+            None => PlanNode::new(req.title, req.description, by, priority),
         };
-
         self.neo4j.create_plan(&plan).await?;
 
-        // Create constraints if provided
-        if let Some(constraints) = req.constraints {
-            for constraint_req in constraints {
-                let constraint = ConstraintNode::new(
-                    constraint_req.constraint_type,
-                    constraint_req.description,
-                    constraint_req.enforced_by,
-                );
-                self.add_constraint(plan.id, &constraint).await?;
-            }
+        let mut events = Vec::new();
+        for held in req.constraints.into_iter().flatten() {
+            let (kind, description) = (held.constraint_type, held.description);
+            let constraint = ConstraintNode::new(kind, description, held.enforced_by);
+            self.neo4j.create_constraint(plan.id, &constraint).await?;
+            let id = constraint.id.to_string();
+            let event = CrudEvent::new(EntityType::Constraint, CrudAction::Created, id);
+            events.push(event.with_payload(serde_json::json!({
+                "plan_id": plan.id, "constraint_type": constraint.constraint_type,
+            })));
         }
+        let event = CrudEvent::new(EntityType::Plan, CrudAction::Created, plan.id.to_string());
+        let event = event.with_payload(serde_json::json!({
+            "title": &plan.title, "status": plan.status.to_string(),
+        }));
+        events.push(match plan.project_id {
+            Some(project_id) => event.with_project_id(project_id.to_string()),
+            None => event,
+        });
 
-        {
-            let mut event =
-                CrudEvent::new(EntityType::Plan, CrudAction::Created, plan.id.to_string())
-                    .with_payload(serde_json::json!({"title": &plan.title}));
-            if let Some(pid) = plan.project_id {
-                event = event.with_project_id(pid.to_string());
-            }
-            self.emit(event);
-        }
-
-        Ok(plan)
+        Ok((plan, events))
     }
 
     /// Get a plan by ID
@@ -124,39 +109,6 @@ impl PlanManager {
     /// List all active plans
     pub async fn list_active_plans(&self) -> Result<Vec<PlanNode>> {
         self.neo4j.list_active_plans().await
-    }
-
-    /// Update plan fields (title, description, priority)
-    pub async fn update_plan(&self, plan_id: Uuid, req: UpdatePlanRequest) -> Result<()> {
-        self.neo4j.update_plan(plan_id, &req).await?;
-        self.emit(
-            CrudEvent::new(EntityType::Plan, CrudAction::Updated, plan_id.to_string())
-                .with_payload(serde_json::to_value(&req).unwrap_or_default()),
-        );
-        Ok(())
-    }
-
-    /// Update plan status
-    pub async fn update_plan_status(&self, plan_id: Uuid, status: PlanStatus) -> Result<()> {
-        self.neo4j
-            .update_plan_status(plan_id, status.clone())
-            .await?;
-        self.emit(
-            CrudEvent::new(EntityType::Plan, CrudAction::Updated, plan_id.to_string())
-                .with_payload(serde_json::json!({"status": status})),
-        );
-        Ok(())
-    }
-
-    /// Delete a plan and all its related data
-    pub async fn delete_plan(&self, plan_id: Uuid) -> Result<()> {
-        self.neo4j.delete_plan(plan_id).await?;
-        self.emit(CrudEvent::new(
-            EntityType::Plan,
-            CrudAction::Deleted,
-            plan_id.to_string(),
-        ));
-        Ok(())
     }
 
     /// Get full plan details including tasks
@@ -816,20 +768,6 @@ impl PlanManager {
     }
 
     // ========================================================================
-    // Constraint operations
-    // ========================================================================
-
-    /// Add a constraint to a plan
-    pub async fn add_constraint(&self, plan_id: Uuid, constraint: &ConstraintNode) -> Result<()> {
-        self.neo4j.create_constraint(plan_id, constraint).await?;
-        self.emit(
-            CrudEvent::new(EntityType::Constraint, CrudAction::Created, constraint.id.to_string())
-                .with_payload(serde_json::json!({"plan_id": plan_id.to_string(), "type": constraint.constraint_type})),
-        );
-        Ok(())
-    }
-
-    // ========================================================================
     // Impact analysis
     // ========================================================================
 
@@ -874,7 +812,7 @@ mod tests {
             constraints: None,
         };
 
-        let plan = pm.create_plan(req, "test-agent").await.unwrap();
+        let (plan, _) = pm.create_plan(req, "test-agent").await.unwrap();
         assert_eq!(plan.title, "Test Plan");
         assert_eq!(plan.description, "A plan for testing");
         assert_eq!(plan.created_by, "test-agent");
@@ -912,7 +850,7 @@ mod tests {
             ]),
         };
 
-        let plan = pm.create_plan(req, "architect").await.unwrap();
+        let (plan, _) = pm.create_plan(req, "architect").await.unwrap();
         assert_eq!(plan.title, "Constrained Plan");
 
         // Verify constraints were stored via get_plan_details
@@ -945,7 +883,7 @@ mod tests {
             constraints: None,
         };
 
-        let plan = pm.create_plan(req, "agent").await.unwrap();
+        let (plan, _) = pm.create_plan(req, "agent").await.unwrap();
         assert_eq!(plan.project_id, Some(project_id));
 
         let fetched = pm.get_plan(plan.id).await.unwrap().unwrap();
@@ -990,67 +928,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_update_plan_status() {
-        let pm = create_plan_manager();
-        let req = CreatePlanRequest {
-            title: "Status Test".to_string(),
-            description: "Will update status".to_string(),
-            project_id: None,
-            priority: Some(1),
-            constraints: None,
-        };
-        let plan = pm.create_plan(req, "agent").await.unwrap();
-
-        // Update to InProgress
-        pm.update_plan_status(plan.id, PlanStatus::InProgress)
-            .await
-            .unwrap();
-
-        let fetched = pm.get_plan(plan.id).await.unwrap().unwrap();
-        assert_eq!(fetched.status, PlanStatus::InProgress);
-
-        // Update to Completed
-        pm.update_plan_status(plan.id, PlanStatus::Completed)
-            .await
-            .unwrap();
-
-        let fetched = pm.get_plan(plan.id).await.unwrap().unwrap();
-        assert_eq!(fetched.status, PlanStatus::Completed);
-
-        // Completed plans should not appear in list_active_plans
-        let active = pm.list_active_plans().await.unwrap();
-        assert!(
-            active.iter().all(|p| p.id != plan.id),
-            "Completed plan should not appear in active plans"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_delete_plan() {
-        let pm = create_plan_manager();
-        let req = CreatePlanRequest {
-            title: "Delete Me".to_string(),
-            description: "Will be deleted".to_string(),
-            project_id: None,
-            priority: Some(1),
-            constraints: None,
-        };
-        let plan = pm.create_plan(req, "agent").await.unwrap();
-
-        // Verify it exists
-        assert!(pm.get_plan(plan.id).await.unwrap().is_some());
-
-        // Delete it
-        pm.delete_plan(plan.id).await.unwrap();
-
-        // Verify it's gone
-        assert!(
-            pm.get_plan(plan.id).await.unwrap().is_none(),
-            "Plan should be deleted"
-        );
-    }
-
     // =========================================================================
     // Task CRUD
     // =========================================================================
@@ -1058,7 +935,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_task() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1110,7 +987,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_task_with_steps() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1180,7 +1057,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_task_with_dependencies() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1254,7 +1131,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_task_details() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1330,7 +1207,7 @@ mod tests {
     #[tokio::test]
     async fn test_update_task() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1399,7 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_next_available_task() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1468,7 +1345,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_next_available_task_after_completion() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1553,7 +1430,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_decision() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1623,7 +1500,7 @@ mod tests {
         let project = test_project();
         state.neo4j.create_project(&project).await.unwrap();
 
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan with project".to_string(),
@@ -1767,7 +1644,7 @@ mod tests {
         state.neo4j.create_project(&project).await.unwrap();
 
         // Create a plan linked to the project
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1854,7 +1731,7 @@ mod tests {
     #[tokio::test]
     async fn test_search_decisions() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1945,7 +1822,7 @@ mod tests {
         let pm = create_plan_manager();
 
         // Create plan with constraints
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Full Plan".to_string(),
