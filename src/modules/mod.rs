@@ -17,6 +17,7 @@
 use crate::neo4j::traits::*;
 
 mod analysis_profiles;
+mod commits;
 pub mod components;
 mod constraints;
 mod environments;
@@ -25,6 +26,7 @@ pub mod milestones;
 mod releases;
 pub mod resources;
 pub mod workspace_milestones;
+mod workspaces;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -63,6 +65,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         workspace_milestones::domain(state),
         resources::domain(state),
         components::domain(state),
+        workspaces::domain(state),
+        commits::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

@@ -141,6 +141,32 @@ def attendre(url):
     return 1
 
 
+def avec_ses_notes(url, ids):
+    """L'entretien fond parfois le skill du monde dans un autre, qui prend ses notes, ou le vide : on lit alors celui qui a la
+    note du monde, et à défaut le premier qui tient quelque chose."""
+    def membres(skill):
+        dits = demander("GET", f"{url}/api/skills/{skill}/members")[1]
+        return {membre["id"] for genre in ("notes", "decisions") for membre in dits.get(genre, [])}
+
+    if ids["proche"] not in membres(ids["skill"]):
+        skills = demander("GET", f"{url}/api/skills?project_id={ids['projet']}&limit=100")[1].get("items", [])
+        tenus = {skill["id"]: membres(skill["id"]) for skill in skills}
+        choix = [skill for skill, tient in tenus.items() if ids["proche"] in tient] + [skill for skill, tient in tenus.items() if tient]
+        ids["skill"] = (choix or [ids["skill"]])[0]
+
+
+def completer(url, monde):
+    """Après le démarrage qui range : il a pu dissoudre le skill du monde, et sa décision n'est plus dans aucun. Celui qui
+    tient maintenant les notes la reçoit."""
+    ids = json.loads(Path(monde).read_text())["ids"]
+    avec_ses_notes(url, ids)
+    adresse = f"{url}/api/skills/{ids['skill']}/members"
+    code, dit, _ = demander("POST", adresse, {"entity_type": "decision", "entity_id": ids["decision"]})
+    if code >= 300:
+        print(f"{code}  {adresse} : {dit}", file=sys.stderr)
+    return int(code >= 300)
+
+
 def le_code(m):
     projet = {"name": m.slug.upper(), "slug": m.slug, "root_path": m.depot, "description": "le projet du banc"}
     m.projet = m.creer("projet", "/api/projects", projet)

@@ -15,7 +15,8 @@ from unittest import mock
 
 import exceptions as admis
 from formes import formes, schema
-from lectures import avec_ses_notes, lisible, trie
+from lectures import lisible, trie
+from monde import avec_ses_notes
 from oracle import ecarts, juger, rapprocher, vides
 from rejouer import adresses, relever_deux_fois, routeur, verdict
 
@@ -334,7 +335,7 @@ class Rejeu(unittest.TestCase):
                 return 200, tenus[skill[1]] if skill else {"items": [{"id": qui} for qui in tenus]}, 1.0
 
             ids = {"skill": "a", "projet": "p", "proche": "n"}
-            with mock.patch("lectures.demander", demander):
+            with mock.patch("monde.demander", demander):
                 avec_ses_notes("", ids)
             self.assertEqual(ids["skill"], choisi, tenus)
 
