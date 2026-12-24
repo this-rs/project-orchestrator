@@ -428,7 +428,9 @@ repeter retour <journal>      # rend tout, relit, compare, et rejoue le jour enc
 lancent ni plan programmé, ni tour d'agent interrompu, ni déclencheur, ni serveur MCP, ni entretien. Sans cela, un second
 PO sur les mêmes données referait ce que le premier a commencé. Une adresse sur le port de ce qui sert est refusée.
 
-La CI joue ces mêmes commandes à chaque PR qui touche la copie ou le banc, sur la petite base.
+La CI joue ces mêmes commandes à chaque PR qui touche la copie ou le banc, sur la petite base. Elle est sous Linux, et la
+vraie base sur un Mac : poser l'étiquette `mac` sur une PR les joue sur Apple Silicon, avec les suites d'Obrain, et avec le
+Python et les outils qu'un Mac a d'origine (`.github/workflows/repetition-mac.yml`).
 
 ### G11 — stabilité des tests
 `kill9_during_creations…` échouait au hasard, de trois façons :
