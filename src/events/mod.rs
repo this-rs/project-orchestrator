@@ -33,8 +33,8 @@
 //! | Commit            | ✅      | —       | —       | ✅     | —        | —      | —             | handlers.rs                   |
 //! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
 //! | Milestone         | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
-//! | Environment       | ✅      | ✅      | ✅      | —      | —        | —      | —             | environment_handlers.rs       |
-//! | Deployment        | ✅      | ✅      | —       | —      | —        | —      | ✅            | environment_handlers.rs       |
+//! | Environment       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/environments.rs       |
+//! | Deployment        | ✅      | ✅      | —       | —      | —        | —      | ✅            | modules/environments.rs       |
 //! | Workspace         | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
 //! | WorkspaceMilestone| —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
 //! | Resource          | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |

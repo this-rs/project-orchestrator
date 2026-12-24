@@ -13,7 +13,6 @@ pub mod code_handlers;
 #[cfg(test)]
 mod decision_global_tests;
 pub mod document_handlers;
-pub mod environment_handlers;
 pub mod episode_handlers;
 #[cfg(test)]
 mod episode_session_tests;

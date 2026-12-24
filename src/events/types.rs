@@ -38,9 +38,9 @@ pub enum EntityType {
     Release,
     /// Progress marker — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Milestone,
-    /// Place where a project runs (dev/staging/production) — emitters: environment_handlers.rs (Created, Updated, Deleted)
+    /// Place where a project runs (dev/staging/production) — emitters: modules/environments.rs (Created, Updated, Deleted)
     Environment,
-    /// Deployment of a version to an environment — emitters: environment_handlers.rs (Created, Updated, StatusChanged)
+    /// Deployment of a version to an environment — emitters: modules/environments.rs (Created, Updated, StatusChanged)
     Deployment,
     /// Multi-project container
     Workspace,

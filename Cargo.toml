@@ -206,7 +206,9 @@ obrain-common = { git = "https://github.com/obrain-db/obrain.git", rev = "7bf000
 obrain-substrate = { git = "https://github.com/obrain-db/obrain.git", rev = "7bf000f71b78cd0ef30b89b2b84ceb4270c1fc50", optional = true }
 # `obrain-core` is direct for ONE name the engine does not re-export: `graph::Direction`, the
 # argument of `GraphStore::edges_from` (note.rs enumerates the edges of a node). Same rev as above.
-this-rs = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", default-features = false, features = ["in-memory"], optional = true }
+# This, the framework: it serves the domains of src/modules/. The storage stays PO's own, hence no
+# `obrain` feature here. `pins.toml` carries the same sha.
+this-rs = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", default-features = false, features = ["in-memory"] }
 # T02.5a — la route `GET /_framework/projects/{project_id}/tasks` (api::this_mount::route_projet)
 # relit le manifeste RÉEL du module Plan (`PlanModule::manifest()`) pour publier le descripteur
 # effectif et son QuerySchema. Même rev que `this-rs`, optionnels, activés par `this-mount` seul :
@@ -340,11 +342,11 @@ default = ["local-embeddings", "pdf", "docx", "pptx", "xlsx"]
 # build: libonnxruntime is built for macOS 13.4+, so it cannot load on Catalina..Ventura-.
 local-embeddings = ["dep:fastembed"]
 # Lot T01 : monte l'arbre This à côté d'Axum, sous `/_framework`.
-# Désactivé par défaut : sans cette feature, `this-rs` n'est pas compilé
-# et `build_this_subtree` rend une erreur nommée.
+# Désactivé par défaut : sans cette feature, `build_this_subtree` rend une erreur nommée. Le cadre
+# lui-même (`this-rs`) est toujours là : il sert les domaines de src/modules/.
 # T02.5a : la même feature compile la route PO `projects/{project_id}/tasks` du sous-arbre,
 # donc le module Plan et son SDK (descripteur effectif relu du manifeste réel).
-this-mount = ["dep:this-rs", "dep:this-module-plan", "dep:this-module-sdk"]
+this-mount = ["dep:this-module-plan", "dep:this-module-sdk"]
 
 docx = ["dep:quick-xml"]
 pptx = ["dep:quick-xml"]

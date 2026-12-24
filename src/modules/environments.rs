@@ -1,4 +1,4 @@
-//! REST handlers for project environments and deployments.
+//! The environments of a project (dev, staging, production…) and what was deployed there.
 //!
 //! - `GET/POST   /api/projects/{project_id}/environments`
 //! - `GET/PATCH/DELETE /api/environments/{id}`
@@ -12,25 +12,68 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::handlers::{AppError, OrchestratorState};
-use super::{PaginatedResponse, PaginationParams};
-use crate::events::{EntityType, EventEmitter};
+use std::sync::Arc;
+
+use axum::routing::{get, patch};
+use axum::Router;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{create, delete, list, read, serve, update};
+use super::{Create, Delete, Domain, Entity, List, NoFilter, Read, Result, Update, Written};
+use crate::api::handlers::{AppError, OrchestratorState};
+use crate::api::{PaginatedResponse, PaginationParams};
+use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{
     DeploymentMatrixEntry, DeploymentNode, DeploymentStatus, EnvironmentKind, EnvironmentNode,
 };
+use crate::neo4j::GraphStore;
 
-#[allow(unused_imports)]
-use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
-    Json,
-};
-use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use uuid::Uuid;
+pub(super) fn domain(state: &OrchestratorState) -> Domain {
+    Domain {
+        name: "environments",
+        entities: protected_routes(state),
+    }
+}
+
+fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
+    let store = || state.orchestrator.neo4j_arc();
+    let environments = Router::new()
+        .route(
+            "/api/projects/{project_id}/environments",
+            get(list::<Environments>).post(create::<Environments>),
+        )
+        .route(
+            "/api/environments/{id}",
+            get(read::<Environments>)
+                .patch(update::<Environments>)
+                .delete(delete::<Environments>),
+        )
+        .with_state(serve(state, Environments(store())));
+    let matrix = Router::new()
+        .route(
+            "/api/projects/{project_id}/deployment-matrix",
+            get(list::<Matrix>),
+        )
+        .with_state(serve(state, Matrix(store())));
+    let deployments = Router::new()
+        .route(
+            "/api/environments/{id}/deployments",
+            get(list::<Deployments>).post(create::<Deployments>),
+        )
+        .route("/api/deployments/{id}", patch(update::<Deployments>))
+        .with_state(serve(state, Deployments(store())));
+
+    vec![
+        Entity::new("environment", "environments", environments.merge(matrix)),
+        Entity::new("deployment", "deployments", deployments),
+    ]
+}
 
 // ============================================================================
-// Helpers
+// Rules shared by the resources
 // ============================================================================
 
 /// Normalise the free-form `config` field to a JSON string.
@@ -38,7 +81,7 @@ use uuid::Uuid;
 /// Accepts either a JSON object/array/etc. (serialised) or a string that itself
 /// contains valid JSON. An empty string is passed through (it clears the value on
 /// update). Anything else is a `400`.
-fn normalize_config(value: serde_json::Value) -> Result<String, AppError> {
+fn normalize_config(value: serde_json::Value) -> Result<String> {
     match value {
         serde_json::Value::String(s) => {
             if s.trim().is_empty() {
@@ -53,15 +96,15 @@ fn normalize_config(value: serde_json::Value) -> Result<String, AppError> {
     }
 }
 
-fn parse_kind(s: &str) -> Result<EnvironmentKind, AppError> {
+fn parse_kind(s: &str) -> Result<EnvironmentKind> {
     s.parse().map_err(AppError::BadRequest)
 }
 
-fn parse_status(s: &str) -> Result<DeploymentStatus, AppError> {
+fn parse_status(s: &str) -> Result<DeploymentStatus> {
     s.parse().map_err(AppError::BadRequest)
 }
 
-fn clean_name(name: &str) -> Result<String, AppError> {
+fn clean_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::BadRequest("name must not be empty".into()));
@@ -69,22 +112,22 @@ fn clean_name(name: &str) -> Result<String, AppError> {
     Ok(name.to_string())
 }
 
-async fn require_environment(
-    state: &OrchestratorState,
-    id: Uuid,
-) -> Result<EnvironmentNode, AppError> {
-    state
-        .orchestrator
-        .neo4j()
+async fn environment(store: &dyn GraphStore, id: Uuid) -> Result<EnvironmentNode> {
+    store
         .get_environment(id)
         .await?
         .ok_or_else(|| AppError::NotFound("Environment not found".into()))
 }
 
-async fn require_project(state: &OrchestratorState, project_id: Uuid) -> Result<(), AppError> {
-    state
-        .orchestrator
-        .neo4j()
+async fn deployment(store: &dyn GraphStore, id: Uuid) -> Result<DeploymentNode> {
+    store
+        .get_deployment(id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Deployment not found".into()))
+}
+
+async fn require_project(store: &dyn GraphStore, project_id: Uuid) -> Result<()> {
+    store
         .get_project(project_id)
         .await?
         .map(|_| ())
@@ -93,14 +136,12 @@ async fn require_project(state: &OrchestratorState, project_id: Uuid) -> Result<
 
 /// Fail with `409` when `name` is already used by another environment of the project.
 async fn ensure_name_available(
-    state: &OrchestratorState,
+    store: &dyn GraphStore,
     project_id: Uuid,
     name: &str,
     except: Option<Uuid>,
-) -> Result<(), AppError> {
-    let taken = state
-        .orchestrator
-        .neo4j()
+) -> Result<()> {
+    let taken = store
         .list_project_environments(project_id)
         .await?
         .iter()
@@ -118,6 +159,32 @@ async fn ensure_name_available(
 // Environments
 // ============================================================================
 
+struct Environments(Arc<dyn GraphStore>);
+
+impl Environments {
+    fn event(env: &EnvironmentNode, action: CrudAction) -> CrudEvent {
+        CrudEvent::new(EntityType::Environment, action, env.id.to_string())
+            .with_project_id(env.project_id.to_string())
+    }
+}
+
+impl List for Environments {
+    type Filter = NoFilter;
+    type Answer = Vec<EnvironmentNode>;
+
+    async fn list(&self, project_id: Uuid, _: NoFilter) -> Result<Self::Answer> {
+        Ok(self.0.list_project_environments(project_id).await?)
+    }
+}
+
+impl Read for Environments {
+    type Answer = EnvironmentNode;
+
+    async fn read(&self, id: Uuid) -> Result<EnvironmentNode> {
+        environment(&*self.0, id).await
+    }
+}
+
 /// Request to create an environment
 #[derive(Debug, Deserialize)]
 pub struct CreateEnvironmentRequest {
@@ -130,64 +197,45 @@ pub struct CreateEnvironmentRequest {
     pub config: Option<serde_json::Value>,
 }
 
-/// `GET /api/projects/{project_id}/environments`
-pub async fn list_environments(
-    State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
-) -> Result<Json<Vec<EnvironmentNode>>, AppError> {
-    let envs = state
-        .orchestrator
-        .neo4j()
-        .list_project_environments(project_id)
-        .await?;
-    Ok(Json(envs))
-}
+impl Create for Environments {
+    type Request = CreateEnvironmentRequest;
+    type Answer = EnvironmentNode;
 
-/// `POST /api/projects/{project_id}/environments`
-pub async fn create_environment(
-    State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
-    Json(req): Json<CreateEnvironmentRequest>,
-) -> Result<Json<EnvironmentNode>, AppError> {
-    let name = clean_name(&req.name)?;
-    let kind = match req.kind.as_deref() {
-        Some(k) => parse_kind(k)?,
-        None => EnvironmentKind::Other,
-    };
-    let config = match req.config {
-        Some(v) => Some(normalize_config(v)?).filter(|s| !s.is_empty()),
-        None => None,
-    };
+    async fn create(
+        &self,
+        project_id: Uuid,
+        req: CreateEnvironmentRequest,
+    ) -> Result<Written<EnvironmentNode>> {
+        let name = clean_name(&req.name)?;
+        let kind = match req.kind.as_deref() {
+            Some(k) => parse_kind(k)?,
+            None => EnvironmentKind::Other,
+        };
+        let config = match req.config {
+            Some(v) => Some(normalize_config(v)?).filter(|s| !s.is_empty()),
+            None => None,
+        };
 
-    require_project(&state, project_id).await?;
-    ensure_name_available(&state, project_id, &name, None).await?;
+        require_project(&*self.0, project_id).await?;
+        ensure_name_available(&*self.0, project_id, &name, None).await?;
 
-    let env = EnvironmentNode {
-        id: Uuid::new_v4(),
-        project_id,
-        name,
-        kind,
-        url: req.url.filter(|s| !s.is_empty()),
-        description: req.description.filter(|s| !s.is_empty()),
-        config,
-        created_at: Utc::now(),
-    };
-    state.orchestrator.neo4j().create_environment(&env).await?;
-    state.event_bus.emit_created(
-        EntityType::Environment,
-        &env.id.to_string(),
-        serde_json::json!({"name": &env.name, "kind": env.kind}),
-        Some(project_id.to_string()),
-    );
-    Ok(Json(env))
-}
-
-/// `GET /api/environments/{id}`
-pub async fn get_environment(
-    State(state): State<OrchestratorState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<EnvironmentNode>, AppError> {
-    Ok(Json(require_environment(&state, id).await?))
+        let env = EnvironmentNode {
+            id: Uuid::new_v4(),
+            project_id,
+            name,
+            kind,
+            url: req.url.filter(|s| !s.is_empty()),
+            description: req.description.filter(|s| !s.is_empty()),
+            config,
+            created_at: Utc::now(),
+        };
+        self.0.create_environment(&env).await?;
+        Ok(Written {
+            event: Self::event(&env, CrudAction::Created)
+                .with_payload(json!({"name": &env.name, "kind": env.kind})),
+            answer: env,
+        })
+    }
 }
 
 /// Request to update an environment (all fields optional).
@@ -202,56 +250,84 @@ pub struct UpdateEnvironmentRequest {
     pub config: Option<serde_json::Value>,
 }
 
-/// `PATCH /api/environments/{id}` — returns the updated environment
-pub async fn update_environment(
-    State(state): State<OrchestratorState>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateEnvironmentRequest>,
-) -> Result<Json<EnvironmentNode>, AppError> {
-    let name = req.name.as_deref().map(clean_name).transpose()?;
-    let kind = req.kind.as_deref().map(parse_kind).transpose()?;
-    let config = req.config.map(normalize_config).transpose()?;
+impl Update for Environments {
+    type Request = UpdateEnvironmentRequest;
+    type Answer = EnvironmentNode;
 
-    let existing = require_environment(&state, id).await?;
-    if let Some(ref n) = name {
-        if *n != existing.name {
-            ensure_name_available(&state, existing.project_id, n, Some(id)).await?;
+    async fn update(
+        &self,
+        id: Uuid,
+        req: UpdateEnvironmentRequest,
+    ) -> Result<Written<EnvironmentNode>> {
+        let name = req.name.as_deref().map(clean_name).transpose()?;
+        let kind = req.kind.as_deref().map(parse_kind).transpose()?;
+        let config = req.config.map(normalize_config).transpose()?;
+
+        let existing = environment(&*self.0, id).await?;
+        if let Some(ref n) = name {
+            if *n != existing.name {
+                ensure_name_available(&*self.0, existing.project_id, n, Some(id)).await?;
+            }
         }
-    }
 
-    state
-        .orchestrator
-        .neo4j()
-        .update_environment(id, name, kind, req.url, req.description, config)
-        .await?;
-    let updated = require_environment(&state, id).await?;
-    state.event_bus.emit_updated(
-        EntityType::Environment,
-        &id.to_string(),
-        serde_json::json!({"name": &updated.name, "kind": updated.kind}),
-        Some(updated.project_id.to_string()),
-    );
-    Ok(Json(updated))
+        self.0
+            .update_environment(id, name, kind, req.url, req.description, config)
+            .await?;
+        let updated = environment(&*self.0, id).await?;
+        Ok(Written {
+            event: Self::event(&updated, CrudAction::Updated)
+                .with_payload(json!({"name": &updated.name, "kind": updated.kind})),
+            answer: updated,
+        })
+    }
 }
 
-/// `DELETE /api/environments/{id}` — also deletes its deployments
-pub async fn delete_environment(
-    State(state): State<OrchestratorState>,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
-    let existing = require_environment(&state, id).await?;
-    state.orchestrator.neo4j().delete_environment(id).await?;
-    state.event_bus.emit_deleted(
-        EntityType::Environment,
-        &id.to_string(),
-        Some(existing.project_id.to_string()),
-    );
-    Ok(StatusCode::NO_CONTENT)
+impl Delete for Environments {
+    /// Also deletes its deployments.
+    async fn delete(&self, id: Uuid) -> Result<CrudEvent> {
+        let existing = environment(&*self.0, id).await?;
+        self.0.delete_environment(id).await?;
+        Ok(Self::event(&existing, CrudAction::Deleted))
+    }
+}
+
+/// `GET /api/projects/{project_id}/deployment-matrix`: environments x latest
+/// deployment, in one aggregate query.
+struct Matrix(Arc<dyn GraphStore>);
+
+impl List for Matrix {
+    type Filter = NoFilter;
+    type Answer = Vec<DeploymentMatrixEntry>;
+
+    async fn list(&self, project_id: Uuid, _: NoFilter) -> Result<Self::Answer> {
+        require_project(&*self.0, project_id).await?;
+        Ok(self.0.get_deployment_matrix(project_id).await?)
+    }
 }
 
 // ============================================================================
 // Deployments
 // ============================================================================
+
+struct Deployments(Arc<dyn GraphStore>);
+
+impl List for Deployments {
+    type Filter = PaginationParams;
+    type Answer = PaginatedResponse<DeploymentNode>;
+
+    /// Newest first, paginated.
+    async fn list(&self, env: Uuid, page: PaginationParams) -> Result<Self::Answer> {
+        page.validate().map_err(AppError::BadRequest)?;
+        environment(&*self.0, env).await?;
+
+        let limit = page.validated_limit();
+        let (items, total) = self
+            .0
+            .list_environment_deployments(env, limit, page.offset)
+            .await?;
+        Ok(PaginatedResponse::new(items, total, limit, page.offset))
+    }
+}
 
 /// Request to record a deployment
 #[derive(Debug, Deserialize)]
@@ -265,72 +341,50 @@ pub struct CreateDeploymentRequest {
     pub created_by: Option<String>,
 }
 
-/// `GET /api/environments/{id}/deployments` — newest first, paginated
-pub async fn list_deployments(
-    State(state): State<OrchestratorState>,
-    Path(id): Path<Uuid>,
-    Query(pagination): Query<PaginationParams>,
-) -> Result<Json<PaginatedResponse<DeploymentNode>>, AppError> {
-    pagination.validate().map_err(AppError::BadRequest)?;
-    require_environment(&state, id).await?;
+impl Create for Deployments {
+    type Request = CreateDeploymentRequest;
+    type Answer = DeploymentNode;
 
-    let (items, total) = state
-        .orchestrator
-        .neo4j()
-        .list_environment_deployments(id, pagination.validated_limit(), pagination.offset)
-        .await?;
-    Ok(Json(PaginatedResponse::new(
-        items,
-        total,
-        pagination.validated_limit(),
-        pagination.offset,
-    )))
-}
+    async fn create(
+        &self,
+        environment_id: Uuid,
+        req: CreateDeploymentRequest,
+    ) -> Result<Written<DeploymentNode>> {
+        let status = match req.status.as_deref() {
+            Some(s) => parse_status(s)?,
+            None => DeploymentStatus::Pending,
+        };
+        let env = environment(&*self.0, environment_id).await?;
 
-/// `POST /api/environments/{id}/deployments`
-pub async fn create_deployment(
-    State(state): State<OrchestratorState>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<CreateDeploymentRequest>,
-) -> Result<Json<DeploymentNode>, AppError> {
-    let status = match req.status.as_deref() {
-        Some(s) => parse_status(s)?,
-        None => DeploymentStatus::Pending,
-    };
-    let env = require_environment(&state, id).await?;
-
-    let now = Utc::now();
-    let deployment = DeploymentNode {
-        id: Uuid::new_v4(),
-        environment_id: id,
-        version: req.version.filter(|s| !s.trim().is_empty()),
-        commit_sha: req.commit_sha.filter(|s| !s.trim().is_empty()),
-        status,
-        notes: req.notes.filter(|s| !s.is_empty()),
-        created_by: req
-            .created_by
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "api".to_string()),
-        started_at: now,
-        finished_at: status.is_terminal().then_some(now),
-    };
-    state
-        .orchestrator
-        .neo4j()
-        .create_deployment(&deployment)
-        .await?;
-    state.event_bus.emit_created(
-        EntityType::Deployment,
-        &deployment.id.to_string(),
-        serde_json::json!({
-            "environment_id": id,
-            "version": &deployment.version,
-            "commit_sha": &deployment.commit_sha,
-            "status": deployment.status,
-        }),
-        Some(env.project_id.to_string()),
-    );
-    Ok(Json(deployment))
+        let now = Utc::now();
+        let deployment = DeploymentNode {
+            id: Uuid::new_v4(),
+            environment_id,
+            version: req.version.filter(|s| !s.trim().is_empty()),
+            commit_sha: req.commit_sha.filter(|s| !s.trim().is_empty()),
+            status,
+            notes: req.notes.filter(|s| !s.is_empty()),
+            created_by: req
+                .created_by
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "api".to_string()),
+            started_at: now,
+            finished_at: status.is_terminal().then_some(now),
+        };
+        self.0.create_deployment(&deployment).await?;
+        let id = deployment.id.to_string();
+        Ok(Written {
+            event: CrudEvent::new(EntityType::Deployment, CrudAction::Created, id)
+                .with_payload(json!({
+                    "environment_id": environment_id,
+                    "version": &deployment.version,
+                    "commit_sha": &deployment.commit_sha,
+                    "status": deployment.status,
+                }))
+                .with_project_id(env.project_id.to_string()),
+            answer: deployment,
+        })
+    }
 }
 
 /// Request to update a deployment
@@ -341,83 +395,52 @@ pub struct UpdateDeploymentRequest {
     pub notes: Option<String>,
 }
 
-/// `PATCH /api/deployments/{id}` — returns the updated deployment.
-///
-/// Moving to a terminal status (succeeded/failed/rolled_back) stamps
-/// `finished_at` with the current time unless one is given or already set.
-pub async fn update_deployment(
-    State(state): State<OrchestratorState>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateDeploymentRequest>,
-) -> Result<Json<DeploymentNode>, AppError> {
-    let new_status = req.status.as_deref().map(parse_status).transpose()?;
-    let existing = state
-        .orchestrator
-        .neo4j()
-        .get_deployment(id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Deployment not found".into()))?;
+impl Update for Deployments {
+    type Request = UpdateDeploymentRequest;
+    type Answer = DeploymentNode;
 
-    let finished_at = match (req.finished_at, new_status) {
-        (Some(f), _) => Some(f),
-        (None, Some(s)) if s.is_terminal() && existing.finished_at.is_none() => Some(Utc::now()),
-        _ => None,
-    };
+    /// Moving to a terminal status (succeeded/failed/rolled_back) stamps
+    /// `finished_at` with the current time unless one is given or already set.
+    async fn update(
+        &self,
+        id: Uuid,
+        req: UpdateDeploymentRequest,
+    ) -> Result<Written<DeploymentNode>> {
+        let new_status = req.status.as_deref().map(parse_status).transpose()?;
+        let existing = deployment(&*self.0, id).await?;
 
-    state
-        .orchestrator
-        .neo4j()
-        .update_deployment(id, new_status, finished_at, req.notes)
-        .await?;
-    let updated = state
-        .orchestrator
-        .neo4j()
-        .get_deployment(id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Deployment not found".into()))?;
+        let finished_at = match (req.finished_at, new_status) {
+            (Some(f), _) => Some(f),
+            (None, Some(s)) if s.is_terminal() && existing.finished_at.is_none() => {
+                Some(Utc::now())
+            }
+            _ => None,
+        };
 
-    let project_id = state
-        .orchestrator
-        .neo4j()
-        .get_environment(updated.environment_id)
-        .await?
-        .map(|e| e.project_id.to_string());
-    if new_status.is_some() && existing.status != updated.status {
-        state.event_bus.emit_status_changed(
-            EntityType::Deployment,
-            &id.to_string(),
-            existing.status.as_str(),
-            updated.status.as_str(),
-            project_id,
-        );
-    } else {
-        state.event_bus.emit_updated(
-            EntityType::Deployment,
-            &id.to_string(),
-            serde_json::json!({"notes": &updated.notes}),
-            project_id,
-        );
+        self.0
+            .update_deployment(id, new_status, finished_at, req.notes)
+            .await?;
+        let updated = deployment(&*self.0, id).await?;
+
+        let (action, payload) = if new_status.is_some() && existing.status != updated.status {
+            let (old, new) = (existing.status.as_str(), updated.status.as_str());
+            (
+                CrudAction::StatusChanged,
+                json!({"old_status": old, "new_status": new}),
+            )
+        } else {
+            (CrudAction::Updated, json!({"notes": &updated.notes}))
+        };
+        let mut event =
+            CrudEvent::new(EntityType::Deployment, action, id.to_string()).with_payload(payload);
+        if let Some(env) = self.0.get_environment(updated.environment_id).await? {
+            event = event.with_project_id(env.project_id.to_string());
+        }
+        Ok(Written {
+            event,
+            answer: updated,
+        })
     }
-    Ok(Json(updated))
-}
-
-// ============================================================================
-// Deployment matrix
-// ============================================================================
-
-/// `GET /api/projects/{project_id}/deployment-matrix` — environments x latest
-/// deployment, in one aggregate query.
-pub async fn get_deployment_matrix(
-    State(state): State<OrchestratorState>,
-    Path(project_id): Path<Uuid>,
-) -> Result<Json<Vec<DeploymentMatrixEntry>>, AppError> {
-    require_project(&state, project_id).await?;
-    let matrix = state
-        .orchestrator
-        .neo4j()
-        .get_deployment_matrix(project_id)
-        .await?;
-    Ok(Json(matrix))
 }
 
 // ============================================================================
@@ -440,8 +463,7 @@ mod tests {
         mock_app_state_with_graph, test_auth_config, test_bearer_token, test_commit, test_project,
     };
     use axum::body::Body;
-    use axum::http::Request;
-    use axum::Router;
+    use axum::http::{Request, StatusCode};
     use std::sync::Arc;
     use tower::ServiceExt;
 

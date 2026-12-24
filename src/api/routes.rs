@@ -9,7 +9,6 @@ use super::auth_handlers;
 use super::chat_handlers;
 use super::code_handlers;
 use super::document_handlers;
-use super::environment_handlers;
 use super::episode_handlers;
 use super::epistemic_handlers;
 use super::feedback_handlers;
@@ -201,7 +200,9 @@ pub(crate) fn create_router_with_gate_configured(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(60);
-    let mut protected = protected_routes();
+    // The domains that this-rs serves come with the routes that are still written here, so that the
+    // layers below cover both.
+    let mut protected = protected_routes().merge(crate::modules::routes(&state));
     if remote_mcp_enabled {
         // Merge BEFORE the require_auth layer so /mcp stays authenticated.
         protected = protected.merge(remote_mcp_protected_routes());
@@ -791,31 +792,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/vault/agent/available",
             get(vault_handlers::agent_available),
-        )
-        // Environments & deployments
-        .route(
-            "/api/projects/{project_id}/environments",
-            get(environment_handlers::list_environments)
-                .post(environment_handlers::create_environment),
-        )
-        .route(
-            "/api/projects/{project_id}/deployment-matrix",
-            get(environment_handlers::get_deployment_matrix),
-        )
-        .route(
-            "/api/environments/{id}",
-            get(environment_handlers::get_environment)
-                .patch(environment_handlers::update_environment)
-                .delete(environment_handlers::delete_environment),
-        )
-        .route(
-            "/api/environments/{id}/deployments",
-            get(environment_handlers::list_deployments)
-                .post(environment_handlers::create_deployment),
-        )
-        .route(
-            "/api/deployments/{id}",
-            axum::routing::patch(environment_handlers::update_deployment),
         )
         // Milestones (by project_id)
         .route(

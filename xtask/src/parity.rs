@@ -6,10 +6,11 @@
 //! the awkward routes, and an inventory regenerated *after* a migration
 //! compares the new router with itself. So this subcommand never reads a
 //! written list — it EXTRACTS the contract from the source (`src/api/routes.rs`
-//! for the routes, the `MEGA_TOOL_ACTIONS` table in `src/mcp/handlers.rs` for
-//! the MCP actions), renders a sorted TSV, and compares it with the committed
-//! file (`docs/parity/inventory.tsv`). A row whose line alone has moved says the
-//! same contract: it is counted, and it passes.
+//! and the domains of `src/modules/` for the routes, the `MEGA_TOOL_ACTIONS`
+//! table in `src/mcp/handlers.rs` for the MCP actions), renders a sorted TSV,
+//! and compares it with the committed file (`docs/parity/inventory.tsv`). A row
+//! whose line alone has moved says the same contract: it is counted, and it
+//! passes.
 //!
 //! Zero dependency, no grammar: a ~150-line tokenizer that knows comments,
 //! string literals (regular and raw), char literals and lifetimes is enough to
@@ -34,7 +35,7 @@
 
 use crate::git::Repo;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
 usage: cargo xtask parity [inventory] [options]
@@ -50,6 +51,8 @@ missing), 2 could not verify.";
 
 /// The production router file the routes are extracted from.
 pub const ROUTES_SOURCE: &str = "src/api/routes.rs";
+/// The domains that this-rs serves: each file writes its own routes, like the router above.
+pub const MODULES_SOURCE: &str = "src/modules";
 /// The file holding the mega-tool dispatch table.
 pub const HANDLERS_SOURCE: &str = "src/mcp/handlers.rs";
 /// Default inventory path, relative to the repo root.
@@ -665,6 +668,8 @@ impl Row {
 pub struct Inventory {
     pub rows: Vec<Row>,
     pub route_calls: usize,
+    /// Those of `route_calls` that a domain of [`MODULES_SOURCE`] serves.
+    pub module_route_calls: usize,
     pub route_ops: usize,
     pub naive_route_occurrences: usize,
     pub mcp_tools: usize,
@@ -681,22 +686,45 @@ pub fn sort_rows(rows: &mut [Row]) {
     });
 }
 
-/// Parse both sources and build the sorted inventory. Errors are all
-/// "could not verify": they mean the gate does not understand the source any
-/// more, not that the source and the inventory disagree.
-pub fn build_inventory(routes_src: &str, handlers_src: &str) -> Result<Inventory, String> {
-    let routes = parse_routes(routes_src)?;
-    if routes.naive_occurrences != routes.calls {
-        return Err(format!(
-            "recomptage indépendant : {} occurrence(s) de `.route(` mais {} appel(s) analysé(s) — un commentaire ou une chaîne cite le motif, ou le parseur ne comprend plus la source",
-            routes.naive_occurrences, routes.calls
-        ));
+/// Parse the sources and build the sorted inventory. `routes_srcs` are pairs
+/// (file, text), the router first. Errors are all "could not verify": they mean
+/// the gate does not understand the source any more, not that the source and the
+/// inventory disagree.
+pub fn build_inventory(
+    routes_srcs: &[(&str, &str)],
+    handlers_src: &str,
+) -> Result<Inventory, String> {
+    let mut rows = Vec::new();
+    let (mut route_calls, mut module_route_calls, mut naive_route_occurrences) = (0, 0, 0);
+    for (file, src) in routes_srcs {
+        let routes = parse_routes(src).map_err(|e| format!("{file} : {e}"))?;
+        if routes.naive_occurrences != routes.calls {
+            return Err(format!(
+                "{file} : recomptage indépendant : {} occurrence(s) de `.route(` mais {} appel(s) analysé(s) — un commentaire ou une chaîne cite le motif, ou le parseur ne comprend plus la source",
+                routes.naive_occurrences, routes.calls
+            ));
+        }
+        route_calls += routes.calls;
+        naive_route_occurrences += routes.naive_occurrences;
+        if *file == ROUTES_SOURCE {
+            if routes.ops.is_empty() {
+                return Err(format!(
+                    "{ROUTES_SOURCE} : aucune opération `.route(` — mauvais fichier, ou parseur aveugle"
+                ));
+            }
+        } else {
+            module_route_calls += routes.calls;
+        }
+        rows.extend(routes.ops.into_iter().map(|op| Row {
+            kind: 'R',
+            target: op.path,
+            action: op.method,
+            file: file.to_string(),
+            line: op.line,
+            extras: vec![format!("tier={}", op.tier), format!("h={}", op.handler)],
+        }));
     }
-    if routes.ops.is_empty() {
-        return Err(format!(
-            "{ROUTES_SOURCE} : aucune opération `.route(` — mauvais fichier, ou parseur aveugle"
-        ));
-    }
+    let route_ops = rows.len();
     let actions = parse_mega_actions(handlers_src)?;
     if actions.is_empty() {
         return Err(format!(
@@ -704,17 +732,6 @@ pub fn build_inventory(routes_src: &str, handlers_src: &str) -> Result<Inventory
         ));
     }
 
-    let mut rows = Vec::with_capacity(routes.ops.len() + actions.len());
-    for op in &routes.ops {
-        rows.push(Row {
-            kind: 'R',
-            target: op.path.clone(),
-            action: op.method.clone(),
-            file: ROUTES_SOURCE.to_string(),
-            line: op.line,
-            extras: vec![format!("tier={}", op.tier), format!("h={}", op.handler)],
-        });
-    }
     for a in &actions {
         rows.push(Row {
             kind: 'M',
@@ -733,9 +750,10 @@ pub fn build_inventory(routes_src: &str, handlers_src: &str) -> Result<Inventory
 
     Ok(Inventory {
         rows,
-        route_calls: routes.calls,
-        route_ops: routes.ops.len(),
-        naive_route_occurrences: routes.naive_occurrences,
+        route_calls,
+        module_route_calls,
+        route_ops,
+        naive_route_occurrences,
         mcp_tools: tools.len(),
         mcp_actions: actions.len(),
     })
@@ -749,11 +767,19 @@ pub fn render(inv: &Inventory) -> String {
     out.push_str(&format!(
         "# source {ROUTES_SOURCE} (production only: everything before the first `#[cfg(test)]`)\n"
     ));
+    out.push_str(&format!(
+        "# source {MODULES_SOURCE}/ (the domains that this-rs serves, same rule)\n"
+    ));
     out.push_str(&format!("# source {HANDLERS_SOURCE} ({ACTION_TABLE})\n"));
     out.push_str("# columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras\n");
     out.push_str(&format!(
-        "# counts routes={} operations={} mcp_tools={} mcp_actions={} naive_route_occurrences={}\n",
-        inv.route_calls, inv.route_ops, inv.mcp_tools, inv.mcp_actions, inv.naive_route_occurrences
+        "# counts routes={} module_routes={} operations={} mcp_tools={} mcp_actions={} naive_route_occurrences={}\n",
+        inv.route_calls,
+        inv.module_route_calls,
+        inv.route_ops,
+        inv.mcp_tools,
+        inv.mcp_actions,
+        inv.naive_route_occurrences
     ));
     for row in &inv.rows {
         out.push_str(&row.render());
@@ -885,12 +911,33 @@ fn render_drift(inventory: &str, drift: &Drift, moved: usize) -> String {
 
 fn summary(inv: &Inventory) -> String {
     format!(
-        "routes={} operations={} mcp_tools={} mcp_actions={}",
-        inv.route_calls, inv.route_ops, inv.mcp_tools, inv.mcp_actions
+        "routes={} module_routes={} operations={} mcp_tools={} mcp_actions={}",
+        inv.route_calls, inv.module_route_calls, inv.route_ops, inv.mcp_tools, inv.mcp_actions
     )
 }
 
-/// The only function of this module that touches disk.
+/// The `.rs` files under `dir`, relative to `root`, in order. None when `dir` is not there.
+fn rust_files(root: &Path, dir: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root.join(dir)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = dir.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            out.extend(rust_files(root, &path)?);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// With [`rust_files`], the only function of this module that touches disk.
 pub fn run(args: &[String]) -> i32 {
     let o = match parse_args(args) {
         Ok(o) => o,
@@ -921,8 +968,16 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let mut sources = Vec::with_capacity(2);
-    for file in [ROUTES_SOURCE, HANDLERS_SOURCE] {
+    let mut files = vec![HANDLERS_SOURCE.to_string(), ROUTES_SOURCE.to_string()];
+    match rust_files(&root, Path::new(MODULES_SOURCE)) {
+        Ok(modules) => files.extend(modules),
+        Err(e) => {
+            eprintln!("parity : non vérifiable — {MODULES_SOURCE} : {e}");
+            return 2;
+        }
+    }
+    let mut sources = Vec::with_capacity(files.len());
+    for file in &files {
         match std::fs::read_to_string(root.join(file)) {
             Ok(c) => sources.push(c),
             Err(e) => {
@@ -934,8 +989,14 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
+    let routes_srcs: Vec<(&str, &str)> = files
+        .iter()
+        .zip(&sources)
+        .skip(1)
+        .map(|(file, src)| (file.as_str(), src.as_str()))
+        .collect();
 
-    let inv = match build_inventory(&sources[0], &sources[1]) {
+    let inv = match build_inventory(&routes_srcs, &sources[0]) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("parity : non vérifiable — {e}");
@@ -1154,7 +1215,7 @@ fn public_routes() -> Router<State> {
         assert_eq!(routes.ops[0].path, "/health");
         // …et le recomptage naïf, lui, voit les trois : c'est le garde-fou.
         assert_eq!(routes.naive_occurrences, 3);
-        let err = build_inventory(src, HANDLERS_FIXTURE).expect_err("recomptage");
+        let err = build_inventory(&router(src), HANDLERS_FIXTURE).expect_err("recomptage");
         assert!(err.contains("recomptage"), "{err}");
     }
 
@@ -1209,6 +1270,44 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
         assert!(err.contains("introuvable"), "{err}");
     }
 
+    /// The router alone, as before the first domain left it.
+    fn router(src: &str) -> [(&str, &str); 1] {
+        [(ROUTES_SOURCE, src)]
+    }
+
+    #[test]
+    fn the_routes_of_a_domain_are_counted_apart_and_keep_their_file() {
+        let things = r#"
+fn protected_routes(state: &State) -> Vec<Entity> {
+    let things = Router::new()
+        .route("/api/things/{id}/parts", get(list::<Parts>).post(create::<Parts>))
+        .with_state(serve(state, Parts));
+    vec![Entity::new("part", "parts", things)]
+}
+"#;
+        let srcs = [
+            (ROUTES_SOURCE, ROUTES_FIXTURE),
+            ("src/modules/things.rs", things),
+        ];
+        let inv = build_inventory(&srcs, HANDLERS_FIXTURE).expect("fixture");
+        assert_eq!((inv.route_calls, inv.module_route_calls), (6, 1));
+        assert_eq!(inv.route_ops, 8);
+        let parts: Vec<String> = inv
+            .rows
+            .iter()
+            .filter(|r| r.target == "/api/things/{id}/parts")
+            .map(Row::render)
+            .collect();
+        let at = "src/modules/things.rs:4\ttier=protected\th=";
+        assert_eq!(
+            parts,
+            [
+                format!("R\t/api/things/{{id}}/parts\tGET\t{at}list::<Parts>"),
+                format!("R\t/api/things/{{id}}/parts\tPOST\t{at}create::<Parts>"),
+            ]
+        );
+    }
+
     #[test]
     fn build_inventory_refuses_an_empty_inventory() {
         let no_routes = r#"
@@ -1216,19 +1315,19 @@ fn public_routes() -> Router<State> {
     Router::new()
 }
 "#;
-        let err = build_inventory(no_routes, HANDLERS_FIXTURE).expect_err("aucune route");
+        let err = build_inventory(&router(no_routes), HANDLERS_FIXTURE).expect_err("aucune route");
         assert!(err.contains("aucune opération"), "{err}");
 
         let no_actions = r#"
 pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[];
 "#;
-        let err = build_inventory(ROUTES_FIXTURE, no_actions).expect_err("aucune action");
+        let err = build_inventory(&router(ROUTES_FIXTURE), no_actions).expect_err("aucune action");
         assert!(err.contains("aucune action"), "{err}");
     }
 
     #[test]
     fn rows_are_sorted_and_rendered_as_tsv() {
-        let inv = build_inventory(ROUTES_FIXTURE, HANDLERS_FIXTURE).expect("fixture");
+        let inv = build_inventory(&router(ROUTES_FIXTURE), HANDLERS_FIXTURE).expect("fixture");
         assert_eq!(inv.route_calls, 5);
         assert_eq!(inv.route_ops, 6);
         assert_eq!(inv.mcp_tools, 2);
@@ -1269,13 +1368,15 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[];
 
     #[test]
     fn render_is_deterministic_and_carries_the_counts() {
-        let a = build_inventory(ROUTES_FIXTURE, HANDLERS_FIXTURE).expect("fixture");
-        let b = build_inventory(ROUTES_FIXTURE, HANDLERS_FIXTURE).expect("fixture");
+        let a = build_inventory(&router(ROUTES_FIXTURE), HANDLERS_FIXTURE).expect("fixture");
+        let b = build_inventory(&router(ROUTES_FIXTURE), HANDLERS_FIXTURE).expect("fixture");
         assert_eq!(render(&a), render(&b), "même source, mêmes octets");
         let text = render(&a);
         assert!(text.starts_with("# GENERATED by `cargo xtask parity --write`"));
         assert!(
-            text.contains("# counts routes=5 operations=6 mcp_tools=2 mcp_actions=3"),
+            text.contains(
+                "# counts routes=5 module_routes=0 operations=6 mcp_tools=2 mcp_actions=3"
+            ),
             "{text}"
         );
         assert_eq!(data_rows(&text).len(), 9, "l'en-tête n'est pas une ligne");
@@ -1284,7 +1385,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[];
     #[test]
     fn diff_rows_sees_an_added_then_a_removed_route() {
         let generated =
-            render(&build_inventory(ROUTES_FIXTURE, HANDLERS_FIXTURE).expect("fixture"));
+            render(&build_inventory(&router(ROUTES_FIXTURE), HANDLERS_FIXTURE).expect("fixture"));
         let without_ws: String = generated
             .lines()
             .filter(|l| !l.contains("\t/ws/feed\t"))
