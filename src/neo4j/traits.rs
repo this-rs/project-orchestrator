@@ -1303,7 +1303,8 @@ pub trait PlanStore: Send + Sync {
     /// Create a constraint for a plan
     async fn create_constraint(&self, plan_id: Uuid, constraint: &ConstraintNode) -> Result<()>;
 
-    /// Get constraints for a plan
+    /// Get constraints for a plan, by type then by description: they have no date, and an agent reads
+    /// them in this order.
     async fn get_plan_constraints(&self, plan_id: Uuid) -> Result<Vec<ConstraintNode>>;
 
     /// Get a single constraint by ID
@@ -2765,7 +2766,8 @@ pub trait AnalyticsStore: Send + Sync {
         path: &str,
     ) -> Result<Option<Vec<f64>>>;
 
-    /// IMPORTS edges of a project restricted to the given file paths.
+    /// IMPORTS edges of a project restricted to the given file paths. A file that imports itself is not
+    /// one of them, nor of [`Self::get_project_import_edges`].
     ///
     /// The multi-layer graph endpoint used to load EVERY import edge of the project and
     /// drop the ones outside the requested window in Rust. Pushing the filter into

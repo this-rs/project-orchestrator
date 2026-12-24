@@ -418,12 +418,13 @@ pub struct AttentionResponse {
 
 impl AttentionResponse {
     /// Sort every list by waiting age, oldest first (ties broken by id so the
-    /// order is deterministic). Lanes are sorted by name.
+    /// order is deterministic). Lanes are sorted by name. By the instant where there
+    /// is one: two ages in seconds are equal or not according to when one reads.
     pub fn sort_by_age(&mut self) {
         self.lanes
             .sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         self.threads
-            .sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then(a.id.cmp(&b.id)));
+            .sort_by(|a, b| a.since.cmp(&b.since).then(a.id.cmp(&b.id)));
         self.waiting.sort_by(|a, b| {
             b.age_secs
                 .cmp(&a.age_secs)
@@ -435,7 +436,7 @@ impl AttentionResponse {
                 .then_with(|| a.request_id.cmp(&b.request_id))
         });
         self.thinking
-            .sort_by(|a, b| b.age_secs.cmp(&a.age_secs).then_with(|| a.id.cmp(&b.id)));
+            .sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.id.cmp(&b.id)));
         for t in &mut self.threads {
             t.sort_sessions();
         }
@@ -451,7 +452,7 @@ impl AttentionResponse {
         un.sort_by(|a, b| {
             lane_ix(&a.workspace_slug)
                 .cmp(&lane_ix(&b.workspace_slug))
-                .then(b.age_secs.cmp(&a.age_secs))
+                .then(a.since.cmp(&b.since))
                 .then(a.id.cmp(&b.id))
         });
         self.unattached = un;
@@ -815,6 +816,25 @@ mod tests {
                 parsed, sorted,
                 "fixture {name} is not in canonical (age desc) order"
             );
+        }
+    }
+
+    /// Half a second apart, two items have the same age or not, according to when one reads: their order
+    /// must not change with it.
+    #[test]
+    fn two_items_of_the_same_second_keep_their_order() {
+        let item = |id: &str, since: &str, age: u64| {
+            json!({ "id": id, "kind": "alert", "title": id, "workspace": null, "status": "open",
+                "thread_id": null, "since": since, "age_secs": age })
+        };
+        let (_, mut read) = load("empty");
+        for ages in [(10, 10), (11, 10)] {
+            let later = item("a", "2026-12-23T10:00:00.700Z", ages.1);
+            let earlier = item("b", "2026-12-23T10:00:00.200Z", ages.0);
+            read.thinking = serde_json::from_value(json!([later, earlier])).unwrap();
+            read.sort_by_age();
+            let order: Vec<&str> = read.thinking.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(order, ["b", "a"], "{ages:?}");
         }
     }
 

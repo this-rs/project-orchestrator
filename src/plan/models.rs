@@ -521,6 +521,12 @@ impl ConstraintNode {
             enforced_by,
         }
     }
+
+    /// Where it stands among those of its plan: by type, then by description.
+    pub fn rank(&self) -> (String, String, Uuid) {
+        let (of_type, says) = (self.constraint_type.to_string(), self.description.clone());
+        (of_type, says, self.id)
+    }
 }
 
 #[cfg(test)]

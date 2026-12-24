@@ -1200,7 +1200,8 @@ pub async fn analyze_impact_v2(
             (s, combined)
         })
         .collect();
-    scored_items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // At equal scores, by path: a map gives another order each time.
+    scored_items.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)));
     let total = scored_items.len();
     let ranked = into_ranked(scored_items, total);
 
@@ -1321,7 +1322,7 @@ pub async fn get_architecture(
             for s in all_stats {
                 *merged.entry(s.language).or_default() += s.file_count;
             }
-            merged
+            let mut merged: Vec<_> = merged
                 .into_iter()
                 .map(
                     |(language, file_count)| crate::neo4j::models::LanguageStatsNode {
@@ -1329,7 +1330,13 @@ pub async fn get_architecture(
                         file_count,
                     },
                 )
-                .collect::<Vec<_>>()
+                .collect();
+            // In the order of one project's own: a map gives another each time.
+            merged.sort_by(|a, b| {
+                let most_files = b.file_count.cmp(&a.file_count);
+                most_files.then_with(|| a.language.cmp(&b.language))
+            });
+            merged
         }
         None => state.orchestrator.neo4j().get_language_stats().await?,
     };
@@ -2984,9 +2991,15 @@ pub async fn get_bridge(
     ];
 
     // Phase 1: Extract raw bridge subgraph from Neo4j
-    let (raw_nodes, raw_edges) = neo4j
+    let (mut raw_nodes, mut raw_edges) = neo4j
         .find_bridge_subgraph(&source, &target, max_hops, &relation_types, &project_id_str)
         .await?;
+    // The store states no order, and the bottlenecks of a tie follow the one they are given.
+    raw_nodes.sort_by(|a, b| a.path.cmp(&b.path));
+    let ends = |e: &crate::graph::models::BridgeRawEdge| {
+        (e.from_path.clone(), e.to_path.clone(), e.rel_type.clone())
+    };
+    raw_edges.sort_by_cached_key(ends);
 
     if raw_nodes.is_empty() {
         return Err(AppError::NotFound(format!(
@@ -4868,15 +4881,25 @@ mod tests {
         };
         app_state.meili.index_code(&doc).await.unwrap();
 
-        // Seed file for architecture
-        let file = FileNode {
-            path: "src/main.rs".to_string(),
-            language: "rust".to_string(),
-            hash: "abc123".to_string(),
-            last_parsed: chrono::Utc::now(),
-            project_id: Some(proj_id),
-        };
-        app_state.neo4j.upsert_file(&file).await.unwrap();
+        // Seed files for architecture
+        for (path, language) in [
+            ("src/a.ts", "typescript"),
+            ("src/b.go", "go"),
+            ("src/c.py", "python"),
+            ("src/d.zig", "zig"),
+            ("src/e.rb", "ruby"),
+            ("src/lib.rs", "rust"),
+            ("src/main.rs", "rust"),
+        ] {
+            let file = FileNode {
+                path: path.to_string(),
+                language: language.to_string(),
+                hash: "abc123".to_string(),
+                last_parsed: chrono::Utc::now(),
+                project_id: Some(proj_id),
+            };
+            app_state.neo4j.upsert_file(&file).await.unwrap();
+        }
 
         let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
         let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
@@ -4960,10 +4983,14 @@ mod tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["total_files"], 1);
+        assert_eq!(json["total_files"], 7);
         let languages = json["languages"].as_array().unwrap();
-        assert_eq!(languages.len(), 1);
-        assert_eq!(languages[0]["language"], "rust");
+        let languages: Vec<&str> = languages
+            .iter()
+            .map(|l| l["language"].as_str().unwrap())
+            .collect();
+        let most_files_then_name = ["rust", "go", "python", "ruby", "typescript", "zig"];
+        assert_eq!(languages, most_files_then_name);
     }
 
     #[tokio::test]

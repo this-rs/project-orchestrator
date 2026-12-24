@@ -1,0 +1,133 @@
+name: Parité REST
+
+# Portes G6 et G7 (docs/migration/GATES.md). Un Neo4j jetable est peuplé par les routes de PO, puis copié
+# vers Obrain comme il le serait au démarrage. Les mêmes lectures, posées au serveur de la source et à
+# celui de la copie, doivent rendre les mêmes réponses, et dire quelque chose : le tableau est dans le résumé
+# de l'exécution, et un écart sans raison écrite (tests/parite/exceptions.py) fait échouer le job.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: ["consolidation/**"]
+    paths:
+      - tests/parite/**
+      - docs/parity/inventory.tsv
+      - tests/obrain_migrateur.rs
+      - src/storage/**
+      - .github/workflows/parite-rest.yml
+  workflow_dispatch:
+
+concurrency:
+  group: parite-rest-${{ github.event_name == 'pull_request' && github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CACHE_VERSION: v2
+
+jobs:
+  parite:
+    name: Parité REST Neo4j / Obrain
+    # Un brouillon ne la déclenche pas : une compilation complète, puis deux lectures de toutes les routes.
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    services:
+      # 17687 : un des deux ports que `tests/obrain_migrateur.rs` accepte, car il vide sa source.
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: none
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 17687:7687
+        options: >-
+          --health-cmd "cypher-shell 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 17700:7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      # L'historique : PO relève les commits du dépôt qu'il synchronise.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 60
+
+      - name: Ce que l'oracle refuse
+        run: python3 tests/parite/oracle_test.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      # Une compilation pour tout : elle donne aussi `target/debug/orchestrator`.
+      - name: Copier un Neo4j réel (G7)
+        env:
+          PO_MIGRATION_TEST_NEO4J: bolt://127.0.0.1:17687
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test obrain_migrateur -- \
+            --include-ignored --test-threads=1 2>&1 | tee /tmp/copie.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' /tmp/copie.log
+
+      # Les tests laissent leurs nœuds d'essai, et ne videraient plus une base de cette taille.
+      - name: Vider la source, et lui donner des recherches exactes
+        if: success() || failure()
+        run: |
+          docker exec ${{ job.services.neo4j.id }} cypher-shell 'MATCH (n) DETACH DELETE n'
+          docker exec -i ${{ job.services.neo4j.id }} cypher-shell < tests/parite/index.cypher
+
+      - name: Lire les mêmes routes sur la source et sur la copie (G6)
+        if: success() || failure()
+        env:
+          NEO4J_URI: bolt://127.0.0.1:17687
+          MEILISEARCH_URL: http://127.0.0.1:17700
+          MEILISEARCH_KEY: test-master-key
+        run: tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
+
+      - name: Publier le tableau des écarts
+        if: always()
+        run: cat "$RUNNER_TEMP/parite/rapport.md" | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Garder les relevés
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: parite-rest
+          path: ${{ runner.temp }}/parite/*.*
+          retention-days: 7
+          if-no-files-found: ignore

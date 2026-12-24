@@ -1971,6 +1971,7 @@ impl Neo4jClient {
             r#"
             MATCH (f:File {project_id: $project_id})
             WHERE f.cc_wl_hash IS NOT NULL AND f.cc_wl_hash <> 0
+            WITH f ORDER BY f.path
             WITH f.cc_wl_hash AS wl_hash, COLLECT(f.path) AS members
             WHERE SIZE(members) >= $min_size
             RETURN wl_hash, members

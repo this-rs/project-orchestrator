@@ -2,12 +2,15 @@
 //!
 //! Deux requêtes de natures très différentes vivent ici, et c'est délibéré :
 //!
-//! * [`Neo4jClient::schema_catalog`] lit la **forme** du graphe par `apoc.meta.schema`,
-//!   puis les **volumes** par le count-store, un appel par type. Les volumes d'apoc sont
-//!   jetés : mesuré le 30/10, il annonçait 0 `INFORMED_BY` là où il y en a 833.
+//! * [`Neo4jClient::schema_catalog`] lit la **forme** du graphe par `apoc.meta.schema`, et
+//!   les **volumes** par le count-store, un appel par étiquette et par type : ce que seul un
+//!   index déclare n'est pas nommé. Les volumes d'apoc sont jetés : mesuré le 30/10, il
+//!   annonçait 0 `INFORMED_BY` là où il y en a 833.
 //! * [`Neo4jClient::causal_walk`] part d'un nœud ancré par `(label, id)` — donc par index
 //!   — et n'étend que les types de la famille causale, écrits dans le motif de longueur
 //!   variable. Une expansion non filtrée sur 3,3 M de nœuds ne rendrait jamais la main.
+
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use neo4rs::query;
@@ -30,28 +33,11 @@ fn id_of(label: &str) -> &'static str {
 impl Neo4jClient {
     /// See [`crate::neo4j::AnalyticsStore::schema_catalog`].
     pub async fn schema_catalog(&self) -> Result<SchemaCatalog> {
-        let mut labels = Vec::new();
-        let mut rows = self
-            .graph
-            .execute(query(
-                "CALL db.labels() YIELD label RETURN label ORDER BY label",
-            ))
-            .await?;
-        while let Some(row) = rows.next().await? {
-            labels.push(row.get::<String>("label")?);
-        }
-
-        let mut types = Vec::new();
-        let mut rows = self
-            .graph
-            .execute(query(
-                "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType \
-                 ORDER BY relationshipType",
-            ))
-            .await?;
-        while let Some(row) = rows.next().await? {
-            types.push(row.get::<String>("relationshipType")?);
-        }
+        let labels = "CALL db.labels() YIELD label AS name RETURN name ORDER BY name";
+        let (labels, _) = self.carried(labels, |l| format!("(x:{l})")).await?;
+        let types =
+            "CALL db.relationshipTypes() YIELD relationshipType AS name RETURN name ORDER BY name";
+        let (types, volumes) = self.carried(types, |t| format!("()-[x:{t}]->()")).await?;
 
         // The shape: which labels each type leaves and reaches. `direction: 'out'` only,
         // so every pair is described once, from its source.
@@ -79,30 +65,45 @@ impl Neo4jClient {
             });
         }
 
-        // The volume, per type, from the count store: exact, and cheap enough to ask of
-        // every type the graph declares.
-        let mut volumes = std::collections::BTreeMap::new();
-        for t in &types {
-            if !t.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
-                // A type that is not a bare identifier is not interpolated into a query.
-                continue;
-            }
-            let mut rows = self
-                .graph
-                .execute(query(&format!("MATCH ()-[r:{t}]->() RETURN count(r) AS n")))
-                .await?;
-            if let Some(row) = rows.next().await? {
-                let n: i64 = row.get("n").unwrap_or(0);
-                volumes.insert(t.clone(), u64::try_from(n).unwrap_or(0));
-            }
-        }
-
         Ok(SchemaCatalog {
             labels,
             types,
             edges,
             volumes,
         })
+    }
+
+    /// Of the names that the graph declares, those that something has, and how many have each: Neo4j also
+    /// names what only an index or a constraint declares. The count comes from the count store: exact, and
+    /// cheap enough to ask of every name.
+    async fn carried(
+        &self,
+        declared: &str,
+        pattern: impl Fn(&str) -> String,
+    ) -> Result<(Vec<String>, BTreeMap<String, u64>)> {
+        let mut declared = self.graph.execute(query(declared)).await?;
+        let (mut names, mut volumes) = (Vec::new(), BTreeMap::new());
+        while let Some(row) = declared.next().await? {
+            names.push(row.get::<String>("name")?);
+        }
+        let mut carried = Vec::with_capacity(names.len());
+        for name in names {
+            // A name that is not a bare identifier is not interpolated into a query: its count is unknown.
+            if name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
+                let count = format!("MATCH {} RETURN count(x) AS n", pattern(&name));
+                let mut rows = self.graph.execute(query(&count)).await?;
+                let n: i64 = match rows.next().await? {
+                    Some(row) => row.get("n")?,
+                    None => 0,
+                };
+                if n == 0 {
+                    continue;
+                }
+                volumes.insert(name.clone(), u64::try_from(n)?);
+            }
+            carried.push(name);
+        }
+        Ok((carried, volumes))
     }
 
     /// See [`crate::neo4j::AnalyticsStore::causal_walk`].

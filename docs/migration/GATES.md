@@ -47,8 +47,8 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G3 | défaut neo4j | détecteur sur la source : le défaut reste Neo4j (définition, fabrique, câblage, déploiement) | CI, Lint & Format (même commande) | **conforme** ; détecteur, pas preuve de comportement (angles morts listés) |
 | G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Les 48 contrôles transverses de `all_checks!` tournent aussi sur obrain |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
-| G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur obrain et sur une copie Neo4j | **manuel** | **à rejouer** sur la consolidation (dernière mesure : 16/11, branche antérieure) |
-| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | `tests/obrain_migrateur.rs` (`--ignored`, Neo4j jetable) + tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)**, non branché en CI (il faut un Neo4j) |
+| G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 268 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
+| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)** |
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s) et la première recherche d'un appelant (6 s) croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
 | G10 | retour arrière | une bascule qui ne perd aucune écriture en silence : le rollback rejoue ce qui a un inverse prouvé, refuse le reste par son nom et désigne le repli (restauration de sauvegarde) | tests de `storage::migrate` et `storage::mod` (fusionnés par #1248) | **rouge, conception arrêtée le 24/11 (`9bbbbbb1`)** : journal des écritures au point d'écriture unique + **refus nommé par domaine** + détection des écrivains inconnus (#1270, écrite non branchée) livrés en premier — le vert signifie « aucune perte silencieuse », pas « retour arrière à chaud dans tous les cas » ; rejeu des domaines à inverse prouvé ensuite |
@@ -149,9 +149,48 @@ donc ce mot dans son nom. Aucun test n'est exclu (le `--skip` d'avant #1375 n'ex
 ## Portes manuelles ou non faites
 
 ### G6 — parité de lecture (LECTURE-NATIVE)
-Rejouer les routes REST sur obrain et sur une copie Neo4j, champ à champ, et classer chaque
-écart (non porté / perte de migration / lecture du portage / bénin). La mesure du 16/11 ne
-vaut plus : elle portait sur une branche où les dates étaient mal lues.
+Le workflow `Parité REST` (`.github/workflows/parite-rest.yml`, `tests/parite/`) :
+
+1. peuple un Neo4j jetable par les routes d'écriture de PO (`monde.py`, 940 écritures) : le code de PO
+   lui-même, ses plans, ses notes, ses décisions, deux conversations avec un outil, ce que les analyses en tirent ;
+2. démarre PO sur Obrain avec cette source : il fait la copie, comme il la ferait à la bascule. Un autre PO démarre
+   aussitôt sur la source ;
+3. pose toutes les routes GET de `docs/parity/inventory.tsv` à la copie, puis à la source (`lectures.py`) ;
+4. compare champ à champ, et classe chaque route (`oracle.py`).
+
+**Une route passe quand ses réponses sont les mêmes et disent quelque chose.** Le reste est rouge :
+
+- une réponse différente, ou les mêmes éléments dans un autre ordre ;
+- deux codes HTTP différents, une erreur du serveur même des deux côtés, un code qui change en cinq lectures ;
+- un champ qui change d'une lecture à l'autre sur un même serveur : il cacherait un écart ;
+- la même réponse vide des deux côtés, ou un refus qui n'est pas celui qui est attendu ;
+- une recherche dont la première réponse n'est pas la même, ou n'est pas seule devant ;
+- une route de l'inventaire qui n'a pas été lue.
+
+**Une exception s'écrit dans `exceptions.py`, pour une route, avec sa raison**, et toutes paraissent dans le
+rapport. Moins d'écarts parce que plus d'exceptions n'est pas un progrès. Ce sont :
+
+- les listes que la requête de Neo4j ne range pas ;
+- ce qui suit la première réponse d'une recherche de mots : deux moteurs le rangent autrement ;
+- la forme du graphe, que Neo4j lit sur des nœuds tirés au sort : la copie doit en dire au moins autant ;
+- les forces qui s'usent avec le temps (énergie d'une note, poids d'une synapse) : elles restent proches, à un
+  dix-millième ;
+- les champs qui disent l'instant, ou la note qu'un moteur donne ;
+- les routes que ce monde ne remplit pas, parce qu'aucun agent n'y exécute de plan ;
+- celles qui parlent du serveur ou de sa machine, et non de la base.
+
+L'oracle a ses propres tests (`oracle_test.py`) : chacun abîme un relevé, et la route doit devenir rouge.
+
+Le tableau est dans le résumé de l'exécution, avec la durée médiane de chaque route sur les deux bases. Le 24/12, les
+257 routes comparées demandent ensemble 120 s à Neo4j, et 8 s à sa copie dans Obrain.
+
+Les index de vecteurs de ce Neo4j sont exacts (`index.cypher`). Ceux que PO crée arrondissent les nombres et ne
+comparent pas tout : une recherche par le sens n'y donne pas toujours ses plus proches réponses. Obrain compare tout.
+
+Ce que la porte ne dit pas : le monde est petit (une base de production compte 4 millions de nœuds : G8). Les
+vecteurs et le modèle de langage sont factices (`vecteurs_d_essai.py`, `modele_d_essai.py`), déterministes pour que
+les deux serveurs lisent la même chose. Et les routes que ce monde ne remplit pas (passages d'un plan, exécutions
+d'agents, trajectoires) ne sont comparées que par `tests/store_conformance.rs`, sur les deux adaptateurs.
 
 ### G7 — oracle de copie
 Copie jetable, comptes par type égaux, empreinte par label égale, zéro nœud en quarantaine,
@@ -211,7 +250,8 @@ démontre pas une copie « strictement identique » à la source. Trois points p
    supprimé pendant la copie n'est testé qu'avec un Neo4j jetable
    (`a_node_deleted_during_the_copy_fails_it_by_name`, `--ignored`, hors CI).
 
-Rejouer : voir l'en-tête de `tests/obrain_migrateur.rs` (Neo4j jetable sur 27688, jamais 7687).
+Rejouer : le workflow `Parité REST`, ou l'en-tête de `tests/obrain_migrateur.rs` (Neo4j jetable sur 27688,
+jamais 7687).
 
 ### G8 — performance
 Barre de `CONSOLIDATION.md`. Mesurée le 20/11 à 100 k et 1 M documents sur SearchStore, avec

@@ -1,0 +1,217 @@
+"""Dire si deux serveurs ont donné les mêmes réponses, et refuser ce qui n'en est pas une preuve.
+
+Une route passe quand ses réponses sont les mêmes et disent quelque chose. Tout le reste est rouge, sauf ce qui
+est écrit dans `exceptions.py` avec sa raison. Chaque exception vaut pour une route, et chacune paraît dans le
+rapport : moins d'écarts parce que plus d'exceptions n'est pas un progrès.
+"""
+import json
+from collections import Counter
+from pathlib import Path
+
+import exceptions as admis
+from lectures import routes_lues, trie
+
+# Deux nombres sont proches quand ils ne diffèrent pas de plus que cela, en proportion.
+PROCHE = 1e-4
+# Une route est dite plus lente quand la copie met plus du double, et au moins tant de millisecondes.
+LENTE_MS = 20
+PAGE = {"limit", "offset", "page", "page_size"}
+
+
+def dit(valeur):
+    """Une réponse dit quelque chose : un texte, un nombre qui n'est pas zéro, un vrai, ailleurs que dans sa page."""
+    if isinstance(valeur, dict):
+        return any(dit(v) for cle, v in valeur.items() if cle not in PAGE)
+    if isinstance(valeur, list):
+        return any(dit(v) for v in valeur)
+    return bool(valeur)
+
+
+def comparable(valeur, tus, vus, ou=""):
+    """La réponse sans les champs tus ; `vus` prend le nom de ceux qu'elle a."""
+    if isinstance(valeur, dict):
+        ici = {f"{ou}.{cle}": cle for cle in valeur}
+        vus |= ici.keys() & tus
+        return {cle: comparable(valeur[cle], tus, vus, chemin) for chemin, cle in ici.items() if chemin not in tus}
+    if isinstance(valeur, list):
+        return [comparable(v, tus, vus, f"{ou}[]") for v in valeur]
+    return valeur
+
+
+def lignes(reponse, textes):
+    """La réponse, ces textes donnés ligne à ligne."""
+    return {cle: v.split("\n") if cle in textes else v for cle, v in reponse.items()} if textes else reponse
+
+
+def rapprocher(a, b, proches, ou=""):
+    """La seconde réponse, avec les nombres de la première là où ils sont dits proches et le sont."""
+    if ou in proches and isinstance(a, float) and isinstance(b, float):
+        return a if abs(a - b) <= PROCHE * max(abs(a), abs(b)) else b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {cle: rapprocher(a.get(cle), v, proches, f"{ou}.{cle}") for cle, v in b.items()}
+    if isinstance(a, list) and isinstance(b, list) and any(proche.startswith(f"{ou}[]") for proche in proches):
+        # Le même élément, où qu'il soit : celui qui dit la même chose, ces nombres à part.
+        sans = [[json.dumps(comparable(v, proches.keys(), set(), f"{ou}[]"), sort_keys=True) for v in liste] for liste in (a, b)]
+        memes = {}
+        for dit_sans, element in zip(sans[0], a):
+            memes.setdefault(dit_sans, []).append(element)
+        return [rapprocher((memes.get(dit_sans) or [None]).pop(0), v, proches, f"{ou}[]") for dit_sans, v in zip(sans[1], b)]
+    return b
+
+
+def ecarts(a, b, ou=""):
+    """Où deux réponses diffèrent, et ce que dit chacune."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for cle in sorted(a.keys() | b.keys()):
+            yield from ecarts(a.get(cle), b.get(cle), f"{ou}.{cle}")
+    elif isinstance(a, list) and isinstance(b, list):
+        comptes = [Counter(json.dumps(v, ensure_ascii=False, sort_keys=True) for v in liste) for liste in (a, b)]
+        seuls = [list((x - y).elements()) for x, y in (comptes, comptes[::-1])]
+        if len(seuls[0]) == len(seuls[1]) == 1:
+            yield from ecarts(json.loads(seuls[0][0]), json.loads(seuls[1][0]), f"{ou}[]")
+        elif seuls[0] or seuls[1]:
+            dits = [" ".join(v[:160] for v in cote[:3]) or "rien" for cote in seuls]
+            yield f"{ou or 'la réponse'} : {len(a)} éléments / {len(b)} éléments, dont {dits[0]} / {dits[1]}"
+        elif a != b:
+            yield f"{ou or 'la réponse'} : les mêmes éléments, dans un autre ordre"
+    elif a != b:
+        dits = [json.dumps(v, ensure_ascii=False) for v in (a, b)]
+        # Un long texte est montré là où il change.
+        change = next((n for n, (x, y) in enumerate(zip(*dits)) if x != y), 0)
+        debut = max(0, change - 40)
+        yield f"{ou or 'la réponse'} : {' / '.join('…' * (debut > 0) + dit[debut:debut + 120] for dit in dits)}"
+
+
+def rangements(a, b, ou=""):
+    """Les listes que deux réponses, les mêmes une fois rangées, ordonnent autrement."""
+    if isinstance(a, dict):
+        for cle in a:
+            yield from rangements(a[cle], b[cle], f"{ou}.{cle}")
+    elif isinstance(a, list) and [trie(v) for v in a] != [trie(v) for v in b]:
+        yield ou or "la réponse"
+    elif isinstance(a, list):
+        for x, y in zip(a, b):
+            yield from rangements(x, y, f"{ou}[]")
+
+
+def sous(valeur, chemin):
+    """Ce qu'une réponse a sous un chemin comme `.ranked.items`."""
+    for cle in chemin.split(".")[1:]:
+        valeur = valeur.get(cle, {})
+    return valeur
+
+
+def tetes(route, source, copie, tus):
+    """Ce qui ne va pas dans une liste classée : sa première réponse est la même, seule devant, et des deux côtés
+    les notes descendent."""
+    for ou, note in admis.CLASSEES.get(route, {}).items():
+        premieres = []
+        for reponse in (source, copie):
+            liste = sous(reponse, ou)
+            if len(liste) < 2:
+                yield f"{ou or 'la réponse'} : {len(liste)} réponse, il en faut deux pour un classement"
+                return
+            if note:
+                notes = [element[note] for element in liste]
+                if notes != sorted(notes, reverse=True) or notes[0] <= notes[1]:
+                    yield f"{ou or 'la réponse'} : la première n'est pas seule devant : {notes[:5]}"
+            premieres.append(comparable(liste[0], tus, set(), f"{ou}[]"))
+        yield from (f"première de {ecart}" for ecart in ecarts(*premieres, ou or "la réponse"))
+
+
+def classer(route, source, copie):
+    """La classe d'une route, et ce qui la justifie."""
+    codes = [sorted(set(r["codes"])) for r in (source, copie)]
+    if len(codes[0]) != 1 or len(codes[1]) != 1:
+        return "instable", [f"codes {source['codes']} / {copie['codes']}"]
+    (avant,), (apres,) = codes
+    if avant >= 500 or apres >= 500 or avant != apres:
+        return "panne" if max(avant, apres) >= 500 else "état", [f"{avant} / {apres} : {str(copie['reponse'])[:200]}"]
+    attendu, raison = admis.NEGATIFS.get(route, (200, ""))
+    if avant != attendu:
+        return "état", [f"{avant} des deux côtés, {attendu} attendu : {str(source['reponse'])[:200]}"]
+    champs, proches, partielles = (table.get(route, {}) for table in (admis.CHAMPS, admis.PROCHES, admis.PARTIELLES))
+    source, copie = (r | {"reponse": lignes(r["reponse"], admis.TEXTES.get(route, ()))} for r in (source, copie))
+    attendus = tuple({**champs, **proches, **partielles})
+    bougent = {v for r in (source, copie) for v in r["variable"]}
+    bougent = {v for v in bougent if not v.startswith(attendus) and v.split(".")[-1] not in admis.INSTANTS}
+    if bougent:
+        return "instable", [f"d'une lecture à l'autre : {', '.join(sorted(bougent)[:8])}"]
+    for ou in partielles:
+        dite = list(sous(copie["reponse"], ou))
+        manque = [v for v in sous(source["reponse"], ou) if v not in dite]
+        if manque:
+            return "valeur", [f"{ou} : la copie ne dit pas {json.dumps(manque[:3], ensure_ascii=False)}"]
+
+    # Un instant qui change d'une lecture à l'autre est tu où qu'il soit.
+    instants = {v for r in (source, copie) for v in r["variable"] if v.split(".")[-1] in admis.INSTANTS}
+    tus, vus = champs.keys() | partielles.keys() | instants, (set(), set())
+    a, b = (comparable(r["reponse"], tus, v) for r, v in zip((source, copie), vus))
+    if vus[0] != vus[1]:
+        return "valeur", [f"un champ que l'on ne compare pas manque d'un côté : {sorted(vus[0] ^ vus[1])[:5]}"]
+    b = rapprocher(a, b, proches)
+    if trie(a) != trie(b):
+        return "valeur", list(ecarts(trie(a), trie(b)))[:5]
+    if attendu != 200:
+        return "refus attendu", [f"{avant} : {raison}"]
+    if not dit(source["reponse"]):
+        return "muette", [json.dumps(source["reponse"], ensure_ascii=False)[:120]]
+    mal = list(tetes(route, source["reponse"], copie["reponse"], tus))
+    if mal:
+        return "classement", mal[:5]
+    return ("identique", []) if a == b else ("ordre", sorted(set(rangements(a, b)))[:5])
+
+
+def durees(source, copie, lues):
+    """Le temps des mêmes lectures sur les deux bases, et les routes où la copie est plus lente."""
+    sommes = [sum(releve[r]["mediane_ms"] for r in lues) for releve in (source, copie)]
+    yield f"Les {len(lues)} routes comparées, durées médianes cumulées : {sommes[0]:.0f} ms sur la source, {sommes[1]:.0f} ms sur la copie."
+    lentes = [(copie[r]["mediane_ms"], source[r]["mediane_ms"], r) for r in lues]
+    lentes = [d for d in lentes if d[0] >= LENTE_MS and d[0] > 2 * d[1]]
+    if lentes:
+        yield from ("", "| Plus lente sur la copie | Source | Copie |", "|---|---|---|")
+        yield from (f"| `{r}` | {avant:.1f} ms | {apres:.1f} ms |" for apres, avant, r in sorted(lentes, reverse=True))
+
+
+def juger(source, copie, routes):
+    """Pour chaque route : sa classe, sa raison d'être admise (`None` : elle ne l'est pas), et ce qui la montre."""
+    for route in routes:
+        if route in admis.HORS_DONNEES:
+            yield route, "hors des données", admis.HORS_DONNEES[route], []
+        elif route not in source or route not in copie:
+            yield route, "manque", None, ["la route n'a pas été lue"]
+        else:
+            classe, dits = classer(route, source[route], copie[route])
+            if classe in ("identique", "ordre") and route in admis.MUETTES:
+                classe, dits = "exception", ["dite muette, elle répond : à retirer de MUETTES"]
+            admises = {"muette": admis.MUETTES, "ordre": admis.ORDRES}
+            raison = "" if classe in ("identique", "refus attendu") else admises.get(classe, {}).get(route)
+            yield route, classe, raison, dits
+
+
+def comparer(source, copie, rapport=None):
+    source, copie = (json.loads(Path(p).read_text()) for p in (source, copie))
+    routes = sorted(routes_lues())
+    juges = list(juger(source, copie, routes))
+    comptes = Counter(classe for _, classe, _, _ in juges)
+    restent = [route for route, _, raison, _ in juges if raison is None]
+
+    texte = [", ".join(f"{n} {classe}" for classe, n in comptes.most_common()) + f" ; {len(routes)} routes.", ""]
+    texte.append(f"**{len(restent)} à expliquer.**" if restent else "Aucun écart sans raison écrite.")
+    texte += ["", "| Route | Classe | Raison | Source / copie |", "|---|---|---|---|"]
+    for route, classe, raison, dits in sorted(juges, key=lambda j: (j[2] is not None, j[1], j[0])):
+        if classe != "identique":
+            texte.append(f"| `{route}` | {classe} | {'**à expliquer**' if raison is None else raison} | {'<br>'.join(dits)} |")
+    comparees = {route for route, classe, _, _ in juges if classe not in ("hors des données", "manque")}
+    tables = (("Champs qui ne sont pas comparés", admis.CHAMPS), ("Champs comparés à un dix-millième", admis.PROCHES),
+              ("Listes dont la copie doit dire au moins autant", admis.PARTIELLES))
+    for titre, table in tables:
+        texte += ["", f"{titre} :", ""]
+        for route in sorted(comparees & table.keys()):
+            texte += [f"- `{route}` `{champ}` : {raison}" for champ, raison in sorted(table[route].items())]
+    texte += ["", *durees(source, copie, sorted(comparees))]
+    texte = "\n".join(texte)
+    if rapport:
+        Path(rapport).write_text(texte + "\n")
+    print(texte)
+    return 1 if restent else 0

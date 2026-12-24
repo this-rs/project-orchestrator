@@ -46,7 +46,7 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 | d | Double-run sans divergence de justesse | G9 | **non conçu** |
 | e | Retour arrière = une variable de configuration | G10 | **rouge** — la sélection de la source est faite et testée, mais les écritures faites sur obrain après la bascule sont perdues pour la source (ni recopiées ni réconciliées) |
 
-Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (à rejouer, dernière mesure le 16/11 sur une branche antérieure), **G8** performance (mesurée à la taille de la production le 23/12 : tenue sur les lectures et les écritures, pas sur l'ouverture, 7 s), **G11** stabilité des tests (à mesurer en boucle).
+Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (verte en CI depuis le 24/12, à refaire sur la vraie base), **G8** performance (mesurée à la taille de la production le 23/12 : tenue sur les lectures et les écritures, pas sur l'ouverture, 7 s), **G11** stabilité des tests (à mesurer en boucle).
 
 ## État des lots
 
@@ -115,7 +115,7 @@ Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (à 
 
 Fait depuis la dernière version de cette liste : fusion des correctifs obrain dont PO dépend (tous fusionnés, voir le tableau plus bas), `SearchStore` (**O-SEARCH**, #1251), migrateur dans le dépôt (#1256), **magasin de trajectoires** (`ObrainTrajectoryStore`, `src/obrain/trajectoire.rs`), cliquet des traits portés (G2).
 
-1. **Rejouer la parité de lecture sur copie (G6)** sur la branche actuelle : la dernière mesure date du 16/11, sur une branche antérieure.
+1. **La parité de lecture sur copie (G6)** : la CI la joue à chaque PR qui touche la copie, et elle est verte depuis le 24/12. Reste à la refaire sur la vraie base.
 2. **Rejouer le migrateur sur la copie complète** (G7), avec la publication de la copie (#1270, composants non branchés).
 3. **Tenir la barre de performance de `SearchStore`** (G8) : ouverture, filtre par projet, suppression.
 4. **Concevoir le double-run** (G9, non conçu) et **la réconciliation du retour arrière** (G10, rouge : les écritures post-bascule sont perdues).

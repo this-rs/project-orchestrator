@@ -126,11 +126,11 @@ impl Neo4jClient {
                WITH n \
                MATCH (n)-[r:{rels}]-(m) \
                WHERE ({label_filter}){project_filter} \
-               WITH r, m, {weight} AS w \
+               WITH r, m, {weight} AS w, startNode(r) = n AS leaves \
                WHERE w >= $min_weight \
-               WITH r, m, w \
+               WITH r, m, w, leaves \
                ORDER BY w DESC, coalesce(m.energy, m.pagerank, 0.0) DESC, \
-                        coalesce(m.id, m.path, m.hash) ASC \
+                        coalesce(m.id, m.path, m.hash) ASC, type(r) ASC, leaves DESC \
                LIMIT $fanout \
                RETURN r, m, w \
              }} \

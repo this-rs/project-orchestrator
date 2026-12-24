@@ -875,10 +875,14 @@ fn expand_in_memory_admitting(
                 })
                 .collect();
             cands.sort_by(|a, b| {
+                let (x, y) = (&graph.edges[a.0], &graph.edges[b.0]);
+                // Then the least relation, then the edge that leaves the node.
+                let told = |e: &RawEdge| (e.rel.clone(), e.source != *fid);
                 strongest_first(
-                    (graph.edges[a.0].weight, a.1.weight, &a.1.id),
-                    (graph.edges[b.0].weight, b.1.weight, &b.1.id),
+                    (x.weight, a.1.weight, &a.1.id),
+                    (y.weight, b.1.weight, &b.1.id),
                 )
+                .then_with(|| told(x).cmp(&told(y)))
             });
             for (i, other) in cands.into_iter().take(params.fanout_for_hop(hop)) {
                 if edge_seen.insert(i) {

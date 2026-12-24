@@ -38,8 +38,7 @@
 //!   `Constraint.id`). `update_constraint` / `delete_constraint` on a missing
 //!   constraint are silent no-ops; `update_constraint` with nothing to set
 //!   writes nothing. `delete_constraint` is a `DETACH DELETE`.
-//! - `get_plan_constraints`: Neo4j states no order. Served in creation order of
-//!   the nodes (`NodeId`), which is deterministic; nothing should rely on it.
+//! - `get_plan_constraints`: by type then by description, as Neo4j.
 //!
 //! # Divergences, on the strict side
 //!
@@ -279,8 +278,7 @@ fn plan_du_noeud(db: &ObrainDB, plans: &plan::IndexPlans, noeud: NodeId) -> Opti
 }
 
 impl IndexContraintes {
-    /// The constraints held by a plan (`CONSTRAINED_BY`), in `id` order (a total order:
-    /// `get_plan_constraints` serves node order, Neo4j none). For the graph read of
+    /// The constraints held by a plan (`CONSTRAINED_BY`), in `id` order. For the graph read of
     /// `agent.rs`.
     pub(super) fn du_plan(&self, plan: Uuid) -> Vec<ConstraintNode> {
         let mut v: Vec<ConstraintNode> = self
@@ -496,14 +494,11 @@ impl ObrainGraphStore {
 
     pub(super) fn contraintes_du_plan(&self, plan_id: Uuid) -> Result<Vec<ConstraintNode>> {
         self.lire(|_, etat| {
-            let mut entrees: Vec<&EntreeContrainte> = etat
-                .contraintes
-                .par_id
-                .values()
-                .filter(|e| e.plan == Some(plan_id))
-                .collect();
-            entrees.sort_by_key(|e| e.noeud);
-            Ok(entrees.into_iter().map(|e| e.contrainte.clone()).collect())
+            let entrees = etat.contraintes.par_id.values();
+            let siennes = entrees.filter(|e| e.plan == Some(plan_id));
+            let mut siennes: Vec<_> = siennes.map(|e| e.contrainte.clone()).collect();
+            siennes.sort_by_cached_key(ConstraintNode::rank);
+            Ok(siennes)
         })
     }
 

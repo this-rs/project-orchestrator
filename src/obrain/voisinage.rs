@@ -261,7 +261,7 @@ fn porteurs_de(
 type Lu = (&'static EntityKind, String, f64, Option<String>);
 
 /// The strongest edges of a node, at most so many: then the most alive neighbour, then the least
-/// identifier.
+/// identifier, then the least relation, then the edge that leaves the node.
 fn autour(
     db: &ObrainDB,
     etat: &Etat,
@@ -329,9 +329,10 @@ fn autour(
             (autre, relation, sort, *genre, projet.clone()),
         ));
     }
-    rencontres.sort_by(|((p, v, id), _), ((q, w, autre), _)| {
+    rencontres.sort_by(|((p, v, id), a), ((q, w, autre), b)| {
         let par_poids = q.total_cmp(p).then_with(|| w.total_cmp(v));
-        par_poids.then_with(|| id.cmp(autre))
+        let par_nom = par_poids.then_with(|| id.cmp(autre));
+        par_nom.then_with(|| (a.1, !a.2).cmp(&(b.1, !b.2)))
     });
     rencontres.truncate(au_plus);
     let dire = |((weight, _, public_id), (to, rel, outgoing, kind, project_id))| {

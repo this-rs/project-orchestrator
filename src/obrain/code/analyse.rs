@@ -289,7 +289,8 @@ impl ObrainGraphStore {
     // What the analysis takes of the graph
     // ------------------------------------------------------------------------
 
-    /// The imports between the files of a project; between these ones alone, when some are given.
+    /// The imports between the files of a project, one that imports itself left aside; between these ones
+    /// alone, when some are given.
     pub(in crate::obrain) async fn imports_du_projet(
         &self,
         projet: Uuid,
@@ -308,7 +309,8 @@ impl ObrainGraphStore {
                 let mut imports = Vec::new();
                 for (chemin, fichier) in &fichiers {
                     let importes = voisins(db, *fichier, Direction::Outgoing, IMPORTE).into_iter();
-                    let importes = importes.filter_map(|(n, _)| chemins.get(&n));
+                    let autres = importes.filter(|(n, _)| n != fichier);
+                    let importes = autres.filter_map(|(n, _)| chemins.get(&n));
                     imports.extend(importes.map(|importe| (chemin.clone(), importe.to_string())));
                 }
                 Ok(imports)
