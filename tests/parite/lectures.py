@@ -9,6 +9,7 @@ from pathlib import Path
 
 from monde import DANS_LE_CODE, DANS_LES_CONVERSATIONS, DANS_LES_DECISIONS, DANS_LES_NOTES, JOUR
 from serveur_po import demander
+from vecteurs_d_essai import CHIFFRE, chiffrer
 
 # Toutes les routes de PO, tirées de son code et tenues à jour par `cargo xtask parity`.
 INVENTAIRE = Path(__file__).resolve().parents[2] / "docs/parity/inventory.tsv"
@@ -57,6 +58,9 @@ def parametres(monde):
     cherches = [ids.get(mots, mots) for mots in (DANS_LE_CODE, DANS_LES_NOTES, DANS_LES_DECISIONS)]
     cherche = [{"q": mots, "query": mots, "limit": 5} for mots in cherches]
     code, notes, decisions = cherche
+    # `/api/notes/search` compare ce que trouvent les mots. PO mêle les deux recherches par le rang que chacune donne : un
+    # voisin que Neo4j manque y perd la moitié de sa note, et décale les autres. Ici, les vecteurs répondent seuls.
+    voisines = notes | {cle: chiffrer(notes["q"]) for cle in ("q", "query")}
     entite = {"entity_type": "file", "entity_id": un}
     fichier = {"path": un, "file_path": un}
     requete = {
@@ -97,11 +101,11 @@ def parametres(monde):
         "/api/knowledge/pinned-notes": {"project_slug": None, "project_id": None},
         "/api/notes/context": entite,
         "/api/notes/context-knowledge": entite,
-        "/api/notes/neurons/search": notes,
+        "/api/notes/neurons/search": voisines,
         "/api/notes/propagated": entite,
         "/api/notes/propagated-knowledge": entite,
         "/api/notes/search": notes,
-        "/api/notes/search-semantic": notes,
+        "/api/notes/search-semantic": voisines,
         "/api/personas/find-for-file": fichier,
         "/api/progress": {"kind": "plan", "ids": ids["plan"]},
         "/api/projects/{slug}/code/search": code,
@@ -110,15 +114,30 @@ def parametres(monde):
         "/api/registry/search": code | {"q": "domaine", "query": "domaine"},
     }
 
-    def remplir(route, **autres):
+    def remplir(route):
         ici = chemin | suivante.get(route, {})
         ici["slug"] = monde["espace"] if route.startswith("/api/workspaces") else slug
         ici["id"] = next((qui for debut, qui in de_id.items() if route.startswith(debut)), PERSONNE)
-        params = {cle: v for cle, v in (projet | requete.get(route, {}) | autres).items() if v is not None}
+        params = {cle: v for cle, v in (projet | requete.get(route, {})).items() if v is not None}
         plein = re.sub(r"\{([^}]+)\}", lambda trouve: str(ici.get(trouve.group(1), PERSONNE)), route)
         return plein + "?" + urllib.parse.urlencode(params)
 
     return remplir
+
+
+def en_mots(adresse):
+    """La question est dite en mots : PO mêle alors ce qu'ils trouvent aux voisins que donnent les vecteurs."""
+    return CHIFFRE not in urllib.parse.unquote(adresse)
+
+
+def voisins_de(url, route, adresse):
+    """Les voisins dont part la réponse de cette route, pour la même question ; rien si elle ne part pas de voisins."""
+    if route not in VOISINS_DE:
+        return {}
+    voisins, combien = VOISINS_DE[route]
+    question = dict(urllib.parse.parse_qsl(adresse.partition("?")[2])) | {"limit": combien}
+    code, lus, _ = demander("GET", f"{url}{voisins}?{urllib.parse.urlencode(question)}")
+    return {"voisins": lisible(lus) if code == 200 else []}
 
 
 def lisible(reponse):
@@ -167,9 +186,8 @@ def relever(url, monde, sortie):
     avec_ses_notes(url, monde["ids"])
     remplir = parametres(monde)
     releve = {route: {"chemin": remplir(route), "codes": [], "durees": [], "variable": set()} for route in routes_lues()}
-    for route, (voisins, combien) in VOISINS_DE.items():
-        code, lus, _ = demander("GET", url + remplir(voisins, limit=combien))
-        releve[route]["voisins"] = lisible(lus) if code == 200 else []
+    for route, r in releve.items():
+        r |= {"en_mots": en_mots(r["chemin"])} | voisins_de(url, route, r["chemin"])
     groupes = [[r for r in releve if r not in ECRIVENT], [r for r in releve if r in ECRIVENT]]
     for groupe in groupes:
         for r in [releve[route] for lectures in (3, 2) for route in groupe for _ in range(lectures)]:

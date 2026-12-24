@@ -12,6 +12,18 @@ description: >
 runs:
   using: composite
   steps:
+    # rustc holds 14 GB at its peak on the library with its tests and `obrain-backend` (measured on
+    # 24/12/2026, one crate at a time), and a hosted runner has 16 in all. One went away that day, in
+    # the middle of that build: « The runner has received a shutdown signal ».
+    - name: Room for rustc on a hosted runner
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        # On the roomier of its two disks.
+        SWAP=$(df --output=avail,target / /mnt | sort -n | awk 'END {print $2}')/rustc.swap
+        sudo fallocate -l 8G "$SWAP" && sudo chmod 600 "$SWAP" && sudo mkswap "$SWAP" && sudo swapon "$SWAP" \
+          || echo "::warning::no more room for rustc on this runner"
+        free -m
     - name: Optimise dependencies, keep line tables only, no incremental state
       shell: bash
       run: |
