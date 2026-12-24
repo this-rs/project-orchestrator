@@ -7,6 +7,7 @@ import contextlib
 import copy
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest import mock
 
 import exceptions as admis
 from formes import formes, schema
-from lectures import lisible, trie
+from lectures import avec_ses_notes, lisible, trie
 from oracle import ecarts, juger, rapprocher
 from rejouer import adresses, relever_deux_fois, routeur, verdict
 
@@ -155,6 +156,22 @@ class Oracle(unittest.TestCase):
         self.refuse("valeur", une | {"voisins": mieux["reponse"]}, autre | {"voisins": source["reponse"]}, route)
         self.admet("approchée", une | {"voisins": source["reponse"]}, autre | {"voisins": mieux["reponse"]}, route)
 
+    def test_a_une_question_en_mots_seule_la_premiere_note_dit_une_distance(self):
+        route = "/api/notes/search-semantic"
+
+        def reponse(*proches, projet="p"):
+            note = {"project_id": projet, "status": "active"}
+            return lu([{"note": {"id": qui, **note}, "score": score} for qui, score in proches]) | {"en_mots": True}
+
+        # `b` et `c` portent les mots. Neo4j a manqué `b` parmi les voisins : il y perd la moitié de sa note.
+        source = reponse(("a", 0.74), ("c", 0.72), ("b", 0.37))
+        mieux = reponse(("b", 0.74), ("c", 0.73), ("d", 0.36))
+        self.admet("approchée", source, mieux, route)
+        self.refuse("valeur", source | {"en_mots": False}, mieux, route)
+        self.refuse("valeur", source, reponse(("b", 0.74), ("d", 0.73)), route)
+        self.refuse("valeur", source, reponse(("b", 0.70), ("c", 0.69), ("d", 0.36)), route)
+        self.refuse("valeur", source, reponse(("b", 0.74), ("c", 0.73), ("d", 0.36), projet="q"), route)
+
     def test_une_force_qui_s_use_reste_proche(self):
         route = "/api/code/health"
         source, copie, loin = (lu({"neural_metrics": {"avg_energy": e}, "files": 3}) for e in (0.741572, 0.741588, 0.742026))
@@ -285,13 +302,44 @@ class Rejeu(unittest.TestCase):
         self.assertTrue(verdict(RECHERCHE, egales, copy.deepcopy(egales))[1])
         self.assertFalse(verdict(RECHERCHE, egales, premiere)[1])
 
+    def test_ce_qui_part_de_voisins_est_rejoue_avec_eux(self):
+        posees = []
+
+        def demander(_, adresse, delai=0):
+            posees.append(adresse)
+            return 200, [{"id": adresse}], 1.0
+
+        with mock.patch("rejouer.demander", demander), mock.patch("lectures.demander", demander):
+            lue = relever_deux_fois("", "/api/notes/neurons/search", "/api/notes/neurons/search?query=vent+marin&limit=5")
+            seule = relever_deux_fois("", ROUTE, "/x?query=%E2%89%88irag")
+        self.assertEqual(posees[2], "/api/notes/search-semantic?query=vent+marin&limit=20")
+        self.assertEqual((lue["voisins"], lue["en_mots"]), ([{"id": posees[2]}], True))
+        self.assertEqual((len(posees), "voisins" in seule, seule["en_mots"]), (5, False, False))
+
+    def test_le_skill_lu_est_celui_qui_a_la_note_du_monde(self):
+        note, autre = ({"notes": [{"id": qui}]} for qui in ("n", "m"))
+        vide = {"notes": [], "decisions": []}
+        for tenus, choisi in (
+            ({"a": note, "b": note}, "a"), ({"a": vide, "b": autre, "c": note}, "c"),
+            ({"a": autre, "b": vide, "c": {"decisions": [{"id": "d"}]}}, "a"), ({"a": vide, "b": vide, "c": autre}, "c"),
+            ({"a": vide, "b": vide}, "a"),
+        ):
+            def demander(_, adresse, tenus=tenus):
+                skill = re.search("/skills/(.)/", adresse)
+                return 200, tenus[skill[1]] if skill else {"items": [{"id": qui} for qui in tenus]}, 1.0
+
+            ids = {"skill": "a", "projet": "p", "proche": "n"}
+            with mock.patch("lectures.demander", demander):
+                avec_ses_notes("", ids)
+            self.assertEqual(ids["skill"], choisi, tenus)
+
     def test_un_instant_qui_n_a_pas_change_entre_deux_lectures_est_tu(self):
         dites = {"source": {"now_ms": 7, "enfants": [{"age_secs": 3, "nom": "a"}]},
                  "copie": {"now_ms": 8, "enfants": [{"age_secs": 4, "nom": "a"}]},
                  "autre": {"now_ms": 8, "enfants": [{"age_secs": 4, "nom": "b"}]},
                  "muette": {"enfants": [{"age_secs": 4, "nom": "a"}]}}
         with mock.patch("rejouer.demander", lambda _, adresse, delai: (200, dites[adresse], 1.0)):
-            source, copie, autre, muette = (relever_deux_fois(url, "") for url in dites)
+            source, copie, autre, muette = (relever_deux_fois(url, ROUTE, "") for url in dites)
         self.assertEqual(source["variable"], [".enfants[].age_secs", ".now_ms"])
         for lue, daccord in ((copie, True), (autre, False), (muette, False)):
             self.assertEqual(verdict(ROUTE, source, lue)[1], daccord, lue)

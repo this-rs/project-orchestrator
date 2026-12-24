@@ -29,12 +29,12 @@
 //! | Task              | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | handlers.rs                   |
 //! | Step              | —       | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
 //! | Decision          | ✅      | —       | —       | ✅     | ✅       | —      | —             | handlers.rs (AFFECTS)         |
-//! | Constraint        | ✅      | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
+//! | Constraint        | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/constraints.rs        |
 //! | Commit            | ✅      | —       | —       | ✅     | —        | —      | —             | handlers.rs                   |
-//! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
+//! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | modules/releases.rs           |
 //! | Milestone         | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
-//! | Environment       | ✅      | ✅      | ✅      | —      | —        | —      | —             | environment_handlers.rs       |
-//! | Deployment        | ✅      | ✅      | —       | —      | —        | —      | ✅            | environment_handlers.rs       |
+//! | Environment       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/environments.rs       |
+//! | Deployment        | ✅      | ✅      | —       | —      | —        | —      | ✅            | modules/environments.rs       |
 //! | Workspace         | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
 //! | WorkspaceMilestone| —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
 //! | Resource          | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
@@ -49,7 +49,7 @@
 //! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | protocol_handlers.rs          |
 //! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
-//! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | profile_handlers.rs           |
+//! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
 //! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
 //! | TopologyRule      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //!

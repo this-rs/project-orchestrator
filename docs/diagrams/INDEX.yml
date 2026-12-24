@@ -503,6 +503,14 @@ diagrams:
       - "backend:src/api/this_mount.rs"
       - "backend:src/api/this_mount/**"
       - "backend:src/api/this_task_descripteur.rs"
+  - name: po-modules
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-modules.mmd
+    # Les domaines que this-rs sert (O-THISRS-2). Le routeur qui les monte reste a po-api, et le montage
+    # experimental sous /_framework a po-this-mount : ce sont trois sujets.
+    covers:
+      - "backend:src/modules/**"
   - name: po-supervision
     owner: theotime
     status: verified

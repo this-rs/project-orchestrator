@@ -14149,7 +14149,9 @@ mod obrain_federation_specifique {
 }
 
 /// The note domain: the checks that call nothing but `NoteStore` (and the
-/// project they attach to). Run on the obrain backend for the ported methods.
+/// project they attach to). Not on the mock, for the tests of the callers of the
+/// store: it lists the notes in the order it was given them, keeps two links from a
+/// note to one entity, and calls obsolete a note that another replaces.
 macro_rules! note_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(

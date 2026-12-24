@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 import exceptions as admis
-from lectures import lisible, routes_lues, variables
+from lectures import en_mots, lisible, routes_lues, variables, voisins_de
 from oracle import juger
 from serveur_po import demander
 
@@ -53,7 +53,7 @@ def instants(reponse, ou=""):
             yield from instants(valeur, f"{ou}[]")
 
 
-def relever_deux_fois(url, adresse):
+def relever_deux_fois(url, route, adresse):
     """Une lecture, deux fois de suite. Les deux tombent parfois dans la même seconde : un instant est dit variable, qu'il
     ait changé ou non."""
     codes, reponses = [], []
@@ -62,7 +62,8 @@ def relever_deux_fois(url, adresse):
         codes.append(code)
         reponses.append(lisible(reponse))
     variable = variables(*reponses) | set(instants(reponses[0]))
-    return {"codes": codes, "reponse": reponses[0], "variable": sorted(variable), "mediane_ms": 0}
+    releve = {"codes": codes, "reponse": reponses[0], "variable": sorted(variable), "mediane_ms": 0}
+    return releve | {"en_mots": en_mots(adresse)} | voisins_de(url, route, adresse)
 
 
 def rejouer(source, copie, journal, rapport=None):
@@ -72,7 +73,7 @@ def rejouer(source, copie, journal, rapport=None):
         if route is None:
             sans_route.append(adresse)
             continue
-        classe, daccord, dits = verdict(route, relever_deux_fois(source, adresse), relever_deux_fois(copie, adresse))
+        classe, daccord, dits = verdict(route, *(relever_deux_fois(url, route, adresse) for url in (source, copie)))
         comptes[classe] += 1
         if not daccord:
             ecarts.append(f"| `{adresse}` | {classe} | {'<br>'.join(dits)} |")

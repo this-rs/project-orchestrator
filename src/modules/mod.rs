@@ -1,0 +1,380 @@
+//! The domains of PO that this-rs serves.
+//!
+//! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
+//! of the framework puts them together ([`routes`]). It implements the operations that it has
+//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`]), and the handlers
+//! below, the same for every domain, turn them into the API of PO.
+//!
+//! # The API of PO does not move
+//!
+//! Same paths, same statuses, same bodies, same events: the tests of a domain pass unchanged when it
+//! comes here. The routes that this-rs generates from a descriptor answer otherwise (201 to a creation,
+//! lists in `{data, pagination}`), so a domain brings its own, as the framework plans for a project
+//! that already has an API.
+//!
+//! `cargo xtask parity` reads the routes of every file of this directory, as it reads `routes.rs`.
+#[allow(unused_imports)]
+use crate::neo4j::traits::*;
+
+mod analysis_profiles;
+mod constraints;
+mod environments;
+mod lifecycle_hooks;
+pub mod milestones;
+mod releases;
+pub mod workspace_milestones;
+
+use std::future::Future;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Json, Router};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use this::prelude::{
+    EntityDescriptor, EntityRegistry, InMemoryLinkService, LinksConfig, Module, ServerBuilder,
+};
+use uuid::Uuid;
+
+use crate::api::handlers::{AppError, OrchestratorState};
+use crate::events::{CrudEvent, EventEmitter, HybridEmitter};
+
+/// The routes of every domain, to be merged with those that PO still writes by hand, under its layers:
+/// authentication, deadline, read-only guard, trace.
+///
+/// # Panics
+///
+/// When two domains declare the same entity. The framework would keep the last one, and the routes of
+/// the first would be gone without a word. Nothing here depends on the configuration: a test is enough
+/// to know that the server starts.
+pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
+    let domains = vec![
+        environments::domain(state),
+        constraints::domain(state),
+        lifecycle_hooks::domain(state),
+        analysis_profiles::domain(state),
+        releases::domain(state),
+        milestones::domain(state),
+        workspace_milestones::domain(state),
+    ];
+    build(domains)
+        .expect("the domains of PO register with this-rs")
+        .with_state(())
+}
+
+fn build(domains: Vec<Domain>) -> anyhow::Result<Router> {
+    let declared: usize = domains.iter().map(|d| d.entities.len()).sum();
+    // No link of this-rs is served here: the in-memory service is what its builder asks for.
+    let mut server = ServerBuilder::new().with_link_service(InMemoryLinkService::new());
+    for domain in domains {
+        server = server.register_module(domain)?;
+    }
+    let host = Arc::new(server.build_host()?);
+    let mut kept = host.entity_registry.entity_types();
+    kept.sort_unstable();
+    anyhow::ensure!(
+        kept.len() == declared,
+        "{declared} entities declared, and {} kept: {}",
+        kept.len(),
+        kept.join(", ")
+    );
+    Ok(host.entity_registry.build_routes_with(host.clone()))
+}
+
+// ============================================================================
+// What this-rs registers
+// ============================================================================
+
+struct Domain {
+    name: &'static str,
+    entities: Vec<Entity>,
+}
+
+#[derive(Clone)]
+struct Entity {
+    name: &'static str,
+    plural: &'static str,
+    routes: Router,
+}
+
+impl Entity {
+    fn new(name: &'static str, plural: &'static str, routes: Router) -> Self {
+        Self {
+            name,
+            plural,
+            routes,
+        }
+    }
+}
+
+impl EntityDescriptor for Entity {
+    fn entity_type(&self) -> &str {
+        self.name
+    }
+
+    fn plural(&self) -> &str {
+        self.plural
+    }
+
+    fn build_routes(&self) -> Router {
+        self.routes.clone()
+    }
+}
+
+impl Module for Domain {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn entity_types(&self) -> Vec<&str> {
+        self.entities.iter().map(|e| e.name).collect()
+    }
+
+    fn links_config(&self) -> anyhow::Result<LinksConfig> {
+        Ok(LinksConfig {
+            entities: Vec::new(),
+            links: Vec::new(),
+            validation_rules: None,
+            events: None,
+            sinks: None,
+            auth: None,
+        })
+    }
+
+    fn register_entities(&self, registry: &mut EntityRegistry) {
+        for entity in &self.entities {
+            registry.register(Box::new(entity.clone()));
+        }
+    }
+}
+
+// ============================================================================
+// What a domain implements
+// ============================================================================
+
+/// An operation of a domain: its error is the one that the API answers.
+type Result<T> = std::result::Result<T, AppError>;
+
+/// What a write did: the answer of the API, and the event that its clients receive. They come together,
+/// so that a write cannot forget its event.
+struct Written<T> {
+    answer: T,
+    event: CrudEvent,
+}
+
+/// How a resource is named in the path of its routes.
+trait Resource: Send + Sync + 'static {
+    /// What its list is of, and what a new one goes under: `()` when that is nothing.
+    type Parent: DeserializeOwned + Send;
+    type Id: DeserializeOwned + Send;
+}
+
+/// `GET` of what a parent has.
+trait List: Resource {
+    /// The query string.
+    type Filter: DeserializeOwned + Send;
+    type Answer: Serialize;
+
+    fn list(
+        &self,
+        parent: Self::Parent,
+        filter: Self::Filter,
+    ) -> impl Future<Output = Result<Self::Answer>> + Send;
+}
+
+/// `GET` of one.
+trait Read: Resource {
+    /// The query string.
+    type Filter: DeserializeOwned + Send;
+    type Answer: Serialize;
+
+    fn read(
+        &self,
+        id: Self::Id,
+        filter: Self::Filter,
+    ) -> impl Future<Output = Result<Self::Answer>> + Send;
+}
+
+/// `POST` under a parent.
+trait Create: Resource {
+    type Request: DeserializeOwned + Send;
+    type Answer: Serialize;
+    /// The status of a creation: most of the API of PO says 200.
+    const CREATED: StatusCode = StatusCode::OK;
+
+    fn create(
+        &self,
+        parent: Self::Parent,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
+}
+
+/// `POST` under a parent, which answers that it is done, and nothing of it: a link, most often.
+trait Add: Resource {
+    type Request: DeserializeOwned + Send;
+    const ADDED: StatusCode = StatusCode::NO_CONTENT;
+
+    fn add(
+        &self,
+        parent: Self::Parent,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+}
+
+/// `PATCH` of one, which answers it as it is now.
+trait Update: Resource {
+    type Request: DeserializeOwned + Send;
+    type Answer: Serialize;
+
+    fn update(
+        &self,
+        id: Self::Id,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
+}
+
+/// `PATCH` of one, which answers that it is done, and nothing of it.
+trait Change: Resource {
+    type Request: DeserializeOwned + Send;
+    const CHANGED: StatusCode = StatusCode::NO_CONTENT;
+
+    fn change(
+        &self,
+        id: Self::Id,
+        request: Self::Request,
+    ) -> impl Future<Output = Result<CrudEvent>> + Send;
+}
+
+/// `DELETE` of one.
+trait Delete: Resource {
+    fn delete(&self, id: Self::Id) -> impl Future<Output = Result<CrudEvent>> + Send;
+}
+
+/// A read without a filter: what the query string holds is ignored.
+#[derive(Deserialize)]
+struct NoFilter {}
+
+/// What a write under a parent answers when the store refuses it: 404 when the parent is not there.
+fn under(kind: &'static str, id: Uuid) -> impl FnOnce(anyhow::Error) -> AppError {
+    move |refused| match refused.to_string().contains("not found in Neo4j") {
+        true => AppError::NotFound(format!("{kind} {id} not found")),
+        false => AppError::Internal(refused),
+    }
+}
+
+// ============================================================================
+// The API of PO over them
+// ============================================================================
+
+/// A resource, and the bus that its events go to.
+struct Served<R> {
+    resource: Arc<R>,
+    events: Arc<HybridEmitter>,
+}
+
+impl<R> Clone for Served<R> {
+    fn clone(&self) -> Self {
+        Self {
+            resource: self.resource.clone(),
+            events: self.events.clone(),
+        }
+    }
+}
+
+fn serve<R>(state: &OrchestratorState, resource: R) -> Served<R> {
+    Served {
+        resource: Arc::new(resource),
+        events: state.event_bus.clone(),
+    }
+}
+
+async fn list<R: List>(
+    State(served): State<Served<R>>,
+    Path(parent): Path<R::Parent>,
+    Query(filter): Query<R::Filter>,
+) -> Result<Json<R::Answer>> {
+    Ok(Json(served.resource.list(parent, filter).await?))
+}
+
+async fn read<R: Read>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+    Query(filter): Query<R::Filter>,
+) -> Result<Json<R::Answer>> {
+    Ok(Json(served.resource.read(id, filter).await?))
+}
+
+async fn create<R: Create>(
+    State(served): State<Served<R>>,
+    Path(parent): Path<R::Parent>,
+    Json(request): Json<R::Request>,
+) -> Result<(StatusCode, Json<R::Answer>)> {
+    let written = served.resource.create(parent, request).await?;
+    served.events.emit(written.event);
+    Ok((R::CREATED, Json(written.answer)))
+}
+
+async fn add<R: Add>(
+    State(served): State<Served<R>>,
+    Path(parent): Path<R::Parent>,
+    Json(request): Json<R::Request>,
+) -> Result<StatusCode> {
+    served
+        .events
+        .emit(served.resource.add(parent, request).await?);
+    Ok(R::ADDED)
+}
+
+async fn update<R: Update>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+    Json(request): Json<R::Request>,
+) -> Result<Json<R::Answer>> {
+    let written = served.resource.update(id, request).await?;
+    served.events.emit(written.event);
+    Ok(Json(written.answer))
+}
+
+async fn change<R: Change>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+    Json(request): Json<R::Request>,
+) -> Result<StatusCode> {
+    served
+        .events
+        .emit(served.resource.change(id, request).await?);
+    Ok(R::CHANGED)
+}
+
+async fn delete<R: Delete>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+) -> Result<StatusCode> {
+    served.events.emit(served.resource.delete(id).await?);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[allow(unused_imports)]
+    use crate::neo4j::traits::*;
+
+    fn domain(name: &'static str, entity: &'static str, path: &str) -> Domain {
+        let routes = Router::new().route(path, axum::routing::get(|| async { "here" }));
+        Domain {
+            name,
+            entities: vec![Entity::new(entity, "things", routes)],
+        }
+    }
+
+    #[test]
+    fn an_entity_that_two_domains_declare_is_refused_by_name() {
+        assert!(build(vec![domain("a", "thing", "/a"), domain("b", "other", "/b")]).is_ok());
+
+        let refused = build(vec![domain("a", "thing", "/a"), domain("b", "thing", "/b")]);
+        let why = refused.expect_err("the first domain would lose its routes");
+        assert_eq!(why.to_string(), "2 entities declared, and 1 kept: thing");
+    }
+}

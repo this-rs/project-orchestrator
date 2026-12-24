@@ -143,7 +143,8 @@ pub fn betweenness_centrality(graph: &CodeGraph) -> HashMap<String, f64> {
     let mut result = HashMap::with_capacity(g.node_count());
     for idx in g.node_indices() {
         let node = &g[idx];
-        let score = scores[idx.index()].unwrap_or(0.0);
+        // Summed in parallel: the last bits depend on who came first, and would rank equal nodes.
+        let score = (scores[idx.index()].unwrap_or(0.0) * 1e12).round() / 1e12;
         result.insert(node.id.clone(), score);
     }
     result
@@ -324,7 +325,9 @@ pub fn louvain_communities(
                 let insert_cost = w_to_target / m2 - resolution * ki * sigma_tot_target / (m2 * m2);
                 let gain = insert_cost - remove_cost;
 
-                if gain > best_gain {
+                // Of two equal gains, the lowest community: the map gives them in an order of its own.
+                let tie = gain == best_gain && best_comm != current_comm && target_comm < best_comm;
+                if gain > best_gain || tie {
                     best_gain = gain;
                     best_comm = target_comm;
                 }
@@ -380,7 +383,7 @@ pub fn louvain_communities(
             }
         })
         .collect();
-    communities.sort_by_key(|c| std::cmp::Reverse(c.size));
+    communities.sort_by_key(|c| (std::cmp::Reverse(c.size), c.id));
 
     // Calculate modularity
     let modularity = compute_modularity(&community, &adj, &node_strengths, total_weight);
@@ -799,7 +802,7 @@ pub fn connected_components(graph: &CodeGraph) -> (HashMap<String, u32>, Vec<Com
             members,
         })
         .collect();
-    components.sort_by_key(|c| std::cmp::Reverse(c.size));
+    components.sort_by_key(|c| (std::cmp::Reverse(c.size), c.id));
 
     (node_map, components)
 }
@@ -821,7 +824,7 @@ pub fn compute_health(
         .iter()
         .map(|(id, m)| (id.clone(), m.in_degree + m.out_degree))
         .collect();
-    degrees.sort_by_key(|(_, d)| std::cmp::Reverse(*d));
+    degrees.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let god_functions = if !degrees.is_empty() {
         let threshold_idx =
@@ -861,7 +864,9 @@ pub fn compute_health(
         .collect();
 
     // --- Coupling scores ---
-    let clustering_vals: Vec<f64> = metrics.values().map(|m| m.clustering_coefficient).collect();
+    let mut clustering_vals: Vec<f64> =
+        metrics.values().map(|m| m.clustering_coefficient).collect();
+    clustering_vals.sort_unstable_by(f64::total_cmp);
     let avg_coupling = if !clustering_vals.is_empty() {
         clustering_vals.iter().sum::<f64>() / clustering_vals.len() as f64
     } else {
@@ -1258,7 +1263,7 @@ pub fn structural_dna(
 
     // Select K anchor nodes (top-K PageRank)
     let mut scored: Vec<(&String, &f64)> = pagerank_scores.iter().collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
     let anchors: Vec<NodeIndex> = scored
         .iter()
         .take(k)
@@ -1450,8 +1455,10 @@ pub fn compute_structural_fingerprint(
     // Pre-compute co-change data
     let co_change_data = extract_co_change_data(graph);
 
-    for (node_id, node_idx) in &graph.id_to_index {
+    // In the order of the graph: files that have the same value are ranked by it.
+    for node_idx in &g.node_indices().collect::<Vec<_>>() {
         let node = &g[*node_idx];
+        let node_id = &node.id;
         if node.node_type != CodeNodeType::File {
             continue;
         }
@@ -1681,7 +1688,7 @@ pub fn find_structural_twins(
         .map(|(id, dna)| (id.clone(), cosine_similarity(target_dna, dna)))
         .collect();
 
-    similarities.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    similarities.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     similarities.truncate(top_n);
     similarities
 }
@@ -1887,8 +1894,8 @@ pub fn find_cross_project_twins_multi_signal(
 
     results.sort_by(|a, b| {
         b.similarity
-            .partial_cmp(&a.similarity)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.similarity)
+            .then_with(|| a.target.cmp(&b.target))
     });
     results.truncate(top_n);
     results
@@ -1929,7 +1936,8 @@ pub fn cluster_dna_vectors(
         return vec![];
     }
 
-    let paths: Vec<&String> = dna_map.keys().collect();
+    let mut paths: Vec<&String> = dna_map.keys().collect();
+    paths.sort_unstable();
     let vectors: Vec<&Vec<f64>> = paths.iter().map(|p| &dna_map[*p]).collect();
     let n = vectors.len();
     let dim = vectors[0].len();
@@ -2068,7 +2076,7 @@ pub fn cluster_dna_vectors(
     }
 
     // Sort by cluster size descending
-    clusters.sort_by(|a, b| b.members.len().cmp(&a.members.len()));
+    clusters.sort_by_key(|c| (std::cmp::Reverse(c.members.len()), c.id));
 
     clusters
 }
@@ -3147,7 +3155,7 @@ pub fn compute_context_cards(
                 }
             })
             .collect();
-        co_changers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        co_changers.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         co_changers.truncate(5);
         let cc_co_changers_top5: Vec<String> = co_changers.into_iter().map(|(p, _)| p).collect();
 

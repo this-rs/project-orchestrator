@@ -4,14 +4,14 @@ Cette branche (`consolidation/obrain-default`) est le lieu unique du chantier.
 Plan PO : `bf3ab074-467e-4b34-b92e-4b19040d8ece` (projet PO Backend).
 Plan jumeau pour la migration des données : `250c63fb-0298-4980-bb16-7e6d3773b5d7`.
 
-**État au 23/11/2026, relu contre `git` et `gh` (voir « Relecture du 23/11 » en fin de fichier pour ce qui a été vérifié et ce qui ne l'a pas été).** Ce fichier dit ce qui est fait, ce qui est en cours et ce qui ne l'est pas. Une ligne « en cours » nomme la PR ou la branche qui la porte ; une ligne sans preuve reste « à faire ». **La définition et l'état détaillé des portes de la migration vivent dans `docs/migration/GATES.md`** : ce fichier ne les recopie pas, il renvoie à elles.
+**État au 24/12/2026.** Ce fichier dit ce qui est fait et ce qui ne l'est pas. Une phrase qui porte une date de novembre dit l'état d'alors (« Relecture du 23/11 », en fin de fichier, dit ce qui avait été vérifié). **La définition et l'état détaillé des portes de la migration vivent dans `docs/migration/GATES.md`** : ce fichier ne les recopie pas, il renvoie à elles.
 
 ## Règles de la branche
 
 1. **Rien ne remonte dans `main` avant que la porte de bascule soit verte.** Aucune PR vers `main` n'est ouverte tant que ce fichier dit autre chose.
-2. **`main` redescend ICI** (`git merge origin/main` dans cette branche), jamais l'inverse. Une branche qui ne voit jamais `main` pendant des mois devient infusible : c'est exactement ce qui est arrivé à `consolidation/obrain` (2 commits, abandonnée). Dernière descente : #1278 (22/11/2026, `main` descendu en portant #1268 dans la structure découpée de `manager.rs`), suivie de #1279 qui restaure l'ascendance de `main` ; puis #1300 (23/11, rustix 1.1.6). Avant : #1253 (20/11, #1223 → #1249), #1235 (`d79bcf30`).
+2. **`main` redescend ICI** (`git merge origin/main` dans cette branche), jamais l'inverse. Une branche qui ne voit jamais `main` pendant des mois devient infusible : c'est exactement ce qui est arrivé à `consolidation/obrain` (2 commits, abandonnée). Dernières descentes : #1507 et #1509 (22/12). #1536 (24/12) apporte la correction de #1535 avant que `main` ne l'ait.
 
-   **Retard sur `main`, seule mesure de ce fichier** : au 23/11/2026 à 23:05 UTC (après `git fetch origin`), `git rev-list --left-right --count origin/main...origin/consolidation/obrain-default` → `4	145`, soit 4 commits de `main` absents de la branche et 145 commits propres à la branche. Ce nombre est périmé dès que `main` ou la branche avance : rejouer la commande, ne pas le recopier ailleurs.
+   Le retard se mesure, il ne se recopie pas : `git rev-list --left-right --count origin/main...origin/consolidation/obrain-default`, après `git fetch origin`. Le premier nombre est celui des commits de `main` absents de la branche ; la porte G1 refuse qu'il ne soit pas nul.
 3. **Chaque agent travaille dans son propre worktree**, sur une branche fille de celle-ci, et ouvre sa PR **vers cette branche**. Jamais dans un checkout principal, jamais directement sur cette branche.
 4. **Un lot = un domaine.** Un commit qui touche stockage ET routes n'est pas relisible : on le coupe.
 5. **Aucun défaut connu ne reste « hors périmètre ».** Ce qu'une revue relève est corrigé, dans la PR ou dans une PR empilée ; il n'est pas listé pour plus tard.
@@ -46,7 +46,7 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 | d | Double-run sans divergence de justesse | G9 | **outil écrit et joué en CI** (23/12) : les lectures qu'un PO a gardées dans son journal sont posées aux deux bases ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | e | Retour arrière = une variable de configuration | G10 | **en CI depuis le 23/12** (`Parité REST`) — `storage.backend: default` avec `storage.migration.from: obrain` rend toute la base, écritures d'après la bascule comprises, à un Neo4j et un Meilisearch vides, et relit tout avant de servir ; à jouer sur la copie complète |
 
-Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (verte en CI depuis le 24/12, à refaire sur la vraie base), **G8** performance (mesurée à la taille de la production le 23/12 : tenue sur les lectures et les écritures, pas sur l'ouverture, 7 s), **G11** stabilité des tests (à mesurer en boucle).
+Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (verte en CI depuis le 24/12, à refaire sur la vraie base), **G8** performance (mesurée à la taille de la production le 23/12 : tenue sur les lectures et les écritures, pas sur l'ouverture, 7 s), **G11** stabilité des tests (verte depuis le 24/12 : vingt passages de suite sans un échec).
 
 ## État des lots
 
@@ -101,14 +101,14 @@ Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (ver
 
 ### En cours
 
-**Aucune PR n'est ouverte vers cette branche** (`gh pr list --state open --base consolidation/obrain-default` : vide, relevé le 23/11 à 23:05 UTC). **#1153**, la branche elle-même vers `main`, est **close sans fusion** (23/11 22:40 UTC) ; elle est remplacée par **#1303** (brouillon, ouverte vers `main` à l'instant de la mesure). **Onze PR** de la file de lots ont été closes sans fusion (état lu par `gh pr view`) : #1190 (retrait du flush complet par écriture, close le 17/11), #1219 (quarantaine du domaine Fichier, 15/11), #1222 (décodeur unique des dates, 21/11), #1218 (remontée d'une épingle obrain, 14/11), #1276 (relèvement de `RLIMIT_NOFILE`, 22/11) et les six sauvegardes « NE PAS FUSIONNER » #1199 à #1204 (13/11). Les sujets voisins ont été fusionnés par #1220 (retrait du flush complet, 15/11) et #1194 (noyau du domaine Code, 14/11) ; pour #1222, les dates sont portées par les commits du 16/11 de la ligne « Dates migrées » ci-dessus, non vérifié PR par PR.
+La branche va vers `main` par **#1324**, un brouillon dont la description dit où en est la migration. `gh pr list --state open --base consolidation/obrain-default` donne les lots ouverts.
 
 | Ce qui reste ouvert | Où | Porte |
 |---|---|---|
-| Disque : la base pèse 35 Go sur obrain contre 12 Go sur Neo4j (mesuré le 15/11, `props.v2` ×5,3) | obrain **#181** (ouverte), tâche PO DISQUE-x3 | G7, bascule |
+| Disque : la copie complète pesait 35 Go sur obrain contre 12 Go sur Neo4j le 15/11 (`props.v2` ×5,3). Une base de la même taille, écrite par PO le 23/12, en pèse 12 (G8) ; à relever sur la vraie copie | obrain **#181**, tâche PO DISQUE-x3 | G7 |
 | Cypher d'obrain : traversées multi-sauts et agrégats de voisinage 1 000 à 24 000× plus lents que Neo4j | obrain **#189** (ouverte) | G8 |
 | Contrats de livraison de la couche harnais ↔ frontend ↔ providers (reprise durable, garanties WASM/natif, événements, autorisations, matrice providers, livraison reproductible, contexte cognitif) | this-rs **#284 à #290** (toutes ouvertes), suivies par l'issue PO **#1246** (qualification transverse, propriétaire unique par mécanisme, porte de livraison) | hors des portes G1 à G11 |
-| Module `plan` de this-rs : descripteur, CRUD, adaptateur, écran dérivé | this-rs `main` (#234, #235, #236, fusionnées) ; **PO ne le consomme pas encore en production : aucune route**. T02 lot 1 (port natif `list_plan_tasks_scoped` Obrain et Neo4j, tri typé, descripteur effectif de `task`, garde d'accès) en revue, branche `feat/t02-lot1-port-plan-tasks` (PR brouillon) : 34/34 sur les quatre corpus mesurés au SHA 5e973c42 (rapport du coordinateur), témoin Neo4j jetable compilé mais non exécuté. La couche REST est un lot à part | O-MODULE-PLAN |
+| Module `plan` de this-rs : descripteur, CRUD, adaptateur, écran dérivé | this-rs `main` (#234, #235, #236, fusionnées) ; **PO ne le consomme pas** : ses plans et ses tâches restent servis par `src/api/`. T02 lot 1 (port natif `list_plan_tasks_scoped` Obrain et Neo4j, tri typé, descripteur effectif de `task`, garde d'accès) en revue, branche `feat/t02-lot1-port-plan-tasks` (PR brouillon) : 34/34 sur les quatre corpus mesurés au SHA 5e973c42 (rapport du coordinateur), témoin Neo4j jetable compilé mais non exécuté. La couche REST est un lot à part | O-MODULE-PLAN |
 | Copie Neo4j de référence (27688) à recréer ou verrouiller en lecture seule | tâche COPIE-REFERENCE | G6, G7 |
 
 ### À faire, dans l'ordre du chemin critique
@@ -117,12 +117,22 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 
 1. **Répéter la bascule sur la copie complète** (G6, G7, G9, G10) : trois commandes copient la base dans Obrain, rejouent un jour de lectures sur les deux, puis rendent tout à un Neo4j vide (`docs/migration/GATES.md`, « La répétition de la bascule »). La CI les joue sur une petite base ; il faut la machine où est la vraie.
 2. **Ce qui croît encore avec la base** (G8) : l'ouverture (7 s à 3,9 millions de nœuds), la lecture des noms du code en arrière-plan (6 s), une recherche de vecteur sans projet (28 ms).
-3. **Stabilité des tests** (G11) : se mesure en boucle (`scripts/boucle-obrain.sh`).
+3. **Stabilité des tests** (G11) : vingt passages de suite le 24/12. Poser l'étiquette `boucle-obrain` sur une PR les rejoue.
 4. **Épingles** : `pins.toml` dit celles de `this` et d'`obrain`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.
 5. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).
 6. **O-SOAK → O-FLIP** : servir sur Obrain une fois la répétition verte ; aucune bascule avant que G4 et G6 à G11 le soient (`docs/migration/GATES.md`, fin).
 
-Hors chemin critique : **O-THISRS-1** (socle this-rs monté sous `/_this` à côté d'axum ; plan écrit, aucun conflit de version d'axum/tower/tokio ; la dépendance par chemin de this-rs vers obrain et vite-rs est le vrai risque en CI), O-THISRS-2/3, O-NATS-OUT, O-COG, O-REACTIVE.
+**this-rs, un domaine à la fois (O-THISRS-2)** : un domaine quitte `src/api/` pour `src/modules/`, où il est un module this-rs. Son API ne change pas : ses tests passent tels quels, et l'inventaire (`docs/parity/inventory.tsv`) garde ses chemins. La ligne `# counts` de l'inventaire dit combien de routes y sont (`module_routes`), et combien il y en a en tout.
+
+| Domaine | Routes | Depuis |
+|---|---|---|
+| environnements et déploiements | 5 | 24/12 |
+| contraintes d'un plan, crochets de cycle de vie, profils d'analyse | 6 | 24/12 |
+| versions d'un projet, avec leurs tâches et leurs commits | 5 | 24/12 |
+| jalons d'un projet, avec leurs plans et leurs tâches | 6 | 24/12 |
+| jalons d'un espace de travail, avec leurs plans et leurs tâches | 7 | 24/12 |
+
+Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
 ## Ce dont PO dépend dans obrain (dépôt `obrain-db/obrain`)
 
@@ -151,8 +161,8 @@ Mesuré sur `main` d'obrain (`c4b6ada9`) : `MATCH (n) WITH n.p AS p, count(*) AS
 ## Migration des données : ce qui est établi
 
 - **Source figée** : copie du volume Neo4j vivant monté en lecture seule, prise le 11/11 à 11:36 UTC, servie par un Neo4j jetable (ports 27474 / 27687). **3 901 702 nœuds, 6 013 360 relations**, 64 labels peuplés sur 70, 80 types de relation sur 82, un seul label par nœud. Deux méthodes de comptage indépendantes concordent. Détail : `docs/cartographie/22-copie-figee.md` (PR #1163).
-- **Convertisseur existant** (`obrain/neo4j2obrain`) : ne satisfait pas « aucune perte » (nulls retirés des listes, dates aplaties en texte). **Remplacé par le migrateur réel du dépôt** (`src/storage/migrator/`, feature `obrain-backend`, #1256) ; son état est la porte **G7** de `docs/migration/GATES.md` : comptes par type, empreinte par label et zéro quarantaine démontrés sur une base jetable de 13 nœuds, **nanosecondes tronquées non résolu**, **non rejoué sur la copie complète**.
-- **Volume** : mesuré le 15/11 sur la copie complète (run4), **35 Go alloués sur obrain contre 12 Go sur Neo4j**, surcoût concentré dans `substrate.props.v2` (×5,3 ; une chaîne de pages par nœud). Ticket moteur obrain **#181**, toujours ouvert au 23/11 ; tâche PO DISQUE-x3. L'ancienne mesure (16 Go pour un sous-ensemble sans `ChatEvent`) est dépassée.
+- **Convertisseur existant** (`obrain/neo4j2obrain`) : ne satisfait pas « aucune perte » (nulls retirés des listes, dates aplaties en texte). **Remplacé par le migrateur réel du dépôt** (`src/storage/migrator/`, feature `obrain-backend`, #1256) ; son état est la porte **G7** de `docs/migration/GATES.md` : comptes par type, empreinte par label et zéro quarantaine sur une base que PO a remplie (45 000 nœuds), dates à la nanoseconde ; **non rejoué sur la copie complète**.
+- **Volume** : mesuré le 15/11 sur la copie complète (run4), **35 Go alloués sur obrain contre 12 Go sur Neo4j**, surcoût concentré dans `substrate.props.v2` (×5,3 ; une chaîne de pages par nœud). Ticket moteur obrain **#181** ; tâche PO DISQUE-x3. Une base de cette taille écrite par PO le 23/12 pèse 12 Go (`docs/migration/GATES.md`, G8) : le chiffre de la vraie copie est à relever pendant la répétition.
 
 ## Portage de `GraphStore` : vagues
 

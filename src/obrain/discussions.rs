@@ -39,10 +39,10 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::code::changements::{changent_avec, dire};
+use super::code::changements::changent_avec;
 use super::entites::{entite_du_noeud, est_un_symbole, etiquette, noeud_de, noeuds_de};
 use super::vues::{aretes_de_type, texte, voisins};
-use super::{trace, Ecriture, Etat, ObrainGraphStore};
+use super::{dire, trace, Ecriture, Etat, ObrainGraphStore};
 use crate::chat::entity_extractor::entities_of_messages;
 use crate::neo4j::models::{
     ChatGraphDiscussed, ChatGraphSession, ChatSessionNode, CoChanger, DiscussedEntity,

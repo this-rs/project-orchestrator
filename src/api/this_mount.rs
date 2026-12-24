@@ -10,9 +10,9 @@
 //!
 //! # Désactivé par défaut, deux fois
 //!
-//! 1. **À la compilation** : sans la feature `this-mount`, `this-rs` n'est pas une
-//!    dépendance et [`build_this_subtree`] rend une erreur nommée. Le binaire
-//!    par défaut est exactement celui d'avant.
+//! 1. **À la compilation** : sans la feature `this-mount`, [`build_this_subtree`] rend
+//!    une erreur nommée. Le cadre lui-même est toujours là : les domaines de
+//!    `src/modules/` en sont des modules, sous `/api` et les couches de PO, sans ce montage.
 //! 2. **À l'exécution** : avec la feature, rien n'est monté tant que
 //!    `PO_THIS_MOUNT=1` n'est pas posé.
 //!

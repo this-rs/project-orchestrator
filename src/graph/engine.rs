@@ -436,15 +436,19 @@ impl AnalyticsEngine for GraphAnalyticsEngine {
         // 4. Persist: upsert the new processes (old ones were purged above)
         let process_nodes: Vec<ProcessNode> = processes
             .iter()
-            .map(|p| ProcessNode {
-                id: p.id.clone(),
-                label: p.label.clone(),
-                process_type: p.process_type.to_string(),
-                step_count: p.steps.len() as u32,
-                entry_point_id: p.entry_point_id.clone(),
-                terminal_id: p.terminal_id.clone(),
-                communities: p.communities.iter().copied().collect(),
-                project_id: Some(project_id),
+            .map(|p| {
+                let mut communities: Vec<u32> = p.communities.iter().copied().collect();
+                communities.sort_unstable();
+                ProcessNode {
+                    id: p.id.clone(),
+                    label: p.label.clone(),
+                    process_type: p.process_type.to_string(),
+                    step_count: p.steps.len() as u32,
+                    entry_point_id: p.entry_point_id.clone(),
+                    terminal_id: p.terminal_id.clone(),
+                    communities,
+                    project_id: Some(project_id),
+                }
             })
             .collect();
 
@@ -482,6 +486,7 @@ impl AnalyticsEngine for GraphAnalyticsEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::algorithms::cluster_dna_vectors;
     use crate::neo4j::mock::MockGraphStore;
     use crate::neo4j::models::{FileNode, FunctionNode, Visibility};
     #[allow(unused_imports)]
@@ -599,6 +604,88 @@ mod tests {
             let caller_id = format!("{}::{}", file_path, caller);
             cr.entry(caller_id).or_default().push(callee.to_string());
         }
+    }
+
+    /// The same code twice, in two stores that give its links in two orders: the analysis says the same
+    /// thing. Files and functions are all alike, so that whatever has to choose between equals tells.
+    #[tokio::test]
+    async fn the_same_code_gives_the_same_analysis() {
+        let project = test_project();
+        let mut said = Vec::new();
+        for backwards in [false, true] {
+            let store = Arc::new(MockGraphStore::new());
+            store.create_project(&project).await.unwrap();
+            let path = |n: usize| format!("/code/d{}/f{n:03}.rs", n % 7);
+            for n in 0..240 {
+                let file = FileNode {
+                    path: path(n),
+                    language: "rust".into(),
+                    hash: "h".into(),
+                    last_parsed: chrono::DateTime::UNIX_EPOCH,
+                    project_id: Some(project.id),
+                };
+                store.upsert_file(&file).await.unwrap();
+                let function: FunctionNode = serde_json::from_value(serde_json::json!({
+                    "name": format!("g{n:03}"), "visibility": "public", "params": [], "return_type": null,
+                    "generics": [], "is_async": false, "is_unsafe": false, "complexity": 1,
+                    "file_path": path(n), "line_start": 1, "line_end": 2, "docstring": null,
+                }))
+                .unwrap();
+                store.upsert_function(&function).await.unwrap();
+            }
+            let mut files: Vec<String> = (0..240).map(path).collect();
+            files.sort();
+            store.project_files.write().await.insert(project.id, files);
+            let mut links: Vec<(usize, usize)> = (0..240)
+                .flat_map(|n| [1, 60].map(|step| (n, (n + step) % 240)))
+                .collect();
+            if backwards {
+                links.reverse();
+            }
+            for (from, to) in links {
+                let mut imports = store.import_relationships.write().await;
+                imports.entry(path(from)).or_default().push(path(to));
+                let caller = format!("{}::g{from:03}", path(from));
+                let mut calls = store.call_relationships.write().await;
+                calls.entry(caller).or_default().push(format!("g{to:03}"));
+            }
+
+            let engine = GraphAnalyticsEngine::new(store.clone(), AnalyticsConfig::default());
+            let mut files = engine.analyze_file_graph(project.id).await.unwrap();
+            let mut functions = engine.analyze_function_graph(project.id).await.unwrap();
+            (files.computation_ms, functions.computation_ms) = (0, 0);
+            let processes = engine.detect_processes(project.id).await.unwrap();
+            let processes = processes.into_iter().map(|p| (p.id, p.steps));
+            let processes: Vec<_> = processes.collect();
+            let graph = engine.extractor.extract_file_graph(project.id).await;
+            let graph = graph.unwrap();
+            let prints = compute_structural_fingerprint(&graph, &files);
+            let ranks = files.metrics.iter().map(|(id, m)| (id.clone(), m.pagerank));
+            let dna = structural_dna(&graph, &ranks.collect(), 10).unwrap();
+            let groups = cluster_dna_vectors(&dna, 5);
+            said.push([
+                serde_json::to_value(files).unwrap(),
+                serde_json::to_value(functions).unwrap(),
+                serde_json::to_value(processes).unwrap(),
+                serde_json::to_value(prints).unwrap(),
+                serde_json::to_value(dna).unwrap(),
+                serde_json::to_value(groups).unwrap(),
+            ]);
+        }
+        let names = [
+            "files",
+            "functions",
+            "processes",
+            "fingerprints",
+            "dna",
+            "groups",
+        ];
+        for ((once, again), name) in said[0].iter().zip(&said[1]).zip(names) {
+            assert!(once == again, "{name}");
+        }
+        let communities = said[0][0]["communities"].as_array().unwrap().len();
+        assert!((2..240).contains(&communities), "{communities}");
+        assert!(!said[0][2].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

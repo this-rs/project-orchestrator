@@ -8,6 +8,7 @@ mot, tirés de l'empreinte du mot. Deux textes qui partagent des mots sont proch
 vecteur, et deux textes ne ressemblent jamais autant l'un que l'autre à un troisième : assez pour comparer deux
 serveurs, pas pour juger de la pertinence d'une recherche.
 """
+import codecs
 import hashlib
 import json
 import math
@@ -18,6 +19,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DIMENSIONS = 768
 MOTS_LUS = 600
+# Devant un mot chiffré.
+CHIFFRE = "≈"
+
+
+def chiffrer(texte):
+    """La même question, en mots qu'aucun texte ne porte : ce service la comprend, une recherche par mots n'y trouve rien."""
+    return " ".join(CHIFFRE + codecs.encode(mot, "rot13") for mot in texte.split())
 
 
 @lru_cache(maxsize=None)
@@ -30,7 +38,8 @@ def axes(mot):
 
 def plonger(texte):
     vecteur = [0.0] * DIMENSIONS
-    for mot in re.findall(r"\w+", texte.lower())[:MOTS_LUS]:
+    for mot in re.findall(rf"{CHIFFRE}?\w+", texte.lower())[:MOTS_LUS]:
+        mot = codecs.encode(mot[1:], "rot13") if mot.startswith(CHIFFRE) else mot
         for axe, poids in axes(mot):
             vecteur[axe] += poids
     norme = math.sqrt(sum(x * x for x in vecteur))

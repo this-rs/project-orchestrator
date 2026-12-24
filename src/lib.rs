@@ -42,6 +42,7 @@ pub mod logging;
 pub mod mcp;
 pub mod mcp_federation;
 pub mod meilisearch;
+pub mod modules;
 pub mod neo4j;
 pub mod neurons;
 pub mod notes;

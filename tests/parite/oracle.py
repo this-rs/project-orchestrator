@@ -122,9 +122,10 @@ def tetes(route, source, copie, tus):
         yield from (f"première de {ecart}" for ecart in ecarts(*premieres, ou or "la réponse"))
 
 
-def pas_mieux(source, copie):
+def pas_mieux(source, copie, en_mots):
     """Ce qui empêche d'admettre d'autres voisins que ceux de Neo4j. Ceux d'Obrain sont ce qu'on a demandé, au moins aussi
-    nombreux et aussi proches, rang par rang, et ceux que les deux donnent sont dits pareil."""
+    nombreux et aussi proches, rang par rang, et ceux que les deux donnent sont dits pareil. À une question en mots, PO mêle
+    ce qu'ils trouvent aux voisins : une note n'y dit plus que des rangs, sauf la première, la distance du plus proche."""
     source, copie = ({voisin["note"]["id"]: voisin for voisin in liste} for liste in (source, copie))
     if source.keys() == copie.keys():
         yield "les voisins sont les mêmes"
@@ -133,13 +134,15 @@ def pas_mieux(source, copie):
     if projets[1] - projets[0] or etats - admis.CHERCHEES:
         yield f"Obrain donne ce qu'on n'a pas demandé : {sorted(projets[1] - projets[0])} {sorted(etats - admis.CHERCHEES)}"
     # Neo4j arrondit : un voisin que les deux donnent compte pour la note qu'Obrain lui donne.
-    notes = [sorted((copie.get(qui, voisin)["score"] for qui, voisin in cote.items()), reverse=True) for cote in (source, copie)]
-    if len(notes[0]) > len(notes[1]) or any(b < a - PROCHE * abs(a) for a, b in zip(*notes)):
+    juste = {} if en_mots else copie
+    notes = [sorted((juste.get(qui, voisin)["score"] for qui, voisin in cote.items()), reverse=True) for cote in (source, copie)]
+    comparees, pres = (notes, PROCHE) if not en_mots else ([cote[:1] for cote in notes], ARRONDI)
+    if len(notes[0]) > len(notes[1]) or any(b < a - pres * abs(a) for a, b in zip(*comparees)):
         yield f"les voisins sont moins proches sur Obrain : {notes[0]} / {notes[1]}"
     for commun in sorted(source.keys() & copie.keys()):
         yield from ecarts(source[commun]["note"], copie[commun]["note"], "voisin")
         deux = [cote[commun]["score"] for cote in (source, copie)]
-        if abs(deux[0] - deux[1]) > ARRONDI:
+        if not en_mots and abs(deux[0] - deux[1]) > ARRONDI:
             yield f"voisin.score : {deux[0]} / {deux[1]}"
 
 
@@ -178,7 +181,7 @@ def classer(route, source, copie):
         dits = list(ecarts(trie(a), trie(b)))
         if route not in admis.APPROCHEES:
             return "valeur", dits[:5]
-        mal = list(pas_mieux(*(r.get("voisins", r["reponse"]) for r in (source, copie))))
+        mal = list(pas_mieux(*(r.get("voisins", r["reponse"]) for r in (source, copie)), source.get("en_mots", False)))
         return "valeur" if mal else "approchée", (mal + dits)[:5]
     if attendu != 200:
         return "refus attendu", [f"{avant} : {raison}"]

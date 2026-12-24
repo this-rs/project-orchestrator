@@ -13,7 +13,6 @@ pub mod code_handlers;
 #[cfg(test)]
 mod decision_global_tests;
 pub mod document_handlers;
-pub mod environment_handlers;
 pub mod episode_handlers;
 #[cfg(test)]
 mod episode_session_tests;
@@ -41,7 +40,8 @@ pub mod note_handlers;
 #[cfg(test)]
 mod permission_ws_tests;
 pub mod persona_handlers;
-pub mod profile_handlers;
+#[cfg(test)]
+mod plain_crud_tests;
 pub mod project_handlers;
 pub mod protocol_handlers;
 #[cfg(test)]

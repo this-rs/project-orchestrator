@@ -9,7 +9,6 @@ use super::auth_handlers;
 use super::chat_handlers;
 use super::code_handlers;
 use super::document_handlers;
-use super::environment_handlers;
 use super::episode_handlers;
 use super::epistemic_handlers;
 use super::feedback_handlers;
@@ -21,7 +20,6 @@ use super::network_tools_handlers;
 use super::neural_routing_handlers;
 use super::note_handlers;
 use super::persona_handlers;
-use super::profile_handlers;
 use super::project_handlers;
 use super::protocol_handlers;
 use super::provider_handlers;
@@ -201,7 +199,9 @@ pub(crate) fn create_router_with_gate_configured(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(60);
-    let mut protected = protected_routes();
+    // The domains that this-rs serves come with the routes that are still written here, so that the
+    // layers below cover both.
+    let mut protected = protected_routes().merge(crate::modules::routes(&state));
     if remote_mcp_enabled {
         // Merge BEFORE the require_auth layer so /mcp stays authenticated.
         protected = protected.merge(remote_mcp_protected_routes());
@@ -755,11 +755,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/trajectories/{id}",
             get(trajectory_handlers::get_trajectory),
         )
-        // Releases (by project_id)
-        .route(
-            "/api/projects/{project_id}/releases",
-            get(handlers::list_releases).post(handlers::create_release),
-        )
         // Self-update actions (status is public, in GET /api/version → `update`).
         // Human sessions only: install swaps the binary, restart ends every session.
         .route("/api/update/check", post(update_handlers::check_update))
@@ -791,36 +786,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/vault/agent/available",
             get(vault_handlers::agent_available),
-        )
-        // Environments & deployments
-        .route(
-            "/api/projects/{project_id}/environments",
-            get(environment_handlers::list_environments)
-                .post(environment_handlers::create_environment),
-        )
-        .route(
-            "/api/projects/{project_id}/deployment-matrix",
-            get(environment_handlers::get_deployment_matrix),
-        )
-        .route(
-            "/api/environments/{id}",
-            get(environment_handlers::get_environment)
-                .patch(environment_handlers::update_environment)
-                .delete(environment_handlers::delete_environment),
-        )
-        .route(
-            "/api/environments/{id}/deployments",
-            get(environment_handlers::list_deployments)
-                .post(environment_handlers::create_deployment),
-        )
-        .route(
-            "/api/deployments/{id}",
-            axum::routing::patch(environment_handlers::update_deployment),
-        )
-        // Milestones (by project_id)
-        .route(
-            "/api/projects/{project_id}/milestones",
-            get(handlers::list_milestones).post(handlers::create_milestone),
         )
         // Roadmap (aggregated view), by id or by slug
         .route(
@@ -936,28 +901,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/webhooks/{trigger_id}",
             post(handlers::receive_webhook),
-        )
-        // Constraints
-        .route(
-            "/api/plans/{plan_id}/constraints",
-            get(handlers::get_plan_constraints).post(handlers::add_constraint),
-        )
-        .route(
-            "/api/constraints/{constraint_id}",
-            get(handlers::get_constraint)
-                .patch(handlers::update_constraint)
-                .delete(handlers::delete_constraint),
-        )
-        // Lifecycle Hooks
-        .route(
-            "/api/lifecycle-hooks",
-            get(handlers::list_lifecycle_hooks).post(handlers::create_lifecycle_hook),
-        )
-        .route(
-            "/api/lifecycle-hooks/{hook_id}",
-            get(handlers::get_lifecycle_hook)
-                .patch(handlers::update_lifecycle_hook)
-                .delete(handlers::delete_lifecycle_hook),
         )
         // Plan ↔ Session linking
         .route(
@@ -1129,49 +1072,7 @@ fn protected_routes() -> Router<OrchestratorState> {
         )
         // Sync
         .route("/api/sync", post(handlers::sync_directory))
-        // Releases
-        .route(
-            "/api/releases/{release_id}",
-            get(handlers::get_release)
-                .patch(handlers::update_release)
-                .delete(handlers::delete_release),
-        )
-        .route(
-            "/api/releases/{release_id}/tasks",
-            post(handlers::add_task_to_release),
-        )
-        .route(
-            "/api/releases/{release_id}/commits",
-            post(handlers::add_commit_to_release),
-        )
-        .route(
-            "/api/releases/{release_id}/commits/{commit_sha}",
-            delete(handlers::remove_commit_from_release),
-        )
-        // Milestones
-        .route(
-            "/api/milestones/{milestone_id}",
-            get(handlers::get_milestone)
-                .patch(handlers::update_milestone)
-                .delete(handlers::delete_milestone),
-        )
-        .route(
-            "/api/milestones/{milestone_id}/tasks",
-            post(handlers::add_task_to_milestone),
-        )
-        .route(
-            "/api/milestones/{milestone_id}/plans",
-            post(handlers::link_plan_to_milestone),
-        )
-        .route(
-            "/api/milestones/{milestone_id}/plans/{plan_id}",
-            delete(handlers::unlink_plan_from_milestone),
-        )
         .route("/api/progress", get(handlers::get_progress_batch))
-        .route(
-            "/api/milestones/{milestone_id}/progress",
-            get(handlers::get_milestone_progress),
-        )
         // Commits
         .route("/api/commits", post(handlers::create_commit))
         .route(
@@ -1645,19 +1546,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Read-only views of the measured schema and of a causal path between two nodes
         .route("/api/graph/schema", get(graph_handlers::get_schema_catalog))
         .route("/api/graph/path", get(graph_handlers::get_typed_path))
-        // ================================================================
-        // Analysis Profiles
-        // ================================================================
-        .route(
-            "/api/analysis-profiles",
-            get(profile_handlers::list_analysis_profiles)
-                .post(profile_handlers::create_analysis_profile),
-        )
-        .route(
-            "/api/analysis-profiles/{profile_id}",
-            get(profile_handlers::get_analysis_profile)
-                .delete(profile_handlers::delete_analysis_profile),
-        )
         // ================================================================
         // Skills (Neural Skills)
         // ================================================================
@@ -2133,39 +2021,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/workspaces/{slug}/projects/{project_id}",
             axum::routing::delete(workspace_handlers::remove_project_from_workspace),
-        )
-        // Workspace Milestones
-        .route(
-            "/api/workspaces/{slug}/milestones",
-            get(workspace_handlers::list_workspace_milestones)
-                .post(workspace_handlers::create_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones",
-            get(workspace_handlers::list_all_workspace_milestones),
-        )
-        .route(
-            "/api/workspace-milestones/{id}",
-            get(workspace_handlers::get_workspace_milestone)
-                .patch(workspace_handlers::update_workspace_milestone)
-                .delete(workspace_handlers::delete_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/tasks",
-            get(workspace_handlers::list_workspace_milestone_tasks)
-                .post(workspace_handlers::add_task_to_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/plans",
-            post(workspace_handlers::link_plan_to_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/plans/{plan_id}",
-            delete(workspace_handlers::unlink_plan_from_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/progress",
-            get(workspace_handlers::get_workspace_milestone_progress),
         )
         // Resources
         .route(
