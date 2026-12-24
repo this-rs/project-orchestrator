@@ -1,5 +1,5 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases and
-//! the milestones: statuses, bodies, events. Each was written while `handlers.rs` served it, to hold unchanged once
+//! the milestones: statuses, bodies, events. Each was written while `src/api/` served it, to hold unchanged once
 //! this-rs does (`src/modules/`).
 use std::sync::Arc;
 
@@ -435,4 +435,116 @@ async fn the_milestones_of_a_project() {
     made["plans"] = plans;
     made["progress"] = progress(1);
     assert_eq!(api.get(&one).await, (200, made));
+}
+
+#[tokio::test]
+async fn the_milestones_of_a_workspace() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (plan, task) = (test_plan(), test_task());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let named = Some(json!({"name": "Team"}));
+    let (_, workspace) = api.ask("POST", "/api/workspaces", named).await;
+    let (of_team, of_all) = (
+        "/api/workspaces/team/milestones",
+        "/api/workspace-milestones",
+    );
+    assert_eq!(api.get(of_team).await.1["items"], json!([]));
+    let page = |items: Value| {
+        let total = items.as_array().unwrap().len();
+        json!({"items": items, "total": total, "limit": 50, "offset": 0, "has_more": false})
+    };
+
+    // A date that cannot be read is no date.
+    let asked = json!({"title": "Beta", "target_date": "soon", "tags": ["x"]});
+    let (status, made) = api.ask("POST", of_team, Some(asked)).await;
+    let id = made["id"].clone();
+    let whole = json!({
+        "id": id, "workspace_id": workspace["id"], "title": "Beta", "description": null, "status": "open",
+        "target_date": null, "closed_at": null, "created_at": made["created_at"], "tags": ["x"],
+    });
+    assert_eq!((status, &made), (201, &whole));
+    let kind = "workspace_milestone";
+    api.told(kind, "created", &id, json!({"title": "Beta"}), None);
+    assert_eq!(api.get(of_team).await, (200, page(json!([made]))));
+    let mut placed = made.clone();
+    placed["workspace_name"] = json!("Team");
+    placed["workspace_slug"] = json!("team");
+    assert_eq!(api.get(of_all).await, (200, page(json!([placed]))));
+    let elsewhere = format!("workspace_id={}", Uuid::new_v4());
+    for nothing in ["status=closed", &elsewhere] {
+        let none = api.get(&format!("{of_all}?{nothing}")).await;
+        assert_eq!(none, (200, page(json!([]))), "{nothing}");
+    }
+    let first = format!("{of_all}?workspace_id=&status=open&limit=1");
+    let (status, first) = api.get(&first).await;
+    assert_eq!((status, &first["limit"]), (200, &json!(1)));
+    assert_eq!(first["items"], json!([placed]));
+    let refused = |why: &str| error(StatusCode::BAD_REQUEST, why);
+    let unread = api.get(&format!("{of_all}?workspace_id=x")).await;
+    assert_eq!(unread, refused("Invalid workspace_id UUID"));
+
+    let one = format!("{of_all}/{}", id.as_str().unwrap());
+    let change = json!({"status": "In_Progress", "target_date": "2027-01-01T01:00:00+01:00"});
+    let (status, now) = api.ask("PATCH", &one, Some(change)).await;
+    assert_eq!((status, &now["status"]), (200, &json!("in_progress")));
+    assert_eq!(now["target_date"], "2027-01-01T00:00:00+00:00");
+    api.told(kind, "updated", &id, Value::Null, None);
+    let done = api
+        .ask("PATCH", &one, Some(json!({"status": "done"})))
+        .await;
+    let valid = "Valid: planned, open, in_progress, completed, closed";
+    let why = format!("Invalid milestone status 'done'. {valid}");
+    assert_eq!(done, refused(&why));
+
+    for (what, other) in [("task", task.id), ("plan", plan.id)] {
+        let (key, link) = (format!("{what}_id"), format!("{one}/{what}s"));
+        let body = json!({ key.clone(): other });
+        let linked = api.ask("POST", &link, Some(body.clone())).await;
+        assert_eq!(linked, (201, Value::Null));
+        api.told(kind, "linked", &id, body, None);
+        let unread = api.ask("POST", &link, Some(json!({ key: "x" }))).await;
+        assert_eq!(unread, refused(&format!("Invalid {what} ID")));
+    }
+    let (status, tasks) = api.get(&format!("{one}/tasks")).await;
+    assert_eq!((status, tasks.as_array().unwrap().len()), (200, 1));
+    assert_eq!(tasks[0]["id"], json!(task.id));
+    assert_eq!(tasks[0]["plan_id"], json!(plan.id));
+    let progress =
+        json!({"total": 1, "completed": 0, "in_progress": 0, "pending": 1, "percentage": 0.0});
+    let counted = api.get(&format!("{one}/progress")).await;
+    assert_eq!(counted, (200, progress));
+
+    let gone = (204, Value::Null);
+    let link = format!("{one}/plans/{}", plan.id);
+    assert_eq!(api.ask("DELETE", &link, None).await, gone);
+    api.told(kind, "unlinked", &id, json!({ "plan_id": plan.id }), None);
+    let unread = api.ask("DELETE", &format!("{one}/plans/x"), None).await;
+    assert_eq!(unread, refused("Invalid plan ID"));
+    assert_eq!(api.ask("DELETE", &one, None).await, gone);
+    api.told(kind, "deleted", &id, Value::Null, None);
+    let none = error(StatusCode::NOT_FOUND, "Milestone not found");
+    assert_eq!(api.get(&one).await, none);
+    let late = api.ask("PATCH", &one, Some(json!({"title": "x"}))).await;
+    let why = format!("Workspace milestone {} not found", id.as_str().unwrap());
+    assert_eq!(late, error(StatusCode::NOT_FOUND, &why));
+
+    let unread = format!("{of_all}/x");
+    for (method, path) in [
+        ("GET", ""),
+        ("PATCH", ""),
+        ("DELETE", ""),
+        ("GET", "/tasks"),
+        ("GET", "/progress"),
+    ] {
+        let body = (method == "PATCH").then(|| json!({}));
+        let said = api.ask(method, &format!("{unread}{path}"), body).await;
+        assert_eq!(said, refused("Invalid milestone ID"), "{method} {path}");
+    }
+    let nowhere = "/api/workspaces/nowhere/milestones";
+    let none = error(StatusCode::NOT_FOUND, "Workspace 'nowhere' not found");
+    assert_eq!(api.get(nowhere).await, none);
+    let titled = Some(json!({"title": "x"}));
+    assert_eq!(api.ask("POST", nowhere, titled).await, none);
 }
