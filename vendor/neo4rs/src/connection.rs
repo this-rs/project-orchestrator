@@ -29,6 +29,8 @@ const MAX_CHUNK_SIZE: usize = 65_535 - mem::size_of::<u16>();
 pub struct Connection {
     version: Version,
     stream: BufStream<ConnectionStream>,
+    /// Requests whose answer was not read to its end.
+    unanswered: usize,
 }
 
 impl Connection {
@@ -65,7 +67,11 @@ impl Connection {
         let mut response = [0, 0, 0, 0];
         stream.read_exact(&mut response).await?;
         let version = Version::parse(response)?;
-        let mut connection = Connection { version, stream };
+        let mut connection = Connection {
+            version,
+            stream,
+            unanswered: 0,
+        };
         let hello = hello_builder.with_version(version).build();
         match connection.send_recv(hello).await? {
             BoltResponse::Success(_msg) => Ok(connection),
@@ -75,6 +81,12 @@ impl Connection {
 
             msg => Err(unexpected(msg, "HELLO")),
         }
+    }
+
+    /// Whether the next answer will be that of the next request. It will not when the future that was reading
+    /// one was dropped: what is left of that answer comes first.
+    pub(crate) fn is_in_step(&self) -> bool {
+        self.unanswered == 0
     }
 
     pub async fn reset(&mut self) -> Result<()> {
@@ -90,6 +102,7 @@ impl Connection {
     }
 
     pub async fn send(&mut self, message: BoltRequest) -> Result<()> {
+        self.unanswered += 1;
         let end_marker: [u8; 2] = [0, 0];
         let bytes: Bytes = message.into_bytes(self.version)?;
         for c in bytes.chunks(MAX_CHUNK_SIZE) {
@@ -113,7 +126,12 @@ impl Connection {
             chunk_size = self.read_chunk_size().await?;
         }
 
-        BoltResponse::parse(self.version, bytes.freeze())
+        let response = BoltResponse::parse(self.version, bytes.freeze())?;
+        // Records come before the message that ends an answer.
+        if !matches!(response, BoltResponse::Record(_)) {
+            self.unanswered = self.unanswered.saturating_sub(1);
+        }
+        Ok(response)
     }
 
     async fn read_chunk_size(&mut self) -> Result<usize> {

@@ -51,6 +51,12 @@ impl deadpool::managed::Manager for ConnectionManager {
     }
 
     async fn recycle(&self, conn: &mut Connection) -> deadpool::managed::RecycleResult<Error> {
+        // The pool then opens another one.
+        if !conn.is_in_step() {
+            return Err(deadpool::managed::RecycleError::StaticMessage(
+                "a query was dropped before its answer",
+            ));
+        }
         Ok(conn.reset().await?)
     }
 }
