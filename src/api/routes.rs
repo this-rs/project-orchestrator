@@ -1073,31 +1073,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Sync
         .route("/api/sync", post(handlers::sync_directory))
         .route("/api/progress", get(handlers::get_progress_batch))
-        // Commits
-        .route("/api/commits", post(handlers::create_commit))
-        .route(
-            "/api/tasks/{task_id}/commits",
-            get(handlers::get_task_commits).post(handlers::link_commit_to_task),
-        )
-        .route(
-            "/api/plans/{plan_id}/commits",
-            get(handlers::get_plan_commits).post(handlers::link_commit_to_plan),
-        )
-        // TOUCHES — Commit ↔ File queries
-        .route(
-            "/api/commits/{commit_sha}/files",
-            get(handlers::get_commit_files),
-        )
-        .route("/api/files/history", get(handlers::get_file_history))
-        // CO_CHANGED — File coupling queries
-        .route(
-            "/api/projects/{project_id}/co-changes",
-            get(handlers::get_co_change_graph),
-        )
-        .route(
-            "/api/files/co-changers",
-            get(handlers::get_file_co_changers),
-        )
         // Backfill TOUCHES from git history
         .route(
             "/api/projects/{project_slug}/backfill-touches",
@@ -1999,33 +1974,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // ================================================================
         // Workspaces
         // ================================================================
-        .route(
-            "/api/workspaces",
-            get(workspace_handlers::list_workspaces).post(workspace_handlers::create_workspace),
-        )
-        .route(
-            "/api/workspaces/{slug}",
-            get(workspace_handlers::get_workspace)
-                .patch(workspace_handlers::update_workspace)
-                .delete(workspace_handlers::delete_workspace),
-        )
-        .route(
-            "/api/workspaces/{slug}/overview",
-            get(workspace_handlers::get_workspace_overview),
-        )
-        .route(
-            "/api/workspaces/{slug}/projects",
-            get(workspace_handlers::list_workspace_projects)
-                .post(workspace_handlers::add_project_to_workspace),
-        )
-        .route(
-            "/api/workspaces/{slug}/projects/{project_id}",
-            axum::routing::delete(workspace_handlers::remove_project_from_workspace),
-        )
-        .route(
-            "/api/workspaces/{slug}/coupling-matrix",
-            get(workspace_handlers::get_coupling_matrix),
-        )
         // Workspace Intelligence (aggregated graph + summary)
         .route(
             "/api/workspaces/{slug}/graph",

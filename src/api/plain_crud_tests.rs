@@ -1,6 +1,6 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
-//! milestones, and the resources and components of a workspace: statuses, bodies, events. Each was written while
-//! `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
+//! milestones, the workspaces with their resources and their components, and the commits: statuses, bodies, events.
+//! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -17,9 +17,10 @@ use crate::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use crate::neo4j::mock::MockGraphStore;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
+use crate::notes::{EntityType, NoteType};
 use crate::test_helpers::{
-    router_with_auth_and_events, test_bearer_token, test_commit, test_plan, test_project,
-    test_step, test_task,
+    router_with_auth_and_events, test_bearer_token, test_commit, test_note, test_plan,
+    test_project, test_step, test_task,
 };
 
 struct Api {
@@ -741,4 +742,202 @@ async fn the_components_of_a_workspace() {
     let nowhere = "/api/workspaces/nowhere/components";
     let whim = json!({"name": "x", "component_type": "whim"});
     assert_eq!(api.ask("POST", nowhere, Some(whim)).await, none);
+}
+
+#[tokio::test]
+async fn the_workspaces() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let all = "/api/workspaces";
+    let page = |items: Value, total: u32, limit: u32, offset: u32, has_more: bool| {
+        let page = json!({"items": items, "total": total, "limit": limit, "offset": offset, "has_more": has_more});
+        (200, page)
+    };
+    assert_eq!(api.get(all).await, page(json!([]), 0, 50, 0, false));
+
+    let asked = json!({"name": "My Team", "description": "us", "metadata": {"a": 1}});
+    let (status, made) = api.ask("POST", all, Some(asked)).await;
+    let id = made["id"].clone();
+    let mut whole = json!({
+        "id": id, "name": "My Team", "slug": "my-team", "description": "us", "created_at": made["created_at"],
+        "updated_at": null, "metadata": {"a": 1},
+    });
+    assert_eq!((status, &made), (201, &whole));
+    let kind = "workspace";
+    let named = json!({"name": "My Team", "slug": "my-team"});
+    api.told(kind, "created", &id, named, None);
+    assert_eq!(api.get(all).await, page(json!([made]), 1, 50, 0, false));
+    let asked = json!({"name": "Other", "slug": "the-other"});
+    let (status, other) = api.ask("POST", all, Some(asked)).await;
+    let what = (status, &other["slug"], &other["metadata"]);
+    assert_eq!(what, (201, &json!("the-other"), &Value::Null));
+    for (offset, has_more) in [(0, true), (1, false)] {
+        let (_, said) = api.get(&format!("{all}?limit=1&offset={offset}")).await;
+        let one = said["items"].clone();
+        assert_eq!(one.as_array().unwrap().len(), 1);
+        assert_eq!((200, said), page(one, 2, 1, offset, has_more));
+    }
+
+    let one = "/api/workspaces/my-team";
+    assert_eq!(api.get(one).await, (200, whole.clone()));
+    let change = json!({"name": "Crew", "slug": "my-team", "metadata": {"b": 2}});
+    let (status, said) = api.ask("PATCH", one, Some(change)).await;
+    (whole["name"], whole["metadata"]) = (json!("Crew"), json!({"b": 2}));
+    whole["updated_at"] = said["updated_at"].clone();
+    assert_eq!((status, said), (200, whole.clone()));
+    api.told(kind, "updated", &id, Value::Null, None);
+    let moved = api.ask("PATCH", one, Some(json!({"slug": "crew"}))).await;
+    assert_eq!((moved.0, &moved.1["slug"]), (200, &json!("crew")));
+    whole = moved.1;
+    let none = |slug: &str| {
+        let why = format!("Workspace '{slug}' not found");
+        error(StatusCode::NOT_FOUND, &why)
+    };
+    assert_eq!(api.get(one).await, none("my-team"));
+
+    let one = "/api/workspaces/crew";
+    let projects = format!("{one}/projects");
+    assert_eq!(api.get(&projects).await, (200, json!([])));
+    let of_project = json!({"project_id": project.id});
+    let linked = api.ask("POST", &projects, Some(of_project.clone())).await;
+    assert_eq!(linked, (201, Value::Null));
+    api.told(kind, "linked", &id, of_project.clone(), None);
+    assert_eq!(api.get(&projects).await, (200, json!([project])));
+    let told = json!({
+        "id": project.id, "name": project.name, "slug": project.slug, "root_path": project.root_path,
+        "created_at": project.created_at.to_rfc3339(),
+    });
+    let overview = json!({
+        "workspace": whole, "projects": [told], "milestones": [], "resources": [], "components": [],
+    });
+    assert_eq!(api.get(&format!("{one}/overview")).await, (200, overview));
+    let (status, coupling) = api.get(&format!("{one}/coupling-matrix")).await;
+    let wanted = json!({
+        "workspace_id": id, "project_count": 1, "entries": [], "elapsed_ms": coupling["elapsed_ms"],
+    });
+    assert!(coupling["elapsed_ms"].is_u64());
+    assert_eq!((status, coupling), (200, wanted));
+    let out = format!("{projects}/{}", project.id);
+    let done = (204, Value::Null);
+    assert_eq!(api.ask("DELETE", &out, None).await, done);
+    api.told(kind, "unlinked", &id, of_project, None);
+    assert_eq!(api.get(&projects).await, (200, json!([])));
+
+    let of_x = json!({"project_id": "x"});
+    let unread = error(StatusCode::BAD_REQUEST, "Invalid project ID");
+    let said = api.ask("POST", &projects, Some(of_x.clone())).await;
+    assert_eq!(said, unread);
+    let said = api.ask("DELETE", &format!("{projects}/x"), None).await;
+    assert_eq!(said, unread);
+    let taken = json!({"name": "x", "slug": "the-other"});
+    let why = "Slug 'the-other' is already taken by another workspace";
+    for (method, uri) in [("POST", all), ("PATCH", one)] {
+        let said = api.ask(method, uri, Some(taken.clone())).await;
+        assert_eq!(said, error(StatusCode::CONFLICT, why), "{method}");
+    }
+    for (method, uri, body) in [
+        ("POST", all, json!({"name": "-"})),
+        ("PATCH", one, json!({"slug": "-x"})),
+    ] {
+        assert_eq!(api.ask(method, uri, Some(body)).await.0, 400, "{method}");
+    }
+
+    assert_eq!(api.ask("DELETE", one, None).await, done);
+    api.told(kind, "deleted", &id, Value::Null, None);
+    for (method, path, body) in [
+        ("GET", "", None),
+        ("PATCH", "", Some(json!({"slug": "-x"}))),
+        ("DELETE", "", None),
+        ("GET", "/overview", None),
+        ("GET", "/projects", None),
+        ("POST", "/projects", Some(of_x)),
+        ("DELETE", "/projects/x", None),
+        ("GET", "/coupling-matrix", None),
+    ] {
+        let said = api.ask(method, &format!("{one}{path}"), body).await;
+        assert_eq!(said, none("crew"), "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn the_commits() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, plan, task) = (test_project(), test_plan(), test_task());
+    graph.create_project(&project).await.unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    // A note on a file of the project, by its absolute path.
+    let file = format!("{}/src/a.rs", project.root_path);
+    let note = test_note(project.id, NoteType::Tip, "on a file");
+    graph.create_note(&note).await.unwrap();
+    graph
+        .link_note_to_entity(note.id, &EntityType::File, &file, None, None)
+        .await
+        .unwrap();
+    let mut api = Api::new(graph.clone()).await;
+
+    let at = "2026-01-02T03:04:05Z";
+    let commit = json!({"hash": "cafe01", "message": "feat: one", "author": "me", "timestamp": at});
+    let (status, mut made) = api.ask("POST", "/api/commits", Some(commit.clone())).await;
+    assert_eq!((status, &made["sync_triggered"]), (200, &json!(false)));
+    made.as_object_mut().unwrap().remove("sync_triggered");
+    assert_eq!(made, commit);
+    let (kind, hash) = ("commit", json!("cafe01"));
+    let says = json!({"message": "feat: one", "author": "me"});
+    api.told(kind, "created", &hash, says, None);
+
+    // With its files and its project: what is known of these files is refreshed behind.
+    let of_files = json!({
+        "hash": "cafe02", "message": "fix: two", "author": "me", "project_id": project.id,
+        "files_changed": ["src/a.rs", {"path": "/elsewhere/b.rs", "additions": 3}],
+    });
+    let (status, made) = api.ask("POST", "/api/commits", Some(of_files)).await;
+    assert_eq!((status, &made["sync_triggered"]), (200, &json!(true)));
+    let says = json!({"message": "fix: two", "author": "me"});
+    api.told(kind, "created", &json!("cafe02"), says, Some(project.id));
+    let fresh = async {
+        while graph
+            .get_note(note.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .freshness_pinged_at
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), fresh).await;
+    waited.expect("the relative path is that of the project");
+
+    for (of, kind_of, id) in [("tasks", "task", task.id), ("plans", "plan", plan.id)] {
+        let commits = format!("/api/{of}/{id}/commits");
+        assert_eq!(api.get(&commits).await, (200, json!([])));
+        let named = json!({"commit_hash": "cafe01"});
+        let linked = api.ask("POST", &commits, Some(named)).await;
+        assert_eq!(linked, (204, Value::Null));
+        let to = json!({"entity_type": kind_of, "entity_id": id});
+        api.said(kind, "linked", &hash, |event| event["related"] == to);
+        assert_eq!(api.get(&commits).await, (200, json!([commit])));
+        let unread = api.get(&format!("/api/{of}/x/commits")).await;
+        assert_eq!(unread.0, 400);
+    }
+
+    let nothing = (200, json!([]));
+    let of_project = format!("/api/projects/{}/co-changes?min_count=1", project.id);
+    for uri in [
+        "/api/commits/cafe01/files",
+        "/api/files/history?path=src/a.rs&limit=5",
+        "/api/files/co-changers?path=src/a.rs",
+        &of_project,
+    ] {
+        assert_eq!(api.get(uri).await, nothing, "{uri}");
+    }
+    let why = "Failed to deserialize query string: missing field `path`";
+    for of in ["history", "co-changers"] {
+        let said = api.get(&format!("/api/files/{of}")).await;
+        assert_eq!(said, (400, json!(why)), "{of}");
+    }
 }
