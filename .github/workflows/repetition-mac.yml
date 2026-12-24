@@ -27,7 +27,7 @@ jobs:
   mac:
     name: Répéter la bascule sur un Mac
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'mac'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 240
     steps:
       # L'historique : PO relève les commits du dépôt qu'il synchronise.
