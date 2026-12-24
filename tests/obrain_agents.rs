@@ -1238,15 +1238,6 @@ async fn the_decision_of_an_unreadable_task_refuses_only_the_project_that_misses
     }
 }
 
-fn a_constraint(text: &str) -> ConstraintNode {
-    ConstraintNode {
-        id: Uuid::new_v4(),
-        constraint_type: ConstraintType::Performance,
-        description: text.to_string(),
-        enforced_by: None,
-    }
-}
-
 fn a_plan(project: Option<Uuid>, priority: i32, title: &str) -> PlanNode {
     PlanNode {
         id: Uuid::new_v4(),
@@ -1260,56 +1251,6 @@ fn a_plan(project: Option<Uuid>, priority: i32, title: &str) -> PlanNode {
         execution_context: None,
         persona: None,
     }
-}
-
-/// `get_project_constraints` reproduces the reference, which matches
-/// `(:Plan)-[:BELONGS_TO_PROJECT]->(:Project)`: an edge no writer of this repository draws.
-/// A plan reaching its project by `HAS_PLAN` (the normal state) gives an empty answer, as on
-/// Neo4j today; a plan carrying the edge gives its constraints with its id.
-#[tokio::test]
-async fn project_constraints_follow_the_reference_edge_not_has_plan() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base");
-    let store = open(&base).await;
-    let p = a_project();
-    store.create_project(&p).await.unwrap();
-    let plan = a_plan(Some(p.id), 1, "plan");
-    store.create_plan(&plan).await.unwrap();
-    let (c1, c2) = (a_constraint("c1"), a_constraint("c2"));
-    store.create_constraint(plan.id, &c1).await.unwrap();
-    store.create_constraint(plan.id, &c2).await.unwrap();
-    assert!(
-        store
-            .get_project_constraints(p.id)
-            .await
-            .unwrap()
-            .is_empty(),
-        "HAS_PLAN is not BELONGS_TO_PROJECT: the reference's answer is empty"
-    );
-    store.close().await.unwrap();
-    drop(store);
-    let (pid, plid) = (p.id, plan.id);
-    with_engine(&base, move |db| {
-        let (a, b) = (node_of(db, "Plan", plid), node_of(db, "Project", pid));
-        db.create_edge(a, b, "BELONGS_TO_PROJECT");
-    })
-    .await;
-    let store = open(&base).await;
-    let got = store.get_project_constraints(p.id).await.unwrap();
-    let mut want = vec![(c1.id, plan.id), (c2.id, plan.id)];
-    want.sort();
-    assert_eq!(
-        got.iter().map(|(c, pl)| (c.id, *pl)).collect::<Vec<_>>(),
-        want
-    );
-    assert!(got
-        .iter()
-        .all(|(c, _)| c.constraint_type == ConstraintType::Performance));
-    assert!(store
-        .get_project_constraints(Uuid::new_v4())
-        .await
-        .unwrap()
-        .is_empty());
 }
 
 /// `get_chat_graph_data` shows the sessions of the project that discussed something; the edges of a base
@@ -1670,8 +1611,8 @@ async fn a_quarantined_release_of_the_project_refuses_the_pm_graph() {
     );
 }
 
-/// A constraint quarantined at open but still hung from a plan that reaches the project by
-/// `BELONGS_TO_PROJECT` refuses the constraints view by name (Neo4j serves it).
+/// A constraint quarantined at open but still hung from a plan of the project refuses the constraints
+/// view by name (Neo4j serves it).
 #[tokio::test]
 async fn a_quarantined_constraint_of_the_plan_refuses_the_constraints_view() {
     let dir = tempfile::tempdir().unwrap();
@@ -1685,8 +1626,7 @@ async fn a_quarantined_constraint_of_the_plan_refuses_the_constraints_view() {
     drop(store);
     let (pid, plid, cid) = (p.id, plan.id, Uuid::new_v4());
     with_engine(&base, move |db| {
-        let (a, b) = (node_of(db, "Plan", plid), node_of(db, "Project", pid));
-        db.create_edge(a, b, "BELONGS_TO_PROJECT");
+        let a = node_of(db, "Plan", plid);
         let c = db.create_node(&["Constraint"]);
         db.set_node_property(c, "id", Value::from(cid.to_string()));
         db.create_edge(a, c, "CONSTRAINED_BY");

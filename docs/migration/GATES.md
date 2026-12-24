@@ -141,6 +141,12 @@ divergence listée est corrigée (« now conforms »), ce qui force à retirer l
   dont `obrain_transverse`, et aucun test `mock_` ni `neo4j_`.
 - En local sans Neo4j, la jambe Neo4j passe sans s'exécuter : seule la CI fait foi.
 
+Un contrôle prépare ses données par les méthodes du trait, jamais en posant une propriété. Le 24/12, une suite d'Obrain
+posait le vecteur d'une décision sous la forme de Neo4j : elle passait, alors qu'aucune décision écrite par Obrain
+n'était trouvée. Des quelque 580 méthodes que PO appelle, une vingtaine n'ont pas de contrôle commun. Ce sont des
+passages sur toute la base (oubli, entretien, migrations), qui toucheraient les autres tests d'un Neo4j partagé ;
+chaque stockage a les siens.
+
 ### G5 — refus nommés : les tests unitaires de `src/obrain/`
 Le job Obrain backend exécute les tests de bibliothèque dont le nom contient `obrain`, et
 échoue si aucun test n'a tourné. Un test de route ou d'orchestrateur réservé à Obrain porte
@@ -189,6 +195,11 @@ Le tableau est dans le résumé de l'exécution, avec la durée médiane de chaq
 
 Les index de vecteurs de ce Neo4j sont exacts (`index.cypher`). Ceux que PO crée arrondissent les nombres et ne
 comparent pas tout : une recherche par le sens n'y donne pas toujours ses plus proches réponses. Obrain compare tout.
+
+**Un champ vide des deux côtés ne prouve rien.** Le 24/12, le skill du banc n'avait aucune note attachée à un fichier :
+les deux serveurs ne donnaient aucune ancre, et personne n'a vu qu'Obrain n'en donnait jamais. Le rapport énumère donc,
+route par route, les champs que ce monde laisse vides. `monde.py` en remplit le plus possible ; il reste ceux qui
+demandent un agent au travail, un vrai modèle ou un serveur branché.
 
 Ce que la porte ne dit pas : le monde est petit (une base de production compte 4 millions de nœuds : G8). Les
 vecteurs et le modèle de langage sont factices (`vecteurs_d_essai.py`, `modele_d_essai.py`), déterministes pour que

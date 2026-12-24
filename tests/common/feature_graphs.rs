@@ -7,6 +7,7 @@ use project_orchestrator::neo4j::GraphStore;
 use uuid::Uuid;
 
 use super::code_graph::{a_call, a_function, CodeBase, Parsed};
+use super::knowledge::a_full_note;
 
 /// A graph that someone composes: nothing says what function it comes from.
 pub fn a_feature_graph(project: Uuid, name: &str) -> FeatureGraphNode {
@@ -136,6 +137,20 @@ pub async fn check_a_feature_graph_includes_the_code(store: &dyn GraphStore) {
     let counts: Vec<_> = listed.iter().map(|g| (g.id, g.entity_count)).collect();
     let last_changed_first = [(graph.id, Some(4)), (later.id, Some(0))];
     assert_eq!(counts, last_changed_first);
+
+    // A note goes to its files, once.
+    let note = a_full_note(c.project.id, "of the feature");
+    store.create_note(&note).await.unwrap();
+    for (of, linked) in [(graph.id, 2), (graph.id, 0), (later.id, 0)] {
+        let of = of.to_string();
+        let reached = store.propagate_note_via_feature_graph(note.id, &of);
+        assert_eq!(reached.await.unwrap(), linked);
+    }
+    let anchors = store.get_note_anchors(note.id).await.unwrap();
+    let mut files: Vec<_> = anchors.into_iter().map(|a| a.entity_id).collect();
+    files.sort();
+    assert_eq!(files, [&*c.engine, &*c.usage]);
+    store.delete_note(note.id).await.unwrap();
 
     // Nobody built it from a function: there is nothing to walk again, and nothing changes.
     let walked = store.refresh_feature_graph(graph.id).await.unwrap();

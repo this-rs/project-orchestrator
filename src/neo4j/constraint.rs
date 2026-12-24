@@ -93,11 +93,12 @@ impl Neo4jClient {
     ) -> Result<Vec<(ConstraintNode, Uuid)>> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $project_id})<-[:BELONGS_TO_PROJECT]-(plan:Plan)
+            MATCH (p:Project {id: $project_id})-[:HAS_PLAN]->(plan:Plan)
                   -[:CONSTRAINED_BY]->(c:Constraint)
             RETURN c.id AS id, c.constraint_type AS constraint_type,
                    c.description AS description, c.enforced_by AS enforced_by,
                    plan.id AS plan_id
+            ORDER BY c.id, plan.id
             "#,
         )
         .param("project_id", project_id.to_string());

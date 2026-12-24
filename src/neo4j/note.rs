@@ -211,7 +211,8 @@ pub(crate) fn note_update_set_clauses(
         set_clauses.push("n.tags = $tags".to_string());
     }
     if let Some(s) = staleness_score.filter(|v| v.is_finite()) {
-        set_clauses.push(format!("n.staleness_score = {}", s));
+        // `{:?}` keeps the point of a whole number: without it Neo4j stores an integer, read as 0.
+        set_clauses.push(format!("n.staleness_score = {s:?}"));
     }
     set_clauses
 }
@@ -4828,6 +4829,8 @@ mod injection_tests {
         assert!(clauses.contains("n.status = $status"));
         assert!(clauses.contains("n.importance = $importance"));
         assert!(!clauses.contains('\''));
+        let whole = note_update_set_clauses(false, false, false, false, Some(1.0));
+        assert_eq!(whole[1], "n.staleness_score = 1.0");
         // non-finite staleness must not render invalid Cypher
         let nan = note_update_set_clauses(false, false, false, false, Some(f64::NAN)).join(", ");
         assert!(!nan.contains("NaN"));

@@ -16,7 +16,7 @@ from unittest import mock
 import exceptions as admis
 from formes import formes, schema
 from lectures import avec_ses_notes, lisible, trie
-from oracle import ecarts, juger, rapprocher
+from oracle import ecarts, juger, rapprocher, vides
 from rejouer import adresses, relever_deux_fois, routeur, verdict
 
 ROUTE = "/api/tasks"
@@ -224,6 +224,11 @@ class Oracle(unittest.TestCase):
         raisons += [raison for table in tables for champs in table.values() for raison in champs.values()]
         self.assertTrue(all(raisons))
         self.assertFalse(admis.MUETTES.keys() & admis.NEGATIFS.keys() | admis.HORS_DONNEES.keys() & admis.MUETTES.keys())
+
+    def test_un_champ_vide_partout_est_nomme(self):
+        notes = [{"ancres": [], "titre": "a"}, {"ancres": [{"id": "x"}], "titre": ""}, {"tags": []}]
+        self.assertEqual(vides({"total": 0, "clos": False, "notes": notes}), [".notes[].tags"])
+        self.assertEqual(vides([{"tags": None}, {"tags": ""}]), ["[].tags"])
 
 
 class Formes(unittest.TestCase):
