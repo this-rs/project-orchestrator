@@ -1,6 +1,6 @@
 %% name: po-modules
 %% covers: backend:src/modules/**
-%% verified: 1242692
+%% verified: d09ea9e
 %% ---
 %% PROUVE : comment un domaine de PO est servi par this-rs sans que l'API de PO change (O-THISRS-2).
 %%   Un domaine est un module this-rs : il déclare ses entités et les routes de chacune ; le registre du
@@ -9,7 +9,8 @@
 %% ---
 %% SOURCES LUES :
 %%   src/modules/mod.rs (routes, build, Domain, Entity, Resource, List/Read/Create/Add/Update/Change/Delete,
-%%   Written, Served), src/modules/{environments,constraints,lifecycle_hooks,analysis_profiles,releases,milestones}.rs,
+%%   Written, Served), src/modules/{environments,constraints,lifecycle_hooks,analysis_profiles,releases,milestones,
+%%   workspace_milestones}.rs,
 %%   src/api/routes.rs (create_router_with_gate_configured), xtask/src/parity.rs (MODULES_SOURCE) ;
 %%   this-rs au pin : src/server/entity_registry.rs (EntityRegistry::build_routes_with),
 %%   src/server/builder.rs (register_module, build_host).
@@ -36,7 +37,7 @@ flowchart TD
 
     subgraph MOD["src/modules/"]
         HTTP["sept handlers communs : list, read, create, add, update, change, delete<br/>mêmes statuts, mêmes corps que l'API d'avant"]
-        DOM["un domaine : ce qu'il sait faire (List, Read, Create, Add, Update, Change, Delete), et ses règles<br/>environnements, contraintes, crochets, profils d'analyse, versions, jalons"]
+        DOM["un domaine : ce qu'il sait faire (List, Read, Create, Add, Update, Change, Delete), et ses règles<br/>environnements, contraintes, crochets, profils d'analyse, versions, jalons (projets et espaces de travail)"]
         HTTP --> DOM
         DOM -- "Written : la réponse ET l'événement<br/>une écriture ne peut pas oublier le sien" --> HTTP
     end
