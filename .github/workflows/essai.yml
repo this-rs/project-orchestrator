@@ -1,0 +1,38 @@
+name: Essai du script de répétition
+on:
+  push:
+    branches: ["essai/**"]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  essai:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'macOS'
+        uses: docker/setup-docker-action@v4
+        env:
+          LIMA_START_ARGS: --cpus 3 --memory 10
+      - name: Un Neo4j et un Meilisearch, comme ceux de docker-compose.yml
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker run -d --name orchestrator-neo4j -v neo4j_data:/data -v neo4j_logs:/logs -p 7687:7687 \
+            -e NEO4J_AUTH=neo4j/orchestrator123 -e 'NEO4J_PLUGINS=["apoc"]' \
+            -e 'NEO4J_dbms_security_procedures_unrestricted=apoc.*' \
+            -e NEO4J_dbms_memory_heap_initial__size=512m -e NEO4J_dbms_memory_heap_max__size=1G \
+            ghcr.io/this-rs/ci-mirror/neo4j:5.26.31
+          docker run -d --name orchestrator-meilisearch -v meilisearch_data:/meili_data -p 7700:7700 \
+            -e MEILI_MASTER_KEY=orchestrator-meili-key-change-me -e MEILI_ENV=development -e MEILI_MAX_INDEXING_MEMORY=512MiB \
+            ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3
+          python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" -q install neo4j
+          echo "V=$RUNNER_TEMP/v/bin/python" >> "$GITHUB_ENV"
+      - run: essai/essai.sh
+        shell: bash

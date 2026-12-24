@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Un faux PO : dit ce que `repetition.py` attend, et ce que contient le Neo4j qu'on lui donne."""
+import http.server, os, pathlib, sys, urllib.request
+import neo4j
+port, e = int(sys.argv[sys.argv.index("--port") + 1]), os.environ
+if e["STORAGE_BACKEND"] == "default" or e.get("STORAGE_MIGRATION_FROM"):
+    with neo4j.GraphDatabase.driver(e["NEO4J_URI"], auth=(e["NEO4J_USER"], e["NEO4J_PASSWORD"])) as d:
+        n = d.execute_query("MATCH (n:Essai) RETURN count(n) AS n").records[0]["n"]
+        index = [r["name"] for r in d.execute_query("SHOW VECTOR INDEXES").records]
+        apoc = d.execute_query("RETURN apoc.version() AS v").records[0]["v"]
+    q = urllib.request.Request(e["MEILISEARCH_URL"] + "/indexes", headers={"authorization": "Bearer " + e["MEILISEARCH_KEY"]})
+    print("essai", n, "nœuds", index, "apoc", apoc, "meili", urllib.request.urlopen(q).status, flush=True)
+if e.get("ECHOUE") and e["ECHOUE"] == e.get("STORAGE_MIGRATION_FROM"): print("la copie a échoué", flush=True); sys.exit(1)
+if e["STORAGE_BACKEND"] == "obrain":
+    b = pathlib.Path(e["STORAGE_OBRAIN_PATH"]); b.mkdir(exist_ok=True); (b / "page").write_bytes(b"x" * 1000000)
+    print("storage backend: obrain", flush=True)
+elif e.get("STORAGE_MIGRATION_FROM") == "obrain": print("storage way back: Neo4j holds all", flush=True)
+class S(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers(); self.wfile.write(b'{"items":[{"id":"a","name":"b"}],"total":1}')
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", port), S).serve_forever()

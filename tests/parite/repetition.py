@@ -5,6 +5,8 @@ vides. Les PO démarrés ici ne font que lire (`serve --read-only`) : ni plan, n
 deuxième fois. Le dossier garde leurs journaux, la base Obrain, et ce que chaque étape a mesuré (`repetition.md`)."""
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -41,6 +43,11 @@ def refuser_ce_qui_sert(reglages):
             sys.exit(f"refusé : {nom} doit désigner une copie, sur un autre port que {' ou '.join(CE_QUI_SERT)} ({ou or 'rien'})")
 
 
+def pris(port):
+    with socket.socket() as prise:
+        return prise.connect_ex(("127.0.0.1", port)) == 0
+
+
 def repond(port):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as reponse:
@@ -49,10 +56,16 @@ def repond(port):
         return False
 
 
+def fin_du(journal):
+    return "son journal, qui finit par\n" + "\n".join(journal.read_text(errors="replace").splitlines()[-30:])
+
+
 @contextmanager
 def serveur(programme, dossier, nom, port, attendu, **reglages):
     """Un PO qui ne fait que lire, dès qu'il répond. Ce que son démarrage a pris, puis sa mémoire quand il s'arrête."""
     journal, mesures = dossier / f"{nom}.log", {"url": f"http://127.0.0.1:{port}"}
+    if pris(port):
+        sys.exit(f"{nom} : un autre serveur a déjà le port {port}, et répondrait à sa place")
     reglages = os.environ | {"HOME": str(dossier / "maison"), "RUST_LOG": "info"} | reglages
     debut = time.monotonic()
     with open(journal, "wb") as sortie:
@@ -64,13 +77,15 @@ def serveur(programme, dossier, nom, port, attendu, **reglages):
                 break
             time.sleep(0.2)
         mesures["secondes"] = time.monotonic() - debut
-        dit = journal.read_text(errors="replace")
-        if po.returncode is not None or attendu not in dit:
-            sys.exit(f"{nom} : « {attendu} » n'est pas dans son journal, qui finit par\n" + "\n".join(dit.splitlines()[-30:]))
+        if po.returncode is not None or attendu not in journal.read_text(errors="replace"):
+            sys.exit(f"{nom} : « {attendu} » n'est pas dans {fin_du(journal)}")
         yield mesures
+        if po.poll() is not None:
+            sys.exit(f"{nom} : PO s'est arrêté de lui-même. Voir {fin_du(journal)}")
     finally:
-        if po.returncode is None:
-            po.terminate()
+        if po.poll() is None:
+            # `terminate` le relèverait s'il venait de finir, et sa mémoire ne se saurait plus.
+            os.kill(po.pid, signal.SIGTERM)
             _, etat, usage = os.wait4(po.pid, 0)
             po.returncode = os.waitstatus_to_exitcode(etat)
             # En kilo-octets, sauf sur un Mac.
@@ -127,18 +142,20 @@ def comparer(programme, dossier, journal):
 
 
 def revenir(programme, dossier, journal):
-    base, temoin = dossier / "base", dossier / "temoin"
-    # Une base rendue n'est plus servie : une autre tient sa place pour la comparaison.
-    shutil.copytree(base, temoin)
+    base, temoin, etat = dossier / "base", dossier / "temoin", 0
+    if journal:
+        # Une base rendue n'est plus servie : une autre tient sa place pour la comparaison.
+        shutil.copytree(base, temoin)
     rendre = {"STORAGE_BACKEND": "default", "STORAGE_OBRAIN_PATH": str(base), "STORAGE_MIGRATION_FROM": "obrain"}
     with serveur(programme, dossier, "rendue", SOURCE, "storage way back: Neo4j holds all", **rendre) as rendue:
-        with serveur(programme, dossier, "temoin", COPIE, "storage backend: obrain", **obrain(temoin)) as copie:
-            etat = rejouer(rendue["url"], copie["url"], journal, dossier / "rejeu-retour.md")
-    shutil.rmtree(temoin)
-    dire(dossier, "Le retour à Neo4j (G10)", [
-        f"tout rendre, relire et comparer : {rendue['secondes']:.0f} s, {go(rendue['octets'])} de mémoire au plus",
-        "le Neo4j rendu dit la même chose qu'Obrain" if etat == 0 else "des divergences, dans `rejeu-retour.md`",
-    ])
+        if journal:
+            with serveur(programme, dossier, "temoin", COPIE, "storage backend: obrain", **obrain(temoin)) as copie:
+                etat = rejouer(rendue["url"], copie["url"], journal, dossier / "rejeu-retour.md")
+            shutil.rmtree(temoin)
+    lignes = [f"tout rendre, relire et comparer : {rendue['secondes']:.0f} s, {go(rendue['octets'])} de mémoire au plus"]
+    if journal:
+        lignes += ["le Neo4j rendu dit la même chose qu'Obrain" if etat == 0 else "des divergences, dans `rejeu-retour.md`"]
+    dire(dossier, "Le retour à Neo4j (G10)", lignes)
     return etat
 
 
@@ -146,8 +163,8 @@ ETAPES = {"copie": copier, "lectures": comparer, "retour": revenir}
 
 
 def repeter(etape, programme, dossier, journal=None):
-    if etape not in ETAPES or (journal is None) != (etape == "copie"):
-        sys.exit(f"une étape parmi {', '.join(ETAPES)} ; les deux dernières demandent le journal d'un jour")
+    if etape not in ETAPES or etape == "copie" and journal or etape == "lectures" and not journal:
+        sys.exit(f"une étape parmi {', '.join(ETAPES)} ; `lectures` demande le journal d'un jour, `retour` le relit s'il l'a")
     refuser_ce_qui_sert(os.environ)
     dossier = Path(dossier).resolve()
     (dossier / "maison").mkdir(parents=True, exist_ok=True)
