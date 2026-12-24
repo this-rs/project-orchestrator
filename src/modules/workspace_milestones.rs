@@ -23,14 +23,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::milestones::{by_plan, MilestonePlan, MilestoneProgress};
-use super::{add, create, delete, list, read, serve, update};
+use super::{add, create, delete, list, read, read_id, serve, update, workspace};
 use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::neo4j::models::{MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode, WorkspaceNode};
+use crate::neo4j::models::{MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
@@ -96,12 +96,6 @@ fn event(milestone: Uuid, action: CrudAction) -> CrudEvent {
     )
 }
 
-/// An identifier of a request; `of` names what it is of.
-fn read_id(text: &str, of: &str) -> Result<Uuid> {
-    let unread = |_| AppError::BadRequest(format!("Invalid {of} ID"));
-    text.parse().map_err(unread)
-}
-
 /// The date of a request: one that cannot be read is no date.
 fn read_date(text: Option<String>) -> Option<DateTime<Utc>> {
     let date = DateTime::parse_from_rfc3339(&text?).ok()?;
@@ -128,13 +122,6 @@ fn read_status(text: &str) -> Result<MilestoneStatus> {
 // ============================================================================
 
 struct Milestones(Arc<dyn GraphStore>);
-
-impl Milestones {
-    async fn workspace(&self, slug: &str) -> Result<WorkspaceNode> {
-        let found = self.0.get_workspace_by_slug(slug).await?;
-        found.ok_or_else(|| AppError::NotFound(format!("Workspace '{slug}' not found")))
-    }
-}
 
 impl Resource for Milestones {
     /// The slug of a workspace.
@@ -191,7 +178,7 @@ impl List for Milestones {
     ) -> Result<Self::Answer> {
         let page = query.pagination;
         page.validate().map_err(AppError::BadRequest)?;
-        let workspace = self.workspace(&slug).await?;
+        let workspace = workspace(&*self.0, &slug).await?;
         let limit = page.validated_limit();
         let status = query.status_filter.status.as_deref();
         let (found, total) = self
@@ -253,7 +240,7 @@ impl Create for Milestones {
     ) -> Result<Written<WorkspaceMilestoneResponse>> {
         let milestone = WorkspaceMilestoneNode {
             id: Uuid::new_v4(),
-            workspace_id: self.workspace(&slug).await?.id,
+            workspace_id: workspace(&*self.0, &slug).await?.id,
             title: req.title,
             description: req.description,
             status: MilestoneStatus::Open,

@@ -2,8 +2,8 @@
 //!
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
 //! of the framework puts them together ([`routes`]). It implements the operations that it has
-//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`]), and the handlers
-//! below, the same for every domain, turn them into the API of PO.
+//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`], [`Run`]), and the
+//! handlers below, the same for every domain, turn them into the API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -17,11 +17,13 @@
 use crate::neo4j::traits::*;
 
 mod analysis_profiles;
+pub mod components;
 mod constraints;
 mod environments;
 mod lifecycle_hooks;
 pub mod milestones;
 mod releases;
+pub mod resources;
 pub mod workspace_milestones;
 
 use std::future::Future;
@@ -39,6 +41,8 @@ use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudEvent, EventEmitter, HybridEmitter};
+use crate::neo4j::models::WorkspaceNode;
+use crate::neo4j::GraphStore;
 
 /// The routes of every domain, to be merged with those that PO still writes by hand, under its layers:
 /// authentication, deadline, read-only guard, trace.
@@ -57,6 +61,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         releases::domain(state),
         milestones::domain(state),
         workspace_milestones::domain(state),
+        resources::domain(state),
+        components::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -251,9 +257,28 @@ trait Delete: Resource {
     fn delete(&self, id: Self::Id) -> impl Future<Output = Result<CrudEvent>> + Send;
 }
 
+/// `POST` that asks for nothing more than what its path says: a computation, which answers what it did.
+trait Run: Resource {
+    type Answer: Serialize;
+
+    fn run(&self, on: Self::Parent) -> impl Future<Output = Result<Self::Answer>> + Send;
+}
+
 /// A read without a filter: what the query string holds is ignored.
 #[derive(Deserialize)]
 struct NoFilter {}
+
+/// An identifier that a domain takes as a text, to say itself what it cannot read; `of` names what it is of.
+fn read_id(text: &str, of: &str) -> Result<Uuid> {
+    let unread = |_| AppError::BadRequest(format!("Invalid {of} ID"));
+    text.parse().map_err(unread)
+}
+
+/// The workspace that a path names.
+async fn workspace(store: &dyn GraphStore, slug: &str) -> Result<WorkspaceNode> {
+    let found = store.get_workspace_by_slug(slug).await?;
+    found.ok_or_else(|| AppError::NotFound(format!("Workspace '{slug}' not found")))
+}
 
 /// What a write under a parent answers when the store refuses it: 404 when the parent is not there.
 fn under(kind: &'static str, id: Uuid) -> impl FnOnce(anyhow::Error) -> AppError {
@@ -353,6 +378,13 @@ async fn delete<R: Delete>(
 ) -> Result<StatusCode> {
     served.events.emit(served.resource.delete(id).await?);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run<R: Run>(
+    State(served): State<Served<R>>,
+    Path(on): Path<R::Parent>,
+) -> Result<Json<R::Answer>> {
+    Ok(Json(served.resource.run(on).await?))
 }
 
 #[cfg(test)]

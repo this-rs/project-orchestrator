@@ -3848,6 +3848,13 @@ mod tests {
             "external".parse::<ComponentType>().unwrap(),
             ComponentType::External
         );
+        for library in ["library", "framework"] {
+            assert_eq!(
+                library.parse::<ComponentType>().unwrap(),
+                ComponentType::Library
+            );
+        }
+        assert_eq!("cli".parse::<ComponentType>().unwrap(), ComponentType::Cli);
         assert_eq!(
             "other".parse::<ComponentType>().unwrap(),
             ComponentType::Other
