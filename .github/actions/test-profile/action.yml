@@ -13,8 +13,10 @@ runs:
   using: composite
   steps:
     # rustc holds 14 GB at its peak on the library with its tests and `obrain-backend` (measured on
-    # 24/12/2026, one crate at a time), and a hosted runner has 16 in all. One went away that day, in
-    # the middle of that build: « The runner has received a shutdown signal ».
+    # 24/12/2026, one crate at a time, no debug info), and a hosted runner has 16 in all, 2 of them in
+    # use. Two went away that day in the middle of that build: « The runner has received a shutdown
+    # signal ». More swap alone is no answer: the same build, 8 minutes elsewhere, was not over after
+    # 40. Hence `swappiness`: the kernel drops its file cache before it swaps rustc out.
     - name: Room for rustc on a hosted runner
       if: runner.environment == 'github-hosted'
       shell: bash
@@ -23,7 +25,8 @@ runs:
         SWAP=$(df --output=avail,target / /mnt | sort -n | awk 'END {print $2}')/rustc.swap
         sudo fallocate -l 8G "$SWAP" && sudo chmod 600 "$SWAP" && sudo mkswap "$SWAP" && sudo swapon "$SWAP" \
           || echo "::warning::no more room for rustc on this runner"
-        free -m
+        sudo sysctl vm.swappiness=1
+        swapon --show; free -m
     - name: Optimise dependencies, keep line tables only, no incremental state
       shell: bash
       run: |
@@ -37,6 +40,13 @@ runs:
           cat >> "$CFG" <<'TOML'
         [profile.dev.package."*"]
         opt-level = 2
+        TOML
+        fi
+        # No debug info for the crate that takes most of it: a panic says its file and its line without.
+        if ! grep -qF '[profile.dev.package.project-orchestrator]' "$CFG"; then
+          cat >> "$CFG" <<'TOML'
+        [profile.dev.package.project-orchestrator]
+        debug = 0
         TOML
         fi
         {

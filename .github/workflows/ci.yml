@@ -888,7 +888,8 @@ jobs:
     name: Obrain backend
     runs-on: ubuntu-latest
     # A cold build compiles both the integration binaries and the library test harness.
-    timeout-minutes: 60
+    # 45 minutes most often: two builds of the whole library with its tests are most of it.
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: read
