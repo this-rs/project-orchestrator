@@ -19,7 +19,7 @@ runs:
     # same build, 8 minutes elsewhere, was not over after 40, waiting for the disk. Hence zswap: what
     # rustc no longer touches is compressed in memory, and the disk only takes what is left.
     - name: Room for rustc on a hosted runner
-      if: runner.environment == 'github-hosted'
+      if: runner.environment == 'github-hosted' && runner.os == 'Linux'
       shell: bash
       run: |
         # On the roomier of its two disks.

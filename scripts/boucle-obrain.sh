@@ -4,7 +4,8 @@
 #   scripts/boucle-obrain.sh <passages> [<dossier des journaux>]
 #
 # Le dossier garde le journal des passages qui ont échoué. Le script dit quels tests ont échoué, et combien de fois ;
-# il finit en échec s'il y en a un, ou si un passage n'a rien exécuté.
+# il finit en échec s'il y en a un, ou si un passage n'a rien exécuté. Avec SANS_BIBLIOTHEQUE=1, sans les tests de la
+# bibliothèque : les compiler prend 14 Go.
 set -uo pipefail
 
 passages="${1:?combien de passages}"
@@ -35,7 +36,7 @@ for ((passage = 1; passage <= passages; passage++)); do
   echo "passage $passage sur $passages"
   jouer "$journaux/$passage-suites.log" "${suites[@]}"
   jouer "$journaux/$passage-conformite.log" --test store_conformance obrain_
-  jouer "$journaux/$passage-bibliotheque.log" --lib -- obrain storage::
+  [ -n "${SANS_BIBLIOTHEQUE:-}" ] || jouer "$journaux/$passage-bibliotheque.log" --lib -- obrain storage::
   echo "  $((SECONDS - debut)) s"
 done
 
