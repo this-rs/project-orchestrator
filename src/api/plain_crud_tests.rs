@@ -1,5 +1,6 @@
-//! What the API answers for the constraints of a plan, the lifecycle hooks and the analysis profiles: statuses,
-//! bodies, events. Written while `handlers.rs` served them, to hold unchanged once this-rs does (`src/modules/`).
+//! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles and the releases:
+//! statuses, bodies, events. Each was written while `handlers.rs` served it, to hold unchanged once this-rs does
+//! (`src/modules/`).
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -16,7 +17,9 @@ use crate::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use crate::neo4j::mock::MockGraphStore;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
-use crate::test_helpers::{router_with_auth_and_events, test_bearer_token, test_plan};
+use crate::test_helpers::{
+    router_with_auth_and_events, test_bearer_token, test_commit, test_plan, test_project, test_task,
+};
 
 struct Api {
     app: Router,
@@ -64,20 +67,20 @@ impl Api {
         payload: Value,
         project: Option<Uuid>,
     ) {
+        self.said(kind, action, id, |event| {
+            let of_project = event.get("project_id").and_then(Value::as_str);
+            event["payload"] == payload && of_project == project.map(|p| p.to_string()).as_deref()
+        });
+    }
+
+    fn said(&mut self, kind: &str, action: &str, id: &Value, this: impl Fn(&Value) -> bool) {
         let events = std::iter::from_fn(|| self.events.try_recv().ok());
         let events: Vec<Value> = events.map(|e| serde_json::to_value(e).unwrap()).collect();
-        let is = |event: &&Value| {
-            event["entity_type"] == kind
-                && event["action"] == action
-                && event["entity_id"] == *id
-                && event["payload"] == payload
-                && event.get("project_id").and_then(Value::as_str)
-                    == project.map(|p| p.to_string()).as_deref()
+        let of_it = |event: &&Value| {
+            event["entity_type"] == kind && event["action"] == action && event["entity_id"] == *id
         };
-        assert!(
-            events.iter().any(|e| is(&e)),
-            "{kind} {action}: {events:#?}"
-        );
+        let found = events.iter().filter(of_it).any(this);
+        assert!(found, "{kind} {action}: {events:#?}");
     }
 }
 
@@ -261,4 +264,78 @@ async fn the_analysis_profiles() {
     let refused = api.ask("DELETE", &format!("{profiles}/native"), None).await;
     let native = "Cannot delete built-in profile 'native'";
     assert_eq!(refused, error(StatusCode::BAD_REQUEST, native));
+}
+
+#[tokio::test]
+async fn the_releases_of_a_project() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, plan, task) = (test_project(), test_plan(), test_task());
+    let commit = test_commit("abc123", "feat: one");
+    graph.create_project(&project).await.unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    graph.create_commit(&commit).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let of_project = format!("/api/projects/{}/releases", project.id);
+    let page = |items: Vec<&Value>| {
+        let total = items.len();
+        json!({"items": items, "total": total, "limit": 50, "offset": 0, "has_more": false})
+    };
+    assert_eq!(api.get(&of_project).await, (200, page(vec![])));
+
+    let asked = json!({"version": "1.0.0", "title": "First"});
+    let (status, made) = api.ask("POST", &of_project, Some(asked)).await;
+    let id = made["id"].clone();
+    let whole = json!({
+        "id": id, "version": "1.0.0", "title": "First", "description": null, "status": "planned",
+        "target_date": null, "released_at": null, "created_at": made["created_at"], "project_id": project.id,
+    });
+    assert_eq!((status, &made), (200, &whole));
+    let payload = json!({"version": "1.0.0", "title": "First"});
+    api.told("release", "created", &id, payload, Some(project.id));
+    assert_eq!(api.get(&of_project).await, (200, page(vec![&made])));
+    let released = format!("{of_project}?status=released");
+    assert_eq!(api.get(&released).await, (200, page(vec![])));
+    let one = format!("/api/releases/{}", id.as_str().unwrap());
+    let alone = json!({"release": made, "tasks": [], "commits": []});
+    assert_eq!(api.get(&one).await, (200, alone));
+
+    let done = (204, Value::Null);
+    let title = json!({"title": "The first"});
+    assert_eq!(api.ask("PATCH", &one, Some(title)).await, done);
+    let payload = json!({"title": "The first", "description": null});
+    api.told("release", "updated", &id, payload, None);
+    let out = json!({"status": "released"});
+    assert_eq!(api.ask("PATCH", &one, Some(out)).await, done);
+    let payload = json!({"old_status": "planned", "new_status": "released"});
+    api.told("release", "status_changed", &id, payload, None);
+    assert_eq!(api.get(&released).await.1["total"], 1);
+
+    let holds = json!({ "task_id": task.id });
+    let tasks = format!("{one}/tasks");
+    assert_eq!(api.ask("POST", &tasks, Some(holds)).await, done);
+    let to = json!({"entity_type": "task", "entity_id": task.id});
+    api.said("release", "linked", &id, |event| event["related"] == to);
+    let holds = json!({"commit_hash": "abc123"});
+    let commits = format!("{one}/commits");
+    assert_eq!(api.ask("POST", &commits, Some(holds)).await, done);
+    let now = api.get(&one).await.1;
+    assert_eq!(now["release"]["title"], "The first");
+    assert_eq!(now["tasks"][0]["id"], json!(task.id));
+    assert_eq!(now["commits"][0]["hash"], "abc123");
+    let out = api.ask("DELETE", &format!("{commits}/abc123"), None).await;
+    assert_eq!(out, done);
+    assert_eq!(api.get(&one).await.1["commits"], json!([]));
+
+    assert_eq!(api.ask("DELETE", &one, None).await, done);
+    api.told("release", "deleted", &id, Value::Null, None);
+    let none = error(StatusCode::NOT_FOUND, "Release not found");
+    assert_eq!(api.get(&one).await, none);
+    let nobody = Uuid::new_v4();
+    let of_nobody = format!("/api/projects/{nobody}/releases");
+    let refused = api
+        .ask("POST", &of_nobody, Some(json!({"version": "1"})))
+        .await;
+    let none = format!("Project {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &none));
 }
