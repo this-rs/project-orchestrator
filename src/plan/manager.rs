@@ -381,13 +381,13 @@ impl PlanManager {
     // Decision operations
     // ========================================================================
 
-    /// Record a decision for a task
+    /// Record a decision for a task, with the event that says so: its caller sends it
     pub async fn add_decision(
         &self,
         task_id: Uuid,
         req: CreateDecisionRequest,
         decided_by: &str,
-    ) -> Result<DecisionNode> {
+    ) -> Result<(DecisionNode, CrudEvent)> {
         let decision = Self::new_decision(
             req.description,
             req.rationale,
@@ -406,9 +406,10 @@ impl PlanManager {
             .ok()
             .flatten();
 
-        self.record_decision(&decision, Some(task_id), project.as_ref())
+        let event = self
+            .record_decision(&decision, Some(task_id), project.as_ref())
             .await?;
-        Ok(decision)
+        Ok((decision, event))
     }
 
     /// Record a decision attached to NO task.
@@ -429,7 +430,7 @@ impl PlanManager {
         &self,
         req: CreateGlobalDecisionRequest,
         decided_by: &str,
-    ) -> Result<DecisionNode> {
+    ) -> Result<(DecisionNode, CrudEvent)> {
         let project = match req.project_id {
             Some(project_id) => Some(
                 self.neo4j
@@ -451,9 +452,10 @@ impl PlanManager {
             .create_decision_global(&decision, project.as_ref().map(|p| p.id))
             .await?;
 
-        self.record_decision(&decision, None, project.as_ref())
+        let event = self
+            .record_decision(&decision, None, project.as_ref())
             .await?;
-        Ok(decision)
+        Ok((decision, event))
     }
 
     /// A new, proposed decision as both paths build it.
@@ -481,15 +483,14 @@ impl PlanManager {
     }
 
     /// What follows the creation of a decision node, on both paths: the search
-    /// document (scoped to `project` when known), the embedding, the CRUD event
-    /// (naming the task and the project it has), and the auto-anchoring to the
-    /// files its text names.
+    /// document (scoped to `project` when known), the embedding, and the auto-anchoring
+    /// to the files its text names. Its CRUD event names the task and the project it has.
     async fn record_decision(
         &self,
         decision: &DecisionNode,
         task_id: Option<Uuid>,
         project: Option<&ProjectNode>,
-    ) -> Result<()> {
+    ) -> Result<CrudEvent> {
         let doc = DecisionDocument::of(decision, task_id, project);
         self.meili.index_decision(&doc).await?;
 
@@ -510,11 +511,10 @@ impl PlanManager {
         if let Some(project) = project {
             event = event.with_project_id(project.id.to_string());
         }
-        self.emit(event);
 
         // Auto-anchor decision to files mentioned in content (fire-and-forget)
         self.spawn_auto_anchor_decision(decision, project);
-        Ok(())
+        Ok(event)
     }
 
     /// Automatically create AFFECTS anchors from file paths mentioned in decision content.
@@ -755,25 +755,18 @@ impl PlanManager {
             .search_decisions_in_project(query, limit, project_slug)
             .await?;
 
-        // Convert documents to nodes
-        let decisions = docs
-            .into_iter()
-            .map(|doc| DecisionNode {
-                id: doc.id.parse().unwrap_or_else(|_| Uuid::new_v4()),
-                description: doc.description,
-                rationale: doc.rationale,
-                alternatives: vec![],
-                chosen_option: None,
-                decided_by: doc.agent,
-                decided_at: doc.timestamp.parse().unwrap_or_else(|_| chrono::Utc::now()),
-                status: DecisionStatus::Accepted,
-                embedding: None,
-                embedding_model: None,
-                scar_intensity: 0.0,
-                sharing_consent: Default::default(),
-            })
-            .collect();
+        self.decisions_of(docs).await
+    }
 
+    /// The decisions that a search found, as they are now. Its documents know neither their status nor what
+    /// was chosen, and one stays when its decision is deleted.
+    async fn decisions_of(&self, found: Vec<DecisionDocument>) -> Result<Vec<DecisionNode>> {
+        let mut decisions = Vec::with_capacity(found.len());
+        for document in found {
+            if let Ok(id) = document.id.parse() {
+                decisions.extend(self.neo4j.get_decision(id).await?);
+            }
+        }
         Ok(decisions)
     }
 
@@ -789,25 +782,7 @@ impl PlanManager {
             .search_decisions_in_projects(query, limit, project_slugs)
             .await?;
 
-        let decisions = docs
-            .into_iter()
-            .map(|doc| DecisionNode {
-                id: doc.id.parse().unwrap_or_else(|_| Uuid::new_v4()),
-                description: doc.description,
-                rationale: doc.rationale,
-                alternatives: vec![],
-                chosen_option: None,
-                decided_by: doc.agent,
-                decided_at: doc.timestamp.parse().unwrap_or_else(|_| chrono::Utc::now()),
-                status: DecisionStatus::Accepted,
-                embedding: None,
-                embedding_model: None,
-                scar_intensity: 0.0,
-                sharing_consent: Default::default(),
-            })
-            .collect();
-
-        Ok(decisions)
+        self.decisions_of(docs).await
     }
 
     /// Semantic search for decisions using vector embeddings.
@@ -1657,7 +1632,7 @@ mod tests {
             .await
             .unwrap();
 
-        let decision = pm
+        let (decision, _) = pm
             .add_decision(
                 task.id,
                 CreateDecisionRequest {

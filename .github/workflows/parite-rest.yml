@@ -12,6 +12,8 @@ on:
     paths:
       - tests/parite/**
       - docs/parity/inventory.tsv
+      - pins.toml
+      - src/obrain/**
       - tests/obrain_migrateur.rs
       - src/storage/**
       - scripts/repeter-la-bascule.sh

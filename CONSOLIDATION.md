@@ -136,6 +136,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | espaces de travail, et leurs projets | 6 | 24/12 |
 | commits, les fichiers qu'ils touchent, et ceux qui changent ensemble | 7 | 24/12 |
 | déclencheurs qui lancent un protocole quand un événement arrive | 5 | 24/12 |
+| décisions, ce qu'elles changent et celles qu'elles remplacent | 10 | 24/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

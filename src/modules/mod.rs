@@ -2,8 +2,8 @@
 //!
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
 //! of the framework puts them together ([`routes`]). It implements the operations that it has
-//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`], [`Run`], [`Act`]), and
-//! the handlers below, the same for every domain, turn them into the API of PO.
+//! ([`List`], [`Read`], [`Create`], [`Sign`], [`Add`], [`Update`], [`Change`], [`Delete`], [`Draw`],
+//! [`Erase`], [`Run`], [`Act`]), and the handlers below, the same for every domain, turn them into the API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -20,6 +20,7 @@ mod analysis_profiles;
 mod commits;
 pub mod components;
 mod constraints;
+pub(crate) mod decisions;
 mod environments;
 mod event_triggers;
 mod lifecycle_hooks;
@@ -33,8 +34,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::{Json, Router};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use this::prelude::{
@@ -43,7 +45,9 @@ use this::prelude::{
 use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::events::{CrudEvent, EventEmitter, HybridEmitter};
+use crate::api::note_handlers::caller_author;
+use crate::auth::jwt::Claims;
+use crate::events::{CrudEvent, EventEmitter, GraphEvent, HybridEmitter};
 use crate::neo4j::models::WorkspaceNode;
 use crate::neo4j::GraphStore;
 
@@ -69,6 +73,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         workspaces::domain(state),
         commits::domain(state),
         event_triggers::domain(state),
+        decisions::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -222,6 +227,32 @@ trait Create: Resource {
     ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
 }
 
+/// [`Create`], when what it writes says who asked for it.
+trait Sign: Resource {
+    type Request: DeserializeOwned + Send;
+    type Answer: Serialize;
+
+    fn sign(
+        &self,
+        parent: Self::Parent,
+        request: Self::Request,
+        by: Caller,
+    ) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
+}
+
+/// Who asks: a person, a script, or the agent of a conversation.
+struct Caller {
+    claims: Option<Claims>,
+    headers: HeaderMap,
+}
+
+impl Caller {
+    /// The name of the agent, when it is one; `otherwise` for anyone else.
+    async fn author(&self, state: &OrchestratorState, otherwise: &str) -> String {
+        caller_author(state, self.claims.as_ref(), &self.headers, otherwise).await
+    }
+}
+
 /// `POST` under a parent, which answers that it is done, and nothing of it: a link, most often.
 trait Add: Resource {
     type Request: DeserializeOwned + Send;
@@ -270,9 +301,32 @@ trait Run: Resource {
     fn run(&self, on: Self::Parent) -> impl Future<Output = Result<Self::Answer>> + Send;
 }
 
-/// A write on one that asks for nothing more than what its path says, and has an answer: turning it on, say.
+/// `POST` of an edge of the graph, from what the path names to what the request does. Those who look at the graph are
+/// told of it; nobody is when it goes with no project.
+trait Draw: Resource {
+    type Edge: DeserializeOwned + Send;
+
+    fn draw(
+        &self,
+        from: Self::Parent,
+        to: Self::Edge,
+    ) -> impl Future<Output = Result<Option<GraphEvent>>> + Send;
+}
+
+/// `DELETE` of an edge of the graph, to what the query string names.
+trait Erase: Resource {
+    type Edge: DeserializeOwned + Send;
+
+    fn erase(
+        &self,
+        from: Self::Parent,
+        to: Self::Edge,
+    ) -> impl Future<Output = Result<Option<GraphEvent>>> + Send;
+}
+
+/// A write on one that asks for nothing more than what its path says, and has its own answer: turning it on, say.
 trait Act: Resource {
-    type Answer: Serialize;
+    type Answer: IntoResponse;
 
     fn act(&self, id: Self::Id) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
 }
@@ -400,13 +454,46 @@ async fn run<R: Run>(
     Ok(Json(served.resource.run(on).await?))
 }
 
-async fn act<R: Act>(
-    State(served): State<Served<R>>,
-    Path(id): Path<R::Id>,
-) -> Result<Json<R::Answer>> {
+async fn act<R: Act>(State(served): State<Served<R>>, Path(id): Path<R::Id>) -> Result<Response> {
     let written = served.resource.act(id).await?;
     served.events.emit(written.event);
+    Ok(written.answer.into_response())
+}
+
+async fn sign<R: Sign>(
+    State(served): State<Served<R>>,
+    Path(parent): Path<R::Parent>,
+    claims: Option<Extension<Claims>>,
+    headers: HeaderMap,
+    Json(request): Json<R::Request>,
+) -> Result<Json<R::Answer>> {
+    let claims = claims.map(|Extension(claims)| claims);
+    let by = Caller { claims, headers };
+    let written = served.resource.sign(parent, request, by).await?;
+    served.events.emit(written.event);
     Ok(Json(written.answer))
+}
+
+async fn draw<R: Draw>(
+    State(served): State<Served<R>>,
+    Path(from): Path<R::Parent>,
+    Json(to): Json<R::Edge>,
+) -> Result<StatusCode> {
+    if let Some(edge) = served.resource.draw(from, to).await? {
+        served.events.emit_graph(edge);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn erase<R: Erase>(
+    State(served): State<Served<R>>,
+    Path(from): Path<R::Parent>,
+    Query(to): Query<R::Edge>,
+) -> Result<StatusCode> {
+    if let Some(edge) = served.resource.erase(from, to).await? {
+        served.events.emit_graph(edge);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

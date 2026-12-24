@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -196,14 +196,14 @@ impl Update for Triggers {
 
 /// `DELETE` of one: here, it has an answer.
 impl Act for Triggers {
-    type Answer = Value;
+    type Answer = Json<Value>;
 
-    async fn act(&self, id: Uuid) -> Result<Written<Value>> {
+    async fn act(&self, id: Uuid) -> Result<Written<Json<Value>>> {
         if !self.0.delete_event_trigger(id).await? {
             return Err(none(id));
         }
         Ok(Written {
-            answer: json!({ "ok": true }),
+            answer: Json(json!({ "ok": true })),
             event: event(id, CrudAction::Deleted),
         })
     }
@@ -221,9 +221,9 @@ impl Resource for Switch {
 }
 
 impl Act for Switch {
-    type Answer = Value;
+    type Answer = Json<Value>;
 
-    async fn act(&self, id: Uuid) -> Result<Written<Value>> {
+    async fn act(&self, id: Uuid) -> Result<Written<Json<Value>>> {
         let on = Some(self.on);
         let turned = self
             .store
@@ -232,7 +232,7 @@ impl Act for Switch {
             return Err(none(id));
         }
         Ok(Written {
-            answer: json!({"ok": true, "enabled": on}),
+            answer: Json(json!({"ok": true, "enabled": on})),
             event: event(id, CrudAction::Updated).with_payload(json!({ "enabled": on })),
         })
     }

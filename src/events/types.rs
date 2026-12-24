@@ -28,7 +28,7 @@ pub enum EntityType {
     DayPlan,
     /// Atomic sub-step within a task — emitters: handlers.rs (Updated, Deleted)
     Step,
-    /// Architectural decision record — emitters: handlers.rs (Created, Linked via AFFECTS)
+    /// Architectural decision record — emitters: modules/decisions.rs (Created, Updated, Deleted)
     Decision,
     /// Plan constraint (performance, security, etc.) — emitters: modules/constraints.rs
     Constraint,

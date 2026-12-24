@@ -4855,37 +4855,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         ));
         Ok(())
     }
-
-    /// Update a decision and emit event
-    pub async fn update_decision(
-        &self,
-        decision_id: Uuid,
-        description: Option<String>,
-        rationale: Option<String>,
-        chosen_option: Option<String>,
-        status: Option<DecisionStatus>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_decision(decision_id, description, rationale, chosen_option, status)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Decision,
-            CrudAction::Updated,
-            decision_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a decision and emit event
-    pub async fn delete_decision(&self, decision_id: Uuid) -> Result<()> {
-        self.neo4j().delete_decision(decision_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Decision,
-            CrudAction::Deleted,
-            decision_id.to_string(),
-        ));
-        Ok(())
-    }
 }
 
 /// Result of backfilling TOUCHES relations from git history
@@ -5679,26 +5648,6 @@ mod tests {
         orch.delete_step(id).await.unwrap();
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.entity_type, EventEntityType::Step);
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_update_decision_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let id = Uuid::new_v4();
-        orch.update_decision(id, Some("desc".into()), None, None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Decision);
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_decision_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_decision(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
         assert_eq!(ev.action, CrudAction::Deleted);
     }
 
