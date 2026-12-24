@@ -33,7 +33,7 @@ def parametres(monde):
     ids, depot, slug = monde["ids"], monde["depot"], monde["slug"]
     un, deux = monde["fichier"], f"{depot}/src/neo4j/models.rs"
     chemin = {
-        "project_id": "projet", "plan_id": "plan", "task_id": "tache", "step_id": "etape", "note_id": "note",
+        "project_id": "projet", "project": "projet", "plan_id": "plan", "task_id": "tache", "step_id": "etape", "note_id": "note",
         "decision_id": "decision", "release_id": "release", "milestone_id": "jalon", "skill_id": "skill",
         "persona_id": "persona", "protocol_id": "protocole", "run_id": "run", "commit_sha": "commit",
         "profile_id": "profil", "constraint_id": "contrainte", "hook_id": "crochet", "rfc_id": "rfc",

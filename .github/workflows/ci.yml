@@ -362,6 +362,12 @@ jobs:
       - name: storage-boundary — pilote hors adaptateur
         run: cargo xtask storage-boundary --strict
 
+      # L'inventaire des routes et des actions MCP (docs/parity/inventory.tsv) dit ce que le code
+      # monte. `Parité REST` y prend les routes qu'elle compare : une route qui n'y est pas ne l'est
+      # jamais. Une ligne seulement déplacée passe. À refaire : `cargo xtask parity --write`.
+      - name: parity — l'inventaire dit toutes les routes du code
+        run: cargo xtask parity --check
+
       # ts-dto : le contrat REST front ↔ back (objectif O1). En CI le checkout
       # frontend est ABSENT du disque (dépôt séparé) : le portillon parse et
       # engendre quand même les 25 types (garde-fou contre un crash du

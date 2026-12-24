@@ -7,8 +7,9 @@
 //! compares the new router with itself. So this subcommand never reads a
 //! written list — it EXTRACTS the contract from the source (`src/api/routes.rs`
 //! for the routes, the `MEGA_TOOL_ACTIONS` table in `src/mcp/handlers.rs` for
-//! the MCP actions), renders a sorted TSV, and compares it byte for byte with
-//! the committed file (`docs/parity/inventory.tsv`).
+//! the MCP actions), renders a sorted TSV, and compares it with the committed
+//! file (`docs/parity/inventory.tsv`). A row whose line alone has moved says the
+//! same contract: it is counted, and it passes.
 //!
 //! Zero dependency, no grammar: a ~150-line tokenizer that knows comments,
 //! string literals (regular and raw), char literals and lifetimes is enough to
@@ -22,7 +23,7 @@
 //! set, so a pipeline can never bless its own drift).
 //!
 //! Exit codes: 0 = the inventory and the source agree, 1 = a divergence was
-//! CONSTATED (a route or an action added, removed or moved, or the inventory
+//! CONSTATED (a route or an action added, removed or changed, or the inventory
 //! is missing), 2 = could not verify (source unreadable, the parser no longer
 //! understands the source, no route and no action found, bad arguments).
 //!
@@ -990,6 +991,13 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     let (real, moved) = split_moves(&drift);
+    if real.is_empty() {
+        println!(
+            "parity : inventaire à jour — {shown} — {}, {moved} déplacée(s) dans le code",
+            summary(&inv)
+        );
+        return 0;
+    }
     print!("{}", render_drift(&shown, &real, moved));
     1
 }

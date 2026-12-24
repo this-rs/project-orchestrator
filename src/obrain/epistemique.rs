@@ -905,7 +905,7 @@ impl IndexEpistemique {
     /// `MATCH (n)-[:DERIVED_FROM*0..]->(p)`: whether `id` can be relied on.
     fn statut(&self, id: Uuid) -> Result<Standing> {
         let Some(n) = self.noeud(id)? else {
-            bail!("nœud épistémique {id} inconnu");
+            bail!("unknown node {id}");
         };
         if n.retire {
             return Ok(Standing::Retracted);
@@ -1463,7 +1463,10 @@ impl ObrainGraphStore {
                         .chain(autre)
                         .map(|id| match etat.epistemique.noeud(id)? {
                             Some(e) => Ok((id, e.noeud, e.conclusion.is_some())),
-                            None => bail!("nœud épistémique {id} inconnu"),
+                            None => match autre {
+                                Some(autre) => bail!("unknown node {node} or {autre}"),
+                                None => bail!("unknown node {id}"),
+                            },
                         })
                         .collect::<Result<_>>()?
                 };

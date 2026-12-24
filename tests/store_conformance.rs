@@ -8619,7 +8619,10 @@ pub mod conformance {
             .set_contradiction(old.id, Uuid::new_v4(), true, "x")
             .await
             .is_err());
-        assert!(store.epistemic_standing(Uuid::new_v4()).await.is_err());
+        // The API answers this text.
+        let nobody = Uuid::new_v4();
+        let why = store.epistemic_standing(nobody).await.unwrap_err();
+        assert_eq!(why.to_string(), format!("unknown node {nobody}"));
 
         // The in-memory store also journals the birth of a node; a base does not.
         let revisions = |node: Uuid| async move {
