@@ -96,12 +96,16 @@ fn degre_tenu(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> 
     let store = db.store();
     let sortantes = || store.out_degree_by_type(noeud, Some(relation));
     let entrantes = || store.in_degree_by_type(noeud, Some(relation));
-    let tenu = store.supports_typed_degree() && store.typed_degree_reliable(relation);
-    tenu.then(|| match sens {
-        Direction::Outgoing => sortantes(),
-        Direction::Incoming => entrantes(),
-        Direction::Both => sortantes() + entrantes(),
-    })
+    if !store.supports_typed_degree() || !store.typed_degree_reliable(relation) {
+        return None;
+    }
+    match sens {
+        Direction::Outgoing => Some(sortantes()),
+        Direction::Incoming => Some(entrantes()),
+        Direction::Both => Some(sortantes() + entrantes()),
+        // Asked for once, an edge from a node to itself is in both counts.
+        Direction::Undirected => None,
+    }
 }
 
 /// How many edges of this type a node has.
