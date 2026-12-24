@@ -439,6 +439,13 @@ impl IndexDecisions {
         self.par_id.values().map(|e| (&e.decision, e.noeud))
     }
 
+    /// Those that have a vector, one that does not read included, with their node.
+    pub(super) fn avec_vecteur(&self) -> impl Iterator<Item = (&DecisionNode, NodeId)> + '_ {
+        let dotees = self.par_id.values();
+        let dotees = dotees.filter(|e| !matches!(e.vecteur, VecteurStocke::Absent));
+        dotees.map(|e| (&e.decision, e.noeud))
+    }
+
     /// The decision `id`, as the index holds it.
     pub(super) fn decision(&self, id: Uuid) -> Option<&DecisionNode> {
         self.par_id.get(&id).map(|e| &e.decision)

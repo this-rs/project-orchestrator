@@ -479,6 +479,16 @@ pub async fn check_a_persona_grows(store: &dyn GraphStore) {
     );
     let spread = store.propagate_knows_via_co_change(p.id, &c.readme, 1.0);
     assert_eq!(spread.await.unwrap(), 0);
+
+    let begun = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let read = || async { store.get_persona(p.id).await.unwrap().unwrap() };
+    let before = read().await;
+    for id in [p.id, Uuid::new_v4(), p.id] {
+        store.increment_persona_activation(id).await.unwrap();
+    }
+    let after = read().await;
+    assert_eq!(after.activation_count, before.activation_count + 2);
+    assert!(after.last_activated.unwrap() > begun);
     delete(store, &[&p]).await;
     store.delete_note(note.id).await.unwrap();
     e.remove(store).await;

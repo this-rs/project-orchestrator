@@ -72,7 +72,8 @@ pub(crate) fn chat_session_update_clauses(
         c.push(format!("s.message_count = {}", v));
     }
     if let Some(v) = total_cost_usd.filter(|v| v.is_finite()) {
-        c.push(format!("s.total_cost_usd = {}", v));
+        // `{:?}` keeps the point of a whole number: without it Neo4j stores an integer, and no cost is read.
+        c.push(format!("s.total_cost_usd = {v:?}"));
     }
     if has_conversation_id {
         c.push("s.conversation_id = $conversation_id".to_string());
@@ -4033,6 +4034,8 @@ mod injection_tests {
             assert!(c.contains(p), "{c}");
         }
         assert!(!c.contains('\''), "no string literal expected: {c}");
+        let whole = chat_session_update_clauses(false, false, None, Some(5.0), false, false);
+        assert_eq!(whole[1], "s.total_cost_usd = 5.0");
         let nan = chat_session_update_clauses(false, false, None, Some(f64::NAN), false, false);
         assert_eq!(nan, vec!["s.updated_at = datetime()".to_string()]);
     }

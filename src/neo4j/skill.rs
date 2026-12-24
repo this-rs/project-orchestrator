@@ -106,8 +106,8 @@ impl Neo4jClient {
     ///
     /// Uses a single Cypher query that first MATCHes the project, then
     /// CREATEs the skill and the BELONGS_TO relationship. If the project
-    /// does not exist, the MATCH produces zero rows and nothing is created,
-    /// preventing orphaned Skill nodes.
+    /// does not exist, nothing is created and this fails. A skill without a
+    /// project is that of every project.
     pub async fn create_skill(&self, skill: &SkillNode) -> Result<()> {
         // Storage-layer reliability gate (relocated from the activation hot-path):
         // unreliable triggers (quality < 0.3) are never persisted, so the matching
@@ -122,6 +122,7 @@ impl Neo4jClient {
         let q = query(
             r#"
             OPTIONAL MATCH (p:Project {id: $project_id})
+            WITH p WHERE p IS NOT NULL OR $project_id IS NULL
             CREATE (s:Skill {
                 id: $id,
                 project_id: $project_id,
@@ -207,9 +208,8 @@ impl Neo4jClient {
             .await
             .context("Failed to create Skill node")?;
 
-        // `OPTIONAL MATCH` yields a row even without a project: this branch only
-        // fires when a project WAS asked for and does not exist.
-        if skill.project_id.is_some() && result.next().await?.is_none() {
+        // Always read: Neo4j undoes a write whose answer nobody reads.
+        if result.next().await?.is_none() {
             anyhow::bail!(
                 "Cannot create skill: project {} does not exist",
                 skill

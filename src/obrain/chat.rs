@@ -16,9 +16,8 @@
 //!   — the lineage edge. `create_chat_session` writes a bare edge (only
 //!   `created_at`) when the `spawned_by` JSON names a parent, `backfill_spawned_by_edges` for a
 //!   parent that came later; `create_spawned_by_relation` fills the run metadata on it (or creates it).
-//!   The tree / root / children reads use the `spawned_by` JSON (the canonical
-//!   source, as the mock and the Neo4j fallback agree); the edge is kept for
-//!   `get_run_sessions` and for the rows of `get_session_link_rows`.
+//!   The tree, the root and the children follow it. What the JSON says counts for the children only, and
+//!   only for a session that has no edge.
 //! - What links a session to its events: `chat/evenements.rs`; to a task, a plan or a run:
 //!   `conversations.rs`; to what it is about: `discussions.rs`.
 //!
@@ -615,6 +614,11 @@ struct EntreeLieu {
 /// Sessions, the last created first.
 type ParCreation = BTreeSet<Reverse<(DateTime<Utc>, Uuid)>>;
 
+type Enfants = HashMap<Uuid, BTreeSet<Uuid>>;
+
+/// How far the tree of a session goes down, and its root up.
+const PROFONDEUR: u32 = 10;
+
 /// The index of the chat domain.
 #[derive(Default)]
 pub(super) struct IndexChat {
@@ -626,7 +630,9 @@ pub(super) struct IndexChat {
     /// project slug → its sessions.
     par_projet: HashMap<String, ParCreation>,
     /// parent session id → child session ids (SPAWNED_BY edge).
-    enfants_de: HashMap<Uuid, BTreeSet<Uuid>>,
+    enfants_de: Enfants,
+    /// parent session id → the sessions that have no such edge, and whose JSON names it.
+    enfants_dits: Enfants,
     /// parent session id → how many of its children could not be read at open.
     enfants_illisibles: HashMap<Uuid, usize>,
     /// The tasks that a `SPAWNED_BY` edge names when one of its two sessions could not be read.
@@ -857,31 +863,35 @@ struct EntreeSegment {
     segment: Segment,
 }
 
-/// The parent carried by the `spawned_by` JSON of a session, as the mock reads it.
-fn parent_de(
-    session: &ChatSessionNode,
-) -> (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>) {
-    let value: Option<serde_json::Value> = session
-        .spawned_by
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok());
-    let text = |key: &str| {
-        value
-            .as_ref()
-            .and_then(|v| v.get(key))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    (
-        text("parent_session_id"),
-        text("type"),
-        text("run_id").and_then(|s| s.parse().ok()),
-        text("task_id").and_then(|s| s.parse().ok()),
-    )
+/// The identifier that the `spawned_by` JSON of a session holds under this key.
+fn dit_par(session: &ChatSessionNode, cle: &str) -> Option<Uuid> {
+    let dit: serde_json::Value = serde_json::from_str(session.spawned_by.as_deref()?).ok()?;
+    dit.get(cle)?.as_str()?.parse().ok()
 }
 
 impl EntreeSession {
+    /// Its place in the tree of a session `depth` links above.
+    fn dans_l_arbre(&self, depth: u32) -> SessionTreeNode {
+        let parent = self.parent.as_ref().filter(|_| depth > 0);
+        SessionTreeNode {
+            session_id: self.session.id.to_string(),
+            parent_session_id: parent.map(|p| p.parent_id.to_string()),
+            spawn_type: parent.and_then(|p| p.spawn_type.clone()),
+            run_id: parent.and_then(|p| p.run_id),
+            task_id: parent.and_then(|p| p.task_id),
+            depth,
+            created_at: Some(self.session.created_at),
+            provider_id: None,
+            model: None,
+            cost_usd: None,
+            subtree_cost_usd: None,
+            max_depth: None,
+            max_children: None,
+            status: "closed".to_string(),
+            routed_by: None,
+        }
+    }
+
     fn decoder(db: &ObrainDB, noeud: NodeId, parent: Option<Parentage>) -> Result<Self> {
         let get = lecteur(db, noeud)?;
         let session = lire_session(&get)?;
@@ -928,10 +938,21 @@ fn purger_brouillon(db: &ObrainDB, noeud: NodeId, rapport: &mut RapportOuverture
 }
 
 impl IndexChat {
+    /// The session that this one was started from, and the children where that is kept.
+    fn ascendance(&mut self, e: &EntreeSession) -> Option<(Uuid, &mut Enfants)> {
+        match &e.parent {
+            Some(p) => Some((p.parent_id, &mut self.enfants_de)),
+            None => Some((
+                dit_par(&e.session, "parent_session_id")?,
+                &mut self.enfants_dits,
+            )),
+        }
+    }
+
     fn inscrire_session(&mut self, e: EntreeSession) {
         let id = e.session.id;
-        if let Some(p) = &e.parent {
-            self.enfants_de.entry(p.parent_id).or_default().insert(id);
+        if let Some((parent, enfants)) = self.ascendance(&e) {
+            enfants.entry(parent).or_default().insert(id);
         }
         if let Some(slug) = &e.session.project_slug {
             let siennes = self.par_projet.entry(slug.clone()).or_default();
@@ -942,11 +963,11 @@ impl IndexChat {
 
     fn desinscrire_session(&mut self, id: Uuid) -> Option<EntreeSession> {
         let e = self.sessions.remove(&id)?;
-        if let Some(p) = &e.parent {
-            if let Some(s) = self.enfants_de.get_mut(&p.parent_id) {
+        if let Some((parent, enfants)) = self.ascendance(&e) {
+            if let Some(s) = enfants.get_mut(&parent) {
                 s.remove(&id);
                 if s.is_empty() {
-                    self.enfants_de.remove(&p.parent_id);
+                    enfants.remove(&parent);
                 }
             }
         }
@@ -1629,21 +1650,20 @@ impl ChatStore for ObrainGraphStore {
     }
 
     async fn get_session_children(&self, parent_id: Uuid) -> Result<Vec<ChatSessionNode>> {
-        self.lire(move |_, etat| {
-            let parent_str = parent_id.to_string();
+        self.lire(|_, etat| {
+            let chat = &etat.chat;
             // A parent that no longer exists has no children.
-            if !etat.chat.sessions.contains_key(&parent_id) {
+            if !chat.sessions.contains_key(&parent_id) {
                 return Ok(Vec::new());
             }
-            let mut enfants: Vec<ChatSessionNode> = etat
-                .chat
-                .sessions
-                .values()
-                .filter(|e| parent_de(&e.session).0.as_deref() == Some(parent_str.as_str()))
-                .map(|e| e.session.clone())
+            let dits = chat.enfants_dits.get(&parent_id).into_iter().flatten();
+            let enfants = chat.lancees_par(parent_id).chain(dits.copied());
+            let mut enfants: Vec<&ChatSessionNode> = enfants
+                .filter_map(|id| chat.sessions.get(&id))
+                .map(|e| &e.session)
                 .collect();
-            enfants.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-            Ok(enfants)
+            enfants.sort_by_key(|s| (s.created_at, s.id));
+            Ok(enfants.into_iter().cloned().collect())
         })
     }
 
@@ -1747,86 +1767,38 @@ impl ChatStore for ObrainGraphStore {
     }
 
     async fn get_session_tree(&self, session_id: &str) -> Result<Vec<SessionTreeNode>> {
-        let sid = session_id.to_string();
-        self.lire(move |_, etat| {
-            let sessions = &etat.chat.sessions;
-            let Some(root) = sessions.values().find(|e| e.session.id.to_string() == sid) else {
-                return Ok(Vec::new());
-            };
-            let node_of = |e: &EntreeSession, depth: u32| {
-                let (parent, kind, run_id, task_id) = parent_de(&e.session);
-                SessionTreeNode {
-                    session_id: e.session.id.to_string(),
-                    parent_session_id: if depth == 0 { None } else { parent },
-                    spawn_type: if depth == 0 { None } else { kind },
-                    run_id: if depth == 0 { None } else { run_id },
-                    task_id: if depth == 0 { None } else { task_id },
-                    depth,
-                    created_at: Some(e.session.created_at),
-                    provider_id: None,
-                    model: None,
-                    cost_usd: None,
-                    subtree_cost_usd: None,
-                    max_depth: None,
-                    max_children: None,
-                    status: "closed".to_string(),
-                    routed_by: None,
-                }
-            };
-            let mut nodes = vec![node_of(root, 0)];
-            let mut frontier = vec![root.session.id.to_string()];
-            let mut seen: HashSet<String> = frontier.iter().cloned().collect();
-            let mut depth = 0u32;
-            while !frontier.is_empty() && depth < 10 {
-                depth += 1;
-                let mut next = Vec::new();
-                // The whole depth at once, ordered as Neo4j orders it:
-                // `depth, created_at, id` (never by parent, never by map order).
-                let parents: HashSet<&str> = frontier.iter().map(String::as_str).collect();
-                let mut children: Vec<&EntreeSession> = sessions
-                    .values()
-                    .filter(|e| {
-                        parent_de(&e.session)
-                            .0
-                            .as_deref()
-                            .is_some_and(|p| parents.contains(p))
-                    })
-                    .filter(|e| !seen.contains(&e.session.id.to_string()))
-                    .collect();
-                children.sort_by_key(|e| (e.session.created_at, e.session.id));
-                for child in children {
-                    seen.insert(child.session.id.to_string());
-                    nodes.push(node_of(child, depth));
-                    next.push(child.session.id.to_string());
-                }
-                frontier = next;
+        let Ok(racine) = session_id.parse::<Uuid>() else {
+            return Ok(Vec::new());
+        };
+        self.lire(|_, etat| {
+            let chat = &etat.chat;
+            let mut arbre = Vec::new();
+            let mut rang: Vec<&EntreeSession> = chat.sessions.get(&racine).into_iter().collect();
+            for profondeur in 0..=PROFONDEUR {
+                arbre.extend(rang.iter().map(|e| e.dans_l_arbre(profondeur)));
+                let enfants = rang.iter().flat_map(|e| chat.lancees_par(e.session.id));
+                rang = enfants.filter_map(|id| chat.sessions.get(&id)).collect();
+                rang.sort_by_key(|e| (e.session.created_at, e.session.id));
             }
-            Ok(nodes)
+            Ok(arbre)
         })
     }
 
     async fn get_session_root(&self, session_id: &str) -> Result<Option<String>> {
-        let sid = session_id.to_string();
-        self.lire(move |_, etat| {
+        let Ok(depart) = session_id.parse::<Uuid>() else {
+            return Ok(None);
+        };
+        self.lire(|_, etat| {
             let sessions = &etat.chat.sessions;
-            let by_id = |id: &str| sessions.values().find(|e| e.session.id.to_string() == id);
-            let Some(mut current) = by_id(&sid) else {
-                return Ok(None);
-            };
-            let mut seen = HashSet::from([current.session.id.to_string()]);
-            for _ in 0..10 {
-                let Some(parent_id) = parent_de(&current.session).0 else {
-                    break;
+            let mut ici = sessions.get(&depart);
+            for _ in 0..=PROFONDEUR {
+                let Some(e) = ici else { break };
+                let Some(parent) = &e.parent else {
+                    return Ok(Some(e.session.id.to_string()));
                 };
-                if !seen.insert(parent_id.clone()) {
-                    break;
-                }
-                match by_id(&parent_id) {
-                    Some(parent) => current = parent,
-                    None => break,
-                }
+                ici = sessions.get(&parent.parent_id);
             }
-            Ok(Some(current.session.id.to_string()))
+            Ok(None)
         })
     }
 
@@ -1862,7 +1834,7 @@ impl ChatStore for ObrainGraphStore {
                         title: e.session.title.clone(),
                         model: e.session.model.clone(),
                         spawn_type: Some("runner".to_string()),
-                        task_id: parent_de(&e.session).3,
+                        task_id: dit_par(&e.session, "task_id"),
                         created_at: e.session.created_at,
                     });
                 }

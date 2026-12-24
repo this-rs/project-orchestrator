@@ -1243,14 +1243,10 @@ impl ObrainGraphStore {
                 );
             }
             let mut v: Vec<&DecisionNode> = Vec::new();
-            for (d, noeud) in etat.decisions.toutes_avec_noeud() {
-                if propriete(db, noeud, "embedding")?.is_none() {
-                    continue;
+            for (d, noeud) in etat.decisions.avec_vecteur() {
+                if aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {
+                    v.push(d);
                 }
-                if !aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {
-                    continue;
-                }
-                v.push(d);
             }
             v.sort_by(|a, b| {
                 a.decided_at

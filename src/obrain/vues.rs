@@ -15,15 +15,9 @@
 //!   reference, `embedding`, `embedding_model` and `scar_intensity` are not returned;
 //!   `chosen_option` is `None` for none (the reference returns `Some("")`, an artefact of
 //!   its column read, and `get_decision` returns `None`).
-//! - **`get_project_constraints`**: the constraints of the plans that reach the project by
-//!   the edge `(:Plan)-[:BELONGS_TO_PROJECT]->(:Project)`, which is what the reference
-//!   matches. NO writer of this repository draws that edge (a plan reaches its project by
-//!   `HAS_PLAN`, `plan.rs`), so on a base written here the answer is empty, as it is on
-//!   Neo4j today; the port reproduces the reference, it does not correct it. Whether the
-//!   reference meant `HAS_PLAN` is a question for its owner. A plan that carries that edge
-//!   and that this backend quarantined refuses, as does a constraint quarantined at open
-//!   and still hung from such a plan (Neo4j serves it; dropping it in silence would be a
-//!   loss). Order: `(constraint id, plan id)`.
+//! - **`get_project_constraints`**: the constraints of the plans of the project. A plan or a
+//!   constraint quarantined at open refuses (Neo4j serves it; dropping it in silence would be
+//!   a loss). Order: `(constraint id, plan id)`.
 //! - **`get_pm_graph_data`**: plans, tasks, steps, milestones and releases of the project,
 //!   and the edges `HAS_TASK`, `HAS_STEP`, `DEPENDS_ON`, `TARGETS_MILESTONE`. Membership is
 //!   the one the ported domains use (a plan: its `project_id` or a `HAS_PLAN` edge; a task
@@ -180,52 +174,38 @@ impl ObrainGraphStore {
     pub(super) fn vue_contraintes(&self, project_id: Uuid) -> Result<Vec<(ConstraintNode, Uuid)>> {
         const M: &str = "AnalyticsStore::get_project_constraints";
         self.lire(move |db, etat| {
-            let Some(projet) = etat.projets.noeud_de(project_id) else {
-                if projet_en_quarantaine(db, project_id) {
-                    bail!(
-                        "projet {project_id} : un nœud de cet id est sur disque, illisible à \
-                         l'ouverture (quarantaine) ; ses plans ne peuvent pas être lus"
-                    );
-                }
-                return Ok(Vec::new());
-            };
-            let mut sortie: Vec<(ConstraintNode, Uuid)> = Vec::new();
-            for (source, arete) in
-                aretes_de_type(db, projet, Direction::Incoming, "BELONGS_TO_PROJECT")
-            {
-                if !etiquettes::porte(db, source, "Plan") {
-                    continue;
-                }
-                let plan = db
-                    .get_node(source)
-                    .and_then(|n| {
-                        n.get_property("id")
-                            .and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()))
-                    })
-                    .filter(|id| etat.plans.par_id.get(id).is_some_and(|e| e.noeud == source))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "arête BELONGS_TO_PROJECT {arete:?} : son plan {source:?} n'est pas \
-                             adressé par ce backend (quarantaine) ; ses contraintes ne peuvent \
-                             pas être lues"
-                        )
-                    })?;
-                if let Some(raisons) = etat.contraintes.quarantaine_du_plan(plan) {
-                    return refus_contextuel(
-                        M,
-                        format!(
-                            "contrainte(s) de ce plan en quarantaine (non lue à \
-                             l'ouverture) : {}",
-                            raisons.join("; ")
-                        ),
-                    );
-                }
-                for c in etat.contraintes.du_plan(plan) {
-                    sortie.push((c, plan));
-                }
+            if !etat.projets.contient(project_id) && projet_en_quarantaine(db, project_id) {
+                bail!(
+                    "projet {project_id} : un nœud de cet id est sur disque, illisible à \
+                     l'ouverture (quarantaine) ; ses plans ne peuvent pas être lus"
+                );
             }
-            sortie.sort_by(|a, b| a.0.id.cmp(&b.0.id).then_with(|| a.1.cmp(&b.1)));
-            Ok(sortie)
+            let plans = etat.plans.par_id.values();
+            let plans = plans.filter(|e| e.appartient_a(project_id));
+            let plans: BTreeSet<Uuid> = plans.map(|e| e.plan.id).collect();
+            let illisibles = plans
+                .iter()
+                .filter_map(|p| etat.contraintes.quarantaine_du_plan(*p));
+            let illisibles = etat
+                .plans
+                .quarantaine_du_projet(project_id)
+                .into_iter()
+                .chain(illisibles);
+            let illisibles: Vec<&str> = illisibles.flatten().map(String::as_str).collect();
+            if !illisibles.is_empty() {
+                return refus_contextuel(
+                    M,
+                    format!(
+                        "plan(s) ou contrainte(s) de ce projet en quarantaine (non lus à \
+                         l'ouverture) : {}",
+                        illisibles.join("; ")
+                    ),
+                );
+            }
+            let contraintes = etat.contraintes.des_plans(&plans);
+            let mut contraintes: Vec<_> = contraintes.map(|(c, plan)| (c.clone(), plan)).collect();
+            contraintes.sort_by_key(|(c, plan)| (c.id, *plan));
+            Ok(contraintes)
         })
     }
 }
