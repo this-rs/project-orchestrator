@@ -45,7 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
@@ -60,7 +60,7 @@ use crate::obrain::commit::commit_du_moteur;
 use crate::obrain::project::{poser_horodatage, CO_CHANGEMENTS_CALCULES};
 use crate::obrain::task::ecritures;
 use crate::obrain::vues::{aretes_de_type, voisins};
-use crate::obrain::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{dire, etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 
 pub(in crate::obrain) const CO_CHANGE: &str = "CO_CHANGED";
 pub(super) const CO_CHANGE_TRANSITIF: &str = "CO_CHANGED_TRANSITIVE";
@@ -72,11 +72,6 @@ const PARTIELS: &str = "_co_changements_transitifs";
 
 /// A commit of more files than this says nothing of which go together (a renaming, a formatting).
 const FICHIERS_MAX: usize = 50;
-
-/// "Now", as Neo4j's `toString(datetime())` writes it.
-pub(in crate::obrain) fn dire(date: DateTime<Utc>) -> String {
-    date.to_rfc3339_opts(SecondsFormat::AutoSi, true)
-}
 
 /// A property of an edge.
 fn propriete(db: &ObrainDB, arete: EdgeId, cle: &str) -> Option<Value> {

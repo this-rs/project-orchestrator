@@ -201,17 +201,10 @@ pub fn bolt_to_value(b: &BoltType, losses: &mut Losses) -> Result<Value, String>
     })
 }
 
-/// An instant is a text in an obrain base, as PO writes its own there: here, the one that Neo4j gives for
-/// it (`toString`), which some answers show. It has the nanoseconds, without the zeros that end them, and
-/// the offset. The date types of the engine keep less: `ZonedDatetime` counts microseconds, `Timestamp` has
-/// no offset.
+/// An instant is a text in an obrain base, as PO writes its own there ([`crate::obrain::dire`]). The date
+/// types of the engine keep less: `ZonedDatetime` counts microseconds, `Timestamp` has no offset.
 pub(super) fn instant(c: chrono::DateTime<chrono::FixedOffset>) -> Result<Value, String> {
-    let text = c.format("%Y-%m-%dT%H:%M:%S%.9f").to_string();
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    let text = match c.offset().local_minus_utc() {
-        0 => format!("{text}Z"),
-        _ => format!("{text}{}", c.format("%:z")),
-    };
+    let text = crate::obrain::dire(c);
     match chrono::DateTime::parse_from_rfc3339(&text) {
         Ok(read) if read == c && read.offset() == c.offset() => {
             Ok(Value::String(text.as_str().into()))

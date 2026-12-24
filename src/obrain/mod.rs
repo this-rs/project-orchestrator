@@ -176,7 +176,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
@@ -264,6 +264,18 @@ pub(crate) fn date_brute_illisible(db: &ObrainDB, noeud: NodeId, cle: &str) -> b
     db.get_node(noeud)
         .and_then(|n| n.get_property(cle).cloned())
         .is_some_and(|v| date_valeur(&v, cle).is_err())
+}
+
+/// An instant, as Neo4j's `toString` writes it, which some answers show: the nanoseconds, without the
+/// zeros that end them, and the offset.
+pub(crate) fn dire(instant: impl Into<DateTime<FixedOffset>>) -> String {
+    let instant = instant.into();
+    let dit = instant.format("%Y-%m-%dT%H:%M:%S%.9f").to_string();
+    let dit = dit.trim_end_matches('0').trim_end_matches('.');
+    match instant.offset().local_minus_utc() {
+        0 => format!("{dit}Z"),
+        _ => format!("{dit}{}", instant.format("%:z")),
+    }
 }
 
 /// The value-level half of [`date_propriete`], for the callers that already hold
