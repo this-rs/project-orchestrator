@@ -157,6 +157,7 @@ mod step;
 mod suppression;
 mod synapse;
 mod task;
+pub(crate) mod tenus;
 mod trace;
 mod trajectoire;
 mod trigger;

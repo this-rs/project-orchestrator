@@ -420,6 +420,49 @@ async fn the_shape_of_a_large_graph() {
     assert!(!shape.has_edge("SYNAPSE"));
 }
 
+/// A link that this backend keeps as a name is of the shape, once: drawn by an edge as well or not. Of a label that
+/// has more nodes than the sample, it is counted in proportion.
+#[tokio::test]
+async fn a_link_that_is_kept_as_a_name_is_of_the_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let (s, c) = written(&path).await;
+    // One that a base that comes from Neo4j draws, one that nothing draws, one of a project that is gone.
+    let talks =
+        [&*c.project.slug, &c.project.slug, "gone"].map(|slug| a_session(Some(slug), "s", 1));
+    for talk in &talks {
+        s.create_chat_session(talk).await.unwrap();
+    }
+    let protocol = Protocol::new(Some(c.project.id), "p", Uuid::new_v4());
+    s.upsert_protocol(&protocol).await.unwrap();
+    let ids = [c.project.id, talks[0].id].map(|id| id.to_string());
+    let s = hurt(s, &path, move |db| {
+        let project = node_of(db, "Project", "id", &ids[0]);
+        let talk = node_of(db, "ChatSession", "id", &ids[1]);
+        db.create_edge(project, talk, "HAS_CHAT_SESSION");
+        for n in 0..2500 {
+            let alert = db.create_node(&["Alert"]);
+            db.set_node_property(alert, "project_id", ids[0].clone().into());
+            if n % 2 == 0 {
+                db.create_edge(project, alert, "HAS_ALERT");
+            }
+        }
+    })
+    .await;
+    let shape = s.schema_catalog().await.unwrap();
+    for (kind, ends, count) in [
+        ("HAS_CHAT_SESSION", ("Project", "ChatSession"), 2),
+        ("BELONGS_TO", ("Protocol", "Project"), 1),
+        ("HAS_ALERT", ("Project", "Alert"), 2500),
+    ] {
+        assert_eq!(shape.volume(kind), Some(count), "{kind}");
+        let shapes = shape.shapes_of(kind).into_iter();
+        let shapes: Vec<(&str, &str)> = shapes.map(|s| (&*s.from, &*s.to)).collect();
+        assert_eq!(shapes, [ends], "{kind}");
+    }
+    assert!(!shape.has_edge("BELONGS_TO_SKILL"));
+}
+
 /// The only node of a label comes and goes while someone asks for the shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shape_is_told_while_a_label_empties() {

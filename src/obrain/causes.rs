@@ -10,6 +10,8 @@
 //! - **The types and their volumes are counted by the engine; the shapes are those of a sample** of the
 //!   nodes of each label ([`ECHANTILLON`]), as Neo4j's are. Each label at an end of a type is in one of
 //!   its shapes at least; two that few links join may not be told together.
+//! - **A link that this backend keeps as a name** (`tenus.rs`) is of its type too. What no edge draws is counted on
+//!   the same sample: exactly for a label of [`ECHANTILLON`] nodes at most, in proportion for another.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -20,7 +22,7 @@ use obrain_engine::ObrainDB;
 
 use super::entites::{etiquette, noeud_de};
 use super::vues::{aretes_de_type, texte};
-use super::{etiquettes, lire_l_etat, search, trajectoire, Etat, ObrainGraphStore};
+use super::{etiquettes, lire_l_etat, search, tenus, trajectoire, Etat, ObrainGraphStore};
 use crate::graph::schema::{
     causal_depth, CausalStep, CausalWalk, PathNode, RelationShape, SchemaCatalog, TypedPath,
     CAUSAL_ANCHORS, CAUSAL_STEPS, CAUSAL_TYPES,
@@ -239,9 +241,9 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn forme_du_graphe(&self) -> Result<SchemaCatalog> {
-        self.lire_le_graphe_indexe(|db, _| {
+        self.lire_le_graphe_indexe(|db, etat| {
             let store = db.store();
-            let comptes = store.edge_counts_by_type();
+            let mut comptes = store.edge_counts_by_type();
             let mut types: BTreeSet<String> = match &comptes {
                 Some(comptes) => comptes.keys().cloned().collect(),
                 None => store.all_edge_types().into_iter().collect(),
@@ -257,9 +259,16 @@ impl ObrainGraphStore {
                     // The last one went since they were counted.
                     continue;
                 }
-                let pas = noeuds.len().div_ceil(ECHANTILLON);
-                let part = ARETES_LUES / noeuds.len().div_ceil(pas);
+                let (tous, pas) = (noeuds.len(), noeuds.len().div_ceil(ECHANTILLON));
+                let lus = tous.div_ceil(pas);
+                let part = ARETES_LUES / lus;
+                let mut nommes: BTreeMap<&str, usize> = BTreeMap::new();
                 for noeud in noeuds.into_iter().step_by(pas) {
+                    for tenu in tenus::non_traces(db, etat, noeud, &label) {
+                        *nommes.entry(tenu.kind).or_default() += 1;
+                        let (de, vers) = tenu.ends();
+                        formes.insert((tenu.kind.to_string(), de.to_string(), vers.to_string()));
+                    }
                     let aretes = store.edges_from(noeud, Direction::Outgoing);
                     // From one end to the other: the edges of a type were often written together, and the
                     // first ones may all be of one.
@@ -269,6 +278,11 @@ impl ObrainGraphStore {
                         if let (Some(relation), Some(to)) = (relation, etiquette(db, autre)) {
                             formes.insert((relation.to_string(), label.clone(), to));
                         }
+                    }
+                }
+                if let Some(comptes) = &mut comptes {
+                    for (relation, vus) in nommes {
+                        *comptes.entry(relation.to_string()).or_default() += vus * tous / lus;
                     }
                 }
                 labels.insert(label);

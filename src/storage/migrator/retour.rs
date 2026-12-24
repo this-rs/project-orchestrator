@@ -15,7 +15,7 @@ use super::{
     intern, is_a_date, props_of, ranges, read_ranges, DuringReturn, Losses, Tuning, RELS_BY_RANGE,
 };
 use crate::meilisearch::{Index, Indexes};
-use crate::obrain::{etiquettes, Documents, ObrainGraphStore};
+use crate::obrain::{etiquettes, tenus, Documents, ObrainGraphStore};
 use crate::storage::migrate::{GivenBack, PerTypeCounts};
 use anyhow::{ensure, Context, Result};
 use neo4rs::{query, BoltMap, BoltType, Graph, Row};
@@ -172,7 +172,7 @@ struct Given {
     /// The nodes that a link which obrain keeps as a name can lead to: by label, property and name.
     named: HashMap<((&'static str, &'static str), String), i64>,
     /// These links: which one, the node that holds it, and the name of the other end.
-    said: Vec<(&'static forme::Link, i64, String)>,
+    said: Vec<(&'static tenus::Link, i64, String)>,
     /// The names of two segments that follow each other.
     follow: Vec<(String, String)>,
 }
@@ -263,7 +263,7 @@ async fn give_labelled(
         quoted(&label)
     );
     let ids: HashMap<i64, i64> = run(graph, &cypher, batch).await?.into_iter().collect();
-    let names = forme::names_of(&label);
+    let names = tenus::names_of(&label);
     let mut vectors: BTreeMap<&'static str, Batch> = BTreeMap::new();
     for (i, (noeud, rendered)) in nodes.into_iter().enumerate() {
         let id = *ids.get(&(i as i64)).context("a node was given no id")?;
@@ -292,7 +292,7 @@ async fn give_labelled(
             given.named.insert((forme::SEGMENT, name), id);
         }
         given.follow.extend(forme::boundary(&label, said));
-        for link in forme::links_of(&label) {
+        for link in tenus::links_of(&label) {
             if let Some(name) = said(link.key) {
                 given.said.push((link, id, name));
             }
@@ -385,8 +385,8 @@ async fn give_links(
             let (Some(source), Some(destination)) = ends else {
                 continue;
             };
-            let named = forme::held_as_a_name(kind, &source, &destination);
-            if let Some(named) = named.filter(|_| kind != forme::DRAWN_TOO) {
+            let named = tenus::held_as_a_name(kind, &source, &destination);
+            if let Some(named) = named.filter(|_| kind != tenus::DRAWN_TOO) {
                 // It comes from the base that was copied, and obrain changes the name alone: once the name
                 // says no one, or someone else, this link is no more.
                 let (holder, other) = match named.towards_the_holder {

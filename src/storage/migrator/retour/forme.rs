@@ -1,5 +1,5 @@
-//! What Neo4j keeps otherwise than obrain does, the dates apart (`dates.rs`): what is not there, the vectors, and
-//! the links that obrain keeps as the name of one of their ends.
+//! What Neo4j keeps otherwise than obrain does, the dates and the links that obrain keeps as a name apart
+//! (`dates.rs`, `obrain/tenus.rs`): what is not there, the vectors, and what follows a segment of a conversation.
 
 use anyhow::{bail, Result};
 use obrain_common::types::Value;
@@ -109,145 +109,7 @@ pub(super) fn vector(label: &str, held: &BTreeMap<&str, &Value>) -> Result<Optio
     }))
 }
 
-// ── The links ───────────────────────────────────────────────────────────────
-
-/// A link of Neo4j that obrain keeps as a property of one of its ends, the holder: the name of the other.
-#[derive(Debug)]
-pub(super) struct Link {
-    pub kind: &'static str,
-    pub holder: &'static str,
-    pub key: &'static str,
-    /// The other end, and the property that has its name.
-    pub other: (&'static str, &'static str),
-    /// From the other end to the holder.
-    pub towards_the_holder: bool,
-}
-
-const fn to_the_holder(
-    other: (&'static str, &'static str),
-    kind: &'static str,
-    holder: &'static str,
-    key: &'static str,
-) -> Link {
-    Link {
-        kind,
-        holder,
-        key,
-        other,
-        towards_the_holder: true,
-    }
-}
-
-const fn from_the_holder(
-    holder: &'static str,
-    key: &'static str,
-    kind: &'static str,
-    other: (&'static str, &'static str),
-) -> Link {
-    Link {
-        kind,
-        holder,
-        key,
-        other,
-        towards_the_holder: false,
-    }
-}
-
-const PROJECT: (&str, &str) = ("Project", "id");
-const PLAN: (&str, &str) = ("Plan", "id");
-const TASK: (&str, &str) = ("Task", "id");
-const SESSION: (&str, &str) = ("ChatSession", "id");
-const PLAN_RUN: (&str, &str) = ("PlanRun", "run_id");
-const PROTOCOL: (&str, &str) = ("Protocol", "id");
-const PROTOCOL_RUN: (&str, &str) = ("ProtocolRun", "id");
-
-const LINKS: &[Link] = &[
-    to_the_holder(PROJECT, "HAS_PLAN", "Plan", "project_id"),
-    to_the_holder(PROJECT, "HAS_MILESTONE", "Milestone", "project_id"),
-    to_the_holder(PROJECT, "HAS_RELEASE", "Release", "project_id"),
-    to_the_holder(PROJECT, "HAS_ENVIRONMENT", "Environment", "project_id"),
-    to_the_holder(
-        ("Environment", "id"),
-        "HAS_DEPLOYMENT",
-        "Deployment",
-        "environment_id",
-    ),
-    from_the_holder("Deployment", "commit_sha", "DEPLOYS", ("Commit", "hash")),
-    to_the_holder(
-        ("Project", "slug"),
-        "HAS_CHAT_SESSION",
-        "ChatSession",
-        "project_slug",
-    ),
-    from_the_holder("SessionEpisode", "session_id", "EPISODE_OF", SESSION),
-    to_the_holder(PROJECT, "HAS_ALERT", "Alert", "project_id"),
-    to_the_holder(PROJECT, "HAS_PROFILE", "AnalysisProfile", "project_id"),
-    to_the_holder(PROJECT, "HAS_MCP_SERVER", "McpServer", "project_id"),
-    to_the_holder(
-        ("McpServer", "server_id"),
-        "EXPOSES",
-        "McpTool",
-        "server_id",
-    ),
-    from_the_holder("PlanRun", "plan_id", "RUNS", PLAN),
-    from_the_holder("AgentExecution", "run_id", "PART_OF", PLAN_RUN),
-    from_the_holder("AgentExecution", "task_id", "EXECUTES", TASK),
-    to_the_holder(TASK, "HAS_PLACE_EVENT", "ExecutionPlaceEvent", "task_id"),
-    from_the_holder("Trigger", "plan_id", "TRIGGERS", PLAN),
-    from_the_holder("TriggerFiring", "trigger_id", "FIRED_BY", ("Trigger", "id")),
-    from_the_holder("TriggerFiring", "plan_run_id", "STARTED", PLAN_RUN),
-    from_the_holder("RoutingDecision", "session_id", "ROUTED_FOR", SESSION),
-    from_the_holder("RoutingDecision", "task_id", "ROUTED_FOR", TASK),
-    from_the_holder("RoutingDecision", "run_id", "ROUTED_FOR", PLAN_RUN),
-    from_the_holder("Protocol", "project_id", "BELONGS_TO", PROJECT),
-    from_the_holder("Protocol", "skill_id", "BELONGS_TO_SKILL", ("Skill", "id")),
-    to_the_holder(PROTOCOL, "HAS_STATE", "ProtocolState", "protocol_id"),
-    to_the_holder(
-        PROTOCOL,
-        "HAS_TRANSITION",
-        "ProtocolTransition",
-        "protocol_id",
-    ),
-    from_the_holder("ProtocolRun", "protocol_id", "INSTANCE_OF", PROTOCOL),
-    from_the_holder("ProtocolRun", "parent_run_id", "CHILD_OF", PROTOCOL_RUN),
-    from_the_holder("ProtocolRun", "plan_id", "LINKED_TO_PLAN", PLAN),
-    from_the_holder("ProtocolRun", "task_id", "LINKED_TO_TASK", TASK),
-    to_the_holder(PROTOCOL_RUN, "HAS_RUNTIME_STATE", "RuntimeState", "run_id"),
-    from_the_holder(
-        "RuntimeState",
-        "generated_by",
-        "GENERATED_BY",
-        ("ProtocolState", "id"),
-    ),
-];
-
-/// The link that obrain draws as well: a plan can be of several projects, and names one.
-pub(super) const DRAWN_TOO: &str = "HAS_PLAN";
-
-/// The links that a node of this label holds the other end of.
-pub(super) fn links_of(label: &str) -> impl Iterator<Item = &'static Link> + '_ {
-    LINKS.iter().filter(move |link| link.holder == label)
-}
-
-/// The names by which a node of this label is the other end of a link.
-pub(super) fn names_of(label: &str) -> Vec<(&'static str, &'static str)> {
-    let mut names: Vec<_> = LINKS.iter().map(|link| link.other).collect();
-    names.sort_unstable();
-    names.dedup();
-    names.retain(|(of, _)| *of == label);
-    names
-}
-
-/// The link of this type between nodes of these labels, when obrain keeps it as a name.
-pub(super) fn held_as_a_name(kind: &str, source: &str, destination: &str) -> Option<&'static Link> {
-    LINKS.iter().find(|link| {
-        let ends = match link.towards_the_holder {
-            true => (link.other.0, link.holder),
-            false => (link.holder, link.other.0),
-        };
-        link.kind == kind && ends == (source, destination)
-    })
-}
+// ── The segments of a conversation ─────────────────────────────────────────
 
 /// A boundary of a conversation leads from a segment to the next: it names both, and the conversation.
 pub(super) const PRECEDES: &str = "PRECEDES";
@@ -270,36 +132,6 @@ pub(super) fn boundary(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_link_held_as_a_name_is_known_by_its_type_and_its_ends() {
-        let named =
-            |kind, from, to| held_as_a_name(kind, from, to).map(|link| (link.holder, link.key));
-        let of_project = named("BELONGS_TO", "Protocol", "Project");
-        assert_eq!(of_project, Some(("Protocol", "project_id")));
-        assert_eq!(
-            named("HAS_RELEASE", "Project", "Release"),
-            Some(("Release", "project_id"))
-        );
-        assert_eq!(
-            named("ROUTED_FOR", "RoutingDecision", "Task"),
-            Some(("RoutingDecision", "task_id"))
-        );
-        for (kind, from, to) in [
-            ("BELONGS_TO", "Skill", "Project"),
-            ("BELONGS_TO", "Project", "Protocol"),
-            ("HAS_TASK", "Plan", "Task"),
-        ] {
-            assert_eq!(named(kind, from, to), None, "{kind} {from} {to}");
-        }
-        assert!(LINKS.iter().any(|link| link.kind == DRAWN_TOO));
-        assert_eq!(
-            names_of("Project"),
-            [("Project", "id"), ("Project", "slug")]
-        );
-        assert_eq!(names_of("Commit"), [("Commit", "hash")]);
-        assert_eq!(links_of("RoutingDecision").count(), 3);
-    }
 
     #[test]
     fn a_boundary_names_two_segments_of_its_conversation() {
