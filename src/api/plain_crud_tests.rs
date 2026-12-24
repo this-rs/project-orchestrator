@@ -1,6 +1,6 @@
-//! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles and the releases:
-//! statuses, bodies, events. Each was written while `handlers.rs` served it, to hold unchanged once this-rs does
-//! (`src/modules/`).
+//! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases and
+//! the milestones: statuses, bodies, events. Each was written while `handlers.rs` served it, to hold unchanged once
+//! this-rs does (`src/modules/`).
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -18,7 +18,8 @@ use crate::neo4j::mock::MockGraphStore;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 use crate::test_helpers::{
-    router_with_auth_and_events, test_bearer_token, test_commit, test_plan, test_project, test_task,
+    router_with_auth_and_events, test_bearer_token, test_commit, test_plan, test_project,
+    test_step, test_task,
 };
 
 struct Api {
@@ -338,4 +339,100 @@ async fn the_releases_of_a_project() {
         .await;
     let none = format!("Project {nobody} not found");
     assert_eq!(refused, error(StatusCode::NOT_FOUND, &none));
+}
+
+#[tokio::test]
+async fn the_milestones_of_a_project() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, plan, task) = (test_project(), test_plan(), test_task());
+    let step = test_step(1, "the first step");
+    graph.create_project(&project).await.unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    graph.create_step(task.id, &step).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let of_project = format!("/api/projects/{}/milestones", project.id);
+    assert_eq!(api.get(&of_project).await.1["items"], json!([]));
+
+    let asked = json!({"title": "Alpha", "target_date": "2027-01-01T00:00:00Z"});
+    let (status, made) = api.ask("POST", &of_project, Some(asked)).await;
+    let id = made["id"].clone();
+    let whole = json!({
+        "id": id, "title": "Alpha", "description": null, "status": "open", "project_id": project.id,
+        "target_date": "2027-01-01T00:00:00Z", "closed_at": null, "created_at": made["created_at"],
+    });
+    assert_eq!((status, &made), (200, &whole));
+    let payload = json!({"title": "Alpha", "description": null});
+    api.told("milestone", "created", &id, payload, Some(project.id));
+    let listed = json!({"items": [made], "total": 1, "limit": 50, "offset": 0, "has_more": false});
+    assert_eq!(api.get(&of_project).await, (200, listed));
+    let closed = format!("{of_project}?status=closed");
+    assert_eq!(api.get(&closed).await.1["items"], json!([]));
+
+    let one = format!("/api/milestones/{}", id.as_str().unwrap());
+    let progress = |pending: u32| json!({"total": pending, "completed": 0, "in_progress": 0, "pending": pending, "percentage": 0.0});
+    let alone = json!({"milestone": made, "plans": [], "tasks": [], "progress": progress(0)});
+    assert_eq!(api.get(&one).await, (200, alone));
+
+    let done = (204, Value::Null);
+    let title = json!({"title": "The first"});
+    assert_eq!(api.ask("PATCH", &one, Some(title)).await, done);
+    let payload = json!({"title": "The first", "description": null});
+    api.told("milestone", "updated", &id, payload, None);
+    let closing = json!({"status": "closed"});
+    assert_eq!(api.ask("PATCH", &one, Some(closing)).await, done);
+    let payload = json!({"old_status": "open", "new_status": "closed"});
+    api.told("milestone", "status_changed", &id, payload, None);
+    assert_eq!(api.get(&closed).await.1["total"], 1);
+
+    for (kind, other) in [("task", task.id), ("plan", plan.id)] {
+        let body = json!({ format!("{kind}_id"): other });
+        let link = format!("{one}/{kind}s");
+        assert_eq!(api.ask("POST", &link, Some(body)).await, done);
+        let to = json!({"entity_type": kind, "entity_id": other});
+        api.said("milestone", "linked", &id, |event| event["related"] == to);
+    }
+    let step = json!({
+        "id": step.id, "order": 1, "description": "the first step", "status": "pending", "verification": null,
+    });
+    let tasks = json!([{
+        "id": task.id, "title": "Test Task", "description": "Implement test functionality", "status": "pending",
+        "priority": 5, "tags": ["test"], "created_at": task.created_at.to_rfc3339(), "completed_at": null,
+        "steps": [step],
+    }]);
+    let plans = json!([{"id": plan.id, "title": "Test Plan", "status": "draft", "tasks": tasks}]);
+    let held = api.get(&one).await.1;
+    assert_eq!(held["plans"], plans);
+    assert_eq!(held["progress"], progress(1));
+    assert_eq!(held["tasks"][0]["id"], json!(task.id));
+    let light = api.get(&format!("{one}?include_tasks=false")).await.1;
+    assert_eq!(light["plans"], plans);
+    assert_eq!(light["tasks"], json!([]));
+    let counted = api.get(&format!("{one}/progress")).await;
+    assert_eq!(counted, (200, progress(1)));
+
+    let link = format!("{one}/plans/{}", plan.id);
+    assert_eq!(api.ask("DELETE", &link, None).await, done);
+    let payload = json!({ "plan_id": plan.id });
+    api.told("milestone", "unlinked", &id, payload, None);
+    assert_eq!(api.ask("DELETE", &one, None).await, done);
+    api.told("milestone", "deleted", &id, Value::Null, None);
+    let none = error(StatusCode::NOT_FOUND, "Milestone not found");
+    assert_eq!(api.get(&one).await, none);
+
+    // The milestone of a workspace says what it holds in the same words.
+    let named = Some(json!({"name": "Team"}));
+    let (_, workspace) = api.ask("POST", "/api/workspaces", named).await;
+    let slug = workspace["slug"].as_str().unwrap();
+    let of_workspace = format!("/api/workspaces/{slug}/milestones");
+    let titled = Some(json!({"title": "Beta"}));
+    let (status, mut made) = api.ask("POST", &of_workspace, titled).await;
+    assert_eq!(status, 201);
+    let one = format!("/api/workspace-milestones/{}", made["id"].as_str().unwrap());
+    let body = Some(json!({ "plan_id": plan.id }));
+    let linked = api.ask("POST", &format!("{one}/plans"), body).await;
+    assert_eq!(linked, (201, Value::Null));
+    made["plans"] = plans;
+    made["progress"] = progress(1);
+    assert_eq!(api.get(&one).await, (200, made));
 }
