@@ -378,6 +378,18 @@ fn ancres(db: &ObrainDB, etat: &Etat, note: Uuid) -> Result<Vec<NoteAnchor>> {
     Ok(ancres)
 }
 
+/// The files and the symbols that a note is anchored to: what a skill tells of its notes. The blocks are
+/// left out, as by Neo4j.
+pub(in crate::obrain) fn ancres_dans_le_code(
+    db: &ObrainDB,
+    etat: &Etat,
+    note: Uuid,
+) -> Result<Vec<NoteAnchor>> {
+    let mut ancres = ancres(db, etat, note)?;
+    ancres.retain(|a| est_du_code(&a.entity_type) && a.entity_type != EntityType::Impl);
+    Ok(ancres)
+}
+
 /// What is searched of a note. As when it is written: without its anchors when a part of them is not
 /// served, and without a project when it has none.
 pub(in crate::obrain) fn document_de_la_note(

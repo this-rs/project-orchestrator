@@ -216,6 +216,25 @@ pub(crate) fn note_update_set_clauses(
     set_clauses
 }
 
+/// An anchor, as the link of its note says it. A link that has no date is as of now.
+pub(super) fn an_anchor(
+    entity_type: EntityType,
+    entity_id: String,
+    signature_hash: Option<String>,
+    body_hash: Option<String>,
+    last_verified: Option<String>,
+) -> NoteAnchor {
+    let verified = last_verified.and_then(|at| at.parse().ok());
+    NoteAnchor {
+        entity_type,
+        entity_id,
+        signature_hash: signature_hash.filter(|s| !s.is_empty()),
+        body_hash: body_hash.filter(|s| !s.is_empty()),
+        last_verified: verified.unwrap_or_else(chrono::Utc::now),
+        is_valid: true,
+    }
+}
+
 impl Neo4jClient {
     // ========================================================================
     // Knowledge Note operations
@@ -2248,7 +2267,7 @@ impl Neo4jClient {
                    coalesce(e.id, e.path, e.hash) AS entity_id,
                    r.signature_hash AS sig_hash,
                    r.body_hash AS body_hash,
-                   r.last_verified AS last_verified
+                   toString(r.last_verified) AS last_verified
             "#,
         )
         .param("id", note_id.to_string());
@@ -2258,26 +2277,17 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let entity_type_str: String = row.get("entity_type")?;
-            let entity_id: String = row.get("entity_id")?;
-            let sig_hash: Option<String> = row.get("sig_hash").ok();
-            let body_hash: Option<String> = row.get("body_hash").ok();
-            let last_verified: String = row
-                .get::<String>("last_verified")
-                .unwrap_or_else(|_| chrono::Utc::now().to_rfc3339());
-
             let entity_type = entity_type_str
                 .to_lowercase()
                 .parse::<EntityType>()
                 .unwrap_or(EntityType::File);
-
-            anchors.push(NoteAnchor {
+            anchors.push(an_anchor(
                 entity_type,
-                entity_id,
-                signature_hash: sig_hash.filter(|s| !s.is_empty()),
-                body_hash: body_hash.filter(|s| !s.is_empty()),
-                last_verified: last_verified.parse().unwrap_or_else(|_| chrono::Utc::now()),
-                is_valid: true,
-            });
+                row.get("entity_id")?,
+                row.get("sig_hash").ok(),
+                row.get("body_hash").ok(),
+                row.get("last_verified").ok(),
+            ));
         }
 
         Ok(anchors)

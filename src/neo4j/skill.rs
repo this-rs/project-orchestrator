@@ -449,7 +449,7 @@ impl Neo4jClient {
         &self,
         skill_id: Uuid,
     ) -> Result<(Vec<Note>, Vec<DecisionNode>)> {
-        use crate::notes::models::{EntityType as NoteEntityType, NoteAnchor};
+        use crate::notes::models::EntityType as NoteEntityType;
 
         // Get member notes WITH inline anchors (avoids N+1 queries).
         // OPTIONAL MATCH loads LINKED_TO targets in a single query.
@@ -457,7 +457,7 @@ impl Neo4jClient {
         let notes_q = query(
             r#"
             MATCH (n:Note)-[:MEMBER_OF]->(s:Skill {id: $skill_id})
-            OPTIONAL MATCH (n)-[:LINKED_TO]->(e)
+            OPTIONAL MATCH (n)-[r:LINKED_TO]->(e)
             WITH n, collect(DISTINCT {
                 entity_type: CASE
                     WHEN e:File THEN 'file'
@@ -467,7 +467,10 @@ impl Neo4jClient {
                     WHEN e:Enum THEN 'enum'
                     ELSE 'unknown'
                 END,
-                entity_id: coalesce(e.path, e.id, '')
+                entity_id: coalesce(e.path, e.id, ''),
+                signature_hash: r.signature_hash,
+                body_hash: r.body_hash,
+                last_verified: toString(r.last_verified)
             }) AS anchors
             RETURN n, anchors
             ORDER BY n.energy DESC, n.id DESC
@@ -488,14 +491,10 @@ impl Neo4jClient {
             if let Ok(anchors_val) = row.get::<serde_json::Value>("anchors") {
                 if let Some(anchor_list) = anchors_val.as_array() {
                     for anchor_val in anchor_list {
-                        let entity_type_str = anchor_val
-                            .get("entity_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        let entity_id = anchor_val
-                            .get("entity_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let said = |key: &str| anchor_val.get(key).and_then(|v| v.as_str());
+                        let text = |key: &str| said(key).map(str::to_string);
+                        let entity_type_str = said("entity_type").unwrap_or("unknown");
+                        let entity_id = said("entity_id").unwrap_or("");
                         // Skip empty/unknown anchors (from notes with no LINKED_TO)
                         if entity_id.is_empty() || entity_type_str == "unknown" {
                             continue;
@@ -508,8 +507,13 @@ impl Neo4jClient {
                             "enum" => NoteEntityType::Enum,
                             _ => continue,
                         };
-                        note.anchors
-                            .push(NoteAnchor::new(entity_type, entity_id.to_string()));
+                        note.anchors.push(super::note::an_anchor(
+                            entity_type,
+                            entity_id.to_string(),
+                            text("signature_hash"),
+                            text("body_hash"),
+                            text("last_verified"),
+                        ));
                     }
                 }
             }
