@@ -1,6 +1,6 @@
 # 08 — Les routes REST de PO exprimées comme descripteurs this-rs
 
-> **24/12/2026** : le premier domaine (environnements et déploiements) est servi par this-rs, dans `src/modules/`. Deux points de l'analyse ci-dessous ont été tranchés autrement. L'API de PO n'a pas bougé (ni 201, ni enveloppe `data`) : un module apporte ses propres routes, ce que le cadre prévoit pour un projet qui a déjà une API. Et aucun `ModuleDescriptor` n'est publié : this-rs impose à toute entité des champs que PO ne garde pas (`updated_at`, `deleted_at`, `status`). Le suivi est dans `CONSOLIDATION.md`.
+> **24/12/2026** : le premier lot (§6 : environnements et déploiements, contraintes, crochets, profils d'analyse) est servi par this-rs, dans `src/modules/`. Deux points de l'analyse ci-dessous ont été tranchés autrement. L'API de PO n'a pas bougé (ni 201, ni enveloppe `data`) : un module apporte ses propres routes, ce que le cadre prévoit pour un projet qui a déjà une API. Et aucun `ModuleDescriptor` n'est publié : this-rs impose à toute entité des champs que PO ne garde pas (`updated_at`, `deleted_at`, `status`). Le suivi est dans `CONSOLIDATION.md`.
 
 Analyse en lecture seule (aucun build, aucun git). Comptes produits par un script d'extraction des `.route(` de `backend/src/api/routes.rs` (script et sortie dans le scratchpad de session, non versionnés), puis classés par règles + mesure de chaque handler (longueur, émissions d'événements). Les règles sont données plus bas : la classification est **reproductible, pas intuitive**, mais c'est une heuristique — voir « Limites ».
 

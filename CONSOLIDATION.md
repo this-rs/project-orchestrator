@@ -126,7 +126,8 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 
 | Domaine | Routes | Depuis |
 |---|---|---|
-| environnements et déploiements | 5 sur 499 | 24/12 |
+| environnements et déploiements | 5 | 24/12 |
+| contraintes d'un plan, crochets de cycle de vie, profils d'analyse | 6 | 24/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
