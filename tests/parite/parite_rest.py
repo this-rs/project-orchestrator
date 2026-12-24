@@ -12,7 +12,7 @@ mêmes données, rendent les mêmes réponses.
     parite_rest.py rejouer  <url de la source> <url de la copie> <journal> [<rapport.md>]
     parite_rest.py repeter  copie    <orchestrator> <dossier>
     parite_rest.py repeter  lectures <orchestrator> <dossier> <journal>
-    parite_rest.py repeter  retour   <orchestrator> <dossier> <journal>
+    parite_rest.py repeter  retour   <orchestrator> <dossier> [<journal>]
 
 `peupler` écrit un monde par les routes du serveur (`monde.py`) : un projet dont le code est celui du dépôt
 donné, ce qui l'entoure, et des conversations avec le modèle de `modele_d_essai.py`. Il échoue si une écriture

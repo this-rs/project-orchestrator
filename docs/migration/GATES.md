@@ -404,33 +404,53 @@ qui l'ait écrit. Il n'y a plus de cas où le retour est une simple variable : P
 
 ### La répétition de la bascule (G7 à G10, sur la vraie base)
 
-Tout ce que la CI prouve sur une petite base se joue sur une copie de la vraie, en trois commandes. Il faut :
-
-- le journal d'un jour de PO, gardé avec `RUST_LOG=info,tower_http=debug` ;
-- une copie du Neo4j et une du Meilisearch, prises PO arrêté et servies sur d'autres ports que ceux qui servent ;
-- pour la troisième, un Neo4j et un Meilisearch vides ;
-- PO compilé avec Obrain : `cargo build --release --features obrain-backend` ;
-- de la place : environ 12 Go pour la base Obrain, et autant pendant le retour.
+Tout ce que la CI prouve sur une petite base se joue sur une copie de la vraie, en une commande, sur la machine où sont
+ses conteneurs :
 
 ```
-export NEO4J_URI=<la copie> NEO4J_USER=… NEO4J_PASSWORD=… MEILISEARCH_URL=<la copie> MEILISEARCH_KEY=…
-repeter() { python3 tests/parite/parite_rest.py repeter "$1" target/release/orchestrator <dossier> "${@:2}"; }
-
-repeter copie                 # copie, relit, compare ; combien de temps, de mémoire, de disque
-repeter lectures <journal>    # le jour rejoué sur Neo4j et sur sa copie, chaque divergence classée
-export NEO4J_URI=<le Neo4j vide> MEILISEARCH_URL=<le Meilisearch vide>
-repeter retour <journal>      # rend tout, relit, compare, et rejoue le jour encore
+scripts/repeter-la-bascule.sh <orchestrator> <dossier> [<journal>]
 ```
 
-`<dossier>/repetition.md` garde les mesures. Chaque commande finit en échec si quelque chose diffère.
+PO est arrêté avant ; la commande refuse s'il est encore relié à son Neo4j. Puis :
+
+1. elle arrête les conteneurs de Neo4j et de Meilisearch, copie leurs données et les relance. **PO peut repartir dès
+   qu'elle le dit** : elle ne touche plus qu'aux copies ;
+2. elle copie cette base dans Obrain, relit et compare, puis redémarre PO dessus ;
+3. avec le journal d'un jour de PO, gardé avec `RUST_LOG=info,tower_http=debug`, elle en pose les lectures aux deux
+   bases et classe chaque divergence. Sans journal, elle passe ;
+4. elle rend tout à un Neo4j et à un Meilisearch vides, relit, compare, et rejoue le journal encore ;
+5. elle enlève ses conteneurs. `<dossier>/repetition.md` garde les durées, la mémoire et le disque. Elle finit en échec
+   si quelque chose diffère.
+
+Il faut de la place pour les copies et trois fois la base de Neo4j, et 4 Go de mémoire libre à Docker. S'il en manque,
+elle le dit avant de rien arrêter.
+
+**Sur un Mac où PO est lancé par launchd.** Il n'a rien à compiler : l'étiquette `po-obrain-mac`, posée sur la PR de la
+migration, fait compiler PO avec Obrain pour Apple Silicon.
+
+```
+gh run download <exécution> -R this-rs/project-orchestrator -n po-obrain-mac && tar xzf po-obrain-mac.tar.gz
+launchctl bootout gui/$UID/land.ffs.orchestrator
+scripts/repeter-la-bascule.sh ./orchestrator ~/po-repetition
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/land.ffs.orchestrator.plist   # dès qu'elle le dit
+```
+
+Pour avoir un jour de lectures, la veille :
+
+```
+launchctl setenv RUST_LOG info,tower_http=debug && launchctl kickstart -k gui/$UID/land.ffs.orchestrator
+```
+
+Le journal est alors `/tmp/orchestrator.log`, le troisième argument de la commande. PO le raccourcit quand il repart : elle
+le copie avant.
 
 **Rien ne part deux fois.** Les PO de la répétition démarrent avec `serve --read-only` : ils refusent toute écriture, et ne
 lancent ni plan programmé, ni tour d'agent interrompu, ni déclencheur, ni serveur MCP, ni entretien. Sans cela, un second
 PO sur les mêmes données referait ce que le premier a commencé. Une adresse sur le port de ce qui sert est refusée.
 
-La CI joue ces mêmes commandes à chaque PR qui touche la copie ou le banc, sur la petite base. Elle est sous Linux, et la
-vraie base sur un Mac : poser l'étiquette `mac` sur une PR les joue sur Apple Silicon, avec les suites d'Obrain, et avec le
-Python et les outils qu'un Mac a d'origine (`.github/workflows/repetition-mac.yml`).
+La CI joue cette commande à chaque PR qui touche la copie ou le banc, sur la petite base et sous Linux. L'étiquette `mac`
+en joue les étapes sur Apple Silicon, avec les suites d'Obrain, et avec le Python et les outils qu'un Mac a d'origine
+(`.github/workflows/repetition-mac.yml`).
 
 ### G11 — stabilité des tests
 `kill9_during_creations…` échouait au hasard, de trois façons :
