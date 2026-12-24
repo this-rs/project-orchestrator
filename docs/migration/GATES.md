@@ -49,7 +49,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 268 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)** |
-| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s) et la première recherche d'un appelant (6 s) croissent avec la base |
+| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
@@ -248,7 +248,19 @@ démontre pas une copie « strictement identique » à la source. Trois points p
    PAS affirmé. Sont démontrés par des tests sans Neo4j (en CI) : le refus d'une source dont les
    comptes ont bougé et le refus d'une copie que PO ouvre en quarantaine. Le refus d'un nœud
    supprimé pendant la copie n'est testé qu'avec un Neo4j jetable
-   (`a_node_deleted_during_the_copy_fails_it_by_name`, `--ignored`, hors CI).
+   (`a_node_deleted_during_the_copy_fails_it_by_name`, job `Parité REST`).
+
+**La copie prend sa place d'un coup (23/12/2026).** Elle se fait à côté de `storage.obrain_path`, dans
+`.<nom>.po-copy`. Une fois entière, relue, complétée et marquée, elle prend le nom de la base par un seul
+renommage. Avant cela, rien n'est à l'endroit où PO cherche sa base.
+
+- **Une copie qui échoue** est effacée par le démarrage qui l'a faite, et PO reste sur Neo4j.
+- **Un PO tué pendant la copie** laisse ce répertoire. Aucun démarrage ne le sert ni ne l'efface : chacun le nomme
+  et dit de l'effacer, PO reste sur Neo4j, et un démarrage direct sur Obrain est refusé, même s'il a le droit de
+  créer une base. `tests/obrain_publication.rs` tue un vrai processus à trois moments de la copie.
+- **Ce qui serait arrivé entre-temps** à la place de la base est gardé : le renommage ne remplace qu'un répertoire
+  absent ou vide. Une base à la racine d'un volume monté ne peut pas être remplacée ainsi : c'est dit avant de
+  copier, et il faut nommer un répertoire dans ce volume.
 
 Rejouer : le workflow `Parité REST`, ou l'en-tête de `tests/obrain_migrateur.rs` (Neo4j jetable sur 27688,
 jamais 7687).
@@ -296,7 +308,8 @@ l'écriture au bout de douze minutes : elle en était encore au code, et la mém
 Ce qui croît encore avec la base :
 
 - **l'ouverture** : elle relit les fichiers, les notes, les plans et les sessions, et les liens de chaque session ;
-- **la première recherche d'un appelant** après un démarrage : 6 s, le temps de lire tous les noms ;
+- **la première recherche d'un symbole par son nom** après un démarrage : 6 s, le temps de lire tous les noms. PO la
+  fait lui-même dès qu'il démarre ; qui cherche avant la fin attend ;
 - **les notes proches d'un vecteur, partout** : chaque vecteur est comparé ;
 - **le premier décompte d'événements** : 0,1 s.
 

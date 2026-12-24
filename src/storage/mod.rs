@@ -10,13 +10,6 @@ use crate::neo4j::traits::*;
 pub mod migrate;
 #[cfg(feature = "obrain-backend")]
 pub mod migrator;
-/// Fail-closed publication components (protocol v6 + v6.1 + v6.2). NOT wired into startup.
-/// `renameat_with` (RENAME_EXCL / RENAME_NOREPLACE) exists only on Linux and Apple targets.
-#[cfg(all(
-    feature = "obrain-backend",
-    any(target_os = "linux", target_vendor = "apple")
-))]
-pub mod publish;
 
 use std::sync::Arc;
 
@@ -100,35 +93,20 @@ fn obrain_dir(config: &Config) -> Option<std::path::PathBuf> {
     (!path.is_empty()).then(|| std::path::PathBuf::from(crate::expand_tilde(path)))
 }
 
-/// Refuse to serve `path` while a publication of it is unfinished (D03): a staging
-/// sibling, or the pending witness, is a state `storage::publish` has not closed.
-/// Read-only: nothing is created, moved or removed, and the target is not opened.
+/// Refuse to serve `path` when a copy that was to take its place stopped before it was whole: what is there,
+/// if anything, is not what was to be served. Reads only.
 #[cfg(feature = "obrain-backend")]
-fn refuse_unfinished_publication(path: &std::path::Path) -> Result<()> {
-    let absolute = std::path::absolute(path)?;
-    // A missing parent has no sibling to scan; the open decides about the base itself.
-    if absolute.parent().is_none_or(|p| !p.is_dir()) {
-        return Ok(());
+fn refuse_unfinished_copy(path: &std::path::Path) -> Result<()> {
+    if let Some(left) = migrate::unfinished_copy(path)? {
+        bail!(
+            "storage backend '{OBRAIN_BACKEND}': a copy into {} stopped before it was whole, or another PO \
+             is making it now, in {}. Nothing was opened or modified. If no PO is copying, delete that \
+             directory",
+            path.display(),
+            left.display()
+        );
     }
-    let traces = publish::scanner_traces(&absolute)
-        .map_err(|e| anyhow::anyhow!("storage backend 'obrain': publication scan failed: {e}"))?;
-    if traces.stagings.is_empty() && !traces.temoin && !traces.temoin_tmp {
-        return Ok(());
-    }
-    let stagings: Vec<String> = traces
-        .stagings
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    bail!(
-        "storage backend 'obrain': publication inachevée at {} — refusing to serve it \
-         (stagings: [{}], pending witness: {}, temporary witness: {}); nothing was opened \
-         or modified. Resolve the publication first.",
-        absolute.display(),
-        stagings.join(", "),
-        traces.temoin,
-        traces.temoin_tmp
-    )
+    Ok(())
 }
 
 impl StorageBackend {
@@ -298,7 +276,7 @@ impl StorageBackend {
                 bail!("storage way back refused: storage.obrain_path does not name the base to give back");
             };
             #[cfg(feature = "obrain-backend")]
-            refuse_unfinished_publication(&base)?;
+            refuse_unfinished_copy(&base)?;
             let scope = gate.enter();
             migrate::run_return(&base, migrator, &scope).await?;
             tracing::info!(base = %base.display(),
@@ -481,11 +459,9 @@ impl StorageBackend {
         };
         let path = std::path::PathBuf::from(crate::expand_tilde(path));
 
-        // Fail closed on an unfinished publication (D03): a direct start never serves a
-        // target whose staging or pending witness is still beside it. A disposable run
-        // mounts its own scratch copy, never the configured target. Read-only scan.
+        // A disposable run serves its own scratch copy, never the configured target.
         if scratch.is_none() {
-            refuse_unfinished_publication(&path)?;
+            refuse_unfinished_copy(&path)?;
         }
 
         // obrain opens synchronously (mmap, WAL replay, index rebuild).
@@ -516,6 +492,12 @@ impl StorageBackend {
             path = %store.chemin().display(),
             "storage backend: obrain (not a production mode)"
         );
+        match store.semer_les_profils().await {
+            Ok(0) => {}
+            Ok(written) => tracing::info!(written, "obrain: built-in analysis profiles written"),
+            // As on Neo4j: PO starts without them.
+            Err(e) => tracing::warn!("obrain: built-in analysis profiles not written: {e:#}"),
+        }
 
         let search: Arc<dyn SearchStore> = Arc::new(store.recherche());
         let trajectories = Arc::new(store.trajectoires());
@@ -805,6 +787,51 @@ mod tests {
         assert!(!trace.exists());
     }
 
+    /// PO comes with analysis profiles: a base has them as soon as it is served, as this version has them, and
+    /// keeps its own.
+    #[cfg(feature = "obrain-backend")]
+    #[tokio::test]
+    async fn obrain_serves_the_profiles_that_po_comes_with() {
+        use crate::graph::models::{builtin_profiles, AnalysisProfile};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = migrating_config(OBRAIN_BACKEND, dir.path());
+        config.storage_migration.from = None;
+        config.storage_obrain_create = true;
+        let said = |profiles: &[AnalysisProfile]| {
+            let said = profiles
+                .iter()
+                .map(|p| serde_json::to_value(p).unwrap().to_string());
+            said.collect::<std::collections::BTreeSet<_>>()
+        };
+        let mut expected = builtin_profiles();
+        for start in 0..2 {
+            let backend = StorageBackend::from_config(&config).await.unwrap();
+            let profiles = backend.graph.list_analysis_profiles(None).await.unwrap();
+            assert_eq!(profiles.len(), expected.len(), "start {start}");
+            assert_eq!(said(&profiles), said(&expected), "start {start}");
+            if start == 0 {
+                // One as an older version of PO had it, and one of someone.
+                let older = AnalysisProfile {
+                    description: Some("as it was".to_string()),
+                    ..expected[1].clone()
+                };
+                let mine = AnalysisProfile {
+                    id: "mine".to_string(),
+                    is_builtin: false,
+                    ..expected[0].clone()
+                };
+                for profile in [&older, &mine] {
+                    backend
+                        .graph
+                        .create_analysis_profile(profile)
+                        .await
+                        .unwrap();
+                }
+                expected.push(mine);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_way_back_that_says_two_things_or_names_no_base_is_refused() {
         let (gate, dir) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
@@ -918,12 +945,6 @@ mod tests {
             std::fs::read_link(&trace).unwrap().as_path(),
             std::path::Path::new("absent")
         );
-        std::fs::remove_file(&trace).unwrap();
-
-        let attestation = dir.path().join(".target.po-publish-attested");
-        std::fs::write(&attestation, b"fixture de trace").unwrap();
-        refuser_avant_connexion(&config, &ecoute, "trace de publication").await;
-        assert_eq!(std::fs::read(attestation).unwrap(), b"fixture de trace");
     }
 
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]

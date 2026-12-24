@@ -17,6 +17,8 @@
 //!   the target AFTER a passed verification makes the migration happen once; a
 //!   target that holds data without the marker is a named refusal; a migration
 //!   is serialized across processes by a file lock ([`LOCK_SUFFIX`]);
+//! - the **publication**: a copy is made beside the target ([`COPY_SUFFIX`]) and takes its name once
+//!   it is whole, verified and marked. Until then nothing is at the target;
 //! - the **way back** ([`run_return`]): the whole target is given to an empty
 //!   source, verified, then marked ([`RETURNED_MARKER`]): it is not served again.
 //!
@@ -65,6 +67,10 @@ const MARKER_VERSION: u64 = 2;
 /// lives NEXT TO the target directory (`<parent>/.<name>.po-migration.lock`),
 /// never inside it, so it never makes the target look non-empty.
 pub const LOCK_SUFFIX: &str = ".po-migration.lock";
+
+/// Suffix of the directory where a copy is made, next to the target
+/// (`<parent>/.<name>.po-copy`). It is never served there: one rename makes it the target.
+pub const COPY_SUFFIX: &str = ".po-copy";
 
 // ── Read-only gate ─────────────────────────────────────────────────────────
 
@@ -302,9 +308,16 @@ pub fn decide(
 /// The data-copy seam. The real migrator (reading Neo4j, writing obrain) is
 /// `storage::migrator::Neo4jToObrain` (feature `obrain-backend`); PO drives it
 /// through this trait and owns the gate and the decision. An implementation READS the source and WRITES only to
-/// `dest`: the source is never modified.
+/// `dest`: the source is never modified, but for the repairs that PO makes there each time it starts
+/// ([`Migrator::repair_source`]).
 #[async_trait::async_trait]
 pub trait Migrator: Send + Sync {
+    /// Repairs in the source what PO repairs there when it starts on it. They are written for the source
+    /// alone: once copied, nothing would ever make them. An error leaves PO on the source, where the next
+    /// start tries again. The default has none.
+    async fn repair_source(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Per-type counts of the source.
     async fn source_counts(&self) -> anyhow::Result<PerTypeCounts>;
     /// Copy the source into `dest` (an existing, empty directory owned by the
@@ -392,6 +405,15 @@ pub enum StartupOutcome {
     StayOnSource { reason: String },
 }
 
+/// A name next to a target directory: `<parent>/.<name><suffix>`.
+fn beside(dest: &Path, suffix: &str) -> PathBuf {
+    let name = dest.file_name().unwrap_or_else(|| "target".as_ref());
+    let mut beside = std::ffi::OsString::from(".");
+    beside.push(name);
+    beside.push(suffix);
+    dest.with_file_name(beside)
+}
+
 /// The cross-process lock of a migration into one target directory. Held for
 /// its lifetime; the OS releases it if the process dies.
 #[derive(Debug)]
@@ -403,11 +425,7 @@ pub struct MigrationLock {
 impl MigrationLock {
     /// The lock file of a target directory: next to it, never inside it.
     pub fn path_for(dest: &Path) -> PathBuf {
-        let name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "target".to_string());
-        dest.with_file_name(format!(".{name}{LOCK_SUFFIX}"))
+        beside(dest, LOCK_SUFFIX)
     }
 
     /// Take the lock, or refuse by name when another process holds it (two
@@ -493,7 +511,7 @@ fn lire_autorite_cible(dest: &Path) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsStr;
 
     let ouvrir = |path: &Path| {
         rustix::fs::open(
@@ -552,34 +570,6 @@ fn lire_autorite_cible(dest: &Path) -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     }
 
-    if let (Some(parent), Some(nom)) = (chemin.parent(), chemin.file_name()) {
-        if !parent.try_exists()? {
-            return Ok(());
-        }
-        let fd = ouvrir(&std::fs::canonicalize(parent)?)?;
-        for suffixe in [
-            ".po-publish-attested",
-            ".po-publish-attested.tmp",
-            ".po-publish-pending",
-            ".po-publish-pending.tmp",
-        ] {
-            let mut trace = OsString::from(".");
-            trace.push(nom);
-            trace.push(suffixe);
-            verifier(
-                &fd,
-                &trace,
-                "trace de publication : autorité non réconciliée",
-            )?;
-        }
-        #[cfg(feature = "obrain-backend")]
-        {
-            let traces = super::publish::scanner_traces(&chemin)?;
-            if !traces.stagings.is_empty() || traces.temoin || traces.temoin_tmp {
-                bail!("publication inachevée : autorité non réconciliée");
-            }
-        }
-    }
     Ok(())
 }
 
@@ -695,39 +685,77 @@ fn returned_marker_remedy(marker: &Path) -> String {
     )
 }
 
-/// Remove what a failed copy left in `dest` (a directory the migration found
-/// empty and created or filled under the lock), so the next start can retry
-/// instead of refusing. Best effort: `Err` carries what could not be removed.
-fn clean_failed_copy(dest: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(dest).map_err(|e| e.to_string())?;
-    for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let r = if path.is_dir() && !path.is_symlink() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        r.map_err(|e| format!("{}: {e}", path.display()))?;
+/// Where a target really is: a copy made beside it has to take its name.
+fn place_of(dest: &Path) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match std::fs::canonicalize(dest) {
+        Err(e) if absent(&e) => match dest.symlink_metadata() {
+            Err(e) if absent(&e) => Ok(std::path::absolute(dest)?),
+            _ => anyhow::bail!("{} is a link that leads nowhere", dest.display()),
+        },
+        place => place.with_context(|| format!("finding {}", dest.display())),
     }
-    Ok(())
 }
 
-/// Read the source, copy into `dest` (created empty if absent), read the
-/// target back, verify per type, then complete the copy ([`Migrator::complete`]).
-/// ALWAYS copies and verifies, an empty source included: an empty source only
-/// allows a target that reads back empty too.
-/// `Ok` = parity (the source counts); `Err` = the named reason it did not.
-async fn copy_and_verify(
+/// The copy that a start left beside `dest` without finishing it. Nothing serves it, nor deletes it.
+pub(super) fn unfinished_copy(dest: &Path) -> anyhow::Result<Option<PathBuf>> {
+    use anyhow::Context;
+    let copy = beside(&place_of(dest)?, COPY_SUFFIX);
+    match copy.symlink_metadata() {
+        Ok(_) => Ok(Some(copy)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", copy.display())),
+    }
+}
+
+/// Whether `place` is where another file system is mounted: what is made beside it cannot become it.
+fn is_mounted(place: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let above = place.parent().unwrap_or(place);
+        Ok(place.try_exists()? && place.metadata()?.dev() != above.metadata()?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = place;
+        Ok(false)
+    }
+}
+
+/// Repair the source ([`Migrator::repair_source`]), then read it. `Err` = the named reason.
+async fn read_source(
     req: &MigrationRequest,
-    dest: &Path,
     migrator: &dyn Migrator,
 ) -> Result<PerTypeCounts, String> {
-    let src = migrator
+    // A disposable copy may come from a base that another PO serves, of an older version: it reads, only.
+    if req.disposable {
+        tracing::warn!(
+            "storage migration: a disposable copy leaves the source as it is; it lacks the repairs that \
+             PO would make there when it starts"
+        );
+    } else {
+        migrator
+            .repair_source()
+            .await
+            .map_err(|e| format!("the source could not be repaired before its copy: {e:#}"))?;
+    }
+    migrator
         .source_counts()
         .await
-        .map_err(|e| format!("source unreadable: {e}"))?;
-    std::fs::create_dir_all(dest)
-        .map_err(|e| format!("cannot create the target {}: {e}", dest.display()))?;
+        .map_err(|e| format!("source unreadable: {e}"))
+}
+
+/// Copy the source into `dest`, an empty directory, read it back, verify per type against `src`, then
+/// complete the copy ([`Migrator::complete`]). ALWAYS copies and verifies, an empty source included: an
+/// empty source only allows a target that reads back empty too. `Err` = the named reason.
+async fn copy_and_verify(
+    req: &MigrationRequest,
+    src: &PerTypeCounts,
+    dest: &Path,
+    migrator: &dyn Migrator,
+) -> Result<(), String> {
     migrator
         .copy(dest)
         .await
@@ -740,7 +768,7 @@ async fn copy_and_verify(
         .source_counts()
         .await
         .map_err(|e| format!("source unreadable after the copy: {e}"))?;
-    let moved = verify_by_type(&src, &after);
+    let moved = verify_by_type(src, &after);
     if !moved.is_empty() {
         return Err(format!(
             "the source changed during the copy (an external writer?): {}",
@@ -755,7 +783,7 @@ async fn copy_and_verify(
         &req.source,
         &req.target,
         false,
-        &Verification::Done(verify_by_type(&src, &tgt)),
+        &Verification::Done(verify_by_type(src, &tgt)),
     ) {
         MigrationDecision::Flip { .. } => {}
         MigrationDecision::StayOnSource { reason, .. } => return Err(reason),
@@ -763,8 +791,7 @@ async fn copy_and_verify(
     migrator
         .complete(dest)
         .await
-        .map_err(|e| format!("the copy could not be completed: {e:#}"))?;
-    Ok(src)
+        .map_err(|e| format!("the copy could not be completed: {e:#}"))
 }
 
 /// Run the startup migration. The caller holds `_held` (the read-only scope of
@@ -778,13 +805,17 @@ async fn copy_and_verify(
 ///   - [`DONE_MARKER`] present → serve the target, no copy;
 ///   - target holds data without the marker → refusal to start (never
 ///     overwritten, never a silent fall back on the source);
-///   - copy + verify: parity → write the marker, serve the target; else stay on
-///     the source with the reason.
+///   - a copy that another start did not finish ([`unfinished_copy`]) → stay on the source, and say
+///     what to delete;
+///   - copy + verify BESIDE the target ([`COPY_SUFFIX`]): parity → write the marker, give the copy
+///     the name of the target, serve it; else remove the copy, and stay on the source with the reason.
+///     The target itself is not touched before that.
 pub async fn run_startup_migration(
     req: &MigrationRequest,
     migrator: &dyn Migrator,
     _held: &ReadOnlyScope,
 ) -> anyhow::Result<StartupOutcome> {
+    use anyhow::Context;
     if req.disposable {
         if req.rollback {
             anyhow::bail!(
@@ -796,8 +827,12 @@ pub async fn run_startup_migration(
             .prefix("po-disposable-")
             .tempdir()
             .map_err(|e| anyhow::anyhow!("cannot create the disposable directory: {e}"))?;
-        return match copy_and_verify(req, scratch.path(), migrator).await {
-            Ok(_) => Ok(StartupOutcome::ServeTarget {
+        let copied = async {
+            let src = read_source(req, migrator).await?;
+            copy_and_verify(req, &src, scratch.path(), migrator).await
+        };
+        return match copied.await {
+            Ok(()) => Ok(StartupOutcome::ServeTarget {
                 dest: scratch.path().to_path_buf(),
                 already_migrated: false,
                 after_rollback: None,
@@ -847,41 +882,65 @@ pub async fn run_startup_migration(
             marker_remedy(&dest)
         );
     }
-    match copy_and_verify(req, &dest, migrator).await {
-        Ok(counts) => {
-            let way = (req.source.as_str(), req.target.as_str());
-            write_marker(&dest, DONE_MARKER, way, (&counts, None)).map_err(|e| {
-                anyhow::anyhow!(
-                    "storage migration refused: verified, but the marker {DONE_MARKER} could not \
-                     be written in {}: {e}",
-                    dest.display()
-                )
-            })?;
-            Ok(StartupOutcome::ServeTarget {
-                dest,
-                already_migrated: false,
-                after_rollback: None,
-                scratch: None,
-            })
-        }
-        Err(reason) => {
-            let cleaned = match clean_failed_copy(&dest) {
-                Ok(()) => format!(
-                    "what the failed copy wrote in {} was removed, so the next start retries",
-                    dest.display()
-                ),
-                Err(e) => format!(
-                    "what the failed copy wrote in {} could NOT be removed ({e}); the next \
-                     start refuses until it is. {}",
-                    dest.display(),
-                    marker_remedy(&dest)
-                ),
-            };
-            Ok(StartupOutcome::StayOnSource {
-                reason: format!("{reason} — no {DONE_MARKER} was written; {cleaned}"),
-            })
-        }
+    let stay = |reason: String| Ok(StartupOutcome::StayOnSource { reason });
+    if let Some(left) = unfinished_copy(&dest)? {
+        return stay(format!(
+            "an earlier copy stopped before it was whole, and {} is what it wrote. PO deletes nothing that \
+             another start wrote: delete that directory, then restart to copy again",
+            left.display()
+        ));
     }
+    let place = place_of(&dest)?;
+    if is_mounted(&place).with_context(|| format!("reading {}", place.display()))? {
+        return stay(format!(
+            "a file system is mounted on {}: a copy made beside it cannot take its place. Name a \
+             directory inside it (storage.obrain_path)",
+            place.display()
+        ));
+    }
+    let src = match read_source(req, migrator).await {
+        Ok(src) => src,
+        Err(reason) => return stay(format!("{reason} — nothing was copied")),
+    };
+    let copy = beside(&place, COPY_SUFFIX);
+    if let Err(e) = std::fs::create_dir(&copy) {
+        return stay(format!("cannot copy into {}: {e}", copy.display()));
+    }
+    let way = (req.source.as_str(), req.target.as_str());
+    let made = copy_and_verify(req, &src, &copy, migrator).await;
+    let made = made.and_then(|()| {
+        write_marker(&copy, DONE_MARKER, way, (&src, None)).map_err(|e| {
+            format!("verified, but {DONE_MARKER} could not be written there: {e:#}")
+        })?;
+        // Whole or not at all: the system puts it in the place of a directory that is absent or empty,
+        // and refuses one that holds anything.
+        std::fs::rename(&copy, &place)
+            .map_err(|e| format!("the copy cannot become {}: {e}", place.display()))
+    });
+    if let Err(reason) = made {
+        // This start made it and nothing serves it; left there, it could fill the disk of the source.
+        let removed = match std::fs::remove_dir_all(&copy) {
+            Ok(()) => "what this copy wrote is removed, so the next start copies again".to_string(),
+            Err(e) => format!(
+                "what this copy wrote could NOT be removed ({e}): delete {}, then restart to copy again",
+                copy.display()
+            ),
+        };
+        return stay(format!("{reason} — {removed}"));
+    }
+    let parent = place.parent().unwrap_or(&place);
+    sync_dir(parent).with_context(|| {
+        format!(
+            "the copy is at {}, but the disk did not confirm it: restart",
+            place.display()
+        )
+    })?;
+    Ok(StartupOutcome::ServeTarget {
+        dest,
+        already_migrated: false,
+        after_rollback: None,
+        scratch: None,
+    })
 }
 
 /// Whether `from` was given back already. A source that is not the one that was given it is refused: PO would
@@ -1099,6 +1158,8 @@ mod tests {
         src: PerTypeCounts,
         lose: bool,
         extra: bool,
+        fail_repair: bool,
+        repaired: std::sync::atomic::AtomicUsize,
         fail_copy: bool,
         fail_complete: bool,
         fail_give_back: bool,
@@ -1108,8 +1169,10 @@ mod tests {
         /// The source's counts move during the copy (an external writer).
         drift: bool,
         reads: std::sync::atomic::AtomicUsize,
-        /// During `copy`, assert that the migration lock of `dest` is held.
-        probe_lock: bool,
+        /// The target: while a copy is made, its lock is held and it holds nothing.
+        target: Option<PathBuf>,
+        /// What someone else does in the target meanwhile.
+        meanwhile: fn(&Path),
         copied_into: std::sync::Mutex<Vec<PathBuf>>,
     }
     impl Fake {
@@ -1119,6 +1182,8 @@ mod tests {
                 src,
                 lose: false,
                 extra: false,
+                fail_repair: false,
+                repaired: Default::default(),
                 fail_copy: false,
                 fail_complete: false,
                 fail_give_back: false,
@@ -1126,7 +1191,8 @@ mod tests {
                 is: "one",
                 drift: false,
                 reads: Default::default(),
-                probe_lock: false,
+                target: None,
+                meanwhile: |_| {},
                 copied_into: Default::default(),
             }
         }
@@ -1136,6 +1202,14 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Migrator for Fake {
+        async fn repair_source(&self) -> anyhow::Result<()> {
+            assert!(self.gate.is_read_only(), "the repair is before any request");
+            let repaired = &self.repaired;
+            let before = repaired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(self.copies() <= before, "what is copied is repaired");
+            anyhow::ensure!(!self.fail_repair, "2026-11-some-repair: no space left");
+            Ok(())
+        }
         async fn source_counts(&self) -> anyhow::Result<PerTypeCounts> {
             assert!(
                 self.gate.is_read_only(),
@@ -1151,11 +1225,16 @@ mod tests {
         async fn copy(&self, dest: &Path) -> anyhow::Result<()> {
             assert!(self.gate.is_read_only(), "the copy must run under the gate");
             self.copied_into.lock().unwrap().push(dest.to_path_buf());
-            if self.probe_lock {
-                let err = MigrationLock::acquire(dest)
+            if let Some(target) = &self.target {
+                let err = MigrationLock::acquire(target)
                     .expect_err("the migration lock must be held DURING the copy")
                     .to_string();
                 assert!(err.contains("another process is migrating"), "{err}");
+                assert!(
+                    !holds_anything(target).unwrap(),
+                    "it is made somewhere else"
+                );
+                (self.meanwhile)(target);
             }
             if self.fail_copy {
                 anyhow::bail!("disk full");
@@ -1211,6 +1290,18 @@ mod tests {
             disposable: false,
             configured_dest: Some(dest.to_path_buf()),
         }
+    }
+
+    /// The lock of the target named `base`, which stays.
+    const LOCK: &str = ".base.po-migration.lock";
+
+    fn all_in(dir: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).unwrap();
+        let mut names: Vec<_> = names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     fn stay_reason(o: StartupOutcome) -> String {
@@ -1349,13 +1440,7 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("Note"), "the type is named: {reason}");
-        assert!(!dest.join(DONE_MARKER).exists());
-        assert!(
-            std::fs::read_dir(&dest)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(true),
-            "the copy was removed"
-        );
+        assert_eq!(all_in(dir.path()), [LOCK], "the copy was removed");
     }
 
     #[tokio::test]
@@ -1373,7 +1458,11 @@ mod tests {
             "{o:?}"
         );
         assert_eq!(fake.copies(), 1);
-        assert_eq!(fake.copied_into.lock().unwrap()[0], dest);
+        assert_eq!(
+            fake.copied_into.lock().unwrap()[0],
+            beside(&dest, COPY_SUFFIX)
+        );
+        assert_eq!(all_in(root.path()), [LOCK, "base"]);
         let marker: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dest.join(DONE_MARKER)).unwrap()).unwrap();
         assert_eq!(marker["nodes"]["Project"], 3, "{marker}");
@@ -1500,7 +1589,7 @@ mod tests {
         let run = run_startup_migration(&request(&dest), &fake, &ro).await;
         let reason = stay_reason(run.unwrap());
         assert!(reason.contains("no room left"), "{reason}");
-        assert!(!holds_anything(&dest).unwrap(), "what it wrote is removed");
+        assert_eq!(all_in(root.path()), [LOCK], "what it wrote is removed");
         fake.fail_complete = false;
         let run = run_startup_migration(&request(&dest), &fake, &ro).await;
         assert!(matches!(run.unwrap(), StartupOutcome::ServeTarget { .. }));
@@ -1697,7 +1786,7 @@ mod tests {
         let dest = root.path().join("base");
         let ro = gate.enter();
         let mut fake = Fake::new(&gate, data());
-        fake.probe_lock = true;
+        fake.target = Some(dest.clone());
         run_startup_migration(&request(&dest), &fake, &ro)
             .await
             .unwrap();
@@ -1710,6 +1799,55 @@ mod tests {
         run_startup_migration(&request(dest), &Fake::new(gate, data()), &ro)
             .await
             .unwrap();
+    }
+
+    /// The source is repaired before it is copied, once. A repair that fails leaves PO on the source, with
+    /// nothing copied; a disposable copy, whose source may be served elsewhere, repairs nothing.
+    #[tokio::test]
+    async fn the_source_is_repaired_before_its_copy_and_only_then() {
+        use std::sync::atomic::Ordering;
+        let gate = ReadOnlyGate::new();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("base");
+
+        let mut fake = Fake::new(&gate, data());
+        fake.fail_repair = true;
+        let ro = gate.enter();
+        let stayed = run_startup_migration(&request(&dest), &fake, &ro).await;
+        let StartupOutcome::StayOnSource { reason } = stayed.unwrap() else {
+            panic!("a source that is not repaired is not left");
+        };
+        assert!(
+            reason.contains("2026-11-some-repair: no space left"),
+            "{reason}"
+        );
+        assert_eq!(fake.copies(), 0);
+        assert!(!holds_anything(&dest).unwrap());
+
+        fake.fail_repair = false;
+        for already in [false, true] {
+            let served = run_startup_migration(&request(&dest), &fake, &ro).await;
+            assert!(matches!(served.unwrap(),
+                StartupOutcome::ServeTarget { already_migrated, .. } if already_migrated == already));
+            assert_eq!(
+                fake.repaired.load(Ordering::SeqCst),
+                2,
+                "with the one that failed"
+            );
+        }
+
+        let fake = Fake::new(&gate, data());
+        let disposable = MigrationRequest {
+            disposable: true,
+            ..request(&dest)
+        };
+        run_startup_migration(&disposable, &fake, &ro)
+            .await
+            .unwrap();
+        assert_eq!(
+            (fake.copies(), fake.repaired.load(Ordering::SeqCst)),
+            (1, 0)
+        );
     }
 
     /// Restores the permissions of a directory when dropped (so the temp dir
@@ -1894,14 +2032,98 @@ mod tests {
                 .unwrap(),
         );
         assert!(
-            reason.contains("was removed, so the next start retries"),
+            reason.contains("is removed, so the next start copies again"),
             "{reason}"
         );
-        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        assert_eq!(all_in(root.path()), [LOCK]);
         let ok = Fake::new(&gate, data());
         let o = run_startup_migration(&request(&dest), &ok, &ro)
             .await
             .unwrap();
         assert!(matches!(o, StartupOutcome::ServeTarget { .. }), "{o:?}");
+    }
+
+    /// A copy takes the place of a target that is empty, where it really is: a link that leads there stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_takes_the_place_of_an_empty_target_through_its_link() {
+        let gate = ReadOnlyGate::new();
+        let root = tempfile::tempdir().unwrap();
+        let (disk, link) = (root.path().join("disk"), root.path().join("link"));
+        std::fs::create_dir_all(disk.join("base")).unwrap();
+        std::os::unix::fs::symlink(disk.join("base"), &link).unwrap();
+        migrated(&gate, &link).await;
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(link.join(DONE_MARKER).exists());
+        assert_eq!(all_in(&disk), ["base"], "nothing is left beside it");
+
+        let nowhere = root.path().join("nowhere");
+        std::os::unix::fs::symlink(root.path().join("absent"), &nowhere).unwrap();
+        let (fake, ro) = (Fake::new(&gate, data()), gate.enter());
+        let refused = run_startup_migration(&request(&nowhere), &fake, &ro).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("leads nowhere"), "{refused}");
+        assert_eq!(fake.copies(), 0);
+    }
+
+    /// What a start left when it was killed is not a base, even with a marker in it: it is said, kept as it is,
+    /// and nothing is copied over it.
+    #[tokio::test]
+    async fn a_copy_that_stopped_is_neither_served_nor_removed() {
+        let gate = ReadOnlyGate::new();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("base");
+        migrated(&gate, &dest).await;
+        let left = beside(&dest, COPY_SUFFIX);
+        std::fs::rename(&dest, &left).unwrap();
+        let held = all_in(&left);
+
+        let (fake, ro) = (Fake::new(&gate, data()), gate.enter());
+        for _ in 0..2 {
+            let stayed = run_startup_migration(&request(&dest), &fake, &ro).await;
+            let reason = stay_reason(stayed.unwrap());
+            assert!(reason.contains(&left.display().to_string()), "{reason}");
+        }
+        assert_eq!((fake.copies(), all_in(&left)), (0, held));
+        assert!(!dest.exists());
+
+        std::fs::remove_dir_all(&left).unwrap();
+        let served = run_startup_migration(&request(&dest), &fake, &ro).await;
+        assert!(matches!(
+            served.unwrap(),
+            StartupOutcome::ServeTarget { .. }
+        ));
+    }
+
+    /// A copy never takes the place of what came there meanwhile: PO stays on its source, and that is kept.
+    #[tokio::test]
+    async fn what_came_in_the_target_meanwhile_is_kept() {
+        let gate = ReadOnlyGate::new();
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("base");
+        let (mut fake, ro) = (Fake::new(&gate, data()), gate.enter());
+        fake.target = Some(dest.clone());
+        fake.meanwhile = |target| {
+            std::fs::create_dir(target).unwrap();
+            std::fs::write(target.join("substrate.meta"), "of someone").unwrap();
+        };
+        let stayed = run_startup_migration(&request(&dest), &fake, &ro).await;
+        let reason = stay_reason(stayed.unwrap());
+        assert!(reason.contains("cannot become"), "{reason}");
+        assert_eq!(all_in(root.path()), [LOCK, "base"]);
+        let kept = std::fs::read_to_string(dest.join("substrate.meta"));
+        assert_eq!(
+            (kept.unwrap().as_str(), all_in(&dest).len()),
+            ("of someone", 1)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mounted_file_system_is_told_from_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(is_mounted(Path::new("/proc")).unwrap());
+        assert!(!is_mounted(root.path()).unwrap());
+        assert!(!is_mounted(&root.path().join("absent")).unwrap());
     }
 }

@@ -9,8 +9,9 @@
 //! - **no absolute path, no external checkout**: the engine is the one pinned
 //!   in `Cargo.toml`, the Neo4j driver is the vendored, sign-correct neo4rs
 //!   (`vendor/neo4rs/PATCH.md`: the integers -16..=-1 used to be read 240..=255);
-//! - **the source is only READ**: this module issues `MATCH … RETURN` and
-//!   nothing else (no schema, no constraint, no write);
+//! - **the copy only READS the source**: `MATCH … RETURN` and nothing else. What PO
+//!   repairs there each time it starts is repaired first ([`Migrator::repair_source`]),
+//!   by PO's own code: nothing makes these repairs once the data is on obrain;
 //! - **a content fingerprint is part of the verification** (see below), where the
 //!   spike's oracle was a separate, sampled, manual tool.
 //!
@@ -47,6 +48,7 @@ mod target;
 
 use super::migrate::{GivenBack, Migrator, PerTypeCounts};
 use crate::meilisearch::KeptMessages;
+use crate::neo4j::client::Neo4jClient;
 use crate::obrain::ObrainSearchStore;
 use anyhow::{Context, Result};
 use conv::{import_value, Losses};
@@ -682,6 +684,26 @@ async fn copy_messages(kept: &KeptMessages, to: &ObrainSearchStore) -> Result<us
 
 #[async_trait::async_trait]
 impl Migrator for Neo4jToObrain {
+    async fn repair_source(&self) -> Result<()> {
+        let source = Neo4jClient::new(&self.uri, &self.user, &self.password).await?;
+        // The files take their identity from the canonical root, which the repairs read.
+        source.ensure_project_canonical_paths().await?;
+        let repairs = source.run_data_migrations().await;
+        let failed = repairs.iter().filter_map(|r| {
+            let why = r.error.as_deref()?;
+            Some(format!("{}: {why}", r.id))
+        });
+        let failed = failed.collect::<Vec<_>>();
+        anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
+        let made: Vec<_> = repairs
+            .iter()
+            .filter(|r| r.processed > 0)
+            .map(|r| (&r.id, r.processed))
+            .collect();
+        tracing::info!(?made, "storage migration: the source is repaired");
+        Ok(())
+    }
+
     async fn source_counts(&self) -> Result<PerTypeCounts> {
         let graph = self.connect().await?;
         Ok(PerTypeCounts {

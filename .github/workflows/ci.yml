@@ -925,16 +925,6 @@ jobs:
           set -o pipefail
           cargo test --features obrain-backend --lib storage::migrator 2>&1 | tee /tmp/migrator.log
           grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/migrator.log
-      # Fail-closed publication components (storage::publish, not wired into startup): the
-      # positional filter of the step above does not match them, so they get their own step.
-      # Update the expected count below when tests are added or removed. The filter is a
-      # SUBSTRING of the test path (it would also match e.g. `storage::publisher`).
-      - name: Run the publication component tests
-        run: |
-          set -o pipefail
-          cargo test --features obrain-backend --lib storage::publish 2>&1 | tee /tmp/publish.log
-          # Exact count: a silently filtered or removed test fails the step.
-          grep -E 'test result: ok\. 96 passed; 0 failed' /tmp/publish.log
       - name: Run the task-and-step portage tests
         run: |
           set -o pipefail
@@ -955,7 +945,7 @@ jobs:
       - name: Run every other obrain portage suite
         run: |
           set -o pipefail
-          ailleurs=" obrain_backend obrain_taches obrain_dates obrain_d03_direct_start_staging obrain_migrateur obrain_migrateur_tombstone "
+          ailleurs=" obrain_backend obrain_taches obrain_dates obrain_migrateur obrain_migrateur_tombstone "
           lancees=0
           for fichier in tests/obrain_*.rs; do
             suite=$(basename "$fichier" .rs)
@@ -975,13 +965,6 @@ jobs:
           cargo test --locked --features obrain-backend --test conversion_cognitive_temoin 2>&1 | tee /tmp/c03-temoin.log
           # Exact count: a silently filtered or removed test fails the step.
           grep -E 'test result: ok\. 17 passed; 0 failed' /tmp/c03-temoin.log
-      # D03: a direct start never serves a target whose publication is unfinished
-      # (staging or pending witness beside it). Exact count, like the publication step.
-      - name: Run the direct-start unfinished-publication witness
-        run: |
-          set -o pipefail
-          cargo test --features obrain-backend --test obrain_d03_direct_start_staging 2>&1 | tee /tmp/d03.log
-          grep -E 'test result: ok\. 1 passed; 0 failed' /tmp/d03.log
 
       # Unit tests inside src/obrain are not included by the integration-test
       # binaries above, nor by the default-feature unit test job. The filter is
