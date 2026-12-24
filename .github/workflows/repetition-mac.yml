@@ -159,7 +159,7 @@ jobs:
       - name: Compiler
         run: |
           cargo build --release --locked --features obrain-backend --bin orchestrator
-          target/release/orchestrator --version
+          target/release/orchestrator --help > /dev/null
           tar czf po-obrain-mac.tar.gz -C target/release orchestrator
 
       - uses: actions/upload-artifact@v7

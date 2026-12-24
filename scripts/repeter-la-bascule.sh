@@ -37,8 +37,8 @@ enlever() {
 repartir() {
   [ -n "$ARRETES" ] || return 0
   if docker stop -t 300 "$VRAI_NEO4J" "$VRAI_MEILISEARCH" > /dev/null &&
-    docker start "$VRAI_NEO4J" "$VRAI_MEILISEARCH" > /dev/null; then
-    dire "Les vrais conteneurs sont repartis après $((SECONDS - ARRETES)) s : PO peut repartir aussi"
+    docker start "$VRAI_NEO4J" "$VRAI_MEILISEARCH" > /dev/null && attendre "$VRAI_NEO4J" "$VRAI_MEILISEARCH"; then
+    dire "Les vrais conteneurs répondent de nouveau, après $((SECONDS - ARRETES)) s : PO peut repartir"
     ARRETES=
   else
     echo "à relancer à la main : docker start $VRAI_NEO4J $VRAI_MEILISEARCH" >&2
@@ -47,6 +47,8 @@ repartir() {
 }
 finir() {
   local etat=$?
+  # Un deuxième Ctrl-C laisserait les vrais conteneurs arrêtés.
+  trap '' INT TERM HUP
   enlever
   repartir || etat=1
   rm -rf "$PRIVE"
@@ -57,6 +59,20 @@ finir() {
 reglage() { sed -n "s/^$2=//p" "$PRIVE/$1" | head -1; }
 # Le compte passe par l'environnement : rien n'en paraît dans la liste des processus.
 cypher() { docker exec -i -e NEO4J_USERNAME -e NEO4J_PASSWORD "$1" cypher-shell --format plain; }
+# attendre <conteneur de Neo4j> <conteneur de Meilisearch> : jusqu'à ce que les deux répondent.
+attendre() {
+  local essais=0
+  until echo 'RETURN 1;' | cypher "$1" > /dev/null 2>&1 &&
+    docker exec "$2" curl -sf http://localhost:7700/health > /dev/null 2>&1; do
+    essais=$((essais + 1))
+    if [ $essais -ge 300 ] || [ "$(docker inspect -f '{{.State.Running}}' "$1")" != true ]; then
+      docker logs --tail 40 "$1" >&2
+      echo "$1 ou $2 ne répond pas" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
 # En Ko : ce que prennent les données d'un conteneur, où des fichiers vont et viennent, et ce que `df -kP` dit de libre.
 pris() { { docker exec "$1" du -sk "$2" || true; } | cut -f1; }
 libre() { awk 'NR == 2 { print $4 }'; }
@@ -94,17 +110,7 @@ demarrer() {
     "$(docker inspect -f '{{.Image}}' "$VRAI_NEO4J")" > /dev/null
   docker run -d --name "$COPIE_MEILISEARCH" -v "$COPIE_MEILISEARCH:/meili_data" -p 127.0.0.1:27700:7700 \
     --env-file "$PRIVE/$VRAI_MEILISEARCH" "$(docker inspect -f '{{.Image}}' "$VRAI_MEILISEARCH")" > /dev/null
-  local essais=0
-  until echo 'RETURN 1;' | cypher "$COPIE_NEO4J" > /dev/null 2>&1 &&
-    curl -sf http://127.0.0.1:27700/health > /dev/null; do
-    essais=$((essais + 1))
-    if [ $essais -ge 300 ] || [ "$(docker inspect -f '{{.State.Running}}' "$COPIE_NEO4J")" != true ]; then
-      docker logs --tail 40 "$COPIE_NEO4J" >&2
-      echo "la copie de Neo4j ne répond pas" >&2
-      return 1
-    fi
-    sleep 2
-  done
+  attendre "$COPIE_NEO4J" "$COPIE_MEILISEARCH"
 }
 
 trap 'rm -rf "$PRIVE"' EXIT
