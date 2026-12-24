@@ -2022,52 +2022,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/workspaces/{slug}/projects/{project_id}",
             axum::routing::delete(workspace_handlers::remove_project_from_workspace),
         )
-        // Resources
-        .route(
-            "/api/workspaces/{slug}/resources",
-            get(workspace_handlers::list_resources).post(workspace_handlers::create_resource),
-        )
-        .route(
-            "/api/resources/{id}",
-            get(workspace_handlers::get_resource)
-                .patch(workspace_handlers::update_resource)
-                .delete(workspace_handlers::delete_resource),
-        )
-        .route(
-            "/api/resources/{id}/projects",
-            post(workspace_handlers::link_resource_to_project),
-        )
-        // Components
-        .route(
-            "/api/workspaces/{slug}/components",
-            get(workspace_handlers::list_components).post(workspace_handlers::create_component),
-        )
-        .route(
-            "/api/components/{id}",
-            get(workspace_handlers::get_component)
-                .patch(workspace_handlers::update_component)
-                .delete(workspace_handlers::delete_component),
-        )
-        .route(
-            "/api/components/{id}/dependencies",
-            post(workspace_handlers::add_component_dependency),
-        )
-        .route(
-            "/api/components/{id}/dependencies/{dep_id}",
-            axum::routing::delete(workspace_handlers::remove_component_dependency),
-        )
-        .route(
-            "/api/components/{id}/project",
-            axum::routing::put(workspace_handlers::map_component_to_project),
-        )
-        .route(
-            "/api/workspaces/{slug}/topology",
-            get(workspace_handlers::get_workspace_topology),
-        )
-        .route(
-            "/api/workspaces/{slug}/topology/derive",
-            post(workspace_handlers::derive_workspace_topology),
-        )
         .route(
             "/api/workspaces/{slug}/coupling-matrix",
             get(workspace_handlers::get_coupling_matrix),

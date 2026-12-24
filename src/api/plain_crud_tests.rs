@@ -1,6 +1,6 @@
-//! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases and
-//! the milestones: statuses, bodies, events. Each was written while `src/api/` served it, to hold unchanged once
-//! this-rs does (`src/modules/`).
+//! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
+//! milestones, and the resources and components of a workspace: statuses, bodies, events. Each was written while
+//! `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -547,4 +547,198 @@ async fn the_milestones_of_a_workspace() {
     assert_eq!(api.get(nowhere).await, none);
     let titled = Some(json!({"title": "x"}));
     assert_eq!(api.ask("POST", nowhere, titled).await, none);
+}
+
+#[tokio::test]
+async fn the_resources_of_a_workspace() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let named = Some(json!({"name": "Team"}));
+    let (_, workspace) = api.ask("POST", "/api/workspaces", named).await;
+    let of_team = "/api/workspaces/team/resources";
+    assert_eq!(api.get(of_team).await, (200, json!([])));
+
+    let asked = json!({"name": "API", "resource_type": "API_Contract", "file_path": "api.yaml", "version": "1"});
+    let (status, made) = api.ask("POST", of_team, Some(asked)).await;
+    let id = made["id"].clone();
+    let mut whole = json!({
+        "id": id, "workspace_id": workspace["id"], "project_id": null, "name": "API",
+        "resource_type": "ApiContract", "file_path": "api.yaml", "url": null, "format": null, "version": "1",
+        "description": null, "created_at": made["created_at"], "metadata": null,
+    });
+    assert_eq!((status, &made), (201, &whole));
+    let kind = "resource";
+    api.told(kind, "created", &id, json!({"name": "API"}), None);
+    assert_eq!(api.get(of_team).await, (200, json!([made])));
+    let asked = json!({"name": "Notes", "resource_type": "whim", "file_path": "", "metadata": {"by": "me"}});
+    let (status, other) = api.ask("POST", of_team, Some(asked)).await;
+    let what = (status, &other["resource_type"], &other["metadata"]);
+    assert_eq!(what, (201, &json!("Other"), &json!({"by": "me"})));
+
+    let one = format!("/api/resources/{}", id.as_str().unwrap());
+    let (done, linked) = ((204, Value::Null), (201, Value::Null));
+    let change = json!({"url": "https://example.org", "version": "2"});
+    assert_eq!(api.ask("PATCH", &one, Some(change)).await, done);
+    api.told(kind, "updated", &id, Value::Null, None);
+    (whole["url"], whole["version"]) = (json!("https://example.org"), json!("2"));
+    assert_eq!(api.get(&one).await, (200, whole));
+
+    let of_one = format!("{one}/projects");
+    for relation in ["implements", "Uses"] {
+        let body = json!({"project_id": project.id, "relation": relation});
+        assert_eq!(api.ask("POST", &of_one, Some(body)).await, linked);
+        let how = json!({"project_id": project.id, "link_type": relation.to_lowercase()});
+        api.told(kind, "linked", &id, how, None);
+    }
+    let refused = |why: &str| error(StatusCode::BAD_REQUEST, why);
+    let reads = json!({"project_id": project.id, "relation": "reads"});
+    let why = "Invalid relation type. Use 'implements' or 'uses'";
+    let said = api.ask("POST", &of_one, Some(reads.clone())).await;
+    assert_eq!(said, refused(why));
+    let unread = json!({"project_id": "x", "relation": "reads"});
+    let said = api.ask("POST", &of_one, Some(unread)).await;
+    assert_eq!(said, refused("Invalid project ID"));
+
+    assert_eq!(api.ask("DELETE", &one, None).await, done);
+    api.told(kind, "deleted", &id, Value::Null, None);
+    assert_eq!(api.get(of_team).await, (200, json!([other])));
+    let none = error(StatusCode::NOT_FOUND, "Resource not found");
+    assert_eq!(api.get(&one).await, none);
+    let why = format!("Resource {} not found", id.as_str().unwrap());
+    let late = api.ask("PATCH", &one, Some(json!({"name": "x"}))).await;
+    assert_eq!(late, error(StatusCode::NOT_FOUND, &why));
+    for (method, path, body) in [
+        ("GET", "", None),
+        ("PATCH", "", Some(json!({}))),
+        ("DELETE", "", None),
+        ("POST", "/projects", Some(reads)),
+    ] {
+        let uri = format!("/api/resources/x{path}");
+        let said = api.ask(method, &uri, body).await;
+        assert_eq!(said, refused("Invalid resource ID"), "{method} {path}");
+    }
+    let nowhere = "/api/workspaces/nowhere/resources";
+    let none = error(StatusCode::NOT_FOUND, "Workspace 'nowhere' not found");
+    assert_eq!(api.get(nowhere).await, none);
+    let asked = json!({"name": "x", "resource_type": "config", "file_path": ""});
+    assert_eq!(api.ask("POST", nowhere, Some(asked)).await, none);
+}
+
+#[tokio::test]
+async fn the_components_of_a_workspace() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let named = Some(json!({"name": "Team"}));
+    let (_, workspace) = api.ask("POST", "/api/workspaces", named).await;
+    let of_team = "/api/workspaces/team/components";
+    let topology = "/api/workspaces/team/topology";
+    assert_eq!(api.get(of_team).await, (200, json!([])));
+    assert_eq!(api.get(topology).await, (200, json!({"components": []})));
+
+    let asked = json!({
+        "name": "API", "component_type": "service", "runtime": "docker", "config": {"port": 8080}, "tags": ["x"],
+    });
+    let (status, made) = api.ask("POST", of_team, Some(asked)).await;
+    let id = made["id"].clone();
+    let mut whole = json!({
+        "id": id, "workspace_id": workspace["id"], "name": "API", "component_type": "Service", "description": null,
+        "runtime": "docker", "config": {"port": 8080}, "created_at": made["created_at"], "tags": ["x"],
+    });
+    assert_eq!((status, &made), (201, &whole));
+    let kind = "component";
+    api.told(kind, "created", &id, json!({"name": "API"}), None);
+    let asked = json!({"name": "Base", "component_type": "db"});
+    let (status, base) = api.ask("POST", of_team, Some(asked)).await;
+    let what = (status, &base["component_type"], &base["config"]);
+    assert_eq!(what, (201, &json!("Database"), &Value::Null));
+    assert_eq!(api.get(of_team).await, (200, json!([made, base])));
+
+    let one = format!("/api/components/{}", id.as_str().unwrap());
+    let done = (204, Value::Null);
+    let change = json!({"component_type": "gateway", "tags": []});
+    assert_eq!(api.ask("PATCH", &one, Some(change)).await, done);
+    api.told(kind, "updated", &id, Value::Null, None);
+    (whole["component_type"], whole["tags"]) = (json!("Gateway"), json!([]));
+    assert_eq!(api.get(&one).await, (200, whole.clone()));
+
+    let dependencies = format!("{one}/dependencies");
+    let asked = json!({"depends_on_id": base["id"], "protocol": "sql"});
+    let linked = api.ask("POST", &dependencies, Some(asked)).await;
+    assert_eq!(linked, (201, Value::Null));
+    let on_base = json!({"depends_on": base["id"]});
+    api.told(kind, "linked", &id, on_base.clone(), None);
+    let of_project = json!({"project_id": project.id});
+    let mapped = format!("{one}/project");
+    let said = api.ask("PUT", &mapped, Some(of_project.clone())).await;
+    assert_eq!(said, (200, Value::Null));
+    api.told(kind, "linked", &id, of_project.clone(), None);
+    let sql = json!([{"to_id": base["id"], "protocol": "sql", "required": true}]);
+    let drawn = |of_one: Value| {
+        json!({"components": [
+            {"component": whole, "project_name": project.name, "dependencies": of_one},
+            {"component": base, "project_name": null, "dependencies": []},
+        ]})
+    };
+    assert_eq!(api.get(topology).await, (200, drawn(sql)));
+    let link = format!("{dependencies}/{}", base["id"].as_str().unwrap());
+    assert_eq!(api.ask("DELETE", &link, None).await, done);
+    api.told(kind, "unlinked", &id, on_base, None);
+    assert_eq!(api.get(topology).await, (200, drawn(json!([]))));
+    let derived = json!({"components_written": 0, "edges_written": 0, "projects_skipped": 0});
+    let said = api.ask("POST", &format!("{topology}/derive"), None).await;
+    assert_eq!(said, (200, derived));
+
+    let refused = |why: &str| error(StatusCode::BAD_REQUEST, why);
+    let known = "service, frontend, worker, database, message_queue, cache, gateway, external, library, cli, other";
+    let why = format!("Unknown component_type 'whim'. Expected one of: {known}");
+    let whim = json!({"name": "x", "component_type": "whim"});
+    let said = api.ask("POST", of_team, Some(whim.clone())).await;
+    assert_eq!(said, refused(&why));
+    let said = api.ask("PATCH", &one, Some(whim.clone())).await;
+    assert_eq!(said, refused(&why));
+    let on_x = json!({"depends_on_id": "x"});
+    let said = api.ask("POST", &dependencies, Some(on_x.clone())).await;
+    assert_eq!(said, refused("Invalid depends_on_id"));
+    let said = api.ask("DELETE", &format!("{dependencies}/x"), None).await;
+    assert_eq!(said, refused("Invalid dependency ID"));
+    let said = api
+        .ask("PUT", &mapped, Some(json!({"project_id": "x"})))
+        .await;
+    assert_eq!(said, refused("Invalid project ID"));
+
+    assert_eq!(api.ask("DELETE", &one, None).await, done);
+    api.told(kind, "deleted", &id, Value::Null, None);
+    let none = error(StatusCode::NOT_FOUND, "Component not found");
+    assert_eq!(api.get(&one).await, none);
+    let why = format!("Component {} not found", id.as_str().unwrap());
+    let late = api.ask("PATCH", &one, Some(json!({"name": "x"}))).await;
+    assert_eq!(late, error(StatusCode::NOT_FOUND, &why));
+    for (method, path, body) in [
+        ("GET", "", None),
+        ("PATCH", "", Some(whim)),
+        ("DELETE", "", None),
+        ("POST", "/dependencies", Some(on_x)),
+        ("DELETE", "/dependencies/x", None),
+        ("PUT", "/project", Some(json!({"project_id": "x"}))),
+    ] {
+        let uri = format!("/api/components/x{path}");
+        let said = api.ask(method, &uri, body).await;
+        assert_eq!(said, refused("Invalid component ID"), "{method} {path}");
+    }
+    let none = error(StatusCode::NOT_FOUND, "Workspace 'nowhere' not found");
+    for (method, path) in [
+        ("GET", "components"),
+        ("GET", "topology"),
+        ("POST", "topology/derive"),
+    ] {
+        let uri = format!("/api/workspaces/nowhere/{path}");
+        assert_eq!(api.ask(method, &uri, None).await, none, "{method} {path}");
+    }
+    let nowhere = "/api/workspaces/nowhere/components";
+    let whim = json!({"name": "x", "component_type": "whim"});
+    assert_eq!(api.ask("POST", nowhere, Some(whim)).await, none);
 }

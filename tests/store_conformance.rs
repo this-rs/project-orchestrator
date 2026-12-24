@@ -6319,10 +6319,10 @@ pub mod conformance {
     }
 
     // ------------------------------------------------------------------
-    // Commit domain: the node part of `CommitStore` (create, get, delete),
-    // the part every backend serves — so `commit_checks!` is instantiated for
-    // all three below. The relations (TOUCHES, CO_CHANGED, task links) are not
-    // checked here: obrain refuses them by name (`tests/obrain_backend.rs`).
+    // Commit domain: the node part of `CommitStore` (create, get, delete). What a
+    // commit touched, and what changes with it, are checked with the code
+    // (`check_the_commits_say_what_they_touched`), and its links with the tasks
+    // (`check_task_commits_are_linked_once`).
     // ------------------------------------------------------------------
 
     pub fn a_commit(label: &str) -> CommitNode {
@@ -9362,7 +9362,6 @@ pub mod conformance {
         for path in &f.files {
             store.delete_file(path).await.unwrap();
         }
-        // Before its projects: obrain refuses to delete one as long as anything else is there.
         store.delete_workspace(f.workspace.id).await.unwrap();
         store.delete_project(f.a.id, &f.a.name).await.unwrap();
         store.delete_project(f.b.id, &f.b.name).await.unwrap();
@@ -14174,10 +14173,8 @@ note_checks!(neo4j_note, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 note_checks!(obrain_note, ObrainFactory);
 
-/// The commit domain's checks: the node part of `CommitStore`, which the three
-/// backends serve, on the same fixtures for each. The relations of a commit
-/// (TOUCHES, CO_CHANGED, the task links) are refused by name on obrain
-/// (`tests/obrain_backend.rs`, `commit_refusals_are_named`) and not checked here.
+/// The commit domain's checks: the node part of `CommitStore`, on the same fixtures
+/// for the three backends.
 macro_rules! commit_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
