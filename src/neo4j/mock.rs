@@ -21444,15 +21444,20 @@ impl TriggerStore for MockGraphStore {
         project_scope: Option<Uuid>,
         enabled_only: bool,
     ) -> Result<Vec<EventTrigger>> {
-        Ok(self
-            .event_triggers
-            .read()
-            .await
+        let triggers = self.event_triggers.read().await;
+        let mut found: Vec<EventTrigger> = triggers
             .values()
             .filter(|t| !enabled_only || t.enabled)
-            .filter(|t| project_scope.is_none() || t.project_scope == project_scope)
+            // Those of every project come with those of one.
+            .filter(|t| {
+                project_scope.is_none()
+                    || t.project_scope.is_none()
+                    || t.project_scope == project_scope
+            })
             .cloned()
-            .collect())
+            .collect();
+        found.sort_by_key(|t| std::cmp::Reverse((t.created_at, t.id)));
+        Ok(found)
     }
     async fn create_event_trigger(&self, trigger: &EventTrigger) -> Result<Uuid> {
         self.event_triggers
@@ -21461,24 +21466,46 @@ impl TriggerStore for MockGraphStore {
             .insert(trigger.id, trigger.clone());
         Ok(trigger.id)
     }
-    async fn get_event_trigger(&self, _id: Uuid) -> Result<Option<EventTrigger>> {
-        Ok(None)
+    async fn get_event_trigger(&self, id: Uuid) -> Result<Option<EventTrigger>> {
+        Ok(self.event_triggers.read().await.get(&id).cloned())
     }
     async fn update_event_trigger(
         &self,
-        _id: Uuid,
-        _enabled: Option<bool>,
-        _name: Option<String>,
-        _entity_type_pattern: Option<Option<String>>,
-        _action_pattern: Option<Option<String>>,
-        _payload_conditions: Option<Option<serde_json::Value>>,
-        _cooldown_secs: Option<u32>,
-        _project_scope: Option<Option<Uuid>>,
+        id: Uuid,
+        enabled: Option<bool>,
+        name: Option<String>,
+        entity_type_pattern: Option<Option<String>>,
+        action_pattern: Option<Option<String>>,
+        payload_conditions: Option<Option<serde_json::Value>>,
+        cooldown_secs: Option<u32>,
+        project_scope: Option<Option<Uuid>>,
     ) -> Result<bool> {
-        Ok(false)
+        let mut triggers = self.event_triggers.write().await;
+        let Some(trigger) = triggers.get_mut(&id) else {
+            return Ok(false);
+        };
+        trigger.enabled = enabled.unwrap_or(trigger.enabled);
+        trigger.cooldown_secs = cooldown_secs.unwrap_or(trigger.cooldown_secs);
+        if let Some(name) = name {
+            trigger.name = name;
+        }
+        if let Some(pattern) = entity_type_pattern {
+            trigger.entity_type_pattern = pattern;
+        }
+        if let Some(pattern) = action_pattern {
+            trigger.action_pattern = pattern;
+        }
+        if let Some(conditions) = payload_conditions {
+            trigger.payload_conditions = conditions;
+        }
+        if let Some(scope) = project_scope {
+            trigger.project_scope = scope;
+        }
+        trigger.updated_at = Utc::now();
+        Ok(true)
     }
-    async fn delete_event_trigger(&self, _id: Uuid) -> Result<bool> {
-        Ok(false)
+    async fn delete_event_trigger(&self, id: Uuid) -> Result<bool> {
+        Ok(self.event_triggers.write().await.remove(&id).is_some())
     }
     async fn create_lifecycle_hook(&self, hook: &LifecycleHook) -> Result<()> {
         self.lifecycle_hooks

@@ -2,8 +2,8 @@
 //!
 //! A domain is a this-rs [`Module`]: it declares its entities and the routes of each, and the registry
 //! of the framework puts them together ([`routes`]). It implements the operations that it has
-//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`], [`Run`]), and the
-//! handlers below, the same for every domain, turn them into the API of PO.
+//! ([`List`], [`Read`], [`Create`], [`Add`], [`Update`], [`Change`], [`Delete`], [`Run`], [`Act`]), and
+//! the handlers below, the same for every domain, turn them into the API of PO.
 //!
 //! # The API of PO does not move
 //!
@@ -21,6 +21,7 @@ mod commits;
 pub mod components;
 mod constraints;
 mod environments;
+mod event_triggers;
 mod lifecycle_hooks;
 pub mod milestones;
 mod releases;
@@ -67,6 +68,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         components::domain(state),
         workspaces::domain(state),
         commits::domain(state),
+        event_triggers::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -268,6 +270,13 @@ trait Run: Resource {
     fn run(&self, on: Self::Parent) -> impl Future<Output = Result<Self::Answer>> + Send;
 }
 
+/// A write on one that asks for nothing more than what its path says, and has an answer: turning it on, say.
+trait Act: Resource {
+    type Answer: Serialize;
+
+    fn act(&self, id: Self::Id) -> impl Future<Output = Result<Written<Self::Answer>>> + Send;
+}
+
 /// A read without a filter: what the query string holds is ignored.
 #[derive(Deserialize)]
 struct NoFilter {}
@@ -389,6 +398,15 @@ async fn run<R: Run>(
     Path(on): Path<R::Parent>,
 ) -> Result<Json<R::Answer>> {
     Ok(Json(served.resource.run(on).await?))
+}
+
+async fn act<R: Act>(
+    State(served): State<Served<R>>,
+    Path(id): Path<R::Id>,
+) -> Result<Json<R::Answer>> {
+    let written = served.resource.act(id).await?;
+    served.events.emit(written.event);
+    Ok(Json(written.answer))
 }
 
 #[cfg(test)]

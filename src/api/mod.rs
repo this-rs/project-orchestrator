@@ -69,7 +69,6 @@ pub mod this_mount;
 #[cfg(feature = "this-mount")]
 pub mod this_task_descripteur;
 pub mod trajectory_handlers;
-pub mod trigger_handlers;
 pub mod update_handlers;
 pub mod vault_handlers;
 pub mod workspace_handlers;
