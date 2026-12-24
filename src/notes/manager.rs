@@ -508,6 +508,7 @@ impl NoteManager {
         if let Some(consent) = input.sharing_consent {
             note.sharing_consent = consent;
         }
+        note.assertion_rule = input.assertion_rule;
         note.valid_from = extras.valid_from;
         note.valid_until = extras.valid_until;
         note.revision = extras.revision;
@@ -4176,6 +4177,23 @@ mod tests {
         mgr.link_note_to_entity(note.id, &link_req).await.unwrap();
         mgr.confirm_note(note.id, "agent-1").await.unwrap();
         mgr.delete_note(note.id).await.unwrap();
+    }
+
+    /// An assertion that loses its rule can never be verified: nothing says what to check.
+    #[tokio::test]
+    async fn an_assertion_keeps_the_rule_it_was_given() {
+        let (mgr, pid) = create_note_manager().await;
+        let rule = serde_json::json!({"check_type": "exists", "target": "file:src/lib.rs"});
+        let asked = CreateNoteRequest {
+            note_type: NoteType::Assertion,
+            assertion_rule: Some(serde_json::from_value(rule).unwrap()),
+            ..make_create_request(pid, "the library has a root")
+        };
+        let note = mgr.create_note(asked, "agent-1").await.unwrap();
+        let stored = mgr.get_note(note.id).await.unwrap().unwrap();
+        for note in [note, stored] {
+            assert_eq!(note.assertion_rule.unwrap().target, "file:src/lib.rs");
+        }
     }
 
     // ====================================================================

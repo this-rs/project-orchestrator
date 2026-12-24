@@ -25,8 +25,6 @@ SANS_SERVEUR_MCP = "aucun serveur MCP n'est branché ici"
 SANS_REGLAGE = "personne n'a réglé cela ici"
 # La même réponse vide des deux côtés.
 MUETTES = {
-    "/api/chat/model-aliases": SANS_REGLAGE,
-    "/api/chat/roles": SANS_REGLAGE,
     "/api/chat/runs/{run_id}/costs": SANS_AGENT,
     "/api/chat/runs/{run_id}/sessions": SANS_AGENT,
     "/api/chat/search-engines": SANS_REGLAGE,
@@ -84,6 +82,7 @@ ORDRES = {
     "/api/projects/{slug}/embeddings/projection": SANS_ORDRE,
     "/api/projects/{slug}/graph": SANS_ORDRE,
     "/api/releases/{release_id}": SANS_ORDRE,
+    "/api/skills/{skill_id}/members": SANS_ORDRE,
     "/api/workspaces/{slug}/graph": SANS_ORDRE,
     "/api/workspaces/{slug}/topology": SANS_ORDRE,
 }
@@ -143,6 +142,7 @@ AU_HASARD = "la projection part de positions tirées au hasard"
 RECOMPOSE = "l'épisode d'un protocole est recomposé à chaque lecture"
 SIGNEE = "la signature couvre l'instant de l'export"
 FENETRE = "la période finit à l'instant de la lecture"
+AU_DEMARRAGE = "chaque serveur vérifie de nouveau les assertions quand il démarre"
 CHAMPS = {
     "/api/chat/search": {"[].best_score": ECHELLE, "[].hits[].score": ECHELLE},
     "/api/code/search": {".hits[].score": ECHELLE} | {
@@ -160,6 +160,7 @@ CHAMPS = {
         ".skills[].centroid_x": AU_HASARD, ".skills[].centroid_y": AU_HASARD,
     },
     "/api/admin/detect-stagnation/{project_id}": {".commits_48h": FENETRE},
+    "/api/projects/{project_id}/notes": {".items[].last_assertion_result.checked_at": AU_DEMARRAGE},
     "/api/runner/cost-breakdown": {".from": FENETRE, ".to": FENETRE},
     "/api/skills/{skill_id}/export": {".signature.content_hash": SIGNEE, ".signature.signature_hex": SIGNEE},
 }
@@ -169,9 +170,13 @@ CHAMPS = {
 JAMAIS_LUE = "aucune requête ne la lit : Obrain ne l'écrit pas"
 FORMES = {
     "Decision SYNAPSE Decision": "deux décisions assez proches pour être reliées : seul le second monde en a",
+    "File analytics_updated_at": JAMAIS_LUE,
     "File churn_updated_at": JAMAIS_LUE,
+    "File fabric_analytics_updated_at": JAMAIS_LUE,
     "File knowledge_density_updated_at": JAMAIS_LUE,
     "File risk_updated_at": JAMAIS_LUE,
+    "File structural_dna_updated_at": JAMAIS_LUE,
+    "File structural_fingerprint_updated_at": JAMAIS_LUE,
     "File uid": "l'adaptateur de Neo4j la donne à un fichier qui n'en a pas, à sa prochaine lecture (`upsert_file`)",
     "Persona updated_at": "l'adaptateur de Neo4j écrit cette date tantôt en texte, tantôt en date, et lit les deux",
 }

@@ -193,6 +193,26 @@ def classer(route, source, copie):
     return ("identique", []) if a == b else ("ordre", sorted(set(rangements(a, b)))[:5])
 
 
+def champs(valeur, ou=""):
+    """Chaque champ d'une réponse, et s'il y dit quelque chose : zéro et `false` en disent, une liste vide non."""
+    if ou:
+        yield ou, valeur not in (None, "", [], {})
+    if isinstance(valeur, dict):
+        for cle, v in valeur.items():
+            yield from champs(v, f"{ou}.{cle}")
+    elif isinstance(valeur, list):
+        for v in valeur:
+            yield from champs(v, f"{ou}[]")
+
+
+def vides(reponse):
+    """Les champs qu'une réponse laisse vides partout où ils paraissent : que l'autre les dise pareil n'y prouve rien."""
+    dits = {}
+    for ou, parle in champs(reponse):
+        dits[ou] = dits.get(ou, False) or parle
+    return [ou for ou, parle in dits.items() if not parle]
+
+
 def durees(source, copie, lues):
     """Le temps des mêmes lectures sur les deux bases, et les routes où la copie est plus lente."""
     sommes = [sum(releve[r]["mediane_ms"] for r in lues) for releve in (source, copie)]
@@ -240,6 +260,9 @@ def comparer(source, copie, rapport=None):
         texte += ["", f"{titre} :", ""]
         for route in sorted(comparees & table.keys()):
             texte += [f"- `{route}` `{champ}` : {raison}" for champ, raison in sorted(table[route].items())]
+    laisses = {route: vides(source[route]["reponse"]) for route in sorted(comparees)}
+    texte += ["", f"Champs que ce monde laisse vides, et que la comparaison ne juge donc pas : {sum(map(len, laisses.values()))}.", ""]
+    texte += [f"- `{route}` {', '.join(f'`{ou}`' for ou in ici)}" for route, ici in laisses.items() if ici]
     texte += ["", *durees(source, copie, sorted(comparees))]
     texte = "\n".join(texte)
     if rapport:
