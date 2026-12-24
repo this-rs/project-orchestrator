@@ -36,13 +36,13 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 
 ## Porte de bascule (« ça fonctionne complètement »)
 
-État au 23/11/2026, d'après `docs/migration/GATES.md` (qui fait foi pour le détail et les limites de chaque porte). **Aucune condition n'est verte** : la bascule n'a pas lieu, et la directive du 20/11 la tient fermée tant que la migration n'est pas complète.
+État au 24/12/2026, d'après `docs/migration/GATES.md` (qui fait foi pour le détail et les limites de chaque porte). **Tout ce que la CI peut prouver sur une base jetable l'est ; rien ne l'est encore sur la vraie base** : la bascule n'a pas lieu, et la directive du 20/11 la tient fermée tant que la migration n'est pas complète.
 
 | # | Condition | Porte (GATES.md) | État |
 |---|---|---|---|
-| a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **en cours** — la jambe Neo4j tourne en CI ; les 48 contrôles transverses tournent aussi sur obrain |
-| b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | non vérifié ici (côté obrain, plan O-VEC) |
-| c | Graphe migré, aller-retour vérifié | G7 | **en cours** — le migrateur réel est dans le dépôt (#1256) et démontré sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; la copie se fait à côté et prend sa place d'un seul renommage, entière, relue et marquée ; **non rejoué sur la copie complète** |
+| a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **verte en CI** : les contrôles de chaque domaine et les 48 contrôles transverses tournent sur Neo4j et sur Obrain, et aucune méthode ne refuse plus |
+| b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | **tenue par construction** : PO compare la demande à tous les vecteurs, sans index approché ; à la taille de la production une recherche partout prend 28 ms (G8) |
+| c | Graphe migré, aller-retour vérifié | G7 | **verte en CI** : la copie d'un Neo4j que PO a rempli lui-même (45 000 nœuds, 190 000 liens) est relue entière, comptes et empreintes, avec ses dates à la nanoseconde ; elle se fait à côté et prend sa place d'un seul renommage ; **non rejoué sur la copie complète** (33 Go) |
 | d | Double-run sans divergence de justesse | G9 | **outil écrit et joué en CI** (23/12) : les lectures qu'un PO a gardées dans son journal sont posées aux deux bases ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | e | Retour arrière = une variable de configuration | G10 | **en CI depuis le 23/12** (`Parité REST`) — `storage.backend: default` avec `storage.migration.from: obrain` rend toute la base, écritures d'après la bascule comprises, à un Neo4j et un Meilisearch vides, et relit tout avant de servir ; à jouer sur la copie complète |
 
@@ -115,14 +115,12 @@ Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (ver
 
 Fait depuis la dernière version de cette liste : fusion des correctifs obrain dont PO dépend (tous fusionnés, voir le tableau plus bas), `SearchStore` (**O-SEARCH**, #1251), migrateur dans le dépôt (#1256), **magasin de trajectoires** (`ObrainTrajectoryStore`, `src/obrain/trajectoire.rs`), cliquet des traits portés (G2).
 
-1. **La parité de lecture sur copie (G6)** : la CI la joue à chaque PR qui touche la copie, et elle est verte depuis le 24/12. Reste à la refaire sur la vraie base.
-2. **Rejouer le migrateur sur la copie complète** (G7).
-3. **Tenir la barre de performance de `SearchStore`** (G8) : ouverture, filtre par projet, suppression.
-4. **Jouer sur la copie complète** ce que la CI joue sur la petite : un jour de vrai trafic sur les deux bases (G9), et le **retour arrière** (G10).
-5. **Étendre la conformité transversale** : 17 contrôles sur 30 sans jambe obrain (G4) ; G11 se mesure en boucle (`scripts/boucle-obrain.sh`).
-6. **Épingles** : `pins.toml` pointe `this` à `61040a2c` et `obrain` à `82467ff1` ; au 23/11 le `main` de this est à `eec7a96b` et celui d'obrain à `bd9b3b4f`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.
-7. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).
-8. **O-CLONE → O-SOAK → O-FLIP** : pas commencés ; aucune bascule avant que G4 et G6 à G11 soient verts (`docs/migration/GATES.md`, fin).
+1. **Répéter la bascule sur la copie complète** (G6, G7, G9, G10) : trois commandes copient la base dans Obrain, rejouent un jour de lectures sur les deux, puis rendent tout à un Neo4j vide (`docs/migration/GATES.md`, « La répétition de la bascule »). La CI les joue sur une petite base ; il faut la machine où est la vraie.
+2. **Ce qui croît encore avec la base** (G8) : l'ouverture (7 s à 3,9 millions de nœuds), la lecture des noms du code en arrière-plan (6 s), une recherche de vecteur sans projet (28 ms).
+3. **Stabilité des tests** (G11) : se mesure en boucle (`scripts/boucle-obrain.sh`).
+4. **Épingles** : `pins.toml` dit celles de `this` et d'`obrain`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.
+5. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).
+6. **O-SOAK → O-FLIP** : servir sur Obrain une fois la répétition verte ; aucune bascule avant que G4 et G6 à G11 le soient (`docs/migration/GATES.md`, fin).
 
 Hors chemin critique : **O-THISRS-1** (socle this-rs monté sous `/_this` à côté d'axum ; plan écrit, aucun conflit de version d'axum/tower/tokio ; la dépendance par chemin de this-rs vers obrain et vite-rs est le vrai risque en CI), O-THISRS-2/3, O-NATS-OUT, O-COG, O-REACTIVE.
 
