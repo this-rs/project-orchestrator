@@ -8,7 +8,7 @@
 //! - `DELETE            /api/milestones/{milestone_id}/plans/{plan_id}`
 //!
 //! What a milestone holds ([`by_plan`]) and how far it is ([`MilestoneProgress`]) are said in the same
-//! words for those of a workspace and for the roadmap.
+//! words for those of a workspace (`workspace_milestones.rs`) and for the roadmap.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 

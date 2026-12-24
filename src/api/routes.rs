@@ -2022,39 +2022,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/workspaces/{slug}/projects/{project_id}",
             axum::routing::delete(workspace_handlers::remove_project_from_workspace),
         )
-        // Workspace Milestones
-        .route(
-            "/api/workspaces/{slug}/milestones",
-            get(workspace_handlers::list_workspace_milestones)
-                .post(workspace_handlers::create_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones",
-            get(workspace_handlers::list_all_workspace_milestones),
-        )
-        .route(
-            "/api/workspace-milestones/{id}",
-            get(workspace_handlers::get_workspace_milestone)
-                .patch(workspace_handlers::update_workspace_milestone)
-                .delete(workspace_handlers::delete_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/tasks",
-            get(workspace_handlers::list_workspace_milestone_tasks)
-                .post(workspace_handlers::add_task_to_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/plans",
-            post(workspace_handlers::link_plan_to_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/plans/{plan_id}",
-            delete(workspace_handlers::unlink_plan_from_workspace_milestone),
-        )
-        .route(
-            "/api/workspace-milestones/{id}/progress",
-            get(workspace_handlers::get_workspace_milestone_progress),
-        )
         // Resources
         .route(
             "/api/workspaces/{slug}/resources",

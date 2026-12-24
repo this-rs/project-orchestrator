@@ -22,6 +22,7 @@ mod environments;
 mod lifecycle_hooks;
 pub mod milestones;
 mod releases;
+pub mod workspace_milestones;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -55,6 +56,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         analysis_profiles::domain(state),
         releases::domain(state),
         milestones::domain(state),
+        workspace_milestones::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -211,6 +213,7 @@ trait Create: Resource {
 /// `POST` under a parent, which answers that it is done, and nothing of it: a link, most often.
 trait Add: Resource {
     type Request: DeserializeOwned + Send;
+    const ADDED: StatusCode = StatusCode::NO_CONTENT;
 
     fn add(
         &self,
@@ -320,7 +323,7 @@ async fn add<R: Add>(
     served
         .events
         .emit(served.resource.add(parent, request).await?);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(R::ADDED)
 }
 
 async fn update<R: Update>(
