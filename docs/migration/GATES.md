@@ -50,7 +50,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 268 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **migrateur réel dans le dépôt** (`src/storage/migrator/`, feature `obrain-backend`) ; comptes par type, empreinte par label et zéro quarantaine (imposé dans `copy`) démontrés sur une base jetable de 13 nœuds ; les dates gardent leurs nanosecondes depuis le 23/12 ; source non gelée : gel opérationnel exigé ; **non rejoué sur la copie complète (33 Go)** |
 | G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
-| G9 | double-run | un même trafic sur Neo4j et obrain, divergences classées | — | **conçue le 24/11 (`859da3d6`), non implémentée** : N1 corpus figé VERSIONNÉ dans le dépôt (requêtes réelles + réponses Neo4j, à committer), quatre classes D1–D4, sortie D1 = D2 = 0 ; N2 miroir de lecture derrière `PO_DOUBLE_RUN=lecture`, écritures jamais doublées ; N3 = G10 |
+| G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | — | **à mesurer en boucle** : les deux causes connues sont levées (`kill9_during_creations…` et `c5_empreinte…`, voir plus bas) ; `storage::migrator` n'est PAS un test instable : ce step est la première compilation à froid de la bibliothèque avec la feature (6 min 26 s sur le run vert 45111474405, 12 min 29 s pour le step précédent). Un run a dépassé le délai du job (45 min, annulé, run 45113636283) et un autre a échoué (run 45103207452, log expiré) : c'est le temps de compilation sur le runner, les 23 tests passent en 25 s en local, 5/5 |
 
@@ -315,40 +315,30 @@ Ce qui croît encore avec la base :
 
 ### G9 — double-run
 
-Non conçue au 23/11/2026. **Conçue le 24/11/2026** (décision `859da3d6`) ; rien n'est encore implémenté.
+**Rejouer un vrai trafic sur les deux bases (23/12/2026).** G6 pose les questions du banc ; un vrai jour en pose
+d'autres. Un PO garde les siennes dans son journal, avec `RUST_LOG=info,tower_http=debug`. Le banc les pose de nouveau,
+chacune une fois, à un PO sur la source et à un PO sur sa copie :
 
-But : un même trafic, deux moteurs, des divergences **classées** — pas une impression de parité.
-Trois niveaux, chacun avec son critère de sortie ; aucun ne dispense du précédent.
+```
+python3 tests/parite/parite_rest.py rejouer <url de la source> <url de la copie> <journal> [<rapport.md>]
+```
 
-**N1 — corpus figé, exécuté et classé (obligatoire, hors ligne).**
-Entrées : les requêtes réelles de PO et les réponses Neo4j du MÊME jeu, **versionnées dans le
-dépôt**. Elles n'y sont pas aujourd'hui : le banc du 23/11 (requêtes réelles rejouées par Neo4j 5.26
-et par obrain sur 4 327 350 nœuds) vit sur la machine de banc et non dans le dépôt, et
-`CONSOLIDATION.md` cite un autre compte (104) pour une mesure différente. N1 commence donc par
-**committer les deux fichiers** (`plan_reel.tsv` des requêtes, `resultats_neo4j.tsv` des réponses) ou
-par les régénérer sous `COPIE-REFERENCE` : le corpus qui fait foi est le fichier versionné, jamais un
-chiffre recopié dans un plan.
-Exécution : chaque requête sur obrain **contre la même copie gelée**, comparaison positionnelle
-(noms de colonnes, ordre des lignes, valeurs). Quatre classes, pas de « autre » : **D1** valeur
-fausse, **D2** ordre non total (même multiensemble, ordre différent), **D3** refus nommé
-(`NonPorte` ou erreur de traduction), **D4** forme non supportée par le traducteur.
-Sortie : D1 = 0 et D2 = 0 non expliqué ; chaque D3/D4 est listé, compté et rattaché à une tâche
-ou à une issue moteur. Ce que N1 ne prouve pas : les écritures (le corpus est en lecture) ni la
-concurrence.
+Chaque réponse est comparée comme celles de G6 (`oracle.py`), avec les mêmes exceptions écrites. Un vrai trafic a aussi
+des réponses vides, des refus et des recherches sans premier : ils passent quand ils sont les mêmes des deux côtés. La
+commande finit en échec s'il reste une divergence.
 
-**N2 — miroir de lecture en direct (recommandé, derrière un drapeau).**
-`PO_DOUBLE_RUN=lecture` : chaque lecture est rejouée sur l'autre moteur, la réponse de la source
-fait foi, l'écart est journalisé avec l'id de requête et sa classe. **Aucune écriture n'est
-doublée** : PO reste l'écrivain unique d'obrain (décision du 10/11 — la v0.0.1 ne garantit pas les
-transactions concurrentes). Échantillonnage déclaré ; la latence de la seconde jambe est mesurée à
-part et n'entre jamais dans le SLO.
-Sortie : 24 h de trafic réel avec D1 = 0.
+**Ce qui le prouve.** Le job `Parité REST` rejoue sur les deux serveurs les lectures que le journal de la copie a gardées.
 
-**N3 — exercice de retour arrière** : c'est G10, pas G9.
+**Ce qui reste** : un vrai jour, sur la copie de la vraie base. Garder le journal d'un jour ; arrêter PO ; faire la copie ;
+démarrer un PO sur chacune des deux bases, et rejouer. Le journal nomme des personnes, des projets et ce qu'elles
+cherchent : il ne va pas dans le dépôt.
 
-Ce que G9 ne peut pas prouver : qu'une **écriture** diverge. Les deux moteurs ne sont écrits que par
-PO, donc une divergence d'écriture est un bug de PO, pas un sujet de double-run ; ce sont G4
-(conformité des stores) et G7 (oracle de copie) qui la couvrent.
+**La conception du 24/11 (`859da3d6`) est remplacée.** Son premier niveau comparait des requêtes Cypher traduites pour
+Obrain : l'adaptateur n'en envoie aucune. Le deuxième posait chaque lecture à l'autre moteur, en direct. Or aucune
+écriture n'est doublée : la copie n'a pas ce qui s'est écrit depuis, et toute lecture récente aurait divergé. Deux bases
+figées au même instant n'ont pas ce défaut. Le troisième niveau était G10.
+
+Ce que cette porte ne prouve pas : les écritures. G4 (conformité des stores) et G7 (oracle de copie) les couvrent.
 
 ### G10 — retour arrière
 

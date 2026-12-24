@@ -152,7 +152,7 @@ jobs:
       - name: Publier le tableau des écarts
         if: always()
         run: |
-          for tableau in rapport monde-retour monde-bis-retour; do
+          for tableau in rapport rejeu monde-retour monde-bis-retour; do
             printf '\n## %s\n\n' "$tableau"
             cat "$RUNNER_TEMP/parite/$tableau.md" || true
           done | tee -a "$GITHUB_STEP_SUMMARY"

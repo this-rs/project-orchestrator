@@ -8,6 +8,7 @@ mêmes données, rendent les mêmes réponses.
     parite_rest.py comparer <relevé de la source> <relevé de la copie> [<rapport.md>]
     parite_rest.py formes   <forme de la source> <forme de la base rendue>
     parite_rest.py schema   <forme de la source> <relevé de la copie>
+    parite_rest.py rejouer  <url de la source> <url de la copie> <journal> [<rapport.md>]
 
 `peupler` écrit un monde par les routes du serveur (`monde.py`) : un projet dont le code est celui du dépôt
 donné, ce qui l'entoure, et des conversations avec le modèle de `modele_d_essai.py`. Il échoue si une écriture
@@ -34,6 +35,9 @@ est refusée. Il parle au nom d'un compte que la configuration du serveur doit c
 
 `formes` compare deux bases Neo4j comme `forme.cypher` les compte, `schema` ce que la copie dit de sa forme à celle
 de la source (`formes.py`).
+
+`rejouer` pose aux deux serveurs les lectures qu'un journal de PO a gardées, celles d'un vrai jour par exemple
+(`rejouer.py`), et finit en échec s'ils ne sont pas d'accord.
 """
 import sys
 
@@ -41,6 +45,7 @@ from formes import formes, schema
 from lectures import relever
 from monde import attendre, peupler
 from oracle import comparer
+from rejouer import rejouer
 
 COMMANDES = {
     "peupler": (peupler, 3, 4),
@@ -49,6 +54,7 @@ COMMANDES = {
     "comparer": (comparer, 2, 3),
     "formes": (formes, 2, 2),
     "schema": (schema, 2, 2),
+    "rejouer": (rejouer, 3, 4),
 }
 
 if __name__ == "__main__":
