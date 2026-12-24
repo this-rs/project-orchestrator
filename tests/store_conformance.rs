@@ -12894,6 +12894,7 @@ macro_rules! knowledge_checks {
                 check_the_notes_that_reach_the_code,
                 check_the_relations_that_a_walk_follows,
                 check_a_propagation_links_the_notes_to_what_goes_with,
+                check_the_notes_of_a_skill_come_with_their_code,
                 check_the_notes_of_a_file_are_told_it_changed,
                 check_what_a_decision_affects,
                 check_the_decisions_of_an_entity,

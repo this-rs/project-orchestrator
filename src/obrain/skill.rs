@@ -1149,7 +1149,7 @@ impl SkillStore for ObrainGraphStore {
     }
 
     async fn get_skill_members(&self, skill_id: Uuid) -> Result<(Vec<Note>, Vec<DecisionNode>)> {
-        self.lire(|_, etat| {
+        self.lire_le_graphe_indexe(move |db, etat| {
             let Some(e) = etat.skills.par_id.get(&skill_id) else {
                 return Ok((vec![], vec![]));
             };
@@ -1175,12 +1175,19 @@ impl SkillStore for ObrainGraphStore {
             }
             // `ORDER BY n.energy DESC, n.id DESC LIMIT 500`.
             notes.sort_by(|a, b| b.energy.total_cmp(&a.energy).then_with(|| b.id.cmp(&a.id)));
+            let ancree = |membre: &Note| -> Result<Note> {
+                let mut membre = membre.clone();
+                membre.anchors = note::ancres::ancres_dans_le_code(db, etat, membre.id)?;
+                Ok(membre)
+            };
+            let notes = notes.into_iter().take(500).map(ancree);
             let decisions = decisions_de(etat, e, |_| true);
             Ok((
-                notes.into_iter().take(500).cloned().collect(),
+                notes.collect::<Result<_>>()?,
                 decisions.into_iter().cloned().collect(),
             ))
         })
+        .await
     }
 
     async fn add_skill_member(

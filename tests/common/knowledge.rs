@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
 use project_orchestrator::notes::{
-    EntityType, Note, NoteImportance, NoteStatus, NoteType, PropagatedNote,
+    EntityType, Note, NoteAnchor, NoteImportance, NoteStatus, NoteType, PropagatedNote,
 };
 use project_orchestrator::protocol::{Protocol, ProtocolState};
 use project_orchestrator::skills::SkillNode;
@@ -511,6 +511,61 @@ pub async fn check_a_propagation_links_the_notes_to_what_goes_with(store: &dyn G
     store.delete_skill(skill.id).await.unwrap();
     let all = [&on_usage, &on_readme, &on_model, &of_skill, &of_protocol];
     delete(store, &all).await;
+}
+
+/// The notes of a skill come with the code they are anchored to: it says which of them matters for a file,
+/// and which files wake the skill. An anchor is told as by the note itself, with the date of its link, the
+/// same at every reading.
+pub async fn check_the_notes_of_a_skill_come_with_their_code(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.write(store).await.unwrap();
+    let project = c.project.id;
+    let skill = SkillNode::new(Some(project), c.name("skill"));
+    store.create_skill(&skill).await.unwrap();
+    let [alone, on_code] = ["alone", "of the code"].map(|content| a_full_note(project, content));
+    for note in [&alone, &on_code] {
+        store.create_note(note).await.unwrap();
+        store
+            .add_skill_member(skill.id, "note", note.id)
+            .await
+            .unwrap();
+    }
+    let since = Utc::now() - chrono::Duration::seconds(2);
+    let of_engine = |name: &str| format!("{}:{}", c.engine, c.name(name));
+    let block = format!("{}:impl:{}:{}", c.engine, c.name("Engine"), c.name("Pilot"));
+    for (kind, id, hash) in [
+        (EntityType::File, c.engine.clone(), Some("hash")),
+        (EntityType::Function, id_of(&c.start()), Some("hash")),
+        (EntityType::Struct, of_engine("Engine"), None),
+        (EntityType::Trait, of_engine("Pilot"), None),
+        (EntityType::Enum, of_engine("Mode"), None),
+        // Not told by a skill: neither a block, nor what is not code.
+        (EntityType::Impl, block, None),
+        (EntityType::Project, project.to_string(), None),
+    ] {
+        let linked = store.link_note_to_entity(on_code.id, &kind, &id, hash, hash);
+        linked.await.unwrap();
+    }
+    let told = |anchors: &[NoteAnchor]| {
+        let told = anchors.iter().map(|a| serde_json::to_string(a).unwrap());
+        let mut told: Vec<String> = told.collect();
+        told.sort();
+        told
+    };
+    let mut own = store.get_note_anchors(on_code.id).await.unwrap();
+    assert_eq!(own.len(), 7);
+    own.retain(|a| !matches!(a.entity_type, EntityType::Impl | EntityType::Project));
+    assert!(own.iter().all(|a| a.last_verified >= since));
+    for _ in 0..2 {
+        let (notes, _) = store.get_skill_members(skill.id).await.unwrap();
+        assert_eq!(notes.len(), 2);
+        for note in &notes {
+            let expected = if note.id == on_code.id { &own[..] } else { &[] };
+            assert_eq!(told(&note.anchors), told(expected), "{}", note.content);
+        }
+    }
+    store.delete_skill(skill.id).await.unwrap();
+    delete(store, &[&alone, &on_code]).await;
 }
 
 /// The notes linked to a file say that something changed there, each once.

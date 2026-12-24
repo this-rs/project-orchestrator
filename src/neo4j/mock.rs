@@ -19034,14 +19034,23 @@ impl SkillStore for MockGraphStore {
         let members = self.skill_members.read().await;
         let entries = members.get(&skill_id).cloned().unwrap_or_default();
         let notes_store = self.notes.read().await;
+        let anchors = self.note_anchors.read().await;
         let decisions_store = self.decisions.read().await;
+        let of_code = |a: &&NoteAnchor| {
+            use EntityType::{Enum, File, Function, Struct, Trait};
+            matches!(a.entity_type, File | Function | Struct | Trait | Enum)
+        };
         let mut notes = Vec::new();
         let mut decisions = Vec::new();
         for (entity_type, entity_id) in &entries {
             match entity_type.as_str() {
                 "note" => {
                     if let Some(n) = notes_store.get(entity_id) {
-                        notes.push(n.clone());
+                        // The code it is linked to comes with it, besides what a test wrote on it.
+                        let mut note = n.clone();
+                        let linked = anchors.get(entity_id).into_iter().flatten();
+                        note.anchors.extend(linked.filter(of_code).cloned());
+                        notes.push(note);
                     }
                 }
                 "decision" => {
