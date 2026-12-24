@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::documents::a_published_skill;
 use super::triggers::a_plan;
+use super::whole;
 
 fn at(seconds: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(1_700_000_000 + seconds, 0).unwrap()
@@ -171,12 +172,7 @@ pub async fn check_the_skills_of_a_project(store: &dyn GraphStore) {
         told.map(|s| s.name).collect()
     };
     let list = |project, status| async move {
-        let (told, total) = store
-            .list_skills(project, status, 100_000, 0)
-            .await
-            .unwrap();
-        assert_eq!(told.len(), total);
-        names(told)
+        names(whole(|| store.list_skills(project, status, 100_000, 0)).await)
     };
     let everything = ["dead", "a", "b", "everyone's", "low"];
     assert_eq!(list(mine, None).await, everything);
