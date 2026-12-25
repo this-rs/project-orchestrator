@@ -523,7 +523,9 @@ pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
 pub async fn check_a_project_is_counted(store: &dyn GraphStore) {
     let [project, other] = [a_project(store, None).await, a_project(store, None).await];
     let count = |project: Uuid| async move { store.count_project(project).await.unwrap() };
-    assert_eq!(count(project.id).await, ProjectCounts::default());
+    let nothing = count(project.id).await;
+    assert_eq!(nothing, ProjectCounts::default());
+    assert!(nothing.cost_usd.is_sign_positive(), "and not `-0.0`");
 
     let path = |project: &ProjectNode, file: &str| format!("/{}/{file}", project.slug);
     let [read, quiet, theirs] = [

@@ -386,7 +386,7 @@ async fn risks(State(state): Server, Query(of): Query<First>) -> Answer<Value> {
     let project = project(store, &of.project_slug).await?;
     let risks = store.compute_risk_scores(project.id).await?;
     let at = |level: &str| risks.iter().filter(|risk| risk.risk_level == level).count();
-    let sum: f64 = risks.iter().map(|risk| risk.risk_score).sum();
+    let sum = crate::utils::total(risks.iter().map(|risk| risk.risk_score));
     let summary = json!({
         "avg_risk_score": sum / risks.len().max(1) as f64,
         "critical_count": at("critical"),

@@ -32,6 +32,11 @@ def dit(valeur):
     return bool(valeur)
 
 
+def ecrite(valeur):
+    """La réponse telle qu'elle est écrite. Un compte de `-0.0` n'y est pas `0.0`, que Python dit égaux."""
+    return json.dumps(valeur, ensure_ascii=False, sort_keys=True)
+
+
 def comparable(valeur, tus, vus, ou=""):
     """La réponse sans les champs tus ; `vus` prend le nom de ceux qu'elle a."""
     if isinstance(valeur, dict):
@@ -80,7 +85,7 @@ def ecarts(a, b, ou=""):
         for cle in sorted(a.keys() | b.keys()):
             yield from ecarts(a.get(cle), b.get(cle), f"{ou}.{cle}")
     elif isinstance(a, list) and isinstance(b, list):
-        comptes = [Counter(json.dumps(v, ensure_ascii=False, sort_keys=True) for v in liste) for liste in (a, b)]
+        comptes = [Counter(ecrite(v) for v in liste) for liste in (a, b)]
         seuls = [list((x - y).elements()) for x, y in (comptes, comptes[::-1])]
         lus = [[json.loads(v) for v in cote] for cote in seuls]
         paires = [(lus[0][0], lus[1][0])] if len(lus[0]) == len(lus[1]) == 1 else deux_a_deux(*lus)
@@ -90,9 +95,9 @@ def ecarts(a, b, ou=""):
         elif seuls[0] or seuls[1]:
             dits = [" ".join(v[:160] for v in cote[:3]) or "rien" for cote in seuls]
             yield f"{ou or 'la réponse'} : {len(a)} éléments / {len(b)} éléments, dont {dits[0]} / {dits[1]}"
-        elif a != b:
+        elif ecrite(a) != ecrite(b):
             yield f"{ou or 'la réponse'} : les mêmes éléments, dans un autre ordre"
-    elif a != b:
+    elif ecrite(a) != ecrite(b):
         dits = [json.dumps(v, ensure_ascii=False) for v in (a, b)]
         # Un long texte est montré là où il change.
         change = next((n for n, (x, y) in enumerate(zip(*dits)) if x != y), 0)
@@ -192,7 +197,7 @@ def classer(route, source, copie):
     if vus[0] != vus[1]:
         return "valeur", [f"un champ que l'on ne compare pas manque d'un côté : {sorted(vus[0] ^ vus[1])[:5]}"]
     b = rapprocher(a, b, proches)
-    if trie(a) != trie(b):
+    if ecrite(trie(a)) != ecrite(trie(b)):
         dits = list(ecarts(trie(a), trie(b)))
         if route not in admis.APPROCHEES:
             return "valeur", dits[:5]
@@ -205,7 +210,7 @@ def classer(route, source, copie):
     mal = list(tetes(route, source["reponse"], copie["reponse"], tus))
     if mal:
         return "classement", mal[:5]
-    return ("identique", []) if a == b else ("ordre", sorted(set(rangements(a, b)))[:5])
+    return ("identique", []) if ecrite(a) == ecrite(b) else ("ordre", sorted(set(rangements(a, b)))[:5])
 
 
 def champs(valeur, ou=""):

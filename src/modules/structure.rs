@@ -473,7 +473,7 @@ async fn missing_links(State(state): Server, Json(of): Json<Missing>) -> Answer<
     let sure = links
         .iter()
         .map(|link| confidence_from_signal_convergence(&link.signals).score);
-    let sure = sure.sum::<f64>() / links.len().max(1) as f64;
+    let sure = crate::utils::total(sure) / links.len().max(1) as f64;
     let confidence = ConfidenceScore::new(sure, ConfidenceBasis::SignalConvergence, links.len());
     state.confidence_tracker.record(confidence.clone());
     Ok(Json(json!({

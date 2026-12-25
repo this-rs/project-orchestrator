@@ -155,8 +155,9 @@ impl Scope {
 
 #[derive(Deserialize)]
 struct Wanted {
-    #[serde(alias = "q")]
-    query: String,
+    /// What is searched, by either name.
+    query: Option<String>,
+    q: Option<String>,
     /// 10 when it is not said, [`MOST_FOUND`] at most.
     limit: Option<usize>,
     language: Option<String>,
@@ -177,7 +178,9 @@ async fn look(
 ) -> Result<Vec<SearchHit<CodeDocument>>> {
     let index = code.meili();
     let limit = wanted.limit.unwrap_or(10).min(MOST_FOUND);
-    let (query, language) = (wanted.query.as_str(), wanted.language.as_deref());
+    let missing = || AppError::BadRequest("missing field `query`: what is searched".to_string());
+    let query = wanted.query.as_deref().or(wanted.q.as_deref());
+    let (query, language) = (query.ok_or_else(missing)?, wanted.language.as_deref());
     let under = wanted.path_prefix.as_deref();
     let Some(projects) = within else {
         let everywhere = index.search_code_with_scores(query, limit, language, None, under);
