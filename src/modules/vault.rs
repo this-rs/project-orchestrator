@@ -34,6 +34,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::code::{Answer, Server};
+use super::who::a_person;
 use super::{Domain, Entity, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::{vault_token_session, Claims};
@@ -113,13 +114,8 @@ impl From<ServiceError> for AppError {
 /// Without auth (`auth_config: None`) there are no people to tell apart; the
 /// server is trusted as a whole, as everywhere else in that mode.
 fn require_human(state: &OrchestratorState, claims: &Claims) -> Result<()> {
-    if state.auth_config.is_none() || claims.is_human() {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(
-            "vault management requires a user session, not an agent token".to_string(),
-        ))
-    }
+    let why = "vault management requires a user session, not an agent token";
+    a_person(state, claims, why)
 }
 
 /// Header carrying the unlock proof (see `VaultService::check_proof`).

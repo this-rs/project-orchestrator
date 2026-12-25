@@ -2595,7 +2595,6 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             .with_segment_store(Arc::new(neo4j::segment::Neo4jSegmentStore::new(
                 orchestrator.neo4j_arc(),
             )));
-    api::routing_handlers::set_routing_store(Some(cognitive_store.clone()));
 
     // Desktop (in-process client, no HTTP listener): the engine is "native". Its private
     // MCP channel is bound here, before the chat manager that is told about it, and
@@ -2750,15 +2749,8 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         cm.load_deferred_tools().await;
         // Native sessions run their `Agent` calls as child sessions through the manager (P18).
         cm.enable_subagents();
-        // The learning side: the per-turn router, the runner's routing handle, and the
-        // store the routing routes (settings, decisions, shadow report) read.
+        // The learning side: the per-turn router and the runner's routing handle.
         chat::provider::cognitive::wiring::wire_learning(&cm);
-        if let Some(store) = cm
-            .cognitive_routing()
-            .and_then(|routing| routing.store.clone())
-        {
-            api::routing_handlers::set_routing_store(Some(store));
-        }
         if !read_only {
             cm.start_cleanup_task();
             // A session whose segment is Done (its mission is over) leaves the live set (SEG-1).

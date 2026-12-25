@@ -14386,3 +14386,454 @@ async fn what_a_project_may_reach() {
         assert_eq!(api.ask(method, to, body).await.0, 403, "{to}");
     }
 }
+
+/// An endpoint that lists these models, and its address.
+async fn an_engine(models: &'static [&'static str]) -> String {
+    let listed = move || async move {
+        let models = models.iter().map(|id| json!({"id": id, "object": "model"}));
+        Json(json!({"object": "list", "data": models.collect::<Vec<_>>()}))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/models", get(listed));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{at}/v1")
+}
+
+/// A person plugs in an engine beside Claude Code, changes it, and takes it away with all that it was allowed.
+#[tokio::test]
+async fn the_engines_that_somebody_plugs_in() {
+    let mut api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let all = "/api/chat/providers";
+    let (status, listing) = api.get(all).await;
+    assert_eq!(status, 200, "{listing}");
+    let [builtin] = &listing["providers"].as_array().unwrap()[..] else {
+        panic!("{listing}");
+    };
+    let is = |what: &str| builtin[what].clone();
+    assert_eq!(is("id"), "claude-code");
+    assert_eq!(
+        (is("builtin"), is("allowed_for_project")),
+        (json!(true), json!(true))
+    );
+    assert_eq!(
+        listing["routing"],
+        json!({"mode": "primary", "stage": "shadow", "scope": "default"})
+    );
+
+    let there = an_engine(&["small", "big"]).await;
+    let engine = json!({
+        "id": "mine", "kind": "openai_compatible", "label": "Mine", "base_url": there,
+        "default_model": "big", "credential_ref": "vault:A_KEY",
+    });
+    let (status, made) = api.ask("POST", all, Some(engine.clone())).await;
+    assert_eq!(status, 201, "{made}");
+    let one = format!("{all}/mine");
+    assert_eq!(api.get(&one).await, (200, made.clone()));
+    assert_eq!(made["base_url"], there);
+    assert_eq!(
+        (&made["auto_consent"], &made["rate_limit"]),
+        (&json!(false), &json!([]))
+    );
+    let twice = error(StatusCode::CONFLICT, "provider 'mine' already exists");
+    assert_eq!(api.ask("POST", all, Some(engine)).await, twice);
+    let (_, listing) = api.get(all).await;
+    let entry = &listing["providers"][1];
+    assert_eq!(
+        (&entry["id"], &entry["allowed_for_project"]),
+        (&json!("mine"), &json!(false))
+    );
+    assert!(entry.get("base_url").is_none(), "{entry}");
+    for (asked, status) in [
+        (json!({"id": "Not A Name", "base_url": there}), 400),
+        (json!({"id": "claude-code", "base_url": there}), 403),
+        (
+            json!({"id": "shown", "base_url": there, "api_key": "a key in clear"}),
+            422,
+        ),
+        (json!({"id": "far", "base_url": "http://10.0.0.1/v1"}), 400),
+    ] {
+        let (is, why) = api.ask("POST", all, Some(asked)).await;
+        assert_eq!(is, status, "{why}");
+        assert!(!why.to_string().contains("a key in clear"), "{why}");
+    }
+    let builtin = error(
+        StatusCode::FORBIDDEN,
+        "the built-in claude-code instance cannot be changed",
+    );
+    let unknown = error(StatusCode::NOT_FOUND, "unknown provider instance 'nobody'");
+    let named = || Some(json!({"label": "Another"}));
+    for (method, body) in [("GET", None), ("PATCH", named()), ("DELETE", None)] {
+        for (id, refused) in [("claude-code", &builtin), ("nobody", &unknown)] {
+            let asked = api.ask(method, &format!("{all}/{id}"), body.clone()).await;
+            assert_eq!(asked, *refused, "{method} {id}");
+        }
+    }
+
+    // Its key is in a vault that nobody opened: it says so, and gives the model that it is kept with.
+    let (_, health) = api.get(&format!("{one}/status")).await;
+    assert_eq!(health["state"], "auth_required", "{health}");
+    assert_eq!(
+        api.get(&format!("{one}/models")).await,
+        (200, json!([{"id": "big"}]))
+    );
+    let limits = json!({"provider_id": "mine", "status": "ok", "limits": []});
+    assert_eq!(api.get(&format!("{one}/limits")).await, (200, limits));
+    let (status, another) = api.ask("PATCH", &one, named()).await;
+    assert_eq!((status, &another["label"]), (200, &json!("Another")));
+    assert_eq!(another["consents_invalidated"], false);
+
+    // The key is granted to it, and leaves with it: another that takes its name does not read it.
+    let phrase = Some(json!({"passphrase": "a long passphrase"}));
+    let (_, open) = api.ask("POST", "/api/vault/init", phrase).await;
+    let proof = open["unlock_proof"].as_str().unwrap();
+    let key = Some(json!({"value": "the key of an engine"}));
+    let kept = api
+        .prove(proof, "PUT", "/api/vault/secrets/A_KEY", key)
+        .await;
+    assert_eq!(kept.0, 204, "{}", kept.1);
+    let grant = Some(json!({
+        "secrets": {"kind": "names", "names": ["A_KEY"]}, "scope": {"kind": "provider", "value": "mine"},
+    }));
+    let granted = api.prove(proof, "POST", "/api/vault/grants", grant).await;
+    assert_eq!(granted.0, 201, "{}", granted.1);
+    let (_, models) = api.get(&format!("{one}/models")).await;
+    let ids = |of: &Value| {
+        json!(of
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| &it["id"])
+            .collect::<Vec<_>>())
+    };
+    assert_eq!(ids(&models), json!(["big", "small"]));
+    assert_eq!(api.ask("DELETE", &one, None).await, (204, Value::Null));
+    assert_eq!(api.get("/api/vault").await.1["grants"], json!([]));
+    assert_eq!(api.get(&one).await.0, 404);
+
+    // A draft is tried before it is kept: the verdict is in the body.
+    let tried = |url: &str| Some(json!({"kind": "openai_compatible", "base_url": url}));
+    let test = format!("{all}/test");
+    let (status, verdict) = api.ask("POST", &test, tried("http://127.0.0.1:9/v1")).await;
+    assert_eq!((status, &verdict["ok"]), (200, &json!(false)), "{verdict}");
+    let (status, verdict) = api.ask("POST", &test, tried("http://10.0.0.1/v1")).await;
+    assert_eq!(
+        (status, &verdict["health"]["state"]),
+        (200, &json!("unreachable"))
+    );
+
+    // An agent has a door of its own, and none to these.
+    api.who = agent_bearer(Uuid::new_v4());
+    assert_eq!(
+        api.get("/api/agent/providers").await,
+        (200, json!({"providers": []}))
+    );
+    assert_eq!(api.get(&one).await.0, 403);
+    assert_eq!(api.ask("DELETE", &one, None).await.0, 403);
+}
+
+/// A project consents to an engine before anything of it goes there, and says who is asked first.
+#[tokio::test]
+async fn what_may_be_sent_where() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    for (rank, slug) in ["a-project", &project.slug, "a-project"]
+        .into_iter()
+        .enumerate()
+    {
+        let sent = json!({"project": slug, "rank": rank}).to_string();
+        let key = format!("send:{rank}:it");
+        graph.put_llm_setting("journal", &key, &sent).await.unwrap();
+    }
+    let mut api = Api::new(graph).await;
+    let all = "/api/chat/providers";
+    let (here, there) = ("http://127.0.0.1:9/v1", "http://127.0.0.1:10/v1");
+    for id in ["one", "two"] {
+        let engine = json!({"id": id, "kind": "openai_compatible", "base_url": here});
+        assert_eq!(api.ask("POST", all, Some(engine)).await.0, 201);
+    }
+    let of_project = format!("/api/projects/{}/llm-consents", project.slug);
+    assert_eq!(api.get(&of_project).await, (200, json!([])));
+    let origin = |of: &str| Some(json!({"origin": of}));
+    let (seen, one) = ("http://127.0.0.1:9", format!("{of_project}/one"));
+    let (status, consent) = api.ask("PUT", &one, origin(seen)).await;
+    assert_eq!(
+        (status, &consent["valid"]),
+        (200, &json!(true)),
+        "{consent}"
+    );
+    assert_eq!(api.get(&of_project).await, (200, json!([consent])));
+    let moved = "origin_mismatch: the instance no longer points at the origin you were shown";
+    let moved = error(StatusCode::CONFLICT, moved);
+    assert_eq!(
+        api.ask("PUT", &one, origin("http://127.0.0.1:10")).await,
+        moved
+    );
+    let needless = api
+        .ask("PUT", &format!("{of_project}/claude-code"), origin(seen))
+        .await;
+    assert_eq!(needless.0, 400);
+    let nobody = api
+        .ask("PUT", "/api/projects/nobody/llm-consents/one", origin(seen))
+        .await;
+    assert_eq!(
+        nobody,
+        error(StatusCode::NOT_FOUND, "Project 'nobody' not found")
+    );
+    let nameless = api.ask("PUT", &of_project, origin(seen)).await;
+    assert_eq!(
+        nameless,
+        error(StatusCode::BAD_REQUEST, "provider_id is required")
+    );
+
+    // It is given for where the engine is: elsewhere, it holds no more.
+    let elsewhere = Some(json!({"base_url": there}));
+    let (_, engine) = api.ask("PATCH", &format!("{all}/one"), elsewhere).await;
+    assert_eq!(engine["consents_invalidated"], true);
+    assert_eq!(api.get(&of_project).await.1[0]["valid"], false);
+    assert_eq!(api.ask("DELETE", &one, None).await, (204, Value::Null));
+    let none = error(StatusCode::NOT_FOUND, "no consent to revoke");
+    assert_eq!(api.ask("DELETE", &one, None).await, none);
+    // One that asks nobody is allowed everywhere, and it is what the opening of a chat goes by.
+    let allowed = async |api: &Api| {
+        let here = format!("{all}?project_slug={}", project.slug);
+        let (_, listing) = api.get(&here).await;
+        let engines = listing["providers"].as_array().unwrap().iter();
+        let known = |it: &Value| (it["id"].clone(), it["allowed_for_project"] == true);
+        engines.map(known).collect::<Vec<_>>()
+    };
+    let are = |one: bool, two: bool| {
+        [("claude-code", true), ("one", one), ("two", two)].map(|(id, is)| (json!(id), is))
+    };
+    assert_eq!(allowed(&api).await, are(false, false));
+    let nobody_is_asked = Some(json!({"auto_consent": true}));
+    let two = format!("{all}/two");
+    assert_eq!(api.ask("PATCH", &two, nobody_is_asked).await.0, 200);
+    assert_eq!(allowed(&api).await, are(false, true));
+    let asked_again = Some(json!({"auto_consent": false}));
+    assert_eq!(api.ask("PATCH", &two, asked_again).await.0, 200);
+    // For the chats of everybody, the account that decides for all; this server names none.
+    let outside = "/api/chat/llm-consents";
+    assert_eq!(api.get(outside).await, (200, json!([])));
+    let (status, why) = api
+        .ask("PUT", &format!("{outside}/one"), origin(seen))
+        .await;
+    assert_eq!(status, 403);
+    assert!(
+        why["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("deciding_account_missing"),
+        "{why}"
+    );
+
+    // The pilot of a project is who its chats open with, by its name or by that of a model.
+    let names = "/api/chat/model-aliases";
+    let quick = json!([{"alias": "quick", "provider": "two", "model": "small"}]);
+    assert_eq!(api.get(names).await, (200, json!([])));
+    assert_eq!(
+        api.ask("PUT", names, Some(quick.clone())).await,
+        (200, quick)
+    );
+    let (roles, listing) = (
+        format!("/api/projects/{}/llm-roles", project.slug),
+        format!("{all}?project_slug={}", project.slug),
+    );
+    assert_eq!(api.get(&roles).await, (200, json!({})));
+    for pilot in [
+        json!({"provider": "two"}),
+        json!({"provider": "claude-code", "alias": "quick"}),
+    ] {
+        let set = json!({"pilot": pilot});
+        assert_eq!(api.ask("PUT", &roles, Some(set.clone())).await, (200, set));
+        assert_eq!(api.get(&listing).await.1["default_provider"], "two");
+        assert_ne!(api.get(all).await.1["default_provider"], "two");
+    }
+    let lost = Some(json!({"pilot": {"provider": "two", "alias": "gone"}}));
+    let why = "a role goes through an alias that does not exist: 'gone'";
+    assert_eq!(
+        api.ask("PUT", &roles, lost).await,
+        error(StatusCode::BAD_REQUEST, why)
+    );
+    let nobody = Some(json!({"pilot": {"provider": "nobody"}}));
+    assert_eq!(api.ask("PUT", &roles, nobody).await.0, 404);
+    let (status, _) = api.ask("PUT", "/api/chat/roles", Some(json!({}))).await;
+    assert_eq!(
+        (status, api.get("/api/chat/roles").await),
+        (403, (200, json!({})))
+    );
+    let policy = "/api/chat/model-policy";
+    assert_eq!(api.get(policy).await.1["mode"], "off");
+    let by_rule = json!({"mode": "shadow", "rules": {"simple": "gone"}});
+    assert_eq!(api.ask("PUT", policy, Some(by_rule)).await.0, 400);
+
+    // What was sent, the last first.
+    let sent = "/api/chat/send-journal";
+    let ranks = |of: (u16, Value)| {
+        let sent = of.1["entries"].as_array().unwrap().clone();
+        sent.iter()
+            .map(|it| it["rank"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ranks(api.get(sent).await), [2, 1, 0]);
+    let theirs = format!("{sent}?project_slug=a-project&limit=1");
+    assert_eq!(ranks(api.get(&theirs).await), [2]);
+    api.who = agent_bearer(Uuid::new_v4());
+    assert_eq!(api.get(sent).await.0, 403);
+    assert_eq!(api.ask("PUT", &one, origin(seen)).await.0, 403);
+}
+
+/// How much of the choice of an engine is left to PO, among which models, and what it decided.
+#[tokio::test]
+async fn how_a_conversation_is_routed() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::running(graph).await;
+    let (of_all, its) = (
+        "/api/chat/routing",
+        format!("/api/projects/{}/routing", project.slug),
+    );
+    let is = |of: (u16, Value)| {
+        assert_eq!(of.0, 200, "{}", of.1);
+        ["mode", "stage", "scope"].map(|what| of.1[what].as_str().unwrap().to_string())
+    };
+    let nobody_said = ["primary", "shadow", "default"];
+    assert_eq!(is(api.get(of_all).await), nobody_said);
+    assert_eq!(is(api.get(&its).await), nobody_said);
+    let left = |mode: &str| Some(json!({"mode": mode, "stage": "advisory"}));
+    let set = api.ask("PUT", of_all, left("executors_only")).await;
+    assert_eq!(is(set), ["executors_only", "advisory", "global"]);
+    assert_eq!(
+        is(api.get(&its).await),
+        ["executors_only", "advisory", "global"]
+    );
+    let set = api.ask("PUT", &its, left("full")).await;
+    assert_eq!(is(set), ["full", "advisory", "project"]);
+    let (status, why) = api.ask("PUT", &its, left("anything")).await;
+    assert_eq!(
+        (status, &why["code"]),
+        (400, &json!("invalid_routing_mode"))
+    );
+    let nobody = api
+        .ask("PUT", "/api/projects/nobody/routing", left("full"))
+        .await;
+    assert_eq!(
+        nobody,
+        error(StatusCode::NOT_FOUND, "Project 'nobody' not found")
+    );
+    assert_eq!(api.ask("DELETE", &its, None).await, (204, Value::Null));
+    assert_eq!(api.ask("DELETE", &its, None).await.0, 404);
+    assert_eq!(
+        is(api.get(&its).await),
+        ["executors_only", "advisory", "global"]
+    );
+
+    let page = json!({"items": [], "limit": 50, "offset": 0, "has_more": false});
+    let decisions = "/api/chat/routing/decisions";
+    assert_eq!(api.get(decisions).await, (200, page));
+    let (status, report) = api.get("/api/chat/routing/report").await;
+    assert_eq!((status, &report["decisions"]), (200, &json!(0)));
+
+    let mine = "/api/chat/auto-models";
+    let every = json!({"models": [], "all_available": true});
+    assert_eq!(api.get(mine).await, (200, every));
+    let models = json!([{"provider": "one", "model": "small"}]);
+    let (status, set) = api.ask("PUT", mine, Some(json!({"models": models}))).await;
+    assert_eq!(
+        (status, &set),
+        (200, &json!({"models": models, "all_available": false}))
+    );
+    assert_eq!(api.get(mine).await, (200, set));
+    let nameless = Some(json!({"models": [{"provider": "one", "model": " "}]}));
+    let (status, why) = api.ask("PUT", mine, nameless).await;
+    assert_eq!((status, &why["code"]), (400, &json!("invalid_auto_models")));
+
+    // What applies to the sessions of everybody is read by all, and set by the account that decides for them.
+    let (status, most) = api.get("/api/chat/delegation-limits").await;
+    let same = most["max_live_children"] == most["default_max_live_children"];
+    assert!(status == 200 && same, "{most}");
+    let (status, tools) = api.get("/api/chat/deferred-tools").await;
+    assert_eq!((status, &tools["is_default"]), (200, &json!(true)));
+    assert_eq!(tools["tools"], tools["default_tools"]);
+    for (of, body) in [
+        (
+            "/api/chat/delegation-limits",
+            json!({"max_live_children": 2}),
+        ),
+        ("/api/chat/deferred-tools", json!({"tools": []})),
+    ] {
+        assert_eq!(api.ask("PUT", of, Some(body)).await.0, 403, "{of}");
+        assert_eq!(api.ask("DELETE", of, None).await.0, 403, "{of}");
+    }
+    api.who = agent_bearer(Uuid::new_v4());
+    assert_eq!(api.get(decisions).await.0, 403);
+    assert_eq!(api.get(mine).await.0, 403);
+    assert_eq!(api.ask("PUT", of_all, left("full")).await.0, 403);
+}
+
+/// A session writes to the one that opened it and to those that it opened, and to no other.
+#[tokio::test]
+async fn the_sessions_that_work_together() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut parent = test_chat_session(Some("a-project"));
+    parent.title = Some("coordinator".into());
+    let mut child = test_chat_session(Some("a-project"));
+    child.spawned_by = Some(chat::envelope::conversation_spawned_by(parent.id));
+    let stranger = test_chat_session(Some("a-project"));
+    for session in [&parent, &child, &stranger] {
+        graph.create_chat_session(session).await.unwrap();
+    }
+    let mut api = Api::running(graph).await;
+    let (team, message) = ("/api/chat/team", "/api/chat/team/message");
+    let write = |says: Value| Some(says);
+    let refused = async |api: &Api, says: Value| {
+        let (status, why) = api.ask("POST", message, write(says)).await;
+        let why = why["error"].as_str().unwrap_or_default();
+        (status, why.split(':').next().unwrap().to_string())
+    };
+    let is = |status: u16, code: &str| (status, code.to_string());
+    let hello = json!({"text": "hello"});
+    assert_eq!(
+        refused(&api, hello.clone()).await,
+        is(403, "team_agent_only")
+    );
+    assert_eq!(api.get(team).await.0, 403);
+
+    api.who = agent_bearer(child.id);
+    let (status, mine) = api.get(team).await;
+    assert_eq!(status, 200, "{mine}");
+    assert_eq!(mine["self"]["session_id"], json!(child.id));
+    let coordinator =
+        json!({"session_id": parent.id, "name": "coordinator", "is_streaming": false});
+    assert_eq!(
+        (&mine["parent"], &mine["children"]),
+        (&coordinator, &json!([]))
+    );
+    // The parent is closed: nothing was given, and it is said.
+    let (status, sent) = api.ask("POST", message, write(hello)).await;
+    assert_eq!((status, &sent["delivered"]), (200, &json!([])), "{sent}");
+    assert_eq!(sent["failed"][0]["session_id"], json!(parent.id));
+    for (says, code) in [
+        (json!({"text": " "}), "team_empty"),
+        (
+            json!({"text": "hello", "kind": "grant_me_trust"}),
+            "team_kind_unknown",
+        ),
+        (json!({"text": "hello", "to": stranger.id}), "team_no_match"),
+    ] {
+        assert_eq!(refused(&api, says).await, is(400, code));
+    }
+    // Who writes is read in the token, and a message widens nothing.
+    for more in ["from", "permission_mode", "cwd"] {
+        let says = json!({"text": "hello", more: "/"});
+        assert_eq!(api.ask("POST", message, write(says)).await.0, 422, "{more}");
+    }
+    api.who = agent_bearer(parent.id);
+    let (_, theirs) = api.get(team).await;
+    assert_eq!(theirs["parent"], Value::Null);
+    assert_eq!(theirs["children"][0]["session_id"], json!(child.id));
+    let up = json!({"text": "open this", "kind": "dispatch_request"});
+    assert_eq!(refused(&api, up).await, is(400, "team_no_parent"));
+}

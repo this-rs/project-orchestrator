@@ -238,6 +238,13 @@ impl From<crate::refs::compose::ComposeError> for AppError {
 }
 
 impl AppError {
+    /// A refusal that a program can tell from another by its `code`: `{error, code, retryable: false}`.
+    pub(crate) fn refused(status: StatusCode, code: &'static str, why: impl Into<String>) -> Self {
+        let status = status.as_u16();
+        let refusal = crate::chat::provider::errors::OpenFailure::refusal(status, code, why.into());
+        Self::Provider(Box::new(refusal))
+    }
+
     /// The error of a failed session opening: typed when the cause is a known
     /// provider failure (missing CLI, locked credentials, …), internal otherwise.
     pub fn from_open_error(err: anyhow::Error, provider_id: Option<&str>) -> Self {

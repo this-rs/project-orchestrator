@@ -19,7 +19,7 @@ use super::settings::{
 #[derive(Debug, Clone, Default)]
 pub struct StoreCatalog {
     instances: HashMap<String, InstanceRecord>,
-    consented: HashSet<String>,
+    allowed: HashSet<String>,
     unhealthy: HashSet<String>,
     /// The Claude Code CLI is NOT on the server (B2): the built-in instance is no default.
     claude_cli_missing: bool,
@@ -31,18 +31,14 @@ impl StoreCatalog {
     /// opening is in (`store::consents_for`): the project's, or, outside any
     /// project, the ones a person gave for the sessions without one (B3).
     pub fn new(instances: Vec<InstanceRecord>, consents: &[ConsentRecord]) -> Self {
-        let consented = instances
+        let allowed = instances
             .iter()
-            .filter(|i| {
-                consents
-                    .iter()
-                    .any(|c| super::settings::consent_holds(c, i))
-            })
+            .filter(|i| super::settings::is_allowed(i, consents))
             .map(|i| i.id.clone())
             .collect();
         Self {
             instances: instances.into_iter().map(|i| (i.id.clone(), i)).collect(),
-            consented,
+            allowed,
             unhealthy: HashSet::new(),
             claude_cli_missing: false,
         }
@@ -76,12 +72,7 @@ impl InstanceCatalog for StoreCatalog {
     }
 
     fn is_allowed_for_project(&self, provider_id: &str) -> bool {
-        provider_id == CLAUDE_CODE
-            || self.consented.contains(provider_id)
-            || self
-                .instances
-                .get(provider_id)
-                .is_some_and(|i| i.auto_consent)
+        provider_id == CLAUDE_CODE || self.allowed.contains(provider_id)
     }
 
     fn claude_code_installed(&self) -> bool {

@@ -17973,12 +17973,7 @@ impl ChatManager {
         // that names claude-code still gets the typed 424 `cli_not_found` (install action).
         let store_catalog = catalog::StoreCatalog::new(instances, &consents)
             .with_claude_cli(self.claude_code_usable().await);
-        let policy: settings::ModelPolicy = self
-            .graph
-            .get_llm_setting(settings::GLOBAL, settings::POLICY_KEY)
-            .await?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let policy = store::policy(self.graph.as_ref()).await?;
         let pick = catalog::policy_pick(&policy, role, request.task_class.as_deref(), &aliases);
         let mut input = catalog::resolve_input(
             role,
@@ -19491,11 +19486,8 @@ impl ChatManager {
             .ok_or_else(|| refuse(resolver::ResolveError::UnknownProvider(provider_id.into())))?;
         // The project's consent, or outside any project the one given for the sessions
         // without one (B3) — never the other scope's.
-        let consented = store::consents_for(self.graph.as_ref(), project_slug)
-            .await?
-            .iter()
-            .any(|c| super::provider::settings::consent_holds(c, &record));
-        if !consented {
+        let consents = store::consents_for(self.graph.as_ref(), project_slug).await?;
+        if !super::provider::settings::is_allowed(&record, &consents) {
             return Err(refuse(
                 resolver::ResolveError::NotAllowed(provider_id.into()).in_scope(project_slug),
             ));
