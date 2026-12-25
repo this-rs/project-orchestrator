@@ -147,15 +147,23 @@ impl Neo4jClient {
             OPTIONAL MATCH (func)-[:CALLS]->(callee:Function)
             WITH func, f, count(DISTINCT caller) AS in_deg, count(DISTINCT callee) AS out_deg
             WHERE in_deg >= $threshold
-            RETURN func.name AS name, f.path AS file, in_deg, out_deg
+            WITH func, f, in_deg, out_deg
             ORDER BY in_deg DESC, func.id DESC
-            LIMIT 10
+            WITH count(*) AS total,
+                 collect({name: func.name, file: f.path, in_deg: in_deg, out_deg: out_deg})[..10] AS first
+            UNWIND first AS god
+            RETURN total, god.name AS name, god.file AS file, god.in_deg AS in_deg, god.out_deg AS out_deg
             "#,
         )
         .param("pid", project_id.to_string())
         .param("threshold", god_function_threshold as i64);
 
         let god_rows = self.execute_with_params(god_q).await?;
+        let total = |rows: &[neo4rs::Row]| {
+            let total = rows.first().map(|row| row.get::<i64>("total"));
+            total.transpose().map(|total| total.unwrap_or(0) as usize)
+        };
+        let god_function_count = total(&god_rows)?;
         let god_functions: Vec<GodFunction> = god_rows
             .iter()
             .filter_map(|row| {
@@ -179,14 +187,17 @@ impl Neo4jClient {
             WHERE NOT EXISTS { (f)-[:IMPORTS]->() }
               AND NOT EXISTS { ()-[:IMPORTS]->(f) }
               AND NOT EXISTS { (f)-[:CONTAINS]->(:Function) }
-            RETURN f.path AS path
-            ORDER BY path
-            LIMIT 20
+            WITH f
+            ORDER BY f.path
+            WITH count(f) AS total, collect(f.path)[..20] AS first
+            UNWIND first AS path
+            RETURN total, path
             "#,
         )
         .param("pid", project_id.to_string());
 
         let orphan_rows = self.execute_with_params(orphan_q).await?;
+        let orphan_file_count = total(&orphan_rows)?;
         let orphan_files: Vec<String> = orphan_rows
             .iter()
             .filter_map(|row| row.get::<String>("path").ok())
@@ -222,7 +233,9 @@ impl Neo4jClient {
 
         Ok(CodeHealthReport {
             god_functions,
+            god_function_count,
             orphan_files,
+            orphan_file_count,
             coupling_metrics,
             prediction_accuracy: Some(accuracy),
         })
@@ -231,11 +244,9 @@ impl Neo4jClient {
     /// Count orphan files for a project (lightweight — no full health report).
     ///
     /// Same orphan definition as [`Self::get_code_health_report`]: a File with
-    /// no IMPORTS in either direction and no contained Function. Unlike the
-    /// health report (which LIMITs the orphan list to 20 for display), this
-    /// returns the TRUE total count. Used by the real-time project overview to
-    /// avoid running the full health report — including its expensive PageRank
-    /// and risk-score distribution fitting — just to read one number.
+    /// no IMPORTS in either direction and no contained Function. Used by the
+    /// real-time project overview to avoid running the full health report just
+    /// to read one number.
     pub async fn count_orphan_files(&self, project_id: Uuid) -> Result<i64> {
         let q = query(
             r#"
@@ -518,14 +529,16 @@ impl Neo4jClient {
         node_type: &str,
         project_id: Uuid,
     ) -> Result<Option<NodeGdsMetrics>> {
-        let (id_prop, match_pattern) = match node_type {
+        let (id_prop, match_pattern, link) = match node_type {
             "function" => (
                 "name",
                 "MATCH (p:Project {id: $pid})-[:CONTAINS]->(:File)-[:CONTAINS]->(n:Function {name: $node_path})",
+                "CALLS",
             ),
             _ => (
                 "path",
                 "MATCH (p:Project {id: $pid})-[:CONTAINS]->(n:File {path: $node_path})",
+                "IMPORTS",
             ),
         };
 
@@ -533,9 +546,9 @@ impl Neo4jClient {
             r#"
             {match_pattern}
             WITH n ORDER BY coalesce(n.pagerank, -1.0) DESC, n.id LIMIT 1
-            OPTIONAL MATCH (caller)-[]->(n)
+            OPTIONAL MATCH (caller)-[:{link}]->(n)
             WITH n, count(DISTINCT caller) AS in_deg
-            OPTIONAL MATCH (n)-[]->(callee)
+            OPTIONAL MATCH (n)-[:{link}]->(callee)
             WITH n, in_deg, count(DISTINCT callee) AS out_deg
             RETURN
                 n.{id_prop} AS node_path,
@@ -583,15 +596,23 @@ impl Neo4jClient {
     }
 
     /// How the ranks of the files of a project are distributed: see [`scores::percentiles`].
-    pub async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
-        let q = query(
+    pub async fn get_project_percentiles(
+        &self,
+        project_id: Uuid,
+        node_type: &str,
+    ) -> Result<ProjectPercentiles> {
+        let nodes = match node_type {
+            "function" => "(:File)-[:CONTAINS]->(n:Function)",
+            _ => "(n:File)",
+        };
+        let q = query(&format!(
             r#"
-            MATCH (p:Project {id: $pid})-[:CONTAINS]->(f:File)
-            WHERE f.pagerank IS NOT NULL
-            RETURN toFloat(f.pagerank) AS pagerank,
-                   toFloat(COALESCE(f.betweenness, 0.0)) AS betweenness
+            MATCH (p:Project {{id: $pid}})-[:CONTAINS]->{nodes}
+            WHERE n.pagerank IS NOT NULL
+            RETURN toFloat(n.pagerank) AS pagerank,
+                   toFloat(COALESCE(n.betweenness, 0.0)) AS betweenness
             "#,
-        )
+        ))
         .param("pid", project_id.to_string());
 
         let rows = self.execute_with_params(q).await?;

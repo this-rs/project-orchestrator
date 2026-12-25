@@ -886,18 +886,19 @@ impl ObrainGraphStore {
         .await
     }
 
-    async fn regle_supprimer(&self, id: &str) -> Result<()> {
+    /// The project that it was of.
+    async fn regle_supprimer(&self, id: &str) -> Result<Option<String>> {
         let id = id.to_string();
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
                 let Some(noeud) = w.index()?.analyse.regles.get(&id).map(|f| f.noeud) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 ecritures(w, |w| supprimer(w, noeud))?;
                 w.rendre_durable()?;
-                w.index_mut()?.analyse.regles.remove(&id);
-                Ok(())
+                let partie = w.index_mut()?.analyse.regles.remove(&id);
+                Ok(partie.map(|fiche| fiche.valeur.project_id))
             },
         )
         .await
@@ -1273,7 +1274,7 @@ impl AnalyticsStore for ObrainGraphStore {
         })
     }
 
-    async fn delete_topology_rule(&self, rule_id: &str) -> Result<()> {
+    async fn delete_topology_rule(&self, rule_id: &str) -> Result<Option<String>> {
         self.regle_supprimer(rule_id).await
     }
 

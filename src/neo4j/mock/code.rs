@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::MockGraphStore;
-use crate::neo4j::models::{FunctionNode, SymbolReferenceNode};
+use crate::neo4j::models::{FunctionNode, GodFunction, SymbolReferenceNode};
 
 /// A function that a walk through the calls reaches, and the last call that leads to it.
 pub(super) struct Call {
@@ -29,11 +29,13 @@ impl Call {
 }
 
 /// A function: its file, and its name.
-type Place = (String, String);
+pub(super) type Place = (String, String);
 
 impl MockGraphStore {
     /// Every call: who, to whom, how sure the analysis is of it, and why.
-    async fn calls(&self) -> Vec<(Place, Place, f64, String)> {
+    pub(super) async fn calls(&self) -> Vec<(Place, Place, f64, String)> {
+        let files = self.files.read().await;
+        let project_of = |file: &str| files.get(file).and_then(|file| file.project_id);
         let functions = self.functions.read().await;
         let reasons = self.call_reasons.read().await;
         let of = |f: &FunctionNode| (f.file_path.clone(), f.name.clone());
@@ -50,9 +52,12 @@ impl MockGraphStore {
                 (file.into(), name.unwrap_or(file).into())
             });
             for name in callees {
-                // That of the same file first.
+                // That of the same file first, then of the same project.
                 let named = functions.values().filter(|f| &f.name == name).map(of);
-                let callee = named.min_by_key(|(file, _)| (file != &caller.0, file.clone()));
+                let project = project_of(&caller.0);
+                let callee = named.min_by_key(|(file, _)| {
+                    (file != &caller.0, project_of(file) != project, file.clone())
+                });
                 let callee = callee.unwrap_or_else(|| (String::new(), name.clone()));
                 let told = reasons.get(&(id.clone(), name.clone())).cloned();
                 let (confidence, reason) = told.unwrap_or((0.50, "unscored".into()));
@@ -61,6 +66,49 @@ impl MockGraphStore {
         }
         calls.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         calls
+    }
+
+    /// The functions of a project that as many others call, or more: the most called first.
+    pub(super) async fn most_called_of(&self, project: Uuid, callers: usize) -> Vec<GodFunction> {
+        let calls = self.calls().await;
+        let files = self.project_files.read().await;
+        let files = files.get(&project).map_or(&[][..], |files| files);
+        let functions = self.functions.read().await;
+        let its = functions.values().filter(|f| files.contains(&f.file_path));
+        let mut most: Vec<GodFunction> = its
+            .map(|f| {
+                let is_it = |at: &Place| at.0 == f.file_path && at.1 == f.name;
+                let by = calls.iter().filter(|(_, callee, ..)| is_it(callee));
+                let by: BTreeSet<&Place> = by.map(|(caller, ..)| caller).collect();
+                let to = calls.iter().filter(|(caller, ..)| is_it(caller));
+                let to: BTreeSet<&Place> = to.map(|(_, callee, ..)| callee).collect();
+                GodFunction {
+                    name: f.name.clone(),
+                    file: f.file_path.clone(),
+                    in_degree: by.len(),
+                    out_degree: to.len(),
+                }
+            })
+            .filter(|f| f.in_degree >= callers)
+            .collect();
+        most.sort_by(|a, b| (b.in_degree, &b.file, &b.name).cmp(&(a.in_degree, &a.file, &a.name)));
+        most
+    }
+
+    /// The files of a project that import nothing, that nothing imports, and that hold no function: by path.
+    pub(super) async fn orphans_of(&self, project: Uuid) -> Vec<String> {
+        let imports = self.import_relationships.read().await;
+        let functions = self.functions.read().await;
+        let linked = |file: &String| {
+            imports.get(file).is_some_and(|to| !to.is_empty())
+                || imports.values().flatten().any(|to| to == file)
+                || functions.values().any(|f| f.file_path == *file)
+        };
+        let files = self.project_files.read().await;
+        let files = files.get(&project).into_iter().flatten();
+        let mut alone: Vec<String> = files.filter(|file| !linked(file)).cloned().collect();
+        alone.sort_unstable();
+        alone
     }
 
     /// The files that import this one, up to `depth` imports away: the nearest first, then by path.

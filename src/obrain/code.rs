@@ -1516,8 +1516,12 @@ impl CodeStore for ObrainGraphStore {
             .await
     }
 
-    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
-        self.rangs_en_chiffres(project_id).await
+    async fn get_project_percentiles(
+        &self,
+        project_id: Uuid,
+        node_type: &str,
+    ) -> Result<ProjectPercentiles> {
+        self.rangs_en_chiffres(project_id, node_type).await
     }
 
     async fn get_top_bridges_by_betweenness(

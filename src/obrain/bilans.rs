@@ -372,6 +372,7 @@ impl ObrainGraphStore {
                 }
             }
             appelees.sort_by(|a, b| b.0.cmp(&a.0));
+            let trop_appelees = appelees.len();
             appelees.truncate(FONCTIONS_MONTREES);
             let montrer =
                 |((par, _), chemin, fonction): ((usize, _), &String, NodeId)| GodFunction {
@@ -381,7 +382,7 @@ impl ObrainGraphStore {
                     out_degree: degre(db, fonction, Direction::Outgoing, APPELLE),
                 };
             let orphelins = fichiers.iter().filter(|(_, n)| est_orphelin(db, *n));
-            let orphelins = orphelins.map(|(chemin, _)| chemin.clone());
+            let orphelins: Vec<&String> = orphelins.map(|(chemin, _)| chemin).collect();
             // Of two files as closely knit, the least path: the files are in the order of their paths.
             let lies = fichiers.iter().filter_map(|(chemin, n)| {
                 Some((nombre(db, *n, "clustering_coefficient")?, chemin))
@@ -390,7 +391,13 @@ impl ObrainGraphStore {
             let plus_lie = lies.iter().rev().max_by(|a, b| a.0.total_cmp(&b.0));
             Ok(CodeHealthReport {
                 god_functions: appelees.into_iter().map(montrer).collect(),
-                orphan_files: orphelins.take(ORPHELINS_MONTRES).collect(),
+                god_function_count: trop_appelees,
+                orphan_file_count: orphelins.len(),
+                orphan_files: orphelins
+                    .into_iter()
+                    .take(ORPHELINS_MONTRES)
+                    .cloned()
+                    .collect(),
                 coupling_metrics: plus_lie.map(|(plus, chemin)| CouplingMetrics {
                     avg_clustering_coefficient: moyenne(lies.iter().map(|(c, _)| *c))
                         .unwrap_or(0.0),

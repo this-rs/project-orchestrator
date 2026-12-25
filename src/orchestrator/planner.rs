@@ -983,7 +983,8 @@ impl ImplementationPlanner {
         let _zone_files: HashSet<String> = zones.iter().map(|z| z.file_path.clone()).collect();
 
         // Fetch project percentiles once for GDS-based risk scoring (best-effort)
-        let percentiles = self.neo4j.get_project_percentiles(project_id).await.ok();
+        let percentiles = self.neo4j.get_project_percentiles(project_id, "file");
+        let percentiles = percentiles.await.ok();
 
         // Build nodes for all zone files
         let mut nodes: HashMap<String, DagNode> = HashMap::new();

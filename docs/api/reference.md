@@ -2263,6 +2263,179 @@ curl -H "Authorization: Bearer <JWT>" \
 The 50 largest modules, named from the directory of their project; the 50 first files that import nothing, that nothing
 imports and that hold no function; the 10 files that the others lean on the most.
 
+### GET /api/code/communities -- Protected
+
+The groups of files that lean on one another more than on the rest, the largest first: those of `min_size` files or more
+(2 when it is not said). There are none until the graph of the project has been analysed, and the answer says so.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/communities?project_slug=my-project"
+```
+
+**Response:**
+```json
+{
+  "communities": [
+    {"id": 3, "label": "api", "size": 31, "key_files": ["/home/me/app/src/api/mod.rs"], "unique_fingerprints": 12}
+  ],
+  "total_files": 31,
+  "community_count": 1
+}
+```
+
+`POST /api/code/communities/enrich` (`{"project_slug": "my-project"}`) finds them again, with the files of each and its
+`cohesion`: from 1, a group that nothing links to the rest, to 0.
+
+### GET /api/code/health -- Protected
+
+The state of the code of a project: the functions that too many others call (`god_function_threshold`, 10 when it is not
+said), the files that nothing is linked to, the cycles of imports, the breaches of the rules of the topology, the files
+that change the most, those that the least is known of, the risks, the balance of its notes.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/health?project_slug=my-project"
+```
+
+The first ten functions and the first twenty files are told; `god_function_count` and `orphan_file_count` say how many
+there are. A section that could not be computed is `null`, and the others are there: an empty list says that there is
+nothing to tell.
+
+### GET /api/code/node-importance -- Protected
+
+How much a file, or a function (`node_type=function`), counts in its project: `node_path` is the path of the one, or the
+name of the other. `risk_level` places it among those of its kind.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/node-importance?project_slug=my-project&node_path=src/lib.rs"
+```
+
+**Response:**
+```json
+{
+  "node": "/home/me/app/src/lib.rs",
+  "node_type": "file",
+  "risk_level": "high",
+  "summary": "/home/me/app/src/lib.rs has high centrality — changes may have wide impact",
+  "metrics": {
+    "pagerank": 0.08, "betweenness": 0.01, "clustering_coefficient": 0.2, "community_id": 3,
+    "in_degree": 61, "out_degree": 4
+  },
+  "fabric_metrics": {"fabric_pagerank": 0.07},
+  "percentiles": {"pagerank_p80": 0.01, "pagerank_p95": 0.03, "betweenness_p80": 0.02, "betweenness_p95": 0.05}
+}
+```
+
+`in_degree` is how many files import it, or how many functions call it; `out_degree`, how many it imports, or calls.
+
+### GET /api/code/hotspots, /knowledge-gaps, /risk-assessment -- Protected
+
+The files of a project that change the most, those that the least is known of, and those that it is the riskiest to change:
+the first `limit` ones (20 when it is not said), of `total_files`.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/risk-assessment?project_slug=my-project&limit=5"
+```
+
+**Response:**
+```json
+{
+  "risk_files": [
+    {
+      "path": "/home/me/app/src/lib.rs", "risk_score": 0.81, "risk_level": "critical",
+      "factors": {"pagerank": 1.0, "churn": 0.9, "knowledge_gap": 1.0, "betweenness": 0.4}
+    }
+  ],
+  "summary": {
+    "avg_risk_score": 0.22, "critical_count": 1, "high_count": 6, "medium_count": 30, "low_count": 83
+  },
+  "total_files": 120,
+  "limit": 5
+}
+```
+
+`hotspots` gives `{path, commit_count, total_churn, co_change_count, churn_score}`, and `knowledge_gaps`
+`{path, note_count, decision_count, knowledge_density}`. The risk takes the scores that the last upkeep wrote on the files.
+
+### GET /api/code/homeostasis, /structural-drift -- Protected
+
+How far what is known of a project is from its balance (`ratios`, `pain_score`, `recommendations`), and the files that no
+longer look like those of their community: further than `warning_threshold` from it (1.5 when it is not said), or than
+`critical_threshold` (3).
+
+### GET /api/code/processes -- Protected
+
+The chains of calls that go through the code of a project, the longest first: `{processes, total}`. `POST
+/api/code/processes/detect` (`{"project_slug": "my-project"}`) finds them again from the functions that nothing calls.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/processes/detail?process_id=<id>"
+```
+
+`/api/code/processes/detail` gives one with its steps in their order (`function_id`, `name`, `file_path`, `order`), and
+`/api/code/entry-points` the functions that nothing calls and that call others, the first `limit` ones (50 when it is not
+said).
+
+### GET /api/code/topology/check -- Protected
+
+What breaks the rules that the code of a project is held to, the worst first.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/topology/check?project_slug=my-project"
+```
+
+**Response:**
+```json
+{
+  "project_id": "550e8400-e29b-41d4-a716-446655440000",
+  "rules_checked": 2,
+  "violations": [
+    {
+      "rule_id": "…", "rule_description": "The store knows nothing of the API", "rule_type": "must_not_import",
+      "violator_path": "/home/me/app/src/store/mod.rs", "target_path": "/home/me/app/src/api/mod.rs",
+      "severity": "error", "violation_score": 1.0,
+      "details": "/home/me/app/src/store/mod.rs IMPORTS /home/me/app/src/api/mod.rs (forbidden by rule)"
+    }
+  ],
+  "error_count": 1,
+  "warning_count": 0,
+  "timing_ms": 12
+}
+```
+
+`POST /api/code/topology/check-file` (`{project_slug, file_path, new_imports}`) says which rules a file would break with
+these imports, before it is written.
+
+### POST /api/code/topology/rules -- Protected
+
+Holds the code of a project to a rule.
+
+```bash
+curl -X POST http://localhost:8080/api/code/topology/rules \
+  -H "Authorization: Bearer <JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "project_slug": "my-project",
+    "rule_type": "must_not_import",
+    "source_pattern": "src/store/**",
+    "target_pattern": "src/api/**",
+    "description": "The store knows nothing of the API"
+  }'
+```
+
+`rule_type` is `must_not_import`, `must_not_call`, `max_distance`, `max_fan_out` or `no_circular`. A distance and a number
+of imports have a `threshold` (2 and 20 when it is not said); without a `target_pattern`, the rule is about every file. A
+pattern names files from the directory of the project, or by their whole path. `severity` is `error`, when it is not said,
+or `warning`.
+
+`GET` lists the rules of a project (`project_slug`); `DELETE /api/code/topology/rules/{rule_id}` takes one away, and
+answers 404 when it is not there.
+
 ### POST /api/code/similar -- Protected
 
 The files that a piece of code looks like the most.

@@ -939,8 +939,9 @@ impl CodeStore for Neo4jClient {
     async fn get_project_percentiles(
         &self,
         project_id: Uuid,
+        node_type: &str,
     ) -> anyhow::Result<ProjectPercentiles> {
-        self.get_project_percentiles(project_id).await
+        self.get_project_percentiles(project_id, node_type).await
     }
 
     async fn get_top_bridges_by_betweenness(
@@ -3039,7 +3040,7 @@ impl AnalyticsStore for Neo4jClient {
         self.list_topology_rules(project_id).await
     }
 
-    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<()> {
+    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<Option<String>> {
         self.delete_topology_rule(rule_id).await
     }
 

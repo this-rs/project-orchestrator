@@ -107,18 +107,21 @@ impl Neo4jClient {
         Ok(rules)
     }
 
-    /// Delete a topology rule by id.
-    pub async fn delete_topology_rule(&self, rule_id: &str) -> Result<()> {
+    /// Delete a topology rule, and say which project it was of: none when it is not there.
+    pub async fn delete_topology_rule(&self, rule_id: &str) -> Result<Option<String>> {
         let q = query(
             r#"
             MATCH (r:TopologyRule {id: $id})
+            WITH r, r.project_id AS project_id
             DETACH DELETE r
+            RETURN project_id
             "#,
         )
         .param("id", rule_id.to_string());
 
-        self.graph.run(q).await?;
-        Ok(())
+        let rows = self.execute_with_params(q).await?;
+        let of = rows.first().map(|row| row.get("project_id"));
+        Ok(of.transpose()?)
     }
 
     // ========================================================================

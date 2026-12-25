@@ -7542,8 +7542,13 @@ pub mod conformance {
             .await
             .unwrap()
             .is_empty());
-        store.delete_topology_rule(&r2.id).await.unwrap();
-        store.delete_topology_rule("absent").await.unwrap();
+        let gone = store.delete_topology_rule(&r2.id).await.unwrap();
+        assert_eq!(
+            gone.as_deref(),
+            Some(project.as_str()),
+            "it says whose it was"
+        );
+        assert!(store.delete_topology_rule(&r2.id).await.unwrap().is_none());
         assert_eq!(store.list_topology_rules(&project).await.unwrap().len(), 2);
         for r in [&r1, &r3] {
             store.delete_topology_rule(&r.id).await.unwrap();
@@ -13151,7 +13156,7 @@ persona_checks!(neo4j_persona, Neo4jFactory);
 persona_checks!(obrain_persona, ObrainFactory);
 
 /// The analysis of the code (`tests/common/analysis.rs`; obrain: `src/obrain/code/`, `src/obrain/bilans.rs`).
-/// Not on the mock: it has no graph.
+/// On the mock, the processes only: it has no graph.
 macro_rules! analysis_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
@@ -13175,6 +13180,11 @@ macro_rules! analysis_checks {
     };
 }
 
+conformance_suite!(
+    mock_analysis,
+    MockFactory,
+    [check_the_processes_of_the_code]
+);
 analysis_checks!(neo4j_analysis, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 analysis_checks!(obrain_analysis, ObrainFactory);
@@ -13247,6 +13257,7 @@ macro_rules! path_checks {
     };
 }
 
+conformance_suite!(mock_paths, MockFactory, [check_the_rules_of_the_topology]);
 path_checks!(neo4j_paths, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 path_checks!(obrain_paths, ObrainFactory);

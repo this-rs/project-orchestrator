@@ -24,7 +24,9 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use project_orchestrator::events::{CrudEvent, GraphEvent};
-use project_orchestrator::graph::models::{AnalysisProfile, FileAnalyticsUpdate, IsomorphicGroup};
+use project_orchestrator::graph::models::{
+    AnalysisProfile, FileAnalyticsUpdate, FunctionAnalyticsUpdate, IsomorphicGroup,
+};
 use project_orchestrator::graph::neighborhood::{InMemoryGraph, RawNode};
 use project_orchestrator::identity::InstanceIdentity;
 use project_orchestrator::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
@@ -33,7 +35,8 @@ use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::mock::MockGraphStore;
 use project_orchestrator::neo4j::models::{
-    ConstraintType, FeatureGraphNode, FileNode, PlanStatus, ProjectNode, TaskStatus, WorkspaceNode,
+    ConstraintType, FeatureGraphNode, FileChangedInfo, FileNode, PlanStatus, ProjectNode,
+    TaskStatus, WorkspaceNode,
 };
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
@@ -11206,4 +11209,537 @@ async fn a_change_is_planned() {
     );
     let dance = json!({"scope": "dance"});
     assert_eq!(api.ask("POST", ask, wish(dance)).await.0, 422);
+}
+
+/// What the analysis measured of these files: how central each is, how much goes through it, and its community.
+async fn measured(graph: &MockGraphStore, files: &[(&String, [f64; 2], (u32, &str))]) {
+    let files = files
+        .iter()
+        .map(|(path, ranks, (id, label))| FileAnalyticsUpdate {
+            path: path.to_string(),
+            pagerank: ranks[0],
+            betweenness: ranks[1],
+            community_id: *id,
+            community_label: label.to_string(),
+            clustering_coefficient: 0.0,
+            component_id: 0,
+        });
+    let files: Vec<_> = files.collect();
+    graph.batch_update_file_analytics(&files).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_communities_of_a_project() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let [run, start, lock] = ["src/run.rs", "src/start.rs", "src/lock.rs"].map(at);
+    let shapes = at("web/shapes.ts");
+    let ask = |more: &str| {
+        let uri = format!("/api/code/communities?project_slug=test-project{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let not_yet = json!({
+        "message": "No structural analytics available. Run sync_project first.",
+        "communities": [], "total_files": 0, "community_count": 0,
+    });
+    assert_eq!(ask("").await, (200, not_yet));
+
+    let (src, web) = ((1, "src"), (2, "web"));
+    let files = [
+        (&run, [0.1, 0.0], src),
+        (&start, [0.2, 0.0], src),
+        (&lock, [0.4, 0.0], src),
+        (&shapes, [0.3, 0.0], web),
+    ];
+    measured(&graph, &files).await;
+    // Of two files or more, when it is not said; the most central files of each first.
+    let src = json!({"id": 1, "label": "src", "size": 3, "key_files": [lock, start, run],
+        "unique_fingerprints": 0});
+    let web = json!({"id": 2, "label": "web", "size": 1, "key_files": [shapes],
+        "unique_fingerprints": 0});
+    let large = json!({"communities": [src], "total_files": 3, "community_count": 1});
+    assert_eq!(ask("").await, (200, large));
+    let all = json!({"communities": [src, web], "total_files": 4, "community_count": 2});
+    assert_eq!(ask("&min_size=1").await, (200, all));
+
+    // Found again, and named: the whole project is in one or another.
+    let enrich = "/api/code/communities/enrich";
+    let its = |slug: &str| Some(json!({"project_slug": slug}));
+    let (status, found) = api.ask("POST", enrich, its("test-project")).await;
+    let communities = found["communities"].as_array().unwrap();
+    assert_eq!((status, &found["total"]), (200, &json!(communities.len())));
+    let members = communities
+        .iter()
+        .flat_map(|c| c["members"].as_array().unwrap());
+    assert_eq!(members.count(), 5);
+    for says in ["id", "label", "size", "cohesion", "enriched_by"] {
+        assert!(communities[0].get(says).is_some(), "{says}: {found}");
+    }
+    assert_eq!(ask("&min_size=1").await.1["total_files"], 5);
+
+    let nobody = error(StatusCode::NOT_FOUND, "Project 'nobody' not found");
+    assert_eq!(api.ask("POST", enrich, its("nobody")).await, nobody);
+    let of_nobody = "/api/code/communities?project_slug=nobody";
+    assert_eq!(api.get(of_nobody).await, nobody);
+}
+
+#[tokio::test]
+async fn the_health_of_the_code() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let ask = "/api/code/health?project_slug=test-project";
+    let (status, health) = api.get(ask).await;
+    assert_eq!(status, 200, "{health}");
+    // Ten calls are too many, when it is not said.
+    assert_eq!(
+        (&health["god_functions"], &health["god_function_threshold"]),
+        (&json!([]), &json!(10))
+    );
+    let alone = [&health["orphan_files"], &health["orphan_file_count"]];
+    assert_eq!(alone, [&json!([at("notes/old.rs")]), &json!(1)]);
+    let circles = [
+        &health["circular_dependencies"],
+        &health["circular_dependency_count"],
+    ];
+    assert_eq!(circles, [&json!([]), &json!(0)]);
+    let neurons = json!({"active_synapses": 0, "avg_energy": 0.0, "weak_synapses_ratio": 0.0,
+        "dead_notes_count": 0});
+    assert_eq!(health["neural_metrics"], neurons);
+    let breaches = json!({"errors": 0, "warnings": 0, "total": 0});
+    assert_eq!(health["topology_violations"], breaches);
+    let balance = &health["homeostasis"];
+    assert!(balance["pain_score"].is_f64(), "{balance}");
+    assert_eq!(
+        each(&balance["ratios"], "name"),
+        ["note_density", "scar_load"]
+    );
+    // Nothing was measured yet: what is computed from it is not there, and is not zero.
+    for unmeasured in [
+        "coupling_metrics",
+        "risk_assessment",
+        "pagerank_distribution",
+        "risk_score_distribution",
+        "risk_score_p95_threshold",
+        "community_risk_anova",
+    ] {
+        assert_eq!(health[unmeasured], Value::Null, "{unmeasured}");
+    }
+
+    let (_, strict) = api.get(&format!("{ask}&god_function_threshold=1")).await;
+    let called = |name: &str, file: &str, to: usize| json!({"name": name, "file": at(file), "in_degree": 1, "out_degree": to});
+    let gods = [
+        called("start", "src/start.rs", 1),
+        called("until_free", "src/lock.rs", 0),
+    ];
+    assert_eq!(strict["god_functions"], json!(gods));
+    assert_eq!(strict["god_function_count"], 2);
+
+    // The first of the files that nothing is linked to are told, and how many there are.
+    for n in 0..30 {
+        let file = FileNode {
+            path: at(&format!("notes/{n:02}.rs")),
+            language: "rust".into(),
+            hash: "h".into(),
+            last_parsed: chrono::Utc::now(),
+            project_id: Some(project.id),
+        };
+        graph.upsert_file(&file).await.unwrap();
+        let its = graph.link_file_to_project(&file.path, project.id);
+        its.await.unwrap();
+    }
+    let (_, health) = api.get(ask).await;
+    let told = health["orphan_files"].as_array().unwrap().len();
+    assert_eq!((told, &health["orphan_file_count"]), (20, &json!(31)));
+
+    // A section that cannot be read is `null`, which no list is, and the others are there.
+    let unread = "get_top_knowledge_gaps";
+    graph.fail_reads.lock().unwrap().insert(unread);
+    let (status, health) = api.get(ask).await;
+    assert_eq!((status, &health["knowledge_gaps"]), (200, &Value::Null));
+    assert_eq!(
+        (&health["hotspots"], &health["orphan_file_count"]),
+        (&json!([]), &json!(31))
+    );
+
+    let nobody = error(StatusCode::NOT_FOUND, "Project 'nobody' not found");
+    assert_eq!(
+        api.get("/api/code/health?project_slug=nobody").await,
+        nobody
+    );
+}
+
+#[tokio::test]
+async fn how_much_a_part_of_the_code_counts() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (run, start, lock) = (at("src/run.rs"), at("src/start.rs"), at("src/lock.rs"));
+    let ask = |more: &str| {
+        let uri = format!("/api/code/node-importance?project_slug=test-project&{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    // From the directory of the project; the screens write the kind of a node with a capital.
+    let of_start = "node_path=src/start.rs&node_type=File";
+    let not_yet = json!({
+        "node": start, "node_type": "file",
+        "message": "No structural analytics available for this node. Run sync_project first, then wait for \
+                    analytics computation.",
+        // `run` imports it, and it imports `lock`.
+        "metrics": {"in_degree": 1, "out_degree": 1},
+    });
+    assert_eq!(ask(of_start).await, (200, not_yet));
+
+    let src = (1, "src");
+    let files = [
+        (&run, [0.1, 0.0], src),
+        (&start, [0.2, 0.3], src),
+        (&lock, [0.4, 0.1], src),
+    ];
+    measured(&graph, &files).await;
+    let expected = json!({
+        "node": start, "node_type": "file", "risk_level": "low",
+        "summary": format!("{start} has low centrality — changes are relatively safe"),
+        "metrics": {"pagerank": 0.2, "betweenness": 0.3, "clustering_coefficient": 0.0, "community_id": 1,
+            "in_degree": 1, "out_degree": 1},
+        "fabric_metrics": {"fabric_pagerank": null, "fabric_betweenness": null, "fabric_community_id": null,
+            "fabric_community_label": null},
+        "percentiles": {"pagerank_p80": 0.4, "pagerank_p95": 0.4, "betweenness_p80": 0.3, "betweenness_p95": 0.3},
+    });
+    assert_eq!(ask(of_start).await, (200, expected));
+    let whole = format!("node_path={lock}");
+    assert_eq!(ask(&whole).await.1["node"], json!(lock));
+
+    // A function is one among the functions, not among the files.
+    let functions = [("run", 0.01), ("start", 0.02), ("until_free", 0.03)];
+    let functions = functions.map(|(name, pagerank)| FunctionAnalyticsUpdate {
+        id: name.into(),
+        pagerank,
+        betweenness: 0.0,
+        community_id: 4,
+        clustering_coefficient: 0.0,
+        component_id: 0,
+    });
+    graph
+        .batch_update_function_analytics(&functions)
+        .await
+        .unwrap();
+    let (status, called) = ask("node_path=until_free&node_type=function").await;
+    assert_eq!((status, &called["node"]), (200, &json!("until_free")));
+    assert_eq!(
+        [
+            &called["metrics"]["in_degree"],
+            &called["metrics"]["out_degree"]
+        ],
+        [&json!(1), &json!(0)]
+    );
+    assert_eq!(called["percentiles"]["pagerank_p95"], 0.03);
+
+    for nowhere in ["node_path=src/none.rs", "node_path=none&node_type=function"] {
+        assert_eq!(ask(nowhere).await.0, 404, "{nowhere}");
+    }
+    let why = "Unknown node_type 'dance': file or function";
+    let refused = ask("node_path=until_free&node_type=dance").await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    assert_eq!(ask("node_type=file").await.0, 400);
+}
+
+#[tokio::test]
+async fn what_the_scores_of_the_files_say() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (run, start, lock) = (at("src/run.rs"), at("src/start.rs"), at("src/lock.rs"));
+    // Two commits change `start`, one of them `lock` too; a note is on `lock`, and a decision on `run`.
+    for (hash, files) in [("a1", vec![&start]), ("b2", vec![&start, &lock])] {
+        let changed = files.into_iter().map(|path| FileChangedInfo {
+            path: path.clone(),
+            additions: None,
+            deletions: None,
+        });
+        let changed: Vec<_> = changed.collect();
+        graph.create_commit_touches(hash, &changed).await.unwrap();
+    }
+    let note = test_note(project.id, NoteType::Gotcha, "One at a time");
+    graph.create_note(&note).await.unwrap();
+    let on_lock = graph.link_note_to_entity(note.id, &EntityType::File, &lock, None, None);
+    on_lock.await.unwrap();
+    let decision = test_decision("One lock at a time", "It is simpler");
+    let (plan, task) = (test_plan(), test_task());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    graph.create_decision(task.id, &decision).await.unwrap();
+    let affects = graph.add_decision_affects(decision.id, "File", &run, None);
+    affects.await.unwrap();
+
+    let ask = |what: &str| {
+        let uri = format!("/api/code/{what}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    // The most changed first.
+    let (status, hot) = ask("hotspots?project_slug=test-project&limit=2").await;
+    assert_eq!(
+        (status, &hot["total_files"], &hot["limit"]),
+        (200, &json!(5), &json!(2))
+    );
+    let changed = |path: &String, commits: i64, score: f64| {
+        json!({"path": path, "commit_count": commits, "total_churn": 0, "co_change_count": 0,
+            "churn_score": score})
+    };
+    let expected = json!([changed(&start, 2, 1.0), changed(&lock, 1, 0.5)]);
+    assert_eq!(hot["hotspots"], expected);
+    assert_eq!(
+        ask("hotspots?project_slug=test-project").await.1["limit"],
+        20
+    );
+
+    // The least known first.
+    let (status, gaps) = ask("knowledge-gaps?project_slug=test-project").await;
+    assert_eq!(
+        (status, &gaps["total_files"], &gaps["limit"]),
+        (200, &json!(5), &json!(20))
+    );
+    let known = gaps["knowledge_gaps"].as_array().unwrap();
+    let last = json!({"path": run, "note_count": 0, "decision_count": 1, "knowledge_density": 1.0});
+    assert_eq!(known.last(), Some(&last));
+    assert_eq!(
+        known[3],
+        json!({"path": lock, "note_count": 1, "decision_count": 0, "knowledge_density": 0.5})
+    );
+    let (_, first) = ask("knowledge-gaps?project_slug=test-project&limit=1").await;
+    assert_eq!(first["knowledge_gaps"], json!([known[0]]));
+
+    // The riskiest first, from what was measured.
+    let src = (1, "src");
+    let files = [
+        (&run, [0.1, 0.0], src),
+        (&start, [0.2, 0.1], src),
+        (&lock, [0.4, 0.3], src),
+    ];
+    measured(&graph, &files).await;
+    let (status, risks) = ask("risk-assessment?project_slug=test-project&limit=1").await;
+    assert_eq!(
+        (status, &risks["total_files"], &risks["limit"]),
+        (200, &json!(5), &json!(1))
+    );
+    assert_eq!(each(&risks["risk_files"], "path"), [&json!(lock)]);
+    let summary = &risks["summary"];
+    let levels = ["critical_count", "high_count", "medium_count", "low_count"];
+    let levels = levels.map(|level| summary[level].as_u64().unwrap());
+    assert_eq!(levels.iter().sum::<u64>(), 5, "{summary}");
+    assert!(summary["avg_risk_score"].as_f64().unwrap() > 0.0);
+
+    let (status, balance) = ask("homeostasis?project_slug=test-project").await;
+    assert_eq!((status, &balance["total_notes_count"]), (200, &json!(1)));
+    assert!(
+        balance["pain_score"].is_f64() && balance["ratios"].is_array(),
+        "{balance}"
+    );
+    let drift =
+        "structural-drift?project_slug=test-project&warning_threshold=1&critical_threshold=2.5";
+    let still = json!({"drifting_files": [], "centroids": [], "mean_drift": 0.0, "warning_count": 0,
+        "critical_count": 0});
+    assert_eq!(ask(drift).await, (200, still));
+
+    for what in [
+        "hotspots",
+        "knowledge-gaps",
+        "risk-assessment",
+        "homeostasis",
+        "structural-drift",
+    ] {
+        let nobody = error(StatusCode::NOT_FOUND, "Project 'nobody' not found");
+        assert_eq!(
+            ask(&format!("{what}?project_slug=nobody")).await,
+            nobody,
+            "{what}"
+        );
+        assert_eq!(ask(what).await.0, 400, "{what}: no project is named");
+    }
+}
+
+#[tokio::test]
+async fn the_processes_that_go_through_the_code() {
+    let (_dir, project, _, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let list = "/api/code/processes?project_slug=test-project";
+    assert_eq!(
+        api.get(list).await,
+        (200, json!({"processes": [], "total": 0}))
+    );
+    let entries = "/api/code/entry-points?project_slug=test-project";
+    let run = format!("{}:run:3", at("src/run.rs"));
+    let entry = json!({"id": run, "name": "run", "file_path": at("src/run.rs"), "in_degree": 0, "out_degree": 1});
+    let found = json!({"entry_points": [entry], "total": 1});
+    assert_eq!(api.get(entries).await, (200, found));
+    let none = json!({"entry_points": [], "total": 0});
+    assert_eq!(api.get(&format!("{entries}&limit=0")).await, (200, none));
+
+    // From the function that nothing calls to the one that calls nothing. Found again, it is one.
+    let detect = "/api/code/processes/detect";
+    let its = |slug: &str| Some(json!({"project_slug": slug}));
+    let steps = [
+        ("run", at("src/run.rs"), 3),
+        ("start", at("src/start.rs"), 3),
+        ("until_free", at("src/lock.rs"), 13),
+    ];
+    let ids = steps
+        .clone()
+        .map(|(name, file, line)| format!("{file}:{name}:{line}"));
+    for _ in 0..2 {
+        let (status, found) = api.ask("POST", detect, its("test-project")).await;
+        assert_eq!((status, &found["total"]), (200, &json!(1)), "{found}");
+        let process = &found["processes"][0];
+        let says = ["step_count", "entry_point", "terminal", "steps"];
+        let expected = [json!(3), json!(ids[0]), json!(ids[2]), json!(ids)];
+        assert_eq!(of(process, says), expected);
+        assert!(process["communities"].is_array(), "{process}");
+    }
+    let (_, listed) = api.get(list).await;
+    assert_eq!(listed["total"], 1);
+    let process = &listed["processes"][0];
+    let says = ["step_count", "entry_point", "terminal"];
+    assert_eq!(of(process, says), [json!(3), json!(ids[0]), json!(ids[2])]);
+
+    let one = |id: &str| {
+        let uri = format!("/api/code/processes/detail?process_id={id}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, whole) = one(process["id"].as_str().unwrap()).await;
+    let says = ["id", "label", "process_type", "entry_point", "terminal"];
+    assert_eq!((status, of(&whole, says)), (200, of(process, says)));
+    let steps = steps.iter().zip(&ids).zip(1..);
+    let steps = steps.map(|(((name, file, _), id), order)| {
+        json!({"function_id": id, "name": name, "file_path": file, "order": order})
+    });
+    assert_eq!(whole["steps"], steps.collect::<Value>());
+    assert_eq!(
+        one("none").await,
+        error(StatusCode::NOT_FOUND, "Process 'none' not found")
+    );
+
+    let nobody = error(StatusCode::NOT_FOUND, "Project 'nobody' not found");
+    assert_eq!(api.ask("POST", detect, its("nobody")).await, nobody);
+    for what in ["processes", "entry-points"] {
+        let uri = format!("/api/code/{what}?project_slug=nobody");
+        assert_eq!(api.get(&uri).await, nobody, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn the_rules_that_the_code_is_held_to() {
+    let (_dir, project, _, mut api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    api.since();
+    let rules = "/api/code/topology/rules";
+    let check = "/api/code/topology/check?project_slug=test-project";
+    let rule = |more: Value| {
+        let mut rule = json!({"project_slug": "test-project", "rule_type": "must_not_import",
+            "source_pattern": "src/run.rs", "description": "It starts by itself"});
+        for (field, value) in more.as_object().into_iter().flatten() {
+            rule[field] = value.clone();
+        }
+        Some(rule)
+    };
+
+    let (status, forbids) = api.ask("POST", rules, rule(json!({}))).await;
+    let id = forbids["id"].clone();
+    let expected = json!({"id": id, "project_id": project.id, "rule_type": "must_not_import",
+        "source_pattern": "src/run.rs", "severity": "error", "description": "It starts by itself"});
+    assert_eq!((status, &forbids), (200, &expected));
+    let told = json!({"project_id": project.id, "rule_type": "MustNotImport", "source_pattern": "src/run.rs",
+        "target_pattern": null});
+    api.told("topology_rule", "created", &id, told, Some(project.id));
+    // A kind is read whatever its case, and a warning weighs half.
+    let many = json!({"rule_type": "MaxFanOut", "source_pattern": "src/**", "threshold": 0, "severity": "Warning"});
+    let (_, many) = api.ask("POST", rules, rule(many)).await;
+    assert_eq!(
+        (&many["rule_type"], &many["severity"], &many["threshold"]),
+        (&json!("max_fan_out"), &json!("warning"), &json!(0))
+    );
+    let list = format!("{rules}?project_slug=test-project");
+    let kept = json!({"rules": [many, forbids], "total": 2});
+    assert_eq!(api.get(&list).await, (200, kept));
+
+    let (status, broken) = api.get(check).await;
+    let says = [
+        "project_id",
+        "rules_checked",
+        "error_count",
+        "warning_count",
+    ];
+    let expected = [json!(project.id), json!(2), json!(1), json!(2)];
+    assert_eq!((status, of(&broken, says)), (200, expected), "{broken}");
+    assert!(broken["timing_ms"].is_u64());
+    let worst = &broken["violations"][0];
+    let says = ["rule_id", "violator_path", "target_path", "violation_score"];
+    let expected = [
+        id.clone(),
+        json!(at("src/run.rs")),
+        json!(at("src/start.rs")),
+        json!(1.0),
+    ];
+    assert_eq!(of(worst, says), expected);
+
+    // Before it is written: from the directory of the project, or whole.
+    let file = "/api/code/topology/check-file";
+    let wish = |file: &str, imports: &[&str]| {
+        Some(json!({"project_slug": "test-project", "file_path": file, "new_imports": imports}))
+    };
+    let (status, refused) = api
+        .ask("POST", file, wish("src/run.rs", &["src/lock.rs"]))
+        .await;
+    let says = ["file_path", "has_violations", "violation_count"];
+    let expected = [json!("src/run.rs"), json!(true), json!(1)];
+    assert_eq!((status, of(&refused, says)), (200, expected));
+    assert_eq!(refused["violations"][0]["rule_id"], id);
+    let whole = wish(&at("src/run.rs"), &["src/lock.rs"]);
+    assert_eq!(api.ask("POST", file, whole).await.1["violation_count"], 1);
+    let fine = json!({"file_path": "src/start.rs", "has_violations": false, "violation_count": 0, "violations": []});
+    assert_eq!(
+        api.ask("POST", file, wish("src/start.rs", &["src/lock.rs"]))
+            .await,
+        (200, fine)
+    );
+
+    // One that goes is told with its project, once.
+    api.since();
+    let one = format!("{rules}/{}", id.as_str().unwrap());
+    assert_eq!(
+        api.ask("DELETE", &one, None).await,
+        (200, json!({"deleted": true}))
+    );
+    api.told(
+        "topology_rule",
+        "deleted",
+        &id,
+        Value::Null,
+        Some(project.id),
+    );
+    let gone = format!("Topology rule '{}' not found", id.as_str().unwrap());
+    assert_eq!(
+        api.ask("DELETE", &one, None).await,
+        error(StatusCode::NOT_FOUND, &gone)
+    );
+    assert_eq!(api.since(), [] as [Value; 0]);
+    assert_eq!(api.get(&list).await.1["total"], 1);
+
+    for (wrong, why) in [
+        (json!({"rule_type": "dance"}), "Invalid rule_type: dance."),
+        (json!({"severity": "loud"}), "Invalid severity."),
+    ] {
+        let (status, says) = api.ask("POST", rules, rule(wrong)).await;
+        assert_eq!(status, 400);
+        assert!(says["error"].as_str().unwrap().starts_with(why), "{says}");
+    }
+    let nobody = error(StatusCode::NOT_FOUND, "Project 'nobody' not found");
+    let elsewhere = json!({"project_slug": "nobody"});
+    assert_eq!(api.ask("POST", rules, rule(elsewhere)).await, nobody);
+    let of_nobody = json!({"project_slug": "nobody", "file_path": "a", "new_imports": []});
+    assert_eq!(api.ask("POST", file, Some(of_nobody)).await, nobody);
+    for what in ["check", "rules"] {
+        let uri = format!("/api/code/topology/{what}?project_slug=nobody");
+        assert_eq!(api.get(&uri).await, nobody, "{what}");
+    }
 }

@@ -570,8 +570,8 @@ impl Orchestrator {
             "date": today,
             "project": project.name,
             "health": {
-                "god_functions": code.god_functions.len(),
-                "orphan_files": code.orphan_files.len(),
+                "god_functions": code.god_function_count,
+                "orphan_files": code.orphan_file_count,
                 "coupling": code.coupling_metrics,
             },
             "gaps": {
@@ -601,8 +601,8 @@ impl Orchestrator {
         });
         let now = [
             ("coupling", coupling),
-            ("god_functions", code.god_functions.len() as f64),
-            ("orphan_files", code.orphan_files.len() as f64),
+            ("god_functions", code.god_function_count as f64),
+            ("orphan_files", code.orphan_file_count as f64),
             ("total_gaps", gaps.total_gaps as f64),
         ];
         let delta = said.map(|(since, said)| {
@@ -632,8 +632,8 @@ impl Orchestrator {
              - Skills without members: {}\n\n\
              ### Balance\n- Pain score: {:.2}\n\n\
              ### Raw Data\n```json\n{}\n```",
-            code.god_functions.len(),
-            code.orphan_files.len(),
+            code.god_function_count,
+            code.orphan_file_count,
             gaps.total_gaps,
             gaps.orphan_notes_total,
             gaps.decisions_without_affects_total,

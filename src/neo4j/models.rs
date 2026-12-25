@@ -2194,8 +2194,13 @@ pub struct GodFunction {
 /// Structural health report for a project's codebase.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeHealthReport {
+    /// The first ten, those that the most functions call first.
     pub god_functions: Vec<GodFunction>,
+    /// How many there are, those that are not told included.
+    pub god_function_count: usize,
+    /// The first twenty, by path.
     pub orphan_files: Vec<String>,
+    pub orphan_file_count: usize,
     pub coupling_metrics: Option<CouplingMetrics>,
     /// WorldModel prediction accuracy (biomimicry T7)
     pub prediction_accuracy: Option<PredictionAccuracy>,
