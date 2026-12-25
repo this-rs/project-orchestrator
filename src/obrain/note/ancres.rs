@@ -412,7 +412,7 @@ impl ObrainGraphStore {
         id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         const M: &str = "NoteStore::link_note_to_entity";
         admettre(M, genre, id)?;
         let (genre, id) = (genre.clone(), id.to_string());
@@ -424,7 +424,7 @@ impl ObrainGraphStore {
                 let des_siens = |e: &EntreeNote| e.note.project_id;
                 let bouts = Self::note_et_cibles(w, note, &genre, &id, des_siens, M)?;
                 let Some((mut e, cibles)) = bouts else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let last_verified = Utc::now();
                 for (cible, identifiant) in cibles {
@@ -450,7 +450,7 @@ impl ObrainGraphStore {
                 }
                 w.rendre_durable()?;
                 w.index_mut()?.notes.publier(e);
-                Ok(())
+                Ok(true)
             },
         )
         .await

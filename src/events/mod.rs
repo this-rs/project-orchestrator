@@ -40,7 +40,7 @@
 //! | WorkspaceMilestone| ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/workspace_milestones.rs |
 //! | Resource          | ✅      | ✅      | ✅      | ✅     | —        | —      | —             | modules/resources.rs          |
 //! | Component         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/components.rs         |
-//! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | note_handlers.rs              |
+//! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | notes/manager.rs              |
 //! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
 //! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | protocol_handlers.rs          |
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | —             | runner.rs                     |

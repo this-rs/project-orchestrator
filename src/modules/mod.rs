@@ -25,8 +25,10 @@ mod day_plan;
 pub(crate) mod decisions;
 mod environments;
 mod event_triggers;
+mod foundation;
 mod lifecycle_hooks;
 pub mod milestones;
+mod notes;
 mod personas;
 pub(crate) mod plans;
 mod releases;
@@ -52,8 +54,8 @@ use this::prelude::{
 use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::note_handlers::caller_author;
 use crate::auth::jwt::Claims;
+use crate::chat::envelope::{identify_caller, session_header, SpawnCaller};
 use crate::events::{CrudEvent, EventEmitter, GraphEvent, HybridEmitter};
 use crate::neo4j::models::WorkspaceNode;
 use crate::neo4j::GraphStore;
@@ -85,6 +87,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         plans::domain(state),
         day_plan::domain(state),
         personas::domain(state),
+        notes::domain(state),
+        foundation::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -191,6 +195,16 @@ struct Written<T> {
     events: Vec<CrudEvent>,
 }
 
+impl<T> Written<T> {
+    /// There is nothing to hear of, or it was told already.
+    fn quietly(answer: T) -> Self {
+        Self {
+            answer,
+            events: Vec::new(),
+        }
+    }
+}
+
 /// How a resource is named in the path of its routes.
 trait Resource: Send + Sync + 'static {
     /// What its list is of, and what a new one goes under: `()` when that is nothing.
@@ -242,6 +256,7 @@ trait Create: Resource {
 trait Sign: Resource {
     type Request: DeserializeOwned + Send;
     type Answer: Serialize;
+    const SIGNED: StatusCode = StatusCode::OK;
 
     fn sign(
         &self,
@@ -252,15 +267,31 @@ trait Sign: Resource {
 }
 
 /// Who asks: a person, a script, or the agent of a conversation.
-struct Caller {
+pub struct Caller {
     claims: Option<Claims>,
     headers: HeaderMap,
 }
 
 impl Caller {
-    /// The name of the agent, when it is one; `otherwise` for anyone else.
-    async fn author(&self, state: &OrchestratorState, otherwise: &str) -> String {
-        caller_author(state, self.claims.as_ref(), &self.headers, otherwise).await
+    /// Who signs a write: the agent of the calling conversation when there is one (`crate::notes::provenance`),
+    /// `otherwise` for a person, a script, or a caller that cannot be placed. Never refuses the write.
+    pub(crate) async fn author(&self, state: &OrchestratorState, otherwise: &str) -> String {
+        let session = match self.identified(state) {
+            Some(SpawnCaller::Agent { session_id, .. }) => Some(session_id),
+            _ => None,
+        };
+        let store = state.orchestrator.neo4j();
+        crate::notes::provenance::author_of(store, session.as_deref(), otherwise).await
+    }
+
+    /// Whether a person asks. One who cannot be placed is none: their word is not a person's.
+    fn is_a_person(&self, state: &OrchestratorState) -> bool {
+        matches!(self.identified(state), Some(SpawnCaller::Human))
+    }
+
+    fn identified(&self, state: &OrchestratorState) -> Option<SpawnCaller> {
+        let (claims, session) = (self.claims.as_ref(), session_header(&self.headers));
+        identify_caller(claims, session, state.auth_config.is_some()).ok()
     }
 
     /// The conversation that asks: the MCP server names it, nobody else does.
@@ -545,10 +576,10 @@ async fn sign<R: Sign>(
     Path(parent): Path<R::Parent>,
     by: Caller,
     Json(request): Json<R::Request>,
-) -> Result<Json<R::Answer>> {
+) -> Result<(StatusCode, Json<R::Answer>)> {
     let written = served.resource.sign(parent, request, by).await?;
     served.tell(written.events);
-    Ok(Json(written.answer))
+    Ok((R::SIGNED, Json(written.answer)))
 }
 
 async fn draw<R: Draw>(

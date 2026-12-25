@@ -1,7 +1,5 @@
-//! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
-//! milestones, the workspaces with their resources and their components, the commits, the triggers on an event, the
-//! decisions, the tasks with their steps, the plans, the day of someone, and the personas: statuses, bodies, events.
-//! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
+//! What the API answers for the domains that this-rs serves: statuses, bodies, events.
+//! Each contract was written while `src/api/` served its routes, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -2219,4 +2217,660 @@ async fn the_personas() {
     assert_eq!(api.get(&of(&first, "export")).await, lost);
     assert_eq!(api.get(&of(&first, "subgraph")).await, lost);
     assert_eq!(api.ask("POST", &of(&first, "activate"), None).await, lost);
+}
+
+/// What a person has just written: what was asked, and the usual value of the rest.
+fn a_new_note(note: &Value, asked: &Value) -> Value {
+    let at = &note["created_at"];
+    let mut whole = json!({
+        "id": note["id"], "project_id": null, "status": "active", "importance": "medium", "scope": {"type": "project"},
+        "tags": [], "anchors": [], "created_at": at, "created_by": "api", "author_kind": "human", "confidence": null,
+        "human_confirmed_at": at, "human_confirmed_by": "api", "last_confirmed_at": at, "last_confirmed_by": "api",
+        "staleness_score": 0.0, "energy": 1.0, "last_activated": at, "reactivation_count": 0, "last_reactivated": null,
+        "freshness_pinged_at": null, "activation_count": 0, "scar_intensity": 0.0, "memory_horizon": "ephemeral",
+        "supersedes": null, "superseded_by": null, "changes": note["changes"], "assertion_rule": null,
+        "last_assertion_result": null, "revision_reason": null, "valid_from": null, "valid_until": null,
+        "revision": null, "sharing_consent": "not_set",
+    });
+    for (said, value) in asked.as_object().unwrap() {
+        whole[said] = value.clone();
+    }
+    whole
+}
+
+/// The contents of notes that come in no order.
+fn contents(notes: &Value) -> Vec<&str> {
+    let notes = notes.as_array().unwrap().iter();
+    let mut contents: Vec<&str> = notes.map(|n| n["content"].as_str().unwrap()).collect();
+    contents.sort_unstable();
+    contents
+}
+
+#[tokio::test]
+async fn the_notes() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let one = |note: &Value| format!("/api/notes/{}", note["id"].as_str().unwrap());
+    let of = |note: &Value, what: &str| format!("{}/{what}", one(note));
+
+    // What is not said has its usual value: a note of every project, which the person who writes it vouches for.
+    let asked = json!({"note_type": "tip", "content": "read the plans first"});
+    let (status, tip) = api.ask("POST", "/api/notes", Some(asked.clone())).await;
+    assert_eq!((status, &tip), (201, &a_new_note(&tip, &asked)));
+    let says = json!({"note_type": "tip"});
+    api.told("note", "created", &tip["id"], says, None);
+    assert!(api.drawn().is_empty());
+
+    // With all that can be said. The graph of its project shows it.
+    let mut asked = json!({
+        "project_id": project.id, "note_type": "gotcha", "content": "the cache keeps src/lib.rs", "importance": "high",
+        "scope": {"type": "file", "path": "src/lib.rs"}, "tags": ["cache", "sync"], "sharing_consent": "explicit_allow",
+        "assertion_rule": {"check_type": "exists", "target": "src/lib.rs"},
+    });
+    let (status, gotcha) = api.ask("POST", "/api/notes", Some(asked.clone())).await;
+    asked["memory_horizon"] = json!("operational");
+    asked["assertion_rule"] = gotcha["assertion_rule"].clone();
+    assert_eq!((status, &gotcha), (201, &a_new_note(&gotcha, &asked)));
+    assert_eq!(gotcha["assertion_rule"]["target"], "src/lib.rs");
+    let says = json!({"note_type": "gotcha"});
+    api.told("note", "created", &gotcha["id"], says, Some(project.id));
+    let shown = json!(["node_created", null, gotcha["id"], null, project.id]);
+    assert_eq!(json!(api.drawn()), json!([shown]));
+    assert_eq!(api.get(&one(&gotcha)).await, (200, gotcha.clone()));
+
+    // An RFC that says nothing yet has the headings of one.
+    let asked = json!({"note_type": "rfc", "content": " ", "project_id": project.id});
+    let (status, rfc) = api.ask("POST", "/api/notes", Some(asked)).await;
+    let headings = rfc["content"].as_str().unwrap();
+    assert!(status == 201 && headings.starts_with("## Problem"));
+    assert_eq!(
+        api.ask("DELETE", &one(&rfc), None).await,
+        (204, Value::Null)
+    );
+    let _ = api.drawn();
+
+    // All of them, or those that a filter keeps.
+    let page = |notes: &[&Value], total: usize| json!({"items": notes, "total": total, "limit": 50, "offset": 0, "has_more": false});
+    let (status, all) = api.get("/api/notes").await;
+    assert_eq!((status, &all["total"]), (200, &json!(2)));
+    let both = ["read the plans first", "the cache keeps src/lib.rs"];
+    assert_eq!(contents(&all["items"]), both);
+    for only_gotcha in [
+        "note_type=gotcha".to_string(),
+        "importance=high".into(),
+        "tags=cache,sync".into(),
+        "search=cache".into(),
+        format!("project_id={}&status=active,stale", project.id),
+    ] {
+        let found = api.get(&format!("/api/notes?{only_gotcha}")).await;
+        assert_eq!(found, (200, page(&[&gotcha], 1)), "{only_gotcha}");
+    }
+    let of_project = format!("/api/projects/{}/notes", project.id);
+    assert_eq!(api.get(&of_project).await, (200, page(&[&gotcha], 1)));
+    let everywhere = api.get("/api/notes?global_only=true").await;
+    assert_eq!(everywhere, (200, page(&[&tip], 1)));
+    for none in [
+        "status=archived",
+        "min_staleness=0.5",
+        "workspace_slug=nowhere",
+        "tags=nowhere",
+    ] {
+        let found = api.get(&format!("/api/notes?{none}")).await;
+        assert_eq!(found, (200, page(&[], 0)), "{none}");
+    }
+    let (_, cut) = api.get("/api/notes?limit=1&offset=1").await;
+    let cut = json!([
+        cut["items"].as_array().unwrap().len(),
+        cut["total"],
+        cut["has_more"]
+    ]);
+    assert_eq!(cut, json!([1, 2, false]));
+    let too_many = error(StatusCode::BAD_REQUEST, "limit cannot exceed 100");
+    assert_eq!(api.get("/api/notes?limit=101").await, too_many);
+    assert_eq!(api.get(&format!("{of_project}?limit=101")).await, too_many);
+
+    // Found by what they say, with the level that each is of.
+    let hit = |note: &Value, scope: &str| json!([{"note": note, "score": 0.5, "highlights": null, "scope": scope}]);
+    for (asked, found) in [
+        ("search?q=plans", hit(&tip, "transverse")),
+        ("search-semantic?query=plans", hit(&tip, "transverse")),
+        (
+            "search?q=cache&note_type=gotcha&status=active&importance=high&limit=3",
+            hit(&gotcha, "project"),
+        ),
+        ("search?q=cache&note_type=tip", json!([])),
+        ("search?q=nowhere", json!([])),
+    ] {
+        let found = (200, found);
+        assert_eq!(
+            api.get(&format!("/api/notes/{asked}")).await,
+            found,
+            "{asked}"
+        );
+    }
+    let here = format!("/api/notes/search?q=cache&project_slug={}", project.slug);
+    assert_eq!(api.get(&here).await, (200, hit(&gotcha, "project")));
+    assert_eq!(
+        api.get("/api/notes/search?q=cache&project_slug=nowhere")
+            .await,
+        (200, json!([]))
+    );
+    let lost = error(StatusCode::NOT_FOUND, "Project not found: nowhere");
+    assert_eq!(
+        api.get("/api/notes/search-semantic?query=cache&project_slug=nowhere")
+            .await,
+        lost
+    );
+
+    // What is told changes, the rest stays.
+    let change = json!({"content": "the cache forgets", "importance": "critical", "status": "needs_review", "tags": ["cache"]});
+    let mut gotcha = gotcha;
+    for (said, value) in change.as_object().unwrap() {
+        gotcha[said] = value.clone();
+    }
+    let changed = api.ask("PATCH", &one(&gotcha), Some(change)).await;
+    assert_eq!(changed, (200, gotcha.clone()));
+    api.told(
+        "note",
+        "updated",
+        &gotcha["id"],
+        Value::Null,
+        Some(project.id),
+    );
+    assert_eq!(api.get(&one(&gotcha)).await, (200, gotcha.clone()));
+    let found = api.get("/api/notes/search?q=forgets").await;
+    assert_eq!(found, (200, hit(&gotcha, "project")));
+
+    // Those that ask to be read again.
+    let again = "/api/notes/needs-review";
+    assert_eq!(api.get(again).await, (200, json!([gotcha])));
+    let here = format!("{again}?project_id={}", project.id);
+    assert_eq!(api.get(&here).await, (200, json!([gotcha])));
+    assert_eq!(
+        api.get(&format!("{again}?workspace_slug=nowhere")).await,
+        (200, json!([]))
+    );
+
+    // Someone says that it still holds.
+    let (status, confirmed) = api.ask("POST", &of(&gotcha, "confirm"), None).await;
+    assert_eq!(
+        (status, &confirmed["last_confirmed_by"]),
+        (200, &json!("api"))
+    );
+    assert!(confirmed["last_confirmed_at"].as_str() > gotcha["last_confirmed_at"].as_str());
+    let says = json!({"confirmed_by": "api"});
+    api.told("note", "updated", &gotcha["id"], says, Some(project.id));
+    let stronger = json!(["reinforcement", null, gotcha["id"], null, project.id]);
+    assert_eq!(json!(api.drawn()), json!([stronger]));
+
+    // Another takes its place, in the same project, by the same signature as any other, and says which it replaces.
+    let mut asked = json!({"note_type": "gotcha", "content": "the cache is gone"});
+    let instead = api
+        .ask("POST", &of(&gotcha, "supersede"), Some(asked.clone()))
+        .await;
+    let (status, better) = instead;
+    asked["project_id"] = json!(project.id);
+    asked["supersedes"] = gotcha["id"].clone();
+    asked["memory_horizon"] = json!("operational");
+    assert_eq!((status, &better), (201, &a_new_note(&better, &asked)));
+    let says = json!({"status": "archived", "superseded_by": better["id"]});
+    api.told("note", "updated", &gotcha["id"], says, Some(project.id));
+    let shown = json!(["node_created", null, better["id"], null, project.id]);
+    assert_eq!(json!(api.drawn()), json!([shown]));
+    let (_, replaced) = api.get(&one(&gotcha)).await;
+    assert_eq!(replaced["superseded_by"], better["id"]);
+    assert_eq!(api.get(&one(&better)).await.1["supersedes"], gotcha["id"]);
+
+    // Or it does not hold any more.
+    let why = json!({"reason": "the cache was a dream"});
+    let (status, gone) = api.ask("POST", &of(&better, "invalidate"), Some(why)).await;
+    assert_eq!((status, &gone["status"]), (200, &json!("obsolete")));
+    let says = json!({"status": "obsolete", "reason": "the cache was a dream"});
+    api.told("note", "updated", &better["id"], says, Some(project.id));
+
+    // Its upkeep: nothing here is old enough.
+    let kept = json!({"notes_updated": 0});
+    assert_eq!(
+        api.ask("POST", "/api/notes/update-staleness", None).await,
+        (200, kept)
+    );
+    for (asked, half_life) in [(json!({}), 90.0), (json!({"half_life": 30.0}), 30.0)] {
+        let kept = json!({"notes_updated": 0, "half_life_days": half_life});
+        assert_eq!(
+            api.ask("POST", "/api/notes/update-energy", Some(asked))
+                .await,
+            (200, kept)
+        );
+    }
+
+    // What goes, and what is not there.
+    assert_eq!(
+        api.ask("DELETE", &one(&better), None).await,
+        (204, Value::Null)
+    );
+    api.told(
+        "note",
+        "deleted",
+        &better["id"],
+        Value::Null,
+        Some(project.id),
+    );
+    let gone = json!(["node_deleted", null, better["id"], null, project.id]);
+    assert_eq!(json!(api.drawn()), json!([gone]));
+    assert_eq!(api.get("/api/notes/search?q=gone").await, (200, json!([])));
+    let lost = format!("Note {} not found", better["id"].as_str().unwrap());
+    let lost = error(StatusCode::NOT_FOUND, &lost);
+    assert_eq!(api.get(&one(&better)).await, lost);
+    for (method, what, body) in [
+        ("PATCH", one(&better), Some(json!({}))),
+        ("DELETE", one(&better), None),
+        ("POST", of(&better, "confirm"), None),
+        (
+            "POST",
+            of(&better, "invalidate"),
+            Some(json!({"reason": "r"})),
+        ),
+    ] {
+        assert_eq!(api.ask(method, &what, body).await, lost, "{method} {what}");
+    }
+    assert_eq!(
+        api.ask("POST", "/api/notes", Some(json!({"content": "c"})))
+            .await
+            .0,
+        422
+    );
+    assert_eq!(api.get("/api/notes/none").await.0, 400);
+
+    // Nothing is written of a project that is not there, in place of what is not, nor of what has to stay secret.
+    let nobody = Uuid::new_v4();
+    let tip = |content: &str, project: Value| json!({"note_type": "tip", "content": content, "project_id": project});
+    let no_project = error(
+        StatusCode::NOT_FOUND,
+        &format!("Project {nobody} not found"),
+    );
+    let secret = "it is at postgres://someone:hidden@db.example/app";
+    let why = "Content contains secrets (H4-conn-string). Remove them before saving.";
+    let told_why = error(StatusCode::BAD_REQUEST, why);
+    let (all, old) = ("/api/notes".to_string(), of(&gotcha, "supersede"));
+    for (method, what, body, refused) in [
+        ("POST", &all, tip("t", json!(nobody)), &no_project),
+        ("POST", &old, tip("t", json!(nobody)), &no_project),
+        (
+            "POST",
+            &of(&better, "supersede"),
+            tip("t", Value::Null),
+            &lost,
+        ),
+        ("POST", &all, tip(secret, Value::Null), &told_why),
+        ("POST", &old, tip(secret, Value::Null), &told_why),
+        (
+            "PATCH",
+            &one(&gotcha),
+            json!({ "content": secret }),
+            &told_why,
+        ),
+    ] {
+        let answered = api.ask(method, what, Some(body.clone())).await;
+        assert_eq!(answered, *refused, "{method} {what} {body}");
+    }
+    assert_eq!(api.get("/api/notes").await.1["total"], json!(2));
+}
+
+#[tokio::test]
+async fn what_a_note_is_about() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let (guide, elsewhere) = (
+        test_note(project.id, NoteType::Guideline, "one lock at a time"),
+        test_note(Uuid::new_v4(), NoteType::Tip, "of another project"),
+    );
+    for note in [&guide, &elsewhere] {
+        graph.create_note(note).await.unwrap();
+    }
+    graph
+        .link_note_to_entity(elsewhere.id, &EntityType::File, "src/lock.rs", None, None)
+        .await
+        .unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let links = format!("/api/notes/{}/links", guide.id);
+
+    // A file is named from the root of the project, however it is given.
+    let file =
+        json!({"entity_type": "file", "entity_id": format!("{}/src/lock.rs", project.root_path)});
+    assert_eq!(
+        api.ask("POST", &links, Some(file)).await,
+        (200, Value::Null)
+    );
+    let (id, says) = (
+        json!(guide.id),
+        json!({"entity_type": "file", "entity_id": "src/lock.rs"}),
+    );
+    api.told("note", "linked", &id, says.clone(), Some(project.id));
+    let drawn = json!([
+        "edge_created",
+        "LINKED_TO",
+        guide.id,
+        "src/lock.rs",
+        project.id
+    ]);
+    assert_eq!(json!(api.drawn()), json!([drawn]));
+    let (_, whole) = api.get(&format!("/api/notes/{}", guide.id)).await;
+    let anchors = whole["anchors"].as_array().unwrap().iter();
+    let anchors: Vec<Value> = anchors
+        .map(|a| json!([a["entity_type"], a["entity_id"], a["is_valid"]]))
+        .collect();
+    assert_eq!(json!(anchors), json!([["file", "src/lock.rs", true]]));
+
+    // What is known of the file: what is said of it, and what comes to it, of its project alone.
+    let guide_said = serde_json::to_value(&guide).unwrap();
+    let (status, notes) = api.get("/api/entities/file/src%2Flock.rs/notes").await;
+    assert_eq!(
+        (status, contents(&notes)),
+        (200, vec!["of another project", "one lock at a time"])
+    );
+    let about = "entity_type=file&entity_id=src/lock.rs";
+    let (status, context) = api.get(&format!("/api/notes/context?{about}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        contents(&context["direct_notes"]),
+        ["of another project", "one lock at a time"]
+    );
+    let near = |note: &Value| json!({"note": note, "relevance_score": 0.5, "source_entity": "src/lock.rs", "propagation_path": [], "distance": 0, "scar_intensity": 0.0});
+    let narrowed = format!("{about}&source_project_id={}", project.id);
+    let own = json!([near(&guide_said)]);
+    assert_eq!(
+        api.get(&format!("/api/notes/propagated?{narrowed}")).await,
+        (200, own.clone())
+    );
+    let far = format!("{narrowed}&max_depth=2&min_score=0.9&relation_types=IMPORTS,%20CALLS,&force_cross_project=true");
+    assert_eq!(
+        api.get(&format!("/api/notes/propagated?{far}")).await,
+        (200, json!([]))
+    );
+    let known = json!({"notes": own, "decisions": [], "total_relations_traversed": 0, "relation_stats": [], "total_count": 1});
+    assert_eq!(
+        api.get(&format!("/api/notes/propagated-knowledge?{narrowed}"))
+            .await,
+        (200, known)
+    );
+    let (status, known) = api
+        .get(&format!("/api/notes/context-knowledge?{about}"))
+        .await;
+    assert_eq!((status, &known["decisions"]), (200, &json!([])));
+    assert_eq!(
+        contents(&known["direct_notes"]),
+        ["of another project", "one lock at a time"]
+    );
+
+    // No longer about it: what remains is what others say.
+    let link = format!("{links}/file/src%2Flock.rs");
+    assert_eq!(api.ask("DELETE", &link, None).await, (204, Value::Null));
+    api.told("note", "unlinked", &id, says, Some(project.id));
+    let erased = json!([
+        "edge_removed",
+        "LINKED_TO",
+        guide.id,
+        "src/lock.rs",
+        project.id
+    ]);
+    assert_eq!(json!(api.drawn()), json!([erased]));
+    let (_, notes) = api.get("/api/entities/file/src%2Flock.rs/notes").await;
+    assert_eq!(contents(&notes), ["of another project"]);
+
+    // One that is written with what it is about says so at once.
+    let about_it = json!([{"entity_type": "file", "entity_id": "src/lock.rs"}]);
+    let asked = json!({"note_type": "tip", "content": "try_lock never waits", "anchors": about_it});
+    let (_, tip) = api.ask("POST", "/api/notes", Some(asked)).await;
+    let anchor = &tip["anchors"][0];
+    let anchor = json!([{"entity_type": anchor["entity_type"], "entity_id": anchor["entity_id"]}]);
+    assert_eq!(anchor, about_it);
+    let (_, notes) = api.get("/api/entities/file/src%2Flock.rs/notes").await;
+    assert_eq!(
+        contents(&notes),
+        ["of another project", "try_lock never waits"]
+    );
+
+    // What cannot be.
+    let unread = error(StatusCode::BAD_REQUEST, "Invalid entity type: moon");
+    for asked in [
+        "context",
+        "propagated",
+        "context-knowledge",
+        "propagated-knowledge",
+    ] {
+        let asked = format!("/api/notes/{asked}?entity_type=moon&entity_id=x");
+        assert_eq!(api.get(&asked).await, unread, "{asked}");
+    }
+    assert_eq!(api.get("/api/entities/moon/x/notes").await, unread);
+    assert_eq!(
+        api.ask("DELETE", &format!("{links}/moon/x"), None).await,
+        unread
+    );
+    assert_eq!(api.get("/api/notes/context?entity_type=file").await.0, 400);
+    let moon = json!({"entity_type": "moon", "entity_id": "x"});
+    assert_eq!(api.ask("POST", &links, Some(moon)).await.0, 422);
+    let nobody = Uuid::new_v4();
+    let file = json!({"entity_type": "file", "entity_id": "src/lock.rs"});
+    let of_nobody = format!("/api/notes/{nobody}/links");
+    let lost = error(StatusCode::NOT_FOUND, &format!("Note {nobody} not found"));
+    assert_eq!(api.ask("POST", &of_nobody, Some(file)).await, lost);
+    let of_another = format!(
+        "source_project_id {nobody} does not match the project {} that owns the entity",
+        project.id
+    );
+    let of_another = error(StatusCode::BAD_REQUEST, &of_another);
+    let its = format!(
+        "entity_type=project&entity_id={}&source_project_id={nobody}",
+        project.id
+    );
+    for asked in ["propagated", "propagated-knowledge"] {
+        let asked = format!("/api/notes/{asked}?{its}");
+        assert_eq!(api.get(&asked).await, of_another, "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_note_goes_to_a_project_or_to_all_of_them() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let asked = json!({"note_type": "tip", "content": "write it down"});
+    let (_, note) = api.ask("POST", "/api/notes", Some(asked)).await;
+    let scope = format!("/api/notes/{}/scope", note["id"].as_str().unwrap());
+    let here = format!("/api/notes/search?q=down&project_slug={}", project.slug);
+
+    // Those who follow the project that it leaves hear of it, as those who follow the one that it goes to.
+    for (of, seen) in [
+        (json!(project.id), "node_created"),
+        (Value::Null, "node_deleted"),
+    ] {
+        let moved = api
+            .ask("POST", &scope, Some(json!({"project_id": of})))
+            .await;
+        assert_eq!(
+            moved,
+            (200, json!({"note_id": note["id"], "project_id": of}))
+        );
+        let (_, now) = api
+            .get(&format!("/api/notes/{}", note["id"].as_str().unwrap()))
+            .await;
+        assert_eq!(now["project_id"], of);
+        let (_, listed) = api
+            .get(&format!("/api/projects/{}/notes", project.id))
+            .await;
+        let there = usize::from(!of.is_null());
+        assert_eq!(listed["total"], json!(there));
+        let (_, found) = api.get(&here).await;
+        assert_eq!(found.as_array().unwrap().len(), there, "searched there");
+        api.told(
+            "note",
+            "updated",
+            &note["id"],
+            json!({"project_id": of}),
+            None,
+        );
+        let shown = json!([seen, null, note["id"], null, project.id]);
+        assert_eq!(json!(api.drawn()), json!([shown]));
+    }
+
+    let nobody = Uuid::new_v4();
+    let to_nobody = Some(json!({ "project_id": nobody }));
+    let lost = format!("Project {nobody} not found");
+    let lost = error(StatusCode::NOT_FOUND, &lost);
+    assert_eq!(api.ask("POST", &scope, to_nobody).await, lost);
+    let lost = error(StatusCode::NOT_FOUND, &format!("Note {nobody} not found"));
+    let of_nobody = format!("/api/notes/{nobody}/scope");
+    let refused = api.ask("POST", &of_nobody, Some(json!({}))).await;
+    assert_eq!(refused, lost);
+}
+
+#[tokio::test]
+async fn what_every_conversation_starts_from() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let its = format!("/api/knowledge/pinned-notes?project={}", project.slug);
+    let scope = format!("project:{}", project.slug);
+    let mut ids = vec![];
+    for (content, project) in [
+        ("ask before you erase", json!(project.id)),
+        ("say what you saw", Value::Null),
+    ] {
+        let asked = json!({"note_type": "guideline", "content": content, "project_id": project});
+        ids.push(api.ask("POST", "/api/notes", Some(asked)).await.1["id"].clone());
+    }
+
+    // Nothing, then what a person says, in order and once each.
+    let none = json!({"scope": "global", "note_ids": []});
+    assert_eq!(api.get("/api/knowledge/pinned-notes").await, (200, none));
+    assert_eq!(
+        api.get(&its).await,
+        (200, json!({"scope": scope, "note_ids": []}))
+    );
+    let twice = json!({"note_ids": [ids[1], ids[0], ids[1]]});
+    let pinned = (200, json!({"scope": scope, "note_ids": [ids[1], ids[0]]}));
+    assert_eq!(api.ask("PUT", &its, Some(twice)).await, pinned);
+    assert_eq!(api.get(&its).await, pinned);
+
+    // Of the project or of all of them, no more than a prompt can hold.
+    let elsewhere = test_note(Uuid::new_v4(), NoteType::Tip, "of another project");
+    graph.create_note(&elsewhere).await.unwrap();
+    let nobody = Uuid::new_v4();
+    let crowd: Vec<Uuid> = (0..11).map(|_| Uuid::new_v4()).collect();
+    for (asked, why) in [
+        (
+            json!([elsewhere.id]),
+            format!(
+                "pinned_note_out_of_scope: {} belongs to another project",
+                elsewhere.id
+            ),
+        ),
+        (json!([nobody]), format!("pinned_note_unknown: {nobody}")),
+        (
+            json!(crowd),
+            "pinned_notes_too_many: at most 10 notes".into(),
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, &why);
+        assert_eq!(
+            api.ask("PUT", &its, Some(json!({"note_ids": asked}))).await,
+            refused
+        );
+    }
+    let lost = error(StatusCode::NOT_FOUND, "Project nowhere not found");
+    let nowhere = "/api/knowledge/pinned-notes?project=nowhere";
+    assert_eq!(
+        api.ask("PUT", nowhere, Some(json!({"note_ids": []}))).await,
+        lost
+    );
+    let everyones = api
+        .ask(
+            "PUT",
+            "/api/knowledge/pinned-notes",
+            Some(json!({"note_ids": []})),
+        )
+        .await;
+    assert_eq!(everyones.0, 403);
+    assert_eq!(api.get(&its).await, pinned);
+    assert_eq!(
+        api.ask("PUT", &its, Some(json!({"note_ids": []}))).await.0,
+        200
+    );
+    assert_eq!(api.get(&its).await.1["note_ids"], json!([]));
+
+    // What is asked of a person who has said nothing: the notes about the self, and what the prompt will carry of them.
+    let core = "/api/knowledge/self-core";
+    let (status, before) = api.get(core).await;
+    let empty = json!([4, 300, 10, [], [], 0, "global"]);
+    let said = |core: &Value| {
+        let what = [
+            "level",
+            "note_char_cap",
+            "max_notes",
+            "pinned",
+            "candidates",
+            "slots_used",
+            "scope",
+        ];
+        json!(what.map(|w| core[w].clone()))
+    };
+    assert_eq!((status, said(&before)), (200, empty));
+    let asked = json!({"note_type": "guideline", "content": "I doubt", "importance": "critical", "tags": ["self"]});
+    let (_, doubt) = api.ask("POST", "/api/notes", Some(asked)).await;
+    let (_, after) = api.get(core).await;
+    let candidate = &after["candidates"][0];
+    let of_it = json!({
+        "id": doubt["id"], "note_type": "guideline", "importance": "critical", "chars": 7, "entry": candidate["entry"],
+        "lands": true,
+    });
+    assert_eq!(
+        (&after["candidates"], &after["slots_used"]),
+        (&json!([of_it]), &json!(1))
+    );
+    assert!(candidate["entry"].as_str().unwrap().contains("I doubt"));
+
+    // A long note is cut, and the first that does not fit ends it.
+    let long = json!({
+        "note_type": "guideline", "content": "x".repeat(400), "importance": "critical", "tags": ["self"],
+    });
+    for _ in 0..4 {
+        api.ask("POST", "/api/notes", Some(long.clone())).await;
+    }
+    let (_, crowded) = api.get(core).await;
+    let candidates = crowded["candidates"].as_array().unwrap().iter();
+    let lands: Vec<bool> = candidates.map(|c| c["lands"].as_bool().unwrap()).collect();
+    let landed = lands.iter().filter(|l| **l).count();
+    assert_eq!(
+        (lands.len(), json!(landed)),
+        (5, crowded["slots_used"].clone())
+    );
+    let budget = crowded["budget_chars"].as_u64().unwrap();
+    let longest = crowded["candidates"].as_array().unwrap().iter();
+    let longest = longest.map(|c| c["entry"].as_str().unwrap().len() as u64);
+    let longest = longest.max().unwrap();
+    assert!(longest < 340 && budget / longest >= 4 && landed >= 4);
+
+    // What a person declares takes the place of what was proposed.
+    let declared: Uuid = ids[1].as_str().unwrap().parse().unwrap();
+    crate::chat::stages::knowledge_injection::store_pinned_notes(graph.as_ref(), None, &[declared])
+        .await
+        .unwrap();
+    let (_, declared) = api.get(core).await;
+    let first = &declared["pinned"][0];
+    assert_eq!((&first["id"], &first["lands"]), (&ids[1], &json!(true)));
+    assert_eq!(
+        (&declared["candidates"], &declared["slots_used"]),
+        (&json!([]), &json!(1))
+    );
+    let lost = error(StatusCode::NOT_FOUND, "Project nowhere not found");
+    assert_eq!(api.get(&format!("{core}?project=nowhere")).await, lost);
+    assert_eq!(
+        api.get(&format!("{core}?project={}", project.slug)).await.0,
+        200
+    );
 }

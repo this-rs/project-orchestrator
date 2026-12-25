@@ -1404,9 +1404,9 @@ fn validate_and_normalize_path(token: &str) -> Option<String> {
 /// **Important**: `root_path` must be provided so that relative paths extracted
 /// from note content (e.g. `src/neo4j/client.rs`) are resolved to the absolute
 /// paths used by File nodes in Neo4j (e.g. `/home/user/project/src/neo4j/client.rs`).
-/// Without `root_path`, the MATCH query silently returns 0 rows (ghost anchors).
+/// Without `root_path`, they match nothing.
 ///
-/// Returns the number of new anchors created.
+/// Returns how many of the files named are in the graph: the note is linked to them.
 pub async fn auto_anchor_note(
     graph_store: &dyn GraphStore,
     note: &Note,
@@ -1431,19 +1431,20 @@ pub async fn auto_anchor_note(
         };
 
         // Try to link — link_note_to_entity uses MERGE, so it's safe if already linked
-        if let Err(e) = graph_store
+        let linked = graph_store
             .link_note_to_entity(note.id, &EntityType::File, &resolved_path, None, None)
-            .await
-        {
-            tracing::debug!(
+            .await;
+        match linked {
+            Ok(true) => anchored += 1,
+            // The content names a file that the graph does not have: that is no anchor.
+            Ok(false) => {}
+            Err(e) => tracing::debug!(
                 note_id = %note.id,
                 path = %resolved_path,
-                "Auto-anchor skipped (file may not exist in graph): {}",
+                "Auto-anchor skipped: {}",
                 e
-            );
-            continue;
+            ),
         }
-        anchored += 1;
     }
 
     Ok(anchored)

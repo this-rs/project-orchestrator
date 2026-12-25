@@ -972,7 +972,7 @@ mod tests {
         let nm = crate::notes::NoteManager::new(state.neo4j.clone(), state.meili.clone());
 
         let project = test_project();
-        // Store project first so note_to_document can find it
+        // Store project first: the search knows a note by the slug of its project
         state.neo4j.create_project(&project).await.unwrap();
 
         let req = crate::notes::CreateNoteRequest {

@@ -140,6 +140,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | tâches, ce qu'elles attendent, et leurs étapes | 11 | 25/12 |
 | plans, leur projet, et l'ordre de leurs tâches ; journée de chacun | 9 | 25/12 |
 | personas, ce qu'elles connaissent, et leur passage d'un projet à l'autre | 20 | 25/12 |
+| notes, ce qu'elles disent d'un fichier ou d'une tâche, et celles dont chaque conversation part | 21 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

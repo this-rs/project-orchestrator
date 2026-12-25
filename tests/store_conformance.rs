@@ -11824,8 +11824,9 @@ pub mod conformance {
     }
 
     /// A note links to an entity of every kind, once however many times it is asked, with the
-    /// hashes of the last call. An entity that does not exist links nothing. The link goes with
-    /// the entity, and the same identifier created again does not bring it back.
+    /// hashes of the last call. An entity that does not exist links nothing, and the store says so;
+    /// nor does a note that does not. The link goes with the entity, and the same identifier
+    /// created again does not bring it back.
     pub async fn check_a_note_links_to_every_kind_of_entity(store: &dyn GraphStore) {
         let e = LinkedEntities::new("note-links-all");
         e.create(store).await;
@@ -11838,15 +11839,18 @@ pub mod conformance {
                 EntityType::Commit => "0".repeat(40),
                 _ => Uuid::new_v4().to_string(),
             };
-            store
-                .link_note_to_entity(note.id, kind, &absent, None, None)
-                .await
-                .unwrap();
+            let link = |note: Uuid, id: &str, hash: Option<&'static str>| {
+                let (kind, id) = (kind.clone(), id.to_string());
+                async move {
+                    let body = hash.map(|_| "body");
+                    let linked = store.link_note_to_entity(note, &kind, &id, hash, body);
+                    linked.await.unwrap()
+                }
+            };
+            assert!(!link(note.id, &absent, None).await, "{kind}: not there");
+            assert!(!link(Uuid::new_v4(), &id, None).await, "{kind}: no note");
             for signature in ["first", "last"] {
-                store
-                    .link_note_to_entity(note.id, kind, &id, Some(signature), Some("body"))
-                    .await
-                    .unwrap();
+                assert!(link(note.id, &id, Some(signature)).await, "{kind}");
             }
             let notes = store.get_notes_for_entity(kind, &id).await.unwrap();
             assert_eq!(ids(&notes, |n| n.id), vec![note.id], "{kind}");

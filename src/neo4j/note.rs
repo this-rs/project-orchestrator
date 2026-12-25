@@ -555,7 +555,7 @@ impl Neo4jClient {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let node_label = match entity_type {
             EntityType::Project => "Project",
             EntityType::File => "File",
@@ -614,6 +614,7 @@ impl Neo4jClient {
                 SET r.signature_hash = $sig_hash,
                     r.body_hash = $body_hash,
                     r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 node_label, match_field
             )
@@ -626,6 +627,7 @@ impl Neo4jClient {
                 SET r.signature_hash = $sig_hash,
                     r.body_hash = $body_hash,
                     r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 node_label, match_field
             )
@@ -637,8 +639,8 @@ impl Neo4jClient {
             .param("sig_hash", signature_hash.unwrap_or(""))
             .param("body_hash", body_hash.unwrap_or(""));
 
-        self.graph.run(q).await?;
-        Ok(())
+        let row = self.graph.execute(q).await?.next().await?;
+        Ok(row.map(|r| r.get("linked")).transpose()?.unwrap_or(false))
     }
 
     /// Unlink a note from an entity

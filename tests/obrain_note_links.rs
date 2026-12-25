@@ -117,7 +117,7 @@ impl World {
         for note in &self.notes {
             s.create_note(note).await.unwrap();
             for kind in &KINDS {
-                self.link(s, note, kind).await.unwrap();
+                assert!(self.link(s, note, kind).await.unwrap(), "{kind}");
             }
         }
     }
@@ -127,7 +127,7 @@ impl World {
         s: &ObrainGraphStore,
         note: &Note,
         kind: &EntityType,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let id = self.e.id(kind);
         s.link_note_to_entity(note.id, kind, &id, Some("sig"), Some("body"))
             .await

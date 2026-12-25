@@ -13341,7 +13341,7 @@ impl NoteStore for MockGraphStore {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let anchor = NoteAnchor {
             entity_type: entity_type.clone(),
             entity_id: entity_id.to_string(),
@@ -13356,7 +13356,7 @@ impl NoteStore for MockGraphStore {
             .entry(note_id)
             .or_default()
             .push(anchor);
-        Ok(())
+        Ok(true)
     }
 
     async fn unlink_note_from_entity(
