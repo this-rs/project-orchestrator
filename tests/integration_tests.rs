@@ -357,7 +357,6 @@ async fn test_meilisearch_decision_indexing() {
         id: format!("decision-{}", Uuid::new_v4()),
         description: "Use async/await for all I/O operations".to_string(),
         rationale: "Better performance and resource utilization".to_string(),
-        task_id: Some(Uuid::new_v4().to_string()),
         agent: "test-agent".to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),
         tags: vec!["architecture".to_string(), "async".to_string()],
@@ -2425,12 +2424,10 @@ async fn test_meili_filters_escape_payloads_and_stay_valid() {
     }
 
     // --- decisions --------------------------------------------------------
-    let task_id = Uuid::new_v4().to_string();
     let decision = DecisionDocument {
         id: format!("dec-{tag}"),
         description: "bind the filters".to_string(),
         rationale: "injection fixture".to_string(),
-        task_id: Some(task_id.clone()),
         agent: "test".to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),
         tags: vec![],
@@ -2485,11 +2482,6 @@ async fn test_meili_filters_escape_payloads_and_stay_valid() {
             .delete_decisions_for_project(payload)
             .await
             .unwrap_or_else(|e| panic!("delete_decisions_for_project({payload:?}): {e}"));
-        state
-            .meili
-            .delete_decisions_for_task(payload)
-            .await
-            .unwrap_or_else(|e| panic!("delete_decisions_for_task({payload:?}): {e}"));
         state
             .meili
             .delete_notes_for_project(payload)

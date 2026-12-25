@@ -338,12 +338,6 @@ impl SearchStore for MockSearchStore {
         Ok(())
     }
 
-    async fn delete_decisions_for_task(&self, task_id: &str) -> Result<()> {
-        let mut docs = self.decision_documents.write().await;
-        docs.retain(|d| d.task_id.as_deref() != Some(task_id));
-        Ok(())
-    }
-
     // ======================================================================
     // Note
     // ======================================================================
@@ -534,12 +528,11 @@ mod tests {
         }
     }
 
-    fn sample_decision_doc(id: &str, task_id: &str) -> DecisionDocument {
+    fn sample_decision_doc(id: &str) -> DecisionDocument {
         DecisionDocument {
             id: id.to_string(),
             description: "Use async/await for all IO operations".to_string(),
             rationale: "Better performance under load".to_string(),
-            task_id: Some(task_id.to_string()),
             agent: "claude".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             tags: vec!["architecture".to_string()],
@@ -720,7 +713,7 @@ mod tests {
     async fn test_index_and_search_decisions() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
 
@@ -732,7 +725,7 @@ mod tests {
     async fn test_search_decisions_in_project() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
 
@@ -753,7 +746,7 @@ mod tests {
     async fn test_delete_decision() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
         store.delete_decision("d1").await.unwrap();
@@ -766,26 +759,13 @@ mod tests {
     async fn test_delete_decisions_for_project() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
         store
             .delete_decisions_for_project("my-project")
             .await
             .unwrap();
-
-        let results = store.search_decisions("async", 10).await.unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_delete_decisions_for_task() {
-        let store = MockSearchStore::new();
-        store
-            .index_decision(&sample_decision_doc("d1", "task-99"))
-            .await
-            .unwrap();
-        store.delete_decisions_for_task("task-99").await.unwrap();
 
         let results = store.search_decisions("async", 10).await.unwrap();
         assert!(results.is_empty());

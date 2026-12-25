@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{serve, Domain, Entity, Result, Served};
+use super::{serve, there, Domain, Entity, Result, Served, Thing};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::extractor::AuthUser;
 use crate::events::{CrudAction, CrudEvent, EntityType};
@@ -127,6 +127,7 @@ async fn add(
 ) -> Result<StatusCode> {
     let date = named.or_today()?;
     let days = &served.resource.0;
+    there(&**days, &[(Thing::Task, task)]).await?;
     days.add_to_day(user.user_id, &date, task).await?;
     let to = |event: CrudEvent| event.with_related(EntityType::Task, task.to_string());
     served.tell([to(event(&date, CrudAction::Linked))]);

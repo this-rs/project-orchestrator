@@ -68,10 +68,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Failed to create release: Project {} not found in Neo4j",
-                release.project_id
-            );
+            anyhow::bail!(Missing::new("Project", release.project_id));
         }
         Ok(())
     }
@@ -442,10 +439,7 @@ mod parent_existence_tests {
         let ghost_project = Uuid::new_v4();
         let r = dummy_release(ghost_project);
         let err = db.create_release(&r).await.unwrap_err();
-        assert!(
-            err.to_string().contains("not found in Neo4j"),
-            "unexpected error: {err}"
-        );
+        assert!(err.is::<Missing>(), "unexpected error: {err}");
     }
 
     /// create_release must succeed when the project exists.

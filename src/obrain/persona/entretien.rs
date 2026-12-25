@@ -39,6 +39,7 @@ use super::recherche::{fichiers_sus, notes_utilisees};
 use super::{changer_une_persona, EntreePersona, PORTEE, SAIT, UTILISE};
 use crate::neo4j::models::{FeatureGraphNode, PersonaStatus, StagnationReport, TaskStatus};
 use crate::neo4j::persona::{AdaptivePersonaThresholds, PersonaProposal, MIN_SAMPLE};
+use crate::neo4j::Missing;
 use crate::notes::{EntityType, NoteStatus};
 use crate::obrain::code::TOUCHE;
 use crate::obrain::featuregraph::INCLUT;
@@ -416,7 +417,7 @@ impl ObrainGraphStore {
 
     fn persona_a_fusionner(w: &Ecriture<'_>, id: Uuid) -> Result<EntreePersona> {
         let e = Self::entree_persona(w, id)?;
-        e.ok_or_else(|| anyhow::anyhow!("persona {id} introuvable : rien n'est fusionné"))
+        Ok(e.ok_or_else(|| Missing::new("Persona", id))?)
     }
 
     /// Gives each persona its scope: see the module header. How many got one.

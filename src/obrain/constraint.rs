@@ -99,6 +99,7 @@ use uuid::Uuid;
 
 use super::{etiquettes, plan, project, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{ConstraintNode, ConstraintType};
+use crate::neo4j::Missing;
 
 const LABEL: &str = "Constraint";
 const LABEL_PLAN: &str = "Plan";
@@ -424,7 +425,7 @@ impl ObrainGraphStore {
                 let noeud_plan = {
                     let etat = w.index()?;
                     let Some(p) = etat.plans.par_id.get(&plan_id) else {
-                        bail!("Failed to create constraint: Plan {plan_id} not found");
+                        bail!(Missing::new("Plan", plan_id));
                     };
                     if etat.contraintes.par_id.contains_key(&c.id)
                         || etat.contraintes.reserves.contains(&c.id)

@@ -11113,7 +11113,7 @@ pub mod conformance {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("not found in Neo4j"),
+            error.to_string().contains("not found"),
             "the route turns these words into a 404: {error}"
         );
         assert!(store.get_decision(orphan.id).await.unwrap().is_none());
@@ -11188,15 +11188,11 @@ pub mod conformance {
         );
         assert_eq!(details.len(), 2);
         let every = store.list_every_decision().await.unwrap().into_iter();
-        let every = every.map(|(d, task)| (d.id, task));
-        let every: Vec<_> = every.filter(|(d, _)| mine.contains(d)).collect();
-        let mut expected = vec![(later.id, Some(two.id)), (direct.id, None)];
-        expected.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-        let [before, after] = [
-            [(nowhere.id, None), (elsewhere.id, None)],
-            [(pending.id, Some(one.id)), (asked.id, Some(one.id))],
-        ];
-        assert_eq!(every, [&before[..], &expected, &after].concat());
+        let every = every.map(|d| d.id).filter(|id| mine.contains(id));
+        let mut twins = [later.id, direct.id];
+        twins.sort_by_key(|id| std::cmp::Reverse(*id));
+        let expected = [[nowhere.id, elsewhere.id], twins, [pending.id, asked.id]];
+        assert_eq!(every.collect::<Vec<_>>(), expected.concat());
         assert_eq!(
             store
                 .get_decision_project_ids(&[asked.id, direct.id, nowhere.id, Uuid::new_v4()])

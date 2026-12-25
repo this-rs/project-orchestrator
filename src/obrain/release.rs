@@ -76,6 +76,7 @@ use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::ReleaseStore;
+use crate::neo4j::Missing;
 
 const ETIQUETTE_RELEASE: &str = "Release";
 const ETIQUETTE_ENVIRONNEMENT: &str = "Environment";
@@ -845,10 +846,7 @@ impl ReleaseStore for ObrainGraphStore {
                 {
                     let etat = w.index()?;
                     if !etat.projets.contient(r.project_id) {
-                        bail!(
-                            "Failed to create release: Project {} not found in Neo4j",
-                            r.project_id
-                        );
+                        bail!(Missing::new("Project", r.project_id));
                     }
                     if etat.releases.releases.contains_key(&r.id) {
                         bail!("une release d'id {} existe déjà", r.id);
@@ -1379,10 +1377,7 @@ impl ReleaseStore for ObrainGraphStore {
                 {
                     let etat = w.index()?;
                     if !etat.projets.contient(j.project_id) {
-                        bail!(
-                            "Failed to create milestone: Project {} not found in Neo4j",
-                            j.project_id
-                        );
+                        bail!(Missing::new("Project", j.project_id));
                     }
                     if etat.releases.jalons.contains_key(&j.id) {
                         bail!("un jalon d'id {} existe déjà", j.id);

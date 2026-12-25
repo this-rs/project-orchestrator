@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, read_id, serve, workspace};
+use super::{add, change, create, delete, list, read, read_id, serve, there, workspace, Thing};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
@@ -245,6 +245,8 @@ impl Add for Projects {
         let project = read_id(&req.project_id, "project")?;
         let relation = req.relation.to_lowercase();
         let store = &self.0;
+        let named = [(Thing::Resource, resource), (Thing::Project, project)];
+        there(&**store, &named).await?;
         match relation.as_str() {
             "implements" => {
                 store

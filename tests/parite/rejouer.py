@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 import exceptions as admis
-from lectures import en_mots, lisible, routes_lues, variables, voisins_de
+from lectures import en_mots, instants, lisible, routes_lues, variables, voisins_de
 from oracle import juger
 from serveur_po import demander
 
@@ -41,16 +41,6 @@ def verdict(route, source, copie):
     ((_, classe, raison, dits),) = juger({route: source}, {route: copie}, [route])
     sans_premier = classe == "classement" and not any(dit.startswith("première de") for dit in dits)
     return classe, raison is not None or classe == "muette" or sans_premier, dits
-
-
-def instants(reponse, ou=""):
-    """Où une réponse dit l'instant où elle a été faite, ou un âge."""
-    if isinstance(reponse, dict):
-        for cle, valeur in reponse.items():
-            yield from [f"{ou}.{cle}"] if cle in admis.INSTANTS else instants(valeur, f"{ou}.{cle}")
-    elif isinstance(reponse, list):
-        for valeur in reponse:
-            yield from instants(valeur, f"{ou}[]")
 
 
 def relever_deux_fois(url, route, adresse):

@@ -622,6 +622,7 @@ impl Neo4jClient {
             MATCH (p:Persona {id: $persona_id}), (f:File {path: $file_path})
             MERGE (p)-[r:KNOWS]->(f)
             SET r.weight = $weight
+            RETURN f.path AS known
             "#
         } else {
             r#"
@@ -632,6 +633,7 @@ impl Neo4jClient {
             LIMIT 1
             MERGE (p)-[r:KNOWS]->(f)
             SET r.weight = $weight
+            RETURN f.path AS known
             "#
         };
         let q = query(cypher)
@@ -639,8 +641,8 @@ impl Neo4jClient {
             .param("file_path", file_path)
             .param("weight", weight);
 
-        self.graph.run(q).await.context("add_persona_file")?;
-        Ok(())
+        let missing = Missing::new("File", file_path);
+        self.makes_known(q, persona_id, missing).await
     }
 
     /// Remove KNOWS relation: Persona -> File
@@ -692,14 +694,36 @@ impl Neo4jClient {
             }
             MERGE (p)-[r:KNOWS]->(fn)
             SET r.weight = $weight
+            RETURN fn.id AS known
             "#,
         )
         .param("persona_id", persona_id.to_string())
         .param("function_id", function_id)
         .param("weight", weight);
 
-        self.graph.run(q).await.context("add_persona_function")?;
-        Ok(())
+        let missing = Missing::new("Function", function_id);
+        self.makes_known(q, persona_id, missing).await
+    }
+
+    /// Links a persona to what it knows, a row for each: `missing` when there is none, unless the persona itself is.
+    async fn makes_known(
+        &self,
+        links: neo4rs::Query,
+        persona: Uuid,
+        missing: Missing,
+    ) -> Result<()> {
+        let mut known = self.graph.execute(links).await?;
+        let mut linked = false;
+        while known.next().await?.is_some() {
+            linked = true;
+        }
+        match linked {
+            true => Ok(()),
+            false if self.get_persona(persona).await?.is_none() => {
+                anyhow::bail!(Missing::new("Persona", persona))
+            }
+            false => anyhow::bail!(missing),
+        }
     }
 
     /// Remove KNOWS relation: Persona -> Function, by its identifier or by its name
@@ -834,7 +858,7 @@ impl Neo4jClient {
         let persona = self
             .get_persona(persona_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Persona {} not found", persona_id))?;
+            .ok_or_else(|| Missing::new("Persona", persona_id))?;
 
         // KNOWS -> File (with weight)
         let files = {

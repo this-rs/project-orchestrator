@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, read_id, run, serve, workspace};
+use super::{
+    add, change, create, delete, list, read, read_id, run, serve, there, workspace, Thing,
+};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Run,
     Written,
@@ -274,6 +276,8 @@ impl Add for Dependencies {
         let component = read_id(&component, "component")?;
         let unread = |_| AppError::BadRequest("Invalid depends_on_id".into());
         let on: Uuid = req.depends_on_id.parse().map_err(unread)?;
+        let named = [component, on].map(|id| (Thing::Component, id));
+        there(&*self.0, &named).await?;
         self.0
             .add_component_dependency(component, on, req.protocol, req.required)
             .await?;
@@ -314,6 +318,8 @@ impl Add for Project {
     async fn add(&self, component: String, req: MapToProjectRequest) -> Result<Vec<CrudEvent>> {
         let component = read_id(&component, "component")?;
         let project = read_id(&req.project_id, "project")?;
+        let named = [(Thing::Component, component), (Thing::Project, project)];
+        there(&*self.0, &named).await?;
         self.0.map_component_to_project(component, project).await?;
         Ok(vec![
             event(component, CrudAction::Linked).with_payload(json!({ "project_id": project }))

@@ -281,7 +281,7 @@ async fn test_constraint_lifecycle_and_error_cases() {
         .await
         .expect_err("create_constraint must fail when the plan does not exist");
     assert!(
-        err.to_string().contains("not found in Neo4j"),
+        err.to_string().contains("not found"),
         "error message must name the missing parent: {err}"
     );
     assert!(
@@ -584,7 +584,7 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
         .await
         .expect_err("create_release must fail when the project does not exist");
     assert!(
-        err.to_string().contains("not found in Neo4j"),
+        err.to_string().contains("not found"),
         "error message must name the missing parent: {err}"
     );
     assert!(
@@ -793,7 +793,7 @@ async fn test_decision_lifecycle_and_error_cases() {
         .await
         .expect_err("create_decision must fail when the task does not exist");
     assert!(
-        err.to_string().contains("not found in Neo4j"),
+        err.to_string().contains("not found"),
         "error message must name the missing parent: {err}"
     );
     assert!(

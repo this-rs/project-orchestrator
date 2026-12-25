@@ -10337,10 +10337,7 @@ impl PlanStore for MockGraphStore {
 
     async fn create_constraint(&self, plan_id: Uuid, constraint: &ConstraintNode) -> Result<()> {
         if !self.plans.read().await.contains_key(&plan_id) {
-            anyhow::bail!(
-                "Failed to create constraint: Plan {} not found in Neo4j",
-                plan_id
-            );
+            anyhow::bail!(Missing::new("Plan", plan_id));
         }
         let cid = constraint.id;
         // Neo4j: `CREATE CONSTRAINT constraint_id ... REQUIRE c.id IS UNIQUE`.
@@ -10413,10 +10410,7 @@ impl DecisionStore for MockGraphStore {
 
     async fn create_decision(&self, task_id: Uuid, decision: &DecisionNode) -> Result<()> {
         if !self.tasks.read().await.contains_key(&task_id) {
-            anyhow::bail!(
-                "Failed to create decision: Task {} not found in Neo4j",
-                task_id
-            );
+            anyhow::bail!(Missing::new("Task", task_id));
         }
         let did = decision.id;
         self.task_decisions
@@ -10437,10 +10431,7 @@ impl DecisionStore for MockGraphStore {
         self.log_read("create_decision_global")?;
         if let Some(pid) = project_id {
             if !self.projects.read().await.contains_key(&pid) {
-                anyhow::bail!(
-                    "Failed to create decision: Project {} not found in Neo4j",
-                    pid
-                );
+                anyhow::bail!(Missing::new("Project", pid));
             }
             self.project_decisions
                 .write()
@@ -10653,20 +10644,10 @@ impl DecisionStore for MockGraphStore {
             .map(|emb| emb.iter().map(|&x| x as f32).collect()))
     }
 
-    async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>> {
-        let of_tasks = self.task_decisions.read().await;
-        let task = |id: Uuid| {
-            let tasks = of_tasks
-                .iter()
-                .filter(|(_, decisions)| decisions.contains(&id));
-            tasks.map(|(task, _)| *task).min()
-        };
+    async fn list_every_decision(&self) -> Result<Vec<DecisionNode>> {
         let decisions = self.decisions.read().await;
-        let mut all: Vec<_> = decisions
-            .values()
-            .map(|d| (d.clone(), task(d.id)))
-            .collect();
-        all.sort_by_key(|(d, _)| std::cmp::Reverse((d.decided_at, d.id)));
+        let mut all: Vec<_> = decisions.values().cloned().collect();
+        all.sort_by_key(|d| std::cmp::Reverse((d.decided_at, d.id)));
         Ok(all)
     }
 
@@ -10728,12 +10709,15 @@ impl DecisionStore for MockGraphStore {
         impact_description: Option<&str>,
     ) -> Result<()> {
         // Mirror the real implementation's validation: reject unknown
-        // entity_types up front. The mock has no graph to MATCH against, so it
-        // cannot reproduce the "entity not found" error — but it CAN catch the
-        // case-mismatch / typo class of bug (gotcha e3f9a882), which is the
+        // entity_types and decisions up front. The mock has no graph to MATCH
+        // against, so it cannot say that the entity is missing — but it CAN catch
+        // the case-mismatch / typo class of bug (gotcha e3f9a882), which is the
         // regression this method previously hid by accepting anything.
         let etype = crate::notes::models::EntityType::from_str(entity_type)
             .map_err(|e| anyhow::anyhow!("add_decision_affects: invalid entity_type: {e}"))?;
+        if !self.decisions.read().await.contains_key(&decision_id) {
+            anyhow::bail!(Missing::new("Decision", decision_id));
+        }
         let relation = AffectsRelation {
             // Normalize to the canonical snake_case form so stored relations are
             // consistent regardless of input casing.
@@ -10760,8 +10744,13 @@ impl DecisionStore for MockGraphStore {
         // Validate entity_type for symmetry with add_decision_affects.
         crate::notes::models::EntityType::from_str(entity_type)
             .map_err(|e| anyhow::anyhow!("remove_decision_affects: invalid entity_type: {e}"))?;
-        if let Some(affects) = self.decision_affects.write().await.get_mut(&decision_id) {
-            affects.retain(|a| a.entity_id != entity_id);
+        let mut affects = self.decision_affects.write().await;
+        let affects = affects.entry(decision_id).or_default();
+        let before = affects.len();
+        affects.retain(|a| a.entity_id != entity_id);
+        if affects.len() == before {
+            let link = format!("{decision_id} to {entity_type} {entity_id}");
+            anyhow::bail!(Missing::new("AFFECTS link from decision", link));
         }
         Ok(())
     }
@@ -11112,10 +11101,7 @@ impl ReleaseStore for MockGraphStore {
     async fn create_release(&self, release: &ReleaseNode) -> Result<()> {
         let pid = release.project_id;
         if !self.projects.read().await.contains_key(&pid) {
-            anyhow::bail!(
-                "Failed to create release: Project {} not found in Neo4j",
-                pid
-            );
+            anyhow::bail!(Missing::new("Project", pid));
         }
         let rid = release.id;
         self.project_releases
@@ -11345,10 +11331,7 @@ impl ReleaseStore for MockGraphStore {
             .await
             .contains_key(&deployment.environment_id)
         {
-            anyhow::bail!(
-                "Cannot create deployment: environment {} not found",
-                deployment.environment_id
-            );
+            anyhow::bail!(Missing::new("Environment", deployment.environment_id));
         }
         self.deployments
             .write()
@@ -11431,10 +11414,7 @@ impl ReleaseStore for MockGraphStore {
         let pid = milestone.project_id;
         // Verify project exists (mirrors Neo4j MATCH behavior)
         if !self.projects.read().await.contains_key(&pid) {
-            anyhow::bail!(
-                "Failed to create milestone: Project {} not found in Neo4j",
-                pid
-            );
+            anyhow::bail!(Missing::new("Project", pid));
         }
         self.project_milestones
             .write()
@@ -12703,7 +12683,7 @@ impl NoteStore for MockGraphStore {
                 note.project_id = project_id;
                 Ok(())
             }
-            None => anyhow::bail!("note {} not found", note_id),
+            None => anyhow::bail!(Missing::new("Note", note_id)),
         }
     }
 
@@ -16074,7 +16054,7 @@ impl AnalyticsStore for MockGraphStore {
                 protocol.project_id = project_id;
                 Ok(())
             }
-            None => anyhow::bail!("protocol {} not found", protocol_id),
+            None => anyhow::bail!(Missing::new("Protocol", protocol_id)),
         }
     }
 
@@ -18290,7 +18270,7 @@ impl PersonaStore for MockGraphStore {
             e.insert(persona.clone());
             Ok(())
         } else {
-            anyhow::bail!("Persona {} not found", persona.id)
+            anyhow::bail!(Missing::new("Persona", persona.id))
         }
     }
     async fn delete_persona(&self, id: Uuid) -> Result<bool> {
@@ -18481,7 +18461,7 @@ impl PersonaStore for MockGraphStore {
         let persona = self
             .get_persona(persona_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Persona {} not found", persona_id))?;
+            .ok_or_else(|| Missing::new("Persona", persona_id))?;
 
         let files: Vec<PersonaWeightedRelation> = self
             .persona_files
@@ -18776,10 +18756,7 @@ impl SkillStore for MockGraphStore {
         if let Some(pid) = skill.project_id {
             let projects = self.projects.read().await;
             if !projects.is_empty() && !projects.contains_key(&pid) {
-                anyhow::bail!(
-                    "Project not found: {}. Cannot create skill in non-existent project.",
-                    pid
-                );
+                anyhow::bail!(Missing::new("Project", pid));
             }
         }
         self.skills.write().await.insert(skill.id, skill.clone());
@@ -18794,7 +18771,7 @@ impl SkillStore for MockGraphStore {
             e.insert(skill.clone());
             Ok(())
         } else {
-            anyhow::bail!("Skill not found: {}", skill.id)
+            anyhow::bail!(Missing::new("Skill", skill.id))
         }
     }
     async fn delete_skill(&self, id: Uuid) -> anyhow::Result<bool> {
@@ -18811,7 +18788,7 @@ impl SkillStore for MockGraphStore {
                 skill.project_id = project_id;
                 Ok(())
             }
-            None => anyhow::bail!("skill {} not found", skill_id),
+            None => anyhow::bail!(Missing::new("Skill", skill_id)),
         }
     }
     async fn list_skills(
@@ -18958,7 +18935,7 @@ impl SkillStore for MockGraphStore {
         let skill = self
             .get_skill(skill_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Skill not found: {}", skill_id))?;
+            .ok_or_else(|| Missing::new("Skill", skill_id))?;
         // Return actual member notes/decisions (consistent with Neo4j behavior)
         let (member_notes, relevant_decisions) = self.get_skill_members(skill_id).await?;
         // Wrap notes as ActivatedNote
@@ -19150,7 +19127,7 @@ impl SkillStore for MockGraphStore {
             ps.import_count += 1;
             Ok(())
         } else {
-            anyhow::bail!("PublishedSkill not found: {}", id)
+            anyhow::bail!(Missing::new("Published skill", id))
         }
     }
     async fn create_used_skill_relation(
@@ -19173,20 +19150,13 @@ impl ProtocolStore for MockGraphStore {
         // Validate project exists
         let projects = self.projects.read().await;
         // A transverse protocol has no project, by design: nothing to validate.
-        if !projects.is_empty()
-            && protocol
-                .project_id
-                .is_some_and(|pid| !projects.contains_key(&pid))
-        {
-            anyhow::bail!(
-                "Project not found: {}. Cannot create protocol in non-existent project.",
-                protocol
-                    .project_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_default()
-            );
-        }
+        let lost = protocol
+            .project_id
+            .filter(|pid| !projects.is_empty() && !projects.contains_key(pid));
         drop(projects);
+        if let Some(project) = lost {
+            anyhow::bail!(Missing::new("Project", project));
+        }
         self.protocols
             .write()
             .await
@@ -20579,7 +20549,7 @@ impl FeatureGraphStore for MockGraphStore {
     }
     async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>> {
         let graph = self.get_feature_graph(id).await?;
-        let graph = graph.ok_or_else(|| anyhow::anyhow!("Feature graph {id} not found"))?;
+        let graph = graph.ok_or_else(|| Missing::new("Feature graph", id))?;
         let Some(entry) = &graph.entry_function else {
             return Ok(None);
         };

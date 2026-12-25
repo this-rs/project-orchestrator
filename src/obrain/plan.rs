@@ -100,6 +100,7 @@ use crate::neo4j::client::pascal_to_snake_case;
 use crate::neo4j::models::*;
 use crate::neo4j::plan::plan_status_values;
 use crate::neo4j::traits::{PlanStore, TriTaches};
+use crate::neo4j::Missing;
 use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, UpdateTaskRequest};
 
 const LABEL: &str = "Plan";
@@ -569,11 +570,7 @@ impl PlanStore for ObrainGraphStore {
                     }
                     if let Some(projet) = p.project_id {
                         if !etat.projets.contient(projet) {
-                            bail!(
-                                "le projet {projet} n'existe pas : le plan {} ne peut pas y être \
-                                 rattaché (le backend obrain ne crée pas de plan orphelin)",
-                                p.id
-                            );
+                            bail!(Missing::new("Project", projet));
                         }
                     }
                 }
@@ -1080,10 +1077,9 @@ mod tests {
         let mut p = plan("orphelin", 0, PlanStatus::Draft, 0);
         p.project_id = Some(Uuid::new_v4());
         let e = store.create_plan(&p).await.unwrap_err();
-        assert!(
-            format!("{e:#}").contains("n'existe pas"),
-            "the refusal names the missing project, not another failure: {e:#}"
-        );
+        let project = p.project_id.unwrap();
+        let missing = e.downcast::<Missing>().expect("it is no other failure");
+        assert_eq!(missing, Missing::new("Project", project));
         assert!(store.get_plan(p.id).await.unwrap().is_none());
     }
 

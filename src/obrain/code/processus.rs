@@ -32,6 +32,7 @@ use super::analyse::PAR_SECTION;
 use super::lectures::Lu;
 use super::symboles::{Genre, Regard};
 use crate::neo4j::models::ProcessNode;
+use crate::neo4j::Missing;
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use crate::obrain::vues::{aretes_de_type, degre, texte, voisins};
 use crate::obrain::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
@@ -144,7 +145,7 @@ impl ObrainGraphStore {
                     let projets = section.iter().filter_map(|p| p.project_id);
                     for projet in projets.collect::<BTreeSet<_>>() {
                         if !etat.projets.contient(projet) {
-                            bail!("le projet {projet} n'existe pas : ses processus ne sont pas écrits");
+                            bail!(Missing::new("Project", projet));
                         }
                     }
                     let connu = |p: &ProcessNode| {

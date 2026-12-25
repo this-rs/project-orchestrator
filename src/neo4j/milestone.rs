@@ -70,10 +70,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Failed to create milestone: Project {} not found in Neo4j",
-                milestone.project_id
-            );
+            anyhow::bail!(Missing::new("Project", milestone.project_id));
         }
         Ok(())
     }

@@ -330,7 +330,11 @@ impl IntoResponse for AppError {
 
 impl From<anyhow::Error> for AppError {
     fn from(err: anyhow::Error) -> Self {
-        // Its author alone can act on it, and has to be told why: not a failure of the server.
+        // Their author alone can act on these, and has to be told why: they are no failure of the server.
+        let err = match err.downcast::<crate::neo4j::Missing>() {
+            Ok(missing) => return AppError::NotFound(missing.to_string()),
+            Err(err) => err,
+        };
         match err.downcast::<crate::notes::HoldsSecrets>() {
             Ok(refused) => AppError::BadRequest(refused.to_string()),
             Err(err) => AppError::Internal(err),

@@ -56,6 +56,7 @@ use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{PersonaNode, PersonaStatus, PersonaSubgraph};
 use crate::neo4j::persona::{PersonaAffinityScore, PersonaProposal};
 use crate::neo4j::traits::PersonaStore;
+use crate::neo4j::Missing;
 use crate::notes::EntityType;
 
 mod entretien;
@@ -432,13 +433,8 @@ impl PersonaStore for ObrainGraphStore {
                     );
                 }
                 let projet = p.project_id.map(|projet| {
-                    etat.projets.noeud_de(projet).ok_or_else(|| {
-                        anyhow!(
-                            "le projet {projet} n'existe pas : la persona {} ne peut pas y être \
-                             rattachée (Neo4j en ferait une persona globale en silence)",
-                            p.id
-                        )
-                    })
+                    let noeud = etat.projets.noeud_de(projet);
+                    noeud.ok_or_else(|| Missing::new("Project", projet))
                 });
                 projet.transpose()?
             };
@@ -480,13 +476,8 @@ impl PersonaStore for ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let noeud = w.index()?.personas.noeud_de(p.id).ok_or_else(|| {
-                    anyhow!(
-                        "persona {} introuvable : rien n'est mis à jour (Neo4j l'ignorerait en \
-                         silence)",
-                        p.id
-                    )
-                })?;
+                let noeud = w.index()?.personas.noeud_de(p.id);
+                let noeud = noeud.ok_or_else(|| Missing::new("Persona", p.id))?;
                 let mut fixes: Vec<(&str, Value)> = vec![
                     ("name", Value::from(p.name.clone())),
                     ("description", Value::from(p.description.clone())),

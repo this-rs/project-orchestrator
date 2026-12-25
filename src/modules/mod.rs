@@ -572,12 +572,9 @@ fn read_id(text: &str, of: &str) -> Result<Uuid> {
 
 /// Refuses what would go to a project that is not there: it would be found in none, nor among what every project has.
 async fn in_a_project(store: &dyn GraphStore, project: Option<Uuid>) -> Result<()> {
-    let Some(id) = project else {
-        return Ok(());
-    };
-    match store.get_project(id).await?.is_some() {
-        true => Ok(()),
-        false => Err(AppError::NotFound(format!("Project {id} not found"))),
+    match project {
+        Some(id) => there(store, &[(Thing::Project, id)]).await,
+        None => Ok(()),
     }
 }
 
@@ -606,12 +603,55 @@ async fn workspace(store: &dyn GraphStore, slug: &str) -> Result<WorkspaceNode> 
     found.ok_or_else(|| AppError::NotFound(format!("Workspace '{slug}' not found")))
 }
 
-/// What a write under a parent answers when the store refuses it: 404 when the parent is not there.
-fn under(kind: &'static str, id: Uuid) -> impl FnOnce(anyhow::Error) -> AppError {
-    move |refused| match refused.to_string().contains("not found in Neo4j") {
-        true => AppError::NotFound(format!("{kind} {id} not found")),
-        false => AppError::Internal(refused),
+/// What a request names by its id.
+#[derive(Clone, Copy)]
+enum Thing {
+    Component,
+    Decision,
+    FeatureGraph,
+    Milestone,
+    Note,
+    Persona,
+    Plan,
+    Project,
+    Protocol,
+    Release,
+    Resource,
+    Skill,
+    Task,
+    WorkspaceMilestone,
+}
+
+/// All that a request names has to be there: a store that is asked to link something else does nothing, and does not say so.
+async fn there(store: &dyn GraphStore, named: &[(Thing, Uuid)]) -> Result<()> {
+    for &(thing, id) in named {
+        let (called, found) = match thing {
+            Thing::Component => ("Component", store.get_component(id).await?.is_some()),
+            Thing::Decision => ("Decision", store.get_decision(id).await?.is_some()),
+            Thing::FeatureGraph => (
+                "Feature graph",
+                store.get_feature_graph(id).await?.is_some(),
+            ),
+            Thing::Milestone => ("Milestone", store.get_milestone(id).await?.is_some()),
+            Thing::Note => ("Note", store.get_note(id).await?.is_some()),
+            Thing::Persona => ("Persona", store.get_persona(id).await?.is_some()),
+            Thing::Plan => ("Plan", store.get_plan(id).await?.is_some()),
+            Thing::Project => ("Project", store.get_project(id).await?.is_some()),
+            Thing::Protocol => ("Protocol", store.get_protocol(id).await?.is_some()),
+            Thing::Release => ("Release", store.get_release(id).await?.is_some()),
+            Thing::Resource => ("Resource", store.get_resource(id).await?.is_some()),
+            Thing::Skill => ("Skill", store.get_skill(id).await?.is_some()),
+            Thing::Task => ("Task", store.get_task(id).await?.is_some()),
+            Thing::WorkspaceMilestone => {
+                let found = store.get_workspace_milestone(id).await?;
+                ("Workspace milestone", found.is_some())
+            }
+        };
+        if !found {
+            return Err(AppError::NotFound(Missing::new(called, id).to_string()));
+        }
     }
+    Ok(())
 }
 
 // ============================================================================

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{change, create, delete, list, read, serve, under};
+use super::{change, create, delete, list, read, serve};
 use super::{
     Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
@@ -75,8 +75,12 @@ impl Read for Constraints {
 
     async fn read(&self, id: Uuid, _: NoFilter) -> Result<ConstraintNode> {
         let found = self.0.get_constraint(id).await?;
-        found.ok_or_else(|| AppError::NotFound("Constraint not found".into()))
+        found.ok_or_else(not_found)
     }
+}
+
+fn not_found() -> AppError {
+    AppError::NotFound("Constraint not found".into())
 }
 
 impl Create for Constraints {
@@ -89,8 +93,7 @@ impl Create for Constraints {
         req: AddConstraintRequest,
     ) -> Result<Written<ConstraintNode>> {
         let constraint = ConstraintNode::new(req.constraint_type, req.description, req.enforced_by);
-        let written = self.0.create_constraint(plan_id, &constraint).await;
-        written.map_err(under("Plan", plan_id))?;
+        self.0.create_constraint(plan_id, &constraint).await?;
         let kind = constraint.constraint_type.to_string();
         Ok(Written {
             events: vec![Self::event(constraint.id, CrudAction::Created)
@@ -112,6 +115,7 @@ impl Change for Constraints {
     type Request = UpdateConstraintRequest;
 
     async fn change(&self, id: Uuid, req: UpdateConstraintRequest) -> Result<Vec<CrudEvent>> {
+        self.0.get_constraint(id).await?.ok_or_else(not_found)?;
         self.0
             .update_constraint(id, req.description, req.constraint_type, req.enforced_by)
             .await?;

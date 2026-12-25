@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, serve, under};
+use super::{add, change, create, delete, list, read, serve, there, Thing};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
@@ -256,8 +256,7 @@ impl Read for Milestones {
             Some(false) => self.0.get_milestone(id).await?.map(|m| (m, Vec::new())),
             _ => self.0.get_milestone_details(id).await?,
         };
-        let (milestone, tasks) =
-            found.ok_or_else(|| AppError::NotFound("Milestone not found".into()))?;
+        let (milestone, tasks) = found.ok_or_else(not_found)?;
         Ok(MilestoneDetailsResponse {
             milestone,
             plans: by_plan(
@@ -268,6 +267,10 @@ impl Read for Milestones {
             progress: self.0.get_milestone_progress(id).await?.into(),
         })
     }
+}
+
+fn not_found() -> AppError {
+    AppError::NotFound("Milestone not found".into())
 }
 
 /// Request to create a milestone
@@ -297,8 +300,7 @@ impl Create for Milestones {
             created_at: Utc::now(),
             project_id,
         };
-        let written = self.0.create_milestone(&milestone).await;
-        written.map_err(under("Project", project_id))?;
+        self.0.create_milestone(&milestone).await?;
         let payload = json!({"title": milestone.title, "description": milestone.description});
         Ok(Written {
             events: vec![event(milestone.id, CrudAction::Created)
@@ -323,13 +325,11 @@ impl Change for Milestones {
     type Request = UpdateMilestoneRequest;
 
     async fn change(&self, id: Uuid, req: UpdateMilestoneRequest) -> Result<Vec<CrudEvent>> {
+        let before = self.0.get_milestone(id).await?.ok_or_else(not_found)?;
         let told = match &req.status {
-            Some(new) => {
-                let before = self.0.get_milestone(id).await.ok().flatten();
-                let before = before.map(|m| m.status.to_string()).unwrap_or_default();
-                event(id, CrudAction::StatusChanged)
-                    .with_payload(json!({"old_status": before, "new_status": new.to_string()}))
-            }
+            Some(new) => event(id, CrudAction::StatusChanged).with_payload(json!({
+                "old_status": before.status.to_string(), "new_status": new.to_string(),
+            })),
             None => event(id, CrudAction::Updated)
                 .with_payload(json!({"title": req.title, "description": req.description})),
         };
@@ -393,6 +393,8 @@ impl Add for Tasks {
     type Request = AddTaskToMilestoneRequest;
 
     async fn add(&self, milestone: Uuid, req: AddTaskToMilestoneRequest) -> Result<Vec<CrudEvent>> {
+        let named = [(Thing::Milestone, milestone), (Thing::Task, req.task_id)];
+        there(&*self.0, &named).await?;
         self.0.add_task_to_milestone(milestone, req.task_id).await?;
         Ok(vec![event(milestone, CrudAction::Linked)
             .with_related(EntityType::Task, req.task_id.to_string())])
@@ -422,6 +424,8 @@ impl Add for Plans {
         milestone: Uuid,
         req: LinkPlanToMilestoneRequest,
     ) -> Result<Vec<CrudEvent>> {
+        let named = [(Thing::Milestone, milestone), (Thing::Plan, req.plan_id)];
+        there(&*self.0, &named).await?;
         self.0
             .link_plan_to_milestone(req.plan_id, milestone)
             .await?;

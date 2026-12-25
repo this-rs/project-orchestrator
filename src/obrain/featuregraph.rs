@@ -47,6 +47,7 @@ use crate::neo4j::models::{
     FeatureGraphStatistics,
 };
 use crate::neo4j::traits::FeatureGraphStore;
+use crate::neo4j::Missing;
 
 mod construction;
 mod contenu;
@@ -282,14 +283,8 @@ impl ObrainGraphStore {
                     g.id
                 );
             }
-            etat.projets.noeud_de(g.project_id).ok_or_else(|| {
-                anyhow!(
-                    "le projet {} n'existe pas : le graphe de fonctionnalités {} ne peut pas y être \
-                     rattaché (le backend obrain ne crée pas de graphe orphelin)",
-                    g.project_id,
-                    g.id
-                )
-            })?
+            let projet = etat.projets.noeud_de(g.project_id);
+            projet.ok_or_else(|| Missing::new("Project", g.project_id))?
         };
         let noeud = ecritures(w, |w| {
             w.etape()?;

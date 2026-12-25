@@ -99,9 +99,6 @@ pub trait SearchStore: Send + Sync {
     /// Delete all decision documents for a project
     async fn delete_decisions_for_project(&self, project_slug: &str) -> Result<()>;
 
-    /// Delete all decision documents for a task
-    async fn delete_decisions_for_task(&self, task_id: &str) -> Result<()>;
-
     // ========================================================================
     // Note indexing
     // ========================================================================

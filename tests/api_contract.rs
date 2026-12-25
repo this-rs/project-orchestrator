@@ -1177,6 +1177,154 @@ async fn the_event_triggers() {
     assert_eq!(api.get(&format!("{all}?project_id=none")).await.0, 400);
 }
 
+/// What a write says besides what its path names, for it to be well asked.
+fn well_asked(path: &str) -> Value {
+    let id = || Uuid::new_v4();
+    let file = || json!({"entity_type": "File", "entity_id": "src/nowhere.rs"});
+    match path {
+        "/api/chat/llm-consents/{provider_id}"
+        | "/api/projects/{slug}/llm-consent"
+        | "/api/projects/{slug}/llm-consent/{provider_id}"
+        | "/api/projects/{slug}/llm-consents"
+        | "/api/projects/{slug}/llm-consents/{provider_id}"
+        | "/api/projects/{slug}/network-tools/origins" => json!({"origin": "https://a.example"}),
+        "/api/projects/{slug}/network-tools/browser" => json!({"allowed": true}),
+        "/api/chat/sessions/{id}/anchors" => json!({"target_type": "plan", "target_id": id()}),
+        "/api/chat/sessions/{id}/anchors/{anchor_id}" => {
+            json!({"action": "promote", "role": "focus"})
+        }
+        "/api/chat/sessions/{id}/associate" => json!({"entity_type": "Plan", "entity_id": id()}),
+        "/api/chat/sessions/{id}/discussed" => json!({"entities": [file()]}),
+        "/api/chat/sessions/{id}/messages" => json!({"content": "hello"}),
+        "/api/chat/sessions/{id}/permissions/{request_id}" => json!({"allow": true}),
+        "/api/chat/sessions/{id}/switch-provider" => {
+            json!({"provider": "nobody", "message": "go on"})
+        }
+        "/api/components/{id}/dependencies" => json!({"depends_on_id": id()}),
+        "/api/components/{id}/project" => json!({"project_id": id()}),
+        "/api/decisions/{decision_id}/affects" | "/api/feature-graphs/{id}/entities" => file(),
+        "/api/notes/{note_id}/links" => {
+            json!({"entity_type": "file", "entity_id": "src/nowhere.rs"})
+        }
+        "/api/epistemic/{id}/restore" | "/api/epistemic/{id}/retract" => json!({"cause": "why"}),
+        "/api/execution-places/{placement_id}/confirm" => json!({"path": "/tmp/a"}),
+        "/api/milestones/{milestone_id}/plans" => json!({"plan_id": id()}),
+        "/api/workspace-milestones/{id}/plans" => json!({"plan_id": id()}),
+        "/api/milestones/{milestone_id}/tasks" => json!({"task_id": id()}),
+        "/api/workspace-milestones/{id}/tasks" => json!({"task_id": id()}),
+        "/api/releases/{release_id}/tasks" => json!({"task_id": id()}),
+        "/api/plans/{plan_id}/commits"
+        | "/api/releases/{release_id}/commits"
+        | "/api/tasks/{task_id}/commits" => json!({"commit_hash": "0123456"}),
+        "/api/notes/{note_id}/invalidate" => json!({"reason": "why"}),
+        "/api/notes/{note_id}/sharing/consent" => json!({"consent": "explicit_allow"}),
+        "/api/notes/{note_id}/supersede" => {
+            json!({"note_type": "tip", "content": "better", "project_id": id()})
+        }
+        "/api/personas/{persona_id}/files" => json!({"file_path": "src/nowhere.rs"}),
+        "/api/personas/{persona_id}/functions" => json!({"function_name": "nothing"}),
+        "/api/plans/{plan_id}/constraints" => {
+            json!({"constraint_type": "security", "description": "d"})
+        }
+        "/api/plans/{plan_id}/project" => json!({"project_id": id()}),
+        "/api/plans/{plan_id}/run" | "/api/plans/{plan_id}/tasks/{task_id}/delegate" => {
+            json!({"cwd": "/tmp"})
+        }
+        "/api/plans/{plan_id}/run/budget" => json!({"max_cost_usd": 3}),
+        "/api/plans/{plan_id}/runs/compare" => json!({"run_ids": [id(), id()]}),
+        "/api/plans/{plan_id}/tasks" | "/api/tasks/{task_id}/steps" => json!({"description": "d"}),
+        "/api/plans/{plan_id}/triggers" => {
+            json!({"trigger_type": "schedule", "config": {"cron": "0 0 * * *"}})
+        }
+        "/api/projects/{project_id}/environments" => json!({"name": "prod"}),
+        "/api/projects/{project_id}/milestones" | "/api/workspaces/{slug}/milestones" => {
+            json!({"title": "t"})
+        }
+        "/api/projects/{project_id}/releases" => json!({"version": "1"}),
+        "/api/protocols/runs/{run_id}/progress" => {
+            json!({"state_name": "s", "sub_action": "a", "processed": 1, "total": 2, "elapsed_ms": 3})
+        }
+        "/api/protocols/runs/{run_id}/transition" => json!({"trigger": "t"}),
+        "/api/protocols/{protocol_id}/link-skill" => json!({"skill_id": id()}),
+        "/api/protocols/{protocol_id}/states" => json!({"name": "s"}),
+        "/api/protocols/{protocol_id}/transitions" => {
+            json!({"from_state": id(), "to_state": id(), "trigger": "t"})
+        }
+        "/api/reason/{tree_id}/feedback" => json!({"followed_nodes": [id()], "outcome": "success"}),
+        "/api/registry/{id}/import" => json!({"project_id": id()}),
+        "/api/resources/{id}/projects" => json!({"project_id": id(), "relation": "uses"}),
+        "/api/rfcs/{rfc_id}/transition" => json!({"action": "propose"}),
+        "/api/skills/{skill_id}/activate" => json!({"query": "q"}),
+        "/api/skills/{skill_id}/members" => json!({"entity_type": "note", "entity_id": id()}),
+        "/api/tasks/{task_id}/decisions" => json!({"description": "d", "rationale": "r"}),
+        "/api/tasks/{task_id}/dependencies" => json!({"depends_on": [id()]}),
+        "/api/vault/requests/{id}/answer" => json!({"action": "decline"}),
+        "/api/vault/secrets/{name}" => json!({"value": "v"}),
+        "/api/workspaces/{slug}/components" => json!({"name": "n", "component_type": "Service"}),
+        "/api/workspaces/{slug}/projects" => json!({"project_id": id()}),
+        "/api/workspaces/{slug}/resources" => {
+            json!({"name": "n", "resource_type": "ApiContract", "file_path": "a.yml"})
+        }
+        _ => json!({}),
+    }
+}
+
+/// Those that answer something else than 404, and why.
+const SAID_OTHERWISE: [(&str, u16); 7] = [
+    // Nothing runs there: they say that nothing was stopped.
+    ("/api/chat/sessions/{id}/interrupt", 200),
+    ("/api/chat/sessions/{id}/cancel-task/{task_id}", 409),
+    ("/api/chat/sessions/{id}/cancel-tools", 409),
+    // It says that nothing was applied.
+    ("/api/reason/{tree_id}/feedback", 200),
+    // Of this server: no account decides for everyone, its vault is locked, and it routes no conversation.
+    ("/api/chat/llm-consents/{provider_id}", 403),
+    ("/api/vault/secrets/{name}", 409),
+    ("/api/chat/providers/{id}/quota", 501),
+];
+
+/// An agent that mixes two identifiers up has to know that nothing was done: a write that names what does not exist answers
+/// 404, whichever store keeps the data. The list of the routes is that of the inventory: a new one is asked too.
+async fn nothing_is_done_to_what_is_not_there(state: AppState) {
+    let api = Api::on(router_running(state).await);
+    let inventory = include_str!("../docs/parity/inventory.tsv").lines();
+    let mut said = Vec::new();
+    for route in inventory.filter(|line| line.starts_with("R\t")) {
+        let mut route = route.split('\t').skip(1);
+        let (path, method) = (route.next().unwrap(), route.next().unwrap());
+        if !path.contains('{') || !["POST", "PUT", "PATCH"].contains(&method) {
+            continue;
+        }
+        let named = path.split('/').map(|part| match part {
+            "{slug}" | "{name}" => "nowhere".to_string(),
+            part if part.starts_with('{') => Uuid::new_v4().to_string(),
+            part => part.to_string(),
+        });
+        let uri = named.collect::<Vec<_>>().join("/");
+        let otherwise = SAID_OTHERWISE.iter().find(|(at, _)| *at == path);
+        let (status, answer) = api.ask(method, &uri, Some(well_asked(path))).await;
+        if status != otherwise.map_or(404, |(_, status)| *status) {
+            said.push(format!("{status} {method} {path} {answer}"));
+        }
+    }
+    assert!(said.is_empty(), "{}", said.join("\n"));
+}
+
+#[tokio::test]
+async fn what_is_not_there_is_never_said_to_be_done() {
+    let graph = Arc::new(MockGraphStore::new());
+    nothing_is_done_to_what_is_not_there(mock_app_state_with_graph(graph)).await;
+}
+
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn what_obrain_does_not_have_is_never_said_to_be_done() {
+    let mut state = mock_app_state_with_graph(Arc::new(MockGraphStore::new()));
+    state.neo4j =
+        Arc::new(project_orchestrator::obrain::ObrainGraphStore::open_temporary().unwrap());
+    nothing_is_done_to_what_is_not_there(state).await;
+}
+
 #[tokio::test]
 async fn the_decisions() {
     let graph = Arc::new(MockGraphStore::new());
@@ -1248,14 +1396,17 @@ async fn the_decisions() {
     let unknown = "Invalid decision status: whim";
     assert_eq!(whim, error(StatusCode::BAD_REQUEST, unknown));
 
-    // What is told changes, the rest stays.
+    // What is told changes, the rest stays, and it is found by its new words.
+    let reworded = format!("{all}/search?q=file&project_slug={}", project.slug);
+    assert_eq!(api.get(&reworded).await, (200, json!([])));
     let change = json!({"rationale": "one engine, one file", "status": "accepted"});
-    let changed = api.ask("PATCH", &one(&first), Some(change)).await;
+    let changed = api.ask("PATCH", &one(&first), Some(change.clone())).await;
     assert_eq!(changed, (204, Value::Null));
     api.told("decision", "updated", &first["id"], Value::Null, None);
     first["rationale"] = json!("one engine, one file");
     first["status"] = json!("accepted");
     assert_eq!(api.get(&one(&first)).await, (200, first.clone()));
+    assert_eq!(api.get(&reworded).await, (200, json!([first])));
 
     // What it changes in the code.
     let of_first = format!("{}/affects", one(&first));
@@ -1362,6 +1513,7 @@ async fn the_decisions() {
     api.told("decision", "deleted", &second["id"], Value::Null, None);
     let none = error(StatusCode::NOT_FOUND, "Decision not found");
     assert_eq!(api.get(&one(&second)).await, none);
+    assert_eq!(api.ask("PATCH", &one(&second), Some(change)).await, none);
     let searched = api.get(&format!("{all}/search?q=this-rs")).await;
     assert_eq!(searched, (200, json!([])));
     assert_eq!(api.get(&format!("{all}/none")).await.0, 400);
@@ -2079,7 +2231,14 @@ async fn the_personas() {
     let taken = format!("/api/tasks/{}/decisions", task.id);
     let (_, decision) = api.ask("POST", &taken, Some(decision)).await;
     let decision = decision["id"].as_str().unwrap().to_string();
-    let (skill, protocol, features) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let skill = SkillNode::new(Some(project.id), "a skill");
+    graph.create_skill(&skill).await.unwrap();
+    let protocol = Protocol::new(Some(project.id), "a protocol", Uuid::new_v4());
+    graph.upsert_protocol(&protocol).await.unwrap();
+    let (skill, protocol) = (skill.id, protocol.id);
+    let made = json!({"name": "a feature", "project_id": project.id});
+    let (_, features) = api.ask("POST", "/api/feature-graphs", Some(made)).await;
+    let features = features["id"].as_str().unwrap();
     let id = &first["id"];
     for (path, kind, to) in [
         (format!("notes/{}", note.id), "note", note.id.to_string()),

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, serve, under};
+use super::commits::registered;
+use super::{add, change, create, delete, list, read, serve, there, Thing};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
@@ -124,14 +125,17 @@ impl Read for Releases {
 
     async fn read(&self, id: Uuid, _: NoFilter) -> Result<ReleaseDetailsResponse> {
         let found = self.0.get_release_details(id).await?;
-        let (release, tasks, commits) =
-            found.ok_or_else(|| AppError::NotFound("Release not found".into()))?;
+        let (release, tasks, commits) = found.ok_or_else(not_found)?;
         Ok(ReleaseDetailsResponse {
             release,
             tasks,
             commits,
         })
     }
+}
+
+fn not_found() -> AppError {
+    AppError::NotFound("Release not found".into())
 }
 
 /// Request to create a release
@@ -163,8 +167,7 @@ impl Create for Releases {
             created_at: Utc::now(),
             project_id,
         };
-        let written = self.0.create_release(&release).await;
-        written.map_err(under("Project", project_id))?;
+        self.0.create_release(&release).await?;
         Ok(Written {
             events: vec![event(release.id, CrudAction::Created)
                 .with_payload(json!({"version": release.version, "title": release.title}))
@@ -188,13 +191,11 @@ impl Change for Releases {
     type Request = UpdateReleaseRequest;
 
     async fn change(&self, id: Uuid, req: UpdateReleaseRequest) -> Result<Vec<CrudEvent>> {
+        let before = self.0.get_release(id).await?.ok_or_else(not_found)?;
         let told = match &req.status {
-            Some(new) => {
-                let before = self.0.get_release(id).await.ok().flatten();
-                let before = before.map(|r| r.status.to_string()).unwrap_or_default();
-                event(id, CrudAction::StatusChanged)
-                    .with_payload(json!({"old_status": before, "new_status": new.to_string()}))
-            }
+            Some(new) => event(id, CrudAction::StatusChanged).with_payload(json!({
+                "old_status": before.status.to_string(), "new_status": new.to_string(),
+            })),
             None => event(id, CrudAction::Updated)
                 .with_payload(json!({"title": req.title, "description": req.description})),
         };
@@ -241,6 +242,8 @@ impl Add for Tasks {
     type Request = AddTaskToReleaseRequest;
 
     async fn add(&self, release: Uuid, req: AddTaskToReleaseRequest) -> Result<Vec<CrudEvent>> {
+        let named = [(Thing::Release, release), (Thing::Task, req.task_id)];
+        there(&*self.0, &named).await?;
         self.0.add_task_to_release(release, req.task_id).await?;
         Ok(vec![event(release, CrudAction::Linked)
             .with_related(EntityType::Task, req.task_id.to_string())])
@@ -267,6 +270,8 @@ impl Add for Commits {
 
     async fn add(&self, release: Uuid, req: AddCommitToReleaseRequest) -> Result<Vec<CrudEvent>> {
         let hash = req.commit_hash;
+        there(&*self.0, &[(Thing::Release, release)]).await?;
+        registered(&*self.0, &hash).await?;
         self.0.add_commit_to_release(release, &hash).await?;
         Ok(vec![
             event(release, CrudAction::Linked).with_payload(json!({ "commit_hash": hash }))

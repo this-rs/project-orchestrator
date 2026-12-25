@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{act, change, delete, draw, erase, list, read, serve, sign, under};
+use super::{act, change, delete, draw, erase, list, read, serve, sign};
 use super::{
     Act, Caller, Change, Delete, Domain, Draw, Entity, Erase, List, NoFilter, Read, Resource,
     Result, Sign, Written,
@@ -36,6 +36,7 @@ use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
 use crate::neo4j::GraphStore;
+use crate::notes;
 use crate::plan::models::{CreateDecisionRequest, CreateGlobalDecisionRequest, DecisionSearchHit};
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
@@ -133,8 +134,7 @@ impl Sign for OfTask {
     ) -> Result<Written<DecisionNode>> {
         let (run, author) = (req.run_id, by.author(&self.0, "agent").await);
         let plans = self.0.orchestrator.plan_manager();
-        let added = plans.add_decision(task, req, &author).await;
-        let (answer, event) = added.map_err(under("Task", task))?;
+        let (answer, event) = plans.add_decision(task, req, &author).await?;
 
         let store = self.0.orchestrator.neo4j_arc();
         let project = store.get_project_for_task(task).await.ok().flatten();
@@ -174,11 +174,7 @@ impl Sign for Decisions {
         let (project, run) = (req.project_id, req.run_id);
         let author = by.author(&self.0, "agent").await;
         let plans = self.0.orchestrator.plan_manager();
-        let added = plans.add_decision_global(req, &author).await;
-        let (answer, event) = added.map_err(|refused| match project {
-            Some(project) => under("Project", project)(refused),
-            None => AppError::Internal(refused),
-        })?;
+        let (answer, event) = plans.add_decision_global(req, &author).await?;
         let store = self.0.orchestrator.neo4j_arc();
         follow(store, answer.id, project, run).await;
         Ok(Written {
@@ -274,8 +270,12 @@ impl Read for Decisions {
 
     async fn read(&self, id: Uuid, _: NoFilter) -> Result<DecisionNode> {
         let found = self.0.orchestrator.neo4j().get_decision(id).await?;
-        found.ok_or_else(|| AppError::NotFound("Decision not found".into()))
+        found.ok_or_else(not_found)
     }
+}
+
+fn not_found() -> AppError {
+    AppError::NotFound("Decision not found".into())
 }
 
 /// Request to update a decision
@@ -291,12 +291,14 @@ impl Change for Decisions {
     type Request = UpdateDecisionRequest;
 
     async fn change(&self, id: Uuid, req: UpdateDecisionRequest) -> Result<Vec<CrudEvent>> {
-        let store = self.0.orchestrator.neo4j();
+        let plans = self.0.orchestrator.plan_manager();
         let (description, rationale) = (req.description, req.rationale);
-        store
-            .update_decision(id, description, rationale, req.chosen_option, req.status)
-            .await?;
-        Ok(vec![event(id, CrudAction::Updated)])
+        let changed =
+            plans.update_decision(id, description, rationale, req.chosen_option, req.status);
+        match changed.await? {
+            Some(_) => Ok(vec![event(id, CrudAction::Updated)]),
+            None => Err(not_found()),
+        }
     }
 }
 
@@ -453,8 +455,15 @@ impl List for Affecting {
 
     async fn list(&self, _: (), of: Affected) -> Result<Vec<DecisionNode>> {
         let (kind, id, status) = (&of.entity_type, &of.entity_id, of.status.as_deref());
+        is_a_kind(kind)?;
         Ok(self.0.get_decisions_affecting(kind, id, status).await?)
     }
+}
+
+/// An entity is of a kind that the graph has.
+fn is_a_kind(said: &str) -> Result<()> {
+    let read = said.parse::<notes::EntityType>();
+    read.map(|_| ()).map_err(AppError::BadRequest)
 }
 
 struct Affects(Arc<dyn GraphStore>);
@@ -487,6 +496,7 @@ impl Draw for Affects {
 
     async fn draw(&self, decision: Uuid, to: AddAffectsRequest) -> Result<Option<GraphEvent>> {
         let (kind, id, how) = (&to.entity_type, &to.entity_id, to.impact_description);
+        is_a_kind(kind)?;
         self.0
             .add_decision_affects(decision, kind, id, how.as_deref())
             .await?;
@@ -506,6 +516,7 @@ impl Erase for Affects {
 
     async fn erase(&self, decision: Uuid, to: NoLongerAffected) -> Result<Option<GraphEvent>> {
         let (kind, id) = (&to.entity_type, &to.entity_id);
+        is_a_kind(kind)?;
         self.0.remove_decision_affects(decision, kind, id).await?;
         Ok(self.told(GraphEventType::EdgeRemoved, decision, id).await)
     }

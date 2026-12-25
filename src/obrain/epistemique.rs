@@ -97,6 +97,7 @@ use crate::epistemic::{
     Change, Deduction, Ingestion, Observation, RevisionError, RevisionRecord, Source, Standing,
 };
 use crate::neo4j::epistemic::{flag_str, graph_node_of, kind_str, status_str};
+use crate::neo4j::Missing;
 use crate::reasoning::ReasoningTree;
 
 const SOURCE: &str = "Source";
@@ -1617,7 +1618,7 @@ impl ObrainGraphStore {
                     let etat = w.index()?;
                     let x = &etat.epistemique;
                     let Some(c) = x.consultation(id)? else {
-                        bail!("consultation {id} inconnue");
+                        bail!(Missing::new("Consultation", id));
                     };
                     if c.run.status.is_final() {
                         bail!(
@@ -1870,7 +1871,7 @@ impl ObrainGraphStore {
             move |(), w: &mut Ecriture<'_>| {
                 let noeud = Voisin::Persona.trouver(w.db, &*w.index()?, persona_id)?;
                 let (Some(noeud), Some(e)) = (noeud, Self::entree_persona(w, persona_id)?) else {
-                    bail!("persona {persona_id} inconnue");
+                    bail!(Missing::new("Persona", persona_id));
                 };
                 // `NaN` is "no value" for the shared rule, which then starts from 0.5.
                 let reussite = nombre_du_noeud(w.db, noeud, "success_rate")?.unwrap_or(f64::NAN);

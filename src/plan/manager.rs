@@ -393,7 +393,7 @@ impl PlanManager {
                 self.neo4j
                     .get_project(project_id)
                     .await?
-                    .ok_or_else(|| anyhow::anyhow!("Project {project_id} not found in Neo4j"))?,
+                    .ok_or_else(|| Missing::new("Project", project_id))?,
             ),
             None => None,
         };
@@ -453,22 +453,57 @@ impl PlanManager {
         }
     }
 
-    /// What follows the creation of a decision node, on both paths: the search
-    /// document (scoped to `project` when known), the embedding, and the auto-anchoring
-    /// to the files its text names. Its CRUD event names the task and the project it has.
+    /// Changes what is told of a decision. `None` when there is no such decision.
+    pub async fn update_decision(
+        &self,
+        id: Uuid,
+        description: Option<String>,
+        rationale: Option<String>,
+        chosen_option: Option<String>,
+        status: Option<DecisionStatus>,
+    ) -> Result<Option<DecisionNode>> {
+        let words = [&description, &rationale, &chosen_option];
+        let rewritten = words.iter().any(|said| said.is_some());
+        let store = self.neo4j.as_ref();
+        let changed = store.update_decision(id, description, rationale, chosen_option, status);
+        changed.await?;
+        // The stores change nothing when it is not there, and do not say so.
+        let Some(decision) = store.get_decision(id).await? else {
+            return Ok(None);
+        };
+        if rewritten {
+            let project = match store.get_decision_project_id(id).await? {
+                Some(project) => store.get_project(project.parse()?).await?,
+                None => None,
+            };
+            self.make_known(&decision, project.as_ref()).await?;
+        }
+        Ok(Some(decision))
+    }
+
+    /// A decision is found by its words, among those of its project, and by their meaning when it can be computed. The
+    /// files that it names are linked to it, behind the answer.
+    async fn make_known(
+        &self,
+        decision: &DecisionNode,
+        project: Option<&ProjectNode>,
+    ) -> Result<()> {
+        let document = DecisionDocument::of(decision, project);
+        self.meili.index_decision(&document).await?;
+        self.embed_decision(decision.id, &decision.description, &decision.rationale)
+            .await;
+        self.spawn_auto_anchor_decision(decision, project);
+        Ok(())
+    }
+
+    /// What follows the creation of a decision, on both paths. The event names the task and the project that it has.
     async fn record_decision(
         &self,
         decision: &DecisionNode,
         task_id: Option<Uuid>,
         project: Option<&ProjectNode>,
     ) -> Result<CrudEvent> {
-        let doc = DecisionDocument::of(decision, task_id, project);
-        self.meili.index_decision(&doc).await?;
-
-        // Generate and store embedding (best-effort, non-blocking)
-        self.embed_decision(decision.id, &decision.description, &decision.rationale)
-            .await;
-
+        self.make_known(decision, project).await?;
         let mut payload = serde_json::json!({"description": &decision.description});
         if let Some(task_id) = task_id {
             payload["task_id"] = serde_json::Value::String(task_id.to_string());
@@ -482,9 +517,6 @@ impl PlanManager {
         if let Some(project) = project {
             event = event.with_project_id(project.id.to_string());
         }
-
-        // Auto-anchor decision to files mentioned in content (fire-and-forget)
-        self.spawn_auto_anchor_decision(decision, project);
         Ok(event)
     }
 
@@ -604,18 +636,18 @@ impl PlanManager {
         Ok((total, created))
     }
 
-    /// The search is told every decision again, with the task that recorded it and the project that it is of: when it
-    /// lost what it knew, or when it was not told of whose they are. How many there are, and how many it took.
+    /// The search is told every decision again, with the project that it is of: when it lost what it knew, or when it was
+    /// not told whose they are. How many there are, and how many it took.
     pub async fn reindex_decisions(&self) -> Result<(usize, usize)> {
         let decisions = self.neo4j.list_every_decision().await?;
-        let ids: Vec<Uuid> = decisions.iter().map(|(decision, _)| decision.id).collect();
+        let ids: Vec<Uuid> = decisions.iter().map(|decision| decision.id).collect();
         let of = self.neo4j.get_decision_project_ids(&ids).await?;
         let projects = self.neo4j.list_projects().await?.into_iter();
         let projects: HashMap<Uuid, ProjectNode> = projects.map(|p| (p.id, p)).collect();
         let mut indexed = 0;
-        for (decision, task) in &decisions {
+        for decision in &decisions {
             let project = of.get(&decision.id).and_then(|id| projects.get(id));
-            let document = DecisionDocument::of(decision, *task, project);
+            let document = DecisionDocument::of(decision, project);
             match self.meili.index_decision(&document).await {
                 Ok(()) => indexed += 1,
                 Err(error) => {
@@ -1525,23 +1557,22 @@ mod tests {
             created.await.unwrap();
         }
         // It was told of this one when nobody said whose it was.
-        let before = DecisionDocument::of(&of_task, Some(task.id), None);
+        let before = DecisionDocument::of(&of_task, None);
         state.meili.index_decision(&before).await.unwrap();
 
         assert_eq!(pm.reindex_decisions().await.unwrap(), (3, 3));
-        for (decision, of, by) in [
-            (&of_task, Some(&project), Some(task.id)),
-            (&of_project, Some(&project), None),
-            (&global, None, None),
+        for (decision, of) in [
+            (&of_task, Some(&project)),
+            (&of_project, Some(&project)),
+            (&global, None),
         ] {
             let text = &decision.description;
             let found = state.meili.search_decisions(text, 10).await.unwrap();
             let [found] = &found[..] else {
                 panic!("{text}: {found:?}");
             };
-            let told = (found.project_slug.as_deref(), found.task_id.as_deref());
-            let by = by.map(|by| by.to_string());
-            assert_eq!(told, (of.map(|p| p.slug.as_str()), by.as_deref()), "{text}");
+            let told = found.project_slug.as_deref();
+            assert_eq!(told, of.map(|p| p.slug.as_str()), "{text}");
         }
     }
 

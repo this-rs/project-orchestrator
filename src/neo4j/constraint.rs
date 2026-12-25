@@ -43,10 +43,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Failed to create constraint: Plan {} not found in Neo4j",
-                plan_id
-            );
+            anyhow::bail!(Missing::new("Plan", plan_id));
         }
         Ok(())
     }
@@ -243,10 +240,7 @@ mod parent_existence_tests {
         let ghost_plan = Uuid::new_v4(); // not inserted into the mock
         let c = ConstraintNode::new(ConstraintType::Security, "test".into(), None);
         let err = db.create_constraint(ghost_plan, &c).await.unwrap_err();
-        assert!(
-            err.to_string().contains("not found in Neo4j"),
-            "unexpected error: {err}"
-        );
+        assert!(err.is::<Missing>(), "unexpected error: {err}");
     }
 
     /// create_constraint must succeed when the plan exists.

@@ -296,7 +296,7 @@ async fn the_processes_are_written_whole() {
         project_id: Some(Uuid::new_v4()),
         ..both[0].clone()
     };
-    refused(s.batch_upsert_processes(&[orphan]).await, "n'existe pas");
+    refused(s.batch_upsert_processes(&[orphan]).await, "not found");
     // Everything that a sync wrote goes, and the processes with it.
     s.cleanup_sync_data().await.unwrap();
     assert!(processes(&s, &c).await.is_empty());

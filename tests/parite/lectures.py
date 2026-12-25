@@ -7,6 +7,7 @@ import urllib.parse
 from collections import Counter
 from pathlib import Path
 
+import exceptions as admis
 from monde import DANS_LE_CODE, DANS_LES_CONVERSATIONS, DANS_LES_DECISIONS, DANS_LES_NOTES, JOUR, avec_ses_notes
 from serveur_po import demander
 from vecteurs_d_essai import CHIFFRE, chiffrer
@@ -173,9 +174,19 @@ def variables(a, b, ou=""):
     return {ou}
 
 
+def instants(reponse, ou=""):
+    """Où une réponse dit l'instant où elle a été faite, un âge, ou le temps qu'elle a pris."""
+    if isinstance(reponse, dict):
+        for cle, valeur in reponse.items():
+            yield from [f"{ou}.{cle}"] if cle in admis.INSTANTS else instants(valeur, f"{ou}.{cle}")
+    elif isinstance(reponse, list):
+        for valeur in reponse:
+            yield from instants(valeur, f"{ou}[]")
+
+
 def relever(url, monde, sortie):
-    """Chaque route cinq fois, en deux passages : un âge en secondes ne change pas entre deux lectures de suite.
-    Celles qui écrivent sont lues après les autres."""
+    """Chaque route cinq fois, en deux passages : un âge en secondes ne change pas entre deux lectures de suite, et un
+    calcul prend parfois cinq fois le même temps. Celles qui écrivent sont lues après les autres."""
     monde = json.loads(Path(monde).read_text())
     avec_ses_notes(url, monde["ids"])
     remplir = parametres(monde)
@@ -189,7 +200,7 @@ def relever(url, monde, sortie):
             reponse = lisible(reponse)
             r["codes"].append(code)
             r["durees"].append(duree)
-            r["variable"] |= variables(r.setdefault("reponse", reponse), reponse)
+            r["variable"] |= variables(r.setdefault("reponse", reponse), reponse) | set(instants(reponse))
         time.sleep(10)
     for r in releve.values():
         durees = r.pop("durees")

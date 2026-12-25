@@ -44,12 +44,11 @@ fn code(path: &str, slug: &str, lang: &str, symbols: &[&str]) -> CodeDocument {
     }
 }
 
-fn decision(id: &str, text: &str, slug: Option<&str>, task: Option<&str>) -> DecisionDocument {
+fn decision(id: &str, text: &str, slug: Option<&str>) -> DecisionDocument {
     DecisionDocument {
         id: id.into(),
         description: text.into(),
         rationale: String::new(),
-        task_id: task.map(Into::into),
         agent: "a".into(),
         timestamp: "2026-11-20T10:00:00+00:00".into(),
         tags: vec![],
@@ -174,13 +173,13 @@ async fn contract_code_et_decisions(s: &dyn SearchStore) {
     assert_eq!(s.get_code_stats().await.unwrap().total_documents, 0);
 
     // ---- decisions
-    s.index_decision(&decision("d1", "quux alpha", Some("alpha"), Some("t1")))
+    s.index_decision(&decision("d1", "quux alpha", Some("alpha")))
         .await
         .unwrap();
-    s.index_decision(&decision("d2", "quux beta", Some("beta"), Some("t2")))
+    s.index_decision(&decision("d2", "quux beta", Some("beta")))
         .await
         .unwrap();
-    s.index_decision(&decision("d3", "quux free", None, None))
+    s.index_decision(&decision("d3", "quux free", None))
         .await
         .unwrap();
     let d = |v: Vec<DecisionDocument>| ids(&v, |d| &d.id);
@@ -208,7 +207,7 @@ async fn contract_code_et_decisions(s: &dyn SearchStore) {
         ),
         ["d1", "d2"]
     );
-    s.delete_decisions_for_task("t1").await.unwrap();
+    s.delete_decision("d1").await.unwrap();
     assert_eq!(
         d(s.search_decisions("quux", 10).await.unwrap()),
         ["d2", "d3"]
@@ -399,7 +398,7 @@ async fn documents_survive_a_close_and_a_reopen() {
     s.index_code(&code("src/x.rs", "p", "rust", &["marsupial"]))
         .await
         .unwrap();
-    s.index_decision(&decision("d1", "cassowary", Some("p"), None))
+    s.index_decision(&decision("d1", "cassowary", Some("p")))
         .await
         .unwrap();
     assert_eq!(s.search_notes("wombat", 5).await.unwrap().len(), 1);
@@ -911,7 +910,7 @@ async fn quarantined_nodes_are_deleted_and_replaced() {
 async fn no_project_means_no_decision() {
     let g = ObrainGraphStore::open_temporary().unwrap();
     let s = g.recherche();
-    s.index_decision(&decision("d1", "quux", Some("p"), None))
+    s.index_decision(&decision("d1", "quux", Some("p")))
         .await
         .unwrap();
     assert!(s

@@ -227,7 +227,6 @@ impl Genre {
             Genre::Decision => Cles {
                 slug: champ("project_slug"),
                 projet_id: champ("project_id"),
-                a: champ("task_id"),
                 ..Cles::default()
             },
             Genre::Note => Cles {
@@ -248,12 +247,12 @@ impl Genre {
 }
 
 /// The filterable fields of a document, copied small. `None` is a field the
-/// document does not carry (a decision without task or project).
+/// document does not carry (a decision without a project).
 #[derive(Clone, Default, Debug)]
 pub(super) struct Cles {
     slug: Option<String>,
     projet_id: Option<String>,
-    /// code: language · decision: task id · note: note type · message: conversation.
+    /// code: language · note: note type · message: conversation.
     a: Option<String>,
     /// code: path · note: status · message: directory.
     b: Option<String>,
@@ -317,7 +316,6 @@ impl Document for DecisionDocument {
         Cles {
             slug: self.project_slug.clone(),
             projet_id: self.project_id.clone(),
-            a: self.task_id.clone(),
             ..Cles::default()
         }
     }
@@ -1317,16 +1315,6 @@ impl SearchStore for ObrainSearchStore {
             Genre::Decision,
             "SearchStore::delete_decisions_for_project",
             move |c| c.is_some_and(|c| egal(&c.slug, &slug)),
-        )
-        .await
-    }
-
-    async fn delete_decisions_for_task(&self, task_id: &str) -> Result<()> {
-        let tache = task_id.to_string();
-        self.supprimer_si(
-            Genre::Decision,
-            "SearchStore::delete_decisions_for_task",
-            move |c| c.is_some_and(|c| egal(&c.a, &tache)),
         )
         .await
     }

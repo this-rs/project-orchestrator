@@ -916,11 +916,11 @@ async fn an_identifier_is_spelled_in_one_way() {
     let id = c.project.id.to_string();
     for spelled in [id.to_uppercase(), id.replace('-', "")] {
         let linked = s.link_note_to_entity(note.id, &project, &spelled, None, None);
-        refused(linked.await, "non canonique");
+        refused(linked.await, "not found");
         let of_project = s.get_notes_for_entity(&project, &spelled).await;
-        refused(of_project, "non canonique");
+        refused(of_project, "not found");
         let affected = s.add_decision_affects(decision.id, "Project", &spelled, None);
-        refused(affected.await, "non canonique");
+        refused(affected.await, "not found");
     }
     link(&s, &note, project, &id).await;
     assert_eq!(linked(&s, &note).await, [id]);

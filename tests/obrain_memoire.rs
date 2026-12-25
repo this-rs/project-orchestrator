@@ -2735,7 +2735,7 @@ async fn a_protocol_is_rescoped_to_a_project_or_made_transverse() {
         .rescope_protocol(proto.id, Some(Uuid::new_v4()))
         .await
         .unwrap_err();
-    assert!(format!("{e:#}").contains("n'existe pas"), "{e:#}");
+    assert!(format!("{e:#}").contains("not found"), "{e:#}");
     assert_eq!(
         store
             .get_protocol(proto.id)

@@ -3446,7 +3446,7 @@ mod with_the_feature {
                 .await
                 .unwrap_err(),
         ] {
-            assert!(format!("{err:#}").contains("non canonique"), "{err:#}");
+            assert!(format!("{err:#}").contains("not found"), "{err:#}");
         }
         assert!(store.get_note_anchors(n.id).await.unwrap().is_empty());
         // The canonical spelling twice: one link.
@@ -3587,7 +3587,7 @@ mod with_the_feature {
             .create_decision_global(&inconnu, Some(Uuid::new_v4()))
             .await
             .unwrap_err();
-        assert!(format!("{err:#}").contains("projet inconnu"), "{err:#}");
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
         assert!(store.get_decision(inconnu.id).await.unwrap().is_none());
 
         store.close().await.unwrap();

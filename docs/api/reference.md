@@ -4,7 +4,7 @@ Complete REST API documentation for Project Orchestrator.
 
 **Base URL:** `http://localhost:8080`
 
-**Total routes:** 110 (14 public + 96 protected)
+**Every route** is in [`docs/parity/inventory.tsv`](../parity/inventory.tsv), which the CI compares with the code.
 
 ---
 
@@ -46,6 +46,18 @@ For detailed setup instructions (Google OAuth, JWT configuration, environment va
 ```bash
 curl -H "Authorization: Bearer <JWT>" http://localhost:8080/api/plans
 ```
+
+### When It Refuses
+
+It answers `{"error": "..."}`, with one of these statuses:
+
+| Status | |
+|--------|---|
+| `400`, `422` | What was sent cannot be read, or cannot be |
+| `401`, `403` | Nobody is signed in, or it is not theirs to ask |
+| `404` | Something that the request names does not exist, in its path or in what it sends. Nothing was written |
+| `409` | What is there forbids it |
+| `500` | The server failed: its log says why, the answer does not |
 
 ---
 
@@ -2016,13 +2028,13 @@ curl -X POST http://localhost:8080/api/releases/{release_id}/tasks \
 
 ### POST /api/releases/{release_id}/commits -- Protected
 
-Add commit to release.
+Add commit to release. It has to be created first (`POST /api/commits`).
 
 ```bash
 curl -X POST http://localhost:8080/api/releases/{release_id}/commits \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"commit_sha": "abc123"}'
+  -d '{"commit_hash": "<its whole hash>"}'
 ```
 
 ---
@@ -2135,13 +2147,13 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### POST /api/tasks/{task_id}/commits -- Protected
 
-Link commit to task.
+Link commit to task. It has to be created first (`POST /api/commits`).
 
 ```bash
 curl -X POST http://localhost:8080/api/tasks/{task_id}/commits \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"commit_sha": "abc123"}'
+  -d '{"commit_hash": "<its whole hash>"}'
 ```
 
 ### GET /api/plans/{plan_id}/commits -- Protected
@@ -2155,13 +2167,13 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### POST /api/plans/{plan_id}/commits -- Protected
 
-Link commit to plan.
+Link commit to plan. It has to be created first (`POST /api/commits`).
 
 ```bash
 curl -X POST http://localhost:8080/api/plans/{plan_id}/commits \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"commit_sha": "abc123"}'
+  -d '{"commit_hash": "<its whole hash>"}'
 ```
 
 ---

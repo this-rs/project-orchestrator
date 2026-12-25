@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, create, list, serve};
+use super::{add, create, list, serve, there, Thing};
 use super::{Add, Create, Domain, Entity, List, NoFilter, Resource, Result, Written};
-use crate::api::handlers::OrchestratorState;
+use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::graph::ReinforcementPayload;
 use crate::neo4j::models::{
@@ -273,6 +273,15 @@ struct LinkCommitRequest {
     commit_hash: String,
 }
 
+/// A commit is linked once it is known here, by its whole hash.
+pub(super) async fn registered(store: &dyn GraphStore, hash: &str) -> Result<()> {
+    let unknown = || format!("Commit {hash} not found: create it first, with its whole hash");
+    let found = store.get_commit(hash).await?;
+    found
+        .map(|_| ())
+        .ok_or_else(|| AppError::NotFound(unknown()))
+}
+
 struct OfTask(Arc<dyn GraphStore>);
 
 impl Resource for OfTask {
@@ -294,6 +303,8 @@ impl Add for OfTask {
 
     async fn add(&self, task: Uuid, req: LinkCommitRequest) -> Result<Vec<CrudEvent>> {
         let hash = req.commit_hash;
+        there(&*self.0, &[(Thing::Task, task)]).await?;
+        registered(&*self.0, &hash).await?;
         self.0.link_commit_to_task(&hash, task).await?;
         Ok(vec![
             event(&hash, CrudAction::Linked).with_related(EntityType::Task, task.to_string())
@@ -322,6 +333,8 @@ impl Add for OfPlan {
 
     async fn add(&self, plan: Uuid, req: LinkCommitRequest) -> Result<Vec<CrudEvent>> {
         let hash = req.commit_hash;
+        there(&*self.0, &[(Thing::Plan, plan)]).await?;
+        registered(&*self.0, &hash).await?;
         self.0.link_commit_to_plan(&hash, plan).await?;
         Ok(vec![
             event(&hash, CrudAction::Linked).with_related(EntityType::Plan, plan.to_string())
