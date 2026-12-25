@@ -13272,6 +13272,7 @@ macro_rules! skill_checks {
                 check_the_skills_of_a_project,
                 check_the_skills_are_ranked,
                 check_the_skills_that_nothing_holds_go,
+                check_a_skill_brings_its_protocol,
                 check_a_published_skill_counts_who_takes_it,
             ]
         );

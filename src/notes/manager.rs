@@ -172,6 +172,19 @@ async fn index(store: &dyn GraphStore, search: &dyn SearchStore, note: &mut Note
     search.index_note(&document).await
 }
 
+/// Gives a note the vector of its words. It is written all the same when that fails: the next backfill embeds it.
+async fn embed(store: &dyn GraphStore, provider: &dyn EmbeddingProvider, id: Uuid, content: &str) {
+    let embedded = async {
+        let vector = provider.embed_text(content).await?;
+        store
+            .set_note_embedding(id, &vector, provider.model_name())
+            .await
+    };
+    if let Err(error) = embedded.await {
+        tracing::warn!(note = %id, %error, "a note could not be embedded");
+    }
+}
+
 /// Manager for Knowledge Notes operations
 pub struct NoteManager {
     neo4j: Arc<dyn GraphStore>,
@@ -243,33 +256,8 @@ impl NoteManager {
     /// or the embedding fails, the note is still created/updated successfully.
     /// Embedding errors are logged at warn level but never propagated.
     async fn embed_note(&self, note_id: Uuid, content: &str) {
-        let provider = match &self.embedding_provider {
-            Some(p) => p,
-            None => return,
-        };
-
-        match provider.embed_text(content).await {
-            Ok(embedding) => {
-                let model = provider.model_name().to_string();
-                if let Err(e) = self
-                    .neo4j
-                    .set_note_embedding(note_id, &embedding, &model)
-                    .await
-                {
-                    tracing::warn!(
-                        note_id = %note_id,
-                        error = %e,
-                        "Failed to store note embedding"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    note_id = %note_id,
-                    error = %e,
-                    "Failed to generate note embedding"
-                );
-            }
+        if let Some(provider) = &self.embedding_provider {
+            embed(self.neo4j.as_ref(), provider.as_ref(), note_id, content).await;
         }
     }
 
@@ -601,11 +589,36 @@ impl NoteManager {
             }
         }
 
-        let says = serde_json::json!({"note_type": note.note_type.to_string()});
-        self.emit(event(&note, CrudAction::Created).with_payload(says));
-        self.show(&note);
-
+        self.announce(&note);
         Ok(note)
+    }
+
+    /// Makes known notes that were written straight to the store, as an import does: the search finds them by their
+    /// words, those who follow their project hear of them, and they are embedded behind the answer. They are written
+    /// whatever happens here.
+    pub async fn introduce(&self, notes: Vec<Note>) {
+        for note in &notes {
+            if let Err(error) = self.index(&mut note.clone()).await {
+                tracing::warn!(note = %note.id, %error, "a note could not be given to the search");
+            }
+            self.announce(note);
+        }
+        let Some(provider) = self.embedding_provider.clone() else {
+            return;
+        };
+        let store = self.neo4j.clone();
+        tokio::spawn(async move {
+            for note in notes {
+                embed(store.as_ref(), provider.as_ref(), note.id, &note.content).await;
+            }
+        });
+    }
+
+    /// Those who follow the project of a new note hear of it.
+    fn announce(&self, note: &Note) {
+        let says = serde_json::json!({"note_type": note.note_type.to_string()});
+        self.emit(event(note, CrudAction::Created).with_payload(says));
+        self.show(note);
     }
 
     /// Those who look at the graph of its project see it appear. A note of every project is in none.

@@ -415,6 +415,20 @@ impl PlanManager {
         Ok((decision, event))
     }
 
+    /// Makes known a decision that was written straight to the store, as an import does: what follows the creation of
+    /// any other. It is written whatever happens here.
+    pub async fn introduce(
+        &self,
+        decision: &DecisionNode,
+        project: &ProjectNode,
+    ) -> Option<CrudEvent> {
+        let recorded = self.record_decision(decision, None, Some(project)).await;
+        if let Err(error) = &recorded {
+            tracing::warn!(decision = %decision.id, %error, "a decision could not be given to the search");
+        }
+        recorded.ok()
+    }
+
     /// A new, proposed decision as both paths build it.
     fn new_decision(
         description: String,

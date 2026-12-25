@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
@@ -14,14 +14,17 @@ use uuid::Uuid;
 
 use crate::events::{CrudEvent, GraphEvent};
 use crate::graph::models::AnalysisProfile;
+use crate::identity::InstanceIdentity;
 use crate::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use crate::neo4j::mock::MockGraphStore;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 use crate::notes::{EntityType, NoteType};
+use crate::skills::package::sign_package;
+use crate::skills::SkillPackage;
 use crate::test_helpers::{
-    mock_app_state_with_graph, router_over, test_bearer_token, test_commit, test_note, test_plan,
-    test_project, test_project_named, test_step, test_task,
+    mock_app_state_with_graph, router_over, test_bearer_token, test_commit, test_decision,
+    test_note, test_plan, test_project, test_project_named, test_step, test_task,
 };
 use crate::AppState;
 
@@ -83,6 +86,12 @@ impl Api {
         self.ask("GET", uri, None).await
     }
 
+    /// The events since the last time.
+    fn since(&mut self) -> Vec<Value> {
+        let events = std::iter::from_fn(|| self.events.try_recv().ok());
+        events.map(|e| serde_json::to_value(e).unwrap()).collect()
+    }
+
     /// Among the events since the last time, one says exactly this, and no other says as much of it.
     fn told(
         &mut self,
@@ -92,23 +101,11 @@ impl Api {
         payload: Value,
         project: Option<Uuid>,
     ) {
-        self.said(kind, action, id, |event| {
-            let of_project = event.get("project_id").and_then(Value::as_str);
-            event["payload"] == payload && of_project == project.map(|p| p.to_string()).as_deref()
-        });
+        has_told(&self.since(), kind, action, id, &payload, project);
     }
 
     fn said(&mut self, kind: &str, action: &str, id: &Value, this: impl Fn(&Value) -> bool) {
-        let events = std::iter::from_fn(|| self.events.try_recv().ok());
-        let events: Vec<Value> = events.map(|e| serde_json::to_value(e).unwrap()).collect();
-        let of_it = |event: &&Value| {
-            event["entity_type"] == kind && event["action"] == action && event["entity_id"] == *id
-        };
-        let of_it: Vec<&Value> = events.iter().filter(of_it).collect();
-        assert!(
-            matches!(of_it[..], [event] if this(event)),
-            "{kind} {action}: {events:#?}"
-        );
+        has_said(&self.since(), kind, action, id, this);
     }
 
     /// The edges that the graph drew or erased since the last time: what, from, to, of which project.
@@ -120,6 +117,32 @@ impl Api {
         })
         .collect()
     }
+}
+
+/// [`Api::told`], when several events are looked for in the same ones.
+fn has_told(
+    events: &[Value],
+    kind: &str,
+    action: &str,
+    id: &Value,
+    payload: &Value,
+    project: Option<Uuid>,
+) {
+    has_said(events, kind, action, id, |event| {
+        let of_project = event.get("project_id").and_then(Value::as_str);
+        event["payload"] == *payload && of_project == project.map(|p| p.to_string()).as_deref()
+    });
+}
+
+fn has_said(events: &[Value], kind: &str, action: &str, id: &Value, this: impl Fn(&Value) -> bool) {
+    let of_it = |event: &&Value| {
+        event["entity_type"] == kind && event["action"] == action && event["entity_id"] == *id
+    };
+    let of_it: Vec<&Value> = events.iter().filter(of_it).collect();
+    assert!(
+        matches!(of_it[..], [event] if this(event)),
+        "{kind} {action}: {events:#?}"
+    );
 }
 
 /// The words that a text is about, one dimension each: two texts are as alike as they share them.
@@ -2140,7 +2163,15 @@ async fn the_personas() {
     assert_eq!((status, &brought), (201, &told));
     let says = json!({"name": "store", "project_id": elsewhere.id, "origin": "Imported"});
     let there = Some(elsewhere.id);
-    api.told("persona", "created", &brought["persona_id"], says, there);
+    let told = api.since();
+    has_told(
+        &told,
+        "persona",
+        "created",
+        &brought["persona_id"],
+        &says,
+        there,
+    );
     let copy = format!("{all}/{}", brought["persona_id"].as_str().unwrap());
     let (_, copied) = api.get(&copy).await;
     let said = (
@@ -2155,6 +2186,27 @@ async fn the_personas() {
         &whole["decisions"][0]["weight"],
     ];
     assert_eq!((weights, &whole["files"]), ([&json!(0.5); 2], &json!([])));
+    // What it knows is told and found there, as if it had been written there.
+    for (kind, id, says, found) in [
+        (
+            "note",
+            &whole["notes"][0]["entity_id"],
+            json!({"note_type": "gotcha"}),
+            "notes/search?q=close",
+        ),
+        (
+            "decision",
+            &whole["decisions"][0]["entity_id"],
+            json!({"description": "obrain"}),
+            "decisions/search?q=obrain",
+        ),
+    ] {
+        has_told(&told, kind, "created", id, &says, there);
+        let (_, hits) = api
+            .get(&format!("/api/{found}&project_slug={}", elsewhere.slug))
+            .await;
+        assert!(hits.to_string().contains(id.as_str().unwrap()), "{hits}");
+    }
     let (status, again) = api.ask("POST", &import, Some(asked.clone())).await;
     assert_eq!(
         (status, &again["persona_id"]),
@@ -3286,4 +3338,1122 @@ async fn what_the_runs_taught() {
     for no_rfc in [json!(seen[0]), json!(Uuid::new_v4())] {
         assert_eq!(api.ask("POST", apply, accept(no_rfc)).await, lost);
     }
+}
+
+/// A skill that has just been made: what was asked, and the usual value of the rest.
+fn a_new_skill(skill: &Value, asked: &Value) -> Value {
+    let at = &skill["created_at"];
+    let mut whole = json!({
+        "id": skill["id"], "project_id": null, "name": null, "description": "", "status": "emerging", "tags": [],
+        "trigger_patterns": [], "context_template": null, "energy": 0.0, "cohesion": 0.0, "coverage": 0, "note_count": 0,
+        "decision_count": 0, "activation_count": 0, "hit_rate": 0.0, "last_activated": null, "version": 1,
+        "fingerprint": null, "imported_at": null, "is_validated": false, "created_at": at, "updated_at": at,
+    });
+    for (said, value) in asked.as_object().unwrap() {
+        whole[said] = value.clone();
+    }
+    whole
+}
+
+#[tokio::test]
+async fn the_skills() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, other) = (test_project(), test_project_named("other"));
+    let decision = test_decision("one lock at a time", "two wait for each other");
+    graph.create_project(&project).await.unwrap();
+    graph.create_project(&other).await.unwrap();
+    graph
+        .create_decision_global(&decision, Some(project.id))
+        .await
+        .unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let asked = json!({"project_id": project.id, "note_type": "tip", "content": "a lock is held for a write"});
+    let (_, note) = api.ask("POST", "/api/notes", Some(asked)).await;
+    let (note, decision) = (note["id"].clone(), json!(decision.id));
+    let all = "/api/skills";
+    let one = |skill: &Value| format!("{all}/{}", skill["id"].as_str().unwrap());
+    let of = |skill: &Value, what: &str| format!("{}/{what}", one(skill));
+    let says = |skill: &Value| json!({"name": skill["name"], "project_id": skill["project_id"]});
+
+    // Made with its name, or with all that can be said.
+    let asked = json!({"project_id": project.id, "name": "rust"});
+    let (status, rust) = api.ask("POST", all, Some(asked.clone())).await;
+    assert_eq!((status, &rust), (201, &a_new_skill(&rust, &asked)));
+    api.told(
+        "skill",
+        "created",
+        &rust["id"],
+        says(&rust),
+        Some(project.id),
+    );
+    let trigger = |kind: &str, value: &str| json!({"pattern_type": kind, "pattern_value": value, "confidence_threshold": 0.6, "quality_score": null});
+    let asked = json!({
+        "project_id": project.id, "name": "locks", "description": "how the base is locked", "tags": ["db"],
+        "trigger_patterns": [trigger("regex", "lock|mutex"), trigger("file_glob", "src/obrain/**")],
+        "context_template": "Know this: {{notes}}",
+    });
+    let (status, mut locks) = api.ask("POST", all, Some(asked.clone())).await;
+    assert_eq!((status, &locks), (201, &a_new_skill(&locks, &asked)));
+    api.told(
+        "skill",
+        "created",
+        &locks["id"],
+        says(&locks),
+        Some(project.id),
+    );
+    assert_eq!(api.get(&one(&locks)).await, (200, locks.clone()));
+
+    // What is told changes, within its bounds; the rest stays.
+    let change = json!({"name": "locking", "description": "d", "tags": ["db", "io"], "energy": 7.0, "cohesion": -1.0});
+    let (status, changed) = api.ask("PUT", &one(&locks), Some(change)).await;
+    for (said, value) in [
+        ("name", json!("locking")),
+        ("description", json!("d")),
+        ("tags", json!(["db", "io"])),
+        ("energy", json!(1.0)),
+        ("cohesion", json!(0.0)),
+        ("updated_at", changed["updated_at"].clone()),
+    ] {
+        locks[said] = value;
+    }
+    assert_eq!((status, &changed), (200, &locks));
+    api.told(
+        "skill",
+        "updated",
+        &locks["id"],
+        says(&locks),
+        Some(project.id),
+    );
+
+    // Where it stands: from a state to one that it can go to.
+    let (status, active) = api
+        .ask("PUT", &one(&locks), Some(json!({"status": "active"})))
+        .await;
+    assert_eq!((status, &active["status"]), (200, &json!("active")));
+    let from_to = json!({"old_status": "emerging", "new_status": "active"});
+    api.told(
+        "skill",
+        "status_changed",
+        &locks["id"],
+        from_to,
+        Some(project.id),
+    );
+    for (status, why) in [
+        ("emerging", "Invalid status transition: active → emerging"),
+        ("nowhere", "Unknown skill status: nowhere"),
+    ] {
+        let refused = api
+            .ask("PUT", &one(&locks), Some(json!({"status": status})))
+            .await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+
+    // Those of a project come with those of all of them.
+    let names = |page: &Value| {
+        let items = page["items"].as_array().unwrap().iter();
+        let mut names: Vec<String> = items
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let of_project = |more: &str| format!("{all}?project_id={}{more}", project.id);
+    let (status, both) = api.get(&of_project("")).await;
+    assert_eq!(
+        (status, names(&both), &both["total"]),
+        (200, vec!["locking".into(), "rust".into()], &json!(2))
+    );
+    let (_, one_active) = api
+        .get(&of_project("&status=active&limit=5&offset=0"))
+        .await;
+    assert_eq!(
+        (names(&one_active), &one_active["limit"]),
+        (vec!["locking".to_string()], &json!(5))
+    );
+    let unknown = error(StatusCode::BAD_REQUEST, "Unknown skill status: nowhere");
+    assert_eq!(api.get(&format!("{all}?status=nowhere")).await, unknown);
+    assert_eq!(
+        api.get(&format!("{all}?limit=101")).await,
+        error(StatusCode::BAD_REQUEST, "limit cannot exceed 100")
+    );
+    assert_eq!(names(&api.get(all).await.1), Vec::<String>::new());
+    // One can go to another project, or to all of them: those who follow the one that it leaves hear of it too.
+    for (to, seen_elsewhere) in [
+        (json!(other.id), true),
+        (Value::Null, true),
+        (json!(project.id), false),
+    ] {
+        let (status, moved) = api
+            .ask("PUT", &one(&rust), Some(json!({"project_id": to})))
+            .await;
+        assert_eq!((status, &moved["project_id"]), (200, &to));
+        api.told(
+            "skill",
+            "updated",
+            &rust["id"],
+            json!({"name": "rust", "project_id": to}),
+            None,
+        );
+        let (_, elsewhere) = api.get(&format!("{all}?project_id={}", other.id)).await;
+        assert_eq!(names(&elsewhere).len(), usize::from(seen_elsewhere), "{to}");
+    }
+    let nobody = Uuid::new_v4();
+    let nowhere = error(
+        StatusCode::NOT_FOUND,
+        &format!("Project {nobody} not found"),
+    );
+    let there = json!({"project_id": nobody, "name": "lost"});
+    assert_eq!(
+        api.ask("PUT", &one(&rust), Some(there.clone())).await,
+        nowhere
+    );
+    assert_eq!(api.ask("POST", all, Some(there)).await, nowhere);
+    assert_eq!(api.get(&one(&rust)).await.1["name"], "rust");
+
+    // Its members: a note, a decision, once each.
+    let members = of(&locks, "members");
+    for (kind, id) in [("note", &note), ("decision", &decision)] {
+        let asked = json!({"entity_type": kind, "entity_id": id});
+        assert_eq!(
+            api.ask("POST", &members, Some(asked)).await,
+            (201, Value::Null)
+        );
+        api.said("skill", "linked", &locks["id"], |e| {
+            e["related"] == json!({"entity_type": kind, "entity_id": id})
+                && e["project_id"] == json!(project.id)
+        });
+    }
+    let (status, its) = api.get(&members).await;
+    let ids = (&its["notes"][0]["id"], &its["decisions"][0]["id"]);
+    assert_eq!((status, ids), (200, (&note, &decision)));
+    let counted = api.get(&one(&locks)).await.1;
+    assert_eq!(
+        (&counted["note_count"], &counted["decision_count"]),
+        (&json!(1), &json!(1))
+    );
+    for (kind, called) in [("note", "Note"), ("decision", "Decision")] {
+        let unknown = json!({"entity_type": kind, "entity_id": nobody});
+        let refused = error(
+            StatusCode::NOT_FOUND,
+            &format!("{called} {nobody} not found"),
+        );
+        assert_eq!(api.ask("POST", &members, Some(unknown)).await, refused);
+    }
+
+    // The agents of the project are given what it knows, and those of another only once it is there.
+    let calls = |project: Uuid| json!({"project_id": project, "tool_name": "Grep", "tool_input": {"pattern": "mutex"}});
+    let hook = "/api/hooks/activate";
+    let (status, given) = api.ask("POST", hook, Some(calls(project.id))).await;
+    assert_eq!((status, &given["skill_id"]), (200, &locks["id"]));
+    assert_eq!(api.ask("POST", hook, Some(calls(other.id))).await.0, 204);
+    for (to, from) in [(other.id, project.id), (project.id, other.id)] {
+        api.ask("PUT", &one(&locks), Some(json!({"project_id": to})))
+            .await;
+        assert_eq!(api.ask("POST", hook, Some(calls(from))).await.0, 204);
+        let (status, given) = api.ask("POST", hook, Some(calls(to))).await;
+        assert_eq!((status, &given["skill_id"]), (200, &locks["id"]));
+    }
+
+    // What it knows, for a question.
+    let (status, known) = api
+        .ask(
+            "POST",
+            &of(&locks, "activate"),
+            Some(json!({"query": "may I lock?"})),
+        )
+        .await;
+    assert_eq!((status, &known["skill"]["id"]), (200, &locks["id"]));
+    assert_eq!(known["activated_notes"][0]["note"]["id"], note);
+    assert_eq!(known["relevant_decisions"][0]["id"], decision);
+    assert_eq!(
+        (&known["context_text"], &known["confidence"]),
+        (&json!("Know this: {{notes}}"), &json!(1.0))
+    );
+    let silent = api
+        .ask("POST", &of(&locks, "activate"), Some(json!({"query": " "})))
+        .await;
+    assert_eq!(
+        silent,
+        error(StatusCode::BAD_REQUEST, "query cannot be empty")
+    );
+
+    // How it does, among those of its project.
+    let (status, health) = api.get(&of(&locks, "health")).await;
+    let fields = [
+        "skill_id",
+        "skill_name",
+        "status",
+        "note_count",
+        "recommendation",
+        "energy_percentile",
+    ];
+    let said = fields.map(|f| health[f].clone());
+    let expected = json!([
+        locks["id"],
+        "locking",
+        "active",
+        1,
+        "healthy",
+        health["energy_percentile"]
+    ]);
+    assert_eq!((status, json!(said)), (200, expected));
+    assert!(health["energy_percentile"].is_number());
+
+    // Which of them answer a question, and why: none is left out.
+    let asked = json!({"project_id": project.id, "query": " a mutex "});
+    let (status, ranked) = api.ask("POST", &format!("{all}/search"), Some(asked)).await;
+    assert_eq!(
+        (status, &ranked["query"], &ranked["total"]),
+        (200, &json!("a mutex"), &json!(2))
+    );
+    let first = &ranked["items"][0];
+    assert_eq!(
+        (&first["skill"]["id"], &first["trigger_score"]),
+        (&locks["id"], &json!(0.6))
+    );
+    assert!(
+        first["score"].as_f64() > ranked["items"][1]["score"].as_f64()
+            && first["semantic_score"].is_number()
+    );
+    let by_note = json!({"project_id": project.id, "query": "held for a write", "limit": 1});
+    let (_, ranked) = api
+        .ask("POST", &format!("{all}/search"), Some(by_note))
+        .await;
+    let first = &ranked["items"][0];
+    assert_eq!(
+        (&first["skill"]["id"], &first["semantic_score"]),
+        (&locks["id"], &json!(1.0))
+    );
+    let silent = api
+        .ask(
+            "POST",
+            &format!("{all}/search"),
+            Some(json!({"query": " "})),
+        )
+        .await;
+    assert_eq!(
+        silent,
+        error(StatusCode::BAD_REQUEST, "query must not be empty")
+    );
+
+    // What leaves it.
+    let id = note.as_str().unwrap();
+    let member = format!("{members}/note/{id}");
+    assert_eq!(api.ask("DELETE", &member, None).await, (204, Value::Null));
+    api.said("skill", "unlinked", &locks["id"], |e| {
+        e["related"] == json!({"entity_type": "note", "entity_id": id})
+            && e["project_id"] == json!(project.id)
+    });
+    assert_eq!(api.get(&one(&locks)).await.1["note_count"], 0);
+    let gone = format!(
+        "Member {id} (note) not found in skill {}",
+        locks["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        api.ask("DELETE", &member, None).await,
+        error(StatusCode::NOT_FOUND, &gone)
+    );
+    let moon = error(
+        StatusCode::BAD_REQUEST,
+        "entity_type must be 'note' or 'decision'",
+    );
+    let asked = json!({"entity_type": "moon", "entity_id": id});
+    assert_eq!(api.ask("POST", &members, Some(asked)).await, moon);
+    assert_eq!(
+        api.ask("DELETE", &format!("{members}/moon/{id}"), None)
+            .await,
+        moon
+    );
+
+    // What cannot be.
+    let long = |n: usize| "x".repeat(n);
+    let (tags, triggers) = (
+        |tags: Vec<String>| json!({"name": "n", "tags": tags}),
+        |trigger: Value| json!({"name": "n", "trigger_patterns": [trigger]}),
+    );
+    let mut unsure = trigger("regex", "a");
+    unsure["confidence_threshold"] = json!(1.5);
+    for (asked, why) in [
+        (json!({"name": " "}), "name cannot be empty".to_string()),
+        (
+            json!({"name": long(201)}),
+            "name too long (201 > 200 chars)".into(),
+        ),
+        (
+            json!({"name": "n", "description": long(5001)}),
+            "description too long (5001 > 5000 chars)".into(),
+        ),
+        (tags(vec!["t".into(); 51]), "too many tags (51 > 50)".into()),
+        (
+            tags(vec![long(101)]),
+            "tags[0] too long (101 > 100 chars)".into(),
+        ),
+        (
+            json!({"name": "n", "context_template": long(50_001)}),
+            "context_template too long (50001 > 50000 chars)".into(),
+        ),
+        (
+            triggers(trigger("mcp_action", " ")),
+            "trigger_patterns[0]: mcp_action pattern must not be empty".into(),
+        ),
+        (
+            triggers(unsure),
+            "trigger_patterns[0]: confidence_threshold must be 0.0-1.0, got 1.5".into(),
+        ),
+        (
+            triggers(trigger("regex", &long(501))),
+            "trigger_patterns[0]: pattern too long (501 > 500 chars)".into(),
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, &why);
+        let mut made = asked.clone();
+        made["project_id"] = json!(project.id);
+        assert_eq!(api.ask("POST", all, Some(made)).await, refused);
+        assert_eq!(api.ask("PUT", &one(&locks), Some(asked)).await, refused);
+    }
+    let endless = "(a+)+$".repeat(80);
+    for (kind, unread) in [("regex", "[a"), ("regex", &endless), ("file_glob", "a[")] {
+        let made = json!({"project_id": project.id, "name": "n", "trigger_patterns": [trigger(kind, unread)]});
+        let (status, refused) = api.ask("POST", all, Some(made)).await;
+        let why = refused["error"].as_str().unwrap();
+        assert!(
+            status == 400 && why.starts_with("trigger_patterns[0]: invalid "),
+            "{why}"
+        );
+    }
+    let near = json!({"project_id": project.id, "name": "near", "trigger_patterns": [trigger("semantic", "[0.1]")]});
+    assert_eq!(api.ask("POST", all, Some(near)).await.0, 201);
+
+    // What goes, and what is not there.
+    assert_eq!(
+        api.ask("DELETE", &one(&rust), None).await,
+        (204, Value::Null)
+    );
+    api.told(
+        "skill",
+        "deleted",
+        &rust["id"],
+        Value::Null,
+        Some(project.id),
+    );
+    let lost = format!("Skill {} not found", rust["id"].as_str().unwrap());
+    let lost = error(StatusCode::NOT_FOUND, &lost);
+    let a_member = json!({"entity_type": "note", "entity_id": id});
+    for (method, what, body) in [
+        ("GET", one(&rust), None),
+        ("PUT", one(&rust), Some(json!({}))),
+        ("DELETE", one(&rust), None),
+        ("GET", of(&rust, "members"), None),
+        ("GET", of(&rust, "health"), None),
+        ("GET", of(&rust, "export"), None),
+        ("POST", of(&rust, "activate"), Some(json!({"query": "q"}))),
+        ("POST", of(&rust, "split"), Some(json!({}))),
+        ("POST", of(&rust, "members"), Some(a_member)),
+    ] {
+        assert_eq!(api.ask(method, &what, body).await, lost, "{method} {what}");
+    }
+}
+
+#[tokio::test]
+async fn a_skill_splits_and_others_become_one() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/skills";
+    let merge = format!("{all}/merge");
+    let make = |name: &str| json!({"project_id": project.id, "name": name});
+    let went = json!({"old_status": "emerging", "new_status": "archived"});
+    let (_, whole) = api.ask("POST", all, Some(make("whole"))).await;
+    let at = format!("{all}/{}", whole["id"].as_str().unwrap());
+    let mut notes = vec![];
+    for i in 0..5 {
+        let mut note = test_note(project.id, NoteType::Tip, &format!("rule {i}"));
+        note.tags = vec!["db".into()];
+        graph.create_note(&note).await.unwrap();
+        if i == 3 {
+            let refused = error(
+                StatusCode::BAD_REQUEST,
+                "Skill has 3 members, minimum 4 required for split",
+            );
+            assert_eq!(
+                api.ask("POST", &format!("{at}/split"), Some(json!({})))
+                    .await,
+                refused
+            );
+        }
+        let member = json!({"entity_type": "note", "entity_id": note.id});
+        assert_eq!(
+            api.ask("POST", &format!("{at}/members"), Some(member))
+                .await
+                .0,
+            201
+        );
+        notes.push(note.id.to_string());
+    }
+    let decision = test_decision("keep it", "it works");
+    graph
+        .create_decision_global(&decision, Some(project.id))
+        .await
+        .unwrap();
+    let member = json!({"entity_type": "decision", "entity_id": decision.id});
+    assert_eq!(
+        api.ask("POST", &format!("{at}/members"), Some(member))
+            .await
+            .0,
+        201
+    );
+
+    // Found by itself, when its notes hold together in groups; or as it is told.
+    for (asked, why) in [
+        (json!({}), "No sub-clusters detected for this skill. Provide explicit sub_clusters or wait for cluster divergence."),
+        (json!({"sub_clusters": [notes]}), "Need at least 2 sub-clusters for split"),
+    ] {
+        let refused = api.ask("POST", &format!("{at}/split"), Some(asked)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    let (id, nobody) = (whole["id"].as_str().unwrap(), Uuid::new_v4());
+    for (parts, why) in [
+        (json!([notes, []]), "sub_clusters[1] is empty".to_string()),
+        (
+            json!([[nobody], notes]),
+            format!("sub_clusters[0]: note {nobody} is not in skill {id}"),
+        ),
+    ] {
+        let refused = api
+            .ask(
+                "POST",
+                &format!("{at}/split"),
+                Some(json!({"sub_clusters": parts})),
+            )
+            .await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, &why));
+    }
+    let halves = json!({"sub_clusters": [notes[..2], notes[2..]]});
+    let (status, split) = api
+        .ask("POST", &format!("{at}/split"), Some(halves.clone()))
+        .await;
+    let parts = split["new_skill_ids"].clone();
+    let expected = json!({
+        "original_skill_id": whole["id"], "archived": true, "new_skill_ids": parts, "sub_cluster_count": 2,
+    });
+    assert_eq!((status, &split), (200, &expected));
+    let says = json!({
+        "action": "split", "original_skill_id": whole["id"], "new_skill_ids": parts, "sub_cluster_count": 2,
+        "project_id": project.id,
+    });
+    let told = api.since();
+    has_told(
+        &told,
+        "skill",
+        "updated",
+        &whole["id"],
+        &says,
+        Some(project.id),
+    );
+    has_told(
+        &told,
+        "skill",
+        "status_changed",
+        &whole["id"],
+        &went,
+        Some(project.id),
+    );
+    for part in parts.as_array().unwrap() {
+        let (_, new) = api.get(&format!("{all}/{}", part.as_str().unwrap())).await;
+        let says = json!({"name": new["name"], "project_id": project.id});
+        has_told(&told, "skill", "created", part, &says, Some(project.id));
+    }
+    let (_, emptied) = api.get(&at).await;
+    let left = ["status", "note_count", "decision_count"].map(|f| emptied[f].clone());
+    assert_eq!(json!(left), json!(["archived", 0, 0]));
+    let archived = error(StatusCode::BAD_REQUEST, "Cannot split an archived skill");
+    assert_eq!(
+        api.ask("POST", &format!("{at}/split"), Some(halves)).await,
+        archived
+    );
+    let its = |part: &Value| format!("{all}/{}/members", part.as_str().unwrap());
+    for (part, count) in [(&parts[0], 2), (&parts[1], 3)] {
+        let (_, members) = api.get(&its(part)).await;
+        assert_eq!(members["notes"].as_array().unwrap().len(), count);
+        assert_eq!(members["decisions"][0]["id"], json!(decision.id));
+        // What makes it come up is found behind the answer.
+        let of_it = format!("{all}/{}", part.as_str().unwrap());
+        let new = until(&api, &of_it, |s| s["trigger_patterns"] != json!([])).await;
+        assert!(new["trigger_patterns"].to_string().contains("db"), "{new}");
+        assert_eq!(
+            (&new["note_count"], &new["decision_count"]),
+            (&json!(count), &json!(1))
+        );
+    }
+
+    // And back: the one that has the most energy takes what the other knew.
+    let strong = format!("{all}/{}", parts[1].as_str().unwrap());
+    assert_eq!(
+        api.ask("PUT", &strong, Some(json!({"energy": 1.0})))
+            .await
+            .0,
+        200
+    );
+    let weak = format!("{all}/{}", parts[0].as_str().unwrap());
+    assert_eq!(
+        api.ask("PUT", &weak, Some(json!({"energy": 0.1}))).await.0,
+        200
+    );
+    let another = test_decision("and that", "it works too");
+    graph
+        .create_decision_global(&another, Some(project.id))
+        .await
+        .unwrap();
+    let member = json!({"entity_type": "decision", "entity_id": another.id});
+    assert_eq!(api.ask("POST", &its(&parts[0]), Some(member)).await.0, 201);
+    let itself = json!({"skill_ids": [parts[1], parts[1]]});
+    let alone = error(
+        StatusCode::BAD_REQUEST,
+        "Need at least 2 skill IDs to merge",
+    );
+    assert_eq!(api.ask("POST", &merge, Some(itself)).await, alone);
+    api.since();
+    let (status, merged) = api
+        .ask(
+            "POST",
+            &merge,
+            Some(json!({"skill_ids": [parts[0], parts[1], parts[0]]})),
+        )
+        .await;
+    let expected = json!({"survivor_id": parts[1], "absorbed_ids": [parts[0]], "total_merged": 1});
+    assert_eq!((status, &merged), (200, &expected));
+    let says = json!({
+        "action": "merge", "survivor_id": parts[1], "absorbed_ids": [parts[0]], "total_merged": 1,
+        "project_id": project.id,
+    });
+    let told = api.since();
+    has_told(
+        &told,
+        "skill",
+        "updated",
+        &parts[1],
+        &says,
+        Some(project.id),
+    );
+    has_told(
+        &told,
+        "skill",
+        "status_changed",
+        &parts[0],
+        &went,
+        Some(project.id),
+    );
+    let (_, members) = api.get(&its(&parts[1])).await;
+    assert_eq!(members["notes"].as_array().unwrap().len(), 5);
+    for (skill, holds) in [
+        (&strong, json!(["emerging", 5, 2])),
+        (&weak, json!(["archived", 0, 0])),
+    ] {
+        let (_, now) = api.get(skill).await;
+        let now = ["status", "note_count", "decision_count"].map(|f| now[f].clone());
+        assert_eq!(json!(now), holds);
+    }
+
+    // What cannot be one.
+    let absorbed = parts[0].as_str().unwrap();
+    for (ids, refused) in [
+        (
+            json!([parts[1]]),
+            error(
+                StatusCode::BAD_REQUEST,
+                "Need at least 2 skill IDs to merge",
+            ),
+        ),
+        (
+            json!([parts[1], nobody]),
+            error(StatusCode::NOT_FOUND, &format!("Skill {nobody} not found")),
+        ),
+        (
+            json!([parts[1], parts[0]]),
+            error(
+                StatusCode::BAD_REQUEST,
+                &format!("Skill {absorbed} is archived"),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            api.ask("POST", &merge, Some(json!({"skill_ids": ids})))
+                .await,
+            refused
+        );
+    }
+    let elsewhere = test_project_named("elsewhere");
+    graph.create_project(&elsewhere).await.unwrap();
+    let (_, far) = api
+        .ask(
+            "POST",
+            all,
+            Some(json!({"project_id": elsewhere.id, "name": "far"})),
+        )
+        .await;
+    let apart = error(
+        StatusCode::BAD_REQUEST,
+        "Cannot merge skills from different projects",
+    );
+    assert_eq!(
+        api.ask(
+            "POST",
+            &merge,
+            Some(json!({"skill_ids": [parts[1], far["id"]]}))
+        )
+        .await,
+        apart
+    );
+
+    // One of every project has none to grow in.
+    let mut of_all = vec![];
+    for name in ["here", "there"] {
+        let (_, skill) = api.ask("POST", all, Some(make(name))).await;
+        let at = format!("{all}/{}", skill["id"].as_str().unwrap());
+        api.ask("PUT", &at, Some(json!({"project_id": null}))).await;
+        let nowhere = error(
+            StatusCode::BAD_REQUEST,
+            "a transverse skill has no project to evolve within",
+        );
+        assert_eq!(
+            api.ask("POST", &format!("{at}/split"), Some(json!({})))
+                .await,
+            nowhere
+        );
+        of_all.push(skill["id"].clone());
+    }
+    let nowhere = error(
+        StatusCode::BAD_REQUEST,
+        "a transverse skill has no project to evolve within",
+    );
+    assert_eq!(
+        api.ask("POST", &merge, Some(json!({"skill_ids": of_all})))
+            .await,
+        nowhere
+    );
+    for ids in [[&of_all[0], &parts[1]], [&parts[1], &of_all[0]]] {
+        assert_eq!(
+            api.ask("POST", &merge, Some(json!({"skill_ids": ids})))
+                .await,
+            apart
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_skill_goes_to_another_project() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, other) = (test_project(), test_project_named("other"));
+    graph.create_project(&project).await.unwrap();
+    graph.create_project(&other).await.unwrap();
+    let note = test_note(project.id, NoteType::Gotcha, "the lock is not reentrant");
+    graph.create_note(&note).await.unwrap();
+    let mut api = Api::thinking(graph.clone()).await;
+    let all = "/api/skills";
+    let asked = json!({"project_id": project.id, "name": "locks", "description": "how to lock", "tags": ["db"]});
+    let (_, locks) = api.ask("POST", all, Some(asked)).await;
+    let at = format!("{all}/{}", locks["id"].as_str().unwrap());
+    let member = json!({"entity_type": "note", "entity_id": note.id});
+    api.ask("POST", &format!("{at}/members"), Some(member))
+        .await;
+
+    // Taken out, signed by the server that it comes from.
+    let (status, package) = api
+        .get(&format!("{at}/export?source_project_name=PO"))
+        .await;
+    let of = (
+        &package["skill"]["name"],
+        &package["metadata"]["source_project"],
+    );
+    assert_eq!((status, of), (200, (&json!("locks"), &json!("PO"))));
+    let kept = json!([{"note_type": "gotcha", "importance": "medium", "content": "the lock is not reentrant", "tags": []}]);
+    assert_eq!(package["notes"], kept);
+    assert!(package["signature"]["source_did"]
+        .as_str()
+        .unwrap()
+        .starts_with("did:key:"));
+
+    // Brought into another project, where its name has to be free, unless it is told what to do. One of every project
+    // has it: it is not of that one.
+    let (_, of_all) = api
+        .ask(
+            "POST",
+            all,
+            Some(json!({"project_id": project.id, "name": "Locks"})),
+        )
+        .await;
+    let of_all = format!("{all}/{}", of_all["id"].as_str().unwrap());
+    api.ask("PUT", &of_all, Some(json!({"project_id": null})))
+        .await;
+    let import = format!("{all}/import");
+    let bring = |package: &Value, strategy: Value| json!({"project_id": other.id, "package": package, "conflict_strategy": strategy});
+    let (status, brought) = api
+        .ask("POST", &import, Some(bring(&package, Value::Null)))
+        .await;
+    let expected = json!({
+        "skill_id": brought["skill_id"], "notes_created": 1, "decisions_imported": 0, "synapses_created": 0,
+        "protocols_imported": 0, "episodes_imported": 0, "conflict": null, "was_merged": false, "source_project": "PO",
+    });
+    assert_eq!((status, &brought), (201, &expected));
+    let told = api.since();
+    let says = json!({"name": "locks", "project_id": other.id});
+    has_told(
+        &told,
+        "skill",
+        "created",
+        &brought["skill_id"],
+        &says,
+        Some(other.id),
+    );
+    let there = brought["skill_id"].as_str().unwrap().to_string();
+    let (_, twin) = api.get(&format!("{all}/{there}")).await;
+    let said = ["name", "status", "note_count", "project_id"].map(|f| twin[f].clone());
+    assert_eq!(json!(said), json!(["locks", "imported", 1, other.id]));
+    let (_, members) = api.get(&format!("{all}/{there}/members")).await;
+    assert_eq!(members["notes"][0]["content"], "the lock is not reentrant");
+    let copy = &members["notes"][0]["id"];
+    assert_ne!(copy, &json!(note.id));
+    // What comes with it is known as if it had been written there: told, found by its words, compared by its sense.
+    has_told(
+        &told,
+        "note",
+        "created",
+        copy,
+        &json!({"note_type": "gotcha"}),
+        Some(other.id),
+    );
+    let (_, found) = api
+        .get(&format!(
+            "/api/notes/search?q=reentrant&project_slug={}",
+            other.slug
+        ))
+        .await;
+    assert_eq!(found[0]["note"]["id"], *copy);
+    let id = copy.as_str().unwrap().parse().unwrap();
+    for _ in 0..100 {
+        if graph.get_note_embedding(id).await.unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(graph.get_note_embedding(id).await.unwrap().is_some());
+    let taken = format!(
+        "Skill 'locks' already exists in project (id: {there}). Use Merge or Replace strategy to override."
+    );
+    for skip in [Value::Null, json!("skip")] {
+        let refused = api.ask("POST", &import, Some(bring(&package, skip))).await;
+        assert_eq!(refused, error(StatusCode::CONFLICT, &taken));
+    }
+    let (status, merged) = api
+        .ask("POST", &import, Some(bring(&package, json!("merge"))))
+        .await;
+    let into = (
+        &merged["skill_id"],
+        &merged["was_merged"],
+        &merged["conflict"]["strategy_applied"],
+    );
+    assert_eq!(
+        (status, into),
+        (201, (&json!(there), &json!(true), &json!("merge")))
+    );
+    api.told(
+        "skill",
+        "updated",
+        &json!(there),
+        says.clone(),
+        Some(other.id),
+    );
+    let (status, instead) = api
+        .ask("POST", &import, Some(bring(&package, json!("replace"))))
+        .await;
+    assert_eq!((status, &instead["was_merged"]), (201, &json!(false)));
+    let told = api.since();
+    has_told(
+        &told,
+        "skill",
+        "created",
+        &instead["skill_id"],
+        &says,
+        Some(other.id),
+    );
+    has_told(
+        &told,
+        "skill",
+        "deleted",
+        &json!(there),
+        &Value::Null,
+        Some(other.id),
+    );
+    assert_eq!(api.get(&format!("{all}/{there}")).await.0, 404);
+    assert_eq!(api.get(&of_all).await.0, 200);
+    let why = "Invalid conflict_strategy 'burn'. Must be: skip, merge, replace";
+    let refused = api
+        .ask("POST", &import, Some(bring(&package, json!("burn"))))
+        .await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+
+    // What is not a package that a server signed does not come in, and leaves nothing behind.
+    let whole = |change: &dyn Fn(&mut SkillPackage)| {
+        let mut package: SkillPackage = serde_json::from_value(package.clone()).unwrap();
+        package.skill.name = "refused".into();
+        change(&mut package);
+        sign_package(&mut package, &InstanceIdentity::generate()).unwrap();
+        json!(package)
+    };
+    let mut unsigned = package.clone();
+    unsigned["signature"] = Value::Null;
+    let mut rewritten = package.clone();
+    rewritten["skill"]["name"] = json!("another");
+    let machine = |state: &str, guard: Value| {
+        json!({
+            "name": "steps",
+            "states": [{"name": "begin", "state_type": "start"}, {"name": "end", "state_type": state}],
+            "transitions": [{"from_state": "begin", "to_state": "end", "trigger": "go", "guard_expr": guard}],
+        })
+    };
+    let with = |protocol: Value| {
+        whole(&|p| p.protocols = vec![serde_json::from_value(protocol.clone()).unwrap()])
+    };
+    let signed = "Package signature verification failed — refusing import: ";
+    for (refused, why) in [
+        (unsigned, format!("{signed}Package has no signature")),
+        (rewritten, format!("{signed}Content hash mismatch")),
+        (
+            whole(&|p| p.notes.clear()),
+            "Package validation failed: ".to_string(),
+        ),
+        (
+            whole(&|p| p.notes[0].note_type = "whim".into()),
+            "Package validation failed: Invalid note type 'whim'".into(),
+        ),
+        (
+            with(machine("whim", Value::Null)),
+            "Package validation failed: protocol 'steps': invalid state type".into(),
+        ),
+        (
+            with(machine("terminal", json!("whim"))),
+            "Package validation failed: protocol 'steps': transition 'go'".into(),
+        ),
+    ] {
+        let (status, said) = api
+            .ask("POST", &import, Some(bring(&refused, Value::Null)))
+            .await;
+        assert!(
+            status == 400 && said["error"].as_str().unwrap().starts_with(&why),
+            "{said}"
+        );
+    }
+    let nobody = Uuid::new_v4();
+    let nowhere = json!({"project_id": nobody, "package": package});
+    let no_project = error(
+        StatusCode::NOT_FOUND,
+        &format!("Project {nobody} not found"),
+    );
+    assert_eq!(api.ask("POST", &import, Some(nowhere)).await, no_project);
+    let (_, there) = api.get(&format!("{all}?project_id={}", other.id)).await;
+    assert_eq!(there["total"], 2, "{there}");
+
+    // How its agents go from step to step comes with it.
+    let (status, brought) = api
+        .ask(
+            "POST",
+            &import,
+            Some(bring(&with(machine("terminal", Value::Null)), Value::Null)),
+        )
+        .await;
+    assert_eq!((status, &brought["protocols_imported"]), (201, &json!(1)));
+    let (_, protocols) = api
+        .get(&format!("/api/protocols?project_id={}", other.id))
+        .await;
+    let steps = protocols["items"][0]["id"].clone();
+    let says = json!({
+        "name": "steps", "project_id": other.id, "category": "business", "skill_id": brought["skill_id"],
+    });
+    api.told("protocol", "created", &steps, says, Some(other.id));
+    let (_, steps) = api
+        .get(&format!("/api/protocols/{}", steps.as_str().unwrap()))
+        .await;
+    let ends = [&steps["states"], &steps["transitions"]].map(|of| of.as_array().unwrap().len());
+    assert_eq!(ends, [2, 1]);
+
+    // Shown to everyone, with what it is worth, and brought from there.
+    let publish = json!({"skill_id": locks["id"], "project_id": project.id});
+    let (status, shown) = api
+        .ask("POST", "/api/registry/publish", Some(publish))
+        .await;
+    let said = [
+        "name",
+        "description",
+        "tags",
+        "source_project_name",
+        "note_count",
+        "import_count",
+        "is_remote",
+    ];
+    let said = said.map(|f| shown[f].clone());
+    let expected = json!(["locks", "how to lock", ["db"], project.name, 1, 0, false]);
+    assert_eq!((status, json!(said)), (201, expected));
+    let page = |items: Value, total: usize| json!({"items": items, "total": total, "limit": 50, "offset": 0, "has_more": false});
+    for (asked, found) in [
+        ("", true),
+        ("?query=LOCK", true),
+        ("?tags=db,%20&min_trust=0", true),
+        ("?query=nowhere", false),
+        ("?tags=nowhere", false),
+        ("?min_trust=1.1", false),
+    ] {
+        let found = if found {
+            page(json!([shown]), 1)
+        } else {
+            page(json!([]), 0)
+        };
+        assert_eq!(
+            api.get(&format!("/api/registry/search{asked}")).await,
+            (200, found),
+            "{asked}"
+        );
+    }
+    let entry = format!("/api/registry/{}", shown["id"].as_str().unwrap());
+    let (status, published) = api.get(&entry).await;
+    assert_eq!(
+        (status, &published["package"]["skill"]["name"]),
+        (200, &json!("locks"))
+    );
+    assert_eq!(published["source_project_id"], json!(project.id));
+    let asked = json!({"project_id": other.id, "conflict_strategy": "replace"});
+    let (status, brought) = api
+        .ask("POST", &format!("{entry}/import"), Some(asked))
+        .await;
+    assert_eq!((status, &brought["notes_created"]), (201, &json!(1)));
+    assert_eq!(api.get(&entry).await.1["import_count"], 1);
+    let (status, refused) = api
+        .ask(
+            "POST",
+            &format!("{entry}/import"),
+            Some(json!({"project_id": other.id})),
+        )
+        .await;
+    assert!(
+        status == 409
+            && refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("already exists")
+    );
+
+    // What is not there, and what is of another.
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Published skill {nobody} not found"),
+    );
+    assert_eq!(api.get(&format!("/api/registry/{nobody}")).await, lost);
+    let into = json!({"project_id": other.id});
+    assert_eq!(
+        api.ask(
+            "POST",
+            &format!("/api/registry/{nobody}/import"),
+            Some(into)
+        )
+        .await,
+        lost
+    );
+    for (skill, of, refused) in [
+        (
+            json!(nobody),
+            project.id,
+            error(StatusCode::NOT_FOUND, &format!("Skill {nobody} not found")),
+        ),
+        (
+            locks["id"].clone(),
+            other.id,
+            error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Skill {} does not belong to project {}",
+                    locks["id"].as_str().unwrap(),
+                    other.id
+                ),
+            ),
+        ),
+    ] {
+        let publish = json!({"skill_id": skill, "project_id": of});
+        assert_eq!(
+            api.ask("POST", "/api/registry/publish", Some(publish))
+                .await,
+            refused
+        );
+    }
+
+    // A server that knows another shows what is there too, and brings it from there; it does without when it is mute.
+    let far = shown_by_another(json!(published)).await;
+    for (there, seen) in [(far, 2), ("http://127.0.0.1:1".into(), 1)] {
+        let near = Arc::new(MockGraphStore::new());
+        near.create_project(&other).await.unwrap();
+        let mut state = mock_app_state_with_graph(near);
+        Arc::get_mut(&mut state.config).unwrap().registry_remote_url = Some(there);
+        let near = Api::over(state).await;
+        let (_, mine) = near
+            .ask(
+                "POST",
+                all,
+                Some(json!({"project_id": other.id, "name": "mine"})),
+            )
+            .await;
+        let publish = json!({"skill_id": mine["id"], "project_id": other.id});
+        near.ask("POST", "/api/registry/publish", Some(publish))
+            .await;
+        let (status, both) = near.get("/api/registry/search").await;
+        let far = both["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["is_remote"] == true);
+        assert_eq!(
+            (status, &both["total"], far.count()),
+            (200, &json!(seen), seen - 1)
+        );
+
+        let entry = format!("{entry}/import");
+        let (status, brought) = near
+            .ask("POST", &entry, Some(json!({"project_id": other.id})))
+            .await;
+        match seen {
+            2 => assert_eq!(
+                (status, &brought["source_project"]),
+                (201, &json!(project.name))
+            ),
+            _ => assert_eq!(status, 404),
+        }
+    }
+}
+
+/// Where another server shows a skill.
+async fn shown_by_another(published: Value) -> String {
+    let one = published.clone();
+    let mut summary = published;
+    for (field, value) in [("note_count", json!(1)), ("protocol_count", json!(0))] {
+        summary[field] = value;
+    }
+    let page = json!({"items": [summary], "total": 1});
+    let app = Router::new()
+        .route("/api/registry/search", get(|| async move { Json(page) }))
+        .route("/api/registry/{id}", get(|| async move { Json(one) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{at}")
+}
+
+/// What the API answers once it is so: some of it is computed behind the answer.
+async fn until(api: &Api, uri: &str, so: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let (status, said) = api.get(uri).await;
+        assert_eq!(status, 200);
+        if so(&said) {
+            return said;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{uri} does not change")
 }

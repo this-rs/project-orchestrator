@@ -142,6 +142,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | personas, ce qu'elles connaissent, et leur passage d'un projet à l'autre | 20 | 25/12 |
 | notes, ce qu'elles disent d'un fichier ou d'une tâche, et celles dont chaque conversation part | 21 | 25/12 |
 | neurones des notes, calculs menés derrière la réponse, et leçons des runs | 14 | 25/12 |
+| skills, leur division et leur fusion, et leur passage d'un projet ou d'un serveur à l'autre | 15 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

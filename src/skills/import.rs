@@ -29,7 +29,8 @@ use crate::protocol::models::{
 use crate::protocol::routing::RelevanceVector;
 use crate::skills::models::{SkillNode, SkillStatus};
 use crate::skills::package::{
-    validate_package, verify_package_signature, PortableDecision, SkillPackage,
+    validate_package, verify_package_signature, PortableDecision, PortableProtocol, PortableSkill,
+    SkillPackage,
 };
 
 // ============================================================================
@@ -102,6 +103,21 @@ pub struct ImportConflict {
     pub strategy_applied: ConflictStrategy,
 }
 
+/// Why a package is not brought in: nothing was written.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportRefused {
+    #[error("Package validation failed: {0}")]
+    Invalid(String),
+    /// Unsigned, or not what was signed.
+    #[error("Package signature verification failed — refusing import: {0}")]
+    Unsigned(String),
+    #[error(
+        "Skill '{name}' already exists in project (id: {id}). \
+         Use Merge or Replace strategy to override."
+    )]
+    Taken { name: String, id: Uuid },
+}
+
 /// Result of a skill import operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportResult {
@@ -123,6 +139,12 @@ pub struct ImportResult {
     pub was_merged: bool,
     /// Source project name (from package metadata).
     pub source_project: Option<String>,
+    /// The notes that were written, for the search and for those who follow the project.
+    #[serde(skip)]
+    pub notes: Vec<Note>,
+    /// The protocols that were written, for those who follow the project.
+    #[serde(skip)]
+    pub protocols: Vec<Protocol>,
 }
 
 // ============================================================================
@@ -131,164 +153,107 @@ pub struct ImportResult {
 
 /// Import a [`SkillPackage`] into a target project.
 ///
-/// # Process
-///
-/// 1. Validate the package (schema version, content)
-/// 2. Check for name conflicts with existing skills
-/// 3. Apply conflict strategy (Skip → abort, Merge → reuse, Replace → delete+create)
-/// 4. Create notes with new UUIDs in the target project
-/// 5. Encode decisions as context notes (since decisions require task linkage)
-/// 6. Create or reuse SkillNode with status `Imported`
-/// 7. Link all created entities as skill members
-/// 8. Create initial synapses between co-member notes
+/// Its notes, its decisions (as context notes: a decision goes with a task) and the lessons of its episodes become
+/// notes of the project, tied to each other by weak synapses, and members of the skill; its protocols come with it.
+/// All of the package is read before anything is written: one that cannot be read whole leaves nothing behind. A skill
+/// that is replaced goes last, once the other is there.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - Package validation fails
-/// - A conflict is detected with `ConflictStrategy::Skip`
-/// - Any database operation fails
+/// [`ImportRefused`] when the package is not one, is not signed, or bears a name that the project has already
+/// ([`ConflictStrategy::Skip`]); otherwise what the store could not write.
 pub async fn import_skill(
     package: &SkillPackage,
     target_project_id: Uuid,
     graph_store: &dyn GraphStore,
     conflict_strategy: ConflictStrategy,
 ) -> Result<ImportResult> {
-    // 1. Validate the package
     validate_package(package).map_err(|errors| {
         let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        anyhow::anyhow!("Package validation failed: {}", messages.join("; "))
+        ImportRefused::Invalid(messages.join("; "))
     })?;
+    // MANDATORY: a package that is not signed is refused.
+    let signed =
+        verify_package_signature(package).map_err(|e| ImportRefused::Unsigned(format!("{e}")))?;
+    tracing::info!(source_did = %signed.source_did, "Package signature verified successfully");
 
-    // 1b. Verify cryptographic signature — MANDATORY
-    // All packages must be signed. Unsigned packages are rejected.
-    verify_package_signature(package).map_err(|e| {
-        anyhow::anyhow!("Package signature verification failed — refusing import: {e}")
-    })?;
-    tracing::info!(
-        source_did = %package.signature.as_ref().unwrap().source_did,
-        "Package signature verified successfully"
-    );
-
-    // 2. Check for name conflicts
-    let existing_skill =
-        find_skill_by_name(graph_store, target_project_id, &package.skill.name).await?;
-
-    let (skill_id, was_merged, conflict) = match existing_skill {
-        Some(existing) => {
-            handle_conflict(
-                &existing,
-                &package.skill,
-                target_project_id,
-                graph_store,
-                conflict_strategy,
-            )
-            .await?
+    let existing = find_skill_by_name(graph_store, target_project_id, &package.skill.name).await?;
+    let conflict = existing.as_ref().map(|existing| ImportConflict {
+        skill_name: existing.name.clone(),
+        existing_skill_id: existing.id,
+        strategy_applied: conflict_strategy,
+    });
+    let (merged_into, replaced) = match (existing, conflict_strategy) {
+        (None, _) => (None, None),
+        (Some(existing), ConflictStrategy::Skip) => {
+            let (name, id) = (existing.name, existing.id);
+            return Err(ImportRefused::Taken { name, id }.into());
         }
-        None => {
-            // No conflict — create a new skill
-            let skill = create_imported_skill(package, target_project_id);
-            graph_store
-                .create_skill(&skill)
-                .await
-                .context("Failed to create imported skill")?;
-            (skill.id, false, None)
-        }
+        (Some(existing), ConflictStrategy::Merge) => (Some(existing.id), None),
+        (Some(existing), ConflictStrategy::Replace) => (None, Some(existing.id)),
     };
+    let skill = create_imported_skill(&package.skill, target_project_id);
+    let skill_id = merged_into.unwrap_or(skill.id);
 
-    // 4. Create notes with new UUIDs
-    let mut created_note_ids = Vec::with_capacity(package.notes.len());
-    for portable_note in &package.notes {
-        let note = portable_note_to_note(portable_note, target_project_id)?;
-        let note_id = note.id;
-        graph_store
-            .create_note(&note)
-            .await
-            .context("Failed to create imported note")?;
-        graph_store
-            .add_skill_member(skill_id, "note", note_id)
-            .await
-            .context("Failed to link note to skill")?;
-        created_note_ids.push(note_id);
+    let known = package.notes.iter();
+    let known = known.map(|note| portable_note_to_note(note, target_project_id));
+    let mut notes = known.collect::<Result<Vec<Note>>>()?;
+    for decision in &package.decisions {
+        let name = &package.skill.name;
+        notes.push(decision_to_note(decision, target_project_id, name)?);
     }
-
-    // 5. Encode decisions as context notes
-    let mut decisions_imported = 0;
-    for portable_decision in &package.decisions {
-        let note = decision_to_note(portable_decision, target_project_id, &package.skill.name)?;
-        let note_id = note.id;
-        graph_store
-            .create_note(&note)
-            .await
-            .context("Failed to create imported decision-as-note")?;
-        graph_store
-            .add_skill_member(skill_id, "note", note_id)
-            .await
-            .context("Failed to link decision-note to skill")?;
-        created_note_ids.push(note_id);
-        decisions_imported += 1;
-    }
-
-    // 6. Create initial synapses between all co-member notes
-    let synapses_created = create_import_synapses(graph_store, &created_note_ids).await?;
-
-    // 7. Import protocols (v2 only — skipped for v1 packages)
-    let protocols_imported = if !package.protocols.is_empty() {
-        import_protocols(&package.protocols, target_project_id, skill_id, graph_store).await?
-    } else {
-        0
-    };
-
-    // 7b. Import episodes as lesson notes (v3 only — skipped for v1/v2 packages)
-    let mut episodes_imported = 0;
-    for portable_episode in &package.episodes {
-        if let Some(lesson) = &portable_episode.lesson {
-            let note = episode_to_note(
-                portable_episode,
-                lesson,
-                target_project_id,
-                &package.skill.name,
-            )?;
-            let note_id = note.id;
-            graph_store
-                .create_note(&note)
-                .await
-                .context("Failed to create imported episode-lesson note")?;
-            graph_store
-                .add_skill_member(skill_id, "note", note_id)
-                .await
-                .context("Failed to link episode-lesson note to skill")?;
-            created_note_ids.push(note_id);
-            episodes_imported += 1;
+    let together: Vec<Uuid> = notes.iter().map(|note| note.id).collect();
+    for episode in &package.episodes {
+        if let Some(lesson) = &episode.lesson {
+            let name = &package.skill.name;
+            notes.push(episode_to_note(episode, lesson, target_project_id, name)?);
         }
     }
+    let protocols = package.protocols.iter();
+    let protocols = protocols.map(|p| portable_to_protocol(p, target_project_id, skill_id));
+    let protocols = protocols.collect::<Result<Vec<_>>>()?;
 
-    // 8. Update skill counts
-    let notes_created = package.notes.len();
-    if !was_merged {
-        // For newly created skills, update the counts
-        let mut skill = graph_store
-            .get_skill(skill_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Skill {} disappeared after creation", skill_id))?;
-        skill.note_count = created_note_ids.len() as i64;
-        skill.decision_count = 0; // decisions are encoded as notes
-        graph_store
-            .update_skill(&skill)
-            .await
-            .context("Failed to update skill counts")?;
+    if merged_into.is_none() {
+        let created = graph_store.create_skill(&skill).await;
+        created.context("Failed to create imported skill")?;
+    }
+    for note in &notes {
+        let created = graph_store.create_note(note).await;
+        created.context("Failed to create imported note")?;
+        let linked = graph_store.add_skill_member(skill_id, "note", note.id);
+        linked.await.context("Failed to link note to skill")?;
+    }
+    let synapses_created = create_import_synapses(graph_store, &together).await?;
+    for (protocol, states, transitions) in &protocols {
+        // Before its states: they are drawn from it, and one of no protocol is not written.
+        let created = graph_store.upsert_protocol(protocol).await;
+        created.context("Failed to create imported protocol")?;
+        for state in states {
+            let created = graph_store.upsert_protocol_state(state).await;
+            created.context("Failed to create imported protocol state")?;
+        }
+        for transition in transitions {
+            let created = graph_store.upsert_protocol_transition(transition).await;
+            created.context("Failed to create imported protocol transition")?;
+        }
+    }
+    if let Some(replaced) = replaced {
+        let deleted = graph_store.delete_skill(replaced).await;
+        deleted.context("Failed to delete existing skill for replacement")?;
     }
 
     Ok(ImportResult {
         skill_id,
-        notes_created,
-        decisions_imported,
+        notes_created: package.notes.len(),
+        decisions_imported: package.decisions.len(),
         synapses_created,
-        protocols_imported,
-        episodes_imported,
+        protocols_imported: protocols.len(),
+        episodes_imported: notes.len() - together.len(),
         conflict,
-        was_merged,
+        was_merged: merged_into.is_some(),
         source_project: package.metadata.source_project.clone(),
+        notes,
+        protocols: protocols.into_iter().map(|(of, _, _)| of).collect(),
     })
 }
 
@@ -296,110 +261,41 @@ pub async fn import_skill(
 // Internal helpers
 // ============================================================================
 
-/// Find a skill by name in a project.
-///
-/// Uses `list_skills` with a large limit and filters by name client-side.
-/// Not ideal for large skill counts, but sufficient for the typical case
-/// (projects have < 50 skills).
+/// The skill of a project that goes by a name. One of every project is not its own: an import neither goes into it nor
+/// takes its place.
 async fn find_skill_by_name(
     graph_store: &dyn GraphStore,
     project_id: Uuid,
     name: &str,
 ) -> Result<Option<SkillNode>> {
-    let (skills, _) = graph_store
-        .list_skills(Some(project_id), None, 200, 0)
-        .await?;
-    let normalized_name = name.trim().to_lowercase();
-    Ok(skills
-        .into_iter()
-        .find(|s| s.name.trim().to_lowercase() == normalized_name))
-}
-
-/// Handle a name conflict based on the chosen strategy.
-///
-/// Returns (skill_id, was_merged, conflict_info).
-async fn handle_conflict(
-    existing: &SkillNode,
-    portable_skill: &crate::skills::package::PortableSkill,
-    target_project_id: Uuid,
-    graph_store: &dyn GraphStore,
-    strategy: ConflictStrategy,
-) -> Result<(Uuid, bool, Option<ImportConflict>)> {
-    let conflict_info = ImportConflict {
-        skill_name: existing.name.clone(),
-        existing_skill_id: existing.id,
-        strategy_applied: strategy,
-    };
-
-    match strategy {
-        ConflictStrategy::Skip => {
-            Err(anyhow::anyhow!(
-                "Skill '{}' already exists in project (id: {}). Use Merge or Replace strategy to override.",
-                existing.name,
-                existing.id,
-            ))
-        }
-        ConflictStrategy::Merge => {
-            // Reuse the existing skill — new notes will be added to it
-            Ok((existing.id, true, Some(conflict_info)))
-        }
-        ConflictStrategy::Replace => {
-            // Delete the existing skill, create a fresh one
-            graph_store
-                .delete_skill(existing.id)
-                .await
-                .context("Failed to delete existing skill for replacement")?;
-
-            let package_stub = SkillPackage {
-                schema_version: 1,
-                metadata: crate::skills::package::PackageMetadata {
-                    format: crate::skills::package::FORMAT_ID.to_string(),
-                    exported_at: Utc::now(),
-                    source_project: None,
-                    stats: crate::skills::package::PackageStats {
-                        note_count: 0,
-                        decision_count: 0,
-                        trigger_count: portable_skill.trigger_patterns.len(),
-                        activation_count: 0,
-                    },
-                },
-                skill: portable_skill.clone(),
-                notes: vec![],
-                decisions: vec![],
-                protocols: vec![],
-                execution_history: None,
-                source: None,
-                episodes: Vec::new(),
-                distilled_episodes: Vec::new(),
-                package_trust: None,
-                privacy_report: None,
-                privacy_mode: None,
-                signature: None,
-            };
-            let skill = create_imported_skill(&package_stub, target_project_id);
-            let skill_id = skill.id;
-            graph_store
-                .create_skill(&skill)
-                .await
-                .context("Failed to create replacement skill")?;
-
-            Ok((skill_id, false, Some(conflict_info)))
+    const PAGE: usize = 1000;
+    let wanted = name.trim().to_lowercase();
+    let mut read = 0;
+    loop {
+        let page = graph_store.list_skills(Some(project_id), None, PAGE, read);
+        let (skills, total) = page.await?;
+        read += skills.len();
+        let last = skills.is_empty() || read >= total;
+        let its = skills
+            .into_iter()
+            .find(|s| s.project_id == Some(project_id) && s.name.trim().to_lowercase() == wanted);
+        if its.is_some() || last {
+            return Ok(its);
         }
     }
 }
 
 /// Create a SkillNode from a package for import.
-fn create_imported_skill(package: &SkillPackage, project_id: Uuid) -> SkillNode {
+fn create_imported_skill(portable: &PortableSkill, project_id: Uuid) -> SkillNode {
     let now = Utc::now();
     SkillNode {
         id: Uuid::new_v4(),
         project_id: Some(project_id),
-        name: package.skill.name.clone(),
-        description: package.skill.description.clone(),
+        name: portable.name.clone(),
+        description: portable.description.clone(),
         status: SkillStatus::Imported,
         // Sanitize FileGlob triggers: strip any leftover absolute paths from old packages
-        trigger_patterns: package
-            .skill
+        trigger_patterns: portable
             .trigger_patterns
             .iter()
             .map(|t| {
@@ -421,11 +317,11 @@ fn create_imported_skill(package: &SkillPackage, project_id: Uuid) -> SkillNode 
                 }
             })
             .collect(),
-        context_template: package.skill.context_template.clone(),
+        context_template: portable.context_template.clone(),
         energy: 0.0, // must prove itself
-        cohesion: package.skill.cohesion,
+        cohesion: portable.cohesion,
         coverage: 0,
-        note_count: 0, // updated after import
+        note_count: 0, // counted as they come in
         decision_count: 0,
         activation_count: 0,
         hit_rate: 0.0,
@@ -434,7 +330,7 @@ fn create_imported_skill(package: &SkillPackage, project_id: Uuid) -> SkillNode 
         fingerprint: None,
         imported_at: Some(now),
         is_validated: false,
-        tags: package.skill.tags.clone(),
+        tags: portable.tags.clone(),
         created_at: now,
         updated_at: now,
     }
@@ -445,10 +341,13 @@ fn portable_note_to_note(
     portable: &crate::skills::package::PortableNote,
     project_id: Uuid,
 ) -> Result<Note> {
+    let unread = |what: &str, said: &str, e: String| {
+        ImportRefused::Invalid(format!("Invalid {what} '{said}': {e}"))
+    };
     let note_type = NoteType::from_str(&portable.note_type)
-        .map_err(|e| anyhow::anyhow!("Invalid note type '{}': {}", portable.note_type, e))?;
+        .map_err(|e| unread("note type", &portable.note_type, e))?;
     let importance = NoteImportance::from_str(&portable.importance)
-        .map_err(|e| anyhow::anyhow!("Invalid importance '{}': {}", portable.importance, e))?;
+        .map_err(|e| unread("importance", &portable.importance, e))?;
 
     let now = Utc::now();
     let mut tags = portable.tags.clone();
@@ -667,156 +566,99 @@ fn episode_to_note(
     })
 }
 
-/// Import protocols from a v2 package into the target project.
-///
-/// For each `PortableProtocol`:
-/// 1. Create `ProtocolState` nodes with fresh UUIDs (name-based lookup for transitions)
-/// 2. Identify entry_state (Start type) and terminal_states (Terminal type)
-/// 3. Create the `Protocol` node linked to the project and skill
-/// 4. Create `ProtocolTransition` nodes, resolving state names to UUIDs
-///
-/// Returns the number of protocols successfully imported.
-async fn import_protocols(
-    portable_protocols: &[crate::skills::package::PortableProtocol],
-    target_project_id: Uuid,
+/// A protocol, its states, and how it goes from one to another.
+type WholeProtocol = (Protocol, Vec<ProtocolState>, Vec<ProtocolTransition>);
+
+/// A protocol of a package (v2), as the project will have it, with identifiers of its own. Its states go by their
+/// names in the package, and the transitions say those.
+fn portable_to_protocol(
+    portable: &PortableProtocol,
+    project_id: Uuid,
     skill_id: Uuid,
-    graph_store: &dyn GraphStore,
-) -> Result<usize> {
-    let mut count = 0;
+) -> Result<WholeProtocol> {
+    let protocol_id = Uuid::new_v4();
+    let unread =
+        |why: String| ImportRefused::Invalid(format!("protocol '{}': {why}", portable.name));
 
-    for portable in portable_protocols {
-        let protocol_id = Uuid::new_v4();
-
-        // 1. Create states with fresh UUIDs, build name → UUID map
-        let mut name_to_id: std::collections::HashMap<String, Uuid> =
-            std::collections::HashMap::new();
-        let mut entry_state_id: Option<Uuid> = None;
-        let mut terminal_state_ids: Vec<Uuid> = Vec::new();
-
-        for portable_state in &portable.states {
-            let state_type = StateType::from_str(&portable_state.state_type).map_err(|e| {
-                anyhow::anyhow!("Invalid state type '{}': {}", portable_state.state_type, e)
-            })?;
-
-            let state = ProtocolState {
-                id: Uuid::new_v4(),
-                protocol_id,
-                name: portable_state.name.clone(),
-                description: portable_state.description.clone(),
-                action: portable_state.action.clone(),
-                state_type,
-                sub_protocol_id: None,
-                completion_strategy: None,
-                on_failure_strategy: None,
-                generator_config: None,
-                prompt_fragment: None,
-                available_tools: None,
-                forbidden_actions: None,
-                state_timeout_secs: None,
-            };
-
-            if state_type == StateType::Start {
-                entry_state_id = Some(state.id);
-            }
-            if state_type == StateType::Terminal {
-                terminal_state_ids.push(state.id);
-            }
-
-            name_to_id.insert(state.name.clone(), state.id);
-
-            graph_store
-                .upsert_protocol_state(&state)
-                .await
-                .context("Failed to create imported protocol state")?;
-        }
-
-        // 2. Determine entry_state — use first state as fallback if no Start type found
-        let entry_state = entry_state_id.unwrap_or_else(|| {
-            portable
-                .states
-                .first()
-                .and_then(|s| name_to_id.get(&s.name).copied())
-                .unwrap_or_else(Uuid::new_v4)
+    let mut states = Vec::with_capacity(portable.states.len());
+    for state in &portable.states {
+        let kind = &state.state_type;
+        states.push(ProtocolState {
+            id: Uuid::new_v4(),
+            protocol_id,
+            name: state.name.clone(),
+            description: state.description.clone(),
+            action: state.action.clone(),
+            state_type: StateType::from_str(kind)
+                .map_err(|e| unread(format!("invalid state type '{kind}': {e}")))?,
+            sub_protocol_id: None,
+            completion_strategy: None,
+            on_failure_strategy: None,
+            generator_config: None,
+            prompt_fragment: None,
+            available_tools: None,
+            forbidden_actions: None,
+            state_timeout_secs: None,
         });
+    }
+    // The last that goes by a name, as a transition says it.
+    let named = |name: &str| states.iter().rev().find(|s| s.name == name).map(|s| s.id);
 
-        // 3. Parse category and relevance vector
-        let category =
-            ProtocolCategory::from_str(&portable.category).unwrap_or(ProtocolCategory::Business);
-
-        let relevance_vector = portable
-            .relevance_vector
-            .as_ref()
-            .map(|rv| RelevanceVector {
-                phase: rv.phase,
-                structure: rv.structure,
-                domain: rv.domain,
-                resource: rv.resource,
-                lifecycle: rv.lifecycle,
-            });
-
-        // 4. Create the Protocol node
-        let now = Utc::now();
-        let protocol = Protocol {
-            id: protocol_id,
-            name: portable.name.clone(),
-            description: portable.description.clone(),
-            project_id: Some(target_project_id),
-            skill_id: Some(skill_id),
-            entry_state,
-            terminal_states: terminal_state_ids,
-            protocol_category: category,
-            trigger_mode: crate::protocol::models::TriggerMode::Manual,
-            trigger_config: None,
-            relevance_vector,
-            last_triggered_at: None,
-            created_at: now,
-            updated_at: now,
+    let mut transitions = Vec::with_capacity(portable.transitions.len());
+    for transition in &portable.transitions {
+        // Validated: both are there.
+        let ends = (named(&transition.from_state), named(&transition.to_state));
+        let (Some(from_state), Some(to_state)) = ends else {
+            continue;
         };
-
-        graph_store
-            .upsert_protocol(&protocol)
-            .await
-            .context("Failed to create imported protocol")?;
-
-        // 5. Create transitions, resolving state names to UUIDs
-        for portable_transition in &portable.transitions {
-            let from_id = name_to_id.get(&portable_transition.from_state);
-            let to_id = name_to_id.get(&portable_transition.to_state);
-
-            if let (Some(&from), Some(&to)) = (from_id, to_id) {
-                let guard_expr = match &portable_transition.guard_expr {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(v) => Some(crate::protocol::guard::parse_guard(v).map_err(|e| {
-                        anyhow::anyhow!(
-                            "transition '{}' carries an invalid guard_expr: {e}",
-                            portable_transition.trigger
-                        )
-                    })?),
-                };
-                let transition = ProtocolTransition {
-                    id: Uuid::new_v4(),
-                    protocol_id,
-                    from_state: from,
-                    to_state: to,
-                    trigger: portable_transition.trigger.clone(),
-                    guard: portable_transition.guard.clone(),
-                    guard_expr,
-                };
-
-                graph_store
-                    .upsert_protocol_transition(&transition)
-                    .await
-                    .context("Failed to create imported protocol transition")?;
-            }
-            // Skip transitions with unresolvable state names (defensive — should not
-            // happen if the package was validated, but we don't want to abort the whole
-            // import for a single bad transition)
-        }
-
-        count += 1;
+        let guard_expr = match &transition.guard_expr {
+            None | Some(serde_json::Value::Null) => None,
+            Some(said) => Some(crate::protocol::guard::parse_guard(said).map_err(|e| {
+                let trigger = &transition.trigger;
+                unread(format!(
+                    "transition '{trigger}' carries an invalid guard_expr: {e}"
+                ))
+            })?),
+        };
+        transitions.push(ProtocolTransition {
+            id: Uuid::new_v4(),
+            protocol_id,
+            from_state,
+            to_state,
+            trigger: transition.trigger.clone(),
+            guard: transition.guard.clone(),
+            guard_expr,
+        });
     }
 
-    Ok(count)
+    let of_type = |kind: StateType| states.iter().filter(move |s| s.state_type == kind);
+    let entry = of_type(StateType::Start).next_back().or(states.first());
+    let relevance = portable.relevance_vector.as_ref();
+    let now = Utc::now();
+    let protocol = Protocol {
+        id: protocol_id,
+        name: portable.name.clone(),
+        description: portable.description.clone(),
+        project_id: Some(project_id),
+        skill_id: Some(skill_id),
+        entry_state: entry.map_or_else(Uuid::new_v4, |state| state.id),
+        terminal_states: of_type(StateType::Terminal).map(|s| s.id).collect(),
+        protocol_category: ProtocolCategory::from_str(&portable.category)
+            .unwrap_or(ProtocolCategory::Business),
+        trigger_mode: crate::protocol::models::TriggerMode::Manual,
+        trigger_config: None,
+        relevance_vector: relevance.map(|rv| RelevanceVector {
+            phase: rv.phase,
+            structure: rv.structure,
+            domain: rv.domain,
+            resource: rv.resource,
+            lifecycle: rv.lifecycle,
+        }),
+        last_triggered_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    Ok((protocol, states, transitions))
 }
 
 /// Create bidirectional synapses between all pairs of imported notes.

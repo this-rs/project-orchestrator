@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{act, add, create, delete, list, read, remove, run, serve, update};
+use super::{act, add, create, delete, list, read, remove, run, said, serve, update, within};
 use super::{
     Act, Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Remove, Resource, Result, Run,
     Served, Update, Written,
@@ -70,8 +70,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
                 .put(update::<Personas>)
                 .delete(delete::<Personas>),
         )
-        .route("/api/personas/import", post(import))
         .with_state(serve(state, Personas(store())));
+    let import = Router::new()
+        .route("/api/personas/import", post(import))
+        .with_state(serve(state, Import(state.clone())));
     let global = Router::new()
         .route("/api/personas/global", get(list::<Global>))
         .with_state(serve(state, Global(store())));
@@ -150,6 +152,7 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         )
         .with_state(serve(state, Link(store(), To::FeatureGraph)));
     let routes = personas
+        .merge(import)
         .merge(global)
         .merge(of_file)
         .merge(from_code)
@@ -172,21 +175,13 @@ fn event(persona: Uuid, action: CrudAction) -> CrudEvent {
     CrudEvent::new(EntityType::Persona, action, persona.to_string())
 }
 
-/// What is told of one, to those who follow its project when it has one.
-fn of_project(event: CrudEvent, persona: &PersonaNode) -> CrudEvent {
-    match persona.project_id {
-        Some(project) => event.with_project_id(project.to_string()),
-        None => event,
-    }
-}
-
 fn made(persona: &PersonaNode) -> CrudEvent {
     let told = event(persona.id, CrudAction::Created).with_payload(json!({
         "name": persona.name,
         "project_id": persona.project_id,
         "origin": format!("{:?}", persona.origin),
     }));
-    of_project(told, persona)
+    told.in_project(persona.project_id)
 }
 
 /// The persona that a path names.
@@ -229,23 +224,6 @@ fn new_persona(project: Option<Uuid>, name: String, origin: PersonaOrigin) -> Pe
 const MAX_NAME_LEN: usize = 200;
 const MAX_DESCRIPTION_LEN: usize = 10_000;
 const MAX_SYSTEM_PROMPT_LEN: usize = 50_000;
-
-fn within(what: &str, text: &str, most: usize) -> Result<()> {
-    let length = text.len();
-    match length > most {
-        true => Err(AppError::BadRequest(format!(
-            "{what} too long ({length} > {most} chars)"
-        ))),
-        false => Ok(()),
-    }
-}
-
-fn said(what: &str, text: &str) -> Result<()> {
-    match text.trim().is_empty() {
-        true => Err(AppError::BadRequest(format!("{what} cannot be empty"))),
-        false => Ok(()),
-    }
-}
 
 /// What a request says of a persona in words.
 fn check(name: Option<&str>, description: Option<&str>, prompt: Option<&str>) -> Result<()> {
@@ -404,7 +382,7 @@ impl Update for Personas {
             })),
         };
         Ok(Written {
-            events: vec![of_project(told, &now)],
+            events: vec![told.in_project(now.project_id)],
             answer: now,
         })
     }
@@ -921,6 +899,8 @@ impl Read for Package {
     }
 }
 
+struct Import(OrchestratorState);
+
 /// Request to bring a package to a project
 #[derive(Deserialize)]
 struct ImportPersonaBody {
@@ -931,16 +911,18 @@ struct ImportPersonaBody {
     conflict_strategy: Option<String>,
 }
 
-/// `POST` of a package: 201 when it makes a persona, 200 when there is one already.
+/// `POST` of a package: 201 when it makes a persona, 200 when there is one already. What the persona knows is found by
+/// the search, as if it had been written here.
 async fn import(
-    State(served): State<Served<Personas>>,
+    State(served): State<Served<Import>>,
     Json(req): Json<ImportPersonaBody>,
 ) -> Result<(StatusCode, Json<PersonaImportResult>)> {
-    let store = &*served.resource.0;
+    let orchestrator = &served.resource.0.orchestrator;
+    let store = orchestrator.neo4j();
     let (project, package) = (req.project_id, req.package);
-    if store.get_project(project).await?.is_none() {
+    let Some(home) = store.get_project(project).await? else {
         return Err(AppError::NotFound(format!("Project {project} not found")));
-    }
+    };
     let (there, _) = store.list_personas(project, None, 1000, 0).await?;
     let same = there.into_iter().find(|p| p.name == package.persona.name);
     if let Some(same) = same {
@@ -985,6 +967,7 @@ async fn import(
         decisions_imported: 0,
         skills_linked: 0,
     };
+    let mut notes = Vec::with_capacity(package.notes.len());
     for note in package.notes {
         let kind = note.note_type.parse().unwrap_or(NoteType::Observation);
         let by = "persona-import".to_string();
@@ -996,7 +979,9 @@ async fn import(
             .add_persona_note(persona.id, made.id, note.weight)
             .await?;
         brought.notes_imported += 1;
+        notes.push(made);
     }
+    orchestrator.note_manager().introduce(notes).await;
     for decision in package.decisions {
         let made = DecisionNode {
             id: Uuid::new_v4(),
@@ -1016,6 +1001,7 @@ async fn import(
         store
             .add_persona_decision(persona.id, made.id, decision.weight)
             .await?;
+        served.tell(orchestrator.plan_manager().introduce(&made, &home).await);
         brought.decisions_imported += 1;
     }
     // Those of the project that go by the same name.

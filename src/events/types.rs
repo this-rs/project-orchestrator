@@ -62,9 +62,9 @@ pub enum EntityType {
     Alert,
     /// Adaptive knowledge agent — emitters: modules/personas.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Persona,
-    /// Emergent knowledge cluster — emitters: skill_handlers.rs (CRUD + member links + StatusChanged + split/merge)
+    /// Emergent knowledge cluster — emitters: modules/skills.rs (CRUD + member links + StatusChanged + split/merge)
     Skill,
-    /// FSM definition (states + transitions) — emitters: protocol_handlers.rs (CRUD + state/transition/skill links)
+    /// FSM definition (states + transitions) — emitters: protocol_handlers.rs (CRUD + state/transition/skill links), modules/skills.rs (Created: an import)
     Protocol,
     /// Code feature subgraph — emitters: code_handlers.rs (Created, Deleted)
     FeatureGraph,
@@ -378,6 +378,12 @@ impl CrudEvent {
     /// Set the project ID
     pub fn with_project_id(mut self, project_id: impl Into<String>) -> Self {
         self.project_id = Some(project_id.into());
+        self
+    }
+
+    /// The project whose followers it goes to; none: it goes to everyone.
+    pub fn in_project(mut self, project: Option<uuid::Uuid>) -> Self {
+        self.project_id = project.map(|project| project.to_string());
         self
     }
 }

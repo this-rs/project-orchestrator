@@ -24,11 +24,9 @@ use super::provider_handlers;
 use super::quota_handlers;
 use super::reason_handlers;
 use super::refs_handlers;
-use super::registry_handlers;
 use super::rfc_handlers;
 use super::routing_handlers;
 use super::sharing_handlers;
-use super::skill_handlers;
 use super::team_handlers;
 use super::trajectory_handlers;
 use super::update_handlers;
@@ -1233,68 +1231,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Read-only views of the measured schema and of a causal path between two nodes
         .route("/api/graph/schema", get(graph_handlers::get_schema_catalog))
         .route("/api/graph/path", get(graph_handlers::get_typed_path))
-        // ================================================================
-        // Skills (Neural Skills)
-        // ================================================================
-        .route(
-            "/api/skills",
-            get(skill_handlers::list_skills).post(skill_handlers::create_skill),
-        )
-        .route(
-            "/api/skills/search",
-            axum::routing::post(skill_handlers::search_skills),
-        )
-        .route(
-            "/api/skills/{skill_id}",
-            get(skill_handlers::get_skill)
-                .put(skill_handlers::update_skill)
-                .delete(skill_handlers::delete_skill),
-        )
-        .route(
-            "/api/skills/{skill_id}/members",
-            get(skill_handlers::get_skill_members).post(skill_handlers::add_skill_member),
-        )
-        .route(
-            "/api/skills/{skill_id}/members/{entity_type}/{entity_id}",
-            axum::routing::delete(skill_handlers::remove_skill_member),
-        )
-        .route(
-            "/api/skills/{skill_id}/activate",
-            post(skill_handlers::activate_skill),
-        )
-        .route(
-            "/api/skills/{skill_id}/export",
-            get(skill_handlers::export_skill),
-        )
-        .route("/api/skills/import", post(skill_handlers::import_skill))
-        .route(
-            "/api/skills/{skill_id}/health",
-            get(skill_handlers::get_skill_health),
-        )
-        .route(
-            "/api/skills/{skill_id}/split",
-            post(skill_handlers::split_skill),
-        )
-        .route("/api/skills/merge", post(skill_handlers::merge_skills))
-        // ================================================================
-        // Skill Registry (Pattern Federation)
-        // ================================================================
-        .route(
-            "/api/registry/publish",
-            post(registry_handlers::publish_skill),
-        )
-        .route(
-            "/api/registry/search",
-            get(registry_handlers::search_registry),
-        )
-        .route(
-            "/api/registry/{id}",
-            get(registry_handlers::get_published_skill),
-        )
-        .route(
-            "/api/registry/{id}/import",
-            post(registry_handlers::import_from_registry),
-        )
         // Chat references: suggestions for the `#` picker (additive, read-only)
         .route("/api/refs/search", get(refs_handlers::search_refs))
         .route("/api/refs/kinds", get(refs_handlers::ref_kinds))

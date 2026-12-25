@@ -46,8 +46,8 @@
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | —             | runner.rs                     |
 //! | Alert             | ✅      | —       | —       | —      | —        | —      | —             | (system-generated)            |
 //! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |
-//! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | skill_handlers.rs             |
-//! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | protocol_handlers.rs          |
+//! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/skills.rs             |
+//! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | protocol_handlers.rs, modules/skills.rs |
 //! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
 //! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |

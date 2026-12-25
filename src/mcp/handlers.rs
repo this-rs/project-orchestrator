@@ -5638,7 +5638,7 @@ impl ToolHandler {
             // ── P10: Skills (9 tools) ──────────────────────────────────
             "list_skills" => {
                 // `project_id` is OPTIONAL: `GET /api/skills` declares it as
-                // `Option<Uuid>` (`SkillsListQuery`, src/api/skill_handlers.rs) and
+                // `Option<Uuid>` (`SkillsListQuery`, src/modules/skills.rs) and
                 // documents that omitting it lists the transverse library, visible
                 // from every project. So push the parameter only when the caller
                 // gave it — never a sentinel, never an empty string. A value that

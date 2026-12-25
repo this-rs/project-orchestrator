@@ -601,6 +601,18 @@ impl Default for MockGraphStore {
 }
 
 impl MockGraphStore {
+    /// As the stores do whenever a member comes or goes: a skill says how many it holds of each kind.
+    async fn count_skill_members(&self, skill_id: Uuid) {
+        let members = self.skill_members.read().await;
+        let its = members.get(&skill_id).cloned().unwrap_or_default();
+        drop(members);
+        let held = |kind: &str| its.iter().filter(|(of, _)| of == kind).count() as i64;
+        if let Some(skill) = self.skills.write().await.get_mut(&skill_id) {
+            skill.note_count = held("note");
+            skill.decision_count = held("decision");
+        }
+    }
+
     /// One counted read of a store the anchor resolver goes through.
     pub fn count_read(&self) {
         self.store_reads
@@ -19089,17 +19101,9 @@ impl SkillStore for MockGraphStore {
         let list = members.entry(skill_id).or_default();
         if !list.contains(&entry) {
             list.push(entry);
-            // Update counters on the skill (consistent with Neo4j behavior)
-            drop(members);
-            let mut skills = self.skills.write().await;
-            if let Some(skill) = skills.get_mut(&skill_id) {
-                match entity_type {
-                    "note" => skill.note_count += 1,
-                    "decision" => skill.decision_count += 1,
-                    _ => {}
-                }
-            }
         }
+        drop(members);
+        self.count_skill_members(skill_id).await;
         Ok(())
     }
     async fn remove_skill_member(
@@ -19110,21 +19114,20 @@ impl SkillStore for MockGraphStore {
     ) -> anyhow::Result<bool> {
         let entry = (entity_type.to_string(), entity_id);
         let mut members = self.skill_members.write().await;
-        if let Some(list) = members.get_mut(&skill_id) {
-            let len_before = list.len();
-            list.retain(|e| e != &entry);
-            Ok(list.len() < len_before)
-        } else {
-            Ok(false)
-        }
+        let Some(list) = members.get_mut(&skill_id) else {
+            return Ok(false);
+        };
+        let len_before = list.len();
+        list.retain(|e| e != &entry);
+        let removed = list.len() < len_before;
+        drop(members);
+        self.count_skill_members(skill_id).await;
+        Ok(removed)
     }
     async fn remove_all_skill_members(&self, skill_id: Uuid) -> anyhow::Result<i64> {
-        let mut members = self.skill_members.write().await;
-        if let Some(list) = members.remove(&skill_id) {
-            Ok(list.len() as i64)
-        } else {
-            Ok(0)
-        }
+        let removed = self.skill_members.write().await.remove(&skill_id);
+        self.count_skill_members(skill_id).await;
+        Ok(removed.map_or(0, |list| list.len() as i64))
     }
     async fn get_skills_for_note(
         &self,
