@@ -413,6 +413,23 @@ pub fn test_bearer_token() -> String {
     format!("Bearer {}", token)
 }
 
+/// [`test_bearer_token`], for the agent of this conversation: its token is bound to it, and alive.
+pub fn agent_bearer(session: Uuid) -> String {
+    use crate::auth::jwt::{generate_session_token, AgentSessionBinding, Claims};
+    let session = session.to_string();
+    let binding = AgentSessionBinding {
+        session_id: session.clone(),
+        ceiling: None,
+        tool_profile: None,
+        third_party: false,
+    };
+    let agent = Claims::service_account("agent");
+    let secret = &test_auth_config().jwt_secret;
+    let (token, jti) = generate_session_token(&agent, Some(&binding), secret, 3600).unwrap();
+    crate::auth::agent_tokens::register(&jti, Some(&session));
+    format!("Bearer {token}")
+}
+
 // ============================================================================
 // Test data factories
 // ============================================================================

@@ -1136,7 +1136,7 @@ Admin operations.
 | backfill_note_embeddings_status | | Progress of the note-embedding backfill |
 | seed_prompt_fragments | `project_id` (req) | Seed the prompt fragments from the graph |
 | learning_metrics | `project_id` (req) | Learning metrics of one project |
-| get_learning_stats | | Global learning stats of the outcome tracker |
+| get_learning_stats | | What was thought of the results since the server started: how many said so, their mean, for each |
 | analyze_runner_feedback | `project_id` | Analyse the runner's feedback (all projects when omitted) |
 
 ## skill

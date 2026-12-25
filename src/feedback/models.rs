@@ -255,12 +255,12 @@ pub struct CreateFeedbackRequest {
     pub session_id: Option<Uuid>,
 }
 
-/// Query params for GET /api/feedback/stats
-#[derive(Debug, Deserialize)]
+/// What the feedback that is asked for is about: all of it when it says nothing.
+#[derive(Debug, Default, Deserialize)]
 pub struct FeedbackStatsQuery {
     /// Filter by target type
     #[serde(default)]
-    pub target_type: Option<String>,
+    pub target_type: Option<FeedbackTarget>,
     /// Filter by target ID
     #[serde(default)]
     pub target_id: Option<Uuid>,
@@ -269,18 +269,20 @@ pub struct FeedbackStatsQuery {
     pub project_id: Option<Uuid>,
 }
 
+impl FeedbackStatsQuery {
+    pub fn wants(&self, said: &ExplicitFeedback) -> bool {
+        let kind = self.target_type.as_ref();
+        kind.is_none_or(|kind| said.target_type == *kind)
+            && self.target_id.is_none_or(|id| said.target_id == id)
+            && self.project_id.is_none_or(|id| said.project_id == Some(id))
+    }
+}
+
 /// Query params for GET /api/feedback
 #[derive(Debug, Deserialize)]
 pub struct ListFeedbackQuery {
-    /// Filter by target type
-    #[serde(default)]
-    pub target_type: Option<String>,
-    /// Filter by target ID
-    #[serde(default)]
-    pub target_id: Option<Uuid>,
-    /// Filter by project
-    #[serde(default)]
-    pub project_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub about: FeedbackStatsQuery,
     /// Max results (default 50)
     #[serde(default = "default_limit")]
     pub limit: usize,

@@ -7,6 +7,7 @@ pub mod context;
 pub mod features;
 mod indexing;
 pub mod planner;
+mod report;
 pub mod runner;
 pub mod topology_hook;
 pub mod upkeep;

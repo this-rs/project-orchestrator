@@ -518,6 +518,13 @@ event: error             → {"message": "..."}
 - `GET /api/alerts` — What the server asks to look at, the most pressing first (project_id, workspace_slug)
 - `POST /api/alerts/{id}/acknowledge` — Somebody has seen it (acknowledged_by, optional)
 
+### Reports
+- `POST /api/wake` — An agent says that its task is over, and which files it changed (`/hooks/wake` is the same)
+- `POST /api/feedback` — What somebody thinks of a result, from -1 to 1 (a delivery is for a person to judge)
+- `GET /api/feedback`, `GET /api/feedback/stats` — What was said since the server started
+- `GET /api/retrieval-ledger` — What was looked for in what is known, and whether it was used
+- `GET /api/reactor/status` — How the server follows what happens
+
 ### Events WebSocket
 - `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
 - `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)

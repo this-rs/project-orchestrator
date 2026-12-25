@@ -11,7 +11,7 @@ use crate::neo4j::StoreCapabilities;
 use crate::orchestrator::{FileWatcher, Orchestrator};
 use crate::AuthConfig;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -2430,154 +2430,10 @@ async fn write_closed_execution(
     }
 }
 
-// ============================================================================
-// Retrieval ledger (PR1 of the mémoire mobilisable plan, 42d49a31)
-// ============================================================================
-
-/// Query of the retrieval-ledger route.
-#[derive(Debug, Deserialize)]
-pub struct RetrievalLedgerQuery {
-    /// How many recent events to return (default 20, capped at 200).
-    pub limit: Option<usize>,
-    /// One chat session: the aggregate and the events of that session only,
-    /// computed from the bounded journal (recent, not since start — the
-    /// response's `snapshot.window` says what it may have missed).
-    pub session_id: Option<Uuid>,
-}
-
-/// The retrieval ledger: the aggregate, and the last events.
-///
-/// The journal lives in memory (decision `8703a794`) and would otherwise be
-/// write-only: this route is what makes it a measurement rather than a counter
-/// nobody reads. It contains note identifiers and scores, never note bodies.
-pub async fn get_retrieval_ledger(
-    Query(params): Query<RetrievalLedgerQuery>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    use crate::notes::retrieval_ledger;
-
-    let limit = params.limit.unwrap_or(20).min(200);
-
-    if let Some(session_id) = params.session_id {
-        // Un seul verrou : l'agrégat et les événements décrivent le même état.
-        let (snapshot, events) = retrieval_ledger::session_view(session_id, limit);
-        return Ok(Json(serde_json::json!({
-            "snapshot": snapshot,
-            "derived": {
-                "calls_per_nonempty": snapshot.calls_per_nonempty(),
-                "mean_latency_ms": snapshot.mean_latency_ms(),
-                "cost_per_correct": snapshot.cost_per_correct(),
-            },
-            "recent": events,
-            "note": "per-session aggregate computed from the bounded in-memory journal: recent, not since start; `snapshot.window.evicted_total` > 0 means events of this session may have left the journal",
-        })));
-    }
-
-    let snapshot = retrieval_ledger::snapshot();
-    let events = retrieval_ledger::recent(limit);
-
-    Ok(Json(serde_json::json!({
-        "snapshot": snapshot,
-        // Les ratios ne se recalculent pas à la main : `null` veut dire « pas
-        // encore mesurable », jamais zéro.
-        "derived": {
-            "calls_per_nonempty": snapshot.calls_per_nonempty(),
-            "mean_latency_ms": snapshot.mean_latency_ms(),
-            "cost_per_correct": snapshot.cost_per_correct(),
-        },
-        "recent": events,
-        "note": "journal in-memory and bounded; `snapshot.dropped` > 0 means the measurement is incomplete",
-    })))
-}
-
 /// An empty or blank `workspace_slug` means "no filter" (the frontend sends
 /// an empty value for the "all workspaces" lane).
 pub(crate) fn normalize_slug(slug: Option<&str>) -> Option<&str> {
     slug.map(str::trim).filter(|s| !s.is_empty())
-}
-
-// ============================================================================
-// Webhooks
-// ============================================================================
-
-/// Wake callback from an agent
-#[derive(Deserialize)]
-pub struct WakeRequest {
-    pub task_id: Uuid,
-    pub success: bool,
-    pub summary: String,
-    pub files_modified: Option<Vec<String>>,
-}
-
-#[derive(Serialize)]
-pub struct WakeResponse {
-    pub acknowledged: bool,
-}
-
-/// Handle wake callback from agent
-pub async fn wake(
-    State(state): State<OrchestratorState>,
-    Json(req): Json<WakeRequest>,
-) -> Result<Json<WakeResponse>, AppError> {
-    state
-        .orchestrator
-        .handle_task_completion(
-            req.task_id,
-            req.success,
-            &req.summary,
-            &req.files_modified.unwrap_or_default(),
-        )
-        .await?;
-
-    Ok(Json(WakeResponse { acknowledged: true }))
-}
-
-// ============================================================================
-// Internal Events (MCP → HTTP bridge) — DEPRECATED, use NATS instead
-// ============================================================================
-
-/// POST /internal/events — Receive a CrudEvent from the MCP server and broadcast it.
-///
-/// **DEPRECATED**: This endpoint was used by `EventNotifier` (HTTP bridge) before
-/// NATS-based inter-process sync was added. Use `NATS_URL` for cross-instance
-/// event delivery instead. This endpoint will be removed in a future version.
-pub async fn receive_event(
-    State(state): State<OrchestratorState>,
-    Json(event): Json<crate::events::CrudEvent>,
-) -> Result<StatusCode, AppError> {
-    tracing::debug!(
-        entity_type = ?event.entity_type,
-        action = ?event.action,
-        entity_id = %event.entity_id,
-        "Received internal event from MCP"
-    );
-    state.event_bus.emit(event);
-    Ok(StatusCode::OK)
-}
-
-// ============================================================================
-// Event reactor
-// ============================================================================
-
-/// GET /api/reactor/status — EventReactor health and statistics.
-///
-/// Returns the reactor's running state and event processing counters.
-pub async fn reactor_status(State(state): State<OrchestratorState>) -> Json<serde_json::Value> {
-    match state.reactor_counters.get() {
-        Some(counters) => {
-            let stats = counters.snapshot(0, 0);
-            Json(serde_json::json!({
-                "running": stats.running,
-                "events_received": stats.events_received,
-                "events_matched": stats.events_matched,
-                "handlers_invoked": stats.handlers_invoked,
-                "handler_errors": stats.handler_errors,
-            }))
-        }
-        None => Json(serde_json::json!({
-            "running": false,
-            "error": "reactor not initialized",
-        })),
-    }
 }
 
 // ============================================================================

@@ -8,33 +8,13 @@ use tower::ServiceExt;
 use crate::neo4j::mock::MockGraphStore;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
-use crate::test_helpers::{router_with_auth, test_bearer_token};
+use crate::test_helpers::{agent_bearer, router_with_auth, test_bearer_token};
 
 async fn body_json(resp: axum::http::Response<Body>) -> serde_json::Value {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
-}
-
-/// A bound, live agent token for `session`.
-fn agent_bearer(session: uuid::Uuid) -> String {
-    let claims = crate::auth::jwt::Claims::service_account("agent");
-    let binding = crate::auth::jwt::AgentSessionBinding {
-        session_id: session.to_string(),
-        ceiling: None,
-        tool_profile: None,
-        third_party: false,
-    };
-    let (token, jti) = crate::auth::jwt::generate_session_token(
-        &claims,
-        Some(&binding),
-        &crate::test_helpers::test_auth_config().jwt_secret,
-        3600,
-    )
-    .unwrap();
-    crate::auth::agent_tokens::register(&jti, Some(&session.to_string()));
-    format!("Bearer {token}")
 }
 
 /// Provenance: a note a chat session writes names the agent behind it — the same
