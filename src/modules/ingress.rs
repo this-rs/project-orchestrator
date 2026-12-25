@@ -31,6 +31,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use super::{Domain, Entity};
 use crate::api::handlers::OrchestratorState;
 use crate::ingress::rule::{self, Rule, MIN_SECRET_BYTES};
 use crate::ingress::{ExternalEvent, IngressOutcome};
@@ -40,11 +41,33 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    routing::post,
+    Json, Router,
 };
 use chrono::Utc;
 use futures::StreamExt;
 use uuid::Uuid;
+
+pub(super) fn open_domain(state: &OrchestratorState) -> Domain {
+    let entities = match state.ingress.config.enabled {
+        true => bounded_public_routes(state),
+        false => Vec::new(),
+    };
+    Domain {
+        name: "ingress",
+        entities,
+    }
+}
+
+fn bounded_public_routes(state: &OrchestratorState) -> Vec<Entity> {
+    let events = Router::new()
+        .route(
+            "/hooks/events/{source}/{trigger_id}",
+            post(receive_external_event),
+        )
+        .with_state(state.clone());
+    vec![Entity::new("external_event", "external_events", events)]
+}
 
 /// Marge de la requête entière au-delà du délai de lecture du corps (lecture du
 /// déclencheur, réservation, journal).
@@ -152,7 +175,7 @@ async fn read_body(
 }
 
 /// POST /hooks/events/{source}/{trigger_id} — reçoit une livraison externe.
-pub async fn receive_external_event(
+async fn receive_external_event(
     State(state): State<OrchestratorState>,
     Path((source, trigger_id)): Path<(String, String)>,
     headers: HeaderMap,

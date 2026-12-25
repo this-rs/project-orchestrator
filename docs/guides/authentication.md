@@ -664,7 +664,7 @@ What a person gives to a tool that calls this server for them over HTTP (`/mcp`)
 
 | Request | Answer |
 |---------|--------|
-| `POST /auth/mcp-tokens` `{label, expiry_days?, scope?}` | `{token, jti, label, scope, expires_at}`: the token is shown once. 90 days by default, 365 at most. `403` to an agent and to a tool |
+| `POST /auth/mcp-tokens` `{label, expiry_days?, scope?}` | `{token, jti, label, scope, expires_at}`: the token is shown once. 90 days by default, 365 at most. `scope`: [what it can do](#what-a-token-can-do), `400` for one that does not exist. `403` to an agent and to a tool |
 | `GET /auth/mcp-tokens` | those of the person, ended ones included: `[{jti, user_id, label, scope, expires_at, created_at, revoked}]` |
 | `DELETE /auth/mcp-tokens/{jti}` | `204`: it opens nothing any more. `404` when it is not theirs |
 | `DELETE /auth/mcp-tokens` | `{purged}`: forgets those that are revoked or expired |
@@ -690,6 +690,8 @@ These routes are accessible without a JWT token:
 | `/auth/oidc/callback`, `/auth/google/callback` | OIDC code exchange |
 | `/auth/refresh`, `/auth/logout`, `/auth/ws-ticket` | The session: authenticated by the cookie |
 | `/ws/events`, `/ws/activity`, `/ws/chat/{session_id}`, `/ws/run/{run_id}` | WebSockets (cookie, or `?ticket=`) |
+| `/.well-known/oauth-*`, `/oauth/*` | How a program asks for the tools; only with `remote_mcp.enabled` |
+| `/hooks/events/{source}/{trigger_id}` | Events from elsewhere, signed; only with `ingress.enabled` |
 
 ### Protected Routes (JWT required)
 
@@ -729,6 +731,62 @@ When `auth_config` is `None` (no `auth` section in `config.yaml`), the middlewar
 | `name` | `Anonymous` |
 
 This allows the entire API to function without authentication for local development. The anonymous user ID is deterministic (nil UUID) and consistent across all requests.
+
+---
+
+## Tools Called From Elsewhere (`/mcp`)
+
+A program on another machine (claude.ai, Claude Code) can use the MCP tools of this server in the name of a person. It is off by
+default, and nothing here says that it exists.
+
+```yaml
+server:
+  public_url: "https://po.example.com"   # where this server is, for whoever is elsewhere
+remote_mcp:
+  enabled: true                          # or REMOTE_MCP_ENABLED=true
+  session_ttl_secs: 3600                 # a session that says nothing for that long is over
+  rate_limit:                            # of each token
+    max_requests: 120
+    window_secs: 60
+  origin_allowlist: ["https://claude.ai", "https://claude.com"]   # pages of a browser that can call it
+```
+
+Put it behind HTTPS: the token goes with each request.
+
+### How a Program Gets a Token
+
+- **It asks a person** (OAuth 2.1, an authorization code with PKCE). Give it the address `https://po.example.com/mcp`: it finds the
+  rest by itself (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`), registers
+  (`POST /oauth/register`), and opens the page `/oauth/authorize` in the browser of the person. The page says as whom, where the
+  answer goes and what is asked; only its button gives a code, good once, for 2 minutes (`POST /oauth/token`). The token lasts 30
+  days, and is listed with the others.
+- **A person gives it one**: `POST /auth/mcp-tokens`, or the settings screen.
+
+### What a Token Can Do
+
+It acts as the person who gave it, within its scope:
+
+| `scope` | |
+|---------|---|
+| `mcp:read` | It reads. Whatever writes is refused (`403`), by a tool as by any other route |
+| `mcp:read mcp:write` | Both. It is what is given when nothing is asked |
+
+Never, whatever its scope: what [only a person decides](#protected-routes-jwt-required). It plugs in no engine, gives no consent, no
+role and no token. It answers a request for a permission in the name of the person, this time or for the session, and never for good.
+A person ends it at any time (`DELETE /auth/mcp-tokens/{jti}`), and it opens nothing from the next request on.
+
+### Calling a Tool
+
+`POST /mcp` takes one JSON-RPC message, with `Authorization: Bearer <token>`. `initialize` opens a session, whose id comes in
+`Mcp-Session-Id` and goes with what follows.
+
+| Answer | |
+|--------|---|
+| `404` | The session is over, or was never there: open another |
+| `403` | The session is somebody else's, or the page that calls is not in `origin_allowlist` |
+| `429` | The token has used what it can ask in a minute; `Retry-After` says when to come back |
+
+`DELETE /mcp` ends the session. There is no stream to `GET` (`405`): nothing is sent that was not asked.
 
 ---
 

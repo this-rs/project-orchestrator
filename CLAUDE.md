@@ -511,7 +511,8 @@ event: error             → {"message": "..."}
 - `POST /auth/oidc/native/begin`, `/complete` — The same, from the desktop application
 - `POST /auth/refresh`, `/auth/logout` — For the cookie: another token, or the end of the session
 - `POST /auth/ws-ticket` — What opens a WebSocket for a client whose upgrades carry no cookie
-- `GET /auth/me`, `/auth/mcp-tokens` — The account, and the tokens it gives to tools (protected)
+- `GET /auth/me`, `/auth/mcp-tokens` — The account, and the tokens it gives to tools (protected; `scope`: `mcp:read`, `mcp:write`)
+- `POST|DELETE /mcp`, `/oauth/*`, `/.well-known/oauth-*` — The tools for a program that is elsewhere (`remote_mcp.enabled`)
 
 ### Cockpit
 - `GET /api/attention` — Everything that waits for somebody (workspace_slug filter)

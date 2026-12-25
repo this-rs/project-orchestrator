@@ -7,7 +7,6 @@ mod chat_times_tests;
 #[cfg(test)]
 mod decision_global_tests;
 pub mod handlers;
-pub mod ingress_handlers;
 #[cfg(test)]
 mod journal_ws_tests;
 #[cfg(test)]

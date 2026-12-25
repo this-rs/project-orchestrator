@@ -113,12 +113,29 @@ pub async fn require_auth(
     enforce_token_policy(&state, auth_config, &claims, req.uri().path()).await?;
 
     // 4b. An agent's session token never reaches the routes that decide what
-    //     agents may do or where a project's content may be sent.
-    if claims.is_agent_session() && is_human_only_mutation(req.method(), req.uri().path()) {
+    //     agents may do or where a project's content may be sent; neither does
+    //     the token that a person gave to a tool. The tool answers a permission
+    //     prompt all the same, in their name: its route refuses that it does so
+    //     for good (review of #714).
+    let path = req.uri().path();
+    let for_a_person = is_human_only_mutation(req.method(), path);
+    let a_tool = claims.is_mcp_token() && !answers_a_prompt(path);
+    if for_a_person && (claims.is_agent_session() || a_tool) {
         return Err(AppError::Forbidden(
-            "this route requires a human session; an agent session token cannot change \
-             providers, consent, roles, model policy or chat permissions"
+            "this route requires a human session; neither an agent session token nor that of \
+             a tool can change providers, consent, roles, model policy or chat permissions"
                 .to_string(),
+        ));
+    }
+    // A tool asks the routes of this server for what it does: each of these requests comes
+    // through here, and a token that only reads stops there.
+    let reads = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if claims.only_reads() && !reads && req.uri().path() != "/mcp" {
+        return Err(AppError::Forbidden(
+            "this token only reads: whoever gave it to this tool chose `mcp:read`".to_string(),
         ));
     }
 
@@ -446,12 +463,17 @@ pub fn is_human_only_mutation(method: &axum::http::Method, path: &str) -> bool {
                 || path.contains(HUMAN_ONLY_PROJECT_NETWORK_TOOLS)))
         // Answering a permission prompt IS the human's decision: an agent that
         // could post it would approve its own tool calls.
-        || (path.starts_with("/api/chat/sessions/") && path.contains("/permissions/"))
+        || answers_a_prompt(path)
         // How a conversation is routed is the person's menu: an agent that could
         // change it would pick its own model.
         || (path.starts_with("/api/chat/sessions/") && path.ends_with(HUMAN_ONLY_PROJECT_ROUTING))
         // Same menu, same reason: how hard its model thinks is not the agent's to set.
         || (path.starts_with("/api/chat/sessions/") && path.ends_with("/effort"))
+}
+
+/// `/api/chat/sessions/{id}/permissions/{request_id}`.
+fn answers_a_prompt(path: &str) -> bool {
+    path.starts_with("/api/chat/sessions/") && path.contains("/permissions/")
 }
 
 /// The session id a `/api/chat/sessions/{id}[/...]` path acts on, if it is one.

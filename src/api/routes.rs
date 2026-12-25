@@ -12,11 +12,7 @@ use super::ws_handlers;
 use super::ws_run_handler;
 use crate::auth::middleware::require_auth;
 use axum::http::{header, Method};
-use axum::{
-    middleware::from_fn_with_state,
-    routing::{get, post},
-    Router,
-};
+use axum::{middleware::from_fn_with_state, routing::get, Router};
 use tower_http::cors::CorsLayer;
 #[cfg(not(feature = "embedded-frontend"))]
 use tower_http::services::ServeDir;
@@ -102,22 +98,10 @@ pub(crate) fn create_router_with_gate_configured(
 ) -> Router {
     let cors = build_cors(&state);
 
-    // Remote MCP is opt-in: the /mcp transport and OAuth 2.1 AS routes are only
-    // mounted when explicitly enabled in config. When disabled, requests to /mcp
-    // and /oauth/* fall through to the 404/SPA fallback — no exposure by default.
-    let remote_mcp_enabled = state.remote_mcp.enabled;
-
+    // What is off by default is not mounted, and answers like an unknown path: the tools over
+    // HTTP (`remote_mcp.enabled`), and the events that come from outside (`ingress.enabled`).
     let public = crate::modules::public_routes(&state);
-    // External events ingestion is opt-in too (`ingress.enabled`, off by default):
-    // when off, the route is not mounted and answers exactly like an unknown path.
-    // It joins the bounded group: it writes to Neo4j and needs a deadline too.
-    let mut bounded_public = crate::modules::sign_in_routes(&state);
-    if remote_mcp_enabled {
-        bounded_public = bounded_public.merge(remote_mcp_public_routes());
-    }
-    if state.ingress.config.enabled {
-        bounded_public = bounded_public.merge(ingress_routes());
-    }
+    let bounded_public = crate::modules::bounded_public_routes(&state);
 
     // Public routes that reach Neo4j get their own deadline: they are unauthenticated,
     // so nothing else bounded them, and a saturated pool turned them into multi-minute
@@ -147,12 +131,7 @@ pub(crate) fn create_router_with_gate_configured(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(60);
-    let mut protected = crate::modules::routes(&state);
-    if remote_mcp_enabled {
-        // Merge BEFORE the require_auth layer so /mcp stays authenticated.
-        protected = protected.merge(remote_mcp_protected_routes());
-    }
-    let protected = protected
+    let protected = crate::modules::routes(&state)
         .layer(from_fn_with_state(state.clone(), require_auth))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
@@ -344,60 +323,6 @@ fn build_cors(state: &OrchestratorState) -> CorsLayer {
 // ============================================================================
 // Public routes (no authentication required)
 // ============================================================================
-
-/// Routes accessible without authentication.
-///
-/// Includes: health check, OAuth login/callback, webhook endpoints, internal events.
-/// Remote MCP public routes — OAuth 2.1 Authorization Server + discovery.
-///
-/// Mounted only when `remote_mcp.enabled` is true (see `create_router`). Public
-/// per the OAuth/MCP spec: discovery metadata, Dynamic Client Registration,
-/// authorize (user auth happens via the refresh cookie inside), token exchange
-/// (PKCE). See src/auth/oauth_server.rs.
-fn remote_mcp_public_routes() -> Router<OrchestratorState> {
-    Router::new()
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(crate::auth::oauth_server::authorization_server_metadata),
-        )
-        .route(
-            "/.well-known/oauth-protected-resource",
-            get(crate::auth::oauth_server::protected_resource_metadata),
-        )
-        .route(
-            "/oauth/register",
-            post(crate::auth::oauth_server::register_client),
-        )
-        .route(
-            "/oauth/authorize",
-            get(crate::auth::oauth_server::authorize)
-                .post(crate::auth::oauth_server::authorize_consent),
-        )
-        .route("/oauth/token", post(crate::auth::oauth_server::token))
-}
-
-/// Remote MCP protected routes — the Streamable HTTP transport itself.
-///
-/// Mounted only when `remote_mcp.enabled` is true (see `create_router`) and kept
-/// UNDER the `require_auth` layer. POST = JSON-RPC messages, GET = SSE stream,
-/// DELETE = session termination. See src/mcp/http_transport.rs.
-fn remote_mcp_protected_routes() -> Router<OrchestratorState> {
-    Router::new().route(
-        "/mcp",
-        post(crate::mcp::http_transport::mcp_post)
-            .get(crate::mcp::http_transport::mcp_get)
-            .delete(crate::mcp::http_transport::mcp_delete),
-    )
-}
-
-/// The public ingress route: guarded by the trigger's HMAC secret, never behind
-/// `require_auth`, with its own limits (see `src/api/ingress_handlers.rs`).
-fn ingress_routes() -> Router<OrchestratorState> {
-    Router::new().route(
-        "/hooks/events/{source}/{trigger_id}",
-        post(crate::api::ingress_handlers::receive_external_event),
-    )
-}
 
 /// Public WebSocket upgrades.
 ///
