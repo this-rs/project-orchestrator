@@ -3455,34 +3455,10 @@ impl ToolHandler {
             }
 
             "advance_rfc" => {
-                // Get note → extract rfc-run:UUID tag → fire transition
-                let note_id = extract_id(args, "note_id")?;
-                let trigger = extract_string(args, "trigger")?;
-
-                // 1. Get the note to find the run ID from tags
-                let note = http.get(&format!("/api/notes/{}", note_id)).await?;
-                let tags = note
-                    .get("tags")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let run_id = tags
-                    .iter()
-                    .filter_map(|t| t.as_str())
-                    .find(|t| t.starts_with("rfc-run:"))
-                    .map(|t| t.trim_start_matches("rfc-run:").to_string())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Note {} has no rfc-run:UUID tag — not an RFC with a lifecycle run",
-                            note_id
-                        )
-                    })?;
-
-                // 2. Fire transition on the run
-                let body = json!({"trigger": trigger});
-                let result = http
-                    .post(&format!("/api/protocols/runs/{}/transition", run_id), &body)
-                    .await?;
+                let rfc = extract_id(args, "note_id")?;
+                let action = extract_string(args, "trigger")?;
+                let uri = format!("/api/rfcs/{rfc}/transition");
+                let result = http.post(&uri, &json!({"action": action})).await?;
                 Ok(Some(result))
             }
 
@@ -3510,7 +3486,10 @@ impl ToolHandler {
                         "note_id": note_id.to_string(),
                         "note_type": note.get("note_type"),
                         "content_preview": note.get("content").and_then(|c| c.as_str()).map(|c| {
-                            if c.len() > 200 { format!("{}...", &c[..200]) } else { c.to_string() }
+                            match c.char_indices().nth(200) {
+                                Some((end, _)) => format!("{}...", &c[..end]),
+                                None => c.to_string(),
+                            }
                         }),
                         "rfc_run": run,
                         "tags": note.get("tags"),
@@ -5638,7 +5617,7 @@ impl ToolHandler {
             // ── P10: Skills (9 tools) ──────────────────────────────────
             "list_skills" => {
                 // `project_id` is OPTIONAL: `GET /api/skills` declares it as
-                // `Option<Uuid>` (`SkillsListQuery`, src/api/skill_handlers.rs) and
+                // `Option<Uuid>` (`SkillsListQuery`, src/modules/skills.rs) and
                 // documents that omitting it lists the transverse library, visible
                 // from every project. So push the parameter only when the caller
                 // gave it — never a sentinel, never an empty string. A value that

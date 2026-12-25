@@ -283,16 +283,9 @@ pub async fn get_activity_snapshot(
     }
 
     // ── Protocol runs ────────────────────────────────────────────────────
-    let (protocol_runs_raw, _total) = graph
-        .list_all_protocol_runs(
-            Some(crate::protocol::RunStatus::Running),
-            params.project_id,
-            params.workspace_slug.as_deref(),
-            limit,
-            0,
-        )
-        .await
-        .map_err(AppError::Internal)?;
+    let workspace = params.workspace_slug.as_deref();
+    let at_work = crate::protocol::rfc::at_work(&*graph, params.project_id, workspace, limit);
+    let protocol_runs_raw = at_work.await.map_err(AppError::Internal)?;
     let mut protocol_cache: std::collections::HashMap<Uuid, Option<crate::protocol::Protocol>> =
         std::collections::HashMap::new();
     let mut protocol_runs = Vec::with_capacity(protocol_runs_raw.len());

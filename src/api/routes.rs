@@ -19,16 +19,12 @@ use super::mcp_federation_handlers;
 use super::network_tools_handlers;
 use super::neural_routing_handlers;
 use super::project_handlers;
-use super::protocol_handlers;
 use super::provider_handlers;
 use super::quota_handlers;
 use super::reason_handlers;
 use super::refs_handlers;
-use super::registry_handlers;
-use super::rfc_handlers;
 use super::routing_handlers;
 use super::sharing_handlers;
-use super::skill_handlers;
 use super::team_handlers;
 use super::trajectory_handlers;
 use super::update_handlers;
@@ -1233,171 +1229,9 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Read-only views of the measured schema and of a causal path between two nodes
         .route("/api/graph/schema", get(graph_handlers::get_schema_catalog))
         .route("/api/graph/path", get(graph_handlers::get_typed_path))
-        // ================================================================
-        // Skills (Neural Skills)
-        // ================================================================
-        .route(
-            "/api/skills",
-            get(skill_handlers::list_skills).post(skill_handlers::create_skill),
-        )
-        .route(
-            "/api/skills/search",
-            axum::routing::post(skill_handlers::search_skills),
-        )
-        .route(
-            "/api/skills/{skill_id}",
-            get(skill_handlers::get_skill)
-                .put(skill_handlers::update_skill)
-                .delete(skill_handlers::delete_skill),
-        )
-        .route(
-            "/api/skills/{skill_id}/members",
-            get(skill_handlers::get_skill_members).post(skill_handlers::add_skill_member),
-        )
-        .route(
-            "/api/skills/{skill_id}/members/{entity_type}/{entity_id}",
-            axum::routing::delete(skill_handlers::remove_skill_member),
-        )
-        .route(
-            "/api/skills/{skill_id}/activate",
-            post(skill_handlers::activate_skill),
-        )
-        .route(
-            "/api/skills/{skill_id}/export",
-            get(skill_handlers::export_skill),
-        )
-        .route("/api/skills/import", post(skill_handlers::import_skill))
-        .route(
-            "/api/skills/{skill_id}/health",
-            get(skill_handlers::get_skill_health),
-        )
-        .route(
-            "/api/skills/{skill_id}/split",
-            post(skill_handlers::split_skill),
-        )
-        .route("/api/skills/merge", post(skill_handlers::merge_skills))
-        // ================================================================
-        // Skill Registry (Pattern Federation)
-        // ================================================================
-        .route(
-            "/api/registry/publish",
-            post(registry_handlers::publish_skill),
-        )
-        .route(
-            "/api/registry/search",
-            get(registry_handlers::search_registry),
-        )
-        .route(
-            "/api/registry/{id}",
-            get(registry_handlers::get_published_skill),
-        )
-        .route(
-            "/api/registry/{id}/import",
-            post(registry_handlers::import_from_registry),
-        )
         // Chat references: suggestions for the `#` picker (additive, read-only)
         .route("/api/refs/search", get(refs_handlers::search_refs))
         .route("/api/refs/kinds", get(refs_handlers::ref_kinds))
-        // ================================================================
-        // RFCs (Notes with note_type=rfc, frontend-friendly API)
-        // ================================================================
-        .route(
-            "/api/rfcs",
-            get(rfc_handlers::list_rfcs).post(rfc_handlers::create_rfc),
-        )
-        .route(
-            "/api/rfcs/{rfc_id}",
-            get(rfc_handlers::get_rfc)
-                .patch(rfc_handlers::update_rfc)
-                .delete(rfc_handlers::delete_rfc),
-        )
-        .route(
-            "/api/rfcs/{rfc_id}/transition",
-            post(rfc_handlers::transition_rfc),
-        )
-        // ================================================================
-        // Protocols (Pattern Federation)
-        // ================================================================
-        .route(
-            "/api/protocols",
-            get(protocol_handlers::list_protocols).post(protocol_handlers::create_protocol),
-        )
-        .route(
-            "/api/protocols/route",
-            get(protocol_handlers::route_protocols),
-        )
-        .route(
-            "/api/protocols/validate",
-            get(protocol_handlers::validate_all_protocols),
-        )
-        .route(
-            "/api/protocols/compose",
-            post(protocol_handlers::compose_protocol),
-        )
-        .route(
-            "/api/protocols/simulate",
-            post(protocol_handlers::simulate_activation),
-        )
-        .route(
-            "/api/protocols/{protocol_id}",
-            get(protocol_handlers::get_protocol)
-                .put(protocol_handlers::update_protocol)
-                .delete(protocol_handlers::delete_protocol),
-        )
-        .route(
-            "/api/protocols/{protocol_id}/states",
-            get(protocol_handlers::list_states).post(protocol_handlers::add_state),
-        )
-        .route(
-            "/api/protocols/{protocol_id}/states/{state_id}",
-            axum::routing::delete(protocol_handlers::delete_state),
-        )
-        .route(
-            "/api/protocols/{protocol_id}/transitions",
-            get(protocol_handlers::list_transitions).post(protocol_handlers::add_transition),
-        )
-        .route(
-            "/api/protocols/{protocol_id}/transitions/{transition_id}",
-            axum::routing::delete(protocol_handlers::delete_transition),
-        )
-        .route(
-            "/api/protocols/{protocol_id}/link-skill",
-            post(protocol_handlers::link_to_skill),
-        )
-        // Protocol Runs (FSM Runtime)
-        .route(
-            "/api/protocols/{protocol_id}/runs",
-            get(protocol_handlers::list_runs).post(protocol_handlers::start_run),
-        )
-        .route("/api/protocols/runs", get(protocol_handlers::list_all_runs))
-        .route(
-            "/api/protocols/runs/{run_id}",
-            get(protocol_handlers::get_run).delete(protocol_handlers::delete_run),
-        )
-        .route(
-            "/api/protocols/runs/{run_id}/transition",
-            post(protocol_handlers::fire_transition),
-        )
-        .route(
-            "/api/protocols/runs/{run_id}/cancel",
-            post(protocol_handlers::cancel_run),
-        )
-        .route(
-            "/api/protocols/runs/{run_id}/fail",
-            post(protocol_handlers::fail_run),
-        )
-        .route(
-            "/api/protocols/runs/{run_id}/progress",
-            post(protocol_handlers::report_progress),
-        )
-        .route(
-            "/api/protocols/runs/{run_id}/children",
-            get(protocol_handlers::get_run_children),
-        )
-        .route(
-            "/api/protocols/runs/{run_id}/tree",
-            get(protocol_handlers::get_run_tree),
-        )
         // ================================================================
         // Reasoning Tree
         // ================================================================

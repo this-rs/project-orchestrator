@@ -33,9 +33,14 @@ pub(crate) mod neurons;
 mod notes;
 mod personas;
 pub(crate) mod plans;
+mod protocol_runs;
+mod protocols;
+mod registry;
 mod releases;
 pub mod resources;
+mod rfcs;
 mod runner_feedback;
+mod skills;
 mod tasks;
 pub mod workspace_milestones;
 mod workspaces;
@@ -95,6 +100,11 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         neurons::domain(state),
         backfills::domain(state),
         runner_feedback::domain(state),
+        skills::domain(state),
+        registry::domain(state),
+        protocols::domain(state),
+        protocol_runs::domain(state),
+        rfcs::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -432,6 +442,36 @@ struct NoFilter {}
 fn read_id(text: &str, of: &str) -> Result<Uuid> {
     let unread = |_| AppError::BadRequest(format!("Invalid {of} ID"));
     text.parse().map_err(unread)
+}
+
+/// Refuses what would go to a project that is not there: it would be found in none, nor among what every project has.
+async fn in_a_project(store: &dyn GraphStore, project: Option<Uuid>) -> Result<()> {
+    let Some(id) = project else {
+        return Ok(());
+    };
+    match store.get_project(id).await?.is_some() {
+        true => Ok(()),
+        false => Err(AppError::NotFound(format!("Project {id} not found"))),
+    }
+}
+
+/// Refuses a text of a request that says nothing.
+fn said(what: &str, text: &str) -> Result<()> {
+    match text.trim().is_empty() {
+        true => Err(AppError::BadRequest(format!("{what} cannot be empty"))),
+        false => Ok(()),
+    }
+}
+
+/// Refuses a text of a request that is longer than it can be.
+fn within(what: &str, text: &str, most: usize) -> Result<()> {
+    let length = text.len();
+    match length > most {
+        true => Err(AppError::BadRequest(format!(
+            "{what} too long ({length} > {most} chars)"
+        ))),
+        false => Ok(()),
+    }
 }
 
 /// The workspace that a path names.

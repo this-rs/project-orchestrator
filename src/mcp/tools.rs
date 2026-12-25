@@ -818,7 +818,7 @@ fn note_tool() -> ToolDefinition {
                 "temperature": {"type": "number", "description": "Thermal noise 0.0-1.0 for stochastic exploration (search_semantic, default 0 = deterministic)"},
                 "profile": {"type": "string", "description": "Optional profile name to override auto-detection for search_semantic (e.g., 'debug', 'explore', 'impact', 'plan', 'security', 'architect', 'onboarding', 'refactoring')"},
                 "intent_mode": {"type": "string", "description": "Optional intent mode to force for search_semantic (debug/explore/impact/plan) — auto-detected from query if not provided"},
-                "trigger": {"type": "string", "description": "Transition trigger to fire on the RFC's protocol run (advance_rfc)"},
+                "trigger": {"type": "string", "description": "What makes the RFC go one state further (advance_rfc): propose, submit_review, accept, start_planning, start_work, complete; else revise, replan, reject, supersede"},
                 "search": {"type": "string", "description": "Text filter (list)"},
                 "global_only": {"type": "boolean", "description": "Only notes without a project (list)"},
                 "min_staleness": {"type": "number", "description": "Min staleness 0-1 filter (list)"},
@@ -1327,12 +1327,12 @@ fn protocol_tool() -> ToolDefinition {
                 "states": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Inline states to create with the protocol (create): [{\"name\": \"...\", \"state_type\": \"start|intermediate|terminal\", \"description\": \"...\", \"action\": \"...\"}]"
+                    "description": "Inline states to create with the protocol (create/compose): [{\"name\": \"...\", \"state_type\": \"start|intermediate|terminal\", \"description\": \"...\", \"action\": \"...\"}]"
                 },
                 "transitions": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Inline transitions to create with the protocol (create): [{\"from_state\": \"uuid\", \"to_state\": \"uuid\", \"trigger\": \"...\", \"guard\": \"...\"}]"
+                    "description": "Inline transitions to create with the protocol (create/compose), between the states above, by their names: [{\"from_state\": \"begin\", \"to_state\": \"end\", \"trigger\": \"...\", \"guard\": \"...\"}]"
                 },
                 "limit": {"type": "integer", "description": "Max items (list/list_runs)"},
                 "offset": {"type": "integer", "description": "Skip items (list/list_runs)"},

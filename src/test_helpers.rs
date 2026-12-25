@@ -835,6 +835,7 @@ pub async fn router_over(app_state: AppState) -> (axum::Router, Arc<crate::event
     let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
         crate::events::EventBus::default(),
     )));
+    let registry_remote_url = app_state.config.registry_remote_url.clone();
     // As the server does: what the orchestrator writes is told on the same bus.
     let orchestrator = Orchestrator::with_event_bus(app_state, event_bus.clone()).await;
     let orchestrator = Arc::new(orchestrator.unwrap());
@@ -856,12 +857,13 @@ pub async fn router_over(app_state: AppState) -> (axum::Router, Arc<crate::event
         remote_mcp: crate::RemoteMcpConfig::default(),
         ingress: Default::default(),
         ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
-        registry_remote_url: None,
+        registry_remote_url,
         oidc_client: None,
         neural_router: mock_neural_router(),
         trajectory_collector: std::sync::RwLock::new(None),
         trajectory_store: None,
-        identity: None,
+        // As the server does: what it lets out is signed.
+        identity: Some(Arc::new(crate::identity::InstanceIdentity::generate())),
         reactor_counters: std::sync::OnceLock::new(),
         confidence_tracker: Arc::new(crate::graph::confidence::ConfidenceTracker::default()),
         mcp_registry: crate::mcp_federation::registry::new_shared_registry(),

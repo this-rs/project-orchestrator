@@ -40,10 +40,7 @@ pub mod neural_routing_handlers;
 mod note_authors_tests;
 #[cfg(test)]
 mod permission_ws_tests;
-#[cfg(test)]
-mod plain_crud_tests;
 pub mod project_handlers;
-pub mod protocol_handlers;
 #[cfg(test)]
 mod provenance_ingress_tests;
 pub mod provider_handlers;
@@ -53,16 +50,13 @@ pub mod reason_handlers;
 pub mod refs_handlers;
 #[cfg(test)]
 mod refs_ws_tests;
-pub mod registry_handlers;
 #[cfg(test)]
 mod retrieval_ledger_tests;
-pub mod rfc_handlers;
 #[cfg(test)]
 mod roadmap_tests;
 pub mod routes;
 pub mod routing_handlers;
 pub mod sharing_handlers;
-pub mod skill_handlers;
 pub mod team_handlers;
 pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.

@@ -832,9 +832,10 @@ impl Neo4jClient {
         let q = query(
             r#"
             MATCH (proto:Protocol {id: $protocol_id})
-            WHERE $is_child = true OR NOT EXISTS {
+            WHERE $beside = true OR NOT EXISTS {
                 MATCH (existing:ProtocolRun {protocol_id: $protocol_id, status: 'running'})
-                WHERE existing.parent_run_id IS NULL OR existing.parent_run_id = ''
+                WHERE (existing.parent_run_id IS NULL OR existing.parent_run_id = '')
+                  AND NOT coalesce(existing.triggered_by, '') STARTS WITH $of_an_rfc
             }
             CREATE (r:ProtocolRun {
                 id: $id,
@@ -887,7 +888,8 @@ impl Neo4jClient {
         .param("triggered_by", run.triggered_by.clone())
         .param("depth", run.depth as i64)
         .param("version", run.version as i64)
-        .param("is_child", run.parent_run_id.is_some())
+        .param("beside", !run.is_exclusive())
+        .param("of_an_rfc", crate::protocol::rfc::OF_AN_RFC)
         .param("runner_managed", run.runner_managed);
 
         let mut result = self

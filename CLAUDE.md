@@ -197,8 +197,9 @@ src/
 │   ├── project_handlers.rs # Project-specific endpoints
 │   ├── embedded_frontend.rs # Static SPA serving (rust-embed)
 │   ├── code_handlers.rs # Code exploration endpoints
-│   ├── note_handlers.rs # Knowledge Notes endpoints
 │   └── workspace_handlers.rs # Workspace endpoints
+├── modules/
+│   └── ...              # The domains served by this-rs: a file each, with its routes and its operations
 ├── chat/
 │   ├── mod.rs           # Chat module exports
 │   ├── config.rs        # ChatConfig (MCP server path, model, timeouts)
@@ -248,6 +249,7 @@ src/
 └── main.rs              # CLI entry point
 
 tests/
+├── api_contract.rs      # What the API answers for the domains of src/modules/ (no server, mock stores)
 ├── api_tests.rs         # HTTP API tests (29)
 ├── integration_tests.rs # Database tests (8)
 └── parser_tests.rs      # Parser tests (48)
@@ -664,8 +666,8 @@ Note: Full file content is NOT stored in Meilisearch. Use Neo4j for structural q
 
 ### Adding a new API endpoint
 
-1. Add handler in `src/api/handlers.rs` or `src/api/code_handlers.rs`
-2. Add route in `src/api/routes.rs`
+1. The domain is in `src/modules/` (served by this-rs): add its route and its operation to its module, and what it must answer to `tests/api_contract.rs`. The steps below are for a domain that is not there yet.
+2. Add handler in `src/api/handlers.rs` or `src/api/code_handlers.rs`, and its route in `src/api/routes.rs`
 3. Add tests in `src/api/<feature>_tests.rs` (in-process router from `test_helpers::router_with_auth`, mock stores) — the living pattern since 2026-10 (`list_routes_tests.rs`, `chat_times_tests.rs`, `refs_ws_tests.rs`, `retrieval_ledger_tests.rs`…); `tests/api_tests.rs` is the historical suite and receives no new route
 
 ### Adding a new language to parser

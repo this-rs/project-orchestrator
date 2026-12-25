@@ -7,12 +7,15 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use project_orchestrator::identity::InstanceIdentity;
 use project_orchestrator::neo4j::models::{ProjectNode, TaskNode};
 use project_orchestrator::neo4j::{AgentExecutionNode, GraphStore};
 use project_orchestrator::notes::{Note, NoteType};
-use project_orchestrator::protocol::Protocol;
+use project_orchestrator::protocol::{Protocol, ProtocolState, ProtocolTransition, StateType};
 use project_orchestrator::runner::{RunnerState, TriggerSource};
-use project_orchestrator::skills::{SkillNode, SkillStatus, SkillTrigger};
+use project_orchestrator::skills::{
+    export_skill, import_skill, ConflictStrategy, SkillNode, SkillStatus, SkillTrigger,
+};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -325,6 +328,76 @@ pub async fn check_the_skills_that_nothing_holds_go(store: &dyn GraphStore) {
     store.delete_protocol(protocol.id).await.unwrap();
     store.delete_note(note.id).await.unwrap();
     store.delete_plan(plan.id).await.unwrap();
+    gone(store, &projects).await;
+}
+
+/// A skill that goes to another project takes there what its agents follow: a protocol, its states, and how it goes from
+/// one to the next.
+pub async fn check_a_skill_brings_its_protocol(store: &dyn GraphStore) {
+    let projects = two_projects(store).await;
+    let [from, to] = [Some(projects[0].id), Some(projects[1].id)];
+    let skill = a_skill(from, "steps", 0.5, SkillStatus::Active);
+    store.create_skill(&skill).await.unwrap();
+    let note = Note::new(from, NoteType::Tip, "one by one".into(), "test".into());
+    store.create_note(&note).await.unwrap();
+    let member = store.add_skill_member(skill.id, "note", note.id);
+    member.await.unwrap();
+
+    let protocol = Uuid::new_v4();
+    let [begin, end] = [("begin", StateType::Start), ("end", StateType::Terminal)];
+    let state = |(name, state_type): (&str, StateType)| ProtocolState {
+        state_type,
+        ..ProtocolState::new(protocol, name)
+    };
+    let (begin, end) = (state(begin), state(end));
+    let protocol = Protocol {
+        id: protocol,
+        skill_id: Some(skill.id),
+        terminal_states: vec![end.id],
+        ..Protocol::new(from, "steps", begin.id)
+    };
+    let go = ProtocolTransition::new(protocol.id, begin.id, end.id, "go");
+    store.upsert_protocol(&protocol).await.unwrap();
+    for state in [&begin, &end] {
+        store.upsert_protocol_state(state).await.unwrap();
+    }
+    store.upsert_protocol_transition(&go).await.unwrap();
+
+    let server = InstanceIdentity::generate();
+    let package = export_skill(skill.id, store, None, Some(&server));
+    let package = package.await.unwrap();
+    let brought = import_skill(&package, projects[1].id, store, ConflictStrategy::Skip);
+    let brought = brought.await.unwrap();
+    let there = brought.protocols[0].id;
+    let read = store.get_protocol(there).await.unwrap().unwrap();
+    assert_eq!(
+        (read.project_id, read.skill_id),
+        (to, Some(brought.skill_id))
+    );
+    let states = store.get_protocol_states(there).await.unwrap();
+    let named = |id: Uuid| {
+        let state = states.iter().find(|state| state.id == id);
+        state.map(|state| state.name.as_str())
+    };
+    let transitions = store.get_protocol_transitions(there).await.unwrap();
+    let steps = transitions.iter();
+    let steps = steps.map(|t| (named(t.from_state), t.trigger.as_str(), named(t.to_state)));
+    let steps: Vec<_> = steps.collect();
+    assert_eq!(steps, [(Some("begin"), "go", Some("end"))]);
+    assert_eq!((states.len(), named(read.entry_state)), (2, Some("begin")));
+    assert_eq!(named(read.terminal_states[0]), Some("end"));
+    let copy = store.get_skill(brought.skill_id).await.unwrap().unwrap();
+    assert_eq!((copy.note_count, copy.status), (1, SkillStatus::Imported));
+
+    for protocol in [protocol.id, there] {
+        store.delete_protocol(protocol).await.unwrap();
+    }
+    for note in [note.id, brought.notes[0].id] {
+        store.delete_note(note).await.unwrap();
+    }
+    for skill in [skill.id, copy.id] {
+        store.delete_skill(skill).await.unwrap();
+    }
     gone(store, &projects).await;
 }
 

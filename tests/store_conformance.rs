@@ -1589,8 +1589,8 @@ pub mod conformance {
     // 3. Compare-and-swap on protocol runs, under concurrency.
     // ------------------------------------------------------------------
 
-    /// One running root run per protocol (children exempt, a completed run frees
-    /// the slot) and `update_protocol_run` refuses a stale version — the
+    /// One running root run per protocol (children and the runs of the RFCs
+    /// exempt, a completed run frees the slot) and `update_protocol_run` refuses a stale version — the
     /// compare-and-swap, one caller at a time. The race is
     /// [`check_concurrent_create_protocol_run`].
     pub async fn check_cas_protocol_run(store: &dyn GraphStore) {
@@ -1610,6 +1610,14 @@ pub mod conformance {
         );
         let child = a_run(&proto, Some(&root), at(2));
         store.create_protocol_run(&child).await.unwrap();
+        // Each RFC goes through its life beside the others, and beside that one.
+        let of_an_rfc = [5, 6].map(|seconds| ProtocolRun {
+            triggered_by: "rfc-transition".into(),
+            ..a_run(&proto, None, at(seconds))
+        });
+        for run in &of_an_rfc {
+            store.create_protocol_run(run).await.unwrap();
+        }
 
         let mut done = store.get_protocol_run(root.id).await.unwrap().unwrap();
         assert_eq!(done.version, 0);
@@ -1642,7 +1650,7 @@ pub mod conformance {
         assert_eq!(stored.version, 1);
 
         assert!(store.delete_protocol(proto.id).await.unwrap());
-        for r in [&root, &child, &third] {
+        for r in [&root, &child, &third].into_iter().chain(&of_an_rfc) {
             store.delete_protocol_run(r.id).await.unwrap();
         }
         store.delete_project(p.id, &p.name).await.unwrap();
@@ -13272,6 +13280,7 @@ macro_rules! skill_checks {
                 check_the_skills_of_a_project,
                 check_the_skills_are_ranked,
                 check_the_skills_that_nothing_holds_go,
+                check_a_skill_brings_its_protocol,
                 check_a_published_skill_counts_who_takes_it,
             ]
         );

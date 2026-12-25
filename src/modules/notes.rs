@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{add, create, list, read, run, serve, sign, update};
+use super::{add, create, in_a_project, list, read, run, serve, sign, update};
 use super::{
     Add, Caller, Create, Domain, Entity, List, NoFilter, Read, Resource, Result, Run, Served, Sign,
     Update, Written,
@@ -168,7 +168,7 @@ impl Sign for Notes {
     const SIGNED: StatusCode = StatusCode::CREATED;
 
     async fn sign(&self, _: (), body: CreateNoteBody, by: Caller) -> Result<Written<Note>> {
-        its_project_is_there(&self.0, body.project_id).await?;
+        in_a_project(self.0.orchestrator.neo4j(), body.project_id).await?;
         let (run, project) = (body.run_id, body.project_id);
         let (author, kind) = signature(&self.0, &by).await;
         let note = manager(&self.0)
@@ -188,16 +188,6 @@ async fn signature(state: &OrchestratorState, by: &Caller) -> (String, NoteAutho
         false => NoteAuthorKind::infer_from_created_by(&author),
     };
     (author, kind)
-}
-
-/// A note of a project that is not there would be found in none, nor among those of all of them.
-async fn its_project_is_there(state: &OrchestratorState, project: Option<Uuid>) -> Result<()> {
-    let Some(id) = project else {
-        return Ok(());
-    };
-    let found = state.orchestrator.neo4j().get_project(id).await?;
-    let lost = || AppError::NotFound(format!("Project {id} not found"));
-    found.map(|_| ()).ok_or_else(lost)
 }
 
 /// How long a reasoning may have been drawn before the note that comes out of it.
@@ -565,7 +555,7 @@ impl Sign for Better {
         // Read first: a note is not written to take the place of one that is not there.
         let store = self.0.orchestrator.neo4j();
         let old = store.get_note(old).await?.ok_or_else(|| lost(old))?;
-        its_project_is_there(&self.0, body.project_id).await?;
+        in_a_project(self.0.orchestrator.neo4j(), body.project_id).await?;
         let run = body.run_id;
         let (author, kind) = signature(&self.0, &by).await;
         let note = manager(&self.0)
@@ -596,7 +586,7 @@ impl Create for Scope {
     type Answer = Value;
 
     async fn create(&self, id: Uuid, body: RescopeNoteBody) -> Result<Written<Value>> {
-        its_project_is_there(&self.0, body.project_id).await?;
+        in_a_project(self.0.orchestrator.neo4j(), body.project_id).await?;
         let moved = manager(&self.0).rescope_note(id, body.project_id).await?;
         let note = moved.ok_or_else(|| lost(id))?;
         Ok(Written::quietly(

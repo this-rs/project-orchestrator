@@ -689,7 +689,7 @@ jobs:
           --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
           --test prompt_completeness --test routing_metamorphic --test parity_chat
           --test t04a_identite_et_ordre_rpc --test desktop_acl
-          --test neo4j_dropped_query
+          --test neo4j_dropped_query --test api_contract
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
@@ -745,6 +745,7 @@ jobs:
 
       # Integration targets that need no external service (in-process axum on
       # random ports, pure logic), run by the nextest step above with the lib and parser_tests.
+      #   api_contract: what the API answers for the domains of src/modules/ (router and in-memory stores)
       #   p2p_integration, p2p_http_exchange: P2P pipeline + two local axum servers
       #   prompt_completeness: tool-reference/group coverage guard
       #   routing_metamorphic: RoutingProvider invariance harness
@@ -1289,9 +1290,9 @@ jobs:
             -- --skip test_large_index_performance \
                --skip the_same_scenario_on_both_engines_gives_the_parity_matrix
 
-      # (2) Parser tests — no service needed.
-      - name: Collect coverage — parser tests
-        run: cargo llvm-cov --no-report --no-fail-fast --test parser_tests
+      # (2) No service needed: the parser, and the contract of the API (it is what plays src/modules/).
+      - name: Collect coverage — parser tests, contract of the API
+        run: cargo llvm-cov --no-report --no-fail-fast --test parser_tests --test api_contract
 
       # (3) The suites that talk to the REAL Neo4j provisioned above. This is
       # what makes src/neo4j/* measurable instead of excluded: every GraphStore
