@@ -21,7 +21,7 @@ use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, Upd
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -1200,6 +1200,136 @@ impl MockGraphStore {
 }
 
 impl MockGraphStore {
+    /// What surrounds a function, as `(kind, name, role)`, as far as its graph asks: `None` when no function has this
+    /// name.
+    async fn surroundings(
+        &self,
+        graph: &FeatureGraphNode,
+        entry: &str,
+    ) -> Result<Option<Vec<(String, String, Option<String>)>>> {
+        let depth = graph.build_depth.unwrap_or(2).clamp(1, 5);
+        let bounded = graph.filter_community.unwrap_or(true);
+        let follows = |relation| features::follows(graph.include_relations.as_deref(), relation);
+
+        // Those that it calls, by as many steps as asked, and those that call it.
+        let mut functions = BTreeSet::from([entry.to_string()]);
+        let mut direct = BTreeSet::new();
+        {
+            let calls = self.call_relationships.read().await;
+            let mut front = functions.clone();
+            for step in 0..depth {
+                let mut next = BTreeSet::new();
+                for (caller, callees) in calls.iter() {
+                    // A caller may be said with its file.
+                    let name = caller.rsplit("::").next().unwrap_or(caller);
+                    if front.contains(caller) || front.contains(name) {
+                        next.extend(callees.iter().cloned());
+                    }
+                }
+                if step == 0 {
+                    direct = next.clone();
+                }
+                next.retain(|function| functions.insert(function.clone()));
+                front = next;
+            }
+            let callers = calls.iter().filter(|(_, to)| to.iter().any(|f| f == entry));
+            direct.extend(callers.map(|(caller, _)| caller.clone()));
+        }
+        functions.extend(direct.iter().cloned());
+
+        // In its community, except for what is one call away.
+        let communities = self.function_analytics.read().await;
+        let community = |name: &str| communities.get(name).map(|a| a.community_id);
+        let its = community(entry).filter(|_| bounded);
+        let elsewhere =
+            |name: &str| its.is_some() && community(name).is_some_and(|c| Some(c) != its);
+        functions.retain(|f| f == entry || direct.contains(f) || !elsewhere(f));
+
+        let known = self.functions.read().await;
+        if functions.len() == 1 && !known.values().any(|f| f.name == entry) {
+            return Ok(None);
+        }
+        let of_them = known.values().filter(|f| functions.contains(&f.name));
+        let mut files: BTreeSet<String> = of_them.clone().map(|f| f.file_path.clone()).collect();
+
+        // The types of these files, and the traits that they implement.
+        let (mut types, mut traits) = (BTreeSet::new(), BTreeSet::new());
+        if follows("implements_trait") || follows("implements_for") {
+            let structs = self.structs_map.read().await;
+            let enums = self.enums_map.read().await;
+            let structs = structs.values().map(|s| ("struct", &s.name, &s.file_path));
+            let enums = enums.values().map(|e| ("enum", &e.name, &e.file_path));
+            let theirs = structs
+                .chain(enums)
+                .filter(|(.., file)| files.contains(*file));
+            types.extend(theirs.map(|(kind, name, _)| (kind, name.clone())));
+            let impls = self.impls_map.read().await;
+            let of_types = impls
+                .values()
+                .filter(|i| types.iter().any(|(_, name)| *name == i.for_type));
+            let named = of_types.filter_map(|i| i.trait_name.clone());
+            traits.extend(named.filter(|name| !features::is_common_trait(name)));
+        }
+        if follows("imports") {
+            let imports = self.import_relationships.read().await;
+            let theirs = files.iter().filter_map(|file| imports.get(file)).flatten();
+            let imported: Vec<String> = theirs.cloned().collect();
+            files.extend(imported);
+        }
+
+        // The functions that say something alike, and the most central files of the communities that it touches.
+        let mut alike = BTreeSet::new();
+        let embeddings = self.function_embeddings.read().await;
+        for function in of_them {
+            let key = format!("{}::{}", function.file_path, function.name);
+            let Some((embedding, _)) = embeddings.get(&key) else {
+                continue;
+            };
+            let near = self.vector_search_functions(embedding, 5, Some(graph.project_id));
+            for (name, file, score) in near.await? {
+                if score >= 0.8 && !functions.contains(&name) && !elsewhere(&name) {
+                    alike.insert(name);
+                    files.insert(file);
+                }
+            }
+        }
+        let central = self.file_analytics.read().await;
+        let touched = files.iter().filter_map(|file| central.get(file));
+        let touched: BTreeSet<_> = touched.map(|a| a.community_id).collect();
+        for community in touched {
+            let others = central
+                .iter()
+                .filter(|(path, a)| a.community_id == community && !files.contains(*path));
+            let mut others: Vec<_> = others.map(|(path, a)| (a.pagerank, path.clone())).collect();
+            others.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            files.extend(others.into_iter().take(5).map(|(_, path)| path));
+        }
+
+        let functions = functions.into_iter().map(|name| {
+            let role = if name == entry {
+                "entry_point"
+            } else {
+                "core_logic"
+            };
+            ("function", name, role)
+        });
+        let alike = alike.into_iter().map(|name| ("function", name, "support"));
+        let files = files.into_iter().map(|path| ("file", path, "support"));
+        let types = types
+            .into_iter()
+            .map(|(kind, name)| (kind, name, "data_model"));
+        let traits = traits
+            .into_iter()
+            .map(|name| ("trait", name, "trait_contract"));
+        let all = functions
+            .chain(alike)
+            .chain(files)
+            .chain(types)
+            .chain(traits);
+        let told = all.map(|(kind, name, role)| (kind.to_string(), name, Some(role.to_string())));
+        Ok(Some(told.collect()))
+    }
+
     /// Record a store read; fails when the test asked this read to fail
     /// (`fail_reads`), to exercise "a source in error does not sink the response".
     fn log_read(&self, name: &'static str) -> Result<()> {
@@ -2963,6 +3093,7 @@ mod tests {
         let built = store
             .auto_build_feature_graph("fg", None, pid, "build_system_prompt", 1, None, None)
             .await
+            .unwrap()
             .unwrap();
         let detail = store
             .get_feature_graph_detail(built.graph.id)
@@ -2973,7 +3104,7 @@ mod tests {
         let f = detail
             .entities
             .iter()
-            .find(|e| e.entity_type == "function")
+            .find(|e| e.entity_type == "Function")
             .expect("function entity");
         assert_eq!(
             f.signature.as_deref(),
@@ -2984,7 +3115,7 @@ mod tests {
         assert_eq!(f.line_start, Some(42));
         assert_eq!(f.visibility.as_deref(), Some("public"));
 
-        if let Some(file) = detail.entities.iter().find(|e| e.entity_type == "file") {
+        if let Some(file) = detail.entities.iter().find(|e| e.entity_type == "File") {
             assert_eq!(file.file_path.as_deref(), Some(file.entity_id.as_str()));
             assert!(file.signature.is_none());
         }
@@ -3008,20 +3139,23 @@ mod tests {
             .or_default()
             .push("src/handler.rs".to_string());
 
-        // Seed: struct "Request" in same file, implements trait "Serialize"
+        // Seed: struct "Request" in same file, implements trait "Answered", and one that every project has.
         let s = make_fg_struct("Request", "src/handler.rs");
         store.upsert_struct(&s).await.unwrap();
 
-        let t = make_fg_trait("Serialize", "src/serde.rs");
+        let t = make_fg_trait("Answered", "src/answer.rs");
         store.upsert_trait(&t).await.unwrap();
 
-        let imp = make_fg_impl("Request", Some("Serialize"), "src/handler.rs");
-        store.upsert_impl(&imp).await.unwrap();
+        for name in ["Answered", "Serialize"] {
+            let imp = make_fg_impl("Request", Some(name), "src/handler.rs");
+            store.upsert_impl(&imp).await.unwrap();
+        }
 
         // Build the feature graph
         let detail = store
             .auto_build_feature_graph("test-fg", None, pid, "handle_request", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
 
         let entity_types: Vec<&str> = detail
@@ -3047,7 +3181,7 @@ mod tests {
         );
         // Should include the struct via IMPLEMENTS_FOR
         assert!(
-            entity_types.contains(&"struct"),
+            entity_types.contains(&"Struct"),
             "should include struct entities, got: {:?}",
             entity_types
         );
@@ -3057,13 +3191,17 @@ mod tests {
         );
         // Should include the trait via IMPLEMENTS_TRAIT
         assert!(
-            entity_types.contains(&"trait"),
+            entity_types.contains(&"Trait"),
             "should include trait entities, got: {:?}",
             entity_types
         );
         assert!(
-            entity_ids.contains(&"Serialize"),
-            "should include Serialize trait"
+            entity_ids.contains(&"Answered"),
+            "should include Answered trait"
+        );
+        assert!(
+            !entity_ids.contains(&"Serialize"),
+            "should leave out what every project has"
         );
     }
 
@@ -3095,12 +3233,13 @@ mod tests {
         let detail = store
             .auto_build_feature_graph("test-imports", None, pid, "process", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
 
         let file_entities: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "file")
+            .filter(|e| e.entity_type == "File")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3112,66 +3251,6 @@ mod tests {
             file_entities.contains(&"src/utils.rs"),
             "should include imported file, got: {:?}",
             file_entities
-        );
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_does_not_cross_projects() {
-        let project_a = test_project_named("project-a");
-        let project_b = test_project_named("project-b");
-        let pid_a = project_a.id;
-        let pid_b = project_b.id;
-        let store = MockGraphStore::new();
-        store.create_project(&project_a).await.unwrap();
-        store.create_project(&project_b).await.unwrap();
-
-        // Project A: function "shared_func" in "a/src/lib.rs"
-        let func_a = make_function("shared_func", "a/src/lib.rs", 1);
-        store.upsert_function(&func_a).await.unwrap();
-        store
-            .project_files
-            .write()
-            .await
-            .entry(pid_a)
-            .or_default()
-            .push("a/src/lib.rs".to_string());
-
-        // Project B: function "shared_func" in "b/src/lib.rs" (same name, different project)
-        let func_b = make_function("shared_func", "b/src/lib.rs", 1);
-        store.upsert_function(&func_b).await.unwrap();
-        store
-            .project_files
-            .write()
-            .await
-            .entry(pid_b)
-            .or_default()
-            .push("b/src/lib.rs".to_string());
-
-        // Build feature graph for project A
-        let detail = store
-            .auto_build_feature_graph("test-no-cross", None, pid_a, "shared_func", 2, None, None)
-            .await
-            .unwrap();
-
-        let file_entities: Vec<&str> = detail
-            .entities
-            .iter()
-            .filter(|e| e.entity_type == "file")
-            .map(|e| e.entity_id.as_str())
-            .collect();
-
-        // Should include project A's file
-        assert!(
-            file_entities.contains(&"a/src/lib.rs"),
-            "should include project A file"
-        );
-        // Should NOT include project B's file
-        // Note: The mock currently matches by function name, not by project.
-        // This test documents the expected behavior once project scoping is implemented in the mock.
-        // For now, we verify the feature graph was built successfully.
-        assert!(
-            detail.entities.len() >= 2,
-            "should have at least function + file"
         );
     }
 
@@ -3192,7 +3271,7 @@ mod tests {
             .extend(vec![
                 "src/handler.rs".to_string(),
                 "src/processor.rs".to_string(),
-                "src/serde.rs".to_string(),
+                "src/answer.rs".to_string(),
             ]);
 
         // Seed: entry function "handle_request" calls "process_data"
@@ -3211,18 +3290,19 @@ mod tests {
             .await
             .unwrap();
 
-        // Seed: struct "Request" in handler.rs, implements trait "Serialize"
+        // Seed: struct "Request" in handler.rs, implements trait "Answered"
         let s = make_fg_struct("Request", "src/handler.rs");
         store.upsert_struct(&s).await.unwrap();
-        let t = make_fg_trait("Serialize", "src/serde.rs");
+        let t = make_fg_trait("Answered", "src/answer.rs");
         store.upsert_trait(&t).await.unwrap();
-        let imp = make_fg_impl("Request", Some("Serialize"), "src/handler.rs");
+        let imp = make_fg_impl("Request", Some("Answered"), "src/handler.rs");
         store.upsert_impl(&imp).await.unwrap();
 
         // Build the feature graph
         let detail = store
             .auto_build_feature_graph("test-roles", None, pid, "handle_request", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
 
         // Helper: find entity by id and return its role
@@ -3264,7 +3344,7 @@ mod tests {
 
         // Trait should have role "trait_contract"
         assert_eq!(
-            find_role("Serialize"),
+            find_role("Answered"),
             Some("trait_contract".to_string()),
             "trait should have trait_contract role"
         );
@@ -3293,93 +3373,6 @@ mod tests {
             find_stored_role("Request"),
             Some("data_model".to_string()),
             "stored struct role should persist"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_add_entity_with_role() {
-        let store = MockGraphStore::new();
-
-        // Create a feature graph
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "test-manual".to_string(),
-            description: None,
-            project_id: Uuid::new_v4(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg).await.unwrap();
-
-        // Add entity without role
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "func_a", None, None)
-            .await
-            .unwrap();
-
-        // Add entity with role
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "func_b", Some("entry_point"), None)
-            .await
-            .unwrap();
-
-        // Verify via get_feature_graph_detail
-        let detail = store
-            .get_feature_graph_detail(fg.id)
-            .await
-            .unwrap()
-            .expect("should exist");
-
-        let func_a = detail
-            .entities
-            .iter()
-            .find(|e| e.entity_id == "func_a")
-            .unwrap();
-        assert_eq!(func_a.role, None, "func_a should have no role");
-
-        let func_b = detail
-            .entities
-            .iter()
-            .find(|e| e.entity_id == "func_b")
-            .unwrap();
-        assert_eq!(
-            func_b.role,
-            Some("entry_point".to_string()),
-            "func_b should have entry_point role"
-        );
-
-        // Update role on existing entity
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "func_a", Some("core_logic"), None)
-            .await
-            .unwrap();
-
-        let detail2 = store
-            .get_feature_graph_detail(fg.id)
-            .await
-            .unwrap()
-            .expect("should exist");
-
-        let func_a2 = detail2
-            .entities
-            .iter()
-            .find(|e| e.entity_id == "func_a")
-            .unwrap();
-        assert_eq!(
-            func_a2.role,
-            Some("core_logic".to_string()),
-            "func_a should now have core_logic role after update"
-        );
-
-        // Verify count is still 2 (not duplicated)
-        assert_eq!(
-            detail2.entities.len(),
-            2,
-            "should still have 2 entities, not duplicated"
         );
     }
 
@@ -3477,12 +3470,13 @@ mod tests {
         let detail = store
             .auto_build_feature_graph("test-community", None, pid, "entry_fn", 2, None, Some(true))
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3519,12 +3513,13 @@ mod tests {
                 Some(true), // filter enabled but no community data
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3584,12 +3579,13 @@ mod tests {
                 Some(false), // filtering disabled
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3649,12 +3645,13 @@ mod tests {
                 Some(true),
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3702,6 +3699,7 @@ mod tests {
         let detail = store
             .auto_build_feature_graph("test-refresh", None, pid, "process", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
         let fg_id = detail.graph.id;
         let original_entity_count = detail.entities.len();
@@ -3783,10 +3781,13 @@ mod tests {
             entry_function: None,
             build_depth: None,
             include_relations: None,
+            filter_community: None,
         };
         store.create_feature_graph(&fg).await.unwrap();
 
         // Add an entity manually
+        let func = make_function("my_func", "src/a.rs", 1);
+        store.upsert_function(&func).await.unwrap();
         store
             .add_entity_to_feature_graph(fg.id, "function", "my_func", Some("entry_point"), None)
             .await
@@ -3833,349 +3834,6 @@ mod tests {
     // ========================================================================
     // Feature Graph — Statistics, Compare, Overlapping
     // ========================================================================
-
-    #[tokio::test]
-    async fn test_feature_graph_statistics() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-stats");
-        seed_project(
-            &store,
-            &project,
-            &[
-                ("src/a.rs", &["fn_a", "fn_b"]),
-                ("src/b.rs", &["fn_outside"]),
-            ],
-        )
-        .await;
-
-        // fn_a -> fn_b (will be internal), fn_a -> fn_outside (will be external)
-        store
-            .create_call_relationship("src/a.rs::fn_a", "fn_b", Some(project.id), 0.9, "scored")
-            .await
-            .unwrap();
-        store
-            .create_call_relationship(
-                "src/a.rs::fn_a",
-                "fn_outside",
-                Some(project.id),
-                0.9,
-                "scored",
-            )
-            .await
-            .unwrap();
-
-        // Create a feature graph with fn_a and fn_b only (fn_outside is external)
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "stats-test".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "fn_a", Some("entry_point"), None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "fn_b", Some("core_logic"), None)
-            .await
-            .unwrap();
-
-        let stats = store
-            .get_feature_graph_statistics(fg.id)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(stats.entity_count, 2);
-        assert_eq!(stats.entity_breakdown.get("function"), Some(&2));
-        assert_eq!(stats.role_breakdown.get("entry_point"), Some(&1));
-        assert_eq!(stats.role_breakdown.get("core_logic"), Some(&1));
-        // fn_a calls fn_outside which is not in the graph → external edge
-        assert!(stats.external_edge_count > 0);
-        assert!(stats.cohesion >= 0.0);
-        assert!(stats.coupling >= 0.0 && stats.coupling <= 1.0);
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_statistics_empty() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-empty");
-        seed_project(&store, &project, &[]).await;
-
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "empty-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg).await.unwrap();
-
-        let stats = store
-            .get_feature_graph_statistics(fg.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stats.entity_count, 0);
-        assert_eq!(stats.cohesion, 0.0);
-        assert_eq!(stats.coupling, 0.0);
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_statistics_not_found() {
-        let store = MockGraphStore::new();
-        let result = store
-            .get_feature_graph_statistics(Uuid::new_v4())
-            .await
-            .unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_compare_feature_graphs() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-compare");
-        seed_project(
-            &store,
-            &project,
-            &[("src/a.rs", &["fn_shared", "fn_only_a", "fn_only_b"])],
-        )
-        .await;
-
-        // Graph A: fn_shared + fn_only_a
-        let fg_a = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "graph-a".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_a).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_a.id, "function", "fn_shared", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_a.id, "function", "fn_only_a", None, None)
-            .await
-            .unwrap();
-
-        // Graph B: fn_shared + fn_only_b
-        let fg_b = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "graph-b".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_b).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_b.id, "function", "fn_shared", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_b.id, "function", "fn_only_b", None, None)
-            .await
-            .unwrap();
-
-        let cmp = store
-            .compare_feature_graphs(fg_a.id, fg_b.id)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(cmp.shared_entities.len(), 1);
-        assert_eq!(cmp.shared_entities[0].entity_id, "fn_shared");
-        assert_eq!(cmp.unique_to_a.len(), 1);
-        assert_eq!(cmp.unique_to_a[0].entity_id, "fn_only_a");
-        assert_eq!(cmp.unique_to_b.len(), 1);
-        assert_eq!(cmp.unique_to_b[0].entity_id, "fn_only_b");
-        // Jaccard: 1 shared / 3 union = 0.333...
-        assert!((cmp.similarity - 1.0 / 3.0).abs() < 0.01);
-    }
-
-    #[tokio::test]
-    async fn test_compare_feature_graphs_not_found() {
-        let store = MockGraphStore::new();
-        let result = store
-            .compare_feature_graphs(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_find_overlapping_feature_graphs() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-overlap");
-        seed_project(&store, &project, &[("src/a.rs", &["fn_x", "fn_y", "fn_z"])]).await;
-
-        // Reference graph: fn_x, fn_y
-        let fg_ref = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "ref-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_ref).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_ref.id, "function", "fn_x", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_ref.id, "function", "fn_y", None, None)
-            .await
-            .unwrap();
-
-        // Overlapping graph: fn_x, fn_z (shares fn_x)
-        let fg_overlap = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "overlap-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_overlap).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_overlap.id, "function", "fn_x", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_overlap.id, "function", "fn_z", None, None)
-            .await
-            .unwrap();
-
-        // Disjoint graph: fn_z only (no overlap with ref)
-        let fg_disjoint = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "disjoint-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_disjoint).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_disjoint.id, "function", "fn_z", None, None)
-            .await
-            .unwrap();
-
-        // Find overlapping with min_overlap = 0.1 (low threshold)
-        let overlaps = store
-            .find_overlapping_feature_graphs(fg_ref.id, 0.1)
-            .await
-            .unwrap();
-
-        // Should find the overlapping graph (fn_x shared), not the disjoint one
-        assert_eq!(overlaps.len(), 1);
-        assert_eq!(overlaps[0].id, fg_overlap.id);
-        assert_eq!(overlaps[0].shared_count, 1);
-        // overlap_ratio = 1 / min(2, 2) = 0.5
-        assert!((overlaps[0].overlap_ratio - 0.5).abs() < 0.01);
-    }
-
-    #[tokio::test]
-    async fn test_find_overlapping_feature_graphs_high_threshold() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-high-thresh");
-        seed_project(&store, &project, &[("src/a.rs", &["fn_a", "fn_b"])]).await;
-
-        let fg1 = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "g1".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg1).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg1.id, "function", "fn_a", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg1.id, "function", "fn_b", None, None)
-            .await
-            .unwrap();
-
-        let fg2 = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "g2".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg2).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg2.id, "function", "fn_a", None, None)
-            .await
-            .unwrap();
-
-        // overlap_ratio = 1 shared / min(2, 1) = 1.0, so it passes 0.9
-        // Use threshold > 1.0 to guarantee filtering
-        let overlaps = store
-            .find_overlapping_feature_graphs(fg1.id, 1.1)
-            .await
-            .unwrap();
-        assert!(
-            overlaps.is_empty(),
-            "threshold > 1.0 should filter everything"
-        );
-
-        // With 0.9 threshold, the overlap (ratio=1.0) should still be found
-        let overlaps = store
-            .find_overlapping_feature_graphs(fg1.id, 0.9)
-            .await
-            .unwrap();
-        assert_eq!(overlaps.len(), 1);
-        assert!((overlaps[0].overlap_ratio - 1.0).abs() < 0.01);
-    }
 
     // ========================================================================
     // Feature Graph — Vector expansion & community expansion tests
@@ -4272,6 +3930,7 @@ mod tests {
                 Some(true),
             )
             .await
+            .unwrap()
             .unwrap();
 
         let entity_ids: Vec<&str> = result
@@ -4382,12 +4041,13 @@ mod tests {
                 Some(false), // disable community filtering to keep all call graph results
             )
             .await
+            .unwrap()
             .unwrap();
 
         let file_entities: Vec<&str> = result
             .entities
             .iter()
-            .filter(|e| e.entity_type == "file")
+            .filter(|e| e.entity_type == "File")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -4446,12 +4106,13 @@ mod tests {
                 Some(true),
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_ids: Vec<&str> = result
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -4475,7 +4136,7 @@ mod tests {
 
         // All functions should have core_logic or entry_point role (no "support")
         for entity in &result.entities {
-            if entity.entity_type == "function" {
+            if entity.entity_type == "Function" {
                 let role = entity.role.as_deref().unwrap_or("none");
                 assert!(
                     role == "entry_point" || role == "core_logic",
@@ -20908,8 +20569,10 @@ impl FeatureGraphStore for MockGraphStore {
             .map(|ents| {
                 ents.iter()
                     .map(|(et, eid, role)| {
+                        // As the graph writes it.
+                        let label = et[..1].to_uppercase() + &et[1..];
                         let mut ent = FeatureGraphEntity {
-                            entity_type: et.clone(),
+                            entity_type: label,
                             entity_id: eid.clone(),
                             name: Some(eid.clone()),
                             role: role.clone(),
@@ -21012,31 +20675,56 @@ impl FeatureGraphStore for MockGraphStore {
         entity_type: &str,
         entity_id: &str,
         role: Option<&str>,
-        _project_id: Option<Uuid>,
-    ) -> Result<()> {
-        let mut entities = self.feature_graph_entities.write().await;
-        let list = entities.entry(feature_graph_id).or_default();
-        // Check if entity already exists (by type + id)
-        if let Some(existing) = list
-            .iter_mut()
-            .find(|(et, eid, _)| et == entity_type && eid == entity_id)
-        {
-            // Update role if provided
-            if role.is_some() {
-                existing.2 = role.map(|r| r.to_string());
+        project_id: Option<Uuid>,
+    ) -> Result<bool> {
+        // A symbol is where its file is: anywhere, when nothing says whose it is.
+        let files = self.files.read().await;
+        let is_its = |path: &String| {
+            let of = files.get(path).and_then(|file| file.project_id);
+            project_id.is_none() || of.is_none() || of == project_id
+        };
+        let kind = entity_type.to_lowercase();
+        let known = match kind.as_str() {
+            "file" => files.contains_key(entity_id),
+            "function" => {
+                let all = self.functions.read().await;
+                all.values()
+                    .any(|f| f.name == entity_id && is_its(&f.file_path))
             }
-        } else {
-            list.push((
-                entity_type.to_string(),
-                entity_id.to_string(),
-                role.map(|r| r.to_string()),
-            ));
+            "struct" => {
+                let all = self.structs_map.read().await;
+                all.values()
+                    .any(|s| s.name == entity_id && is_its(&s.file_path))
+            }
+            "trait" => {
+                let all = self.traits_map.read().await;
+                all.values()
+                    .any(|t| t.name == entity_id && is_its(&t.file_path))
+            }
+            "enum" => {
+                let all = self.enums_map.read().await;
+                all.values()
+                    .any(|e| e.name == entity_id && is_its(&e.file_path))
+            }
+            _ => anyhow::bail!("Unsupported entity type: {entity_type}"),
+        };
+        let mut graphs = self.feature_graphs.write().await;
+        let Some(graph) = graphs.get_mut(&feature_graph_id).filter(|_| known) else {
+            return Ok(false);
+        };
+        graph.updated_at = Utc::now();
+        let mut entities = self.feature_graph_entities.write().await;
+        let its = entities.entry(feature_graph_id).or_default();
+        let role = role.map(str::to_string);
+        match its
+            .iter_mut()
+            .find(|(k, id, _)| *k == kind && id == entity_id)
+        {
+            // No role leaves the one that it had.
+            Some((_, _, had)) => *had = role.or(had.take()),
+            None => its.push((kind, entity_id.to_string(), role)),
         }
-        // Update updated_at
-        if let Some(fg) = self.feature_graphs.write().await.get_mut(&feature_graph_id) {
-            fg.updated_at = chrono::Utc::now();
-        }
-        Ok(())
+        Ok(true)
     }
     async fn remove_entity_from_feature_graph(
         &self,
@@ -21062,588 +20750,44 @@ impl FeatureGraphStore for MockGraphStore {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> Result<FeatureGraphDetail> {
-        let should_include = |rel: &str| -> bool {
-            match &include_relations {
-                None => true,
-                Some(rels) => rels.iter().any(|r| r.eq_ignore_ascii_case(rel)),
-            }
-        };
-        let filter_community = filter_community.unwrap_or(true);
-        let depth = depth.clamp(1, 5);
-
-        // Collect callees from the mock call_relationships
-        let cr = self.call_relationships.read().await;
-        let mut all_functions = std::collections::HashSet::new();
-        all_functions.insert(entry_function.to_string());
-
-        // Track direct (depth=1) connections for community filtering
-        let mut direct_connections: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-
-        // Simple BFS traversal for callees
-        let mut queue: Vec<String> = vec![entry_function.to_string()];
-        for current_depth in 0..depth {
-            let mut next_queue = Vec::new();
-            for func in &queue {
-                // Check direct name match
-                if let Some(callees) = cr.get(func) {
-                    for callee in callees {
-                        if current_depth == 0 {
-                            direct_connections.insert(callee.clone());
-                        }
-                        if all_functions.insert(callee.clone()) {
-                            next_queue.push(callee.clone());
-                        }
-                    }
-                }
-                // Check qualified name match (e.g. "module::func")
-                for (caller_id, callees) in cr.iter() {
-                    if caller_id.ends_with(&format!("::{}", func)) {
-                        for callee in callees {
-                            if current_depth == 0 {
-                                direct_connections.insert(callee.clone());
-                            }
-                            if all_functions.insert(callee.clone()) {
-                                next_queue.push(callee.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            queue = next_queue;
-        }
-
-        // Collect callers (all are direct connections)
-        for (caller, callees) in cr.iter() {
-            if callees.contains(&entry_function.to_string()) {
-                all_functions.insert(caller.clone());
-                direct_connections.insert(caller.clone());
-            }
-        }
-        drop(cr);
-
-        // Community-based filtering
-        if filter_community {
-            let fa = self.function_analytics.read().await;
-            let entry_community = fa.get(entry_function).map(|a| a.community_id as i64);
-
-            if let Some(entry_cid) = entry_community {
-                all_functions.retain(|fname| {
-                    fname == entry_function
-                        || direct_connections.contains(fname)
-                        || fa
-                            .get(fname)
-                            .map(|a| a.community_id as i64)
-                            .map(|c| c == entry_cid)
-                            .unwrap_or(true) // no analytics → keep
-                });
-            }
-            drop(fa);
-        }
-
-        if all_functions.len() <= 1 {
-            // Only entry function found — check it even exists in functions
-            let funcs = self.functions.read().await;
-            let exists = funcs.values().any(|f| f.name == entry_function);
-            if !exists {
-                return Err(anyhow::anyhow!(
-                    "No function found matching '{}'",
-                    entry_function
-                ));
-            }
-        }
-
-        // Collect file paths from known functions
-        let funcs = self.functions.read().await;
-        let mut files = std::collections::HashSet::new();
-        for func in &all_functions {
-            for f in funcs.values() {
-                if f.name == *func {
-                    files.insert(f.file_path.clone());
-                }
-            }
-        }
-        drop(funcs);
-
-        // Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR for structs/enums in collected files
-        let mut discovered_structs = std::collections::HashSet::new();
-        let mut discovered_traits = std::collections::HashSet::new();
-
-        if should_include("implements_trait") || should_include("implements_for") {
-            // Find structs in collected files
-            let structs_map = self.structs_map.read().await;
-            for s in structs_map.values() {
-                if files.contains(&s.file_path) {
-                    discovered_structs.insert(s.name.clone());
-                }
-            }
-            drop(structs_map);
-
-            // Find enums in collected files
-            let enums_map = self.enums_map.read().await;
-            for e in enums_map.values() {
-                if files.contains(&e.file_path) {
-                    discovered_structs.insert(e.name.clone());
-                }
-            }
-            drop(enums_map);
-
-            // Find traits via impls (IMPLEMENTS_TRAIT + IMPLEMENTS_FOR)
-            let impls_map = self.impls_map.read().await;
-            for imp in impls_map.values() {
-                if discovered_structs.contains(&imp.for_type) {
-                    if let Some(ref trait_name) = imp.trait_name {
-                        discovered_traits.insert(trait_name.clone());
-                    }
-                }
-            }
-            drop(impls_map);
-        } // end if should_include implements_trait/implements_for
-
-        // Expand via IMPORTS — include files imported by the feature's files
-        if should_include("imports") {
-            let ir = self.import_relationships.read().await;
-            let original_files: Vec<String> = files.iter().cloned().collect();
-            for file_path in &original_files {
-                if let Some(imported) = ir.get(file_path) {
-                    for imp in imported {
-                        files.insert(imp.clone());
-                    }
-                }
-            }
-            drop(ir);
-        } // end if should_include imports
-
-        // Step 1d: Expand via vector similarity (best-effort)
-        // For each function with an embedding, find semantically similar functions
-        let mut vector_expanded_funcs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        {
-            let func_embeddings = self.function_embeddings.read().await;
-            let funcs_map = self.functions.read().await;
-
-            // Collect embeddings for all current functions
-            let mut func_with_embeddings: Vec<Vec<f32>> = Vec::new();
-            for func_name in all_functions.iter() {
-                if let Some(func) = funcs_map.values().find(|f| f.name == *func_name) {
-                    let key = format!("{}::{}", func.file_path, func_name);
-                    if let Some((emb, _)) = func_embeddings.get(&key) {
-                        func_with_embeddings.push(emb.clone());
-                    }
-                }
-            }
-            drop(func_embeddings);
-            drop(funcs_map);
-
-            let entry_cid = if filter_community {
-                let fa = self.function_analytics.read().await;
-                fa.get(entry_function).map(|a| a.community_id)
-            } else {
-                None
-            };
-
-            for embedding in &func_with_embeddings {
-                let neighbors = self
-                    .vector_search_functions(embedding, 5, Some(project_id))
-                    .await
-                    .unwrap_or_default();
-                for (neighbor_name, neighbor_path, score) in neighbors {
-                    if score < 0.8 || all_functions.contains(&neighbor_name) {
-                        continue;
-                    }
-                    // Community filter
-                    if let Some(target_cid) = entry_cid {
-                        let fa = self.function_analytics.read().await;
-                        if let Some(analytics) = fa.get(&neighbor_name) {
-                            if analytics.community_id != target_cid {
-                                continue;
-                            }
-                        }
-                    }
-                    vector_expanded_funcs.insert(neighbor_name.clone());
-                    all_functions.insert(neighbor_name);
-                    files.insert(neighbor_path);
-                }
-            }
-        }
-
-        // Step 1e: Expand via community — find related files in same Louvain cluster (best-effort)
-        {
-            let fa = self.file_analytics.read().await;
-            let mut seen_communities: std::collections::HashSet<u32> =
-                std::collections::HashSet::new();
-            for file_path in files.iter() {
-                if let Some(analytics) = fa.get(file_path) {
-                    seen_communities.insert(analytics.community_id);
-                }
-            }
-            let original_files: std::collections::HashSet<String> = files.clone();
-            for cid in &seen_communities {
-                let mut peers: Vec<(String, f64)> = Vec::new();
-                for (path, analytics) in fa.iter() {
-                    if analytics.community_id == *cid && !original_files.contains(path) {
-                        peers.push((path.clone(), analytics.pagerank));
-                    }
-                }
-                peers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                for (path, _) in peers.into_iter().take(5) {
-                    files.insert(path);
-                }
-            }
-            drop(fa);
-        }
-
-        // Create the feature graph (with build params for refresh)
-        let fg = FeatureGraphNode {
+    ) -> Result<Option<FeatureGraphDetail>> {
+        let now = Utc::now();
+        let graph = FeatureGraphNode {
             id: Uuid::new_v4(),
             name: name.to_string(),
-            description: description.map(|d| d.to_string()),
+            description: description.map(str::to_string),
             project_id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: now,
+            updated_at: now,
             entity_count: None,
             entry_function: Some(entry_function.to_string()),
-            build_depth: Some(depth),
-            include_relations: include_relations.map(|r| r.iter().map(|s| s.to_string()).collect()),
+            build_depth: Some(depth.clamp(1, 5)),
+            include_relations: include_relations.map(<[_]>::to_vec),
+            filter_community,
         };
-        self.create_feature_graph(&fg).await?;
-
-        // Add entities with auto-assigned roles
-        let mut entities = Vec::new();
-        for func_name in &all_functions {
-            let role = if func_name == entry_function {
-                "entry_point"
-            } else if vector_expanded_funcs.contains(func_name) {
-                "support"
-            } else {
-                "core_logic"
-            };
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "function",
-                    func_name,
-                    Some(role),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "function".to_string(),
-                entity_id: func_name.clone(),
-                name: Some(func_name.clone()),
-                role: Some(role.to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for file_path in &files {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "file",
-                    file_path,
-                    Some("support"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "file".to_string(),
-                entity_id: file_path.clone(),
-                name: Some(file_path.clone()),
-                role: Some("support".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Add structs/enums discovered via IMPLEMENTS_FOR with role: data_model
-        for struct_name in &discovered_structs {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "struct",
-                    struct_name,
-                    Some("data_model"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "struct".to_string(),
-                entity_id: struct_name.clone(),
-                name: Some(struct_name.clone()),
-                role: Some("data_model".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Add traits discovered via IMPLEMENTS_TRAIT with role: trait_contract
-        for trait_name in &discovered_traits {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "trait",
-                    trait_name,
-                    Some("trait_contract"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "trait".to_string(),
-                entity_id: trait_name.clone(),
-                name: Some(trait_name.clone()),
-                role: Some("trait_contract".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        Ok(FeatureGraphDetail {
-            graph: fg,
-            entities,
-            relations: vec![],
-        })
+        let Some(found) = self.surroundings(&graph, entry_function).await? else {
+            return Ok(None);
+        };
+        self.create_feature_graph(&graph).await?;
+        let mut entities = self.feature_graph_entities.write().await;
+        entities.insert(graph.id, found);
+        drop(entities);
+        self.get_feature_graph_detail(graph.id).await
     }
     async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>> {
-        // 1. Load the existing feature graph
-        let fg = {
-            let fgs = self.feature_graphs.read().await;
-            fgs.get(&id).cloned()
+        let graph = self.get_feature_graph(id).await?;
+        let graph = graph.ok_or_else(|| anyhow::anyhow!("Feature graph {id} not found"))?;
+        let Some(entry) = &graph.entry_function else {
+            return Ok(None);
         };
-        let fg = match fg {
-            Some(fg) => fg,
-            None => return Err(anyhow::anyhow!("Feature graph {} not found", id)),
-        };
-
-        // 2. Check if it was auto-built (has entry_function)
-        let entry_function = match &fg.entry_function {
-            Some(ef) => ef.clone(),
-            None => return Ok(None), // manually created, skip refresh
-        };
-
-        let depth = fg.build_depth.unwrap_or(2);
-        let include_relations = fg.include_relations.clone();
-        let project_id = fg.project_id;
-
-        let should_include = |rel: &str| -> bool {
-            match &include_relations {
-                None => true,
-                Some(rels) => rels.iter().any(|r| r.eq_ignore_ascii_case(rel)),
-            }
-        };
-
-        // 3. Delete all existing INCLUDES_ENTITY relationships
-        {
-            let mut fge = self.feature_graph_entities.write().await;
-            fge.remove(&id);
+        let found = self.surroundings(&graph, entry).await?;
+        let gone = || anyhow::anyhow!("No function found matching '{entry}' during refresh");
+        let found = found.ok_or_else(gone)?;
+        self.feature_graph_entities.write().await.insert(id, found);
+        if let Some(graph) = self.feature_graphs.write().await.get_mut(&id) {
+            graph.updated_at = Utc::now();
         }
-
-        // 4. Re-run BFS traversal (same logic as auto_build)
-        let depth = depth.clamp(1, 5);
-
-        let cr = self.call_relationships.read().await;
-        let mut all_functions = std::collections::HashSet::new();
-        all_functions.insert(entry_function.clone());
-
-        let mut queue: Vec<String> = vec![entry_function.clone()];
-        for _ in 0..depth {
-            let mut next_queue = Vec::new();
-            for func in &queue {
-                if let Some(callees) = cr.get(func) {
-                    for callee in callees {
-                        if all_functions.insert(callee.clone()) {
-                            next_queue.push(callee.clone());
-                        }
-                    }
-                }
-                for (caller_id, callees) in cr.iter() {
-                    if caller_id.ends_with(&format!("::{}", func)) {
-                        for callee in callees {
-                            if all_functions.insert(callee.clone()) {
-                                next_queue.push(callee.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            queue = next_queue;
-        }
-
-        for (caller, callees) in cr.iter() {
-            if callees.contains(&entry_function) {
-                all_functions.insert(caller.clone());
-            }
-        }
-        drop(cr);
-
-        if all_functions.len() <= 1 {
-            let funcs = self.functions.read().await;
-            let exists = funcs.values().any(|f| f.name == entry_function);
-            if !exists {
-                return Err(anyhow::anyhow!(
-                    "No function found matching '{}' during refresh",
-                    entry_function
-                ));
-            }
-        }
-
-        let funcs = self.functions.read().await;
-        let mut files = std::collections::HashSet::new();
-        for func in &all_functions {
-            for f in funcs.values() {
-                if f.name == *func {
-                    files.insert(f.file_path.clone());
-                }
-            }
-        }
-        drop(funcs);
-
-        // Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR
-        let mut discovered_structs = std::collections::HashSet::new();
-        let mut discovered_traits = std::collections::HashSet::new();
-
-        if should_include("implements_trait") || should_include("implements_for") {
-            let structs_map = self.structs_map.read().await;
-            for s in structs_map.values() {
-                if files.contains(&s.file_path) {
-                    discovered_structs.insert(s.name.clone());
-                }
-            }
-            drop(structs_map);
-
-            let enums_map = self.enums_map.read().await;
-            for e in enums_map.values() {
-                if files.contains(&e.file_path) {
-                    discovered_structs.insert(e.name.clone());
-                }
-            }
-            drop(enums_map);
-
-            let impls_map = self.impls_map.read().await;
-            for imp in impls_map.values() {
-                if discovered_structs.contains(&imp.for_type) {
-                    if let Some(ref trait_name) = imp.trait_name {
-                        discovered_traits.insert(trait_name.clone());
-                    }
-                }
-            }
-            drop(impls_map);
-        }
-
-        // Expand via IMPORTS
-        if should_include("imports") {
-            let ir = self.import_relationships.read().await;
-            let original_files: Vec<String> = files.iter().cloned().collect();
-            for file_path in &original_files {
-                if let Some(imported) = ir.get(file_path) {
-                    for imp in imported {
-                        files.insert(imp.clone());
-                    }
-                }
-            }
-            drop(ir);
-        }
-
-        // 5. Update timestamp
-        {
-            let mut fgs = self.feature_graphs.write().await;
-            if let Some(fg) = fgs.get_mut(&id) {
-                fg.updated_at = chrono::Utc::now();
-            }
-        }
-
-        // 6. Re-add entities with auto-assigned roles
-        let mut entities = Vec::new();
-        for func_name in &all_functions {
-            let role = if *func_name == entry_function {
-                "entry_point"
-            } else {
-                "core_logic"
-            };
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "function",
-                    func_name,
-                    Some(role),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "function".to_string(),
-                entity_id: func_name.clone(),
-                name: Some(func_name.clone()),
-                role: Some(role.to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for file_path in &files {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "file",
-                    file_path,
-                    Some("support"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "file".to_string(),
-                entity_id: file_path.clone(),
-                name: Some(file_path.clone()),
-                role: Some("support".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for struct_name in &discovered_structs {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "struct",
-                    struct_name,
-                    Some("data_model"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "struct".to_string(),
-                entity_id: struct_name.clone(),
-                name: Some(struct_name.clone()),
-                role: Some("data_model".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for trait_name in &discovered_traits {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "trait",
-                    trait_name,
-                    Some("trait_contract"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "trait".to_string(),
-                entity_id: trait_name.clone(),
-                name: Some(trait_name.clone()),
-                role: Some("trait_contract".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Re-read the full detail (converts tuples to FeatureGraphEntity)
-        let detail = self
-            .get_feature_graph_detail(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Feature graph {} disappeared after refresh", id))?;
-
-        Ok(Some(detail))
+        self.get_feature_graph_detail(id).await
     }
     async fn get_top_entry_functions(&self, project_id: Uuid, limit: usize) -> Result<Vec<String>> {
         // Collect file paths that belong to this project

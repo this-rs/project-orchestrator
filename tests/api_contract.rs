@@ -10136,3 +10136,196 @@ async fn a_project_keeps_itself_up() {
         "{health}"
     );
 }
+
+#[tokio::test]
+async fn a_feature_is_made_by_hand() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, [main, ..]) = a_project_to_draw(&graph, "Featured").await;
+    let mut api = Api::new(graph.clone()).await;
+    let new = json!({"name": "starting", "description": "how it starts", "project_id": project.id});
+    let (status, feature) = api.ask("POST", "/api/feature-graphs", Some(new)).await;
+    let says = ["name", "description", "project_id", "entity_count"];
+    let made = [
+        json!("starting"),
+        json!("how it starts"),
+        json!(project.id),
+        json!(0),
+    ];
+    assert_eq!((status, of(&feature, says)), (200, made));
+    assert!(feature["created_at"].is_string());
+    let its = |action: &str, heard: &[Value], id: &Value| {
+        let of_it = json!({"name": "starting", "project_id": project.id});
+        has_said(heard, "feature_graph", action, id, |e| {
+            e["payload"] == of_it && e["project_id"] == json!(project.id)
+        });
+    };
+    its("created", &api.since(), &feature["id"]);
+    let one = format!("/api/feature-graphs/{}", feature["id"].as_str().unwrap());
+
+    let entities = format!("{one}/entities");
+    let add = |kind: &str, id: &str, role: Option<&str>| {
+        let asked = json!({"entity_type": kind, "entity_id": id, "role": role});
+        let (api, entities) = (&api, &entities);
+        async move { api.ask("POST", entities, Some(asked)).await }
+    };
+    let (status, says) = add("function", "run", Some("entry_point")).await;
+    let added = json!({"added": true, "feature_graph_id": feature["id"], "entity_type": "function",
+                       "entity_id": "run", "role": "entry_point"});
+    assert_eq!((status, says), (200, added));
+    // From the directory of its project, and as the code is kept.
+    let (status, says) = add("File", "main.rs", None).await;
+    assert_eq!((status, &says["entity_id"]), (200, &json!(main)));
+    // No role leaves the one that it has.
+    assert_eq!(add("function", "run", None).await.0, 200);
+    let nothing = format!(
+        "No function 'nothing' in the code of project {}",
+        project.id
+    );
+    assert_eq!(
+        add("function", "nothing", None).await,
+        error(StatusCode::NOT_FOUND, &nothing)
+    );
+    let unknown = "A feature includes no 'dance': it is one of file, function, struct, trait, enum";
+    assert_eq!(
+        add("dance", "run", None).await,
+        error(StatusCode::BAD_REQUEST, unknown)
+    );
+
+    // With what the code says of each.
+    let (status, says) = api.get(&one).await;
+    let counted = ["entity_count", "relations", "entry_function"];
+    assert_eq!(
+        (status, of(&says, counted)),
+        (200, [json!(2), json!([]), Value::Null])
+    );
+    let run = json!({"entity_type": "Function", "entity_id": "run", "name": "run", "role": "entry_point",
+                     "file_path": main, "line_start": 3, "signature": "pub fn run()",
+                     "visibility": "public"});
+    let file = json!({"entity_type": "File", "entity_id": main, "name": main, "file_path": main});
+    assert_eq!(says["entities"], json!([run, file]));
+    let (_, all) = api
+        .get(&format!("/api/feature-graphs?project_id={}", project.id))
+        .await;
+    let listed = &all["feature_graphs"][0];
+    assert_eq!(
+        (&all["count"], &listed["entity_count"]),
+        (&json!(1), &json!(2))
+    );
+    let elsewhere = format!("/api/feature-graphs?project_id={}", Uuid::new_v4());
+    let none = json!({"feature_graphs": [], "count": 0});
+    assert_eq!(api.get(&elsewhere).await, (200, none));
+
+    let heard = api.since();
+    let updated = heard.iter().filter(|e| e["action"] == "updated").count();
+    assert_eq!(updated, 3, "one for each that was added: {heard:?}");
+    let gone = api.ask("DELETE", &one, None).await;
+    assert_eq!(gone, (200, json!({"deleted": true})));
+    its("deleted", &api.since(), &feature["id"]);
+    let again = api.ask("DELETE", &one, None).await;
+    assert_eq!(again, (200, json!({"deleted": false})));
+    assert!(api.since().is_empty());
+
+    let id = feature["id"].as_str().unwrap();
+    let missing = error(
+        StatusCode::NOT_FOUND,
+        &format!("Feature graph {id} not found"),
+    );
+    for of in ["", "/statistics", "/overlapping"] {
+        assert_eq!(api.get(&format!("{one}{of}")).await, missing, "{of}");
+    }
+    let run = json!({"entity_type": "function", "entity_id": "run"});
+    assert_eq!(api.ask("POST", &entities, Some(run)).await, missing);
+    let nameless = json!({"name": " ", "project_id": project.id});
+    let refused = api.ask("POST", "/api/feature-graphs", Some(nameless)).await;
+    let why = "the name of a feature cannot be empty";
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    let nowhere = Uuid::new_v4();
+    let of_nobody = json!({"name": "lost", "project_id": nowhere});
+    let refused = api
+        .ask("POST", "/api/feature-graphs", Some(of_nobody))
+        .await;
+    let why = format!("Project {nowhere} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &why));
+}
+
+#[tokio::test]
+async fn a_feature_is_found_around_a_function() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, [main, lib, odd]) = a_project_to_draw(&graph, "Built").await;
+    let mut api = Api::new(graph.clone()).await;
+    let around = |function: &str, more: Value| {
+        let mut asked =
+            json!({"name": function, "project_id": project.id, "entry_function": function});
+        for (field, value) in more.as_object().into_iter().flatten() {
+            asked[field] = value.clone();
+        }
+        asked
+    };
+    let build = "/api/feature-graphs/auto-build";
+    let (status, run) = api.ask("POST", build, Some(around("run", json!({})))).await;
+    let asked = [
+        "name",
+        "entry_function",
+        "build_depth",
+        "include_relations",
+        "entity_count",
+    ];
+    let kept = [json!("run"), json!("run"), json!(2), Value::Null, json!(5)];
+    assert_eq!((status, of(&run, asked)), (200, kept));
+    let entities = run["entities"].as_array().unwrap().iter();
+    let included: Vec<_> = entities
+        .map(|e| of(e, ["entity_type", "entity_id", "role"]))
+        .collect();
+    let mut files = [&main, &lib, &odd];
+    files.sort();
+    let mut all = vec![
+        ["Function", "run", "entry_point"],
+        ["Function", "stop", "core_logic"],
+    ];
+    all.extend(files.map(|file| ["File", file, "support"]));
+    assert_eq!(json!(included), json!(all));
+    api.said("feature_graph", "created", &run["id"], |e| {
+        e["project_id"] == json!(project.id)
+    });
+
+    // Only what it is asked to follow; and what it was asked is kept, for when the code changes.
+    let calls = json!({"depth": 9, "include_relations": [], "filter_community": false});
+    let (_, stop) = api.ask("POST", build, Some(around("stop", calls))).await;
+    let asked = ["build_depth", "include_relations", "filter_community"];
+    assert_eq!(of(&stop, asked), [json!(5), json!([]), json!(false)]);
+    let nowhere = api
+        .ask("POST", build, Some(around("nowhere", json!({}))))
+        .await;
+    let why = format!(
+        "No function 'nowhere' in the code of project {}",
+        project.id
+    );
+    assert_eq!(nowhere, error(StatusCode::NOT_FOUND, &why));
+
+    let [a, b] = [&run, &stop].map(|feature| feature["id"].as_str().unwrap());
+    let (status, measured) = api
+        .get(&format!("/api/feature-graphs/{a}/statistics"))
+        .await;
+    let counts = json!({"Function": 2, "File": 3});
+    assert_eq!((status, &measured["entity_breakdown"]), (200, &counts));
+    let compare = |a: &str, b: &str| format!("/api/feature-graphs/compare?id_a={a}&id_b={b}");
+    let (status, compared) = api.get(&compare(a, b)).await;
+    let shared = compared["shared_entities"].as_array().unwrap().len();
+    assert_eq!((status, compared["similarity"].is_f64()), (200, true));
+    let missing = error(
+        StatusCode::NOT_FOUND,
+        "One or both feature graphs not found",
+    );
+    let nobody = Uuid::new_v4().to_string();
+    assert_eq!(api.get(&compare(a, &nobody)).await, missing);
+    let near = format!("/api/feature-graphs/{a}/overlapping");
+    let (status, close) = api.get(&near).await;
+    assert_eq!((status, &close["count"]), (200, &json!(1)));
+    let other = &close["overlapping"][0];
+    assert_eq!(
+        (&other["id"], &other["shared_count"]),
+        (&stop["id"], &json!(shared))
+    );
+    let (_, none) = api.get(&format!("{near}?min_overlap=1.1")).await;
+    assert_eq!(none, json!({"overlapping": [], "count": 0}));
+}

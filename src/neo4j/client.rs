@@ -1050,6 +1050,17 @@ impl Neo4jClient {
         Ok(rows)
     }
 
+    /// All of these writes, or none of them.
+    pub(crate) async fn write_whole(&self, writes: Vec<Query>) -> Result<()> {
+        let mut txn = self.graph.start_txn().await?;
+        if let Err(error) = txn.run_queries(writes).await {
+            // The server may have undone them already: what matters is why.
+            let _ = txn.rollback().await;
+            return Err(error.into());
+        }
+        Ok(txn.commit().await?)
+    }
+
     /// Run a read built by `op`, replaying it on a transient server error.
     /// `cypher` decides whether replay is allowed: a query that writes runs once.
     pub(crate) async fn read_retrying<T, F, Fut>(&self, cypher: &str, op: F) -> Result<T>

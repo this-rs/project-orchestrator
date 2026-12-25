@@ -5069,7 +5069,7 @@ impl FeatureGraphStore for Neo4jClient {
         entity_id: &str,
         role: Option<&str>,
         project_id: Option<Uuid>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.add_entity_to_feature_graph(feature_graph_id, entity_type, entity_id, role, project_id)
             .await
     }
@@ -5091,7 +5091,7 @@ impl FeatureGraphStore for Neo4jClient {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> anyhow::Result<FeatureGraphDetail> {
+    ) -> anyhow::Result<Option<FeatureGraphDetail>> {
         self.auto_build_feature_graph(
             name,
             description,

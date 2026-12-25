@@ -5189,7 +5189,7 @@ pub trait FeatureGraphStore: Send + Sync {
     // Feature Graphs
     // ================================================================
 
-    /// Create a feature graph
+    /// Create a feature graph, under a project that is there.
     async fn create_feature_graph(&self, graph: &FeatureGraphNode) -> Result<()>;
 
     /// Get a feature graph by ID (without entities)
@@ -5204,9 +5204,10 @@ pub trait FeatureGraphStore: Send + Sync {
     /// Delete a feature graph and all its INCLUDES_ENTITY relationships
     async fn delete_feature_graph(&self, id: Uuid) -> Result<bool>;
 
-    /// Add an entity (file, function, struct, trait) to a feature graph.
+    /// Add an entity (file, function, struct, trait, enum) to a feature graph.
     /// When `project_id` is provided, MATCH queries for Function/Struct/Trait/Enum
     /// are scoped to that project to avoid cross-project contamination.
+    /// `false` when the code has no such entity, or when there is no such graph: nothing is added.
     async fn add_entity_to_feature_graph(
         &self,
         feature_graph_id: Uuid,
@@ -5214,7 +5215,7 @@ pub trait FeatureGraphStore: Send + Sync {
         entity_id: &str,
         role: Option<&str>,
         project_id: Option<Uuid>,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// Remove an entity from a feature graph
     async fn remove_entity_from_feature_graph(
@@ -5227,6 +5228,7 @@ pub trait FeatureGraphStore: Send + Sync {
     /// Automatically build a feature graph from a function entry point.
     /// Uses the call graph (callers + callees) to discover related functions and files,
     /// creates a FeatureGraph, and populates it with the discovered entities.
+    /// `None` when the project has no function of this name: nothing is created.
     #[allow(clippy::too_many_arguments)]
     async fn auto_build_feature_graph(
         &self,
@@ -5237,12 +5239,12 @@ pub trait FeatureGraphStore: Send + Sync {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> Result<FeatureGraphDetail>;
+    ) -> Result<Option<FeatureGraphDetail>>;
 
-    /// Refresh an auto-built feature graph by re-running the BFS with the
-    /// same parameters (entry_function, depth, include_relations).
+    /// Build an auto-built feature graph again, as it was built (entry_function, depth, include_relations,
+    /// filter_community), from what the code has become.
     /// Returns None if the graph was manually created (no entry_function).
-    /// Returns Err if the graph doesn't exist.
+    /// Returns Err if the graph doesn't exist, or if there is no such function any more: it stays as it is.
     async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>>;
 
     /// Get the top N most connected functions for a project, ranked by

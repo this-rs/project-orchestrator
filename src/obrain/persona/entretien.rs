@@ -509,6 +509,7 @@ impl ObrainGraphStore {
             entry_function: None,
             build_depth: None,
             include_relations: None,
+            filter_community: None,
         };
         Self::creer_un_graphe_de_fichiers(w, graphe, &fichiers).map(Some)
     }

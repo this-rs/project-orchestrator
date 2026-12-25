@@ -6508,6 +6508,7 @@ mod with_the_feature {
             entry_function: Some("main".into()),
             build_depth: Some(2),
             include_relations: Some(vec!["CALLS".into()]),
+            filter_community: None,
         }
     }
 

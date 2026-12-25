@@ -41,7 +41,7 @@ Each mega-tool uses an **`action` parameter** to select the operation. This cons
 | [`resource`](#resource) | 6 | Shared API contracts, schemas |
 | [`component`](#component) | 8 | Service topology and dependencies |
 | [`chat`](#chat) | 7 | Chat sessions, messages, delegation |
-| [`feature_graph`](#feature_graph) | 6 | Feature graphs, auto-build |
+| [`feature_graph`](#feature_graph) | 9 | Feature graphs, auto-build, statistics |
 | [`code`](#code) | 36 | Code search, analysis, health, processes, bridge, topology firewall |
 | [`admin`](#admin) | 25 | Sync, watch, Knowledge Fabric, maintenance, skills |
 | [`skill`](#skill) | 12 | Neural skills detection, activation |
@@ -366,16 +366,19 @@ of the set since then refuses the call with 409 and the current set.
 
 ## feature_graph
 
-Manage feature graphs for code analysis.
+A feature graph is the part of the code that makes a feature. One that was auto-built is built again, as it was asked, each time the code of its project is read; one made by hand is left alone.
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
 | `create` | Create feature graph | `project_id`, `name`, `description` |
-| `get` | Get feature graph | `id` |
+| `get` | Get feature graph: each entity with its signature, its file and its line | `id` |
 | `list` | List feature graphs | `project_id` |
-| `add_entity` | Add entity to graph | `feature_graph_id`, `entity_id`, `entity_type`, `role` |
+| `add_entity` | Add entity to graph: a file (its path, from the root or from the directory of the project), or a function, a struct, a trait, an enum by its name | `feature_graph_id`, `entity_id`, `entity_type`, `role` |
 | `auto_build` | Auto-build from code analysis | `project_id`, `name`, `description`, `entry_function`, `depth`, `include_relations`, `filter_community` |
 | `delete` | Delete feature graph | `id` |
+| `get_statistics` | What it holds, how it holds together, what goes in and out | `id` |
+| `compare` | What two graphs share | `id_a`, `id_b` |
+| `find_overlapping` | The graphs of the same project that share something with this one | `id`, `min_overlap` |
 
 ---
 

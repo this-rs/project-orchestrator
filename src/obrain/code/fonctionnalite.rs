@@ -13,9 +13,10 @@
 //!
 //! What the project does not contain is passed through, and is not given.
 //!
-//! The analysis of the code gives its files and its functions communities. A build then stays in that
-//! of the function, except for what is one call away, and adds the most central files of the communities
-//! it touches. Code that was never analysed has none: nothing is left out, nothing is added.
+//! The analysis of the code gives its files and its functions communities. The walk then stays in that
+//! of the function, unless it is asked not to, except for what is one call away, and adds the most central
+//! files of the communities it touches. Code that was never analysed has none: nothing is left out, nothing
+//! is added.
 //!
 //! # Differences with the Neo4j adapter
 //!
@@ -49,8 +50,6 @@ pub(in crate::obrain) struct Etendue {
     pub(in crate::obrain) relations: Option<Vec<String>>,
     /// To stay in the community of the function.
     pub(in crate::obrain) bornee: bool,
-    /// To add the most central files of the communities touched.
-    pub(in crate::obrain) elargie: bool,
 }
 
 fn communaute(db: &ObrainDB, noeud: NodeId) -> Option<i64> {
@@ -117,10 +116,8 @@ pub(in crate::obrain) fn autour_de(
         let importes = vers(&fichiers, Direction::Outgoing, IMPORTE);
         fichiers.extend(importes.into_iter().filter(|n| est_dans(*n, "path")));
     }
-    if etendue.elargie {
-        let centraux = centraux_des_communautes(db, etat, projet, &fichiers);
-        fichiers.extend(centraux);
-    }
+    let centraux = centraux_des_communautes(db, etat, projet, &fichiers);
+    fichiers.extend(centraux);
 
     let entrees: HashSet<NodeId> = entrees.into_iter().collect();
     let role = |fonction: &NodeId| match entrees.contains(fonction) {

@@ -437,6 +437,7 @@ async fn a_note_of_a_feature_graph_is_linked_to_its_files() {
         entry_function: None,
         build_depth: None,
         include_relations: None,
+        filter_community: None,
     };
     s.create_feature_graph(&graph).await.unwrap();
     let id = graph.id.to_string();

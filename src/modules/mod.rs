@@ -26,6 +26,7 @@ mod day_plan;
 pub(crate) mod decisions;
 mod environments;
 mod event_triggers;
+mod feature_graphs;
 mod foundation;
 mod graphs;
 mod indexing;
@@ -119,6 +120,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         indexing::domain(state),
         roadmap::domain(state),
         graphs::domain(state),
+        feature_graphs::domain(state),
         overviews::domain(state),
         upkeep::domain(state),
     ];

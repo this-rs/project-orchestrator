@@ -138,6 +138,17 @@ impl FeatureGraphProposal {
     fn default_depth() -> u32 {
         2
     }
+
+    /// What surrounds a function, under its name.
+    pub(super) fn of_function(function: String) -> Self {
+        Self {
+            name: function.clone(),
+            description: None,
+            entry_function: function,
+            depth: Self::default_depth(),
+            include_relations: None,
+        }
+    }
 }
 
 /// Is `e` a refusal BY NAME of the storage backend (obrain's [`NonPorte`], anywhere in
@@ -705,66 +716,6 @@ impl Orchestrator {
         crate::runner::RunnerConfig::default()
     }
 
-    /// Spawn analytics computation in background (non-blocking).
-    ///
-    /// Same as `analyze_project_safe` but runs in a `tokio::spawn` so the caller
-    /// returns immediately. Used by sync_project to avoid blocking the MCP/REST
-    /// response while analytics are computed.
-    pub fn spawn_analyze_project(&self, project_id: Uuid) {
-        let analytics = self.analytics.clone();
-        let neo4j = self.neo4j_arc();
-        let emitter: Option<Arc<dyn EventEmitter>> = self.event_emitter.clone();
-        tokio::spawn(async move {
-            let start = std::time::Instant::now();
-            match analytics.analyze_project(project_id).await {
-                Ok(result) => {
-                    let elapsed = start.elapsed();
-                    tracing::info!(
-                        "Analytics computed for project {} in {:?} (files: {} nodes/{} edges, functions: {} nodes/{} edges)",
-                        project_id,
-                        elapsed,
-                        result.file_analytics.node_count,
-                        result.file_analytics.edge_count,
-                        result.function_analytics.node_count,
-                        result.function_analytics.edge_count,
-                    );
-                    if let Some(emitter) = &emitter {
-                        emitter.emit(
-                            CrudEvent::new(
-                                EventEntityType::Project,
-                                CrudAction::Updated,
-                                project_id.to_string(),
-                            )
-                            .with_payload(serde_json::json!({
-                                "type": "analytics_computed",
-                                "file_nodes": result.file_analytics.node_count,
-                                "file_edges": result.file_analytics.edge_count,
-                                "file_communities": result.file_analytics.communities.len(),
-                                "function_nodes": result.function_analytics.node_count,
-                                "function_edges": result.function_analytics.edge_count,
-                                "computation_ms": elapsed.as_millis() as u64,
-                            })),
-                        );
-                    }
-                    if let Err(e) = neo4j.update_project_analytics_timestamp(project_id).await {
-                        tracing::warn!(
-                            "Failed to update analytics_computed_at for project {}: {}",
-                            project_id,
-                            e
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Background analytics computation failed for project {}: {}",
-                        project_id,
-                        e
-                    );
-                }
-            }
-        });
-    }
-
     /// Compute graph analytics for a project (synchronous, best-effort).
     ///
     /// Runs the full analytics pipeline (PageRank, Betweenness, Louvain, etc.)
@@ -784,7 +735,19 @@ impl Orchestrator {
                     result.function_analytics.node_count,
                     result.function_analytics.edge_count,
                 );
-                // Emit event so frontend/other instances know analytics were refreshed
+                // Update the project's analytics_computed_at timestamp
+                if let Err(e) = self
+                    .neo4j()
+                    .update_project_analytics_timestamp(project_id)
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to update analytics_computed_at for project {}: {}",
+                        project_id,
+                        e
+                    );
+                }
+                // Once it is dated: whoever hears of it reads the date.
                 self.emit(
                     CrudEvent::new(
                         EventEntityType::Project,
@@ -799,20 +762,9 @@ impl Orchestrator {
                         "function_nodes": result.function_analytics.node_count,
                         "function_edges": result.function_analytics.edge_count,
                         "computation_ms": elapsed.as_millis() as u64,
-                    })),
+                    }))
+                    .in_project(Some(project_id)),
                 );
-                // Update the project's analytics_computed_at timestamp
-                if let Err(e) = self
-                    .neo4j()
-                    .update_project_analytics_timestamp(project_id)
-                    .await
-                {
-                    tracing::warn!(
-                        "Failed to update analytics_computed_at for project {}: {}",
-                        project_id,
-                        e
-                    );
-                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -903,179 +855,6 @@ impl Orchestrator {
             }
         }
         Ok(stale)
-    }
-
-    /// Spawn a background task that refreshes all auto-built feature graphs
-    /// for a project, or auto-generates them if none exist.
-    /// Best-effort: logs info on success, warn on failure.
-    /// Does not block the caller.
-    pub fn spawn_refresh_feature_graphs(&self, project_id: uuid::Uuid) {
-        let neo4j = self.neo4j_arc();
-        tokio::spawn(async move {
-            let graphs = match neo4j.list_feature_graphs(Some(project_id)).await {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to list feature graphs for refresh (project {}): {}",
-                        project_id,
-                        e
-                    );
-                    return;
-                }
-            };
-
-            let auto_built: Vec<_> = graphs
-                .iter()
-                .filter(|g| g.entry_function.is_some())
-                .collect();
-
-            // --- Auto-generate if no feature graphs exist at all ---
-            if graphs.is_empty() {
-                tracing::info!(
-                    "No feature graphs found for project {} — attempting LLM-based proposal",
-                    project_id
-                );
-
-                // Try LLM-based proposal first
-                let proposals =
-                    Orchestrator::propose_feature_graphs_with_llm(neo4j.as_ref(), project_id).await;
-
-                if !proposals.is_empty() {
-                    tracing::info!(
-                        "LLM proposed {} feature graph(s) for project {} — creating them",
-                        proposals.len(),
-                        project_id
-                    );
-
-                    for proposal in &proposals {
-                        let include_rels = proposal.include_relations.as_deref();
-                        match neo4j
-                            .auto_build_feature_graph(
-                                &proposal.name,
-                                proposal.description.as_deref(),
-                                project_id,
-                                &proposal.entry_function,
-                                proposal.depth,
-                                include_rels,
-                                None,
-                            )
-                            .await
-                        {
-                            Ok(detail) => {
-                                tracing::info!(
-                                    "Created LLM-proposed feature graph '{}' ({}) with {} entities",
-                                    detail.graph.name,
-                                    detail.graph.id,
-                                    detail.entities.len()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to create LLM-proposed feature graph '{}' (entry: '{}'): {}",
-                                    proposal.name,
-                                    proposal.entry_function,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                // Fallback: LLM returned empty — use naive top-functions approach
-                tracing::info!(
-                    "LLM proposal returned empty for project {} — falling back to top entry functions",
-                    project_id
-                );
-
-                let top_functions = match neo4j.get_top_entry_functions(project_id, 10).await {
-                    Ok(fns) => fns,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to get top entry functions for project {}: {}",
-                            project_id,
-                            e
-                        );
-                        return;
-                    }
-                };
-
-                if top_functions.is_empty() {
-                    tracing::info!(
-                        "No connected functions found for project {} — skipping auto-generation",
-                        project_id
-                    );
-                    return;
-                }
-
-                tracing::info!(
-                    "Fallback: auto-generating {} feature graph(s) for project {}",
-                    top_functions.len(),
-                    project_id
-                );
-
-                for func_name in &top_functions {
-                    match neo4j
-                        .auto_build_feature_graph(
-                            func_name, None, project_id, func_name, 2, None, None,
-                        )
-                        .await
-                    {
-                        Ok(detail) => {
-                            tracing::info!(
-                                "Auto-generated feature graph '{}' ({}) with {} entities",
-                                detail.graph.name,
-                                detail.graph.id,
-                                detail.entities.len()
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to auto-generate feature graph for '{}': {}",
-                                func_name,
-                                e
-                            );
-                        }
-                    }
-                }
-                return;
-            }
-
-            // --- Refresh existing auto-built feature graphs ---
-            if auto_built.is_empty() {
-                return;
-            }
-
-            tracing::info!(
-                "Refreshing {} auto-built feature graph(s) for project {}",
-                auto_built.len(),
-                project_id
-            );
-
-            for fg in &auto_built {
-                match neo4j.refresh_feature_graph(fg.id).await {
-                    Ok(Some(_)) => {
-                        tracing::info!("Refreshed feature graph '{}' ({})", fg.name, fg.id);
-                    }
-                    Ok(None) => {
-                        // Should not happen since we filtered, but handle gracefully
-                        tracing::debug!(
-                            "Feature graph '{}' ({}) skipped (no entry_function)",
-                            fg.name,
-                            fg.id
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to refresh feature graph '{}' ({}): {}",
-                            fg.name,
-                            fg.id,
-                            e
-                        );
-                    }
-                }
-            }
-        });
     }
 
     /// Gather codebase context for LLM-based feature graph proposal.
@@ -1200,7 +979,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     /// factory for one turn in trust — never a client built by hand on the Claude CLI.
     ///
     /// Returns an empty Vec on any failure (best-effort).
-    async fn propose_feature_graphs_with_llm(
+    pub(super) async fn propose_feature_graphs_with_llm(
         neo4j: &dyn crate::neo4j::GraphStore,
         project_id: Uuid,
     ) -> Vec<FeatureGraphProposal> {
@@ -5449,6 +5228,7 @@ mod tests {
                 None,
             )
             .await
+            .unwrap()
             .unwrap();
 
         let context = Orchestrator::gather_codebase_context(neo4j, project.id)

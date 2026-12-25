@@ -225,6 +225,7 @@ impl LinkedEntities {
                 entry_function: None,
                 build_depth: None,
                 include_relations: None,
+                filter_community: None,
             },
             skill: SkillNode::new(Some(project.id), format!("{label} {unique}")),
             run: ProtocolRun::new(protocol.id, state_id, "start"),

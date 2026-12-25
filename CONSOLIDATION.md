@@ -150,6 +150,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | graphe d'un projet et d'un workspace, voisinages, chemins, schéma, et ce qui n'est à aucun projet | 6 | 25/12 |
 | ce qu'on sait d'un projet et d'un workspace, en chiffres et en nuage de points, sa santé et ce qu'il y a à y faire | 5 | 25/12 |
 | ce qui entretient un projet et la base, pour qui le demande comme pour les protocoles | 26 | 25/12 |
+| graphes de fonctionnalités, composés à la main ou bâtis autour d'une fonction | 7 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

@@ -2,11 +2,12 @@
 //! measured of them. On the small code base of `code_graph.rs`.
 
 use chrono::{TimeZone, Utc};
+use project_orchestrator::graph::models::FunctionAnalyticsUpdate;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
 use uuid::Uuid;
 
-use super::code_graph::{a_call, a_function, CodeBase, Parsed};
+use super::code_graph::{a_call, a_function, id_of, CodeBase, Parsed};
 use super::knowledge::a_full_note;
 
 /// A graph that someone composes: nothing says what function it comes from.
@@ -23,6 +24,7 @@ pub fn a_feature_graph(project: Uuid, name: &str) -> FeatureGraphNode {
         entry_function: None,
         build_depth: None,
         include_relations: None,
+        filter_community: None,
     }
 }
 
@@ -90,13 +92,30 @@ pub async fn check_a_feature_graph_includes_the_code(store: &dyn GraphStore) {
         ("function", &start, None),
         ("struct", &engine, Some("data_model")),
     ] {
-        store
-            .add_entity_to_feature_graph(graph.id, kind, id, role, project)
-            .await
-            .unwrap();
+        let added = store.add_entity_to_feature_graph(graph.id, kind, id, role, project);
+        assert!(added.await.unwrap(), "{kind} {id}");
     }
     let other = store.add_entity_to_feature_graph(graph.id, "module", "m", None, project);
     assert!(other.await.is_err(), "a kind that no graph includes");
+    // Not in the code, of the other project, in no graph.
+    let elsewhere = Some(c.other.id);
+    for (into, kind, id, project) in [
+        (graph.id, "function", &c.name("nothing"), project),
+        (graph.id, "file", &format!("{}.gone", c.engine), project),
+        (graph.id, "struct", &engine, elsewhere),
+        (Uuid::new_v4(), "function", &start, project),
+    ] {
+        let added = store.add_entity_to_feature_graph(into, kind, id, None, project);
+        assert!(!added.await.unwrap(), "{kind} {id}");
+    }
+    let of_nobody = a_feature_graph(Uuid::new_v4(), "of no project");
+    let refused = store.create_feature_graph(&of_nobody).await;
+    assert!(refused.is_err());
+    assert!(store
+        .get_feature_graph(of_nobody.id)
+        .await
+        .unwrap()
+        .is_none());
 
     let detail = detail_of(store, graph.id).await;
     let all = expected(&[
@@ -206,8 +225,10 @@ pub async fn check_a_feature_graph_is_built_from_a_function(store: &dyn GraphSto
                 None,
             )
             .await
+            .unwrap()
     };
-    let whole = build("whole", run.clone(), 2, None).await.unwrap();
+    let whole = build("whole", run.clone(), 2, None).await;
+    let whole = whole.expect("the function is there");
     let functions = [
         ("Function", &run, "entry_point"),
         ("Function", &start, "core_logic"),
@@ -270,9 +291,9 @@ pub async fn check_a_feature_graph_is_built_from_a_function(store: &dyn GraphSto
 
     // From nothing, nothing.
     let nothing = build("nothing", c.name("nowhere"), 2, None).await;
-    assert!(nothing.is_err());
+    assert!(nothing.is_none());
     let elsewhere = build("elsewhere", c.name("caller"), 2, None).await;
-    assert!(elsewhere.is_err(), "a function of the other project");
+    assert!(elsewhere.is_none(), "a function of the other project");
     let listed = store.list_feature_graphs(Some(project)).await.unwrap();
     assert_eq!(listed.len(), 2);
 
@@ -322,6 +343,52 @@ pub async fn check_a_feature_graph_is_built_from_a_function(store: &dyn GraphSto
     assert_eq!(included(&detail_of(store, asked.graph.id).await), before);
     for graph in [whole.graph.id, asked.graph.id] {
         store.delete_feature_graph(graph).await.unwrap();
+    }
+}
+
+/// The analysis gives the functions communities. A graph stays in that of its function, except for what is one call away,
+/// unless it was asked not to; built again, it is as it was asked.
+pub async fn check_a_feature_graph_is_built_again_as_it_was(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.write(store).await.unwrap();
+    let (project, run) = (c.project.id, c.name("run"));
+    // `run` calls `start`, which calls `far`.
+    let far = a_function(&c.engine, &c.name("far"), (112, 115));
+    let call = a_call(&c.start(), &far.name, 0.9, "same-file");
+    let functions = std::slice::from_ref(&far);
+    store.batch_upsert_functions(functions).await.unwrap();
+    store
+        .batch_create_call_relationships(&[call], Some(project))
+        .await
+        .unwrap();
+    let communities = [(c.run(), 1), (c.start(), 2), (far.clone(), 2)];
+    let communities = communities.map(|(function, community_id)| FunctionAnalyticsUpdate {
+        id: id_of(&function),
+        pagerank: 0.1,
+        betweenness: 0.0,
+        community_id,
+        clustering_coefficient: 0.0,
+        component_id: 0,
+    });
+    store
+        .batch_update_function_analytics(&communities)
+        .await
+        .unwrap();
+    for (bounded, reaches_far) in [(None, false), (Some(true), false), (Some(false), true)] {
+        let built = store
+            .auto_build_feature_graph("built", None, project, &run, 2, None, bounded)
+            .await
+            .unwrap()
+            .expect("the function is there");
+        let its = included(&built);
+        let has = |name: &String| its.iter().any(|(_, id, _)| id == name);
+        assert!(has(&c.name("start")), "one call away: {its:?}");
+        assert_eq!(has(&far.name), reaches_far, "{bounded:?}: {its:?}");
+        let kept = store.get_feature_graph(built.graph.id).await.unwrap();
+        assert_eq!(kept.unwrap().filter_community, bounded);
+        let again = store.refresh_feature_graph(built.graph.id).await.unwrap();
+        assert_eq!(included(&again.unwrap()), its, "{bounded:?}");
+        store.delete_feature_graph(built.graph.id).await.unwrap();
     }
 }
 

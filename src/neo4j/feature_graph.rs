@@ -7,8 +7,113 @@ use super::client::Neo4jClient;
 use super::models::*;
 use crate::graph::features::{self, Border};
 use anyhow::Result;
-use neo4rs::query;
+use neo4rs::{query, Query};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+/// How far a feature goes from its entry function.
+struct Reach<'a> {
+    depth: u32,
+    /// The relations to follow besides the calls: all of them when nothing is said.
+    relations: Option<&'a [String]>,
+    /// To stay in the community of the function.
+    bounded: bool,
+}
+
+impl<'a> Reach<'a> {
+    fn of(graph: &'a FeatureGraphNode) -> Self {
+        Self {
+            depth: graph.build_depth.unwrap_or(2).clamp(1, 5),
+            relations: graph.include_relations.as_deref(),
+            bounded: graph.filter_community.unwrap_or(true),
+        }
+    }
+}
+
+/// What a graph is to include: the names of each kind (the paths, for the files), by the role that they have.
+type Included = BTreeMap<(&'static str, &'static str), BTreeSet<String>>;
+
+/// Under its project: no row when there is none, and nothing is created.
+fn creation(graph: &FeatureGraphNode) -> Query {
+    let relations = graph.include_relations.as_ref();
+    let relations = relations.map(|r| serde_json::to_string(r).unwrap_or_default());
+    // A property set to null is not there.
+    query(
+        "MATCH (p:Project {id: $project_id})
+         CREATE (fg:FeatureGraph {
+             id: $id,
+             name: $name,
+             description: $description,
+             project_id: $project_id,
+             created_at: $created_at,
+             updated_at: $updated_at,
+             entry_function: $entry_function,
+             build_depth: $build_depth,
+             include_relations: $include_relations,
+             filter_community: $filter_community
+         })-[:BELONGS_TO]->(p)
+         RETURN fg.id AS id",
+    )
+    .param("id", graph.id.to_string())
+    .param("name", graph.name.clone())
+    .param("description", graph.description.clone().unwrap_or_default())
+    .param("project_id", graph.project_id.to_string())
+    .param("created_at", graph.created_at.to_rfc3339())
+    .param("updated_at", graph.updated_at.to_rfc3339())
+    .param(
+        "entry_function",
+        graph.entry_function.clone().unwrap_or_default(),
+    )
+    .param("build_depth", graph.build_depth.map(i64::from).unwrap_or(0))
+    .param("include_relations", relations.unwrap_or_default())
+    .param("filter_community", graph.filter_community)
+}
+
+/// The pattern of an entity of the code, by its path for a file and by its name for the rest: those of the project, when
+/// one is given (a path is of one project only). `None` for a kind that no graph includes.
+fn named_entity(kind: &str, in_project: bool, name: &str) -> Option<String> {
+    let label = match kind.to_lowercase().as_str() {
+        "file" => return Some(format!("(e:File {{path: {name}}})")),
+        "function" => "Function",
+        "struct" => "Struct",
+        "trait" => "Trait",
+        "enum" => "Enum",
+        _ => return None,
+    };
+    let project = match in_project {
+        true => "<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {id: $project_id})",
+        false => "",
+    };
+    Some(format!("(e:{label} {{name: {name}}}){project}"))
+}
+
+/// The writes that have a graph include all this, a query for each kind and role.
+fn inclusion(graph: &FeatureGraphNode, included: &Included) -> Vec<Query> {
+    let (id, project) = (graph.id.to_string(), graph.project_id.to_string());
+    let kinds = included.iter().filter(|(_, names)| !names.is_empty());
+    let mut writes: Vec<Query> = kinds
+        .filter_map(|((kind, role), names)| {
+            let entity = named_entity(kind, true, "name")?;
+            let write = query(&format!(
+                "MATCH (fg:FeatureGraph {{id: $fg_id}})
+                 UNWIND $names AS name
+                 MATCH {entity}
+                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e)
+                 SET r.role = $role"
+            ))
+            .param("fg_id", id.clone())
+            .param("project_id", project.clone())
+            .param("role", *role)
+            .param("names", names.iter().cloned().collect::<Vec<_>>());
+            Some(write)
+        })
+        .collect();
+    let dated = query("MATCH (fg:FeatureGraph {id: $fg_id}) SET fg.updated_at = $now")
+        .param("fg_id", id)
+        .param("now", chrono::Utc::now().to_rfc3339());
+    writes.push(dated);
+    writes
+}
 
 impl Neo4jClient {
     // ================================================================
@@ -16,42 +121,12 @@ impl Neo4jClient {
     // ================================================================
 
     pub async fn create_feature_graph(&self, fg: &FeatureGraphNode) -> Result<()> {
-        let q = query(
-            "CREATE (fg:FeatureGraph {
-                id: $id,
-                name: $name,
-                description: $description,
-                project_id: $project_id,
-                created_at: $created_at,
-                updated_at: $updated_at,
-                entry_function: $entry_function,
-                build_depth: $build_depth,
-                include_relations: $include_relations
-            })
-            WITH fg
-            MATCH (p:Project {id: $project_id})
-            CREATE (fg)-[:BELONGS_TO]->(p)",
-        )
-        .param("id", fg.id.to_string())
-        .param("name", fg.name.clone())
-        .param("description", fg.description.clone().unwrap_or_default())
-        .param("project_id", fg.project_id.to_string())
-        .param("created_at", fg.created_at.to_rfc3339())
-        .param("updated_at", fg.updated_at.to_rfc3339())
-        .param(
-            "entry_function",
-            fg.entry_function.clone().unwrap_or_default(),
-        )
-        .param("build_depth", fg.build_depth.map(|d| d as i64).unwrap_or(0))
-        .param(
-            "include_relations",
-            fg.include_relations
-                .as_ref()
-                .map(|r| serde_json::to_string(r).unwrap_or_default())
-                .unwrap_or_default(),
+        let made = self.execute_with_params(creation(fg)).await?;
+        anyhow::ensure!(
+            !made.is_empty(),
+            "Project {} not found: a feature graph goes under one",
+            fg.project_id
         );
-
-        self.execute_with_params(q).await?;
         Ok(())
     }
 
@@ -234,6 +309,7 @@ impl Neo4jClient {
         }
     }
 
+    /// `false` when the code has no such entity, or when there is no such graph: nothing is added.
     pub async fn add_entity_to_feature_graph(
         &self,
         feature_graph_id: Uuid,
@@ -241,97 +317,32 @@ impl Neo4jClient {
         entity_id: &str,
         role: Option<&str>,
         project_id: Option<Uuid>,
-    ) -> Result<()> {
-        let role_clause = if role.is_some() {
-            " SET r.role = $role"
-        } else {
-            ""
-        };
-
-        // When project_id is provided, scope Function/Struct/Trait/Enum matches
-        // to prevent cross-project contamination. File uses unique `path`, so no scoping needed.
-        let has_project = project_id.is_some();
-
-        let cypher = match entity_type.to_lowercase().as_str() {
-            "file" => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:File {{path: $entity_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "function" if has_project => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Function {{name: $entity_id}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {{id: $project_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "function" => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Function {{name: $entity_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "struct" if has_project => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Struct {{name: $entity_id}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {{id: $project_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "struct" => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Struct {{name: $entity_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "trait" if has_project => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Trait {{name: $entity_id}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {{id: $project_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "trait" => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Trait {{name: $entity_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "enum" if has_project => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Enum {{name: $entity_id}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {{id: $project_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            "enum" => format!(
-                "MATCH (fg:FeatureGraph {{id: $fg_id}})
-                 MATCH (e:Enum {{name: $entity_id}})
-                 MERGE (fg)-[r:INCLUDES_ENTITY]->(e){}",
-                role_clause
-            ),
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported entity type for feature graph: {}",
-                    entity_type
-                ));
-            }
-        };
-
-        let mut q = query(&cypher)
-            .param("fg_id", feature_graph_id.to_string())
-            .param("entity_id", entity_id.to_string());
-        if let Some(r) = role {
-            q = q.param("role", r.to_string());
-        }
-        if let Some(pid) = project_id {
-            q = q.param("project_id", pid.to_string());
-        }
-        self.execute_with_params(q).await?;
-
-        let update_q = query("MATCH (fg:FeatureGraph {id: $id}) SET fg.updated_at = $now")
-            .param("id", feature_graph_id.to_string())
-            .param("now", chrono::Utc::now().to_rfc3339());
-        self.execute_with_params(update_q).await?;
-
-        Ok(())
+    ) -> Result<bool> {
+        let entity = named_entity(entity_type, project_id.is_some(), "$entity_id")
+            .ok_or_else(|| anyhow::anyhow!("Unsupported entity type: {entity_type}"))?;
+        // No role leaves the one that it had.
+        let role_clause = role.map_or("", |_| ", r.role = $role");
+        let q = query(&format!(
+            "MATCH (fg:FeatureGraph {{id: $fg_id}})
+             MATCH {entity}
+             MERGE (fg)-[r:INCLUDES_ENTITY]->(e)
+             SET fg.updated_at = $now{role_clause}
+             RETURN count(e) AS added"
+        ))
+        .param("fg_id", feature_graph_id.to_string())
+        .param("entity_id", entity_id)
+        .param("role", role.unwrap_or_default())
+        .param(
+            "project_id",
+            project_id.map(|id| id.to_string()).unwrap_or_default(),
+        )
+        .param("now", chrono::Utc::now().to_rfc3339());
+        let rows = self.execute_with_params(q).await?;
+        let added = rows
+            .first()
+            .map(|row| row.get::<i64>("added"))
+            .transpose()?;
+        Ok(added > Some(0))
     }
 
     pub async fn remove_entity_from_feature_graph(
@@ -543,25 +554,18 @@ impl Neo4jClient {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn auto_build_feature_graph(
+    /// What surrounds a function: `None` when the project has no function of this name.
+    async fn surroundings(
         &self,
-        name: &str,
-        description: Option<&str>,
         project_id: Uuid,
         entry_function: &str,
-        depth: u32,
-        include_relations: Option<&[String]>,
-        filter_community: Option<bool>,
-    ) -> Result<FeatureGraphDetail> {
-        let should_include = |relation: &str| features::follows(include_relations, relation);
-
-        let filter_community = filter_community.unwrap_or(true);
+        reach: &Reach<'_>,
+    ) -> Result<Option<Included>> {
+        let should_include = |relation: &str| features::follows(reach.relations, relation);
+        let (depth, filter_community) = (reach.depth, reach.bounded);
 
         // Step 1: Collect all related functions and their files via call graph
         // We collect the entry function + callers + callees, plus community_id for filtering
-        let depth = depth.clamp(1, 5);
-
         let q = query(&format!(
             r#"
             MATCH (entry:Function {{name: $name}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p:Project {{id: $project_id}})
@@ -605,10 +609,7 @@ impl Neo4jClient {
         }
 
         if functions.is_empty() {
-            return Err(anyhow::anyhow!(
-                "No function found matching '{}'",
-                entry_function
-            ));
+            return Ok(None);
         }
 
         // Step 1a: Community-based filtering (post-traversal)
@@ -778,380 +779,89 @@ impl Neo4jClient {
             }
         }
 
-        // Step 2: Create the FeatureGraph (with build params for refresh)
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: name.to_string(),
-            description: description.map(|d| d.to_string()),
-            project_id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: Some(entry_function.to_string()),
-            build_depth: Some(depth),
-            include_relations: include_relations.map(|r| r.iter().map(|s| s.to_string()).collect()),
-        };
-        self.create_feature_graph(&fg).await?;
-
-        // Step 3: Add all entities with auto-assigned roles
-        let mut entities = Vec::new();
-
-        // Add functions with role: entry_point for the entry function,
-        // support for vector-expanded functions, core_logic for others
-        for (func_name, _file_path, _) in &functions {
-            let role = if func_name == entry_function {
+        let mut included = Included::new();
+        for (name, _, _) in functions {
+            let role = if name == entry_function {
                 "entry_point"
-            } else if vector_expanded_funcs.contains(func_name) {
+            } else if vector_expanded_funcs.contains(&name) {
                 "support"
             } else {
                 "core_logic"
             };
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "function",
-                    func_name,
-                    Some(role),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "function".to_string(),
-                entity_id: func_name.clone(),
-                name: Some(func_name.clone()),
-                role: Some(role.to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
+            included.entry(("function", role)).or_default().insert(name);
         }
+        included.insert(("file", "support"), files.into_iter().collect());
+        for (kind, name) in types {
+            let kind = if kind == "enum" { "enum" } else { "struct" };
+            let of_kind = included.entry((kind, "data_model")).or_default();
+            of_kind.insert(name);
+        }
+        included.insert(("trait", "trait_contract"), traits.into_iter().collect());
+        Ok(Some(included))
+    }
 
-        // Add files with role: support
-        for file_path in &files {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "file",
-                    file_path,
-                    Some("support"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "file".to_string(),
-                entity_id: file_path.clone(),
-                name: Some(file_path.clone()),
-                role: Some("support".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Add structs/enums discovered via IMPLEMENTS_FOR with role: data_model
-        for (kind, name) in &types {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    kind,
-                    name,
-                    Some("data_model"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: kind.clone(),
-                entity_id: name.clone(),
-                name: Some(name.clone()),
-                role: Some("data_model".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Add traits discovered via IMPLEMENTS_TRAIT with role: trait_contract
-        for trait_name in &traits {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "trait",
-                    trait_name,
-                    Some("trait_contract"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "trait".to_string(),
-                entity_id: trait_name.clone(),
-                name: Some(trait_name.clone()),
-                role: Some("trait_contract".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Re-read through the enriched detail query (docstring, signature, ...);
-        // fall back to the bare in-memory entities if the re-read fails.
-        if let Ok(Some(detail)) = self.get_feature_graph_detail(fg.id).await {
-            return Ok(detail);
-        }
-        Ok(FeatureGraphDetail {
-            graph: fg,
-            entities,
-            relations: vec![],
+    /// Creates a graph of what surrounds a function. `None` when the project has no function of this name.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn auto_build_feature_graph(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        project_id: Uuid,
+        entry_function: &str,
+        depth: u32,
+        include_relations: Option<&[String]>,
+        filter_community: Option<bool>,
+    ) -> Result<Option<FeatureGraphDetail>> {
+        let now = chrono::Utc::now();
+        let graph = FeatureGraphNode {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            description: description.map(str::to_string),
+            project_id,
+            created_at: now,
+            updated_at: now,
+            entity_count: None,
+            entry_function: Some(entry_function.to_string()),
+            build_depth: Some(depth.clamp(1, 5)),
+            include_relations: include_relations.map(<[_]>::to_vec),
+            filter_community,
+        };
+        let reach = Reach::of(&graph);
+        let found = self.surroundings(project_id, entry_function, &reach);
+        let Some(included) = found.await? else {
+            return Ok(None);
+        };
+        let mut writes = vec![creation(&graph)];
+        writes.extend(inclusion(&graph, &included));
+        self.write_whole(writes).await?;
+        let written = self.get_feature_graph_detail(graph.id).await?;
+        written.map(Some).ok_or_else(|| {
+            anyhow::anyhow!("Feature graph {} disappeared after its build", graph.id)
         })
     }
 
-    /// Refresh an auto-built feature graph by re-running BFS with stored params.
-    /// Returns None if the graph was manually created (no entry_function).
+    /// Builds a graph again as it was built, from what the code has become: what is found takes the place of what it
+    /// included. `None` for a graph that was not built from a function. When there is no such function any more, the
+    /// graph stays as it is, and this fails.
     pub async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>> {
-        // 1. Load the existing feature graph
-        let detail = self
-            .get_feature_graph_detail(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Feature graph {} not found", id))?;
-
-        let fg = &detail.graph;
-
-        // 2. Check if it was auto-built (has entry_function)
-        let entry_function = match &fg.entry_function {
-            Some(ef) => ef.clone(),
-            None => return Ok(None), // manually created, skip refresh
+        let graph = self.get_feature_graph(id).await?;
+        let graph = graph.ok_or_else(|| anyhow::anyhow!("Feature graph {id} not found"))?;
+        let Some(entry) = &graph.entry_function else {
+            return Ok(None);
         };
-
-        let depth = fg.build_depth.unwrap_or(2);
-        let include_relations = fg.include_relations.clone();
-        let project_id = fg.project_id;
-
-        // 3. Re-run the BFS traversal (same logic as auto_build_feature_graph)
-        let should_include =
-            |relation: &str| features::follows(include_relations.as_deref(), relation);
-
-        let depth = depth.clamp(1, 5);
-
-        // Step 3a: Collect functions via call graph
-        let q = query(&format!(
-            r#"
-            MATCH (entry:Function {{name: $name}})<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p:Project {{id: $project_id}})
-            OPTIONAL MATCH (entry)-[:CALLS*1..{depth}]->(callee:Function)
-            WHERE EXISTS {{ MATCH (callee)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }}
-            OPTIONAL MATCH (caller:Function)-[:CALLS*1..{depth}]->(entry)
-            WHERE EXISTS {{ MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }}
-            WITH entry,
-                 collect(DISTINCT callee) AS callees_nodes,
-                 collect(DISTINCT caller) AS callers_nodes
-            WITH entry, callees_nodes, callers_nodes,
-                 [entry] + callees_nodes + callers_nodes AS all_funcs
-            UNWIND all_funcs AS f
-            WITH DISTINCT f
-            WHERE f IS NOT NULL
-            RETURN f.name AS func_name, f.file_path AS file_path
-            "#,
-            depth = depth
-        ))
-        .param("name", entry_function.as_str())
-        .param("project_id", project_id.to_string());
-
-        let rows = self.execute_with_params(q).await?;
-
-        let mut functions: Vec<(String, Option<String>)> = Vec::new();
-        let mut files: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        for row in &rows {
-            if let Ok(func_name) = row.get::<String>("func_name") {
-                let file_path: Option<String> = row.get::<String>("file_path").ok();
-                if let Some(ref fp) = file_path {
-                    if !fp.is_empty() {
-                        files.insert(fp.clone());
-                    }
-                }
-                functions.push((func_name, file_path));
-            }
-        }
-
-        if functions.is_empty() {
-            return Err(anyhow::anyhow!(
-                "No function found matching '{}' during refresh",
-                entry_function
-            ));
-        }
-
-        // Step 3b: Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR
-        // The structs and the enums, each as (kind, name)
-        let mut types: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut traits: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        if !files.is_empty()
-            && (should_include("implements_trait") || should_include("implements_for"))
-        {
-            let file_list: Vec<String> = files.iter().cloned().collect();
-            let types_q = query(
-                r#"
-                MATCH (f:File)<-[:CONTAINS]-(p:Project {id: $project_id})
-                WHERE f.path IN $files
-                OPTIONAL MATCH (f)-[:CONTAINS]->(s:Struct)
-                OPTIONAL MATCH (f)-[:CONTAINS]->(e:Enum)
-                WITH collect(DISTINCT s) + collect(DISTINCT e) AS types
-                UNWIND types AS t
-                WITH DISTINCT t WHERE t IS NOT NULL
-                OPTIONAL MATCH (impl:Impl)-[:IMPLEMENTS_FOR]->(t)
-                OPTIONAL MATCH (impl)-[:IMPLEMENTS_TRAIT]->(tr:Trait)
-                RETURN t.name AS type_name, labels(t)[0] AS type_label,
-                       collect(DISTINCT tr.name) AS trait_names
-                "#,
-            )
-            .param("project_id", project_id.to_string())
-            .param("files", file_list);
-
-            let type_rows = self.execute_with_params(types_q).await?;
-            for row in &type_rows {
-                if let (Ok(label), Ok(name)) = (
-                    row.get::<String>("type_label"),
-                    row.get::<String>("type_name"),
-                ) {
-                    types.insert((label.to_lowercase(), name));
-                }
-                if let Ok(trait_list) = row.get::<Vec<String>>("trait_names") {
-                    for t in trait_list {
-                        if !t.is_empty() && !features::is_common_trait(&t) {
-                            traits.insert(t);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Step 3c: Expand via IMPORTS
-        if !files.is_empty() && should_include("imports") {
-            let file_list: Vec<String> = files.iter().cloned().collect();
-            let imports_q = query(
-                r#"
-                MATCH (f:File)-[:IMPORTS]->(imported:File)<-[:CONTAINS]-(p:Project {id: $project_id})
-                WHERE f.path IN $files
-                RETURN DISTINCT imported.path AS imported_path
-                "#,
-            )
-            .param("project_id", project_id.to_string())
-            .param("files", file_list);
-
-            let import_rows = self.execute_with_params(imports_q).await?;
-            for row in &import_rows {
-                if let Ok(imported_path) = row.get::<String>("imported_path") {
-                    if !imported_path.is_empty() {
-                        files.insert(imported_path);
-                    }
-                }
-            }
-        }
-
-        // 4. Delete all existing INCLUDES_ENTITY relationships: only now that there is something to
-        // put in their place
-        let delete_q = query(
-            "MATCH (fg:FeatureGraph {id: $fg_id})-[r:INCLUDES_ENTITY]->()
-             DELETE r
-             RETURN count(r) AS deleted",
-        )
-        .param("fg_id", id.to_string());
-        self.execute_with_params(delete_q).await?;
-
-        // 5. Update the updated_at timestamp
-        let update_q = query(
-            "MATCH (fg:FeatureGraph {id: $fg_id})
-             SET fg.updated_at = $now
-             RETURN fg",
-        )
-        .param("fg_id", id.to_string())
-        .param("now", chrono::Utc::now().to_rfc3339());
-        self.execute_with_params(update_q).await?;
-
-        // 6. Re-add all entities with auto-assigned roles
-        let mut entities = Vec::new();
-
-        for (func_name, _file_path) in &functions {
-            let role = if *func_name == entry_function {
-                "entry_point"
-            } else {
-                "core_logic"
-            };
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "function",
-                    func_name,
-                    Some(role),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "function".to_string(),
-                entity_id: func_name.clone(),
-                name: Some(func_name.clone()),
-                role: Some(role.to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        for file_path in &files {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "file",
-                    file_path,
-                    Some("support"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "file".to_string(),
-                entity_id: file_path.clone(),
-                name: Some(file_path.clone()),
-                role: Some("support".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        for (kind, name) in &types {
-            let _ = self
-                .add_entity_to_feature_graph(id, kind, name, Some("data_model"), Some(project_id))
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: kind.clone(),
-                entity_id: name.clone(),
-                name: Some(name.clone()),
-                role: Some("data_model".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        for trait_name in &traits {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "trait",
-                    trait_name,
-                    Some("trait_contract"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "trait".to_string(),
-                entity_id: trait_name.clone(),
-                name: Some(trait_name.clone()),
-                role: Some("trait_contract".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Re-read the graph node to get updated state
-        let updated_graph = self
-            .get_feature_graph_detail(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Feature graph {} disappeared after refresh", id))?;
-
-        Ok(Some(updated_graph))
+        let reach = Reach::of(&graph);
+        let found = self.surroundings(graph.project_id, entry, &reach);
+        let included = found.await?.ok_or_else(|| {
+            anyhow::anyhow!("No function found matching '{entry}' during refresh")
+        })?;
+        let mut writes =
+            vec![
+                query("MATCH (:FeatureGraph {id: $fg_id})-[r:INCLUDES_ENTITY]->() DELETE r")
+                    .param("fg_id", id.to_string()),
+            ];
+        writes.extend(inclusion(&graph, &included));
+        self.write_whole(writes).await?;
+        self.get_feature_graph_detail(id).await
     }
 
     /// Get the top N most connected functions for a project, ranked by
@@ -1280,6 +990,7 @@ impl Neo4jClient {
                 .get::<String>("include_relations")
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok()),
+            filter_community: node.get::<bool>("filter_community").ok(),
         })
     }
 }
