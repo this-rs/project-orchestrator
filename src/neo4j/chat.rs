@@ -3418,26 +3418,6 @@ impl Neo4jClient {
         }
         Ok(map)
     }
-
-    /// Get the plan_id for a task (via HAS_TASK relation).
-    pub async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>> {
-        let q = query(
-            r#"
-            MATCH (p:Plan)-[:HAS_TASK]->(t:Task {id: $task_id})
-            RETURN p.id AS plan_id
-            LIMIT 1
-            "#,
-        )
-        .param("task_id", task_id.to_string());
-
-        let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            let pid_str: String = row.get("plan_id")?;
-            Ok(pid_str.parse::<Uuid>().ok())
-        } else {
-            Ok(None)
-        }
-    }
 }
 
 // ============================================================================

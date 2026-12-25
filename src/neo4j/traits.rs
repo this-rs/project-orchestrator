@@ -4127,8 +4127,6 @@ pub trait ChatStore: Send + Sync {
         session_ids: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, LinkedSessionInfo>>;
 
-    /// Get the plan_id for a task (via HAS_TASK relation).
-    async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>>;
     // ========================================================================
     // Session episodes (the episode a chat session leaves at its close)
     // ========================================================================

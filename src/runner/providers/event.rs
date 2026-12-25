@@ -311,7 +311,7 @@ async fn plan_of_event(graph: &dyn GraphStore, event: &CrudEvent) -> Option<uuid
     let id = event.entity_id.parse::<uuid::Uuid>().ok();
     match event.entity_type {
         EntityType::Plan => id,
-        EntityType::Task => graph.get_task_plan_id(id?).await.ok().flatten(),
+        EntityType::Task => graph.get_plan_id_for_task(id?).await.ok().flatten(),
         EntityType::Runner => match event
             .payload
             .get("plan_id")

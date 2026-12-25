@@ -17835,13 +17835,6 @@ impl ChatStore for MockGraphStore {
             .collect())
     }
 
-    async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>> {
-        let pt = self.plan_tasks.read().await;
-        Ok(pt
-            .iter()
-            .find(|(_, ids)| ids.contains(&task_id))
-            .map(|(plan_id, _)| *plan_id))
-    }
     async fn put_segments(
         &self,
         conversation: &str,

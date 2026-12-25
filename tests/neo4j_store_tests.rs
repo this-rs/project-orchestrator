@@ -1799,10 +1799,13 @@ async fn test_chat_lineage_runs_and_plan_task_links() {
     assert_eq!(for_task[0].session.id, grandchild.id);
     assert_eq!(for_task[0].source, "chat");
     assert_eq!(
-        store.get_task_plan_id(task.id).await.unwrap(),
+        store.get_plan_id_for_task(task.id).await.unwrap(),
         Some(plan.id)
     );
-    assert_eq!(store.get_task_plan_id(Uuid::new_v4()).await.unwrap(), None);
+    assert_eq!(
+        store.get_plan_id_for_task(Uuid::new_v4()).await.unwrap(),
+        None
+    );
 
     // --- cleanup ---
     for s in [&root, &child, &grandchild] {

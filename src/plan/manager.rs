@@ -240,11 +240,10 @@ impl PlanManager {
 
     /// Drop the prompt `task enrich` cached on the task.
     ///
-    /// The runner serves `prompt_cache` as is when it is set. A write that
-    /// changes what the prompt renders (criteria, statement, steps) and leaves
-    /// the cache in place never reaches the executing agent (issue #1189). An
-    /// empty string is how the cache is cleared: the store reads it back as
-    /// "no cache", and the runner then builds the prompt from the graph.
+    /// It is kept for who looks at it before a run. A write that changes what the
+    /// prompt says (criteria, statement, steps) and leaves it in place would show
+    /// another task than the one that the run sends (issue #1189). An empty string
+    /// is how it is cleared: the store reads it back as "none".
     async fn drop_cached_prompt(&self, task_id: Uuid) -> Result<()> {
         self.neo4j
             .update_task_enrichment(task_id, None, None, Some(""))
@@ -323,7 +322,7 @@ impl PlanManager {
         // transition and must not fail the write.
         if let Ok(Some(task_id)) = self.neo4j.get_step_parent_task_id(step_id).await {
             payload["task_id"] = serde_json::json!(task_id.to_string());
-            if let Ok(Some(plan_id)) = self.neo4j.get_task_plan_id(task_id).await {
+            if let Ok(Some(plan_id)) = self.neo4j.get_plan_id_for_task(task_id).await {
                 payload["plan_id"] = serde_json::json!(plan_id.to_string());
             }
         }

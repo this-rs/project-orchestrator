@@ -4040,9 +4040,6 @@ impl ChatStore for Neo4jClient {
         self.get_session_links_batch(session_ids).await
     }
 
-    async fn get_task_plan_id(&self, task_id: Uuid) -> anyhow::Result<Option<Uuid>> {
-        self.get_task_plan_id(task_id).await
-    }
     async fn put_segments(
         &self,
         conversation: &str,

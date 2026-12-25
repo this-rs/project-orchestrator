@@ -217,6 +217,25 @@ pub struct AgentContext {
     /// Biomimicry: Frustration-Catharsis feedback loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frustration_signals: Option<FrustrationSignals>,
+
+    /// Where the code of the plan's projects is: what is told to an agent is told from there.
+    #[serde(skip)]
+    pub directories: Vec<String>,
+}
+
+impl AgentContext {
+    /// A path as an agent is told it: see [`from_its_directory`].
+    pub fn from_its_directory<'a>(&self, path: &'a str) -> &'a str {
+        from_its_directory(path, &self.directories)
+    }
+}
+
+/// A path from the one of these directories that it is in, or as it is when it is in none. An agent may work in a copy of
+/// the directory of its project: the whole path would take it out of there.
+pub fn from_its_directory<'a>(path: &'a str, directories: &[String]) -> &'a str {
+    let under = |directory: &String| path.strip_prefix(directory.as_str())?.strip_prefix('/');
+    let left = directories.iter().filter_map(under);
+    left.min_by_key(|left| left.len()).unwrap_or(path)
 }
 
 /// Frustration-Catharsis signals injected into context when a task is struggling.
@@ -309,9 +328,12 @@ pub struct FileContext {
     pub dependent_files: Vec<String>,
     /// Files this file imports
     pub dependencies: Vec<String>,
-    /// Notes directly attached to this file or its entities
+    /// Notes attached to this file, and those around it
     #[serde(default)]
     pub notes: Vec<ContextNote>,
+    /// Decisions in force that affect it
+    #[serde(default)]
+    pub decisions: Vec<DecisionNode>,
 }
 
 /// A note surfaced in context for an agent
@@ -912,6 +934,7 @@ mod tests {
             related_decisions: vec![],
             notes: vec![],
             frustration_signals: None,
+            directories: vec![],
         };
 
         let json = serde_json::to_string(&context).unwrap();
@@ -930,6 +953,7 @@ mod tests {
             dependent_files: vec!["src/other.rs".to_string()],
             dependencies: vec!["src/lib.rs".to_string()],
             notes: vec![],
+            decisions: vec![],
         };
 
         let json = serde_json::to_string(&context).unwrap();

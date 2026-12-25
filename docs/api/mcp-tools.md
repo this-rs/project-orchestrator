@@ -103,8 +103,10 @@ Manage tasks within plans.
 | `remove_dependency` | Remove a dependency | `task_id`, `dependency_id` |
 | `get_blockers` | Tasks blocking this one | `task_id` |
 | `get_blocked_by` | Tasks blocked by this one | `task_id` |
-| `get_context` | Full context for agent work | `plan_id`, `task_id` |
-| `get_prompt` | Generated agent prompt | `plan_id`, `task_id` |
+| `get_context` | All that is known of a task: its steps, its constraints, its decisions, its notes, and of each file that it names its symbols, what depends on it, its notes and its decisions | `plan_id`, `task_id` |
+| `get_prompt` | The same in words, for an agent that works by itself | `plan_id`, `task_id` |
+| `build_prompt` | The same section by section, with sections of yours | `plan_id`, `task_id`, `custom_sections` |
+| `enrich` | Keeps the prompt that a run would send now on the task, to be looked at before the run | `task_id`, `plan_id` |
 
 ---
 

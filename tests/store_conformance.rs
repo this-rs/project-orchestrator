@@ -11633,9 +11633,9 @@ pub mod conformance {
         assert_eq!(read(found), (vec![s], words(&["manual"])));
         assert!(of_task(unknown).await.is_empty());
         assert!(of_plan(unknown).await.is_empty());
-        let plan_of = store.get_task_plan_id(chosen.id).await.unwrap();
+        let plan_of = store.get_plan_id_for_task(chosen.id).await.unwrap();
         assert_eq!(plan_of, Some(plan.id));
-        assert_eq!(store.get_task_plan_id(unknown).await.unwrap(), None);
+        assert_eq!(store.get_plan_id_for_task(unknown).await.unwrap(), None);
 
         // What goes takes its links with it.
         store.delete_task(chosen.id).await.unwrap();

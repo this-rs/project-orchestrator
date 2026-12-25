@@ -12136,3 +12136,174 @@ async fn what_a_loss_would_do() {
         assert_eq!(ask(what, of).await.0, 404, "{what}");
     }
 }
+
+/// A plan of this project, and a task of it that names two files: one of the project, and one to create.
+async fn a_task_to_do(api: &Api, project: Uuid) -> (Value, Value) {
+    let asks = json!({"title": "Locks", "description": "Fewer locks", "project_id": project});
+    let (status, plan) = api.ask("POST", "/api/plans", Some(asks)).await;
+    assert_eq!(status, 200, "{plan}");
+    let plan = plan["id"].clone();
+    let asks = json!({"title": "Take one lock", "description": "Until it is free", "priority": 3,
+        "acceptance_criteria": ["Nobody waits"], "affected_files": ["src/lock.rs", "src/gate.rs"]});
+    let to = format!("/api/plans/{}/tasks", plan.as_str().unwrap());
+    let (status, task) = api.ask("POST", &to, Some(asks)).await;
+    assert_eq!(status, 200, "{task}");
+    (plan, task["id"].clone())
+}
+
+#[tokio::test]
+async fn what_an_agent_is_told_of_a_task() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (plan, task) = a_task_to_do(&api, project.id).await;
+    let of_plan = format!("/api/plans/{}", plan.as_str().unwrap());
+    let of_task = format!("/api/tasks/{}", task.as_str().unwrap());
+    let its = format!("{of_plan}/tasks/{}", task.as_str().unwrap());
+    let written = [
+        (
+            format!("{of_plan}/constraints"),
+            json!({"constraint_type": "style", "description": "No new crate"}),
+        ),
+        (
+            format!("{of_task}/steps"),
+            json!({"description": "Find who waits", "verification": "A list"}),
+        ),
+        (
+            format!("{of_task}/decisions"),
+            json!({"description": "Keep one lock", "rationale": "Two were out of step"}),
+        ),
+    ];
+    for (to, says) in written {
+        let (status, said) = api.ask("POST", &to, Some(says)).await;
+        assert_eq!(status, 200, "{to}: {said}");
+    }
+    let note = test_note(project.id, NoteType::Gotcha, "The lock is not fair");
+    graph.create_note(&note).await.unwrap();
+    let lock = at("src/lock.rs");
+    let to_lock = graph.link_note_to_entity(note.id, &EntityType::File, &lock, None, None);
+    to_lock.await.unwrap();
+
+    let (status, known) = api.get(&format!("{its}/context")).await;
+    assert_eq!(status, 200, "{known}");
+    assert_eq!(known["task"]["title"], "Take one lock");
+    let told = ["steps", "constraints", "decisions"].map(|what| each(&known[what], "description"));
+    let expected =
+        ["Find who waits", "No new crate", "Keep one lock"].map(|told| vec![json!(told)]);
+    assert_eq!(
+        told,
+        expected.each_ref().map(|e| e.iter().collect::<Vec<_>>())
+    );
+    // Its files, where the graph has them; one that is not there yet is told as the task names it.
+    let files = &known["target_files"];
+    assert_eq!(each(files, "path"), [&json!(lock), &json!("src/gate.rs")]);
+    assert_eq!(each(files, "language"), ["rust", ""]);
+    let symbols = json!(["take", "until_free", "Lock", "Taken", "Level"]);
+    let around = json!([at("src/run.rs"), at("src/start.rs")]);
+    let says = ["symbols", "dependent_files", "dependencies"];
+    assert_eq!(of(&files[0], says), [symbols, around, json!([])]);
+    assert_eq!(files[0]["notes"][0]["content"], "The lock is not fair");
+
+    // In words: from the directory of the project, that an agent may work in a copy of.
+    let (status, prompt) = api.get(&format!("{its}/prompt")).await;
+    let prompt = prompt["prompt"].as_str().unwrap();
+    assert_eq!(status, 200);
+    for told in [
+        "# Task\n\nTake one lock\n\nUntil it is free",
+        "- [ ] Nobody waits",
+        "[ ] 1. Find who waits",
+        "- [Style] No new crate",
+        "- **Keep one lock**: Two were out of step",
+        "src/lock.rs\n- Language: rust",
+        "- Impacted files: src/run.rs, src/start.rs",
+        "- [gotcha] The lock is not fair",
+        "src/gate.rs\n- Not in the graph",
+        "## When Done\n",
+    ] {
+        assert!(prompt.contains(told), "{told:?} is not told: {prompt}");
+    }
+    assert!(!prompt.contains(&project.root_path), "{prompt}");
+
+    // Section by section, with those of who asks.
+    let more = json!({"custom_sections": ["Work in French", ""]});
+    let build = format!("{its}/build_prompt");
+    let (status, built) = api.ask("POST", &build, Some(more)).await;
+    let sections = each(&built["sections"], "type");
+    let expected = [
+        "TaskDescription",
+        "Steps",
+        "Constraints",
+        "DecisionsMade",
+        "FileContext",
+        "Custom",
+    ];
+    let last = built["sections"].as_array().unwrap().last().unwrap();
+    assert_eq!(status, 200);
+    let without_code = |kind: &&Value| **kind != "SimilarCode";
+    let sections: Vec<_> = sections.into_iter().filter(without_code).collect();
+    assert_eq!(sections, expected);
+    assert_eq!(last["content"], "Work in French");
+    let rendered = built["rendered"].as_str().unwrap();
+    assert!(rendered.contains("Nobody waits") && !rendered.contains("When Done"));
+
+    // A task is told in its plan, and not in another.
+    let nobody = Uuid::new_v4();
+    let elsewhere = format!("/api/plans/{nobody}/tasks/{}", task.as_str().unwrap());
+    let none = format!("{of_plan}/tasks/{nobody}");
+    for (whose, at) in [(&elsewhere, "of another plan"), (&none, "of nobody")] {
+        for what in ["context", "prompt"] {
+            assert_eq!(
+                api.get(&format!("{whose}/{what}")).await.0,
+                404,
+                "{what} {at}"
+            );
+        }
+        for what in ["build_prompt", "enrich"] {
+            let to = format!("{whose}/{what}");
+            let refused = api.ask("POST", &to, Some(json!({}))).await;
+            assert_eq!(refused.0, 404, "{what} {at}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_tasks_of_a_plan_are_prepared() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let (plan, task) = a_task_to_do(&api, project.id).await;
+    let of_plan = format!("/api/plans/{}", plan.as_str().unwrap());
+    let kept = async || {
+        let id = task.as_str().unwrap().parse().unwrap();
+        graph.get_task(id).await.unwrap().unwrap().prompt_cache
+    };
+    assert_eq!(kept().await, None);
+    let prepare = format!("{of_plan}/tasks/{}/enrich", task.as_str().unwrap());
+    let (status, prepared) = api.ask("POST", &prepare, None).await;
+    let prompt = kept().await.unwrap();
+    assert_eq!((status, &prepared["task_id"]), (200, &task));
+    assert_eq!(prepared["prompt_len"], json!(prompt.len()));
+    assert!(prompt.contains("src/lock.rs\n- Language: rust"), "{prompt}");
+    let persona = prepared["persona"].as_str().unwrap();
+    assert!(serde_json::from_str::<Value>(persona).unwrap()["complexity"].is_string());
+
+    // Those that are done are not prepared.
+    let asks = json!({"title": "Done", "description": "Long ago"});
+    let to = format!("{of_plan}/tasks");
+    let (_, done) = api.ask("POST", &to, Some(asks)).await;
+    let to = format!("/api/tasks/{}", done["id"].as_str().unwrap());
+    let over = Some(json!({"status": "completed"}));
+    assert!(api.ask("PATCH", &to, over).await.0 < 300);
+    let all = format!("{of_plan}/enrich");
+    let (status, prepared) = api.ask("POST", &all, None).await;
+    let says = [
+        "plan_id",
+        "total_tasks",
+        "already_done",
+        "enriched",
+        "failed",
+    ];
+    let expected = [plan, json!(2), json!(1), json!(1), json!(0)];
+    assert_eq!((status, of(&prepared, says)), (200, expected), "{prepared}");
+    let nobody = Uuid::new_v4();
+    let missing = error(StatusCode::NOT_FOUND, &format!("Plan {nobody} not found"));
+    let to = format!("/api/plans/{nobody}/enrich");
+    assert_eq!(api.ask("POST", &to, None).await, missing);
+}

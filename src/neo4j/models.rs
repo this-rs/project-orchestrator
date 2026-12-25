@@ -2128,7 +2128,7 @@ pub struct FileImportNode {
 }
 
 /// Aggregated symbol names for a file
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileSymbolNamesNode {
     pub functions: Vec<String>,
     pub structs: Vec<String>,
