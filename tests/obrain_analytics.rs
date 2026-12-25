@@ -943,7 +943,10 @@ async fn every_method_serves() {
     let store = ObrainGraphStore::open_temporary().unwrap();
     let servent = methodes_qui_servent();
     let siennes = servent.iter().filter(|m| m.starts_with("AnalyticsStore::"));
-    assert_eq!(siennes.count(), 147);
+    let traits = include_str!("../src/neo4j/traits.rs");
+    let (_, declare) = traits.split_once("pub trait AnalyticsStore").unwrap();
+    let (declare, _) = declare.split_once("\n}\n").unwrap();
+    assert_eq!(siennes.count(), declare.matches("\n    async fn ").count());
     // The one that cannot refuse says what it is.
     assert!(store.run_data_migrations().await.is_empty());
     assert!(store.health_check().await.unwrap());

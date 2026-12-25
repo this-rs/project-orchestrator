@@ -1244,6 +1244,93 @@ impl Neo4jClient {
     }
 
     // ========================================================================
+    // What a project holds, in numbers
+    // ========================================================================
+
+    pub async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts> {
+        let row = |cypher: String| {
+            let asked = query(&cypher).param("pid", project_id.to_string());
+            async move { self.graph.execute(asked).await?.next().await }
+        };
+        let of_the_code = "MATCH (:Project {id: $pid})-[:CONTAINS]->(f:File)
+                           OPTIONAL MATCH (f)-[:CONTAINS]->(s:Function)
+                           RETURN count(DISTINCT f) AS files, count(DISTINCT s) AS functions";
+        let of_the_work = "MATCH (p:Project {id: $pid})
+                           OPTIONAL MATCH (p)-[:HAS_PLAN]->(plan:Plan)
+                           OPTIONAL MATCH (plan)-[:HAS_TASK]->(:Task)-[:HAS_STEP]->(step:Step)
+                           WITH p, count(DISTINCT plan) AS plans, count(DISTINCT step) AS steps
+                           OPTIONAL MATCH (p)-[:HAS_MILESTONE]->(m:Milestone)
+                           WITH p, plans, steps, count(DISTINCT m) AS milestones
+                           OPTIONAL MATCH (p)-[:HAS_RELEASE]->(r:Release)
+                           RETURN plans, steps, milestones, count(DISTINCT r) AS releases";
+        let of_the_chat = "MATCH (:Project {id: $pid})-[:HAS_CHAT_SESSION]->(s:ChatSession)
+                           WITH DISTINCT s
+                           RETURN count(s) AS conversations,
+                                  sum(coalesce(s.message_count, 0)) AS messages,
+                                  sum(toFloat(coalesce(s.total_cost_usd, 0.0))) AS cost";
+        let of_what_was_said =
+            "MATCH (:Project {id: $pid})-[:HAS_CHAT_SESSION]->(:ChatSession)-[:DISCUSSED]->(e)
+             RETURN count(DISTINCT e) AS discussed";
+        let of_decisions = format!(
+            "MATCH {} WHERE proj.id = $pid RETURN count(DISTINCT d) AS decisions",
+            super::decision::DECISION_PROJECT_PATH
+        );
+        let rows = [
+            of_the_code.to_string(),
+            of_the_work.to_string(),
+            of_the_chat.to_string(),
+            of_what_was_said.to_string(),
+            of_decisions,
+        ];
+        let mut found = Vec::new();
+        for cypher in rows {
+            found.push(row(cypher).await?);
+        }
+        let number = |of: usize, column: &str| -> usize {
+            let read = found[of]
+                .as_ref()
+                .and_then(|row| row.get::<i64>(column).ok());
+            read.unwrap_or(0) as usize
+        };
+        let cost = found[2]
+            .as_ref()
+            .and_then(|row| row.get::<f64>("cost").ok());
+
+        let by_type = query(
+            "MATCH (n:Note {project_id: $pid})
+             RETURN n.note_type AS kind, count(n) AS notes,
+                    sum(CASE WHEN n.status IN ['needs_review', 'stale'] THEN 1 ELSE 0 END) AS to_review",
+        );
+        let by_type = by_type.param("pid", project_id.to_string());
+        let (mut notes, mut to_review) = (std::collections::BTreeMap::new(), 0);
+        let mut rows = self.graph.execute(by_type).await?;
+        while let Some(row) = rows.next().await? {
+            let (kind, count): (String, i64) = (row.get("kind")?, row.get("notes")?);
+            notes.insert(kind, count as usize);
+            to_review += row.get::<i64>("to_review")? as usize;
+        }
+        let mut tasks = self
+            .get_progress_batch(ProgressKind::Project, &[project_id])
+            .await?;
+        Ok(ProjectCounts {
+            files: number(0, "files"),
+            functions: number(0, "functions"),
+            notes,
+            to_review,
+            decisions: number(4, "decisions"),
+            plans: number(1, "plans"),
+            tasks: tasks.remove(&project_id).unwrap_or_default(),
+            steps: number(1, "steps"),
+            milestones: number(1, "milestones"),
+            releases: number(1, "releases"),
+            conversations: number(2, "conversations"),
+            messages: number(2, "messages") as i64,
+            cost_usd: cost.unwrap_or(0.0),
+            discussed: number(3, "discussed"),
+        })
+    }
+
+    // ========================================================================
     // Graph visualization — PM layer
     // ========================================================================
 

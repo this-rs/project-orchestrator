@@ -2661,6 +2661,10 @@ impl AnalyticsStore for Neo4jClient {
     // Graph visualization queries (PM + Chat layers)
     // ========================================================================
 
+    async fn count_project(&self, project_id: Uuid) -> anyhow::Result<ProjectCounts> {
+        self.count_project(project_id).await
+    }
+
     async fn get_pm_graph_data(
         &self,
         project_id: Uuid,
@@ -3193,6 +3197,10 @@ impl AnalyticsStore for Neo4jClient {
         project_id: Uuid,
     ) -> anyhow::Result<crate::neo4j::models::AuditGapsReport> {
         self.audit_knowledge_gaps(project_id).await
+    }
+
+    async fn count_relationships(&self) -> anyhow::Result<Vec<RelTypeCount>> {
+        self.count_relationships().await
     }
 
     // ========================================================================

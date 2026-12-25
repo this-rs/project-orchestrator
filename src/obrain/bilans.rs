@@ -25,9 +25,10 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::code::changements::CO_CHANGE;
-use super::code::{est_orphelin, fonctions_de, forme, Lu, APPELLE};
+use super::code::{est_orphelin, fonctions_de, forme, Lu, APPELLE, TOUCHE};
 use super::decision::effets::AFFECTE;
-use super::discussions::fichiers_dits;
+use super::discussions::{fichiers_dits, DISCUTE};
+use super::note::ancres::LIEN;
 use super::synapse::{aretes_de, SYNAPSE};
 use super::vues::{degre, nombre, texte, voisins};
 use super::{lire_l_etat, Etat, ObrainGraphStore};
@@ -144,6 +145,79 @@ fn reseau(db: &ObrainDB, etat: &Etat, projet: Uuid) -> Result<NeuralMetrics> {
     })
 }
 
+fn compte(db: &ObrainDB, etat: &Etat, projet: Uuid) -> ProjectCounts {
+    let fichiers = etat.code.fichiers_de(projet);
+    let fonctions = fichiers.iter().map(|(_, n)| fonctions_de(db, *n).len());
+    let (mut notes, mut a_revoir) = (BTreeMap::new(), 0);
+    for (note, _) in notes_du(etat, projet) {
+        *notes.entry(note.note_type.to_string()).or_insert(0) += 1;
+        let revoir = matches!(note.status, NoteStatus::NeedsReview | NoteStatus::Stale);
+        a_revoir += usize::from(revoir);
+    }
+    let plans = etat.plans.par_id.values();
+    let taches = taches_du(etat, projet);
+    let siennes: HashSet<Uuid> = taches.iter().map(|t| t.id).collect();
+    let etapes = etat.taches.etapes.values();
+    let conversations = etat.projets.projet(projet).into_iter();
+    let conversations = conversations.flat_map(|p| etat.chat.du_projet(&p.slug));
+    let conversations: Vec<_> = conversations.collect();
+    let dites = conversations
+        .iter()
+        .flat_map(|(_, n)| voisins(db, *n, Direction::Outgoing, DISCUTE));
+    let dites: HashSet<NodeId> = dites.map(|(n, _)| n).collect();
+    let couts = conversations.iter().filter_map(|(c, _)| c.total_cost_usd);
+    ProjectCounts {
+        files: fichiers.len(),
+        functions: fonctions.sum(),
+        notes,
+        to_review: a_revoir,
+        decisions: etat.decisions.siennes(etat, projet).count(),
+        plans: plans.filter(|e| e.appartient_a(projet)).count(),
+        tasks: TaskCounts::from_tasks(taches),
+        steps: etapes.filter(|e| siennes.contains(&e.tache)).count(),
+        milestones: etat.releases.jalons_du_projet(projet).len(),
+        releases: etat.releases.versions_du_projet(projet).len(),
+        conversations: conversations.len(),
+        messages: conversations.iter().map(|(c, _)| c.message_count).sum(),
+        cost_usd: couts.sum(),
+        discussed: dites.len(),
+    }
+}
+
+fn lacunes(db: &ObrainDB, etat: &Etat, projet: Uuid) -> AuditGapsReport {
+    let seul = |n: NodeId, relation: &str| degre(db, n, Direction::Outgoing, relation) == 0;
+    let notes = notes_du(etat, projet).into_iter();
+    let notes = notes.filter(|(_, n)| seul(*n, LIEN));
+    let decisions = etat.decisions.siennes(etat, projet);
+    let decisions = decisions.filter(|(_, n)| seul(*n, AFFECTE));
+    let plans = etat.plans.par_id.values();
+    let plans = plans.filter(|e| e.appartient_a(projet)).map(|e| e.noeud);
+    let taches = taches_du(etat, projet).into_iter();
+    let taches = taches.filter_map(|t| Some(etat.taches.taches.get(&t.id)?.noeud));
+    let commits = plans.chain(taches).filter_map(|n| etat.commits.de(n).ok());
+    let sans_fichier = |hash: &str| {
+        let noeud = etat.commits.noeud_de(hash).ok().flatten();
+        noeud.is_some_and(|n| seul(n, TOUCHE))
+    };
+    // One commit may come of several tasks.
+    let commits: BTreeMap<String, String> = commits
+        .flatten()
+        .filter(|c| sans_fichier(&c.hash))
+        .map(|c| (c.hash, c.message))
+        .collect();
+    let skills = etat.skills.vides(projet);
+    health::gaps([
+        notes
+            .map(|(n, _)| (n.id.to_string(), n.content.clone()))
+            .collect(),
+        decisions
+            .map(|(d, _)| (d.id.to_string(), d.description.clone()))
+            .collect(),
+        commits.into_iter().collect(),
+        skills.map(|s| (s.id.to_string(), s.name.clone())).collect(),
+    ])
+}
+
 /// How well what a conversation discussed tells what the next one will: the files that change with it.
 fn previsions(db: &ObrainDB, etat: &Etat, projet: Uuid) -> PredictionAccuracy {
     let conversations = etat.projets.projet(projet).into_iter();
@@ -200,6 +274,16 @@ impl ObrainGraphStore {
             .compter(move |db, etat| equilibre(db, etat, projet))
             .await?;
         Ok(health::homeostasis(&equilibre, bornes))
+    }
+
+    pub(super) async fn compte_du_projet(&self, projet: Uuid) -> Result<ProjectCounts> {
+        self.lire_le_graphe_indexe(move |db, etat| Ok(compte(db, etat, projet)))
+            .await
+    }
+
+    pub(super) async fn lacunes_du_projet(&self, projet: Uuid) -> Result<AuditGapsReport> {
+        self.lire_le_graphe_indexe(move |db, etat| Ok(lacunes(db, etat, projet)))
+            .await
     }
 
     pub(super) async fn derive_des_fichiers(

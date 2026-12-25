@@ -38,7 +38,9 @@ use project_orchestrator::neo4j::models::{
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, NoteStatus, NoteType};
-use project_orchestrator::protocol::{Protocol, ProtocolState, ProtocolTransition};
+use project_orchestrator::protocol::{
+    Protocol, ProtocolRun, ProtocolState, ProtocolTransition, TriggerConfig, TriggerMode,
+};
 use project_orchestrator::runner::{
     self, PlanRunStatus, RunnerState, TriggerFiring, TriggerSource,
 };
@@ -9168,4 +9170,529 @@ async fn what_belongs_to_no_project_is_drawn_apart() {
         carrier["notes"] == 3 && (weight - 0.4).abs() < 1e-9,
         "{carrier}"
     );
+}
+
+/// An overview with nothing in it, to be told what there is.
+fn nothing_known() -> Value {
+    json!({
+        "code": {"files": 0, "functions": 0, "communities": 0, "hotspots": [], "orphans": 0},
+        "knowledge": {"notes": 0, "decisions": 0, "stale_count": 0, "types_distribution": {}},
+        "fabric": {"co_changed_pairs": 0},
+        "neural": {"active_synapses": 0, "avg_energy": 0.0, "weak_synapses_ratio": 0.0,
+                   "dead_notes_count": 0},
+        "skills": {"total": 0, "active": 0, "emerging": 0, "avg_cohesion": 0.0, "total_activations": 0},
+        "behavioral": {"protocols": 0, "states": 0, "transitions": 0, "system_protocols": 0,
+                       "business_protocols": 0, "skill_linked": 0},
+        "pm": {"plans": 0, "tasks": 0, "tasks_completed": 0, "tasks_in_progress": 0, "steps": 0,
+               "milestones": 0, "releases": 0, "completion_rate": 0.0},
+        "chat": {"sessions": 0, "total_messages": 0, "total_cost_usd": 0.0, "discussed_entity_count": 0},
+    })
+}
+
+#[tokio::test]
+async fn what_is_known_of_a_project_in_numbers() {
+    let graph = Arc::new(MockGraphStore::new());
+    let empty = test_project_named("Empty");
+    graph.create_project(&empty).await.unwrap();
+    let (project, files) = a_project_to_draw(&graph, "Counted").await;
+    all_that_is_drawn(&graph, &project, &files).await;
+    let lonely = FileNode {
+        path: format!("{}/alone.md", project.root_path),
+        language: "markdown".to_string(),
+        hash: "h".to_string(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    };
+    graph.batch_upsert_files(&[lonely]).await.unwrap();
+    let mut old = test_note(project.id, NoteType::Tip, "an old one");
+    old.status = NoteStatus::NeedsReview;
+    graph.create_note(&old).await.unwrap();
+    // Nothing of another project.
+    let theirs = test_note(empty.id, NoteType::Tip, "theirs");
+    let mut done = test_task();
+    done.status = TaskStatus::Completed;
+    let (plans, _) = graph
+        .list_plans_for_project(project.id, None, 1, 0)
+        .await
+        .unwrap();
+    graph.create_task(plans[0].id, &done).await.unwrap();
+    let mut talk = test_chat_session(Some(&project.slug));
+    (talk.message_count, talk.total_cost_usd) = (7, Some(1.5));
+    graph.create_chat_session(&talk).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let read = |slug: &str| format!("/api/projects/{slug}/intelligence/summary");
+
+    assert_eq!(
+        api.get(&read(&empty.slug)).await,
+        (200, nothing_known()),
+        "of a project that holds nothing"
+    );
+    graph.create_note(&theirs).await.unwrap();
+    let mut expected = nothing_known();
+    for (part, says) in [
+        (
+            "code",
+            json!({"files": 4, "functions": 2, "communities": 2, "hotspots": [], "orphans": 1}),
+        ),
+        (
+            "knowledge",
+            json!({"notes": 4, "decisions": 1, "stale_count": 1,
+                   "types_distribution": {"gotcha": 3, "tip": 1}}),
+        ),
+        (
+            "skills",
+            json!({"total": 1, "active": 0, "emerging": 1, "avg_cohesion": 0.0, "total_activations": 0}),
+        ),
+        (
+            "behavioral",
+            json!({"protocols": 1, "states": 2, "transitions": 1, "system_protocols": 0,
+                   "business_protocols": 1, "skill_linked": 1}),
+        ),
+        (
+            "pm",
+            json!({"plans": 1, "tasks": 2, "tasks_completed": 1, "tasks_in_progress": 1, "steps": 1,
+                   "milestones": 0, "releases": 0, "completion_rate": 0.5}),
+        ),
+        (
+            "chat",
+            json!({"sessions": 3, "total_messages": 7, "total_cost_usd": 1.5,
+                   "discussed_entity_count": 2}),
+        ),
+    ] {
+        expected[part] = says;
+    }
+    assert_eq!(api.get(&read(&project.slug)).await, (200, expected));
+
+    let missing = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
+    assert_eq!(api.get(&read("nowhere")).await, missing);
+    // What cannot be read is not nothing.
+    let unread = "count_project";
+    graph.fail_reads.lock().unwrap().insert(unread);
+    assert_eq!(api.get(&read(&project.slug)).await.0, 500);
+}
+
+#[tokio::test]
+async fn what_is_known_of_the_projects_of_a_workspace_together() {
+    let graph = Arc::new(MockGraphStore::new());
+    let workspace = test_workspace();
+    graph.create_workspace(&workspace).await.unwrap();
+    let projects = ["First", "Second"].map(test_project_named);
+    for project in &projects {
+        graph.create_project(project).await.unwrap();
+        let added = graph.add_project_to_workspace(workspace.id, project.id);
+        added.await.unwrap();
+    }
+    // One skill in the first, three in the second, one for all: it is there once.
+    let skill = |project: Option<Uuid>, cohesion, activations| {
+        let mut skill = SkillNode::new(project, "a skill");
+        (skill.cohesion, skill.activation_count) = (cohesion, activations);
+        skill
+    };
+    let [one, other] = [Some(projects[0].id), Some(projects[1].id)];
+    for skill in [
+        skill(one, 0.9, 1),
+        skill(other, 0.1, 2),
+        skill(other, 0.1, 2),
+        skill(other, 0.1, 2),
+        skill(None, 0.8, 10),
+    ] {
+        graph.create_skill(&skill).await.unwrap();
+    }
+    for project in [one, None] {
+        let start = Uuid::new_v4();
+        let protocol = Protocol::new(project, "a protocol", start);
+        graph.upsert_protocol(&protocol).await.unwrap();
+        let mut state = ProtocolState::new(protocol.id, "start");
+        state.id = start;
+        graph.upsert_protocol_state(&state).await.unwrap();
+    }
+    // One task of one is done, and none of three.
+    for (project, statuses) in [
+        (one, vec![TaskStatus::Completed]),
+        (other, vec![TaskStatus::Pending; 3]),
+    ] {
+        let mut plan = test_plan();
+        plan.project_id = project;
+        graph.create_plan(&plan).await.unwrap();
+        for status in statuses {
+            let mut task = test_task();
+            task.status = status;
+            graph.create_task(plan.id, &task).await.unwrap();
+        }
+    }
+    let api = Api::new(graph.clone()).await;
+    let all = format!("/api/workspaces/{}/intelligence/summary", workspace.slug);
+    let (status, known) = api.get(&all).await;
+    assert_eq!(status, 200, "{known}");
+
+    let together = &known["aggregated"];
+    let skills = json!({"total": 5, "active": 0, "emerging": 5, "avg_cohesion": 0.4, "total_activations": 17});
+    let near = |a: &Value, b: f64| (a.as_f64().unwrap() - b).abs() < 1e-9;
+    assert!(near(&together["skills"]["avg_cohesion"], 0.4));
+    for said in ["total", "emerging", "total_activations"] {
+        assert_eq!(together["skills"][said], skills[said], "{said}");
+    }
+    let behavioral = &together["behavioral"];
+    let counted = ["protocols", "states", "business_protocols"].map(|said| &behavioral[said]);
+    assert_eq!(counted, [2; 3]);
+    let work = &together["pm"];
+    assert_eq!((&work["tasks"], &work["plans"]), (&json!(4), &json!(2)));
+    assert!(near(&work["completion_rate"], 0.25));
+
+    let each = known["per_project"].as_array().unwrap();
+    let mut named: Vec<_> = each.iter().map(|p| p["project_name"].clone()).collect();
+    named.sort_by_key(Value::to_string);
+    assert_eq!(named, ["First", "Second"]);
+    for told in each {
+        let slug = told["project_slug"].as_str().unwrap();
+        let alone = format!("/api/projects/{slug}/intelligence/summary");
+        assert_eq!(told["summary"], api.get(&alone).await.1);
+        let project = projects.iter().find(|p| p.slug == slug).unwrap();
+        assert_eq!(told["project_id"], json!(project.id));
+    }
+
+    // It is asked for at every look: what was read is kept for a while.
+    let more = test_note(projects[0].id, NoteType::Tip, "one more");
+    graph.create_note(&more).await.unwrap();
+    assert_eq!(api.get(&all).await, (200, known));
+
+    let missing = error(StatusCode::NOT_FOUND, "Workspace 'nowhere' not found");
+    assert_eq!(
+        api.get("/api/workspaces/nowhere/intelligence/summary")
+            .await,
+        missing
+    );
+    // A project that cannot be read is not left out in silence.
+    let afresh = Api::new(graph.clone()).await;
+    let unread = "count_project";
+    graph.fail_reads.lock().unwrap().insert(unread);
+    assert_eq!(afresh.get(&all).await.0, 500);
+}
+
+#[tokio::test]
+async fn the_notes_of_a_project_as_points() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project_named("Points");
+    graph.create_project(&project).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let all = format!("/api/projects/{}/embeddings/projection", project.slug);
+
+    let none = json!({"points": [], "synapses": [], "skills": [], "dimensions": 0,
+                      "projection_dimensions": 2, "method": "none", "point_limit": 5000});
+    assert_eq!(api.get(&all).await, (200, none));
+
+    let mut ids = Vec::new();
+    let write = |n: usize, status| {
+        let mut note = test_note(project.id, NoteType::Tip, &format!("note {n}"));
+        (note.status, note.tags, note.energy) = (status, vec!["a tag".to_string()], 0.7);
+        let graph = &graph;
+        async move {
+            graph.create_note(&note).await.unwrap();
+            let alike = [n as f32, 1.0, (n * n) as f32];
+            let known = graph.set_note_embedding(note.id, &alike, "a model");
+            known.await.unwrap();
+            note.id
+        }
+    };
+    for n in 0..3 {
+        ids.push(write(n, NoteStatus::Active).await);
+    }
+    // Nobody looks for this one any more.
+    let gone = write(9, NoteStatus::Obsolete).await;
+    let (_, few) = api.get(&all).await;
+    let said = ["method", "dimensions", "projection_dimensions"].map(|said| few[said].clone());
+    assert_eq!(said, [json!("circular_fallback"), json!(3), json!(2)]);
+    let mut shown: Vec<_> = few["points"].as_array().unwrap().clone();
+    assert_eq!(shown.len(), 3);
+    let first = shown.remove(0);
+    ids.sort();
+    let expected = json!({"id": ids[0], "type": "note", "x": 10.0, "y": 0.0, "energy": 0.7,
+                          "importance": "medium", "tags": ["a tag"],
+                          "content_preview": first["content_preview"]});
+    assert_eq!(first, expected);
+
+    for n in 3..8 {
+        ids.push(write(n, NoteStatus::NeedsReview).await);
+    }
+    ids.sort();
+    let [one, two] = [ids[0], ids[1]];
+    let near = [(one, 0.4), (gone, 0.9)];
+    graph.create_synapses(two, &near).await.unwrap();
+    let [seen, unseen] = ["seen", "unseen"].map(|name| SkillNode::new(Some(project.id), name));
+    for (skill, members) in [(&seen, vec![one, two, gone]), (&unseen, vec![gone])] {
+        graph.create_skill(skill).await.unwrap();
+        for member in members {
+            let added = graph.add_skill_member(skill.id, "note", member);
+            added.await.unwrap();
+        }
+    }
+    let (_, many) = api.get(&format!("{all}?dimensions=3")).await;
+    assert_eq!(many["method"], "umap");
+    let points = many["points"].as_array().unwrap();
+    let of: Vec<_> = points.iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(json!(of), json!(ids), "those that count, in order");
+    let place = |n: usize| ["x", "y", "z"].map(|axis| points[n][axis].as_f64().unwrap());
+    let synapses = json!([{"source": one, "target": two, "weight": 0.4}]);
+    assert_eq!(many["synapses"], synapses, "each once, between those shown");
+    let skills = many["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1, "{skills:?}");
+    let (its, members) = (&skills[0], &skills[0]["member_ids"]);
+    assert_eq!(
+        (&its["name"], members),
+        (&json!("seen"), &json!([one, two]))
+    );
+    let (a, b) = (place(0), place(1));
+    for (axis, said) in ["centroid_x", "centroid_y", "centroid_z"]
+        .iter()
+        .enumerate()
+    {
+        let middle = (a[axis] + b[axis]) / 2.0;
+        assert!((its[said].as_f64().unwrap() - middle).abs() < 1e-9);
+    }
+
+    // The places are drawn at random: they are those of the first look.
+    let again = api.get(&format!("{all}?dimensions=3")).await;
+    assert_eq!(again, (200, many));
+
+    let refused = api.get(&format!("{all}?dimensions=4")).await;
+    let why = "dimensions must be 2 or 3";
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    let missing = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
+    assert_eq!(
+        api.get("/api/projects/nowhere/embeddings/projection").await,
+        missing
+    );
+}
+
+/// A project that is not well: its three files at risk, and one of each thing that nothing is linked to.
+async fn a_project_to_mend(graph: &MockGraphStore) -> ProjectNode {
+    let (project, [main, ..]) = a_project_to_draw(graph, "Worn").await;
+    let mut plan = test_plan();
+    (plan.project_id, plan.status) = (Some(project.id), PlanStatus::InProgress);
+    graph.create_plan(&plan).await.unwrap();
+    for status in [TaskStatus::Completed, TaskStatus::Pending] {
+        let mut task = test_task();
+        task.status = status;
+        graph.create_task(plan.id, &task).await.unwrap();
+        let decision = test_decision("what it affects is not said", "why");
+        graph.create_decision(task.id, &decision).await.unwrap();
+        // The files of the first one are known.
+        let known = task.status == TaskStatus::Completed;
+        let commit = test_commit(if known { "known" } else { "unknown" }, "a commit");
+        graph.create_commit(&commit).await.unwrap();
+        let led = graph.link_commit_to_task(&commit.hash, task.id);
+        led.await.unwrap();
+        if known {
+            let touched = [main.clone().into()];
+            let touches = graph.create_commit_touches(&commit.hash, &touched);
+            touches.await.unwrap();
+        }
+    }
+    let mut later = test_plan();
+    later.project_id = Some(project.id);
+    graph.create_plan(&later).await.unwrap();
+    let mut note = test_note(project.id, NoteType::Gotcha, "about nothing, and it hurt");
+    note.scar_intensity = 1.0;
+    graph.create_note(&note).await.unwrap();
+    let empty = SkillNode::new(Some(project.id), "empty");
+    graph.create_skill(&empty).await.unwrap();
+    project
+}
+
+/// The protocol that keeps a project up, when it is due every day.
+fn a_daily_upkeep(project: Option<Uuid>) -> Protocol {
+    let mut upkeep = Protocol::new(project, "auto-maintenance", Uuid::new_v4());
+    upkeep.trigger_mode = TriggerMode::Scheduled;
+    upkeep.trigger_config = Some(TriggerConfig {
+        events: vec![],
+        schedule: Some("daily".to_string()),
+        conditions: vec![],
+    });
+    upkeep
+}
+
+#[tokio::test]
+async fn how_a_project_is() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = a_project_to_mend(&graph).await;
+    let api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}/health-dashboard", project.slug);
+
+    let (status, health) = api.get(&one).await;
+    assert_eq!(status, 200, "{health}");
+    let gaps = json!({"total_gaps": 5, "orphan_notes_count": 1, "skills_without_members_count": 1,
+                      "commits_without_touches_count": 1, "decisions_without_affects_count": 2});
+    assert_eq!(health["audit_gaps"], gaps);
+    assert_eq!(health["risk_top10"].as_array().unwrap().len(), 3);
+    let balance = &health["homeostasis"];
+    assert!(balance["pain_score"].as_f64().unwrap() > 0.0, "{balance}");
+    let worn = &balance["ratios"][1];
+    let said = ["name", "value", "severity", "distance"].map(|said| worn[said].clone());
+    let expected = [
+        json!("scar_load"),
+        json!(1.0),
+        json!("critical"),
+        json!(0.8),
+    ];
+    assert_eq!(said, expected);
+    let nobody = ["latest_health_report", "auto_maintenance_status"].map(|said| &health[said]);
+    assert_eq!(nobody, [&Value::Null; 2], "nothing keeps it up");
+    assert_eq!(health["unread"], json!([]));
+
+    // The last report, cut between two letters; and the last run of its own protocol, not of the one for all.
+    for (day, said) in [(1, "é".repeat(300)), (0, "an older one".to_string())] {
+        let mut report = test_note(project.id, NoteType::Observation, &format!("a{said}"));
+        report.tags = vec!["health-check".to_string()];
+        report.created_at = chrono::Utc::now() + chrono::TimeDelta::days(day);
+        graph.create_note(&report).await.unwrap();
+    }
+    let for_all = a_daily_upkeep(None);
+    graph.upsert_protocol(&for_all).await.unwrap();
+    let (_, health) = api.get(&one).await;
+    let last = &health["latest_health_report"]["content_preview"];
+    assert_eq!(*last, format!("a{}...", "é".repeat(249)));
+    let never = json!({"protocol_id": for_all.id, "last_run_id": null, "last_run_status": null,
+                       "last_run_date": null});
+    assert_eq!(health["auto_maintenance_status"], never);
+    let its_own = a_daily_upkeep(Some(project.id));
+    graph.upsert_protocol(&its_own).await.unwrap();
+    let run = ProtocolRun::new(its_own.id, its_own.entry_state, "start");
+    graph.create_protocol_run(&run).await.unwrap();
+    let (_, health) = api.get(&one).await;
+    let ran = json!({"protocol_id": its_own.id, "last_run_id": run.id, "last_run_status": "running",
+                     "last_run_date": run.started_at.to_rfc3339()});
+    assert_eq!(health["auto_maintenance_status"], ran);
+
+    // One part that cannot be read does not take the others with it, and is named.
+    let unread = "compute_risk_scores";
+    graph.fail_reads.lock().unwrap().insert(unread);
+    let (status, health) = api.get(&one).await;
+    let said = (&health["risk_top10"], &health["unread"]);
+    assert_eq!(
+        (status, said),
+        (200, (&Value::Null, &json!(["risk_top10"])))
+    );
+    // The two reports are about nothing either.
+    assert_eq!(health["audit_gaps"]["total_gaps"], 7);
+
+    let missing = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
+    assert_eq!(
+        api.get("/api/projects/nowhere/health-dashboard").await,
+        missing
+    );
+}
+
+#[tokio::test]
+async fn what_to_do_about_a_project() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = a_project_to_mend(&graph).await;
+    let api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}/auto-roadmap", project.slug);
+
+    let (status, told) = api.get(&one).await;
+    assert_eq!(status, 200, "{told}");
+    let issues = told["issues"].as_array().unwrap();
+    let mut seen: Vec<_> = issues
+        .iter()
+        .map(|i| ["issue_type", "severity", "actionability"].map(|said| i[said].as_str().unwrap()))
+        .collect();
+    let grave = |severity: &str| {
+        ["critical", "high", "medium", "low"]
+            .iter()
+            .position(|s| *s == severity)
+    };
+    assert!(
+        seen.is_sorted_by_key(|i| grave(i[1])),
+        "the gravest first: {seen:?}"
+    );
+    let mut counts = serde_json::Map::new();
+    for [_, severity, _] in &seen {
+        let count = counts.entry(*severity).or_insert(json!(0));
+        *count = json!(count.as_u64().unwrap() + 1);
+    }
+    assert_eq!(told["issue_counts"], Value::from(counts));
+    seen.retain(|i| i[0] != "high_risk_file");
+    seen.sort();
+    let expected = [
+        ["commits_without_touches", "low", "auto_fix"],
+        ["empty_skills", "low", "auto_fix"],
+        ["homeostasis_imbalance", "high", "agent_fix"],
+        ["orphan_notes", "low", "auto_fix"],
+        ["unlinked_decisions", "medium", "agent_fix"],
+    ];
+    assert_eq!(seen, expected);
+    let about = |kind: &str| issues.iter().find(|i| i["issue_type"] == kind).unwrap();
+    let decisions = "2 architectural decisions without AFFECTS relations";
+    assert_eq!(about("unlinked_decisions")["description"], decisions);
+    // The remedy that the measure knows, when it knows one.
+    let remedy = "High scar density — consider reviewing scarred notes";
+    assert_eq!(about("homeostasis_imbalance")["recommended_action"], remedy);
+    let risky = about("high_risk_file");
+    let file = risky["affected_files"][0].as_str().unwrap();
+    let says = risky["description"].as_str().unwrap();
+    assert!(
+        says.starts_with(&format!("High-risk file: {file} (score=")),
+        "{says}"
+    );
+    assert!(
+        says.contains("knowledge_gap=1.00") && !says.contains(", )"),
+        "{says}"
+    );
+    assert_eq!(risky["actionability"], "agent_fix");
+
+    // Of its plans, the one under way.
+    let plans = told["remediation_plans"].as_array().unwrap();
+    let under_way = json!({"plan_id": plans[0]["plan_id"], "title": "Test Plan", "status": "in_progress",
+                           "progress_pct": 50.0, "task_count": 2, "completed_count": 1});
+    assert_eq!(plans, &[under_way]);
+    let quiet = (
+        &told["health_trend"],
+        &told["next_scheduled_run"],
+        &told["unread"],
+    );
+    assert_eq!(quiet, (&json!([]), &Value::Null, &json!([])));
+
+    // What the server writes of the health of a project is what is read here.
+    let health = format!("/api/projects/{}/health-dashboard", project.slug);
+    let (_, health) = api.get(&health).await;
+    let reported = api
+        .ask(
+            "POST",
+            "/api/admin/persist-health-report",
+            Some(json!({"project_id": project.id})),
+        )
+        .await;
+    assert_eq!(reported.0, 200, "{}", reported.1);
+    let audited = api
+        .ask(
+            "POST",
+            "/api/admin/audit-gaps",
+            Some(json!({"project_id": project.id})),
+        )
+        .await;
+    let said = ["total_gaps", "relationship_type_counts"].map(|said| &audited.1[said]);
+    assert_eq!((audited.0, said), (200, [&json!(5), &json!([])]));
+    let mut upkeep = a_daily_upkeep(Some(project.id));
+    let last = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+    upkeep.last_triggered_at = Some(last);
+    graph.upsert_protocol(&upkeep).await.unwrap();
+    let (_, told) = api.get(&one).await;
+    let trend = told["health_trend"].as_array().unwrap();
+    assert_eq!(trend.len(), 1);
+    assert_eq!(trend[0]["total_gaps"], 5);
+    let pain = health["homeostasis"]["pain_score"].as_f64().unwrap();
+    let said = trend[0]["pain_score"].as_f64().unwrap();
+    assert!((said - pain).abs() < 0.01, "{said} of {pain}");
+    let next = last + chrono::TimeDelta::days(1);
+    assert_eq!(told["next_scheduled_run"], next.to_rfc3339());
+
+    let unread = "audit_knowledge_gaps";
+    graph.fail_reads.lock().unwrap().insert(unread);
+    let (_, told) = api.get(&one).await;
+    assert_eq!(told["unread"], json!(["gaps"]));
+    let issues = told["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|i| i["issue_type"] == "high_risk_file"));
+
+    let missing = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
+    assert_eq!(api.get("/api/projects/nowhere/auto-roadmap").await, missing);
 }

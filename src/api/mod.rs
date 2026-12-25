@@ -19,10 +19,7 @@ mod episode_session_tests;
 pub mod epistemic_handlers;
 pub mod execution_place_handlers;
 pub mod feedback_handlers;
-pub mod graph_types;
 pub mod handlers;
-#[cfg(test)]
-mod health_preview_tests;
 pub mod hook_handlers;
 pub mod ingress_handlers;
 #[cfg(test)]
@@ -38,7 +35,6 @@ pub mod neural_routing_handlers;
 mod note_authors_tests;
 #[cfg(test)]
 mod permission_ws_tests;
-pub mod project_handlers;
 #[cfg(test)]
 mod provenance_ingress_tests;
 pub mod provider_handlers;
@@ -63,7 +59,6 @@ pub mod this_task_descripteur;
 pub mod trajectory_handlers;
 pub mod update_handlers;
 pub mod vault_handlers;
-pub mod workspace_handlers;
 pub mod ws_activity_handler;
 #[cfg(test)]
 mod ws_activity_tests;

@@ -30,6 +30,7 @@
 //! - [`mock`] — `MockAnalyticsEngine` for testing (cfg(test) only)
 //! - [`drawing`] — the graph of a project as it is drawn, layer by layer; [`delta`], what changed of it
 //! - [`transverse`] — what belongs to no project
+//! - [`overview`] — what is known of a project, in numbers; [`projection`], its notes as points
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -47,7 +48,9 @@ pub mod guard;
 pub mod health;
 pub mod models;
 pub mod neighborhood;
+pub mod overview;
 pub mod process;
+pub mod projection;
 pub mod rules;
 pub mod schema;
 pub mod scores;

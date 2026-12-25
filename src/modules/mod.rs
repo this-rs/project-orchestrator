@@ -33,6 +33,7 @@ mod lifecycle_hooks;
 pub mod milestones;
 pub(crate) mod neurons;
 mod notes;
+mod overviews;
 mod personas;
 pub(crate) mod plan_runs;
 pub(crate) mod plans;
@@ -117,6 +118,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         indexing::domain(state),
         roadmap::domain(state),
         graphs::domain(state),
+        overviews::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

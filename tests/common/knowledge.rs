@@ -15,7 +15,7 @@ use project_orchestrator::protocol::{Protocol, ProtocolState};
 use project_orchestrator::skills::SkillNode;
 use uuid::Uuid;
 
-use super::code_graph::{id_of, CodeBase};
+use super::code_graph::{a_file, id_of, CodeBase};
 use super::linked_entities::LinkedEntities;
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -1077,11 +1077,13 @@ pub async fn check_the_notes_that_assert_are_checked_in_turn(store: &dyn GraphSt
     delete(store, &all).await;
 }
 
-/// The knowledge of a project that is linked to nothing: its notes, and the skills that nothing makes.
-pub async fn check_the_knowledge_that_is_linked_to_nothing(store: &dyn GraphStore) {
+/// What nothing is linked to in a project: its notes, its decisions, the commits of its work, its skills.
+pub async fn check_what_nothing_is_linked_to(store: &dyn GraphStore) {
     let c = CodeBase::new();
-    c.write(store).await.unwrap();
+    c.create(store).await.unwrap();
     let project = c.project.id;
+    let file = a_file(&c.engine, "rust", project);
+    store.batch_upsert_files(&[file]).await.unwrap();
     let [alone, on_code, theirs] = [
         a_full_note(project, &"é".repeat(100)),
         a_full_note(project, "on the code"),
@@ -1096,16 +1098,83 @@ pub async fn check_the_knowledge_that_is_linked_to_nothing(store: &dyn GraphStor
     }
     let added = store.add_skill_member(made.id, "note", on_code.id);
     added.await.unwrap();
+
+    // Of a task, and of the project itself; and what a task led to, through its plan too: it is there once.
+    let plan = super::analysis::a_plan(project);
+    store.create_plan(&plan).await.unwrap();
+    let task = TaskNode::new("what to do".to_string());
+    store.create_task(plan.id, &task).await.unwrap();
+    let decisions = ["of a task", "that affects", "of the project"].map(|d| a_dated_decision(d, 1));
+    let [of_a_task, affecting, of_the_project] = &decisions;
+    for decision in [of_a_task, affecting] {
+        store.create_decision(task.id, decision).await.unwrap();
+    }
+    let created = store.create_decision_global(of_the_project, Some(project));
+    created.await.unwrap();
+    let affects = store.add_decision_affects(affecting.id, "File", &c.engine, None);
+    affects.await.unwrap();
+    let [led, touching, of_nobody] = [1, 2, 3].map(|n| c.a_commit(n));
+    for commit in [&led, &touching, &of_nobody] {
+        store.create_commit(commit).await.unwrap();
+    }
+    let linked = store.link_commit_to_plan(&led.hash, plan.id);
+    linked.await.unwrap();
+    for commit in [&led, &touching] {
+        let linked = store.link_commit_to_task(&commit.hash, task.id);
+        linked.await.unwrap();
+    }
+    let touches = [c.engine.clone().into()];
+    let touches = store.create_commit_touches(&touching.hash, &touches);
+    touches.await.unwrap();
+
     let told = store.audit_knowledge_gaps(project).await.unwrap();
-    let line = |id: Uuid, text: &str| format!("{} — {text}", &id.to_string()[..8]);
-    assert_eq!(told.orphan_notes, [line(alone.id, &"é".repeat(80))]);
-    assert_eq!(told.skills_without_members, [line(empty.id, "empty")]);
-    let totals = (told.orphan_notes_total, told.skills_without_members_total);
-    assert_eq!((totals, told.total_gaps), ((1, 1), 2));
-    let linked = |t: &RelTypeCount| t.rel_type == "LINKED_TO" && t.count >= 1;
-    assert!(told.relationship_type_counts.iter().any(linked));
+    let line = |id: &str, text: &str| format!("{} — {text}", &id[..8]);
+    let of = |id: Uuid, text: &str| line(&id.to_string(), text);
+    assert_eq!(told.orphan_notes, [of(alone.id, &"é".repeat(80))]);
+    let mut undecided = [
+        of(of_a_task.id, "of a task"),
+        of(of_the_project.id, "of the project"),
+    ];
+    undecided.sort();
+    assert_eq!(told.decisions_without_affects, undecided);
+    let commit = line(&led.hash, &led.message);
+    assert_eq!(told.commits_without_touches, [commit]);
+    assert_eq!(told.skills_without_members, [of(empty.id, "empty")]);
+    let totals = [
+        told.orphan_notes_total,
+        told.decisions_without_affects_total,
+        told.commits_without_touches_total,
+        told.skills_without_members_total,
+    ];
+    assert_eq!((totals, told.total_gaps), ([1, 2, 1, 1], 5));
+    let nowhere = store.audit_knowledge_gaps(Uuid::new_v4()).await.unwrap();
+    assert_eq!(nowhere.total_gaps, 0);
+
     for skill in [&made, &empty] {
         store.delete_skill(skill.id).await.unwrap();
     }
     delete(store, &[&alone, &on_code, &theirs]).await;
+    store.delete_plan(plan.id).await.unwrap();
+    for decision in &decisions {
+        store.delete_decision(decision.id).await.unwrap();
+    }
+    for commit in [&led, &touching, &of_nobody] {
+        store.delete_commit(&commit.hash).await.unwrap();
+    }
+}
+
+/// The relationships of the whole base, by type.
+pub async fn check_the_relationships_are_counted(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.create(store).await.unwrap();
+    let file = a_file(&c.engine, "rust", c.project.id);
+    store.batch_upsert_files(&[file]).await.unwrap();
+    let note = a_full_note(c.project.id, "on the code");
+    linked_to(store, &note, EntityType::File, &c.engine).await;
+    let counts = store.count_relationships().await.unwrap();
+    let types: Vec<&str> = counts.iter().map(|c| c.rel_type.as_str()).collect();
+    assert!(types.is_sorted(), "{types:?}");
+    let linked = |t: &RelTypeCount| t.rel_type == "LINKED_TO" && t.count >= 1;
+    assert_eq!(counts.iter().filter(|c| linked(c)).count(), 1);
+    delete(store, &[&note]).await;
 }

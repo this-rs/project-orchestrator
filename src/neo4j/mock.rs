@@ -7951,16 +7951,34 @@ impl CodeStore for MockGraphStore {
         Ok(pf.get(&project_id).map(|p| p.len() as i64).unwrap_or(0))
     }
 
-    async fn count_orphan_files(&self, _project_id: Uuid) -> Result<i64> {
-        Ok(0)
+    async fn count_orphan_files(&self, project_id: Uuid) -> Result<i64> {
+        let imports = self.import_relationships.read().await;
+        let functions = self.functions.read().await;
+        let linked = |file: &String| {
+            imports.contains_key(file)
+                || imports.values().flatten().any(|to| to == file)
+                || functions.values().any(|f| f.file_path == *file)
+        };
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).into_iter().flatten();
+        Ok(files.filter(|file| !linked(file)).count() as i64)
     }
 
     async fn count_co_change_pairs(&self, _project_id: Uuid, _min_count: i64) -> Result<i64> {
         Ok(0)
     }
 
-    async fn count_protocol_states_transitions(&self, _project_id: Uuid) -> Result<(i64, i64)> {
-        Ok((0, 0))
+    async fn count_protocol_states_transitions(&self, project_id: Uuid) -> Result<(i64, i64)> {
+        let protocols = self.protocols.read().await;
+        let its = |id: &Uuid| {
+            let protocol = protocols.get(id);
+            protocol.is_some_and(|p| p.project_id.is_none_or(|of| of == project_id))
+        };
+        let states = self.protocol_states.read().await;
+        let transitions = self.protocol_transitions.read().await;
+        let states = states.values().filter(|s| its(&s.protocol_id));
+        let transitions = transitions.values().filter(|t| its(&t.protocol_id));
+        Ok((states.count() as i64, transitions.count() as i64))
     }
 
     async fn invalidate_computed_properties(
@@ -13315,7 +13333,7 @@ impl NoteStore for MockGraphStore {
             self.scope_projects(project_id, workspace_slug).await
         };
         let notes = self.notes.read().await;
-        let filtered: Vec<Note> = notes
+        let mut filtered: Vec<Note> = notes
             .values()
             .filter(|n| {
                 if filters.global_only == Some(true) {
@@ -13368,6 +13386,11 @@ impl NoteStore for MockGraphStore {
             })
             .cloned()
             .collect();
+        // By date, whatever field is asked for: the last written first, unless it is the other way round.
+        filtered.sort_by_key(|n| (n.created_at, n.id));
+        if filters.sort_order.as_deref() != Some("asc") {
+            filtered.reverse();
+        }
         let total = filtered.len();
         let limit = filters.limit.unwrap_or(50) as usize;
         let offset = filters.offset.unwrap_or(0) as usize;
@@ -15707,6 +15730,60 @@ impl AnalyticsStore for MockGraphStore {
 
     // Chat anchors — same rules as the Neo4j store (both call `anchor::apply_op`).
 
+    async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts> {
+        self.log_read("count_project")?;
+        let Some(project) = self.projects.read().await.get(&project_id).cloned() else {
+            return Ok(ProjectCounts::default());
+        };
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).cloned().unwrap_or_default();
+        let functions = self.functions.read().await;
+        let functions = functions.values().filter(|f| files.contains(&f.file_path));
+        let (mut notes, mut to_review) = (std::collections::BTreeMap::new(), 0);
+        for note in self.notes.read().await.values() {
+            if note.project_id == Some(project_id) {
+                *notes.entry(note.note_type.to_string()).or_insert(0) += 1;
+                let again = matches!(note.status, NoteStatus::NeedsReview | NoteStatus::Stale);
+                to_review += usize::from(again);
+            }
+        }
+        let work = self.work_of(project_id).await;
+        let mut steps = 0;
+        for (_, tasks) in &work {
+            for task in tasks {
+                steps += self.get_task_steps(task.id).await?.len();
+            }
+        }
+        let sessions = self.chat_sessions.read().await;
+        let its_own = |s: &&ChatSessionNode| s.project_slug.as_ref() == Some(&project.slug);
+        let sessions: Vec<_> = sessions.values().filter(its_own).cloned().collect();
+        let discussed = self.discussed_calls.read().await;
+        let discussed = discussed
+            .iter()
+            .filter(|(of, _)| sessions.iter().any(|s| s.id == *of));
+        let discussed: std::collections::HashSet<_> =
+            discussed.flat_map(|(_, entities)| entities).collect();
+        Ok(ProjectCounts {
+            files: files.len(),
+            functions: functions.count(),
+            notes,
+            to_review,
+            decisions: self
+                .get_project_decisions_for_graph(project_id)
+                .await?
+                .len(),
+            plans: work.len(),
+            tasks: TaskCounts::from_tasks(work.iter().flat_map(|(_, tasks)| tasks)),
+            steps,
+            milestones: self.list_project_milestones(project_id).await?.len(),
+            releases: self.list_project_releases(project_id).await?.len(),
+            conversations: sessions.len(),
+            messages: sessions.iter().map(|s| s.message_count).sum(),
+            cost_usd: sessions.iter().filter_map(|s| s.total_cost_usd).sum(),
+            discussed: discussed.len(),
+        })
+    }
+
     async fn get_pm_graph_data(
         &self,
         project_id: Uuid,
@@ -16263,9 +16340,24 @@ impl AnalyticsStore for MockGraphStore {
     // T5.7 — Risk score composite
     async fn compute_risk_scores(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileRiskScore>> {
-        Ok(vec![])
+        self.log_read("compute_risk_scores")?;
+        let measured = self.file_analytics.read().await;
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).into_iter().flatten();
+        // This store knows neither how much a file changes nor what is known of it.
+        let signals = files.filter_map(|path| {
+            let measured = measured.get(path)?;
+            Some(crate::graph::scores::RiskSignals {
+                path: path.clone(),
+                pagerank: measured.pagerank,
+                churn: 0.0,
+                density: 0.0,
+                betweenness: measured.betweenness,
+            })
+        });
+        Ok(crate::graph::scores::risk(signals.collect()))
     }
 
     async fn batch_update_risk_scores(
@@ -16686,10 +16778,13 @@ impl AnalyticsStore for MockGraphStore {
         let notes = self.notes.read().await;
         let embeddings = self.note_embeddings.read().await;
         let mut points = Vec::new();
-        for note in notes.values() {
-            if note.project_id != Some(project_id) {
-                continue;
-            }
+        let current = |n: &&crate::notes::Note| {
+            matches!(n.status, NoteStatus::Active | NoteStatus::NeedsReview)
+        };
+        let of_it = |n: &&crate::notes::Note| n.project_id == Some(project_id);
+        let mut notes: Vec<_> = notes.values().filter(of_it).filter(current).collect();
+        notes.sort_by_key(|n| n.id);
+        for note in notes {
             if points.len() >= limit {
                 break;
             }
@@ -16719,20 +16814,43 @@ impl AnalyticsStore for MockGraphStore {
     // SI — System Inference: audit knowledge gaps
     async fn audit_knowledge_gaps(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<crate::neo4j::models::AuditGapsReport> {
-        Ok(crate::neo4j::models::AuditGapsReport {
-            total_gaps: 0,
-            orphan_notes: vec![],
-            orphan_notes_total: 0,
-            decisions_without_affects: vec![],
-            decisions_without_affects_total: 0,
-            commits_without_touches: vec![],
-            commits_without_touches_total: 0,
-            skills_without_members: vec![],
-            skills_without_members_total: 0,
-            relationship_type_counts: vec![],
-        })
+        self.log_read("audit_knowledge_gaps")?;
+        let mut alone: [Vec<(String, String)>; 4] = Default::default();
+        let anchors = self.note_anchors.read().await.clone();
+        for note in self.notes.read().await.values() {
+            let about_nothing = anchors.get(&note.id).is_none_or(Vec::is_empty);
+            if note.project_id == Some(project_id) && about_nothing {
+                alone[0].push((note.id.to_string(), note.content.clone()));
+            }
+        }
+        for (decision, affects) in self.get_project_decisions_for_graph(project_id).await? {
+            if affects.is_empty() {
+                alone[1].push((decision.id.to_string(), decision.description));
+            }
+        }
+        let (work, links) = self.get_pm_graph_data(project_id, usize::MAX).await?;
+        let commits = work.into_iter().filter(|n| n.node_type == "commit");
+        let touches = |hash: &str| {
+            let mut links = links.iter().filter(|e| e.rel_type == "TOUCHES");
+            links.any(|e| e.source == hash)
+        };
+        let commits = commits.filter(|c| !touches(&c.id));
+        alone[2] = commits.map(|c| (c.id, c.label)).collect();
+        let skills = self.skills.read().await.clone();
+        for skill in skills.values().filter(|s| s.project_id == Some(project_id)) {
+            let (notes, decisions) = self.get_skill_members(skill.id).await?;
+            if notes.is_empty() && decisions.is_empty() {
+                alone[3].push((skill.id.to_string(), skill.name.clone()));
+            }
+        }
+        Ok(crate::graph::health::gaps(alone))
+    }
+
+    // This store has no census.
+    async fn count_relationships(&self) -> anyhow::Result<Vec<crate::neo4j::models::RelTypeCount>> {
+        Ok(vec![])
     }
 
     // ========================================================================

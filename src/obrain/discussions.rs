@@ -50,7 +50,7 @@ use crate::neo4j::models::{
 use crate::neo4j::plan::TaskDiscussedFile;
 use crate::notes::EntityType;
 
-const DISCUTE: &str = "DISCUSSED";
+pub(super) const DISCUTE: &str = "DISCUSSED";
 const FOIS: &str = "mention_count";
 const VUE_LE: &str = "last_mentioned_at";
 

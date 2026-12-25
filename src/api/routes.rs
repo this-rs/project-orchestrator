@@ -17,7 +17,6 @@ use super::hook_handlers;
 use super::mcp_federation_handlers;
 use super::network_tools_handlers;
 use super::neural_routing_handlers;
-use super::project_handlers;
 use super::provider_handlers;
 use super::quota_handlers;
 use super::reason_handlers;
@@ -28,7 +27,6 @@ use super::team_handlers;
 use super::trajectory_handlers;
 use super::update_handlers;
 use super::vault_handlers;
-use super::workspace_handlers;
 use super::ws_activity_handler;
 use super::ws_chat_handler;
 use super::ws_handlers;
@@ -555,25 +553,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
         // remote_mcp.enabled and mounted separately in `create_router` via
         // `remote_mcp_protected_routes()` (still under `require_auth`).
-        // ================================================================
-        // Projects (multi-project support)
-        // ================================================================
-        .route(
-            "/api/projects/{slug}/intelligence/summary",
-            get(project_handlers::get_intelligence_summary),
-        )
-        .route(
-            "/api/projects/{slug}/embeddings/projection",
-            get(project_handlers::get_embeddings_projection),
-        )
-        .route(
-            "/api/projects/{slug}/health-dashboard",
-            get(project_handlers::get_health_dashboard),
-        )
-        .route(
-            "/api/projects/{slug}/auto-roadmap",
-            get(project_handlers::get_auto_roadmap),
-        )
         // ================================================================
         // Epistemic layer: standing, revision, contradiction, deduction
         // ================================================================
@@ -1231,14 +1210,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/alerts/{alert_id}/acknowledge",
             post(handlers::acknowledge_alert),
-        )
-        // ================================================================
-        // Workspaces
-        // ================================================================
-        // What is known of its projects together
-        .route(
-            "/api/workspaces/{slug}/intelligence/summary",
-            get(workspace_handlers::get_workspace_intelligence_summary),
         )
         // ================================================================
         // Chat (session management — streaming via WebSocket above)
