@@ -780,11 +780,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             get(super::attention_aggregate::get_live_agents),
         )
         .route("/api/retrieval-ledger", get(handlers::get_retrieval_ledger))
-        // Backfill TOUCHES from git history
-        .route(
-            "/api/projects/{project_slug}/backfill-touches",
-            post(handlers::backfill_commit_touches),
-        )
         // Webhooks (protected — /api prefix)
         .route("/api/wake", post(handlers::wake))
         // Same handler under its historical path (agent webhook). Protected: it
@@ -1095,114 +1090,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/episodes/export-artifact",
             post(episode_handlers::export_artifact),
         )
-        // ================================================================
-        // Admin — Decision Reindex & Backfill
-        // ================================================================
-        .route(
-            "/api/admin/reindex-decisions",
-            post(handlers::reindex_decisions),
-        )
-        .route(
-            "/api/admin/backfill-decision-embeddings",
-            post(handlers::backfill_decision_embeddings),
-        )
-        .route(
-            "/api/admin/backfill-decision-project-slugs",
-            post(handlers::backfill_decision_project_slugs),
-        )
-        .route(
-            "/api/admin/backfill-discussed",
-            post(handlers::backfill_discussed),
-        )
-        // ================================================================
-        // Meilisearch Maintenance
-        // ================================================================
-        .route(
-            "/api/meilisearch/stats",
-            get(handlers::get_meilisearch_stats),
-        )
-        .route(
-            "/api/meilisearch/orphans",
-            axum::routing::delete(handlers::delete_meilisearch_orphans),
-        )
-        // ================================================================
-        // Admin Cleanup
-        // ================================================================
-        .route(
-            "/api/admin/cleanup-cross-project-calls",
-            post(handlers::cleanup_cross_project_calls),
-        )
-        .route(
-            "/api/admin/cleanup-builtin-calls",
-            post(handlers::cleanup_builtin_calls),
-        )
-        .route(
-            "/api/admin/migrate-calls-confidence",
-            post(handlers::migrate_calls_confidence),
-        )
-        .route(
-            "/api/admin/cleanup-sync-data",
-            post(handlers::cleanup_sync_data),
-        )
-        // ================================================================
-        // Admin — Knowledge Fabric
-        // ================================================================
-        .route(
-            "/api/admin/update-fabric-scores",
-            post(handlers::update_fabric_scores),
-        )
-        .route(
-            "/api/admin/bootstrap-knowledge-fabric",
-            post(handlers::bootstrap_knowledge_fabric),
-        )
-        .route("/api/admin/audit-gaps", post(handlers::audit_gaps))
-        .route(
-            "/api/admin/persist-health-report",
-            post(handlers::persist_health_report),
-        )
-        .route(
-            "/api/admin/reinforce-isomorphic",
-            post(handlers::reinforce_isomorphic_synapses),
-        )
-        .route("/api/admin/detect-skills", post(handlers::detect_skills))
-        .route(
-            "/api/admin/detect-skill-fission",
-            post(handlers::detect_skill_fission),
-        )
-        .route(
-            "/api/admin/detect-skill-fusion",
-            post(handlers::detect_skill_fusion),
-        )
-        .route(
-            "/api/admin/auto-anchor-notes",
-            post(handlers::auto_anchor_notes),
-        )
-        .route(
-            "/api/admin/reconstruct-knowledge",
-            post(handlers::reconstruct_knowledge),
-        )
-        .route(
-            "/api/admin/skill-maintenance",
-            post(handlers::skill_maintenance),
-        )
-        .route(
-            "/api/admin/detect-stagnation/{project_id}",
-            get(handlers::detect_stagnation),
-        )
-        .route(
-            "/api/admin/deep-maintenance/{project_id}",
-            post(handlers::run_deep_maintenance),
-        )
-        .route(
-            "/api/admin/learning-metrics/{project_id}",
-            get(handlers::get_learning_metrics),
-        )
-        .route(
-            "/api/admin/seed-prompt-fragments/{project_id}",
-            post(handlers::seed_prompt_fragments),
-        )
-        // NOTE: /api/admin/install-hooks removed — hooks are now managed
-        // in-process via SkillActivationHook (zero config required)
         // ================================================================
         // Alerts (HeartbeatEngine)
         // ================================================================

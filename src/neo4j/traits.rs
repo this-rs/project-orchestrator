@@ -1397,8 +1397,9 @@ pub trait DecisionStore: Send + Sync {
     /// Retrieve the stored vector embedding for a Decision node
     async fn get_decision_embedding(&self, decision_id: Uuid) -> Result<Option<Vec<f32>>>;
 
-    /// Get all decisions with their linked task_id (for MeiliSearch reindex)
-    async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>>;
+    /// Every decision of the base, once, the latest first; with the task that recorded it (the least of them when there
+    /// are several), if any.
+    async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>>;
 
     /// Get all Decision IDs that have no embedding yet (for backfill)
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>>;

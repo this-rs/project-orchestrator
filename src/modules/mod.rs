@@ -49,6 +49,7 @@ mod runner_feedback;
 mod skills;
 mod tasks;
 mod triggers;
+mod upkeep;
 pub mod workspace_milestones;
 mod workspaces;
 
@@ -119,6 +120,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         roadmap::domain(state),
         graphs::domain(state),
         overviews::domain(state),
+        upkeep::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

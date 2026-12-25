@@ -189,7 +189,7 @@ src/
 ├── api/
 │   ├── mod.rs           # API module exports
 │   ├── routes.rs        # Route definitions (axum)
-│   ├── handlers.rs      # Context of a task, administration, alerts, search maintenance
+│   ├── handlers.rs      # Context of a task, alerts, events, health of the server
 │   ├── auth_handlers.rs # Google OAuth + JWT endpoints
 │   ├── chat_handlers.rs # Chat WebSocket endpoints
 │   ├── ws_auth.rs       # WebSocket authentication helpers
@@ -237,6 +237,7 @@ src/
 ├── orchestrator/
 │   ├── runner.rs        # Main orchestrator logic
 │   ├── context.rs       # Agent context builder (includes notes)
+│   ├── upkeep.rs        # What keeps a project and the base up, for a person or for a protocol
 │   └── watcher.rs       # File watcher for auto-sync
 ├── bin/
 │   └── mcp_server.rs    # MCP server binary

@@ -11092,18 +11092,16 @@ pub mod conformance {
             HashSet::from([asked.id, pending.id])
         );
         assert_eq!(details.len(), 2);
-        let of_tasks: Vec<_> = store
-            .get_all_decisions_with_task_id()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(d, task)| (d.id, task))
-            .filter(|(d, _)| mine.contains(d))
-            .collect();
-        assert_eq!(
-            of_tasks,
-            [(later.id, two.id), (pending.id, one.id), (asked.id, one.id)]
-        );
+        let every = store.list_every_decision().await.unwrap().into_iter();
+        let every = every.map(|(d, task)| (d.id, task));
+        let every: Vec<_> = every.filter(|(d, _)| mine.contains(d)).collect();
+        let mut expected = vec![(later.id, Some(two.id)), (direct.id, None)];
+        expected.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+        let [before, after] = [
+            [(nowhere.id, None), (elsewhere.id, None)],
+            [(pending.id, Some(one.id)), (asked.id, Some(one.id))],
+        ];
+        assert_eq!(every, [&before[..], &expected, &after].concat());
         assert_eq!(
             store
                 .get_decision_project_ids(&[asked.id, direct.id, nowhere.id, Uuid::new_v4()])

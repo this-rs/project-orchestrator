@@ -500,22 +500,3 @@ async fn a_global_decision_naming_a_run_links_it_and_survives_a_failing_link() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK, "the link is best-effort");
 }
-
-/// Le rapport de santé cherche l'ancienne note `health-check` (lecture système
-/// du registre de récupération) pour en tirer un delta.
-#[tokio::test]
-async fn the_health_report_looks_up_the_previous_health_check_note() {
-    let fx = fixture().await;
-    let response = fx
-        .app
-        .clone()
-        .oneshot(post(
-            "/api/admin/persist-health-report",
-            json!({"project_id": fx.project_id}),
-        ))
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = body_json(response).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}

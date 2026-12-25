@@ -21,7 +21,6 @@ use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::graph::guard::Cooldown;
 use crate::neo4j::file_uid::PathPolicy;
 use crate::neo4j::models::ProjectNode;
-use crate::protocol::hooks::spawn_event_triggered_protocols;
 use crate::skills::activation::reconstruct_knowledge_links;
 
 /// When the knowledge of each project was last linked to its files. It goes over every note of the graph (57 s, measured
@@ -70,8 +69,7 @@ impl Orchestrator {
         self.spawn_analyze_project(id);
         self.spawn_refresh_feature_graphs(id);
         spawn_derive_architecture(self.neo4j_arc(), id);
-        let events = self.event_emitter.clone();
-        spawn_event_triggered_protocols(self.neo4j_arc(), id, "post_sync", events);
+        self.tell_protocols(id, "post_sync");
         let changed = read.files_synced + read.files_deleted > 0;
         let this = self.clone();
         tokio::spawn(async move {

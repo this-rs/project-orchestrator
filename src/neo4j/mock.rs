@@ -11179,20 +11179,21 @@ impl DecisionStore for MockGraphStore {
             .map(|emb| emb.iter().map(|&x| x as f32).collect()))
     }
 
-    async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>> {
+    async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>> {
+        let of_tasks = self.task_decisions.read().await;
+        let task = |id: Uuid| {
+            let tasks = of_tasks
+                .iter()
+                .filter(|(_, decisions)| decisions.contains(&id));
+            tasks.map(|(task, _)| *task).min()
+        };
         let decisions = self.decisions.read().await;
-        let td = self.task_decisions.read().await;
-        let mut result = Vec::new();
-        for (&task_id, decision_ids) in td.iter() {
-            for did in decision_ids {
-                if let Some(d) = decisions.get(did) {
-                    result.push((d.clone(), task_id));
-                }
-            }
-        }
-        // ORDER BY d.decided_at DESC, d.id DESC
-        result.sort_by_key(|(d, t)| (std::cmp::Reverse((d.decided_at, d.id)), *t));
-        Ok(result)
+        let mut all: Vec<_> = decisions
+            .values()
+            .map(|d| (d.clone(), task(d.id)))
+            .collect();
+        all.sort_by_key(|(d, _)| std::cmp::Reverse((d.decided_at, d.id)));
+        Ok(all)
     }
 
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>> {
@@ -16319,6 +16320,7 @@ impl AnalyticsStore for MockGraphStore {
         &self,
         _project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileKnowledgeDensity>> {
+        self.log_read("compute_knowledge_density")?;
         Ok(vec![])
     }
 

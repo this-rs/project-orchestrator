@@ -24,7 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use project_orchestrator::events::{CrudEvent, GraphEvent};
-use project_orchestrator::graph::models::{AnalysisProfile, FileAnalyticsUpdate};
+use project_orchestrator::graph::models::{AnalysisProfile, FileAnalyticsUpdate, IsomorphicGroup};
 use project_orchestrator::graph::neighborhood::{InMemoryGraph, RawNode};
 use project_orchestrator::identity::InstanceIdentity;
 use project_orchestrator::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
@@ -39,7 +39,8 @@ use project_orchestrator::neo4j::models::{
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, NoteStatus, NoteType};
 use project_orchestrator::protocol::{
-    Protocol, ProtocolRun, ProtocolState, ProtocolTransition, TriggerConfig, TriggerMode,
+    Protocol, ProtocolCategory, ProtocolRun, ProtocolState, ProtocolTransition, StateType,
+    TriggerConfig, TriggerMode,
 };
 use project_orchestrator::runner::{
     self, PlanRunStatus, RunnerState, TriggerFiring, TriggerSource,
@@ -9695,4 +9696,443 @@ async fn what_to_do_about_a_project() {
 
     let missing = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
     assert_eq!(api.get("/api/projects/nowhere/auto-roadmap").await, missing);
+}
+
+/// Asks for something to be done for a project.
+async fn kept(api: &Api, what: &str, project: Uuid) -> Value {
+    let on = json!({ "project_id": project });
+    let (status, says) = api
+        .ask("POST", &format!("/api/admin/{what}"), Some(on))
+        .await;
+    assert_eq!(status, 200, "{what}: {says}");
+    says
+}
+
+/// These fields of an answer, in this order.
+fn of<const N: usize>(says: &Value, fields: [&str; N]) -> [Value; N] {
+    fields.map(|field| says[field].clone())
+}
+
+#[tokio::test]
+async fn the_scores_of_a_project_are_computed_again() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, _) = a_project_to_draw(&graph, "Scored").await;
+    let mut api = Api::new(graph.clone()).await;
+    api.drawn();
+    let says = kept(&api, "update-fabric-scores", project.id).await;
+    let scored = [
+        "nodes_updated",
+        "risk_scores_computed",
+        "fabric_scores_computed",
+    ];
+    assert_eq!(of(&says, scored), [json!(3), json!(3), json!(true)]);
+    for field in [
+        "communities",
+        "components",
+        "churn_scores_computed",
+        "computation_ms",
+    ] {
+        assert!(says[field].is_u64(), "{field}: {says}");
+    }
+    let told = api.drawn();
+    let told: Vec<_> = told
+        .iter()
+        .map(|[kind, .., of]| (kind.clone(), of.clone()))
+        .collect();
+    let of_it = json!(project.id);
+    let expected = ["scores_updated", "community_changed"].map(|kind| (json!(kind), of_it.clone()));
+    assert_eq!(told, expected);
+
+    // What was not computed is not said to be.
+    let unread = "compute_knowledge_density";
+    graph.fail_reads.lock().unwrap().insert(unread);
+    let on = json!({"project_id": project.id});
+    let failed = api.ask("POST", "/api/admin/update-fabric-scores", Some(on));
+    assert_eq!(failed.await.0, 500);
+
+    let nowhere = Uuid::new_v4();
+    let missing = error(
+        StatusCode::NOT_FOUND,
+        &format!("Project {nowhere} not found"),
+    );
+    let on = json!({ "project_id": nowhere });
+    for what in [
+        "update-fabric-scores",
+        "audit-gaps",
+        "detect-skills",
+        "reconstruct-knowledge",
+    ] {
+        let uri = format!("/api/admin/{what}");
+        let asked = api.ask("POST", &uri, Some(on.clone())).await;
+        assert_eq!(asked, missing, "{what}");
+    }
+    let stagnation = format!("/api/admin/detect-stagnation/{nowhere}");
+    assert_eq!(api.get(&stagnation).await, missing);
+    // One that cannot be read is not all of them.
+    let unread = json!({"project_id": "the first one"});
+    let asked = api.ask("POST", "/api/admin/reconstruct-knowledge", Some(unread));
+    assert_eq!(asked.await.0, 422);
+}
+
+#[tokio::test]
+async fn what_a_project_was_never_told_of() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (dir, project) = a_project_with_code(&graph).await;
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        for (name, value) in [("NAME", "someone"), ("EMAIL", "s@example.org")] {
+            git.env(format!("GIT_AUTHOR_{name}"), value);
+            git.env(format!("GIT_COMMITTER_{name}"), value);
+        }
+        let done = git.args(args).current_dir(dir.path()).status();
+        assert!(done.unwrap().success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "the first"]);
+    let api = Api::new(graph.clone()).await;
+
+    let touches = format!("/api/projects/{}/backfill-touches", project.slug);
+    let (status, says) = api.ask("POST", &touches, None).await;
+    let read = ["commits_parsed", "commits_backfilled", "touches_created"];
+    assert_eq!(
+        (status, of(&says, read)),
+        (200, [json!(1), json!(1), json!(2)])
+    );
+
+    let says = kept(&api, "bootstrap-knowledge-fabric", project.id).await;
+    let steps = |of: &str| -> Vec<Value> {
+        let steps = says[of].as_array().unwrap().iter();
+        steps.map(|step| step["step"].clone()).collect()
+    };
+    // Nothing here says what a text means.
+    let done = [
+        "backfill_touches",
+        "reindex_decisions",
+        "backfill_discussed",
+        "update_fabric_scores",
+    ];
+    assert_eq!(steps("steps_completed"), done);
+    assert_eq!(steps("steps_failed"), ["backfill_decision_embeddings"]);
+    let why = &says["steps_failed"][0]["error"];
+    assert_eq!(why, "step failed (see server logs)");
+
+    // Without a directory of its own, it has no history: that of the server is not its.
+    let mut nomad = test_project_named("Nomad");
+    nomad.root_path = String::new();
+    graph.create_project(&nomad).await.unwrap();
+    let says = kept(&api, "bootstrap-knowledge-fabric", nomad.id).await;
+    assert_eq!(says["steps_failed"][0]["step"], "backfill_touches");
+    let why = "Project 'nomad' has no root_path: there is no git history to backfill";
+    let refused = api.ask("POST", "/api/projects/nomad/backfill-touches", None);
+    assert_eq!(refused.await, error(StatusCode::BAD_REQUEST, why));
+    let missing = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
+    let asked = api.ask("POST", "/api/projects/nowhere/backfill-touches", None);
+    assert_eq!(asked.await, missing);
+}
+
+#[tokio::test]
+async fn the_knowledge_of_a_project_is_linked_to_its_code() {
+    let graph = Arc::new(MockGraphStore::new());
+    let [project, other] = ["Linked", "Unlinked"].map(test_project_named);
+    for project in [&project, &other] {
+        graph.create_project(project).await.unwrap();
+    }
+    let [run, stop, wait] =
+        ["run", "stop", "wait"].map(|file| format!("{}/src/{file}.rs", project.root_path));
+    let files = [&run, &stop, &wait].map(|path| FileNode {
+        path: path.clone(),
+        language: "rust".to_string(),
+        hash: "h".to_string(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    });
+    graph.batch_upsert_files(&files).await.unwrap();
+    // More of them than a list gives when nobody says how many.
+    for file in ["run", "stop"].into_iter().chain(["wait"; 50]) {
+        let text = format!("beware of `src/{file}.rs`");
+        let note = test_note(project.id, NoteType::Gotcha, &text);
+        graph.create_note(&note).await.unwrap();
+    }
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let task = test_task();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let decision = test_decision("we keep `src/run.rs` small", "why not");
+    graph.create_decision(task.id, &decision).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+
+    let says = kept(&api, "auto-anchor-notes", project.id).await;
+    let anchored = ["notes_processed", "anchors_created", "root_path_resolved"];
+    let root = json!(project.root_path);
+    assert_eq!(of(&says, anchored), [json!(52), json!(52), root]);
+
+    let counts = [
+        "projects_processed",
+        "projects_failed",
+        "decisions_processed",
+        "affects_created",
+    ];
+    let says = kept(&api, "reconstruct-knowledge", project.id).await;
+    assert_eq!(of(&says, counts), [json!(1), json!([]), json!(1), json!(1)]);
+    assert!(says["notes_processed"] == 52 && says["semantic_linked"].is_u64());
+    let everything = api.ask("POST", "/api/admin/reconstruct-knowledge", Some(json!({})));
+    let (_, says) = everything.await;
+    assert_eq!(of(&says, counts), [json!(2), json!([]), json!(1), json!(1)]);
+
+    // The files that are built alike bring their notes closer: those of this project.
+    let mut foreign = test_note(other.id, NoteType::Tip, "of the other");
+    foreign.last_activated = None;
+    graph.create_note(&foreign).await.unwrap();
+    let linked = graph.link_note_to_entity(foreign.id, &EntityType::File, &run, None, None);
+    linked.await.unwrap();
+    let alike = IsomorphicGroup {
+        wl_hash: 1,
+        members: vec![run, stop],
+        size: 2,
+    };
+    graph.isomorphic_groups.write().await.push(alike);
+    let says = kept(&api, "reinforce-isomorphic", project.id).await;
+    let grouped = [
+        "isomorphic_groups_found",
+        "groups_with_notes",
+        "synapses_reinforced",
+    ];
+    assert_eq!(of(&says, grouped), [json!(1), json!(1), json!(2)]);
+    let synapses = graph.get_synapses(foreign.id).await.unwrap();
+    assert!(synapses.is_empty(), "{synapses:?}");
+    let foreign = graph.get_note(foreign.id).await.unwrap().unwrap();
+    assert_eq!(foreign.last_activated, None);
+}
+
+#[tokio::test]
+async fn the_skills_of_a_project_are_kept_up() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project_named("Skilled");
+    graph.create_project(&project).await.unwrap();
+    let skill = SkillNode::new(Some(project.id), "made by hand");
+    graph.create_skill(&skill).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+
+    // Its notes make none: those that it has are not lost for that.
+    let on = json!({"project_id": project.id, "force": true});
+    let (status, says) = api.ask("POST", "/api/admin/detect-skills", Some(on)).await;
+    let detected = ["status", "skills_detected", "skill_ids"];
+    let nothing = [json!("InsufficientData"), json!(0), json!([])];
+    assert_eq!((status, of(&says, detected)), (200, nothing));
+    assert!(says["elapsed_ms"].is_u64() && says["message"].is_string());
+    let there = graph.get_skills_for_project(project.id).await.unwrap();
+    assert_eq!(there.len(), 1);
+
+    for what in ["detect-skill-fission", "detect-skill-fusion"] {
+        let says = kept(&api, what, project.id).await;
+        assert_eq!(of(&says, ["count", "candidates"]), [json!(0), json!([])]);
+    }
+    let keep = |level: &str| {
+        let on = json!({"project_id": project.id, "level": level});
+        let api = &api;
+        async move {
+            api.ask("POST", "/api/admin/skill-maintenance", Some(on))
+                .await
+        }
+    };
+    let says = kept(&api, "skill-maintenance", project.id).await;
+    assert_eq!(says["level"], "daily", "when it is not said");
+    let tracked = ["success_rate", "delta_skill_count", "delta_note_count"];
+    assert!(
+        tracked
+            .iter()
+            .all(|said| says["tracking"][said].is_number()),
+        "{says}"
+    );
+    for level in ["hourly", "weekly", "full"] {
+        let (status, says) = keep(level).await;
+        assert_eq!((status, &says["level"]), (200, &json!(level)));
+    }
+    let why = "Invalid maintenance level: 'yearly'. Expected: hourly, daily, weekly, full";
+    assert_eq!(keep("yearly").await, error(StatusCode::BAD_REQUEST, why));
+
+    let one = |what: &str| format!("/api/admin/{what}/{}", project.id);
+    let (status, says) = api.ask("POST", &one("deep-maintenance"), None).await;
+    assert_eq!(
+        (status, says["stagnation"].is_object()),
+        (200, true),
+        "{says}"
+    );
+    let (status, says) = api.get(&one("detect-stagnation")).await;
+    assert_eq!(
+        (status, says["is_stagnating"].is_boolean()),
+        (200, true),
+        "{says}"
+    );
+    let (status, says) = api.get(&one("learning-metrics")).await;
+    assert_eq!((status, says.is_object()), (200, true), "{says}");
+    let (status, says) = api.ask("POST", &one("seed-prompt-fragments"), None).await;
+    assert_eq!(
+        (status, says["protocols_missing"].is_array()),
+        (200, true),
+        "{says}"
+    );
+}
+
+#[tokio::test]
+async fn what_the_whole_base_lacks_is_computed() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project_named("Whole");
+    graph.create_project(&project).await.unwrap();
+    let state = mock_app_state_with_graph(graph.clone());
+    let search = state.meili.clone();
+    let api = Api::over(state).await;
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let task = test_task();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let [of_task, of_project, global] =
+        ["of a task", "of the project", "of nobody"].map(|text| test_decision(text, "why"));
+    graph.create_decision(task.id, &of_task).await.unwrap();
+    for (decision, project) in [(&of_project, Some(project.id)), (&global, None)] {
+        let created = graph.create_decision_global(decision, project);
+        created.await.unwrap();
+    }
+    let post = |what: &str| {
+        let uri = format!("/api/admin/{what}");
+        let api = &api;
+        async move { api.ask("POST", &uri, None).await }
+    };
+
+    // Those of no task too.
+    let (status, says) = post("reindex-decisions").await;
+    let told = ["decisions_processed", "decisions_indexed"];
+    assert_eq!((status, of(&says, told)), (200, [json!(3), json!(3)]));
+    let slug = Some(project.slug.as_str());
+    let found = search.search_decisions_in_project("of the project", 10, slug);
+    let found: Vec<_> = found.await.unwrap().into_iter().map(|d| d.id).collect();
+    assert_eq!(found, [of_project.id.to_string()]);
+    let (status, says) = post("backfill-decision-project-slugs").await;
+    let told = ["decisions_processed", "decisions_updated"];
+    assert_eq!((status, of(&says, told)), (200, [json!(3), json!(3)]));
+    // Nothing here says what a text means.
+    assert_eq!(post("backfill-decision-embeddings").await.0, 500);
+    let (status, says) = post("backfill-discussed").await;
+    let told = ["sessions_processed", "entities_found", "relations_created"];
+    assert_eq!(
+        (status, of(&says, told)),
+        (200, [json!(0), json!(0), json!(0)])
+    );
+
+    for (what, said) in [
+        ("cleanup-cross-project-calls", "deleted_count"),
+        ("cleanup-builtin-calls", "deleted_count"),
+        ("migrate-calls-confidence", "updated_count"),
+        ("cleanup-sync-data", "deleted_count"),
+    ] {
+        let (status, says) = post(what).await;
+        assert_eq!((status, &says[said]), (200, &json!(0)), "{what}: {says}");
+    }
+    let stats = json!({"code_documents": 0, "is_indexing": false});
+    assert_eq!(api.get("/api/meilisearch/stats").await, (200, stats));
+    let gone = api.ask("DELETE", "/api/meilisearch/orphans", None).await;
+    let says = json!({"success": true, "message": "Orphan documents deleted"});
+    assert_eq!(gone, (200, says));
+}
+
+#[tokio::test]
+async fn the_health_of_a_project_is_reported() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = a_project_to_mend(&graph).await;
+    let (other, _) = a_project_to_draw(&graph, "Fine").await;
+    let mut api = Api::new(graph.clone()).await;
+    // The last report of all is not of this project.
+    kept(&api, "persist-health-report", other.id).await;
+    api.since();
+    let first = kept(&api, "persist-health-report", project.id).await;
+    assert_eq!(first["delta"], Value::Null, "it is its first");
+    let gaps = json!({"total": 5, "orphan_notes": 1, "decisions_without_affects": 2,
+                      "commits_without_touches": 1, "skills_without_members": 1});
+    assert_eq!(first["report"]["gaps"], gaps);
+    api.said("note", "created", &first["note_id"], |_| true);
+    let id = first["note_id"].as_str().unwrap();
+    let (_, note) = api.get(&format!("/api/notes/{id}")).await;
+    let said = note["content"].as_str().unwrap();
+    for line in [
+        "- Total gaps: 5",
+        "- Decisions without AFFECTS: 2",
+        "- Pain score: 0.4",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    let tags = note["tags"].as_array().unwrap();
+    assert_eq!(tags[..2], ["health-check", "auto-generated"]);
+
+    // One thing more to mend.
+    let more = test_note(project.id, NoteType::Tip, "about nothing either");
+    graph.create_note(&more).await.unwrap();
+    let second = kept(&api, "persist-health-report", project.id).await;
+    let delta = &second["delta"]["metrics"];
+    let changed = |of: &str| ["previous", "current"].map(|at| delta[of][at].as_f64().unwrap());
+    assert_eq!(changed("total_gaps"), [5.0, 6.0]);
+    assert_eq!(changed("god_functions"), [0.0, 0.0]);
+    let id = second["note_id"].as_str().unwrap();
+    let (_, note) = api.get(&format!("/api/notes/{id}")).await;
+    let said = note["content"].as_str().unwrap();
+    assert!(
+        said.contains("- total_gaps: 5 → 6 (+20.0%) ⚠️ Degrading"),
+        "{said}"
+    );
+}
+
+/// The upkeep that a protocol asks for is done, as when a person does.
+#[tokio::test]
+async fn a_project_keeps_itself_up() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, project) = a_project_with_code(&graph).await;
+    let ids = [0; 3].map(|_| Uuid::new_v4());
+    let mut upkeep = Protocol::new(Some(project.id), "auto-maintenance", ids[0]);
+    upkeep.protocol_category = ProtocolCategory::System;
+    upkeep.trigger_mode = TriggerMode::Event;
+    upkeep.trigger_config = Some(TriggerConfig {
+        events: vec!["post_sync".to_string()],
+        schedule: None,
+        conditions: vec![],
+    });
+    graph.upsert_protocol(&upkeep).await.unwrap();
+    let actions = [
+        ("health_check", Some("admin(persist_health_report)")),
+        (
+            "auto_fix",
+            Some("admin(update_fabric_scores) + admin(dance)"),
+        ),
+        ("maintained", None),
+    ];
+    for (id, (name, action)) in std::iter::zip(ids, actions) {
+        let mut state = ProtocolState::new(upkeep.id, name);
+        (state.id, state.action) = (id, action.map(str::to_string));
+        if action.is_none() {
+            state.state_type = StateType::Terminal;
+        }
+        graph.upsert_protocol_state(&state).await.unwrap();
+    }
+    for way in ids.windows(2) {
+        let next = ProtocolTransition::new(upkeep.id, way[0], way[1], "done");
+        graph.upsert_protocol_transition(&next).await.unwrap();
+    }
+    let api = Api::new(graph.clone()).await;
+    let read = format!("/api/projects/{}/sync", project.slug);
+    assert_eq!(api.ask("POST", &read, None).await.0, 200);
+
+    let runs = format!("/api/protocols/{}/runs", upkeep.id);
+    let ended = |runs: &Value| runs["items"][0]["status"] == "completed";
+    let ran = until(&api, &runs, ended).await;
+    // What nobody knows how to do is said, and holds nothing back.
+    let why = "auto_fix: FAILED: admin(dance) — no such action";
+    assert_eq!(ran["items"][0]["error"], why);
+    let health = format!("/api/projects/{}/health-dashboard", project.slug);
+    let (_, health) = api.get(&health).await;
+    let report = &health["latest_health_report"]["content_preview"];
+    assert!(
+        report.as_str().unwrap().starts_with("## Health Report"),
+        "{health}"
+    );
 }
