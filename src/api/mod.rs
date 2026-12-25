@@ -36,6 +36,8 @@ pub(crate) mod list_routes_tests;
 pub mod mcp_federation_handlers;
 pub mod network_tools_handlers;
 pub mod neural_routing_handlers;
+#[cfg(test)]
+mod note_authors_tests;
 pub mod note_handlers;
 #[cfg(test)]
 mod permission_ws_tests;

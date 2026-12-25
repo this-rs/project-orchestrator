@@ -946,7 +946,7 @@ mod tests {
         use std::str::FromStr;
 
         // This is the exact entry point the API takes:
-        // `note_handlers.rs` does `entity_type.parse::<EntityType>()`.
+        // `src/modules/notes.rs` does `entity_type.parse::<EntityType>()`.
         let parsed = EntityType::from_str("document").expect("\"document\" must parse");
         assert_eq!(parsed, EntityType::Document);
         assert_eq!(parsed.to_string(), "document");

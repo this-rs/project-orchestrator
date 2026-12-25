@@ -12,6 +12,7 @@ use crate::neo4j::traits::*;
 
 use super::handlers::{AppError, OrchestratorState};
 use super::PaginatedResponse;
+use crate::modules::Caller;
 use crate::neo4j::GraphStore;
 use crate::notes::{
     CreateNoteRequest, Note, NoteFilters, NoteImportance, NoteType, UpdateNoteRequest,
@@ -530,8 +531,7 @@ pub async fn get_rfc(
 /// POST /api/rfcs
 pub async fn create_rfc(
     State(state): State<OrchestratorState>,
-    claims: Option<axum::Extension<crate::auth::jwt::Claims>>,
-    headers: axum::http::HeaderMap,
+    by: Caller,
     Json(body): Json<CreateRfcBody>,
 ) -> Result<(StatusCode, Json<RfcResponse>), AppError> {
     let content = rfc_content_json(&body.title, &body.sections);
@@ -557,20 +557,9 @@ pub async fn create_rfc(
         run_id: None,
     };
 
-    let note = state
-        .orchestrator
-        .note_manager()
-        .create_note(
-            request,
-            &crate::api::note_handlers::caller_author(
-                &state,
-                claims.as_ref().map(|c| &c.0),
-                &headers,
-                "api",
-            )
-            .await,
-        )
-        .await?;
+    let author = by.author(&state, "api").await;
+    let notes = state.orchestrator.note_manager();
+    let note = notes.create_note(request, &author).await?;
 
     let rfc = note_to_rfc(&note);
     Ok((StatusCode::CREATED, Json(rfc)))

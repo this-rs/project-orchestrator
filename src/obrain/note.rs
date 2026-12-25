@@ -948,6 +948,7 @@ impl NoteStore for ObrainGraphStore {
         let document = document_id.to_string();
         self.lier_la_note(note_id, &EntityType::Document, &document, None, None)
             .await
+            .map(|_| ())
     }
 
     // ------------------------------------------------------------------
@@ -1241,7 +1242,7 @@ impl NoteStore for ObrainGraphStore {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.lier_la_note(note_id, entity_type, entity_id, signature_hash, body_hash)
             .await
     }

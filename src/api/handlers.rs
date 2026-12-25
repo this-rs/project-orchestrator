@@ -5970,7 +5970,11 @@ impl IntoResponse for AppError {
 
 impl From<anyhow::Error> for AppError {
     fn from(err: anyhow::Error) -> Self {
-        AppError::Internal(err)
+        // Its author alone can act on it, and has to be told why: not a failure of the server.
+        match err.downcast::<crate::notes::HoldsSecrets>() {
+            Ok(refused) => AppError::BadRequest(refused.to_string()),
+            Err(err) => AppError::Internal(err),
+        }
     }
 }
 

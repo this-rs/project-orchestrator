@@ -2136,7 +2136,8 @@ pub trait NoteStore: Send + Sync {
         filters: &NoteFilters,
     ) -> Result<(Vec<Note>, usize)>;
 
-    /// Link a note to an entity (File, Function, Task, etc.)
+    /// Link a note to an entity (File, Function, Task, etc.), once however many times it is asked, and say
+    /// whether it is linked: `false` when the note or the entity is not there.
     async fn link_note_to_entity(
         &self,
         note_id: Uuid,
@@ -2144,7 +2145,7 @@ pub trait NoteStore: Send + Sync {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// Propagate LINKED_TO relationships via structural code relations (IMPORTS, CALLS, CO_CHANGED).
     /// Returns the number of propagated links created.

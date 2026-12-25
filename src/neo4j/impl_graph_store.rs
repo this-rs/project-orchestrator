@@ -2206,7 +2206,7 @@ impl NoteStore for Neo4jClient {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.link_note_to_entity(note_id, entity_type, entity_id, signature_hash, body_hash)
             .await
     }

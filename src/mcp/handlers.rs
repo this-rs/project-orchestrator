@@ -3283,6 +3283,8 @@ impl ToolHandler {
                 let note_id = extract_id(args, "note_id")?;
                 let entity_type = extract_string(args, "entity_type")?;
                 let entity_id = extract_string(args, "entity_id")?;
+                // One segment of the path: that of a file has slashes.
+                let entity_id = urlencoding::encode(&entity_id);
                 let result = http
                     .delete(&format!(
                         "/api/notes/{}/links/{}/{}",
@@ -3403,6 +3405,7 @@ impl ToolHandler {
             "get_entity_notes" => {
                 let entity_type = extract_string(args, "entity_type")?;
                 let entity_id = extract_string(args, "entity_id")?;
+                let entity_id = urlencoding::encode(&entity_id);
                 let result = http
                     .get(&format!(
                         "/api/entities/{}/{}/notes",
@@ -10108,7 +10111,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["method"], "DELETE");
-        assert!(result["path"].as_str().unwrap().contains("/links"));
+        let link = format!("/api/notes/{UUID1}/links/file/src%2Fmain.rs");
+        assert_eq!(result["path"], link.as_str(), "one segment for the file");
     }
 
     #[tokio::test]
@@ -10156,12 +10160,12 @@ mod tests {
         let result = handler
             .handle(
                 "get_entity_notes",
-                Some(json!({"entity_type": "function", "entity_id": "main"})),
+                Some(json!({"entity_type": "file", "entity_id": "src/main.rs"})),
             )
             .await
             .unwrap();
         assert_eq!(result["method"], "GET");
-        assert!(result["path"].as_str().unwrap().contains("/entities/"));
+        assert_eq!(result["path"], "/api/entities/file/src%2Fmain.rs/notes");
     }
 
     #[tokio::test]

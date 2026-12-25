@@ -1223,40 +1223,8 @@ fn protected_routes() -> Router<OrchestratorState> {
             get(document_handlers::get_document_raw),
         )
         // ================================================================
-        // Knowledge Notes
+        // The neurons of the knowledge notes (the notes: src/modules/notes.rs)
         // ================================================================
-        // Notes CRUD
-        .route(
-            "/api/notes",
-            get(note_handlers::list_notes).post(note_handlers::create_note),
-        )
-        // Notes injected in every turn (a person pins them: human-only mutation).
-        .route(
-            "/api/knowledge/pinned-notes",
-            get(note_handlers::get_pinned_notes).put(note_handlers::put_pinned_notes),
-        )
-        // What a person is asked to declare, and what the prompt will really carry of it
-        // (read-only: the declaration itself goes through `pinned-notes`).
-        .route(
-            "/api/knowledge/self-core",
-            get(note_handlers::get_self_core),
-        )
-        .route(
-            "/api/notes/{note_id}",
-            get(note_handlers::get_note)
-                .patch(note_handlers::update_note)
-                .delete(note_handlers::delete_note),
-        )
-        .route(
-            "/api/notes/{note_id}/scope",
-            axum::routing::post(note_handlers::rescope_note),
-        )
-        // Notes search
-        .route("/api/notes/search", get(note_handlers::search_notes))
-        .route(
-            "/api/notes/search-semantic",
-            get(note_handlers::search_notes_semantic),
-        )
         .route(
             "/api/notes/neurons/search",
             get(note_handlers::search_neurons),
@@ -1297,69 +1265,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/admin/apply-feedback-rfc",
             post(note_handlers::apply_feedback_rfc),
-        )
-        // Notes needing review
-        .route(
-            "/api/notes/needs-review",
-            get(note_handlers::get_notes_needing_review),
-        )
-        // Update staleness scores
-        .route(
-            "/api/notes/update-staleness",
-            post(note_handlers::update_staleness_scores),
-        )
-        // Update energy scores (Hebbian decay)
-        .route(
-            "/api/notes/update-energy",
-            post(note_handlers::update_energy_scores),
-        )
-        // Notes for a project
-        .route(
-            "/api/projects/{project_id}/notes",
-            get(note_handlers::list_project_notes),
-        )
-        // Note lifecycle operations
-        .route(
-            "/api/notes/{note_id}/confirm",
-            post(note_handlers::confirm_note),
-        )
-        .route(
-            "/api/notes/{note_id}/invalidate",
-            post(note_handlers::invalidate_note),
-        )
-        .route(
-            "/api/notes/{note_id}/supersede",
-            post(note_handlers::supersede_note),
-        )
-        // Note linking
-        .route(
-            "/api/notes/{note_id}/links",
-            post(note_handlers::link_note_to_entity),
-        )
-        .route(
-            "/api/notes/{note_id}/links/{entity_type}/{entity_id}",
-            axum::routing::delete(note_handlers::unlink_note_from_entity),
-        )
-        // Context notes (direct + propagated)
-        .route("/api/notes/context", get(note_handlers::get_context_notes))
-        .route(
-            "/api/notes/propagated",
-            get(note_handlers::get_propagated_notes),
-        )
-        // Unified context knowledge (notes + decisions + commits)
-        .route(
-            "/api/notes/context-knowledge",
-            get(note_handlers::get_context_knowledge),
-        )
-        // Enriched propagated knowledge (notes + decisions + relation stats)
-        .route(
-            "/api/notes/propagated-knowledge",
-            get(note_handlers::get_propagated_knowledge),
-        )
-        // Entity notes (direct only)
-        .route(
-            "/api/entities/{entity_type}/{entity_id}/notes",
-            get(note_handlers::get_entity_notes),
         )
         // Ego-graph around any entity (entity pages, agents)
         .route(
