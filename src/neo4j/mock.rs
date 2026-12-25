@@ -12767,8 +12767,11 @@ impl NoteStore for MockGraphStore {
             })
             .cloned()
             .collect();
-        // By date, whatever field is asked for: the last written first, unless it is the other way round.
-        filtered.sort_by_key(|n| (n.created_at, n.id));
+        // By importance or by date, whatever other field is asked for: the first or the last of them first.
+        match filters.sort_by.as_deref() {
+            Some("importance") => filtered.sort_by_key(|n| (n.importance, n.id)),
+            _ => filtered.sort_by_key(|n| (n.created_at, n.id)),
+        }
         if filters.sort_order.as_deref() != Some("asc") {
             filtered.reverse();
         }
@@ -12882,6 +12885,7 @@ impl NoteStore for MockGraphStore {
                 }
             }
         }
+        result.sort_by_key(|n| std::cmp::Reverse((n.importance, n.created_at, n.id)));
         Ok(result)
     }
 
@@ -13030,7 +13034,7 @@ impl NoteStore for MockGraphStore {
         self.log_read("get_notes_needing_review")?;
         let scope = self.scope_projects(project_id, workspace_slug).await;
         let notes = self.notes.read().await;
-        Ok(notes
+        let mut waiting: Vec<Note> = notes
             .values()
             .filter(|n| {
                 if let Some(ref scope) = scope {
@@ -13041,7 +13045,12 @@ impl NoteStore for MockGraphStore {
                 matches!(n.status, NoteStatus::NeedsReview | NoteStatus::Stale)
             })
             .cloned()
-            .collect())
+            .collect();
+        waiting.sort_by(|a, b| {
+            let staleness = b.staleness_score.total_cmp(&a.staleness_score);
+            staleness.then_with(|| (b.importance, b.id).cmp(&(a.importance, a.id)))
+        });
+        Ok(waiting)
     }
 
     async fn update_staleness_scores(&self) -> Result<usize> {

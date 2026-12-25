@@ -5977,6 +5977,45 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.ok();
     }
 
+    /// What matters most comes first wherever a list of notes says so: whoever keeps a few of them keeps those. By their
+    /// words, the critical ones would come last.
+    pub async fn check_the_most_important_notes_come_first(store: &dyn GraphStore) {
+        use NoteImportance::{Critical, High, Low, Medium};
+        let p = a_project("note-importance");
+        store.create_project(&p).await.unwrap();
+        let project = p.id.to_string();
+        let mut notes = vec![];
+        for importance in [High, Low, Critical, Medium] {
+            let mut note = a_note(Some(p.id), "worth something");
+            (note.importance, note.status) = (importance, NoteStatus::NeedsReview);
+            store.create_note(&note).await.unwrap();
+            store
+                .link_note_to_entity(note.id, &EntityType::Project, &project, None, None)
+                .await
+                .unwrap();
+            notes.push(note.id);
+        }
+        let worth = |found: &[Note]| found.iter().map(|n| n.importance).collect::<Vec<_>>();
+        let best_first = [Critical, High, Medium, Low];
+        let of_project = store.get_notes_for_entity(&EntityType::Project, &project);
+        assert_eq!(worth(&of_project.await.unwrap()), best_first);
+        let to_review = store.get_notes_needing_review(Some(p.id), None);
+        assert_eq!(worth(&to_review.await.unwrap()), best_first);
+        for (order, expected) in [("desc", best_first), ("asc", [Low, Medium, High, Critical])] {
+            let by_importance = NoteFilters {
+                sort_by: Some("importance".into()),
+                sort_order: Some(order.into()),
+                ..Default::default()
+            };
+            let listed = store.list_notes(Some(p.id), None, &by_importance).await;
+            assert_eq!(worth(&listed.unwrap().0), expected, "{order}");
+        }
+        for id in notes {
+            store.delete_note(id).await.unwrap();
+        }
+        store.delete_project(p.id, &p.name).await.ok();
+    }
+
     // ------------------------------------------------------------------
     // Plans: the core the obrain backend ports (`plan_checks!`).
     // ------------------------------------------------------------------
@@ -12130,6 +12169,8 @@ pub mod conformance {
             (&w, NoteImportance::Critical, NoteStatus::Archived, 1),
             (&w, NoteImportance::Low, NoteStatus::Active, 0),
             (&second, NoteImportance::Low, NoteStatus::Active, 4),
+            (&w, NoteImportance::High, NoteStatus::Active, 6),
+            (&w, NoteImportance::Critical, NoteStatus::Active, 5),
         ] {
             let mut note = a_note(None, "of the workspace");
             (note.importance, note.status) = (importance, status);
@@ -12146,16 +12187,15 @@ pub mod conformance {
             .get_workspace_notes_for_project(inside.id, 0.8)
             .await
             .unwrap();
-        // By the word: "medium" comes after "low".
         let in_order: Vec<Uuid> = seen.iter().map(|x| x.note.id).collect();
-        assert_eq!(in_order, [notes[1], notes[3], notes[0], notes[4]]);
+        assert_eq!(in_order, [6, 5, 1, 3, 0, 4].map(|rank| notes[rank]));
         let own = store
             .get_notes_for_entity(&EntityType::Workspace, &w.id.to_string())
             .await
             .unwrap();
         let own: Vec<Uuid> = own.iter().map(|n| n.id).collect();
-        assert_eq!(own, in_order[..3]);
-        for (x, workspace) in seen.iter().zip([&w, &w, &w, &second]) {
+        assert_eq!(own, in_order[..5]);
+        for (x, workspace) in seen.iter().zip([&w, &w, &w, &w, &w, &second]) {
             let name = format!("workspace:{}", workspace.name);
             assert_eq!((x.relevance_score, x.distance), (0.8, 1));
             assert_eq!(x.source_entity, name);
@@ -14423,9 +14463,9 @@ mod obrain_federation_specifique {
 }
 
 /// The note domain: the checks that call nothing but `NoteStore` (and the
-/// project they attach to). Not on the mock, for the tests of the callers of the
-/// store: it lists the notes in the order it was given them, keeps two links from a
-/// note to one entity, and calls obsolete a note that another replaces.
+/// project they attach to). On the mock, what comes first only: for the tests of the
+/// callers of the store, it keeps two links from a note to one entity, and calls
+/// obsolete a note that another replaces.
 macro_rules! note_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
@@ -14438,11 +14478,17 @@ macro_rules! note_checks {
                 check_note_entity_links,
                 check_note_supersede_and_confirm,
                 check_note_needing_review,
+                check_the_most_important_notes_come_first,
             ]
         );
     };
 }
 
+conformance_suite!(
+    mock_note_order,
+    MockFactory,
+    [check_the_most_important_notes_come_first]
+);
 note_checks!(neo4j_note, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 note_checks!(obrain_note, ObrainFactory);

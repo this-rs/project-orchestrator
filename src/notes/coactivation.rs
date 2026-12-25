@@ -45,11 +45,8 @@ pub const MAX_COACTIVATION_SET: usize = crate::chat::activation_registry::MAX_NO
 
 /// Every note of `notes` once, best first: the order a co-activation is cut in.
 ///
-/// The rank is computed here and never taken from the order received:
-/// `get_notes_for_entity` sorts on `importance` as it is STORED, a string, so
-/// its order is alphabetical (`medium`, `low`, `high`, `critical`) and its
-/// first notes are not the most important ones; a set gathered from several
-/// files arrives in the order of a `HashSet`. Sorted by:
+/// The rank is computed here and never taken from the order received: a set
+/// gathered from several files arrives in the order of a `HashSet`. Sorted by:
 ///
 /// 1. importance, by its real rank ([`NoteImportance::weight`]: critical >
 ///    high > medium > low);
@@ -372,8 +369,8 @@ mod tests {
         n
     }
 
-    /// The measured failure: the store sorts `importance` as a string, so 30
-    /// medium notes came before 5 critical ones and the cut kept 24 medium.
+    /// The measured failure: 30 medium notes came before 5 critical ones, and
+    /// the cut kept 24 medium.
     #[test]
     fn the_coactivation_set_keeps_the_most_important_notes_not_the_first_received() {
         let p = Uuid::new_v4();

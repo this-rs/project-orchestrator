@@ -83,15 +83,20 @@ fn note_project_param(project_id: Option<Uuid>) -> Option<String> {
     project_id.map(|id| id.to_string())
 }
 
-/// Note properties a client may sort on. Anything else falls back to
-/// `created_at` (the field name is spliced into the Cypher, so it must come
-/// from this whitelist, never straight from the request).
 /// Candidates read by `get_propagated_notes` in `CrossProject`, where the pairwise
 /// coupling weights the score after the query: the final cut to 20 happens only
 /// once weighted.
 const CROSS_PROJECT_DIRECT_CANDIDATES: i64 = 200;
 const CROSS_PROJECT_TRANSITIVE_CANDIDATES: i64 = 100;
 
+/// The order of [`NoteImportance`], where the property is a text: sorted as such, the critical notes come last, and are
+/// the first that a reader who keeps a few leaves out.
+const IMPORTANCE: &str =
+    "CASE n.importance WHEN 'critical' THEN 3 WHEN 'high' THEN 2 WHEN 'low' THEN 0 ELSE 1 END";
+
+/// Note properties a client may sort on. Anything else falls back to
+/// `created_at` (the field name is spliced into the Cypher, so it must come
+/// from this whitelist, never straight from the request).
 const NOTE_SORT_FIELDS: &[&str] = &[
     "created_at",
     "updated_at",
@@ -105,11 +110,12 @@ const NOTE_SORT_FIELDS: &[&str] = &[
     "scar_intensity",
 ];
 
-fn note_order_field(requested: Option<&str>) -> &'static str {
-    requested
-        .and_then(|r| NOTE_SORT_FIELDS.iter().find(|f| **f == r))
-        .copied()
-        .unwrap_or("created_at")
+fn note_order_by(requested: Option<&str>) -> String {
+    let known = requested.and_then(|r| NOTE_SORT_FIELDS.iter().find(|f| **f == r));
+    match known.copied().unwrap_or("created_at") {
+        "importance" => IMPORTANCE.to_string(),
+        field => format!("n.{field}"),
+    }
 }
 
 fn note_order_dir(requested: Option<&str>) -> &'static str {
@@ -501,7 +507,7 @@ impl Neo4jClient {
         let wb = build_note_where(project_id, workspace_slug, filters);
         let where_clause = wb.build();
 
-        let order_field = note_order_field(filters.sort_by.as_deref());
+        let order_by = note_order_by(filters.sort_by.as_deref());
         let order_dir = note_order_dir(filters.sort_order.as_deref());
         let limit = filters.limit.unwrap_or(50);
         let offset = filters.offset.unwrap_or(0);
@@ -529,11 +535,11 @@ impl Neo4jClient {
             MATCH (n:Note)
             {}
             RETURN n
-            ORDER BY n.{} {}, n.id {}
+            ORDER BY {} {}, n.id {}
             SKIP {}
             LIMIT {}
             "#,
-            where_clause, order_field, order_dir, order_dir, offset, limit
+            where_clause, order_by, order_dir, order_dir, offset, limit
         );
 
         let mut result = self.graph.execute(wb.bind(query(&cypher))).await?;
@@ -1345,7 +1351,7 @@ impl Neo4jClient {
                 WHERE e.{} ENDS WITH $entity_id
                   AND n.status IN ['active', 'needs_review']
                 RETURN n
-                ORDER BY n.importance DESC, n.created_at DESC, n.id DESC
+                ORDER BY {IMPORTANCE} DESC, n.created_at DESC, n.id DESC
                 "#,
                 node_label, match_field
             )
@@ -1355,7 +1361,7 @@ impl Neo4jClient {
                 MATCH (n:Note)-[:LINKED_TO]->(e:{} {{{}: $entity_id}})
                 WHERE n.status IN ['active', 'needs_review']
                 RETURN n
-                ORDER BY n.importance DESC, n.created_at DESC, n.id DESC
+                ORDER BY {IMPORTANCE} DESC, n.created_at DESC, n.id DESC
                 "#,
                 node_label, match_field
             )
@@ -2032,15 +2038,15 @@ impl Neo4jClient {
         project_id: Uuid,
         propagation_factor: f64,
     ) -> Result<Vec<PropagatedNote>> {
-        let q = query(
+        let q = query(&format!(
             r#"
-            MATCH (p:Project {id: $project_id})-[:BELONGS_TO_WORKSPACE]->(w:Workspace)
+            MATCH (p:Project {{id: $project_id}})-[:BELONGS_TO_WORKSPACE]->(w:Workspace)
             MATCH (n:Note)-[:LINKED_TO]->(w)
             WHERE n.status IN ['active', 'needs_review']
             RETURN n, w.name AS workspace_name
-            ORDER BY n.importance DESC, n.created_at DESC, n.id DESC
-            "#,
-        )
+            ORDER BY {IMPORTANCE} DESC, n.created_at DESC, n.id DESC
+            "#
+        ))
         .param("project_id", project_id.to_string());
 
         let mut result = self.graph.execute(q).await?;
@@ -2153,12 +2159,11 @@ impl Neo4jClient {
             r#"
             MATCH (n:Note)
             WHERE n.status IN ['needs_review', 'stale']
-            {}
+            {scope}
             RETURN n
-            ORDER BY n.staleness_score DESC, n.importance DESC, n.id DESC
+            ORDER BY n.staleness_score DESC, {IMPORTANCE} DESC, n.id DESC
             LIMIT 500
-            "#,
-            scope
+            "#
         );
 
         let mut q = query(&cypher);
@@ -4805,14 +4810,15 @@ mod injection_tests {
 
     #[test]
     fn note_sort_is_whitelisted() {
-        assert_eq!(note_order_field(Some("updated_at")), "updated_at");
+        assert_eq!(note_order_by(Some("updated_at")), "n.updated_at");
+        assert_eq!(note_order_by(Some("importance")), IMPORTANCE);
         assert_eq!(
-            note_order_field(Some(
+            note_order_by(Some(
                 "created_at DESC RETURN n UNION MATCH (x) DETACH DELETE x //"
             )),
-            "created_at"
+            "n.created_at"
         );
-        assert_eq!(note_order_field(None), "created_at");
+        assert_eq!(note_order_by(None), "n.created_at");
         assert_eq!(note_order_dir(Some("ASC")), "ASC");
         assert_eq!(note_order_dir(Some("desc; MATCH (n) DELETE n")), "DESC");
     }

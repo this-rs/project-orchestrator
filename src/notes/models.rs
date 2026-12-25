@@ -115,8 +115,11 @@ impl FromStr for NoteStatus {
     }
 }
 
-/// Importance level of a note
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+/// Importance level of a note, from the least to the most: what a list is sorted by. As texts, `critical` would come
+/// before all the others.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteImportance {
     Low,
