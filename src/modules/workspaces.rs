@@ -189,8 +189,8 @@ impl Create for Workspaces {
         };
         self.0.create_workspace(&workspace).await?;
         Ok(Written {
-            event: event(workspace.id, CrudAction::Created)
-                .with_payload(json!({"name": workspace.name, "slug": workspace.slug})),
+            events: vec![event(workspace.id, CrudAction::Created)
+                .with_payload(json!({"name": workspace.name, "slug": workspace.slug}))],
             answer: workspace.into(),
         })
     }
@@ -225,7 +225,7 @@ impl Update for Workspaces {
         let now = self.0.get_workspace(id).await?;
         let gone = || AppError::NotFound(format!("Workspace '{slug}' not found"));
         Ok(Written {
-            event: event(id, CrudAction::Updated),
+            events: vec![event(id, CrudAction::Updated)],
             answer: now.ok_or_else(gone)?.into(),
         })
     }
@@ -387,11 +387,13 @@ impl Add for Projects {
     type Request = AddProjectRequest;
     const ADDED: StatusCode = StatusCode::CREATED;
 
-    async fn add(&self, slug: String, req: AddProjectRequest) -> Result<CrudEvent> {
+    async fn add(&self, slug: String, req: AddProjectRequest) -> Result<Vec<CrudEvent>> {
         let id = workspace(&*self.0, &slug).await?.id;
         let project = read_id(&req.project_id, "project")?;
         self.0.add_project_to_workspace(id, project).await?;
-        Ok(event(id, CrudAction::Linked).with_payload(json!({ "project_id": project })))
+        Ok(vec![
+            event(id, CrudAction::Linked).with_payload(json!({ "project_id": project }))
+        ])
     }
 }
 

@@ -240,8 +240,8 @@ impl Create for Environments {
         };
         self.0.create_environment(&env).await?;
         Ok(Written {
-            event: Self::event(&env, CrudAction::Created)
-                .with_payload(json!({"name": &env.name, "kind": env.kind})),
+            events: vec![Self::event(&env, CrudAction::Created)
+                .with_payload(json!({"name": &env.name, "kind": env.kind}))],
             answer: env,
         })
     }
@@ -284,8 +284,8 @@ impl Update for Environments {
             .await?;
         let updated = environment(&*self.0, id).await?;
         Ok(Written {
-            event: Self::event(&updated, CrudAction::Updated)
-                .with_payload(json!({"name": &updated.name, "kind": updated.kind})),
+            events: vec![Self::event(&updated, CrudAction::Updated)
+                .with_payload(json!({"name": &updated.name, "kind": updated.kind}))],
             answer: updated,
         })
     }
@@ -395,14 +395,16 @@ impl Create for Deployments {
         self.0.create_deployment(&deployment).await?;
         let id = deployment.id.to_string();
         Ok(Written {
-            event: CrudEvent::new(EntityType::Deployment, CrudAction::Created, id)
-                .with_payload(json!({
-                    "environment_id": environment_id,
-                    "version": &deployment.version,
-                    "commit_sha": &deployment.commit_sha,
-                    "status": deployment.status,
-                }))
-                .with_project_id(env.project_id.to_string()),
+            events: vec![
+                CrudEvent::new(EntityType::Deployment, CrudAction::Created, id)
+                    .with_payload(json!({
+                        "environment_id": environment_id,
+                        "version": &deployment.version,
+                        "commit_sha": &deployment.commit_sha,
+                        "status": deployment.status,
+                    }))
+                    .with_project_id(env.project_id.to_string()),
+            ],
             answer: deployment,
         })
     }
@@ -458,7 +460,7 @@ impl Update for Deployments {
             event = event.with_project_id(env.project_id.to_string());
         }
         Ok(Written {
-            event,
+            events: vec![event],
             answer: updated,
         })
     }

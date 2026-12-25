@@ -4551,36 +4551,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     }
 
     // ========================================================================
-    // Agent dispatch
+    // What an agent reports
     // ========================================================================
-
-    /// Dispatch a task to an agent
-    pub async fn dispatch_task(
-        &self,
-        task_id: Uuid,
-        plan_id: Uuid,
-        agent_id: &str,
-    ) -> Result<String> {
-        // Mark task as in progress
-        self.plan_manager
-            .update_task(
-                task_id,
-                UpdateTaskRequest {
-                    status: Some(TaskStatus::InProgress),
-                    assigned_to: Some(agent_id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        // Build context
-        let context = self.context_builder.build_context(task_id, plan_id).await?;
-
-        // Generate prompt
-        let prompt = self.context_builder.generate_prompt(&context);
-
-        Ok(prompt)
-    }
 
     /// Handle task completion from an agent
     pub async fn handle_task_completion(
@@ -4597,15 +4569,12 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         };
 
         // Update task status
-        self.plan_manager
-            .update_task(
-                task_id,
-                UpdateTaskRequest {
-                    status: Some(status),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let change = UpdateTaskRequest {
+            status: Some(status),
+            ..Default::default()
+        };
+        let event = self.plan_manager.update_task(task_id, change).await?;
+        self.plan_manager.tell([event]);
 
         // Link modified files
         if !files_modified.is_empty() {
@@ -4805,53 +4774,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             EventEntityType::Plan,
             CrudAction::Unlinked,
             plan_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    // --- Task dependencies ---
-
-    /// Add a task dependency and emit event
-    pub async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .add_task_dependency(task_id, depends_on_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Task,
-                CrudAction::Linked,
-                task_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"depends_on": depends_on_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Remove a task dependency and emit event
-    pub async fn remove_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .remove_task_dependency(task_id, depends_on_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Task,
-                CrudAction::Unlinked,
-                task_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"depends_on": depends_on_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    // --- Steps/Decisions/Constraints (delete + update only — create is in PlanManager) ---
-
-    /// Delete a step and emit event
-    pub async fn delete_step(&self, step_id: Uuid) -> Result<()> {
-        self.neo4j().delete_step(step_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Step,
-            CrudAction::Deleted,
-            step_id.to_string(),
         ));
         Ok(())
     }
@@ -5618,38 +5540,7 @@ mod tests {
 
     // ── Task dependencies ────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_add_task_dependency_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
-        orch.add_task_dependency(t1, t2).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Task);
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_remove_task_dependency_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.remove_task_dependency(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-    }
-
     // ── Steps / Decisions / Constraints ──────────────────────────────
-
-    #[tokio::test]
-    async fn test_delete_step_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let id = Uuid::new_v4();
-        orch.delete_step(id).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Step);
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
 
     // ── emit without bus (no-op, no panic) ───────────────────────────
 

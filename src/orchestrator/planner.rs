@@ -1571,7 +1571,8 @@ impl ImplementationPlanner {
                 estimated_minutes: None,
             };
 
-            let task_node = self.plan_manager.add_task(plan_id, task_req).await?;
+            let (task_node, events) = self.plan_manager.add_task(plan_id, task_req).await?;
+            self.plan_manager.tell(events);
 
             // Create steps — granularity adapts to scaffolding level
             let mut step_order = 0u32;
@@ -1594,7 +1595,8 @@ impl ImplementationPlanner {
                     execution_context: None,
                     persona: None,
                 };
-                self.plan_manager.add_step(task_node.id, &step).await?;
+                let event = self.plan_manager.add_step(task_node.id, &step).await?;
+                self.plan_manager.tell([event]);
             } else if phase.parallel {
                 for branch in &phase.branches {
                     let step = StepNodeModel {
@@ -1609,7 +1611,8 @@ impl ImplementationPlanner {
                         execution_context: None,
                         persona: None,
                     };
-                    self.plan_manager.add_step(task_node.id, &step).await?;
+                    let event = self.plan_manager.add_step(task_node.id, &step).await?;
+                    self.plan_manager.tell([event]);
                     step_order += 1;
                 }
             } else {
@@ -1637,7 +1640,8 @@ impl ImplementationPlanner {
                         execution_context: None,
                         persona: None,
                     };
-                    self.plan_manager.add_step(task_node.id, &step).await?;
+                    let event = self.plan_manager.add_step(task_node.id, &step).await?;
+                    self.plan_manager.tell([event]);
                     step_order += 1;
                 }
             }

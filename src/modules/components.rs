@@ -194,8 +194,8 @@ impl Create for Components {
         };
         self.0.create_component(&component).await?;
         Ok(Written {
-            event: event(component.id, CrudAction::Created)
-                .with_payload(json!({ "name": component.name })),
+            events: vec![event(component.id, CrudAction::Created)
+                .with_payload(json!({ "name": component.name }))],
             answer: component.into(),
         })
     }
@@ -215,7 +215,7 @@ pub struct UpdateComponentRequest {
 impl Change for Components {
     type Request = UpdateComponentRequest;
 
-    async fn change(&self, id: String, req: UpdateComponentRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: String, req: UpdateComponentRequest) -> Result<Vec<CrudEvent>> {
         let id = read_id(&id, "component")?;
         let asked = ComponentUpdate {
             name: req.name,
@@ -226,7 +226,7 @@ impl Change for Components {
             tags: req.tags,
         };
         match self.0.update_component(id, asked).await? {
-            true => Ok(event(id, CrudAction::Updated)),
+            true => Ok(vec![event(id, CrudAction::Updated)]),
             false => Err(AppError::NotFound(format!("Component {id} not found"))),
         }
     }
@@ -270,14 +270,16 @@ impl Add for Dependencies {
     type Request = AddDependencyRequest;
     const ADDED: StatusCode = StatusCode::CREATED;
 
-    async fn add(&self, component: String, req: AddDependencyRequest) -> Result<CrudEvent> {
+    async fn add(&self, component: String, req: AddDependencyRequest) -> Result<Vec<CrudEvent>> {
         let component = read_id(&component, "component")?;
         let unread = |_| AppError::BadRequest("Invalid depends_on_id".into());
         let on: Uuid = req.depends_on_id.parse().map_err(unread)?;
         self.0
             .add_component_dependency(component, on, req.protocol, req.required)
             .await?;
-        Ok(event(component, CrudAction::Linked).with_payload(json!({ "depends_on": on })))
+        Ok(vec![
+            event(component, CrudAction::Linked).with_payload(json!({ "depends_on": on }))
+        ])
     }
 }
 
@@ -309,11 +311,13 @@ impl Add for Project {
     type Request = MapToProjectRequest;
     const ADDED: StatusCode = StatusCode::OK;
 
-    async fn add(&self, component: String, req: MapToProjectRequest) -> Result<CrudEvent> {
+    async fn add(&self, component: String, req: MapToProjectRequest) -> Result<Vec<CrudEvent>> {
         let component = read_id(&component, "component")?;
         let project = read_id(&req.project_id, "project")?;
         self.0.map_component_to_project(component, project).await?;
-        Ok(event(component, CrudAction::Linked).with_payload(json!({ "project_id": project })))
+        Ok(vec![
+            event(component, CrudAction::Linked).with_payload(json!({ "project_id": project }))
+        ])
     }
 }
 

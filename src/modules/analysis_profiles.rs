@@ -142,7 +142,7 @@ impl Create for Profiles {
         }
         Ok(Written {
             answer: profile,
-            event,
+            events: vec![event],
         })
     }
 }

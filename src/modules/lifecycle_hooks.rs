@@ -104,7 +104,7 @@ impl Create for Hooks {
         }
         Ok(Written {
             answer: hook,
-            event,
+            events: vec![event],
         })
     }
 }
@@ -113,9 +113,11 @@ impl Change for Hooks {
     type Request = UpdateLifecycleHookRequest;
     const CHANGED: StatusCode = StatusCode::OK;
 
-    async fn change(&self, id: Uuid, req: UpdateLifecycleHookRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: Uuid, req: UpdateLifecycleHookRequest) -> Result<Vec<CrudEvent>> {
         self.0.update_lifecycle_hook(id, &req).await?;
-        Ok(Self::event(id, CrudAction::Updated).with_payload(json!({"hook_id": id})))
+        Ok(vec![
+            Self::event(id, CrudAction::Updated).with_payload(json!({"hook_id": id}))
+        ])
     }
 }
 

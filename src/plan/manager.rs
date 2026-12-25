@@ -52,6 +52,13 @@ impl PlanManager {
         self
     }
 
+    /// Sends the events that a write answered, to those who follow what changes.
+    pub fn tell(&self, events: impl IntoIterator<Item = CrudEvent>) {
+        for event in events {
+            self.emit(event);
+        }
+    }
+
     /// Emit a CRUD event (no-op if event_emitter is None)
     fn emit(&self, event: CrudEvent) {
         if let Some(emitter) = &self.event_emitter {
@@ -183,8 +190,12 @@ impl PlanManager {
     // Task operations
     // ========================================================================
 
-    /// Add a task to a plan
-    pub async fn add_task(&self, plan_id: Uuid, req: CreateTaskRequest) -> Result<TaskNode> {
+    /// Add a task to a plan, with the events that say so: its caller sends them
+    pub async fn add_task(
+        &self,
+        plan_id: Uuid,
+        req: CreateTaskRequest,
+    ) -> Result<(TaskNode, Vec<CrudEvent>)> {
         let mut task = TaskNode::new_full(
             req.title,
             req.description,
@@ -207,21 +218,19 @@ impl PlanManager {
         }
 
         // Add steps
-        if let Some(steps) = req.steps {
-            for (i, step_req) in steps.into_iter().enumerate() {
-                let step = StepNode::new(i as u32, step_req.description, step_req.verification);
-                self.add_step(task.id, &step).await?;
-            }
+        let mut events = Vec::new();
+        for (i, step_req) in req.steps.into_iter().flatten().enumerate() {
+            let step = StepNode::new(i as u32, step_req.description, step_req.verification);
+            events.push(self.add_step(task.id, &step).await?);
         }
-
-        self.emit(
+        events.push(
             CrudEvent::new(EntityType::Task, CrudAction::Created, task.id.to_string())
                 .with_payload(
                     serde_json::json!({"title": &task.title, "plan_id": plan_id.to_string()}),
                 ),
         );
 
-        Ok(task)
+        Ok((task, events))
     }
 
     /// Get task details
@@ -229,8 +238,8 @@ impl PlanManager {
         self.neo4j.get_task_with_full_details(task_id).await
     }
 
-    /// Update task fields
-    pub async fn update_task(&self, task_id: Uuid, req: UpdateTaskRequest) -> Result<()> {
+    /// Update task fields, with the event that says so: its caller sends it
+    pub async fn update_task(&self, task_id: Uuid, req: UpdateTaskRequest) -> Result<CrudEvent> {
         // Handle status change separately (has side effects like timestamps)
         if let Some(status) = req.status.clone() {
             self.neo4j.update_task_status(task_id, status).await?;
@@ -256,23 +265,10 @@ impl PlanManager {
             self.drop_cached_prompt(task_id).await?;
         }
 
-        self.emit(
+        Ok(
             CrudEvent::new(EntityType::Task, CrudAction::Updated, task_id.to_string())
                 .with_payload(serde_json::to_value(&req).unwrap_or_default()),
-        );
-
-        Ok(())
-    }
-
-    /// Delete a task and its steps, detach its decisions, and report both.
-    pub async fn delete_task(&self, task_id: Uuid) -> Result<crate::neo4j::models::TaskDeletion> {
-        let report = self.neo4j.delete_task(task_id).await?;
-        self.emit(CrudEvent::new(
-            EntityType::Task,
-            CrudAction::Deleted,
-            task_id.to_string(),
-        ));
-        Ok(report)
+        )
     }
 
     /// Get next available task from a plan
@@ -286,7 +282,7 @@ impl PlanManager {
     }
 
     // ========================================================================
-    // Step operations
+    // Step operations: each answers the event that says it, which its caller sends
     // ========================================================================
 
     /// Drop the prompt `task enrich` cached on the task.
@@ -311,35 +307,47 @@ impl PlanManager {
     }
 
     /// Add a step to a task
-    pub async fn add_step(&self, task_id: Uuid, step: &StepNode) -> Result<()> {
+    pub async fn add_step(&self, task_id: Uuid, step: &StepNode) -> Result<CrudEvent> {
         self.neo4j.create_step(task_id, step).await?;
         self.drop_cached_prompt(task_id).await?;
-        self.emit(
+        Ok(
             CrudEvent::new(EntityType::Step, CrudAction::Created, step.id.to_string())
                 .with_payload(
                     serde_json::json!({"task_id": task_id.to_string(), "order": step.order}),
                 ),
-        );
-        Ok(())
+        )
+    }
+
+    /// Delete a step. The prompt of its task no longer says it.
+    pub async fn delete_step(&self, step_id: Uuid) -> Result<CrudEvent> {
+        let task = self.neo4j.get_step_parent_task_id(step_id).await?;
+        self.neo4j.delete_step(step_id).await?;
+        if let Some(task_id) = task {
+            self.drop_cached_prompt(task_id).await?;
+        }
+        Ok(CrudEvent::new(
+            EntityType::Step,
+            CrudAction::Deleted,
+            step_id.to_string(),
+        ))
     }
 
     /// Update step fields (description, verification)
-    pub async fn update_step(&self, step_id: Uuid, req: &UpdateStepRequest) -> Result<()> {
+    pub async fn update_step(&self, step_id: Uuid, req: &UpdateStepRequest) -> Result<CrudEvent> {
         self.neo4j.update_step(step_id, req).await?;
         self.drop_cached_prompt_of_step(step_id).await?;
-        self.emit(
+        Ok(
             CrudEvent::new(EntityType::Step, CrudAction::Updated, step_id.to_string())
                 .with_payload(serde_json::to_value(req).unwrap_or_default()),
-        );
-        Ok(())
+        )
     }
 
     /// Update step status
     ///
-    /// Emits `StatusChanged` (not `Updated`): a client animating "a step was
+    /// Says `StatusChanged` (not `Updated`): a client animating "a step was
     /// crossed" needs to tell a status transition apart from a description
     /// edit, and needs both sides of the transition.
-    pub async fn update_step_status(&self, step_id: Uuid, status: StepStatus) -> Result<()> {
+    pub async fn update_step_status(&self, step_id: Uuid, status: StepStatus) -> Result<CrudEvent> {
         // Read the previous status *before* writing: a transition that carries
         // only the new value cannot drive an animation.
         let previous_status = self
@@ -366,15 +374,12 @@ impl PlanManager {
                 payload["plan_id"] = serde_json::json!(plan_id.to_string());
             }
         }
-        self.emit(
-            CrudEvent::new(
-                EntityType::Step,
-                CrudAction::StatusChanged,
-                step_id.to_string(),
-            )
-            .with_payload(payload),
+        let event = CrudEvent::new(
+            EntityType::Step,
+            CrudAction::StatusChanged,
+            step_id.to_string(),
         );
-        Ok(())
+        Ok(event.with_payload(payload))
     }
 
     // ========================================================================
@@ -1081,7 +1086,7 @@ mod tests {
             estimated_minutes: Some(90),
         };
 
-        let task = pm.add_task(plan.id, task_req).await.unwrap();
+        let (task, _) = pm.add_task(plan.id, task_req).await.unwrap();
         assert_eq!(task.title, Some("Implement feature".to_string()));
         assert_eq!(task.description, "Add the new endpoint");
         assert_eq!(task.priority, Some(7));
@@ -1146,7 +1151,7 @@ mod tests {
             estimated_minutes: None,
         };
 
-        let task = pm.add_task(plan.id, task_req).await.unwrap();
+        let (task, _) = pm.add_task(plan.id, task_req).await.unwrap();
 
         // Verify steps via task details
         let details = pm.get_task_details(task.id).await.unwrap().unwrap();
@@ -1190,7 +1195,7 @@ mod tests {
             .unwrap();
 
         // Create task A (no deps)
-        let task_a = pm
+        let (task_a, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1211,7 +1216,7 @@ mod tests {
             .unwrap();
 
         // Create task B that depends on A
-        let task_b = pm
+        let (task_b, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1263,7 +1268,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1287,19 +1292,20 @@ mod tests {
             .unwrap();
 
         // Add a decision to the task
-        pm.add_decision(
-            task.id,
-            CreateDecisionRequest {
-                description: "Use REST over gRPC".to_string(),
-                rationale: "Simpler for frontend integration".to_string(),
-                alternatives: Some(vec!["gRPC".to_string(), "GraphQL".to_string()]),
-                chosen_option: Some("REST".to_string()),
-                run_id: None,
-            },
-            "architect",
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .add_decision(
+                task.id,
+                CreateDecisionRequest {
+                    description: "Use REST over gRPC".to_string(),
+                    rationale: "Simpler for frontend integration".to_string(),
+                    alternatives: Some(vec!["gRPC".to_string(), "GraphQL".to_string()]),
+                    chosen_option: Some("REST".to_string()),
+                    run_id: None,
+                },
+                "architect",
+            )
+            .await
+            .unwrap();
 
         let details = pm.get_task_details(task.id).await.unwrap().unwrap();
         assert_eq!(details.task.title, Some("Detailed Task".to_string()));
@@ -1338,7 +1344,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1359,19 +1365,20 @@ mod tests {
             .unwrap();
 
         // Update multiple fields
-        pm.update_task(
-            task.id,
-            UpdateTaskRequest {
-                title: Some("Updated Title".to_string()),
-                status: Some(TaskStatus::InProgress),
-                assigned_to: Some("agent-1".to_string()),
-                priority: Some(9),
-                tags: Some(vec!["urgent".to_string()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .update_task(
+                task.id,
+                UpdateTaskRequest {
+                    title: Some("Updated Title".to_string()),
+                    status: Some(TaskStatus::InProgress),
+                    assigned_to: Some("agent-1".to_string()),
+                    priority: Some(9),
+                    tags: Some(vec!["urgent".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         let details = pm.get_task_details(task.id).await.unwrap().unwrap();
         assert_eq!(details.task.title, Some("Updated Title".to_string()));
@@ -1382,59 +1389,6 @@ mod tests {
         assert!(
             details.task.started_at.is_some(),
             "started_at should be set when transitioning to InProgress"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_delete_task() {
-        let pm = create_plan_manager();
-        let plan = pm
-            .create_plan(
-                CreatePlanRequest {
-                    title: "Plan".to_string(),
-                    description: "Desc".to_string(),
-                    project_id: None,
-                    priority: Some(1),
-                    constraints: None,
-                },
-                "agent",
-            )
-            .await
-            .unwrap();
-
-        let task = pm
-            .add_task(
-                plan.id,
-                CreateTaskRequest {
-                    title: Some("Doomed Task".to_string()),
-                    description: "Will be deleted".to_string(),
-                    priority: None,
-                    tags: None,
-                    acceptance_criteria: None,
-                    affected_files: None,
-                    depends_on: None,
-                    steps: Some(vec![CreateStepRequest {
-                        description: "Step".to_string(),
-                        verification: None,
-                    }]),
-                    estimated_complexity: None,
-                    due_date: None,
-                    estimated_minutes: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        // Verify it exists
-        assert!(pm.get_task_details(task.id).await.unwrap().is_some());
-
-        // Delete it
-        pm.delete_task(task.id).await.unwrap();
-
-        // Verify it's gone
-        assert!(
-            pm.get_task_details(task.id).await.unwrap().is_none(),
-            "Task should be deleted"
         );
     }
 
@@ -1460,7 +1414,7 @@ mod tests {
             .unwrap();
 
         // Task A: no dependencies
-        let task_a = pm
+        let (task_a, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1481,7 +1435,7 @@ mod tests {
             .unwrap();
 
         // Task B: depends on A
-        let _task_b = pm
+        let (_task_b, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1529,7 +1483,7 @@ mod tests {
             .unwrap();
 
         // Task A: no deps
-        let task_a = pm
+        let (task_a, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1550,7 +1504,7 @@ mod tests {
             .unwrap();
 
         // Task B: depends on A
-        let task_b = pm
+        let (task_b, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1571,15 +1525,16 @@ mod tests {
             .unwrap();
 
         // Complete Task A
-        pm.update_task(
-            task_a.id,
-            UpdateTaskRequest {
-                status: Some(TaskStatus::Completed),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .update_task(
+                task_a.id,
+                UpdateTaskRequest {
+                    status: Some(TaskStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         // Now Task B should be available
         let next = pm.get_next_available_task(plan.id).await.unwrap();
@@ -1612,7 +1567,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1689,7 +1644,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1831,7 +1786,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1913,7 +1868,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1934,33 +1889,35 @@ mod tests {
             .unwrap();
 
         // Add decisions
-        pm.add_decision(
-            task.id,
-            CreateDecisionRequest {
-                description: "Adopt microservices architecture".to_string(),
-                rationale: "Better scalability".to_string(),
-                alternatives: None,
-                chosen_option: None,
-                run_id: None,
-            },
-            "architect",
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .add_decision(
+                task.id,
+                CreateDecisionRequest {
+                    description: "Adopt microservices architecture".to_string(),
+                    rationale: "Better scalability".to_string(),
+                    alternatives: None,
+                    chosen_option: None,
+                    run_id: None,
+                },
+                "architect",
+            )
+            .await
+            .unwrap();
 
-        pm.add_decision(
-            task.id,
-            CreateDecisionRequest {
-                description: "Use PostgreSQL database".to_string(),
-                rationale: "Strong ACID compliance".to_string(),
-                alternatives: None,
-                chosen_option: None,
-                run_id: None,
-            },
-            "architect",
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .add_decision(
+                task.id,
+                CreateDecisionRequest {
+                    description: "Use PostgreSQL database".to_string(),
+                    rationale: "Strong ACID compliance".to_string(),
+                    alternatives: None,
+                    chosen_option: None,
+                    run_id: None,
+                },
+                "architect",
+            )
+            .await
+            .unwrap();
 
         // Search for "microservices" should find first decision
         let results = pm
@@ -2007,7 +1964,7 @@ mod tests {
             .unwrap();
 
         // Add tasks
-        let task1 = pm
+        let (task1, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -2030,7 +1987,7 @@ mod tests {
             .await
             .unwrap();
 
-        let _task2 = pm
+        let (_task2, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {

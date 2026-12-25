@@ -499,6 +499,7 @@ pub fn parse_routes(src: &str) -> Result<Routes, String> {
             })?;
         calls += 1;
 
+        let deja = ops.len();
         let mut j = open + 1;
         while j < close {
             let v = toks[j];
@@ -532,6 +533,12 @@ pub fn parse_routes(src: &str) -> Result<Routes, String> {
                 line: t.line,
             });
             j = vclose + 1;
+        }
+        if ops.len() == deja {
+            return Err(format!(
+                "ligne {} : `{path}` n'a aucun verbe lisible (un verbe renommé à l'import ?) — refus plutôt qu'un inventaire incomplet",
+                t.line
+            ));
         }
         // Do not jump past the whole call: a nested `.route(` would be lost and
         // only the naive count would notice.
@@ -1187,6 +1194,18 @@ fn protected_routes() -> Router<State> {
 "#;
         let err = parse_routes(src).expect_err("`.nest(` doit être refusé");
         assert!(err.contains("nest"), "{err}");
+    }
+
+    #[test]
+    fn parse_routes_refuses_a_route_whose_verb_goes_by_another_name() {
+        let src = r#"
+use axum::routing::delete as erasing;
+fn protected_routes() -> Router<State> {
+    Router::new().route("/api/a/{id}", erasing(gone))
+}
+"#;
+        let err = parse_routes(src).expect_err("l'opération manquerait à l'inventaire");
+        assert!(err.contains("/api/a/{id}"), "{err}");
     }
 
     #[test]

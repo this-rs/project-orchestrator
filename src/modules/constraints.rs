@@ -93,8 +93,8 @@ impl Create for Constraints {
         written.map_err(under("Plan", plan_id))?;
         let kind = constraint.constraint_type.to_string();
         Ok(Written {
-            event: Self::event(constraint.id, CrudAction::Created)
-                .with_payload(json!({"plan_id": plan_id, "constraint_type": kind})),
+            events: vec![Self::event(constraint.id, CrudAction::Created)
+                .with_payload(json!({"plan_id": plan_id, "constraint_type": kind}))],
             answer: constraint,
         })
     }
@@ -111,11 +111,13 @@ pub struct UpdateConstraintRequest {
 impl Change for Constraints {
     type Request = UpdateConstraintRequest;
 
-    async fn change(&self, id: Uuid, req: UpdateConstraintRequest) -> Result<CrudEvent> {
+    async fn change(&self, id: Uuid, req: UpdateConstraintRequest) -> Result<Vec<CrudEvent>> {
         self.0
             .update_constraint(id, req.description, req.constraint_type, req.enforced_by)
             .await?;
-        Ok(Self::event(id, CrudAction::Updated).with_payload(json!({"constraint_id": id})))
+        Ok(vec![
+            Self::event(id, CrudAction::Updated).with_payload(json!({"constraint_id": id}))
+        ])
     }
 }
 
