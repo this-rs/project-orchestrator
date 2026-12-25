@@ -17,7 +17,6 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use crate::api::hook_handlers::skill_cache;
 use crate::chat::hook_ledger::{cap_chars, HookLedger, InjectionKey, MAX_HOOK_CONTEXT_CHARS};
 use crate::neo4j::traits::GraphStore;
 #[allow(unused_imports)]
@@ -26,6 +25,7 @@ use crate::skills::activation::{
     activate_for_hook_cached, spawn_activation_increment, spawn_hook_reinforcement,
     HookActivationConfig,
 };
+use crate::skills::cache::skill_cache;
 use crate::skills::hook_extractor::{
     enrich_redirect_with_context_card, extract_file_context, generate_redirect_suggestion,
 };
@@ -701,8 +701,7 @@ impl nexus_claude::HookCallback for SkillActivationHook {
             self.ledger
                 .record(InjectionKey::Redirect(suggestion.mcp_tool.clone()));
             // Try to enrich with ContextCard (best-effort, don't block on failure)
-            let redirect_fp = extract_file_context(&pre_tool.tool_name, &pre_tool.tool_input);
-            let mut enriched = if let Some(ref fp) = redirect_fp {
+            let mut enriched = if let Some(ref fp) = file_path {
                 let project_id_str = project_id.to_string();
                 match self.graph_store.get_context_card(fp, &project_id_str).await {
                     Ok(Some(card)) => enrich_redirect_with_context_card(suggestion, &card),

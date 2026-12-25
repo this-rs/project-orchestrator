@@ -17,6 +17,7 @@ use crate::neo4j::traits::*;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
@@ -143,6 +144,13 @@ pub struct SkillCache {
     hits: AtomicU64,
     misses: AtomicU64,
     invalidations: AtomicU64,
+}
+
+/// What every hook of this server reads. Who writes a skill, or what makes one, has it forget the project.
+static SHARED: LazyLock<SkillCache> = LazyLock::new(SkillCache::new);
+
+pub fn skill_cache() -> &'static SkillCache {
+    &SHARED
 }
 
 impl SkillCache {

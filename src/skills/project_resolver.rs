@@ -7,7 +7,8 @@
 //! - `SkillActivationHook` (in-process hook callback for PreToolUse)
 //! - `GET /api/hooks/resolve-project` REST endpoint
 //!
-//! Results are cached for 5 minutes to avoid repeated Neo4j lookups.
+//! The projects are kept for 5 minutes to avoid repeated lookups, and up to date
+//! with what this process writes ([`a_project_is`]).
 //!
 //! Paths are compared in BOTH their given and canonical (symlink-resolved)
 //! forms. Sync stores `File.path` canonicalized while `Project.root_path` is
@@ -21,7 +22,7 @@ use crate::neo4j::traits::*;
 
 use crate::neo4j::traits::GraphStore;
 use crate::skills::hook_extractor::extract_file_context;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -30,6 +31,7 @@ use uuid::Uuid;
 // ============================================================================
 
 /// Cache entry for project resolution: maps a project to its resolved info.
+#[derive(Clone)]
 pub(crate) struct ResolvedProject {
     pub project_id: Uuid,
     pub slug: String,
@@ -48,21 +50,33 @@ pub(crate) struct MatchedProject {
 // Cache
 // ============================================================================
 
-/// TTL for the resolve-project cache (5 minutes).
-pub(crate) const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
+/// How long the list of the projects is kept: another process may write one.
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Global cache for project resolution.
-/// Key: the full list of project entries (small — typically <20 projects).
-/// Value: (entries, timestamp).
-///
-/// We cache the full project list (expanded root_paths) with a short TTL
-/// rather than individual path lookups, because:
-/// 1. Project count is small (typically <20)
-/// 2. Avoids cache key explosion (infinite distinct file paths)
-/// 3. A single cache entry covers all files under a root_path
-type ResolveCache = Option<(Vec<ResolvedProject>, Instant)>;
+/// The projects, all of them: there are a few, and one entry answers for every file under a root. `writes` counts those
+/// that this process made: a list read before one is not kept after it.
+#[derive(Default)]
+struct Kept {
+    list: Option<(Vec<ResolvedProject>, Instant)>,
+    writes: u64,
+}
 
-pub(crate) static RESOLVE_CACHE: LazyLock<Mutex<ResolveCache>> = LazyLock::new(|| Mutex::new(None));
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+
+fn kept() -> MutexGuard<'static, Kept> {
+    KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A project was written, or is gone: its files are its own at once, and not when the list is read again.
+pub(crate) fn a_project_is(id: Uuid, now: Option<&crate::neo4j::models::ProjectNode>) {
+    let entries = entries_for_projects(now.map(std::slice::from_ref).unwrap_or_default());
+    let mut kept = kept();
+    kept.writes += 1;
+    if let Some((list, _)) = &mut kept.list {
+        list.retain(|entry| entry.project_id != id);
+        list.extend(entries);
+    }
+}
 
 // ============================================================================
 // Core Functions
@@ -274,53 +288,22 @@ pub async fn hook_file_candidates(
     file_candidates(&entries, project_id, &forms)
 }
 
-/// Load project entries from Neo4j (or cache), expanding root_paths.
-///
-/// Returns the cached entries if still valid, otherwise fetches from graph_store
-/// and updates the cache.
+/// The projects and where their files are, from what is kept while it is fresh.
 pub(crate) async fn load_project_entries(
     graph_store: &dyn GraphStore,
 ) -> anyhow::Result<Vec<ResolvedProject>> {
-    // Try the cache first
-    {
-        let cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ref entries, ref cached_at)) = *cache {
-            if cached_at.elapsed() < RESOLVE_CACHE_TTL {
-                // Cache is valid — return a clone of the entries
-                return Ok(entries
-                    .iter()
-                    .map(|e| ResolvedProject {
-                        project_id: e.project_id,
-                        slug: e.slug.clone(),
-                        root_path: e.root_path.clone(),
-                    })
-                    .collect());
-            }
+    let writes = {
+        let kept = kept();
+        match &kept.list {
+            Some((entries, at)) if at.elapsed() < RESOLVE_CACHE_TTL => return Ok(entries.clone()),
+            _ => kept.writes,
         }
+    };
+    let entries = entries_for_projects(&graph_store.list_projects().await?);
+    let mut kept = kept();
+    if kept.writes == writes {
+        kept.list = Some((entries.clone(), Instant::now()));
     }
-
-    // Cache miss or expired — fetch all projects from Neo4j
-    let projects = graph_store.list_projects().await?;
-
-    let now = Instant::now();
-    let entries = entries_for_projects(&projects);
-
-    // Update cache
-    {
-        let mut cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        *cache = Some((
-            entries
-                .iter()
-                .map(|e| ResolvedProject {
-                    project_id: e.project_id,
-                    slug: e.slug.clone(),
-                    root_path: e.root_path.clone(),
-                })
-                .collect(),
-            now,
-        ));
-    }
-
     Ok(entries)
 }
 
@@ -332,8 +315,8 @@ pub(crate) async fn load_project_entries(
 /// entries already cached are kept, so the other tests see no change.
 #[cfg(test)]
 pub(crate) fn seed_resolve_cache_for_tests(projects: &[crate::neo4j::models::ProjectNode]) {
-    let mut cache = RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = match cache.take() {
+    let mut kept = kept();
+    let mut entries = match kept.list.take() {
         Some((entries, _)) => entries,
         None => Vec::new(),
     };
@@ -342,7 +325,7 @@ pub(crate) fn seed_resolve_cache_for_tests(projects: &[crate::neo4j::models::Pro
             entries.push(entry);
         }
     }
-    *cache = Some((entries, Instant::now()));
+    kept.list = Some((entries, Instant::now()));
 }
 
 /// Resolve a project_id from a tool call context.

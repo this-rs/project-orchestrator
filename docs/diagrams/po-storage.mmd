@@ -20,7 +20,7 @@
 %%   src/neo4j/traits.rs       — trait GraphStore + StoreCapabilities (10 capacites)
 %%   src/neo4j/trajectory.rs   — pool dedie + amorcage de l'index vectoriel, dans l'adaptateur
 %%   src/neo4j/bolt_fixtures.rs — entrees Bolt des TESTS du migrateur (cfg(test) + obrain-backend), cote adaptateur : la frontiere de stockage, pas une dependance de production
-%%   src/api/handlers.rs       — /health publie storage_capabilities, garde le champ neo4j
+%%   src/modules/server.rs     — /health publie storage_capabilities, garde le champ neo4j
 %%   src/events/types.rs       — TransportState : l'etat du transport vu de l'exterieur
 %%   xtask/src/storage_boundary.rs — le controle, ses modes et son fichier d'exceptions
 %% ---

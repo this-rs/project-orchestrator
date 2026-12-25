@@ -693,6 +693,9 @@ These routes are accessible without a JWT token:
 | Path | Purpose |
 |------|---------|
 | `/health` | Health check |
+| `/api/version` | Version of the server, and the next release |
+| `/api/setup-status` | Whether the setup wizard was completed |
+| `/api/chat/models` | The models that the setup wizard offers |
 | `/auth/providers` | Auth provider discovery |
 | `/auth/login` | Password login |
 | `/auth/register` | User registration |
@@ -705,7 +708,7 @@ These routes are accessible without a JWT token:
 
 ### Protected Routes (JWT required)
 
-Everything under `/api/*` requires a valid `Authorization: Bearer <token>` header:
+Everything else under `/api/*` requires a valid `Authorization: Bearer <token>` header:
 
 - `/api/projects/*` -- Project management
 - `/api/plans/*` -- Plan management

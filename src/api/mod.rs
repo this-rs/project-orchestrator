@@ -10,7 +10,6 @@ mod chat_times_tests;
 mod decision_global_tests;
 pub mod execution_place_handlers;
 pub mod handlers;
-pub mod hook_handlers;
 pub mod ingress_handlers;
 #[cfg(test)]
 mod journal_ws_tests;
@@ -42,7 +41,6 @@ pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
 #[cfg(feature = "this-mount")]
 pub mod this_task_descripteur;
-pub mod update_handlers;
 pub mod vault_handlers;
 pub mod ws_activity_handler;
 #[cfg(test)]

@@ -552,8 +552,15 @@ event: error             → {"message": "..."}
 - `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
 - `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)
 
-### Version Info
-- `GET /api/version` — Get server version, build info, and enabled features (public)
+### The Server Itself
+- `GET /health`, `/api/version`, `/api/setup-status` — Whether it is well, which build it is, whether it was set up (public)
+- `GET /api/diagnostics/resources` — The files and connections it holds open
+- `POST /api/update/check`, `/install`, `/restart` — The next release (a person only)
+
+### Hooks of an Agent
+- `GET /api/hooks/resolve-project?path=…` — The project of a file
+- `GET /api/hooks/session-context?project_id=…` — What a session is told when it starts
+- `POST /api/hooks/activate` — What the skills know of a call about to be made
 
 ### Sync & Watch
 - `POST /api/sync` - Manual sync

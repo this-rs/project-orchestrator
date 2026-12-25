@@ -26,6 +26,7 @@ For detailed setup instructions (Google OAuth, JWT configuration, environment va
 | `GET /health` | Public | Health check |
 | `GET /api/version` | Public | Version info and feature flags |
 | `GET /api/setup-status` | Public | Setup wizard status |
+| `GET /api/chat/models` | Public | The models that the setup wizard offers |
 | `/auth/providers` | Public | List available auth methods |
 | `/auth/login` | Public | Password login |
 | `/auth/register` | Public | User registration |
@@ -37,7 +38,7 @@ For detailed setup instructions (Google OAuth, JWT configuration, environment va
 | `/hooks/wake` | **Protected** | Agent webhook (same handler as `/api/wake`) |
 | `POST /hooks/events/{source}/{trigger_id}` | Public (HMAC) | External event ingestion; mounted only when `ingress.enabled` (off by default) |
 | `/internal/events` | **Protected** | Internal event receiver (deprecated) |
-| `/api/*` | **Protected** | All API routes require JWT |
+| `/api/*` | **Protected** | Every other API route requires a JWT, `/api/hooks/*` included |
 
 ### Authenticated Request Example
 
@@ -619,7 +620,8 @@ scope `{"kind":"provider","value":"tool:<id>"}`, naming exactly the secret of `c
 
 ### GET /health -- Public
 
-Check if the API is running.
+Whether the server is of use: `200` while its base answers, `503` (`unhealthy`) when it does not. A
+service that says nothing for 5 seconds is `disconnected`: a probe never waits for longer.
 
 ```bash
 curl http://localhost:8080/health
@@ -628,9 +630,28 @@ curl http://localhost:8080/health
 **Response:**
 ```json
 {
-  "status": "healthy"
+  "status": "ok",
+  "version": "0.1.0",
+  "storage_backend": "default",
+  "services": { "neo4j": "connected", "meilisearch": "connected", "nats": "disabled" },
+  "storage_capabilities": { "vector_search": true, "...": true }
 }
 ```
+
+`degraded`: the search does not answer, or the files that the server holds open are close to the
+limit, or cannot be counted (their number is in `GET /api/diagnostics/resources`). `services.neo4j`
+is the base and `services.meilisearch` the search, whatever engine serves them.
+
+### GET /api/diagnostics/resources -- Protected
+
+The files and the connections that the server holds open, and how many it refused since it started:
+`open_fds`, `fd_soft_limit`, `fd_percent`, `fd_alert`, `fd_measure_error`, `connections`,
+`max_connections`, `connections_rejected`, `accept_errors`. What cannot be counted is `null`, with
+its reason. See [File descriptors](../guides/file-descriptors.md).
+
+### GET /api/setup-status -- Public
+
+`{ "configured": true }` once somebody went through the setup wizard.
 
 ---
 
@@ -663,6 +684,17 @@ curl http://localhost:8080/api/version
 ```
 
 `build.git_sha` is the full sha of the commit the binary was built from (`git rev-parse HEAD` at build time); `null` when the build had no git (Docker image without `.git`). It is what `cargo xtask in-service` compares with `origin/main` to say whether what runs is main — see [Operations: after-merge checks](../guides/operations.md). `update` is present only while the update service runs.
+
+### POST /api/update/check, /install, /restart -- Protected (a person only)
+
+Look for the next release now, put it on the disk, start again with it. An agent's token is refused
+(`403`): the program is replaced, and every conversation ends.
+
+`check` and `install` answer the `update` object of `GET /api/version`; `install` answers `202` and
+goes on behind the answer (`installing`, then `staged_version` or `install_error`). `restart` answers
+`202` with `{ "restarting": true, "in_ms": 750 }`. `409` says why there is nothing to do: checks are
+disabled, no newer release is known, one is already being installed, this deployment cannot replace
+itself, nothing is staged, or nobody would start the server again. `501`: the update service does not run.
 
 ---
 
@@ -3107,6 +3139,24 @@ be measured yet is `null`. It is kept in memory.
 ### GET /api/reactor/status -- Protected
 
 How this server follows what happens: `running`, `events_received`, `events_matched`, `handlers_invoked`, `handler_errors`.
+
+---
+
+## Hooks of an Agent -- Protected
+
+What the hooks of an agent that PO did not start can ask. The agents that PO starts ask nothing: they
+are told from inside.
+
+| Method | Path | Answers |
+|--------|------|---------|
+| GET | `/api/hooks/resolve-project?path=…` | The project whose directory holds this file: `project_id`, `slug`, `root_path`; 404 when none does |
+| GET | `/api/hooks/session-context?project_id=…` | Its five strongest skills, the plan and the task that are under way, its ten most important notes |
+| POST | `/api/hooks/activate` | What its skills know of a call that is about to be made: `project_id`, `tool_name`, `tool_input` |
+| GET | `/api/hooks/health` | How many calls were made, and how well the skills are cached |
+
+`activate` answers `context` (to be given to the agent, as data), the skill it comes from, a better
+tool when there is one (`redirect_suggestion`), and what the graph knows of the file that is read or
+written (`file_profile`). 204: nothing to say. 429: more than 500 calls in a minute from one address.
 
 ---
 

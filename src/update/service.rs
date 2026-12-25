@@ -107,14 +107,24 @@ pub struct UpdateStatus {
 /// Why a manual install request was refused.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum InstallError {
-    #[error("self-update is not supported for this deployment ({0:?}): {1}")]
+    #[error("this deployment ({0:?}) cannot update itself: {1}")]
     NotSupported(DeploymentMode, &'static str),
-    #[error("no newer release is known yet")]
+    #[error("no newer release is known")]
     NoUpdate,
     #[error("an update is already being installed")]
     AlreadyRunning,
     #[error("install failed: {0}")]
     Failed(String),
+}
+
+/// An installation can stop halfway: whoever asked is gone, or it panicked. It is not going on any more then, and
+/// another can start.
+struct Installing<'a>(&'a UpdateService);
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        self.0.write(|s| s.installing = false);
+    }
 }
 
 pub struct UpdateService {
@@ -217,6 +227,34 @@ impl UpdateService {
     /// One check cycle. Never returns an error: failures are recorded in the
     /// status and the previous known release is kept.
     pub async fn check_now(&self) -> UpdateStatus {
+        if self.look().await && self.should_auto_install() {
+            self.auto_install().await;
+        }
+        self.status()
+    }
+
+    /// [`Self::check_now`] for somebody who waits: a release that installs itself does so behind the answer, and goes
+    /// on when they are gone.
+    pub async fn check(self: &Arc<Self>) -> Result<UpdateStatus, &'static str> {
+        if !self.cfg.check_enabled {
+            return Err("release checks are disabled (PO_UPDATE_CHECK)");
+        }
+        if self.look().await && self.should_auto_install() {
+            let service = self.clone();
+            tokio::spawn(async move { service.auto_install().await });
+        }
+        Ok(self.status())
+    }
+
+    async fn auto_install(&self) {
+        match self.install_latest().await {
+            Ok(v) => tracing::info!("Update v{v} staged — restart to apply"),
+            Err(e) => tracing::warn!("Automatic update not applied: {e}"),
+        }
+    }
+
+    /// Asks for the last release: whether it was told.
+    async fn look(&self) -> bool {
         match self.source.latest().await {
             Ok(latest) => self.write(|s| {
                 s.latest = latest;
@@ -229,7 +267,7 @@ impl UpdateService {
                     s.checked_at = Some(Utc::now());
                     s.last_error = Some(format!("{e:#}"));
                 });
-                return self.status();
+                return false;
             }
         }
 
@@ -243,13 +281,7 @@ impl UpdateService {
                 "New Project Orchestrator release available"
             );
         }
-        if self.should_auto_install() {
-            match self.install_latest().await {
-                Ok(v) => tracing::info!("Update v{v} staged — restart to apply"),
-                Err(e) => tracing::warn!("Automatic update not applied: {e}"),
-            }
-        }
-        self.status()
+        true
     }
 
     /// The `auto_update_app` rule: only when enabled, supported, newer, and
@@ -292,6 +324,7 @@ impl UpdateService {
             s.installing = true;
             s.install_error = None;
         });
+        let _installing = Installing(self);
         let result = self.installer.install(&release).await;
         self.write(|s| {
             s.installing = false;
@@ -303,6 +336,32 @@ impl UpdateService {
         result
             .map(|()| release.version)
             .map_err(|e| InstallError::Failed(format!("{e:#}")))
+    }
+
+    /// [`Self::install_latest`] for somebody who waits, `most` at the longest: it goes on behind the answer, and the
+    /// status says where it is, or why it failed.
+    pub async fn install(self: &Arc<Self>, most: Duration) -> Result<UpdateStatus, InstallError> {
+        let service = self.clone();
+        let installation = tokio::spawn(async move { service.install_latest().await });
+        match tokio::time::timeout(most, installation).await {
+            Ok(Ok(Err(InstallError::Failed(_)) | Ok(_))) | Err(_) => {}
+            Ok(Ok(Err(refused))) => return Err(refused),
+            Ok(Err(stopped)) => self.write(|s| {
+                s.install_error = Some(format!("the installation stopped: {stopped}"));
+            }),
+        }
+        Ok(self.status())
+    }
+
+    /// Why starting again would serve nothing, if it would not.
+    pub fn may_restart(&self) -> Result<(), &'static str> {
+        match (self.read().staged, self.cfg.supervisor) {
+            (None, _) => Err("no update is staged; nothing to restart for"),
+            (_, None) => Err(
+                "no supervisor would restart the server; restart it manually to apply the update",
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Run `check_now` on the schedule until the task is aborted.
@@ -467,12 +526,16 @@ mod tests {
     struct FakeInstaller {
         calls: AtomicUsize,
         fail: bool,
+        panic: bool,
+        lasts: Duration,
     }
 
     #[async_trait]
     impl Installer for FakeInstaller {
         async fn install(&self, _r: &ReleaseInfo) -> Result<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.lasts).await;
+            assert!(!self.panic, "the disk is gone");
             if self.fail {
                 Err(anyhow!("checksum mismatch"))
             } else {
@@ -701,6 +764,129 @@ mod tests {
         );
         s.check_now().await;
         assert_eq!(s.install_latest().await, Err(InstallError::NoUpdate));
+    }
+
+    /// A server that can replace itself, and knows of a newer release.
+    async fn behind(installer: FakeInstaller) -> (Arc<UpdateService>, Arc<FakeInstaller>) {
+        let installer = Arc::new(installer);
+        let source = FakeSource::new(vec![Ok(Some(release("0.0.16")))]);
+        let s = svc(DeploymentMode::Standalone, false, source, installer.clone());
+        s.check_now().await;
+        (Arc::new(s), installer)
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[tokio::test(start_paused = true)]
+    async fn who_asks_for_an_installation_is_told_where_it_is_and_it_goes_on_without_them() {
+        let (s, installer) = behind(FakeInstaller::default()).await;
+        assert_eq!(
+            s.may_restart(),
+            Err("no update is staged; nothing to restart for")
+        );
+        for _ in 0..2 {
+            let status = s.install(LONG).await.unwrap();
+            assert_eq!(status.staged_version.as_deref(), Some("0.0.16"));
+            assert!(status.restart_required && !status.installing);
+        }
+        assert_eq!(
+            installer.calls.load(Ordering::SeqCst),
+            1,
+            "already on the disk"
+        );
+        assert_eq!(s.may_restart(), Ok(()));
+
+        let (s, _) = behind(FakeInstaller {
+            lasts: LONG,
+            ..Default::default()
+        })
+        .await;
+        let most = Duration::from_secs(1);
+        let status = s.install(most).await.unwrap();
+        assert!(status.installing && status.staged_version.is_none());
+        assert_eq!(s.install(most).await, Err(InstallError::AlreadyRunning));
+        tokio::time::sleep(LONG).await;
+        let status = s.status();
+        assert_eq!(status.staged_version.as_deref(), Some("0.0.16"));
+        assert!(!status.installing);
+    }
+
+    /// What failed is told by the status, and does not keep another from starting.
+    #[tokio::test(start_paused = true)]
+    async fn an_installation_that_stops_is_not_going_on() {
+        for (stops, why) in [
+            (
+                FakeInstaller {
+                    fail: true,
+                    ..Default::default()
+                },
+                "checksum mismatch",
+            ),
+            (
+                FakeInstaller {
+                    panic: true,
+                    ..Default::default()
+                },
+                "the installation stopped",
+            ),
+        ] {
+            let (s, installer) = behind(stops).await;
+            for calls in 1..=2 {
+                let status = s.install(LONG).await.unwrap();
+                assert!(status.install_error.unwrap().contains(why));
+                assert!(!status.installing && status.staged_version.is_none());
+                assert_eq!(installer.calls.load(Ordering::SeqCst), calls);
+            }
+        }
+        // Whoever waited for it is gone.
+        let (s, _) = behind(FakeInstaller {
+            lasts: LONG,
+            ..Default::default()
+        })
+        .await;
+        let given_up = tokio::time::timeout(Duration::from_secs(1), s.install_latest()).await;
+        assert!(given_up.is_err());
+        assert!(!s.status().installing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_asks_for_a_check_does_not_wait_for_what_installs_itself() {
+        let lasts = FakeInstaller {
+            lasts: LONG,
+            ..Default::default()
+        };
+        let source = FakeSource::new(vec![Ok(Some(release("0.0.16")))]);
+        let s = Arc::new(svc(
+            DeploymentMode::Standalone,
+            true,
+            source,
+            Arc::new(lasts),
+        ));
+        let asked = tokio::time::Instant::now();
+        let status = s.check().await.unwrap();
+        assert!(status.update_available && status.staged_version.is_none());
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        tokio::time::sleep(2 * LONG).await;
+        assert_eq!(s.status().staged_version.as_deref(), Some("0.0.16"));
+    }
+
+    #[tokio::test]
+    async fn a_server_told_not_to_look_does_not_and_one_that_nobody_starts_does_not_stop() {
+        let config = UpdateServiceConfig {
+            build: resolve_build_version("0.0.15", ""),
+            mode: DeploymentMode::Standalone,
+            supervisor: None,
+            auto_update: false,
+            check_enabled: false,
+        };
+        let source = FakeSource::new(vec![Ok(Some(release("0.0.16")))]);
+        let s = UpdateService::new(config, source.clone(), Arc::<FakeInstaller>::default());
+        let s = Arc::new(s);
+        assert!(s.check().await.unwrap_err().contains("disabled"));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        s.check_now().await;
+        s.install_latest().await.unwrap();
+        assert!(s.may_restart().unwrap_err().contains("no supervisor"));
     }
 
     #[tokio::test(start_paused = true)]

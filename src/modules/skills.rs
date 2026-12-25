@@ -28,7 +28,6 @@ use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::hook_handlers::skill_cache;
 use crate::api::{PaginatedResponse, PaginationParams};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::DecisionNode;
@@ -36,6 +35,7 @@ use crate::neo4j::GraphStore;
 use crate::notes::retrieval_ledger::Trigger;
 use crate::notes::Note;
 use crate::skills::activation::SkillMatch;
+use crate::skills::cache::skill_cache;
 use crate::skills::detection::{
     detect_skill_candidates, generate_triggers_for_skills, jaccard_similarity, SkillDetectionConfig,
 };

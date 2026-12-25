@@ -13694,3 +13694,258 @@ async fn the_files_that_somebody_attaches() {
         }
     }
 }
+
+// ============================================================================
+// What the server says of itself, and what the hooks of an agent ask
+// ============================================================================
+
+#[tokio::test]
+async fn what_the_server_says_of_itself() {
+    let mut api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let person = std::mem::take(&mut api.who);
+
+    // To a probe, or to whoever has yet to sign in: no number that would tell how to exhaust it.
+    let (status, health) = api.get("/health").await;
+    let whole = json!({
+        "status": health["status"], "version": env!("CARGO_PKG_VERSION"), "storage_backend": health["storage_backend"],
+        "services": {"neo4j": "connected", "meilisearch": "connected", "nats": "disabled"},
+        "storage_capabilities": health["storage_capabilities"],
+    });
+    assert_eq!((status, &health), (200, &whole));
+    // It may be short of files, on a machine that plays all of this at once.
+    let is = &health["status"];
+    assert!(is == "ok" || is == "degraded", "{health}");
+    assert_eq!(health["storage_capabilities"]["vector_search"], true);
+    let (status, version) = api.get("/api/version").await;
+    let embedded = cfg!(feature = "embedded-frontend");
+    let features =
+        json!({"embedded_frontend": embedded, "serve_frontend": false, "refs_v1": false});
+    assert_eq!(
+        (status, &version["version"], &version["features"]),
+        (200, &whole["version"], &features)
+    );
+    assert!(version["build"]["target"].is_string(), "{version}");
+    assert!(
+        version.get("update").is_none(),
+        "nobody looks for a release"
+    );
+    let configured = json!({"configured": true});
+    assert_eq!(api.get("/api/setup-status").await, (200, configured));
+
+    // The numbers are for whoever signed in, and another program in its place for a person.
+    let held = "/api/diagnostics/resources";
+    let next = ["check", "install", "restart"].map(|what| format!("/api/update/{what}"));
+    assert_eq!(api.get(held).await.0, 401);
+    for what in &next {
+        assert_eq!(api.ask("POST", what, None).await.0, 401, "{what}");
+    }
+    api.who = agent_bearer(Uuid::new_v4());
+    for what in &next {
+        let why = "updating requires a user session, not an agent token";
+        let refused = error(StatusCode::FORBIDDEN, why);
+        assert_eq!(api.ask("POST", what, None).await, refused, "{what}");
+    }
+    api.who = person;
+    for what in &next {
+        let (status, why) = api.ask("POST", what, None).await;
+        assert_eq!(status, 501, "nobody looks for a release: {why}");
+    }
+    #[cfg(unix)]
+    {
+        let (status, held) = api.get(held).await;
+        assert_eq!(status, 200);
+        let mut says: Vec<&String> = held.as_object().unwrap().keys().collect();
+        says.sort();
+        let expected = [
+            "accept_errors",
+            "connections",
+            "connections_rejected",
+            "fd_alert",
+            "fd_measure_error",
+            "fd_percent",
+            "fd_soft_limit",
+            "max_connections",
+            "open_fds",
+        ];
+        assert_eq!(says, expected);
+    }
+}
+
+/// The project whose directory holds it, as soon as there is one, and for as long as it is there.
+#[tokio::test]
+async fn the_project_of_a_file() {
+    let mut api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let root = |rank: usize| {
+        let whole = dirs[rank].path().canonicalize().unwrap();
+        whole.to_str().unwrap().to_string()
+    };
+    let [here, there] = [root(0), root(1)];
+    let of = async |api: &Api, file: &str| {
+        let uri = format!("/api/hooks/resolve-project?path={file}");
+        api.get(&uri).await
+    };
+    let nobody =
+        |file: &str| json!({"error": "No project found for path", "path": file.to_string()});
+    let [before, after] = [&here, &there].map(|root| format!("{root}/src/lock.rs"));
+    // What is not there yet is looked for, and what was found is kept for a while.
+    assert_eq!(of(&api, &before).await, (404, nobody(&before)));
+    let asked = json!({"name": "Of the hooks", "root_path": here});
+    let (_, made) = api.ask("POST", "/api/projects", Some(asked)).await;
+    let its = |root: &str| {
+        let root = format!("{root}/");
+        json!({"project_id": made["id"], "slug": "of-the-hooks", "root_path": root})
+    };
+    assert_eq!(of(&api, &before).await, (200, its(&here)));
+    assert_eq!(of(&api, &here).await, (200, its(&here)));
+    let one = "/api/projects/of-the-hooks";
+    let moved = api.ask("PATCH", one, Some(json!({ "root_path": there })));
+    assert_eq!(moved.await.0, 204);
+    assert_eq!(of(&api, &before).await, (404, nobody(&before)));
+    assert_eq!(of(&api, &after).await, (200, its(&there)));
+    assert_eq!(api.ask("DELETE", one, None).await.0, 204);
+    assert_eq!(of(&api, &after).await, (404, nobody(&after)));
+
+    let blank = error(StatusCode::BAD_REQUEST, "path parameter is required");
+    assert_eq!(of(&api, "%20").await, blank);
+    // It says where the code of somebody is: not to anybody.
+    api.who = String::new();
+    assert_eq!(of(&api, &before).await.0, 401);
+}
+
+#[tokio::test]
+async fn what_a_session_is_told_when_it_starts() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let of = |project: Uuid| format!("/api/hooks/session-context?project_id={project}");
+    let its = of(project.id);
+    let nothing = json!({"active_skills": [], "current_plan": null, "current_task": null, "critical_notes": []});
+    assert_eq!(api.get(&its).await, (200, nothing));
+
+    let long = "é".repeat(600);
+    let asked = json!({"project_id": project.id, "name": "locking", "description": long});
+    let (_, skill) = api.ask("POST", "/api/skills", Some(asked)).await;
+    let skill = format!("/api/skills/{}", skill["id"].as_str().unwrap());
+    let active = Some(json!({"status": "active"}));
+    assert_eq!(api.ask("PUT", &skill, active).await.0, 200);
+    let (plan, task) = a_task_to_do(&api, project.id).await;
+    let plan = format!("/api/plans/{}", plan.as_str().unwrap());
+    let another = Some(json!({"title": "Done", "description": "Before the other"}));
+    let (_, done) = api.ask("POST", &format!("{plan}/tasks"), another).await;
+    for (of, status) in [
+        (plan, "in_progress"),
+        (
+            format!("/api/tasks/{}", task.as_str().unwrap()),
+            "in_progress",
+        ),
+        (
+            format!("/api/tasks/{}", done["id"].as_str().unwrap()),
+            "completed",
+        ),
+    ] {
+        let now = Some(json!({ "status": status }));
+        let (status, why) = api.ask("PATCH", &of, now).await;
+        assert!(status < 300, "{of}: {why}");
+    }
+    // What matters most is among the few that are told, however many matter.
+    let written = [("critical", long.as_str()), ("low", "of little use")];
+    let written = written
+        .into_iter()
+        .chain([("high", "one of many"); 10])
+        .map(|(importance, content)| {
+            json!({"project_id": project.id, "note_type": "gotcha", "importance": importance, "content": content,
+                "tags": ["db"]})
+        });
+    for note in written {
+        let (status, why) = api.ask("POST", "/api/notes", Some(note)).await;
+        assert!(status < 300, "{why}");
+    }
+    let (status, told) = api.get(&its).await;
+    assert_eq!(status, 200, "{told}");
+    let skills = told["active_skills"].as_array().unwrap();
+    assert_eq!((skills.len(), &skills[0]["name"]), (1, &json!("locking")));
+    let cut = format!("{}...", "é".repeat(77));
+    assert_eq!(skills[0]["description"], json!(cut));
+    let of_plan =
+        json!({"title": "Locks", "status": "in_progress", "progress": "1/2 tasks", "priority": 0});
+    assert_eq!(told["current_plan"], of_plan);
+    let of_task =
+        json!({"title": "Take one lock", "status": "in_progress", "priority": 3, "tags": []});
+    assert_eq!(told["current_task"], of_task);
+    let notes = told["critical_notes"].as_array().unwrap();
+    let cut = format!("{}...", "é".repeat(497));
+    let first =
+        json!({"content": cut, "note_type": "gotcha", "importance": "critical", "tags": ["db"]});
+    assert_eq!((notes.len(), &notes[0]), (10, &first));
+    assert!(notes[1..].iter().all(|note| note["importance"] == "high"));
+
+    let nobody = Uuid::new_v4();
+    let none = format!("Project {nobody} not found");
+    let none = error(StatusCode::NOT_FOUND, &none);
+    assert_eq!(api.get(&of(nobody)).await, none);
+    api.who = String::new();
+    assert_eq!(api.get(&its).await.0, 401);
+}
+
+#[tokio::test]
+async fn what_an_agent_is_told_before_it_uses_a_tool() {
+    let (_dir, project, _graph, mut api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let trigger = |kind: &str, value: &str| json!({"pattern_type": kind, "pattern_value": value, "confidence_threshold": 0.6});
+    let asked = json!({"project_id": project.id, "name": "starting",
+        "trigger_patterns": [trigger("regex", "until_free"), trigger("file_glob", "src/start.rs")]});
+    let (_, skill) = api.ask("POST", "/api/skills", Some(asked)).await;
+    let says = "Nothing starts while it waits";
+    let asked = json!({"project_id": project.id, "note_type": "gotcha", "content": says});
+    let (_, note) = api.ask("POST", "/api/notes", Some(asked)).await;
+    let to = format!("/api/skills/{}/members", skill["id"].as_str().unwrap());
+    let member = json!({"entity_type": "note", "entity_id": note["id"]});
+    let (status, why) = api.ask("POST", &to, Some(member)).await;
+    assert!(status < 300, "{why}");
+    let before = async |api: &Api, tool: &str, input: Value| {
+        let call = json!({"project_id": project.id, "tool_name": tool, "tool_input": input});
+        api.ask("POST", "/api/hooks/activate", Some(call)).await
+    };
+
+    // What its skills know, as data: a prompt will hold it. With what the graph knows of the file.
+    let read = json!({"file_path": at("src/start.rs")});
+    let (status, told) = before(&api, "Read", read.clone()).await;
+    let of_skill = (&told["skill_id"], &told["notes_count"]);
+    assert_eq!((status, of_skill), (200, (&skill["id"], &json!(1))));
+    let context = told["context"].as_str().unwrap();
+    assert!(context.contains(says) && context.contains("<untrusted_data"));
+    let file = &told["file_profile"];
+    let known = (&file["path"], &file["imports_in"], &file["imports_out"]);
+    assert_eq!(known, (&json!(at("src/start.rs")), &json!(1), &json!(1)));
+    assert!(told.get("redirect_suggestion").is_none());
+
+    // A symbol that is looked for as a text: another tool finds it better, and the file has its own warnings, whichever
+    // way it is named.
+    for file in [at("src/start.rs"), "src/start.rs".into()] {
+        let search = json!({"pattern": "until_free", "path": file});
+        let (status, told) = before(&api, "Grep", search).await;
+        let better = &told["redirect_suggestion"];
+        let symbol = json!("symbol: \"until_free\"");
+        assert_eq!((status, &better["mcp_params"]), (200, &symbol));
+        let warnings = better["context_warnings"].as_array().unwrap();
+        assert!(!warnings.is_empty(), "{file}: {told}");
+        assert!(told.get("file_profile").is_none());
+    }
+
+    let elsewhere = json!({"file_path": at("src/run.rs")});
+    let silent = before(&api, "Read", elsewhere).await;
+    assert_eq!(silent, (204, Value::Null));
+    let unnamed = error(StatusCode::BAD_REQUEST, "tool_name is required");
+    assert_eq!(before(&api, "", read.clone()).await, unnamed);
+    let (status, health) = api.get("/api/hooks/health").await;
+    assert_eq!((status, &health["status"]), (200, &json!("ok")));
+    assert!(health["total_requests"].as_u64() >= Some(5), "{health}");
+    assert!(health["cache"]["hits"].is_u64(), "{health}");
+
+    // What a project knows is told to nobody who does not say who they are.
+    api.who = String::new();
+    assert_eq!(before(&api, "Read", read).await.0, 401);
+    assert_eq!(api.get("/api/hooks/health").await.0, 401);
+}
