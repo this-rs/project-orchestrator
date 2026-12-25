@@ -689,7 +689,7 @@ jobs:
           --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
           --test prompt_completeness --test routing_metamorphic --test parity_chat
           --test t04a_identite_et_ordre_rpc --test desktop_acl
-          --test neo4j_dropped_query --test api_contract
+          --test neo4j_driver --test api_contract
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
@@ -751,7 +751,7 @@ jobs:
       #   routing_metamorphic: RoutingProvider invariance harness
       #   desktop_acl: desktop command grants checked against the manifest
       #   t04a_identite_et_ordre_rpc: T04a — identité métier + forme/corrélation des ids JSON-RPC (pur logiciel, aucun service)
-      #   neo4j_dropped_query: a dropped query must not answer the next one (vendor/neo4rs/PATCH.md)
+      #   neo4j_driver: what our copy of the Neo4j driver corrects (vendor/neo4rs/PATCH.md)
       # Deliberately NOT run here (all #[ignore]d, need live resources):
       #   mcp_federation_integration: real remote MCP servers over the network
       # (cancel-tools / cancel-task end to end run in the lib step above: src/chat/cancel_e2e_tests.rs,
