@@ -3,6 +3,7 @@
 use crate::neo4j::traits::*;
 
 pub mod context;
+mod indexing;
 pub mod planner;
 pub mod runner;
 pub mod topology_hook;

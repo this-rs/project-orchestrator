@@ -654,10 +654,10 @@ List all projects.
 **Query Parameters:**
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `search` | string | Search in name/description |
+| `search` | string | Search in name, slug and description |
 | `limit` | integer | Max items |
 | `offset` | integer | Items to skip |
-| `sort_by` | string | `name` or `created_at` |
+| `sort_by` | string | `name`, `created_at` or `last_synced` |
 | `sort_order` | string | `asc` or `desc` |
 
 ```bash
@@ -677,7 +677,9 @@ curl -H "Authorization: Bearer <JWT>" \
       "profile": "software",
       "description": "Project description",
       "created_at": "2024-01-15T10:00:00Z",
-      "last_synced": "2024-01-15T10:30:00Z"
+      "last_synced": "2024-01-15T10:30:00Z",
+      "file_count": 127,
+      "plan_count": 3
     }
   ],
   "total": 1,
@@ -707,10 +709,10 @@ curl -X POST http://localhost:8080/api/projects \
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | Yes | Project name |
-| `root_path` | string | No | Absolute path to codebase. Omit (or `null`) for a `work` project; it is then returned as `null` and sync is a no-op |
+| `root_path` | string | No | Absolute path to codebase (`~` is expanded): its code is read, then watched. Omit (or `null`) for a `work` project; it is then returned as `null` and sync is a no-op |
 | `profile` | string | No | `software` (default) or `work`. Projects created before profiles existed are `software` |
 | `description` | string | No | Project description |
-| `slug` | string | No | URL-safe identifier (auto-generated) |
+| `slug` | string | No | What names the project in a path: no spaces, `/`, `\`, `?`, `#` or `%`. That of the name when it is not said |
 
 **Response:** Created project object.
 
@@ -734,7 +736,7 @@ curl -X PATCH http://localhost:8080/api/projects/my-project \
   -d '{"description": "Updated description", "name": "New Name"}'
 ```
 
-**Updatable Fields:** `name`, `description`, `root_path` (an empty string clears it), `profile`
+**Updatable Fields:** `name`, `description` (`null` clears it), `root_path` (an empty string clears it; the code of a new directory is read, then watched), `profile`
 
 ### DELETE /api/projects/{slug} -- Protected
 
@@ -747,7 +749,7 @@ curl -X DELETE -H "Authorization: Bearer <JWT>" \
 
 ### POST /api/projects/{slug}/sync -- Protected
 
-Sync project files to the knowledge graph.
+Sync project files to the knowledge graph. What did not change is skipped, unless `?force=true`.
 
 ```bash
 curl -X POST -H "Authorization: Bearer <JWT>" \
@@ -758,9 +760,17 @@ curl -X POST -H "Authorization: Bearer <JWT>" \
 ```json
 {
   "files_synced": 127,
-  "duration_ms": 1500
+  "files_skipped": 12,
+  "files_deleted": 1,
+  "symbols_deleted": 4,
+  "errors": 0
 }
 ```
+
+`skipped_reason` says why when there was nothing to read: the project has no directory, or it is not there.
+
+A sync goes on to its end when nobody waits for it any more. One that lasts for more than 45 seconds answers
+`202 {"status": "running", "reason": "…"}`: `last_synced` changes when it is done, and a `project` `synced` event is sent.
 
 ### GET /api/projects/{slug}/plans -- Protected
 
@@ -2419,7 +2429,7 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### POST /api/sync -- Protected
 
-Manually sync a directory.
+Manually sync a directory: that of a project, one inside it, or one of no project.
 
 ```bash
 curl -X POST http://localhost:8080/api/sync \
@@ -2427,6 +2437,9 @@ curl -X POST http://localhost:8080/api/sync \
   -H "Content-Type: application/json" \
   -d '{"path": "/path/to/project", "project_id": "optional-uuid"}'
 ```
+
+The answer is that of `POST /api/projects/{slug}/sync`. The files of the project that are outside of `path` stay as they
+are, and a `path` that is not in the directory of the project is refused (400).
 
 ### GET /api/watch -- Protected
 
@@ -2439,18 +2452,19 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### POST /api/watch -- Protected
 
-Start file watcher.
+Watch the code of a project (`project_id`), or a directory of no project (`path`). With both, `path` is a directory of
+the project.
 
 ```bash
 curl -X POST http://localhost:8080/api/watch \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"path": "/path/to/project"}'
+  -d '{"project_id": "uuid"}'
 ```
 
 ### DELETE /api/watch -- Protected
 
-Stop file watcher.
+Stop watching: everything, or one project with `?project_id=uuid`.
 
 ```bash
 curl -X DELETE -H "Authorization: Bearer <JWT>" \

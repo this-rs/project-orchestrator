@@ -454,8 +454,8 @@ Administrative operations: sync, watch, Knowledge Fabric, maintenance.
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `sync_directory` | Manual directory sync | `path`, `project_id` |
-| `start_watch` | Start file watcher | `path`, `project_id` |
+| `sync_directory` | Manual directory sync | `path`, `project_id` (`path` is then its directory, or one inside it) |
+| `start_watch` | Start file watcher | `project_id`, or `path` for code of no project |
 | `stop_watch` | Stop file watcher | — |
 | `watch_status` | Get watcher status | — |
 

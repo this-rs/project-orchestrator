@@ -146,6 +146,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | protocoles, ce dont ils sont faits, celui qu'un moment demande, et leurs exécutions | 20 | 25/12 |
 | RFC, et la vie que mène chacune | 3 | 25/12 |
 | exécutions des plans, ce qu'elles coûtent, et ce qui les lance | 22 | 25/12 |
+| projets, la lecture et la surveillance de leur code, et où en est leur travail | 10 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

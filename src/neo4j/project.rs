@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{Neo4jClient, WhereBuilder};
+use super::client::{Neo4jClient, WhereBuilder, WhereParam};
 use super::file_uid::{
     canonical_path_update, canonical_root, declared_root_of, try_canonical_root, PathPolicy,
 };
@@ -753,7 +753,12 @@ impl Neo4jClient {
         sort_order: &str,
     ) -> Result<(Vec<ProjectNode>, usize)> {
         let mut where_builder = WhereBuilder::new();
-        where_builder.add_search_filter("p", search);
+        if let Some(words) = search.filter(|words| !words.trim().is_empty()) {
+            where_builder.add_bound(
+                "any(said IN [p.name, p.slug, p.description] WHERE toLower(said) CONTAINS {})",
+                WhereParam::Str(words.to_lowercase()),
+            );
+        }
 
         let where_clause = where_builder.build();
         let order_field = match sort_by {

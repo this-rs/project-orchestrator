@@ -31,7 +31,7 @@
 %%                             sync_file_for_project_with_options (1 evenement), is_first_sync
 %%   src/refs/registry.rs    — classify_events : Ingestion => Excluded(INFRA)
 %%   src/api/ws_handlers.rs  — forward CRUD immediat, filtre ?entity_types=
-%%   src/api/project_handlers.rs — Project/Synced (compteurs identiques, autre sujet)
+%%   src/orchestrator/indexing.rs — Project/Synced (compteurs identiques, autre sujet)
 %%   Tests : src/events/ingestion.rs (5 tests unitaires), tests/realtime_contract.rs
 %%           (ingestion_progress_matches_the_contract)
 %% ---
@@ -53,7 +53,7 @@ flowchart TD
         L4["⚪ amont / autre domaine"]
     end
 
-    CALLER["⚪ Appelants<br/>POST /api/projects/{slug}/sync (project_handlers)<br/>sync incremental post-commit (api/handlers create_commit)<br/>watcher (orchestrator/watcher)"]
+    CALLER["⚪ Appelants<br/>index_project (orchestrator/indexing) : POST /api/projects/{slug}/sync, POST /api/sync, projet cree ou deplace<br/>sync incremental post-commit (modules/commits)<br/>watcher (orchestrator/watcher)"]
 
     subgraph SYNC["sync_directory_for_project_with_options (orchestrator/runner.rs)"]
         direction TB

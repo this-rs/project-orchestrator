@@ -11,8 +11,7 @@
 use crate::neo4j::traits::*;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::Router;
@@ -25,7 +24,6 @@ use super::{add, create, list, serve};
 use super::{Add, Create, Domain, Entity, List, NoFilter, Resource, Result, Written};
 use crate::api::handlers::OrchestratorState;
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::graph::guard::Cooldown;
 use crate::graph::ReinforcementPayload;
 use crate::neo4j::models::{
     deserialize_files_changed, CoChangePair, CoChanger, CommitFileInfo, CommitNode,
@@ -34,7 +32,6 @@ use crate::neo4j::models::{
 use crate::neo4j::GraphStore;
 use crate::orchestrator::Orchestrator;
 use crate::protocol::hooks::spawn_event_triggered_protocols;
-use crate::skills::activation::reconstruct_knowledge_links;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -247,26 +244,7 @@ async fn sync(
     }
     orchestrator.analytics_debouncer().trigger(project);
     orchestrator.co_change_debouncer().trigger(project);
-
-    // A pass over the whole project: a burst of commits asks for one.
-    static RECONSTRUCTIONS: LazyLock<Cooldown> =
-        LazyLock::new(|| Cooldown::new(Duration::from_secs(600)));
-    if !RECONSTRUCTIONS.try_start(project) {
-        tracing::debug!(%project, "Post-commit knowledge reconstruction skipped (cooldown)");
-        return;
-    }
-    match reconstruct_knowledge_links(store, project).await {
-        Ok(made) if made.notes_linked > 0 || made.affects_created > 0 => tracing::info!(
-            %project,
-            notes_linked = made.notes_linked,
-            affects_created = made.affects_created,
-            "Post-commit knowledge reconstruction"
-        ),
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(%project, %error, "Post-commit knowledge reconstruction failed")
-        }
-    }
+    orchestrator.link_knowledge_in_turn(project).await;
 }
 
 struct Files(Arc<dyn GraphStore>);

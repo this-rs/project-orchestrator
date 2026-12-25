@@ -560,28 +560,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Projects (multi-project support)
         // ================================================================
         .route(
-            "/api/projects",
-            get(project_handlers::list_projects).post(project_handlers::create_project),
-        )
-        .route(
-            "/api/projects/{slug}",
-            get(project_handlers::get_project)
-                .patch(project_handlers::update_project)
-                .delete(project_handlers::delete_project),
-        )
-        .route(
-            "/api/projects/{slug}/sync",
-            post(project_handlers::sync_project),
-        )
-        .route(
-            "/api/projects/{slug}/plans",
-            get(project_handlers::list_project_plans),
-        )
-        .route(
-            "/api/projects/{slug}/code/search",
-            get(project_handlers::search_project_code),
-        )
-        .route(
             "/api/projects/{slug}/graph",
             get(project_handlers::get_project_graph),
         )
@@ -600,11 +578,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/projects/{slug}/auto-roadmap",
             get(project_handlers::get_auto_roadmap),
-        )
-        .route(
-            "/api/projects/{slug}/scaffolding",
-            get(project_handlers::get_scaffolding_level)
-                .put(project_handlers::set_scaffolding_level),
         )
         // ================================================================
         // Epistemic layer: standing, revision, contradiction, deduction
@@ -758,11 +731,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/vault/agent/available",
             get(vault_handlers::agent_available),
         )
-        // Roadmap (aggregated view), by id or by slug
-        .route(
-            "/api/projects/{project}/roadmap",
-            get(handlers::get_project_roadmap),
-        )
         // ================================================================
         // Plans (global or legacy)
         // ================================================================
@@ -838,9 +806,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             get(super::attention_aggregate::get_live_agents),
         )
         .route("/api/retrieval-ledger", get(handlers::get_retrieval_ledger))
-        // Sync
-        .route("/api/sync", post(handlers::sync_directory))
-        .route("/api/progress", get(handlers::get_progress_batch))
         // Backfill TOUCHES from git history
         .route(
             "/api/projects/{project_slug}/backfill-touches",
@@ -854,15 +819,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // DEPRECATED: Use NATS for inter-process events. Kept for backward
         // compatibility. Protected: it injects events into the bus.
         .route("/internal/events", post(handlers::receive_event))
-        // ================================================================
-        // File Watcher (auto-sync on file changes)
-        // ================================================================
-        .route(
-            "/api/watch",
-            get(handlers::watch_status)
-                .post(handlers::start_watch)
-                .delete(handlers::stop_watch),
-        )
         // EventReactor status
         .route("/api/reactor/status", get(handlers::reactor_status))
         // ================================================================

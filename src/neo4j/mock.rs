@@ -7822,12 +7822,11 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn link_file_to_project(&self, file_path: &str, project_id: Uuid) -> Result<()> {
-        self.project_files
-            .write()
-            .await
-            .entry(project_id)
-            .or_default()
-            .push(file_path.to_string());
+        let mut files = self.project_files.write().await;
+        let files = files.entry(project_id).or_default();
+        if !files.iter().any(|path| path == file_path) {
+            files.push(file_path.to_string());
+        }
         Ok(())
     }
 
@@ -7848,9 +7847,12 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn batch_upsert_files(&self, files: &[FileNode]) -> Result<()> {
-        let mut store = self.files.write().await;
         for file in files {
-            store.insert(file.path.clone(), file.clone());
+            self.upsert_file(file).await?;
+            // What a sync writes is of its project for every read of this store.
+            if let Some(project_id) = file.project_id {
+                self.link_file_to_project(&file.path, project_id).await?;
+            }
         }
         Ok(())
     }
@@ -12413,8 +12415,7 @@ impl ReleaseStore for MockGraphStore {
         sort_order: &str,
     ) -> Result<(Vec<ProjectNode>, usize)> {
         let projects = self.projects.read().await;
-        // Same as Neo4j's `add_search_filter("p", …)`: a case-insensitive CONTAINS on the
-        // description only (projects have no `title`), and a blank search is no search.
+        // As in Neo4j: a blank search is no search.
         let recherche = search
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_lowercase());
@@ -12422,10 +12423,10 @@ impl ReleaseStore for MockGraphStore {
             .values()
             .filter(|p| match &recherche {
                 None => true,
-                Some(q) => p
-                    .description
-                    .as_deref()
-                    .is_some_and(|d| d.to_lowercase().contains(q.as_str())),
+                Some(q) => [Some(&p.name), Some(&p.slug), p.description.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|said| said.to_lowercase().contains(q.as_str())),
             })
             .cloned()
             .collect();

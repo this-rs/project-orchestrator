@@ -27,6 +27,7 @@ pub(crate) mod decisions;
 mod environments;
 mod event_triggers;
 mod foundation;
+mod indexing;
 mod lifecycle_hooks;
 pub mod milestones;
 pub(crate) mod neurons;
@@ -34,12 +35,14 @@ mod notes;
 mod personas;
 pub(crate) mod plan_runs;
 pub(crate) mod plans;
+mod projects;
 mod protocol_runs;
 mod protocols;
 mod registry;
 mod releases;
 pub mod resources;
 mod rfcs;
+mod roadmap;
 mod runner_feedback;
 mod skills;
 mod tasks;
@@ -109,6 +112,9 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         rfcs::domain(state),
         plan_runs::domain(state),
         triggers::domain(state),
+        projects::domain(state),
+        indexing::domain(state),
+        roadmap::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

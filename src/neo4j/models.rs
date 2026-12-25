@@ -3548,6 +3548,33 @@ mod tests {
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
 
+    // ── Projects ──
+
+    #[test]
+    fn a_project_from_before_the_profiles_has_code() {
+        let mut said = serde_json::to_value(crate::test_helpers::test_project()).unwrap();
+        said.as_object_mut().unwrap().remove("profile");
+        let read = |said: &serde_json::Value| serde_json::from_value::<ProjectNode>(said.clone());
+        assert_eq!(read(&said).unwrap().profile, ProjectProfile::Software);
+
+        // No directory is said by a `null`, by nothing, or by an empty text.
+        said["root_path"] = serde_json::Value::Null;
+        assert_eq!(read(&said).unwrap().root_path_opt(), None);
+        said.as_object_mut().unwrap().remove("root_path");
+        let project = read(&said).unwrap();
+        assert_eq!(project.root_path_opt(), None);
+        assert_eq!(project.root_path, "");
+        let said = serde_json::to_value(&project).unwrap();
+        assert!(said["root_path"].is_null());
+    }
+
+    #[test]
+    fn a_profile_is_read_whatever_its_case() {
+        assert_eq!("work".parse(), Ok(ProjectProfile::Work));
+        assert_eq!(" Software ".parse(), Ok(ProjectProfile::Software));
+        assert!("nope".parse::<ProjectProfile>().is_err());
+    }
+
     // ── FeatureGraphEntity enrichment ──
 
     #[test]
