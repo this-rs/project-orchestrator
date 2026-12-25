@@ -23,7 +23,6 @@ use super::provider_handlers;
 use super::quota_handlers;
 use super::reason_handlers;
 use super::refs_handlers;
-use super::rfc_handlers;
 use super::routing_handlers;
 use super::sharing_handlers;
 use super::team_handlers;
@@ -1233,23 +1232,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Chat references: suggestions for the `#` picker (additive, read-only)
         .route("/api/refs/search", get(refs_handlers::search_refs))
         .route("/api/refs/kinds", get(refs_handlers::ref_kinds))
-        // ================================================================
-        // RFCs (Notes with note_type=rfc, frontend-friendly API)
-        // ================================================================
-        .route(
-            "/api/rfcs",
-            get(rfc_handlers::list_rfcs).post(rfc_handlers::create_rfc),
-        )
-        .route(
-            "/api/rfcs/{rfc_id}",
-            get(rfc_handlers::get_rfc)
-                .patch(rfc_handlers::update_rfc)
-                .delete(rfc_handlers::delete_rfc),
-        )
-        .route(
-            "/api/rfcs/{rfc_id}/transition",
-            post(rfc_handlers::transition_rfc),
-        )
         // ================================================================
         // Reasoning Tree
         // ================================================================

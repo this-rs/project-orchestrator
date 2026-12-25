@@ -54,7 +54,6 @@ pub mod refs_handlers;
 mod refs_ws_tests;
 #[cfg(test)]
 mod retrieval_ledger_tests;
-pub mod rfc_handlers;
 #[cfg(test)]
 mod roadmap_tests;
 pub mod routes;

@@ -19671,12 +19671,12 @@ impl ProtocolRunStore for MockGraphStore {
         // Atomic concurrency guard: reject if a Running run already exists
         // for this protocol. Check and insert happen within the same write
         // lock, so there's no TOCTOU window.
-        // Child runs (with parent_run_id) are exempt — the parent manages exclusion.
-        if run.parent_run_id.is_none() {
+        // A child is exempt (its parent manages the exclusion), and so is the run of an RFC.
+        if run.is_exclusive() {
             let has_running = store.values().any(|r| {
                 r.protocol_id == run.protocol_id
                     && r.status == crate::protocol::RunStatus::Running
-                    && r.parent_run_id.is_none()
+                    && r.is_exclusive()
             });
             if has_running {
                 anyhow::bail!(

@@ -29,6 +29,7 @@ pub mod generator;
 pub mod guard;
 pub mod hooks;
 pub mod models;
+pub mod rfc;
 pub mod routing;
 pub mod runner;
 #[cfg(test)]

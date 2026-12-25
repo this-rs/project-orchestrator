@@ -730,12 +730,12 @@ note(action: "create", project_id, note_type: "rfc", content: "...", importance:
 - **Alternatives**: Other options considered and why they were rejected
 - **Impact**: Affected files, components, breaking changes, migration path
 
-**RFC lifecycle**: `draft` → `proposed` → `accepted` → `implemented` (or `rejected`)
+**RFC lifecycle**: `draft` → `proposed` → `under_review` → `accepted` → `planning` → `in_progress` → `implemented` (or `rejected`, `superseded`)
 
 **RFC MCP actions:**
 - `note(action: "list_rfcs", project_id)` — list all RFCs with their current lifecycle state
 - `note(action: "get_rfc_status", note_id)` — get detailed RFC status (current state, protocol run)
-- `note(action: "advance_rfc", note_id, trigger)` — fire a lifecycle transition (e.g., trigger: "propose", "accept", "implement", "reject")
+- `note(action: "advance_rfc", note_id, trigger)` — one state further: `propose`, `submit_review`, `accept`, `start_planning`, `start_work`, `complete`; else `revise`, `replan`, `reject`, `supersede`. The answer tells the `available_transitions`
 
 **Rules:**
 - Check `list_rfcs` during warm-up — never start work that conflicts with an in-flight RFC

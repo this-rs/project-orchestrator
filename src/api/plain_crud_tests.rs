@@ -5356,10 +5356,7 @@ async fn a_protocol_runs() {
     // From a state to the next: what does not apply is told, and it stays where it is.
     let fire = |trigger: &str| Some(json!({"trigger": trigger}));
     let (status, stays) = api.ask("POST", &of(&run, "transition"), fire("fly")).await;
-    let why = format!(
-        "No transition found from state {} with trigger 'fly'",
-        state("begin").as_str().unwrap()
-    );
+    let why = "No transition found from state begin with trigger 'fly' (it can: go)";
     let expected = json!({
         "success": false, "current_state": state("begin"), "current_state_name": "begin", "run_completed": false,
         "status": "running", "error": why,
@@ -5703,4 +5700,517 @@ async fn a_protocol_runs_in_another() {
         api.ask("POST", &inner, with(&nobody)).await,
         error(StatusCode::NOT_FOUND, &lost)
     );
+}
+
+#[tokio::test]
+async fn the_rfcs() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/rfcs";
+    let one = |rfc: &Value| format!("{all}/{}", rfc["id"].as_str().unwrap());
+    let go = |action: &str| Some(json!({"action": action}));
+    let why = json!([{"title": "Why", "content": "it is slow"}, {"title": "How", "content": "with a cache"}]);
+
+    // Written, listed, read: a note, which says where it stands.
+    let asked = json!({"title": "A cache", "sections": why, "importance": "high", "tags": ["perf"], "project_id": project.id});
+    let (status, rfc) = api.ask("POST", all, Some(asked)).await;
+    let whole = json!({
+        "id": rfc["id"], "title": "A cache", "status": "draft", "importance": "high", "sections": why,
+        "protocol_run_id": null, "current_state": null, "created_at": rfc["created_at"], "updated_at": null,
+        "created_by": "api", "tags": ["perf"],
+    });
+    assert_eq!((status, &rfc), (201, &whole));
+    api.said("note", "created", &rfc["id"], |e| {
+        e["project_id"] == json!(project.id)
+    });
+    assert_eq!(api.get(&one(&rfc)).await, (200, whole.clone()));
+    let (_, bare) = api
+        .ask("POST", all, Some(json!({"title": "Bare", "sections": []})))
+        .await;
+    assert_eq!(
+        (&bare["importance"], &bare["tags"]),
+        (&json!("medium"), &json!([]))
+    );
+    let titles = |page: &Value| {
+        let mut titles: Vec<String> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["title"].as_str().unwrap().to_string())
+            .collect();
+        titles.sort_unstable();
+        titles
+    };
+    for (asked, found) in [
+        ("", vec!["A cache", "Bare"]),
+        ("?importance=high", vec!["A cache"]),
+        ("?status=draft", vec!["A cache", "Bare"]),
+        ("?status=accepted", vec![]),
+        ("?status=&importance=medium", vec!["Bare"]),
+        (&format!("?project_id={}", project.id), vec!["A cache"]),
+    ] {
+        let (status, page) = api.get(&format!("{all}{asked}")).await;
+        assert_eq!(
+            (status, titles(&page), &page["total"]),
+            (
+                200,
+                found.iter().map(|t| t.to_string()).collect(),
+                &json!(found.len())
+            ),
+            "{asked}"
+        );
+    }
+    let (_, page) = api.get(&format!("{all}?limit=1&offset=1")).await;
+    let said = ["limit", "offset", "total", "has_more"].map(|f| page[f].clone());
+    assert_eq!(
+        (json!(said), page["items"].as_array().unwrap().len()),
+        (json!([1, 1, 2, false]), 1)
+    );
+
+    // What is told changes.
+    let how = json!([{"title": "How", "content": "with two"}]);
+    for (change, now) in [
+        (
+            json!({"title": "Two caches"}),
+            json!(["Two caches", why, "high", ["perf"]]),
+        ),
+        (
+            json!({"sections": how, "importance": "low"}),
+            json!(["Two caches", how, "low", ["perf"]]),
+        ),
+        (
+            json!({"tags": ["io"]}),
+            json!(["Two caches", how, "low", ["io"]]),
+        ),
+    ] {
+        let (status, changed) = api.ask("PATCH", &one(&rfc), Some(change)).await;
+        let said = ["title", "sections", "importance", "tags"].map(|f| changed[f].clone());
+        assert_eq!(
+            (status, json!(said), &changed["status"]),
+            (200, now, &json!("draft"))
+        );
+        assert_eq!(api.get(&one(&rfc)).await.1["title"], "Two caches");
+        api.said("note", "updated", &rfc["id"], |e| {
+            e["project_id"] == json!(project.id)
+        });
+    }
+
+    // What says nothing, or nothing that is known, is refused, and nothing is written.
+    let written = |what: Value| {
+        let mut rfc = json!({"title": "x", "sections": [], "project_id": project.id});
+        rfc.as_object_mut()
+            .unwrap()
+            .extend(what.as_object().unwrap().clone());
+        Some(rfc)
+    };
+    let nowhere = Uuid::new_v4();
+    let empty = "title cannot be empty";
+    let whim = "Unknown importance level: whim";
+    let at = one(&rfc);
+    for (method, at, body, status, why) in [
+        (
+            "POST",
+            all,
+            written(json!({"title": " "})),
+            StatusCode::BAD_REQUEST,
+            empty,
+        ),
+        (
+            "POST",
+            all,
+            written(json!({"importance": "whim"})),
+            StatusCode::BAD_REQUEST,
+            whim,
+        ),
+        (
+            "POST",
+            all,
+            written(json!({"project_id": nowhere})),
+            StatusCode::NOT_FOUND,
+            &format!("Project {nowhere} not found"),
+        ),
+        (
+            "PATCH",
+            &at,
+            Some(json!({"title": ""})),
+            StatusCode::BAD_REQUEST,
+            empty,
+        ),
+        (
+            "PATCH",
+            &at,
+            Some(json!({"importance": "whim"})),
+            StatusCode::BAD_REQUEST,
+            whim,
+        ),
+        (
+            "GET",
+            &format!("{all}?importance=whim"),
+            None,
+            StatusCode::BAD_REQUEST,
+            whim,
+        ),
+    ] {
+        assert_eq!(api.ask(method, at, body).await, error(status, why));
+    }
+    assert_eq!(api.get(all).await.1["total"], 2);
+    assert_eq!(api.since(), Vec::<Value>::new());
+
+    // One that was written as a note has its title in its first heading, or none, and keeps what it says.
+    let write =
+        |content: &str| json!({"project_id": project.id, "note_type": "rfc", "content": content});
+    for (content, title) in [
+        ("# RFC — Locks\n\nWhy", "Locks"),
+        ("Why\n## RFC: Locks\nHow", "Locks"),
+        ("## Fewer locks", "Fewer locks"),
+        ("no heading", "Untitled RFC"),
+    ] {
+        let (_, note) = api.ask("POST", "/api/notes", Some(write(content))).await;
+        let (status, read) = api.get(&one(&note)).await;
+        let sections = json!([{"title": "Content", "content": content}]);
+        assert_eq!(
+            (status, &read["title"], &read["sections"]),
+            (200, &json!(title), &sections)
+        );
+        let (_, page) = api
+            .get(&format!("{all}?status=draft&project_id={}", project.id))
+            .await;
+        assert_eq!(page["total"], 2);
+        let (_, renamed) = api
+            .ask("PATCH", &one(&note), Some(json!({"title": "No lock"})))
+            .await;
+        assert_eq!(
+            (&renamed["title"], &renamed["sections"]),
+            (&json!("No lock"), &sections)
+        );
+        assert_eq!(api.ask("DELETE", &one(&note), None).await.0, 204);
+    }
+
+    // It lives: each step says what can come next. The protocol of its life is made with the first one.
+    api.since();
+    let (status, proposed) = api
+        .ask("POST", &format!("{}/transition", one(&rfc)), go("propose"))
+        .await;
+    let run = proposed["protocol_run_id"].clone();
+    assert_eq!(
+        (status, &proposed["status"], &proposed["current_state"]),
+        (200, &json!("proposed"), &json!("proposed"))
+    );
+    assert_eq!(proposed["tags"], json!(["io"]));
+    let told = api.since();
+    has_said(&told, "protocol_run", "updated", &run, |e| {
+        let said = ["status", "trigger", "run_completed"].map(|f| e["payload"][f].clone());
+        json!(said) == json!(["running", "propose", false]) && e["project_id"] == json!(project.id)
+    });
+    assert!(
+        told.iter()
+            .any(|e| e["entity_id"] == rfc["id"] && e["action"] == "updated"),
+        "{told:#?}"
+    );
+    assert_eq!(api.get(&one(&rfc)).await, (200, proposed.clone()));
+    let mut next: Vec<[Value; 3]> = proposed["available_transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| ["trigger", "target_state", "guard"].map(|f| t[f].clone()))
+        .collect();
+    next.sort_by_key(|t| t[0].as_str().unwrap().to_string());
+    let expected = json!([
+        ["reject", "rejected", null],
+        ["submit_review", "under_review", null],
+        ["supersede", "superseded", null]
+    ]);
+    assert_eq!(json!(next), expected);
+    let (_, page) = api.get(&format!("{all}?status=proposed")).await;
+    assert_eq!(
+        (titles(&page), &page["items"][0]["current_state"]),
+        (vec!["Two caches".to_string()], &json!("proposed"))
+    );
+    assert_eq!(page["items"][0].get("available_transitions"), None);
+    let (status, refused) = api
+        .ask("POST", &format!("{}/transition", one(&rfc)), go("fly"))
+        .await;
+    let can = "No transition found from state proposed with trigger 'fly' (it can: reject, submit_review, supersede)";
+    assert_eq!((status, refused), error(StatusCode::BAD_REQUEST, can));
+    for (action, state) in [
+        ("submit_review", "under_review"),
+        ("revise", "draft"),
+        ("propose", "proposed"),
+        ("submit_review", "under_review"),
+        ("accept", "accepted"),
+        ("start_planning", "planning"),
+        ("start_work", "in_progress"),
+        ("replan", "planning"),
+        ("start_work", "in_progress"),
+        ("complete", "implemented"),
+    ] {
+        let (status, now) = api
+            .ask("POST", &format!("{}/transition", one(&rfc)), go(action))
+            .await;
+        let said = (
+            &now["current_state"],
+            &now["status"],
+            &now["protocol_run_id"],
+        );
+        assert_eq!(
+            (status, said),
+            (200, (&json!(state), &json!(state), &run)),
+            "{action}"
+        );
+    }
+    let (_, done) = api.get(&one(&rfc)).await;
+    assert_eq!(
+        (&done["status"], done.get("available_transitions")),
+        (&json!("implemented"), None)
+    );
+    let late = api
+        .ask(
+            "POST",
+            &format!("{}/transition", one(&rfc)),
+            go("supersede"),
+        )
+        .await;
+    let ended = "Run is not active (status: completed). Cannot fire transition.";
+    assert_eq!(late, error(StatusCode::BAD_REQUEST, ended));
+    let nowhere = api
+        .ask("POST", &format!("{}/transition", one(&bare)), go("propose"))
+        .await;
+    let homeless = "RFC has no project_id — cannot find rfc-lifecycle protocol";
+    assert_eq!(nowhere, error(StatusCode::BAD_REQUEST, homeless));
+
+    // What goes, and what is no RFC.
+    assert_eq!(
+        api.ask("DELETE", &one(&rfc), None).await,
+        (204, Value::Null)
+    );
+    let (_, tip) = api
+        .ask(
+            "POST",
+            "/api/notes",
+            Some(json!({"project_id": project.id, "note_type": "tip", "content": "x"})),
+        )
+        .await;
+    for it in [&rfc, &tip] {
+        let lost = error(
+            StatusCode::NOT_FOUND,
+            &format!("RFC {} not found", it["id"].as_str().unwrap()),
+        );
+        for (method, what, body) in [
+            ("GET", "", None),
+            ("PATCH", "", Some(json!({"title": "x"}))),
+            ("DELETE", "", None),
+            ("POST", "/transition", go("propose")),
+        ] {
+            assert_eq!(
+                api.ask(method, &format!("{}{what}", one(it)), body).await,
+                lost,
+                "{method} {what}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_rfc_has_a_life_of_its_own() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let id = |of: &Value, what: &str| of[what].as_str().unwrap().to_string();
+    let one = |rfc: &Value| format!("/api/rfcs/{}", id(rfc, "id"));
+    let step = |rfc: &Value| format!("{}/transition", one(rfc));
+    let run = |rfc: &Value| format!("/api/protocols/runs/{}", id(rfc, "protocol_run_id"));
+    let go = |action: &str| Some(json!({"action": action}));
+    let stands =
+        |rfc: &Value| ["status", "current_state"].map(|f| rfc[f].as_str().unwrap().to_string());
+    let rfc = |title: &str| Some(json!({"title": title, "sections": [], "project_id": project.id}));
+    let note = |tags: &[&str]| {
+        Some(json!({
+            "project_id": project.id, "note_type": "rfc", "content": "# Locks", "tags": tags,
+        }))
+    };
+
+    // Two first steps at once, in a project that has no protocol yet: one protocol, and two runs of it.
+    let (_, a) = api.ask("POST", "/api/rfcs", rfc("a")).await;
+    let (_, b) = api.ask("POST", "/api/rfcs", rfc("b")).await;
+    let (at_a, at_b) = (step(&a), step(&b));
+    let ((of_a, a), (of_b, b)) = tokio::join!(
+        api.ask("POST", &at_a, go("propose")),
+        api.ask("POST", &at_b, go("propose"))
+    );
+    assert_eq!(
+        (of_a, of_b, stands(&a), stands(&b)),
+        (
+            200,
+            200,
+            ["proposed", "proposed"].map(String::from),
+            ["proposed", "proposed"].map(String::from)
+        )
+    );
+    assert_ne!(run(&a), run(&b));
+    let (_, protocols) = api
+        .get(&format!("/api/protocols?project_id={}", project.id))
+        .await;
+    assert_eq!(
+        (&protocols["total"], &protocols["items"][0]["name"]),
+        (&json!(1), &json!("rfc-lifecycle"))
+    );
+
+    // From then on an RFC lives as soon as it is written, as a note too, and where it says that it stands.
+    let (_, c) = api.ask("POST", "/api/rfcs", rfc("c")).await;
+    assert_eq!(stands(&c), ["draft", "draft"].map(String::from));
+    let next = |rfc: &Value| {
+        let next = rfc["available_transitions"].as_array().unwrap();
+        let mut next: Vec<String> = next.iter().map(|t| id(t, "trigger")).collect();
+        next.sort_unstable();
+        next.join(" ")
+    };
+    assert_eq!(next(&c), "propose supersede");
+    let (_, written) = api
+        .ask(
+            "POST",
+            "/api/notes",
+            note(&["rfc-status:under_review", "rfc-run:mine", "io"]),
+        )
+        .await;
+    assert_eq!(written["tags"].as_array().unwrap().len(), 3, "{written}");
+    let (_, d) = api.get(&one(&written)).await;
+    assert_eq!(
+        (stands(&d), next(&d), &d["tags"]),
+        (
+            ["under_review", "under_review"].map(String::from),
+            "accept reject revise supersede".into(),
+            &json!(["io"])
+        )
+    );
+
+    // Its author does not say where it is, nor which run is its own.
+    let mine = json!({"tags": ["rfc-status:accepted", "rfc-run:mine", "io"]});
+    let (_, changed) = api.ask("PATCH", &one(&c), Some(mine)).await;
+    assert_eq!(
+        (stands(&changed), run(&changed), &changed["tags"]),
+        (stands(&c), run(&c), &json!(["io"]))
+    );
+
+    // One whose run is moved by its own route follows: those who look for the RFCs that wait find it.
+    api.since();
+    let (status, moved) = api
+        .ask(
+            "POST",
+            &format!("{}/transition", run(&a)),
+            Some(json!({"trigger": "submit_review"})),
+        )
+        .await;
+    assert_eq!((status, &moved["success"]), (200, &json!(true)));
+    api.said("note", "updated", &a["id"], |e| {
+        e["project_id"] == json!(project.id)
+    });
+    let titles = |page: &Value| {
+        let mut titles: Vec<String> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| id(r, "title"))
+            .collect();
+        titles.sort_unstable();
+        titles.join(" ")
+    };
+    for (status, found) in [
+        ("draft", "c"),
+        ("proposed", "b"),
+        ("under_review", "Locks a"),
+    ] {
+        let (_, page) = api.get(&format!("/api/rfcs?status={status}")).await;
+        assert_eq!(titles(&page), found, "{status}");
+    }
+
+    // They wait for someone: they are not at work, as the run of another protocol is.
+    let tip = test_note(project.id, NoteType::Tip, "one step at a time");
+    graph.create_note(&tip).await.unwrap();
+    let (_, other) = api
+        .ask(
+            "POST",
+            "/api/protocols/compose",
+            Some(steps(project.id, "sync", tip.id)),
+        )
+        .await;
+    let its = format!("/api/protocols/{}/runs", id(&other, "protocol_id"));
+    let (_, working) = api.ask("POST", &its, Some(json!({}))).await;
+    let (_, attention) = api.get("/api/attention").await;
+    let threads: Vec<&Value> = attention["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert_eq!(threads, [&working["id"]]);
+    let mut waiting: Vec<[Value; 2]> = attention["thinking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "rfc")
+        .map(|item| ["title", "status"].map(|f| item[f].clone()))
+        .collect();
+    waiting.sort_by_key(|item| item[0].to_string());
+    assert_eq!(
+        json!(waiting),
+        json!([
+            ["Locks", "under_review"],
+            ["a", "under_review"],
+            ["b", "proposed"]
+        ])
+    );
+    let (_, active) = api.get("/api/activity/snapshot").await;
+    assert_eq!(
+        (
+            &active["counts"]["protocol_runs"],
+            &active["protocol_runs"][0]["run_id"]
+        ),
+        (&json!(1), &working["id"])
+    );
+
+    // A run that failed goes on. One that is gone, or whose protocol is, begins again where the RFC stands.
+    api.ask(
+        "POST",
+        &format!("{}/fail", run(&a)),
+        Some(json!({"error": "no disk"})),
+    )
+    .await;
+    let (status, a) = api.ask("POST", &step(&a), go("accept")).await;
+    assert_eq!(
+        (status, stands(&a)),
+        (200, ["accepted", "accepted"].map(String::from))
+    );
+    assert_eq!(api.ask("DELETE", &run(&a), None).await.0, 204);
+    let (status, again) = api.ask("POST", &step(&a), go("start_planning")).await;
+    assert_eq!(
+        (status, stands(&again)),
+        (200, ["planning", "planning"].map(String::from))
+    );
+    assert_ne!(run(&again), run(&a));
+    let life = format!("/api/protocols/{}", id(&protocols["items"][0], "id"));
+    assert_eq!(api.ask("DELETE", &life, None).await.0, 204);
+    let (status, a) = api.ask("POST", &step(&a), go("start_work")).await;
+    assert_eq!(
+        (status, stands(&a)),
+        (200, ["in_progress", "in_progress"].map(String::from))
+    );
+
+    // Its life ends with it, whichever way it goes.
+    for (rfc, at) in [(&a, one(&a)), (&d, format!("/api/notes/{}", id(&d, "id")))] {
+        api.since();
+        assert_eq!(api.ask("DELETE", &at, None).await.0, 204);
+        let told = api.since();
+        has_said(&told, "note", "deleted", &rfc["id"], |_| true);
+        has_said(
+            &told,
+            "protocol_run",
+            "updated",
+            &rfc["protocol_run_id"],
+            |e| e["payload"]["status"] == "cancelled" && e["project_id"] == json!(project.id),
+        );
+        assert_eq!(api.get(&run(rfc)).await.1["status"], "cancelled");
+    }
 }

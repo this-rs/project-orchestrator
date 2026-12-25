@@ -54,7 +54,7 @@ pub enum EntityType {
     Note,
     /// Conversation session — emitters: chat_handlers.rs
     ChatSession,
-    /// FSM protocol execution instance — emitters: modules/protocol_runs.rs (Created, Updated, Deleted, Progress)
+    /// FSM protocol execution instance — emitters: modules/protocol_runs.rs (Created, Updated, Deleted, Progress), modules/rfcs.rs and notes/manager.rs (Updated: that of an RFC)
     ProtocolRun,
     /// Autonomous plan execution agent — emitters: runner.rs
     Runner,

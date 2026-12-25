@@ -13,6 +13,7 @@ use crate::events::{CrudAction, CrudEvent, EntityType as EventEntityType, EventE
 use crate::meilisearch::indexes::NoteDocument;
 use crate::meilisearch::SearchStore;
 use crate::neo4j::GraphStore;
+use crate::protocol::{engine, rfc, ProtocolRun};
 
 #[allow(unused_imports)]
 use crate::utils::reciprocal_rank_fusion;
@@ -139,6 +140,16 @@ pub struct HoldsSecrets(String);
 fn holds_no_secret(content: &str) -> std::result::Result<(), HoldsSecrets> {
     crate::episodes::anonymize::scan_for_l3(content)
         .map_err(|seen| HoldsSecrets(seen.patterns.join(", ")))
+}
+
+/// In the tags of an RFC, the run that it goes through its life in (`protocol::rfc`).
+pub const RFC_RUN: &str = "rfc-run:";
+/// In the tags of an RFC, where it stands.
+pub const RFC_STATUS: &str = "rfc-status:";
+
+/// What the tags of an RFC say of one of the two.
+pub fn told<'a>(tags: &'a [String], of: &str) -> Option<&'a str> {
+    tags.iter().find_map(|tag| tag.strip_prefix(of))
 }
 
 /// What happened to a note, for those who follow its project; for all of them when it has none.
@@ -509,13 +520,21 @@ impl NoteManager {
 
         holds_no_secret(&content)?;
 
+        let mut tags = input.tags.unwrap_or_default();
+        if input.note_type == NoteType::Rfc {
+            // Its run is not that of another; the lists of the RFCs that stand somewhere are read by the other tag.
+            tags.retain(|tag| !tag.starts_with(RFC_RUN));
+            if told(&tags, RFC_STATUS).is_none() {
+                tags.push(format!("{RFC_STATUS}draft"));
+            }
+        }
         let mut note = Note::new_full(
             input.project_id,
             input.note_type,
             input.importance.unwrap_or_default(),
             input.scope.unwrap_or(NoteScope::Project),
             content,
-            input.tags.unwrap_or_default(),
+            tags,
             created_by.to_string(),
         )
         .with_author(author_kind, created_by);
@@ -556,6 +575,13 @@ impl NoteManager {
             }
         }
 
+        if note.note_type == NoteType::Rfc {
+            // The RFC is written whatever happens here: its life can begin with its first step.
+            if let Err(error) = self.begin_life(&mut note).await {
+                tracing::warn!(rfc = %note.id, %error, "the life of an RFC did not begin");
+            }
+        }
+
         // Index in Meilisearch, with what it is linked to: a note is searched by that too
         self.index(&mut note).await?;
 
@@ -567,27 +593,6 @@ impl NoteManager {
 
         // Auto-anchor to files mentioned in content (fire-and-forget)
         self.spawn_auto_anchor(&note);
-
-        // RFC auto-start: find rfc-lifecycle protocol and start a run
-        if note.note_type == NoteType::Rfc {
-            if let Some(project_id) = note.project_id {
-                match self.auto_start_rfc_lifecycle(&mut note, project_id).await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            note_id = %note.id,
-                            error = %e,
-                            "RFC auto-start: failed to start rfc-lifecycle run"
-                        );
-                    }
-                }
-            } else {
-                tracing::debug!(
-                    note_id = %note.id,
-                    "RFC auto-start: skipped — note has no project_id"
-                );
-            }
-        }
 
         self.announce(&note);
         Ok(note)
@@ -651,57 +656,43 @@ impl NoteManager {
         self.emit_graph_event(leaves.with_delta(serde_json::json!({"node_type": "note"})));
     }
 
-    /// Auto-start an rfc-lifecycle protocol run for an RFC note.
-    ///
-    /// Looks up the `rfc-lifecycle` protocol in the note's project, starts a run,
-    /// and stores the run ID in the note's tags as `rfc-run:<uuid>`.
-    /// Non-fatal: if the protocol doesn't exist or the run can't be started,
-    /// the note is still created successfully.
-    async fn auto_start_rfc_lifecycle(&self, note: &mut Note, project_id: Uuid) -> Result<()> {
-        // Find the rfc-lifecycle protocol in this project
-        let (protocols, _) = self
-            .neo4j
-            .list_protocols(Some(project_id), None, 100, 0)
-            .await?;
-        let protocol = protocols.iter().find(|p| p.name == "rfc-lifecycle");
-
-        let protocol = match protocol {
-            Some(p) => p,
-            None => {
-                tracing::debug!(
-                    project_id = %project_id,
-                    "RFC auto-start: no rfc-lifecycle protocol found in project"
-                );
-                return Ok(());
-            }
+    /// Begins the life of an RFC, when its project has a protocol for it (`protocol::rfc`): a tag says which run it goes
+    /// through.
+    async fn begin_life(&self, note: &mut Note) -> Result<()> {
+        let Some(project) = note.project_id else {
+            return Ok(());
         };
-
-        // Start the run
-        let run = crate::protocol::engine::start_run(
-            self.neo4j.as_ref(),
-            protocol.id,
-            None,
-            None,
-            Some("rfc-note-creation"),
-        )
-        .await?;
-
-        tracing::info!(
-            note_id = %note.id,
-            run_id = %run.id,
-            protocol_id = %protocol.id,
-            "RFC auto-start: started rfc-lifecycle run"
-        );
-
-        // Add rfc-run tag to the note
-        let run_tag = format!("rfc-run:{}", run.id);
-        note.tags.push(run_tag);
-
-        // Persist the updated tags
-        self.neo4j
-            .update_note(note.id, None, None, None, Some(note.tags.clone()), None)
+        let store = self.neo4j.as_ref();
+        let Some(life) = rfc::lifecycle(store, project).await? else {
+            return Ok(());
+        };
+        let stands = told(&note.tags, RFC_STATUS);
+        let run = rfc::begin(store, &life, project, stands, "note-creation").await?;
+        let its_own = std::iter::once(format!("{RFC_RUN}{}", run.id));
+        let tags: Vec<String> = note.tags.iter().cloned().chain(its_own).collect();
+        let kept = Some(tags.clone());
+        store
+            .update_note(note.id, None, None, None, kept, None)
             .await?;
+        note.tags = tags;
+        Ok(())
+    }
 
+    /// Ends the life of an RFC that is gone: its run would wait for ever.
+    async fn end_life(&self, note: &Note) -> Result<()> {
+        let Some(run) = told(&note.tags, RFC_RUN).and_then(|run| run.parse().ok()) else {
+            return Ok(());
+        };
+        let store = self.neo4j.as_ref();
+        let run = store.get_protocol_run(run).await?;
+        let Some(run) = run.filter(ProtocolRun::is_active) else {
+            return Ok(());
+        };
+        let run = engine::cancel_run(store, run.id).await?;
+        let says = serde_json::json!({"protocol_id": run.protocol_id, "status": run.status});
+        let (what, action) = (EventEntityType::ProtocolRun, CrudAction::Updated);
+        let ended = CrudEvent::new(what, action, run.id.to_string());
+        self.emit(ended.with_payload(says).in_project(note.project_id));
         Ok(())
     }
 
@@ -803,11 +794,9 @@ impl NoteManager {
 
     /// Delete a note
     pub async fn delete_note(&self, id: Uuid) -> Result<bool> {
-        // Capture project_id before deletion for event emission
-        let project_id = match self.neo4j.get_note(id).await {
-            Ok(Some(note)) => note.project_id,
-            _ => None,
-        };
+        // What it was, for what is told of it once it is gone
+        let note = self.neo4j.get_note(id).await.ok().flatten();
+        let project_id = note.as_ref().and_then(|note| note.project_id);
 
         // Delete from Neo4j (DETACH DELETE also removes SYNAPSE relationships)
         let deleted = self.neo4j.delete_note(id).await?;
@@ -820,6 +809,12 @@ impl NoteManager {
             // Its synapses go with it (DETACH DELETE).
             if let Some(project) = project_id {
                 self.hide(id, project);
+            }
+
+            if let Some(rfc) = note.filter(|note| note.note_type == NoteType::Rfc) {
+                if let Err(error) = self.end_life(&rfc).await {
+                    tracing::warn!(rfc = %id, %error, "the life of an RFC that is gone did not end");
+                }
             }
         }
 

@@ -38,6 +38,7 @@ mod protocols;
 mod registry;
 mod releases;
 pub mod resources;
+mod rfcs;
 mod runner_feedback;
 mod skills;
 mod tasks;
@@ -103,6 +104,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         registry::domain(state),
         protocols::domain(state),
         protocol_runs::domain(state),
+        rfcs::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

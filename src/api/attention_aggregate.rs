@@ -8,7 +8,7 @@
 //! | plans, plan runs               | threads (band 2 / 3), `runner`          |
 //! | blocked tasks, task graph      | `blocked_tasks`, `waves`, `resume`      |
 //! | chat sessions + links + events | `waiting` / `orphans`, `unattached`     |
-//! | protocol runs (running)        | threads (band 2)                        |
+//! | protocol runs (at work)        | threads (band 2)                        |
 //! | RFCs, decisions, notes, alerts | `thinking` (band 4)                     |
 //!
 //! Placement (a thread is in EXACTLY ONE band, first match wins):
@@ -312,13 +312,7 @@ pub async fn build_attention(graph: &dyn GraphStore, p: &AttentionParams) -> Att
         // workspace nor a project slug, so a store-side filter would drop
         // them. The lane is resolved below (plan -> project -> workspace).
         graph.list_chat_sessions(None, None, SESSION_LIMIT, 0, true),
-        graph.list_all_protocol_runs(
-            Some(crate::protocol::RunStatus::Running),
-            None,
-            ws,
-            PROTOCOL_RUN_LIMIT,
-            0,
-        ),
+        crate::protocol::rfc::at_work(graph, None, ws, PROTOCOL_RUN_LIMIT),
         graph.list_decisions_by_status(DecisionStatus::Proposed, None, ws, THINKING_LIMIT, 0),
         list_open_rfcs(graph, ws),
         graph.get_notes_needing_review(None, ws),
@@ -350,7 +344,6 @@ pub async fn build_attention(graph: &dyn GraphStore, p: &AttentionParams) -> Att
     );
     let proto = errs
         .take(proto, "protocol_runs", &[Band::Running])
-        .map(|(v, _)| v)
         .unwrap_or_default();
     let decisions = errs
         .take(decisions, "decisions", &[Band::Thinking])

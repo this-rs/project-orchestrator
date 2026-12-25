@@ -42,7 +42,7 @@
 //! | Component         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/components.rs         |
 //! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | notes/manager.rs              |
 //! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
-//! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/protocol_runs.rs      |
+//! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/protocol_runs.rs, modules/rfcs.rs, notes/manager.rs |
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | —             | runner.rs                     |
 //! | Alert             | ✅      | —       | —       | —      | —        | —      | —             | (system-generated)            |
 //! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |

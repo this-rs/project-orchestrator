@@ -779,7 +779,7 @@ protocol(action: "get_run_children", run_id: "<parent-run-id>")
 
 - Maximum hierarchy depth: **5** (prevents infinite nesting)
 - Cycle detection: a protocol can't appear twice in its ancestor chain
-- Concurrency: max 1 running instance per protocol
+- Concurrency: max 1 running instance per protocol (each RFC has a run of its own)
 
 ---
 
@@ -801,16 +801,22 @@ note(action: "create", project_id: "...",
 ### Lifecycle
 
 ```
-draft ──propose──> proposed ──accept──> accepted ──implement──> implemented
-                      │
-                      └──reject──> rejected
+draft ──propose──> proposed ──submit_review──> under_review ──accept──> accepted
+  ^                    │                          │   │                    │
+  └──────revise────────┼──────────────────────────┘   │              start_planning
+                       └──reject──> rejected <──reject┘                    v
+implemented <──complete── in_progress <──────────start_work────────── planning
+                               └───────────────────replan───────────────>
 ```
 
+Each state but the last ones can also go to `superseded` (`supersede`). Every RFC goes through its own run of the
+protocol: several can be under way in a project.
+
 ```
-# Advance through states
+# Advance through states: the answer says where the RFC stands, and what can come next (available_transitions)
 note(action: "advance_rfc", note_id: "...", trigger: "propose")
+note(action: "advance_rfc", note_id: "...", trigger: "submit_review")
 note(action: "advance_rfc", note_id: "...", trigger: "accept")
-note(action: "advance_rfc", note_id: "...", trigger: "implement")
 
 # Check status
 note(action: "get_rfc_status", note_id: "...")

@@ -115,7 +115,7 @@ async fn event(store: &dyn GraphStore, run: &ProtocolRun, action: CrudAction) ->
 }
 
 /// Where a run is now that it moved, and what made it.
-async fn moved(store: &dyn GraphStore, run: &ProtocolRun) -> CrudEvent {
+pub(super) async fn moved(store: &dyn GraphStore, run: &ProtocolRun) -> CrudEvent {
     let last = run.states_visited.last();
     let event = event(store, run, CrudAction::Updated).await;
     event.with_payload(json!({
@@ -515,6 +515,7 @@ impl Create for Goes {
             if let Some(run) = now(store, id).await {
                 events.push(moved(store, &run).await);
                 events.extend(of_parent(store, &run).await);
+                super::rfcs::follow(&self.0, &run).await;
             }
         }
         self.remember(id, &req.trigger, &went);
@@ -526,7 +527,7 @@ impl Create for Goes {
 }
 
 /// Why a run does not move: it is not there, or another write moved it meanwhile.
-fn not_moved(error: anyhow::Error) -> AppError {
+pub(super) fn not_moved(error: anyhow::Error) -> AppError {
     let said = error.to_string();
     if said.contains("not found") {
         AppError::NotFound(said)
