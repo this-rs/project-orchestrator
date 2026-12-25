@@ -66,7 +66,7 @@ pub enum EntityType {
     Skill,
     /// FSM definition (states + transitions) — emitters: modules/protocols.rs (CRUD + state/transition/skill links), modules/skills.rs (Created: an import)
     Protocol,
-    /// Code feature subgraph — emitters: code_handlers.rs (Created, Deleted)
+    /// Code feature subgraph — emitters: modules/feature_graphs.rs (Created, Deleted)
     FeatureGraph,
     /// Cognitive snapshot from protocol run — emitters: episode_handlers.rs (Created)
     Episode,

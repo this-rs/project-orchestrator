@@ -791,48 +791,14 @@ fn protected_routes() -> Router<OrchestratorState> {
         // EventReactor status
         .route("/api/reactor/status", get(handlers::reactor_status))
         // ================================================================
-        // Code Exploration (Graph + Search powered)
+        // Impact analysis (the rest of the code: src/modules/code.rs)
         // ================================================================
-        // Search code semantically (Meilisearch)
-        .route("/api/code/search", get(code_handlers::search_code))
-        // Get symbols in a file (Neo4j)
-        .route(
-            "/api/code/symbols/{*file_path}",
-            get(code_handlers::get_file_symbols),
-        )
-        // Find all references to a symbol
-        .route("/api/code/references", get(code_handlers::find_references))
-        // Get file dependencies (imports + dependents)
-        .route(
-            "/api/code/dependencies/{*file_path}",
-            get(code_handlers::get_file_dependencies),
-        )
-        // Get call graph for a function
-        .route("/api/code/callgraph", get(code_handlers::get_call_graph))
-        // Analyze impact of changes
         .route("/api/code/impact", get(code_handlers::analyze_impact))
         // Multi-signal impact fusion (Plan 4)
         .route(
             "/api/code/impact/multi",
             get(code_handlers::analyze_impact_v2),
         )
-        // Get architecture overview
-        .route(
-            "/api/code/architecture",
-            get(code_handlers::get_architecture),
-        )
-        // Find similar code (POST because of body)
-        .route("/api/code/similar", post(code_handlers::find_similar_code))
-        // Trait implementation exploration
-        .route(
-            "/api/code/trait-impls",
-            get(code_handlers::find_trait_implementations),
-        )
-        .route(
-            "/api/code/type-traits",
-            get(code_handlers::find_type_traits),
-        )
-        .route("/api/code/impl-blocks", get(code_handlers::get_impl_blocks))
         // ================================================================
         // Structural Analytics
         // ================================================================
@@ -862,18 +828,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/code/structural-drift",
             get(code_handlers::get_structural_drift),
-        )
-        // ================================================================
-        // Heritage Navigation
-        // ================================================================
-        .route(
-            "/api/code/class-hierarchy",
-            get(code_handlers::get_class_hierarchy),
-        )
-        .route("/api/code/subclasses", get(code_handlers::find_subclasses))
-        .route(
-            "/api/code/interface-implementors",
-            get(code_handlers::find_interface_implementors),
         )
         // ================================================================
         // Process Detection & Navigation

@@ -390,27 +390,32 @@ Code exploration, search, and analytics (36 actions).
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `search` | Semantic code search | `query`, `path_prefix`, `limit` |
-| `search_project` | Search within a project | `slug`, `query`, `limit` |
-| `search_workspace` | Search across workspace | `workspace_slug`, `query`, `limit` |
-| `get_file_symbols` | Functions, structs, traits in file | `file_path` |
-| `find_references` | All usages of a symbol | `symbol` |
-| `get_file_dependencies` | File imports and dependents | `file_path` |
-| `get_call_graph` | Function call graph | `function`, `limit` |
+| `search` | Semantic code search | `query`, `project_slug`, `path_prefix`, `language`, `limit` |
+| `search_project` | Search within a project | `project_slug`, `query`, `path_prefix`, `language`, `limit` |
+| `search_workspace` | Search across workspace | `workspace_slug`, `query`, `path_prefix`, `language`, `limit` |
+| `get_file_symbols` | Functions, structs, traits, enums in file | `file_path`, `project_slug` |
+| `find_references` | All usages of a symbol | `symbol`, `project_slug`, `limit` |
+| `get_file_dependencies` | File imports and dependents | `file_path`, `project_slug` |
+| `get_call_graph` | Function call graph, up to `depth` calls away (5 at most) | `function`, `depth`, `direction`, `project_slug` |
 | `analyze_impact` | Change impact analysis | `target` |
-| `get_architecture` | Codebase overview | `project_slug` |
-| `find_similar` | Find similar code snippets | `code_snippet` |
+| `get_architecture` | Codebase overview | `project_slug`, `workspace_slug` |
+| `find_similar` | Find similar code snippets | `snippet`, `project_slug`, `limit` |
+
+A relative `file_path` is from the directory of `project_slug`. Without a project, it names the one file whose path ends
+with it.
 
 ### Type System & Heritage
 
+With `project_slug`, what is of this project only.
+
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `find_trait_implementations` | Types implementing a trait | `trait_name` |
-| `find_type_traits` | Traits implemented by a type | `type_name` |
-| `get_impl_blocks` | All impl blocks for a type | `type_name` |
-| `get_class_hierarchy` | Full class hierarchy (parents + children) | `type_name`, `max_depth` |
-| `find_subclasses` | All transitive subclasses | `class_name` |
-| `find_interface_implementors` | All interface implementors | `interface_name` |
+| `find_trait_implementations` | Types implementing a trait | `trait_name`, `project_slug` |
+| `find_type_traits` | Traits implemented by a type | `type_name`, `project_slug` |
+| `get_impl_blocks` | All impl blocks for a type | `type_name`, `project_slug` |
+| `get_class_hierarchy` | Full class hierarchy (parents + children) | `type_name`, `max_depth`, `project_slug` |
+| `find_subclasses` | All transitive subclasses | `class_name`, `project_slug` |
+| `find_interface_implementors` | All interface implementors | `interface_name`, `project_slug` |
 
 ### Process Detection
 

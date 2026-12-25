@@ -2138,7 +2138,11 @@ mod tests {
         assert_eq!(dag.nodes.len(), 3);
         // models.rs → handlers.rs (handlers imports models)
         // handlers.rs → routes.rs (routes imports handlers)
-        assert_eq!(dag.edges.len(), 2);
+        // models.rs → routes.rs (through handlers)
+        assert_eq!(dag.edges.len(), 3);
+        assert!(dag
+            .edges
+            .contains(&("src/models.rs".to_string(), "src/routes.rs".to_string())));
         assert!(dag
             .edges
             .contains(&("src/models.rs".to_string(), "src/handlers.rs".to_string())));

@@ -31,6 +31,7 @@
 //! - [`drawing`] — the graph of a project as it is drawn, layer by layer; [`delta`], what changed of it
 //! - [`transverse`] — what belongs to no project
 //! - [`overview`] — what is known of a project, in numbers; [`projection`], its notes as points
+//! - [`layout`] — how its code is laid out: languages, modules, files that nothing is linked to
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -46,6 +47,7 @@ pub mod extraction;
 pub mod features;
 pub mod guard;
 pub mod health;
+pub mod layout;
 pub mod models;
 pub mod neighborhood;
 pub mod overview;

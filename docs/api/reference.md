@@ -783,7 +783,8 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/projects/{slug}/code/search -- Protected
 
-Search code within a specific project.
+The files of a project that answer the best, without their score: an array of the `document` of `GET /api/code/search`,
+which takes the same words.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
@@ -2061,9 +2062,14 @@ curl -X POST http://localhost:8080/api/plans/{plan_id}/commits \
 
 ## Code Exploration
 
+In these routes `project_slug` keeps the answer to a project, and a path that does not start from the root is from the
+directory of this project. Without a project, it names the one file whose path ends with it: 400 when several do.
+
 ### GET /api/code/search -- Protected
 
-Semantic code search.
+The files that answer the best to a few words. `query` (or `q`) is asked for. `limit` is 10 when it is not said, 100 at
+most; `language`; `project_slug`, or `workspace_slug` for all its projects; `path_prefix` for the files under a
+directory.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
@@ -2075,29 +2081,39 @@ curl -H "Authorization: Bearer <JWT>" \
 {
   "hits": [
     {
-      "path": "src/error.rs",
-      "language": "rust",
-      "snippet": "pub struct AppError {...}",
-      "symbols": ["AppError", "handle_error"],
+      "document": {
+        "id": "…",
+        "path": "/home/me/app/src/error.rs",
+        "language": "rust",
+        "symbols": ["AppError", "handle_error"],
+        "docstrings": "What the API answers when it fails.",
+        "signatures": ["pub fn handle_error(e: AppError) -> Response"],
+        "imports": ["axum::response::Response"],
+        "project_id": "…",
+        "project_slug": "app"
+      },
       "score": 0.95
     }
-  ]
+  ],
+  "ranked": {"items": [], "total_candidates": 1, "score_range": [0.95, 0.95], "natural_clusters": []}
 }
 ```
 
+`ranked` holds the same files, with how far each is from the next.
+
 ### GET /api/code/symbols/{file_path} -- Protected
 
-Get symbols in a file.
+What a file holds. 404 when the graph has no such file.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
-  "http://localhost:8080/api/code/symbols/src%2Flib.rs"
+  "http://localhost:8080/api/code/symbols/src%2Flib.rs?project_slug=my-project"
 ```
 
 **Response:**
 ```json
 {
-  "path": "src/lib.rs",
+  "path": "/home/me/app/src/lib.rs",
   "language": "rust",
   "functions": [
     {
@@ -2105,18 +2121,22 @@ curl -H "Authorization: Bearer <JWT>" \
       "signature": "fn main() -> Result<()>",
       "line": 15,
       "is_async": true,
-      "is_public": false
+      "is_public": false,
+      "complexity": 3,
+      "docstring": null
     }
   ],
-  "structs": [...],
-  "traits": [...],
-  "imports": [...]
+  "structs": [{"name": "Config", "line": 4, "is_public": true, "docstring": null}],
+  "traits": ["Store"],
+  "enums": ["Level"],
+  "imports": ["std::io"]
 }
 ```
 
 ### GET /api/code/references -- Protected
 
-Find all references to a symbol.
+Where a symbol is called or imported, and who imports the files that declare it: `{references, ranked}`. In `ranked`,
+the calls come first, then the imports of the symbol, then those of its files.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
@@ -2125,25 +2145,28 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/code/dependencies/{file_path} -- Protected
 
-Get file imports and dependents.
+What a file imports, the files that import it, and those that a change to it may reach, three imports away at most. 404
+when the graph has no such file.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
-  "http://localhost:8080/api/code/dependencies/src%2Flib.rs"
+  "http://localhost:8080/api/code/dependencies/src%2Flib.rs?project_slug=my-project"
 ```
 
 **Response:**
 ```json
 {
-  "imports": ["src/config.rs", "src/db.rs"],
-  "imported_by": ["src/main.rs", "src/api/mod.rs"],
-  "impact_radius": 5
+  "imports": [{"path": "/home/me/app/src/config.rs", "language": "rust"}],
+  "imported_by": [{"path": "/home/me/app/src/main.rs", "language": "rust"}],
+  "impact_radius": ["/home/me/app/src/main.rs", "/home/me/app/tests/run.rs"]
 }
 ```
 
 ### GET /api/code/callgraph -- Protected
 
-Get function call graph.
+Who calls a function, and what it calls, up to `depth` calls away (2 when it is not said, 5 at most). `direction` is
+`callers`, `callees` or `both`. `caller_details` and `callee_details` are those one call away, with how sure the analysis
+is of each. `defined_in` says where the functions of this name are. 404 when there is none.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
@@ -2172,36 +2195,52 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/code/architecture -- Protected
 
-Get codebase architecture overview.
+How the code is laid out: of a project (`project_slug`), of those of a workspace (`workspace_slug`), or of all of them.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
-  http://localhost:8080/api/code/architecture
+  "http://localhost:8080/api/code/architecture?project_slug=my-project"
 ```
+
+**Response:**
+```json
+{
+  "total_files": 120,
+  "languages": [{"language": "rust", "file_count": 118, "function_count": 2140, "struct_count": 310}],
+  "modules": [{"path": "src/api", "files": 24, "functions": 412}],
+  "key_files": [{"path": "/home/me/app/src/lib.rs", "imports": 4, "dependents": 61, "pagerank": 0.08}],
+  "orphan_files": ["/home/me/app/scripts/old.rs"],
+  "total_orphan_files": 1,
+  "communities": [{"id": 3, "label": "api", "file_count": 31, "key_files": ["…"]}]
+}
+```
+
+The 50 largest modules, named from the directory of their project; the 50 first files that import nothing, that nothing
+imports and that hold no function; the 10 files that the others lean on the most.
 
 ### POST /api/code/similar -- Protected
 
-Find similar code.
+The files that a piece of code looks like the most.
 
 ```bash
 curl -X POST http://localhost:8080/api/code/similar \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"snippet": "async fn handle_error", "limit": 5}'
+  -d '{"snippet": "async fn handle_error", "limit": 5, "project_slug": "my-project"}'
 ```
 
 ### GET /api/code/trait-impls -- Protected
 
-Find trait implementations.
+The types that implement a trait: `{trait_name, is_external, source, implementors}`.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
-  "http://localhost:8080/api/code/trait-impls?trait_name=Handler&limit=10"
+  "http://localhost:8080/api/code/trait-impls?trait_name=Handler&project_slug=my-project"
 ```
 
 ### GET /api/code/type-traits -- Protected
 
-Find traits implemented by a type.
+The traits that a type implements: `{type_name, traits}`.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
@@ -2210,12 +2249,25 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/code/impl-blocks -- Protected
 
-Get impl blocks for a type.
+The `impl` blocks of a type, with their methods: `{type_name, impl_blocks}`.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/code/impl-blocks?type_name=Orchestrator"
 ```
+
+### GET /api/code/class-hierarchy -- Protected
+
+What a class extends and what extends it: `{type_name, parents, children}`, up to `max_depth` away (10 when it is not
+said, 20 at most).
+
+### GET /api/code/subclasses -- Protected
+
+All that extends `class_name`, near or far: `{class_name, subclasses, total}`.
+
+### GET /api/code/interface-implementors -- Protected
+
+The classes that implement `interface_name`: `{interface_name, implementors, total}`.
 
 ---
 

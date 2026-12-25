@@ -99,11 +99,11 @@ pub mod conformance {
         AlertNode, AlertSeverity, CoChangePair, CoChanger, CommitFileInfo, CommitNode,
         ComponentType, ComponentUpdate, ConstraintNode, ConstraintType, DecisionNode,
         DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite, EnvironmentKind,
-        EnvironmentNode, FileNode, LinkedSessionInfo, MilestoneNode, MilestoneStatus, PlanNode,
-        PlanStatus, ProjectNode, ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode,
-        ResourceType, SessionLinkKind, SessionLinkRow, SessionWithLinks, StepNode, StepStatus,
-        SymbolReferenceNode, TaskDeletion, TaskNode, TaskStatus, TraitNode, TransitiveCoChanger,
-        WorkspaceMilestoneNode, WorkspaceNode,
+        EnvironmentNode, FileNode, FileShapeNode, FunctionPlaceNode, LinkedSessionInfo,
+        MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
+        ReleaseNode, ReleaseStatus, ResourceNode, ResourceType, SessionLinkKind, SessionLinkRow,
+        SessionWithLinks, StepNode, StepStatus, SymbolReferenceNode, TaskDeletion, TaskNode,
+        TaskStatus, TraitNode, TransitiveCoChanger, WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::{
         AgentExecutionNode, AgentExecutionStatus, CostGroupBy, ExecutionType, GraphStore,
@@ -341,6 +341,48 @@ pub mod conformance {
             .map(|s| (s.language, s.file_count))
             .collect();
         assert!(all["rust"] >= 3 && all["python"] >= 1, "{all:?}");
+
+        // How much each file holds, and whether it is linked to others.
+        let parsed = base.parsed();
+        let mut files = [&base.engine, &base.usage, &base.model, &base.readme];
+        files.sort();
+        let mut expected = Vec::new();
+        for path in files {
+            let functions = parsed.functions.iter().filter(|f| f.file_path == *path);
+            let structs = parsed.structs.iter().filter(|s| s.file_path == *path);
+            expected.push(FileShapeNode {
+                path: path.clone(),
+                project_id: Some(base.project.id),
+                language: of(path).await.unwrap(),
+                functions: functions.count(),
+                structs: structs.count(),
+                linked: *path != base.readme,
+            });
+        }
+        let here = Some(base.project.id);
+        assert_eq!(store.describe_files(here).await.unwrap(), expected);
+        let all = store.describe_files(None).await.unwrap();
+        let mine: Vec<_> = all
+            .into_iter()
+            .filter(|f| files.contains(&&f.path))
+            .collect();
+        assert_eq!(mine, expected);
+
+        // Where a function is: twice, for one name in two files.
+        let places = |name: &str, project| {
+            let name = base.name(name);
+            async move { store.find_functions(&name, project).await.unwrap() }
+        };
+        let mut helpers = [(&base.engine, 72), (&base.usage, 22)];
+        helpers.sort();
+        let helpers = helpers.map(|(path, line)| FunctionPlaceNode {
+            file_path: path.clone(),
+            line,
+        });
+        assert_eq!(places("helper", here).await, helpers);
+        assert_eq!(places("start", here).await.len(), 1);
+        assert_eq!(places("start", None).await.len(), 2);
+        assert!(places("nowhere", None).await.is_empty());
 
         let linked = store.get_most_connected_files_detailed(1_000_000).await;
         let mine = [&base.engine, &base.usage, &base.model, &base.readme];

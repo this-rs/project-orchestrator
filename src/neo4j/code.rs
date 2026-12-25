@@ -2808,8 +2808,7 @@ impl Neo4jClient {
         // Parents (traverse EXTENDS upward)
         let q_parents = query(&format!(
             r#"
-            MATCH path = (child)-[:EXTENDS*1..{}]->(ancestor)
-            WHERE child.name = $type_name
+            MATCH path = (child:Struct {{name: $type_name}})-[:EXTENDS*1..{}]->(ancestor)
             WITH ancestor, length(path) AS depth
             WHERE depth <= $max_depth
             RETURN DISTINCT ancestor.name AS name,
@@ -2838,8 +2837,7 @@ impl Neo4jClient {
         // Children (traverse EXTENDS downward — reverse direction)
         let q_children = query(&format!(
             r#"
-            MATCH path = (descendant)-[:EXTENDS*1..{}]->(parent)
-            WHERE parent.name = $type_name
+            MATCH path = (descendant)-[:EXTENDS*1..{}]->(parent:Struct {{name: $type_name}})
             WITH descendant, length(path) AS depth
             WHERE depth <= $max_depth
             RETURN DISTINCT descendant.name AS name,
@@ -2876,8 +2874,7 @@ impl Neo4jClient {
     pub async fn find_subclasses(&self, class_name: &str) -> Result<Vec<serde_json::Value>> {
         let q = query(
             r#"
-            MATCH path = (child)-[:EXTENDS*1..10]->(parent)
-            WHERE parent.name = $class_name
+            MATCH path = (child)-[:EXTENDS*1..10]->(parent:Struct {name: $class_name})
             WITH child, length(path) AS depth
             RETURN DISTINCT child.name AS name,
                    child.file_path AS path,
@@ -2910,8 +2907,7 @@ impl Neo4jClient {
     ) -> Result<Vec<serde_json::Value>> {
         let q = query(
             r#"
-            MATCH (type)-[:IMPLEMENTS]->(iface)
-            WHERE iface.name = $interface_name
+            MATCH (type)-[:IMPLEMENTS]->(iface:Trait {name: $interface_name})
             RETURN DISTINCT type.name AS name,
                    type.file_path AS path
             ORDER BY name ASC, path ASC
@@ -3599,6 +3595,70 @@ impl Neo4jClient {
         Ok(stats)
     }
 
+    /// The files of a project, or all of them, by path: how much each holds, and whether it is linked to others.
+    pub async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>> {
+        let of_project = match project_id {
+            Some(_) => "WHERE f.project_id = $project_id",
+            None => "",
+        };
+        let q = query(&format!(
+            "MATCH (f:File) {of_project}
+             RETURN f.path AS path, f.project_id AS project_id, coalesce(f.language, '') AS language,
+                    COUNT {{ (f)-[:CONTAINS]->(:Function) }} AS functions,
+                    COUNT {{ (f)-[:CONTAINS]->(:Struct) }} AS structs,
+                    EXISTS {{ (f)-[:IMPORTS]-(:File) }} AS linked
+             ORDER BY path"
+        ))
+        .param(
+            "project_id",
+            project_id.map(|id| id.to_string()).unwrap_or_default(),
+        );
+        let rows = self.execute_with_params(q).await?;
+        let shape = |row: &neo4rs::Row| -> Result<FileShapeNode> {
+            let count = |of: &str| -> Result<usize> { Ok(row.get::<i64>(of)?.max(0) as usize) };
+            let project_id = row.get::<String>("project_id").ok();
+            Ok(FileShapeNode {
+                path: row.get("path")?,
+                project_id: project_id.and_then(|id| id.parse().ok()),
+                language: row.get("language")?,
+                functions: count("functions")?,
+                structs: count("structs")?,
+                linked: row.get("linked")?,
+            })
+        };
+        rows.iter().map(shape).collect()
+    }
+
+    /// Where the functions of this name are, by path then by line: those that a project contains, when one is given.
+    pub async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>> {
+        let of_project = match project_id {
+            Some(_) => "<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {id: $project_id})",
+            None => "",
+        };
+        let q = query(&format!(
+            "MATCH (f:Function {{name: $name}}){of_project}
+             RETURN DISTINCT f.file_path AS file_path, coalesce(f.line_start, 0) AS line
+             ORDER BY file_path, line"
+        ))
+        .param("name", name)
+        .param(
+            "project_id",
+            project_id.map(|id| id.to_string()).unwrap_or_default(),
+        );
+        let rows = self.execute_with_params(q).await?;
+        let place = |row: &neo4rs::Row| -> Result<FunctionPlaceNode> {
+            Ok(FunctionPlaceNode {
+                file_path: row.get("file_path")?,
+                line: unsigned(row.get::<i64>("line")?, u32::MAX),
+            })
+        };
+        rows.iter().map(place).collect()
+    }
+
     /// Get language stats for a specific project
     pub async fn get_language_stats_for_project(
         &self,
@@ -3838,6 +3898,7 @@ impl Neo4jClient {
             MATCH (i:Impl)-[:IMPLEMENTS_TRAIT]->(t:Trait {name: $trait_name})
             MATCH (i)-[:IMPLEMENTS_FOR]->(type)
             RETURN type.name AS type_name, i.file_path AS file_path, i.line_start AS line
+            ORDER BY file_path, line, type_name
             "#,
         )
         .param("trait_name", trait_name);
@@ -3868,7 +3929,7 @@ impl Neo4jClient {
     ) -> Result<Vec<TypeTraitInfoNode>> {
         let q = query(
             r#"
-            MATCH (type {name: $type_name})<-[:IMPLEMENTS_FOR]-(i:Impl)
+            MATCH (i:Impl {for_type: $type_name})-[:IMPLEMENTS_FOR]->(type {name: $type_name})
             OPTIONAL MATCH (i)-[:IMPLEMENTS_TRAIT]->(t:Trait)
             RETURN t.name AS trait_name,
                    t.full_path AS full_path,
@@ -3905,12 +3966,14 @@ impl Neo4jClient {
     ) -> Result<Vec<ImplBlockDetailNode>> {
         let q = query(
             r#"
-            MATCH (type {name: $type_name})<-[:IMPLEMENTS_FOR]-(i:Impl)
-            OPTIONAL MATCH (i:Impl)-[:IMPLEMENTS_TRAIT]->(t:Trait)
+            MATCH (i:Impl {for_type: $type_name})-[:IMPLEMENTS_FOR]->(type {name: $type_name})
+            WITH DISTINCT i
             OPTIONAL MATCH (f:File {path: i.file_path})-[:CONTAINS]->(func:Function)
             WHERE func.line_start >= i.line_start AND func.line_end <= i.line_end
+            WITH i, func ORDER BY func.line_start
             RETURN i.file_path AS file_path, i.line_start AS line_start, i.line_end AS line_end,
                    i.trait_name AS trait_name, collect(func.name) AS methods
+            ORDER BY file_path, line_start, trait_name
             "#,
         )
         .param("type_name", type_name);

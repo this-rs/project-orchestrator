@@ -808,6 +808,18 @@ impl CodeStore for Neo4jClient {
             .await
     }
 
+    async fn describe_files(&self, project_id: Option<Uuid>) -> anyhow::Result<Vec<FileShapeNode>> {
+        self.describe_files(project_id).await
+    }
+
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> anyhow::Result<Vec<FunctionPlaceNode>> {
+        self.find_functions(name, project_id).await
+    }
+
     async fn get_language_stats(&self) -> anyhow::Result<Vec<LanguageStatsNode>> {
         self.get_language_stats().await
     }

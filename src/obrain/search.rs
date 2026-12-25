@@ -54,7 +54,7 @@
 //! coverage decides (as Meilisearch's "words" rule ranks documents matching more of
 //! the query first); BM25 breaks ties. The score is ABSOLUTE for one query in one
 //! index (BM25 is computed on the same index statistics whatever the filter), so
-//! lists of several projects merged by score (`api/code_handlers.rs`) keep one
+//! lists of several projects merged by score (`modules/code.rs`) keep one
 //! order, and a duplicate of the query scores ≥ 0.999 (`chat/feedback.rs`
 //! thresholds at 0.85 on the first hit). The order is computed over the documents
 //! of the window fetched above (at least `max(32, 4 × limit)` BM25 hits that pass

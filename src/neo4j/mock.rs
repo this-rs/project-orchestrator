@@ -7,6 +7,9 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+mod code;
+
+use self::code::Call;
 use crate::events::trigger::EventTrigger;
 use crate::graph::features;
 use crate::lifecycle::{LifecycleHook, LifecycleScope, UpdateLifecycleHookRequest};
@@ -384,6 +387,8 @@ pub struct MockGraphStore {
     pub resource_consumers: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub import_relationships: RwLock<HashMap<String, Vec<String>>>,
     pub call_relationships: RwLock<HashMap<String, Vec<String>>>,
+    /// How sure the analysis is of a call, and why: by the caller, then the name of the callee.
+    pub call_reasons: RwLock<HashMap<(String, String), (f64, String)>>,
     /// Paths written by `batch_update_fabric_file_analytics` (test observability)
     pub fabric_written_paths: RwLock<Vec<String>>,
     /// Project ids passed to `delete_project_processes` (test observability)
@@ -769,6 +774,7 @@ impl MockGraphStore {
             resource_consumers: RwLock::new(HashMap::new()),
             import_relationships: RwLock::new(HashMap::new()),
             call_relationships: RwLock::new(HashMap::new()),
+            call_reasons: RwLock::new(HashMap::new()),
             fabric_written_paths: RwLock::new(Vec::new()),
             processes_purged_for: RwLock::new(Vec::new()),
             note_anchors: RwLock::new(HashMap::new()),
@@ -2746,16 +2752,14 @@ mod tests {
             .get_function_callers_by_name("validate", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callers_a.len(), 1);
-        assert!(callers_a[0].contains("a/src/handler.rs"));
+        assert_eq!(callers_a, ["handle_request"]);
 
         // Verify: callers scoped to project B = only handle_request from B
         let callers_b = store
             .get_function_callers_by_name("validate", 2, Some(project_b.id))
             .await
             .unwrap();
-        assert_eq!(callers_b.len(), 1);
-        assert!(callers_b[0].contains("b/src/handler.rs"));
+        assert_eq!(callers_b, ["handle_request"]);
 
         // Verify: caller_count scoped
         let count_a = store
@@ -7771,8 +7775,8 @@ impl CodeStore for MockGraphStore {
         caller_id: &str,
         callee_name: &str,
         project_id: Option<Uuid>,
-        _confidence: f64,
-        _reason: &str,
+        confidence: f64,
+        reason: &str,
     ) -> Result<()> {
         // When project_id is provided, only create the relationship if the callee
         // belongs to a file in the same project (mirrors the Cypher join via File→Project)
@@ -7802,6 +7806,9 @@ impl CodeStore for MockGraphStore {
             .entry(caller_id.to_string())
             .or_default()
             .push(callee_name.to_string());
+        let call = (caller_id.to_string(), callee_name.to_string());
+        let mut reasons = self.call_reasons.write().await;
+        reasons.insert(call, (confidence, reason.to_string()));
         Ok(())
     }
 
@@ -8090,24 +8097,41 @@ impl CodeStore for MockGraphStore {
     async fn get_class_hierarchy(
         &self,
         type_name: &str,
-        _max_depth: u32,
+        max_depth: u32,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({
             "type_name": type_name,
-            "parents": [],
-            "children": [],
+            "parents": self.classes_around(type_name, true, max_depth).await,
+            "children": self.classes_around(type_name, false, max_depth).await,
         }))
     }
 
-    async fn find_subclasses(&self, _class_name: &str) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+    async fn find_subclasses(&self, class_name: &str) -> Result<Vec<serde_json::Value>> {
+        let mut classes = self.classes_around(class_name, false, 10).await;
+        for class in &mut classes {
+            class["direct"] = (class["depth"] == 1).into();
+        }
+        Ok(classes)
     }
 
     async fn find_interface_implementors(
         &self,
-        _interface_name: &str,
+        interface_name: &str,
     ) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+        let links = self.call_relationships.read().await;
+        let named = |name: &String| name == interface_name;
+        let links = links.iter().filter(|(_, faces)| faces.iter().any(named));
+        let mut types: Vec<&str> = links
+            .filter_map(|(link, _)| link.strip_prefix("implements:"))
+            .collect();
+        types.sort_unstable();
+        let structs = self.structs_map.read().await;
+        let place = |name: &str| structs.values().find(|s| s.name == name);
+        let say = |name: &str| {
+            let path = place(name).map(|s| s.file_path.clone());
+            serde_json::json!({"name": name, "path": path})
+        };
+        Ok(types.into_iter().map(say).collect())
     }
 
     // ========================================================================
@@ -8213,7 +8237,8 @@ impl CodeStore for MockGraphStore {
         limit: usize,
         project_id: Option<Uuid>,
     ) -> Result<Vec<SymbolReferenceNode>> {
-        let mut references = Vec::new();
+        let mut references = self.calls_of(symbol, project_id).await;
+        references.truncate(limit);
 
         // If project_id provided, get the set of file paths belonging to this project
         let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
@@ -8222,30 +8247,6 @@ impl CodeStore for MockGraphStore {
         } else {
             None
         };
-
-        // Find function callers (via call_relationships)
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-        for (caller_id, callees) in cr.iter() {
-            if callees.contains(&symbol.to_string()) {
-                if let Some(caller_fn) = functions.get(caller_id) {
-                    if let Some(ref paths) = project_file_paths {
-                        if !paths.contains(&caller_fn.file_path) {
-                            continue;
-                        }
-                    }
-                    references.push(SymbolReferenceNode {
-                        file_path: caller_fn.file_path.clone(),
-                        line: caller_fn.line_start,
-                        context: format!("called from {}", caller_fn.name),
-                        reference_type: "call".to_string(),
-                    });
-                    if references.len() >= limit {
-                        return Ok(references);
-                    }
-                }
-            }
-        }
 
         // Find struct import usages (via imports)
         let imports = self.imports.read().await;
@@ -8297,111 +8298,93 @@ impl CodeStore for MockGraphStore {
     async fn get_function_callers_by_name(
         &self,
         function_name: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-
-        let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
-            let pf = self.project_files.read().await;
-            Some(pf.get(&pid).cloned().unwrap_or_default())
-        } else {
-            None
-        };
-
-        let mut callers = Vec::new();
-        for (caller, callees) in cr.iter() {
-            if callees.contains(&function_name.to_string()) {
-                if let Some(ref paths) = project_file_paths {
-                    if let Some(caller_fn) = functions.get(caller) {
-                        if !paths.contains(&caller_fn.file_path) {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                callers.push(caller.clone());
-            }
-        }
-        Ok(callers)
+        let calls = self.calls_around(function_name, true, depth, project_id);
+        Ok(calls.await.into_iter().map(|call| call.name).collect())
     }
 
     async fn get_function_callees_by_name(
         &self,
         function_name: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-
-        let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
-            let pf = self.project_files.read().await;
-            Some(pf.get(&pid).cloned().unwrap_or_default())
-        } else {
-            None
-        };
-
-        let mut callees_result = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if caller_id.ends_with(&format!("::{}", function_name)) {
-                // If scoped, check that the caller belongs to the project
-                if let Some(ref paths) = project_file_paths {
-                    if let Some(caller_fn) = functions.get(caller_id) {
-                        if !paths.contains(&caller_fn.file_path) {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                callees_result.extend(callees.clone());
-            }
-        }
-        Ok(callees_result)
+        let calls = self.calls_around(function_name, false, depth, project_id);
+        Ok(calls.await.into_iter().map(|call| call.name).collect())
     }
 
     async fn get_callers_with_confidence(
         &self,
         function_name: &str,
-        _project_id: Option<Uuid>,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>> {
-        // Mock: return callers with default confidence
-        let cr = self.call_relationships.read().await;
-        let mut result = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if callees.iter().any(|c| c == function_name) {
-                let file = caller_id.rsplitn(3, ':').last().unwrap_or(caller_id);
-                result.push((
-                    caller_id.clone(),
-                    file.to_string(),
-                    0.50,
-                    "unscored".to_string(),
-                ));
-            }
-        }
-        Ok(result)
+        let calls = self.calls_around(function_name, true, 1, project_id);
+        Ok(calls.await.into_iter().map(Call::said).collect())
     }
 
     async fn get_callees_with_confidence(
         &self,
         function_name: &str,
-        _project_id: Option<Uuid>,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>> {
-        let cr = self.call_relationships.read().await;
-        let mut result = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if caller_id.ends_with(&format!("::{}", function_name))
-                || caller_id.ends_with(&format!(":{}", function_name))
-            {
-                for callee in callees {
-                    result.push((callee.clone(), String::new(), 0.50, "unscored".to_string()));
-                }
-            }
-        }
-        Ok(result)
+        let calls = self.calls_around(function_name, false, 1, project_id);
+        Ok(calls.await.into_iter().map(Call::said).collect())
+    }
+
+    async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>> {
+        self.log_read("describe_files")?;
+        let functions = self.functions.read().await;
+        let structs = self.structs_map.read().await;
+        let imports = self.import_relationships.read().await;
+        let files = self.files.read().await;
+        let files = files
+            .values()
+            .filter(|f| project_id.is_none() || f.project_id == project_id);
+        let mut shapes: Vec<_> = files
+            .map(|file| FileShapeNode {
+                path: file.path.clone(),
+                project_id: file.project_id,
+                language: file.language.clone(),
+                functions: functions
+                    .values()
+                    .filter(|f| f.file_path == file.path)
+                    .count(),
+                structs: structs
+                    .values()
+                    .filter(|s| s.file_path == file.path)
+                    .count(),
+                linked: imports.get(&file.path).is_some_and(|to| !to.is_empty())
+                    || imports.values().flatten().any(|to| *to == file.path),
+            })
+            .collect();
+        shapes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(shapes)
+    }
+
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>> {
+        let contained = self.project_files.read().await;
+        let contained = project_id.map(|id| contained.get(&id).cloned().unwrap_or_default());
+        let functions = self.functions.read().await;
+        let named = functions.values().filter(|f| {
+            f.name == name
+                && contained
+                    .as_ref()
+                    .is_none_or(|its| its.contains(&f.file_path))
+        });
+        let mut places: Vec<_> = named
+            .map(|f| FunctionPlaceNode {
+                file_path: f.file_path.clone(),
+                line: f.line_start,
+            })
+            .collect();
+        places.sort_by(|a, b| (&a.file_path, a.line).cmp(&(&b.file_path, b.line)));
+        Ok(places)
     }
 
     async fn get_language_stats(&self) -> Result<Vec<LanguageStatsNode>> {
@@ -11044,16 +11027,10 @@ impl CommitStore for MockGraphStore {
     async fn find_dependent_files(
         &self,
         file_path: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        let ir = self.import_relationships.read().await;
-        let mut dependents = Vec::new();
-        for (from, tos) in ir.iter() {
-            if tos.contains(&file_path.to_string()) {
-                dependents.push(from.clone());
-            }
-        }
+        let mut dependents = self.importers(file_path, depth).await;
 
         // Filter by project if project_id is provided
         if let Some(pid) = project_id {
@@ -11071,40 +11048,13 @@ impl CommitStore for MockGraphStore {
     async fn find_impacted_files(
         &self,
         file_path: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        let mut impacted: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        // Axis 1: files that import the target (same as find_dependent_files)
-        let ir = self.import_relationships.read().await;
-        for (from, tos) in ir.iter() {
-            if tos.contains(&file_path.to_string()) {
-                impacted.insert(from.clone());
-            }
-        }
-
-        // Axis 2: files whose functions call functions defined in the target file
-        let functions = self.functions.read().await;
-        let cr = self.call_relationships.read().await;
-
-        // Collect function names defined in the target file
-        let target_func_names: Vec<String> = functions
-            .values()
-            .filter(|f| f.file_path == file_path)
-            .map(|f| f.name.clone())
-            .collect();
-
-        // Find callers of those functions and their files
-        for (caller_id, callees) in cr.iter() {
-            if callees.iter().any(|c| target_func_names.contains(c)) {
-                if let Some(caller_fn) = functions.get(caller_id) {
-                    if caller_fn.file_path != file_path {
-                        impacted.insert(caller_fn.file_path.clone());
-                    }
-                }
-            }
-        }
+        // Those that import it, near or far, and those that call it.
+        let importers = self.importers(file_path, depth).await;
+        let callers = self.calling_files(file_path).await;
+        let impacted: BTreeSet<String> = importers.into_iter().chain(callers).collect();
 
         // Filter by project if project_id is provided
         let mut result: Vec<String> = impacted.into_iter().collect();

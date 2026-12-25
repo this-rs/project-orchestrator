@@ -348,6 +348,15 @@ fn without_docs(mut feature: Value) -> Value {
     feature
 }
 
+/// Adds to a query what the agent says of `keys`, as it says it.
+fn said(args: &Value, keys: &[&str], query: &mut Vec<(String, String)>) {
+    for key in keys {
+        if let Some(text) = args.get(key).and_then(Value::as_str) {
+            query.push((key.to_string(), text.to_string()));
+        }
+    }
+}
+
 /// Single source of truth for mega-tool dispatch: `(mega_tool, action, internal_name)`.
 ///
 /// `mega_tool_to_legacy` resolves through this table, and the tests in this module
@@ -4420,12 +4429,7 @@ impl ToolHandler {
                 if let Some(v) = args.get("limit").and_then(|v| v.as_i64()) {
                     query.push(("limit".to_string(), v.to_string()));
                 }
-                if let Some(v) = args.get("language").and_then(|v| v.as_str()) {
-                    query.push(("language".to_string(), v.to_string()));
-                }
-                if let Some(v) = args.get("path_prefix").and_then(|v| v.as_str()) {
-                    query.push(("path_prefix".to_string(), v.to_string()));
-                }
+                said(args, &["language", "path_prefix"], &mut query);
                 let result = http
                     .get_with_query(
                         &format!("/api/projects/{}/code/search", project_slug),
@@ -4459,8 +4463,11 @@ impl ToolHandler {
             // --- Graph Traversal (4) ---
             "get_file_symbols" => {
                 let file_path = extract_string(args, "file_path")?;
+                let mut query = Vec::new();
+                said(args, &["project_slug"], &mut query);
+                let file = urlencoding::encode(&file_path);
                 let result = http
-                    .get(&format!("/api/code/symbols/{}", file_path))
+                    .get_with_query(&format!("/api/code/symbols/{file}"), &query)
                     .await?;
                 Ok(Some(result))
             }
@@ -4480,8 +4487,11 @@ impl ToolHandler {
 
             "get_file_dependencies" => {
                 let file_path = extract_string(args, "file_path")?;
+                let mut query = Vec::new();
+                said(args, &["project_slug"], &mut query);
+                let file = urlencoding::encode(&file_path);
                 let result = http
-                    .get(&format!("/api/code/dependencies/{}", file_path))
+                    .get_with_query(&format!("/api/code/dependencies/{file}"), &query)
                     .await?;
                 Ok(Some(result))
             }
@@ -4489,12 +4499,10 @@ impl ToolHandler {
             "get_call_graph" => {
                 let function = extract_string(args, "function")?;
                 let mut query = vec![("function".to_string(), function)];
-                if let Some(v) = args.get("limit").and_then(|v| v.as_i64()) {
+                if let Some(v) = args.get("depth").and_then(|v| v.as_i64()) {
                     query.push(("depth".to_string(), v.to_string()));
                 }
-                if let Some(v) = args.get("project_slug").and_then(|v| v.as_str()) {
-                    query.push(("project_slug".to_string(), v.to_string()));
-                }
+                said(args, &["direction", "project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/callgraph", &query).await?;
                 Ok(Some(result))
             }
@@ -4535,20 +4543,14 @@ impl ToolHandler {
 
             "get_architecture" => {
                 let mut query = Vec::new();
-                if let Some(v) = args.get("project_slug").and_then(|v| v.as_str()) {
-                    query.push(("project_slug".to_string(), v.to_string()));
-                }
-                let result = if query.is_empty() {
-                    http.get("/api/code/architecture").await?
-                } else {
-                    http.get_with_query("/api/code/architecture", &query)
-                        .await?
-                };
+                said(args, &["project_slug", "workspace_slug"], &mut query);
+                let result = http
+                    .get_with_query("/api/code/architecture", &query)
+                    .await?;
                 Ok(Some(result))
             }
 
             "find_similar_code" => {
-                // POST because of body (code_snippet)
                 let result = http.post("/api/code/similar", args).await?;
                 Ok(Some(result))
             }
@@ -4556,21 +4558,24 @@ impl ToolHandler {
             // --- Types (3) ---
             "find_trait_implementations" => {
                 let trait_name = extract_string(args, "trait_name")?;
-                let query = vec![("trait_name".to_string(), trait_name)];
+                let mut query = vec![("trait_name".to_string(), trait_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/trait-impls", &query).await?;
                 Ok(Some(result))
             }
 
             "find_type_traits" => {
                 let type_name = extract_string(args, "type_name")?;
-                let query = vec![("type_name".to_string(), type_name)];
+                let mut query = vec![("type_name".to_string(), type_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/type-traits", &query).await?;
                 Ok(Some(result))
             }
 
             "get_impl_blocks" => {
                 let type_name = extract_string(args, "type_name")?;
-                let query = vec![("type_name".to_string(), type_name)];
+                let mut query = vec![("type_name".to_string(), type_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/impl-blocks", &query).await?;
                 Ok(Some(result))
             }
@@ -5147,6 +5152,7 @@ impl ToolHandler {
                 if let Some(v) = args.get("max_depth").and_then(|v| v.as_i64()) {
                     query.push(("max_depth".to_string(), v.to_string()));
                 }
+                said(args, &["project_slug"], &mut query);
                 let result = http
                     .get_with_query("/api/code/class-hierarchy", &query)
                     .await?;
@@ -5155,14 +5161,16 @@ impl ToolHandler {
 
             "find_subclasses" => {
                 let class_name = extract_string(args, "class_name")?;
-                let query = vec![("class_name".to_string(), class_name)];
+                let mut query = vec![("class_name".to_string(), class_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/subclasses", &query).await?;
                 Ok(Some(result))
             }
 
             "find_interface_implementors" => {
                 let interface_name = extract_string(args, "interface_name")?;
-                let query = vec![("interface_name".to_string(), interface_name)];
+                let mut query = vec![("interface_name".to_string(), interface_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http
                     .get_with_query("/api/code/interface-implementors", &query)
                     .await?;
@@ -14656,7 +14664,7 @@ mod schema_drift_tests {
 
     /// Parse this very file and return, for each arm of `try_handle_http`,
     /// the argument keys it reads (`extract_*(args, "k")`, `args.get("k")`,
-    /// `args["k"]`, and `for key in ["a", "b"] { args.get(key) }`).
+    /// `args["k"]`, `said(args, &["a", "b"], …)`, and `for key in ["a", "b"] { args.get(key) }`).
     fn keys_read_per_arm() -> BTreeMap<String, BTreeSet<String>> {
         let src = include_str!("handlers.rs");
         let start = src
@@ -14681,7 +14689,7 @@ mod schema_drift_tests {
             regex::Regex::new(r#"args\.get\("([a-z_0-9]+)"\)"#).unwrap(),
             regex::Regex::new(r#"args\["([a-z_0-9]+)"\]"#).unwrap(),
         ];
-        let for_list = regex::Regex::new(r"for \w+ in &?\[([^\]]*)\]").unwrap();
+        let list = regex::Regex::new(r"(?:for \w+ in &?|said\(args, &)\[([^\]]*)\]").unwrap();
         // An arm may read its keys through a shared list (`update_body(args, X)`,
         // `written_update_body(args, X)`) instead of spelling every
         // `args.get("k")`. Follow the list to its
@@ -14737,7 +14745,7 @@ mod schema_drift_tests {
                     keys.insert(c[1].to_string());
                 }
             }
-            for c in for_list.captures_iter(&body) {
+            for c in list.captures_iter(&body) {
                 for n in name_re.captures_iter(&c[1]) {
                     keys.insert(n[1].to_string());
                 }
