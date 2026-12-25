@@ -49,7 +49,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 271 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **verte sur les bases jetables** : celle des tests, et celle que PO remplit par ses routes (45 000 nœuds, 190 000 liens) ; comptes par type, empreinte par label, zéro quarantaine, dates à la nanoseconde. La source n'est pas gelée pendant la copie : PO doit être seul à y écrire. **Non rejoué sur la copie complète (33 Go)** |
-| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (28 ms) ; l'ouverture (7 s), puis la lecture des noms du code, en arrière-plan (6 s), croissent avec la base |
+| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (21 ms) ; l'ouverture (4 à 5 s), puis la lecture de ce que l'on cherche, en arrière-plan (10 s), croissent avec la base |
 | G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **verte** (24/12) : vingt passages de suite, aucun échec |
@@ -303,29 +303,45 @@ restent dans la base :
 Les autres lectures ne bougent pas : toutes répondent en moins de 5 ms. La plus lente est la recherche d'un mot
 dans le code d'un projet (4 ms).
 
-À la taille de la production (3,9 millions de nœuds), sur la même machine : 2 cœurs, 8 Go, un autre programme à
-côté. Avant que PO tienne lui-même les noms de ce qu'il cherche par son nom (`src/obrain/code/noms.rs`), j'ai arrêté
-l'écriture au bout de douze minutes : elle en était encore au code, et la mémoire à 4,5 Go.
+**À la taille de la production (25/12/2026)** : 3,9 millions de nœuds, 5,6 millions de liens, sur la même machine
+(2 cœurs, 8 Go). Le banc écrit maintenant aussi les liens des notes, leurs synapses, les déclenchements, et les messages
+que l'on cherche (cent par conversation : Meilisearch les tenait, ils n'ont pas été comptés). Avant et après que
+l'ouverture lise moins, trois passages chacun :
+
+| | Avant | Après |
+|---|---|---|
+| ouvrir | 14 à 20 s | 4 à 5 s |
+| mémoire une fois ouverte | 1 Go | 0,7 Go |
+| ensuite, en arrière-plan : les noms du code | 6 à 17 s | 3 s |
+| … le code que l'on cherche, puis les messages | dans l'ouverture | 1,4 s, puis 5 s |
+
+- **Ce que l'on cherche est lu au premier besoin**, un genre à la fois (`src/obrain/search/lecture.rs`). PO le demande dès
+  qu'il a démarré ; qui en a besoin avant attend ce genre-là, et le reste de PO n'attend pas.
+- **D'un lien de note, l'index ne garde que où il mène** : le reste est lu quand on le demande. Pareil pour un fichier, dont
+  l'ouverture lisait aussi le vecteur.
+- **Une conversation que rien ne lie** n'est plus parcourue.
+- **À la fermeture, PO oublie les index de texte du moteur** : il les rechargeait à l'ouverture suivante, et PO les jetait.
+
+Lire plusieurs nœuds à la fois a été essayé : rien de gagné avec deux ou quatre fils, le moteur les fait s'attendre.
 
 | | |
 |---|---|
-| écrire toute la base | 10 min, 0,5 Go de mémoire au plus |
-| sur le disque | 12 Go |
-| ouvrir | 7 s (10 s la première fois), 0,7 Go de mémoire |
+| écrire toute la base | 12 min |
+| sur le disque | 13 Go |
 | une tâche, un projet, une page de tâches, de notes ou de conversations | moins de 0,1 ms |
-| les 200 derniers événements d'une conversation | 1,5 ms |
+| les 200 derniers événements d'une conversation | 1,3 ms |
 | qui appelle une fonction, qui dépend d'un fichier | moins de 0,3 ms |
-| les notes proches d'un vecteur, dans un projet / partout | 0,5 ms / 28 ms |
-| le code qui dit un mot, dans un projet | 2 à 4 ms |
-| écrire un événement, changer l'état d'une tâche | 0,4 ms, 0,1 ms |
+| les notes proches d'un vecteur, dans un projet / partout | 0,4 ms / 21 ms |
+| le code qui dit un mot, dans un projet | 2 à 3 ms |
+| écrire un événement, changer l'état d'une tâche | 0,2 ms, 0,1 ms |
 
 Ce qui croît encore avec la base :
 
-- **l'ouverture** : elle relit les fichiers, les notes, les plans et les sessions, et les liens de chaque session ;
-- **la première recherche d'un symbole par son nom** après un démarrage : 6 s, le temps de lire tous les noms. PO la
-  fait lui-même dès qu'il démarre ; qui cherche avant la fin attend ;
-- **les notes proches d'un vecteur, partout** : chaque vecteur est comparé ;
-- **le premier décompte d'événements** : 0,1 s.
+- **l'ouverture** : les notes (1,1 à 1,8 s) ; toutes les arêtes, que le moteur relit pour savoir laquelle mène en dernier à
+  chaque nœud (1,1 s) ; les fichiers (0,4 à 0,8 s) ; les liens des notes (0,3 s) ; les tâches et les conversations (0,2 s
+  chacune). Le journal dit la durée de chaque part à chaque ouverture (« the obrain base is open ») ;
+- **ce que l'on cherche, et les noms du code** : une fois par démarrage, en arrière-plan ;
+- **les notes proches d'un vecteur, partout** : chaque vecteur est comparé.
 
 ### G9 — double-run
 

@@ -31,8 +31,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{bail, Result};
-use chrono::{DateTime, Utc};
-use obrain_common::types::{EdgeId, NodeId, Value};
+use chrono::Utc;
+use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
@@ -58,42 +58,18 @@ pub(in crate::obrain) const ETIQUETTES: &[&str] = &["Note", "Document"];
 // The links
 // ============================================================================
 
-/// An edge `LINKED_TO`, as the index holds it.
+/// An edge `LINKED_TO`, as the index holds it: where it leads. The rest is read from the edge when it is asked for: a base
+/// has hundreds of thousands of them.
 #[derive(Clone)]
 pub(super) struct Lien {
-    entite: EntityType,
+    pub(super) entite: EntityType,
     /// None for what the code graph holds: its node says it.
-    identifiant: Option<String>,
+    pub(super) identifiant: Option<String>,
     pub(super) cible: NodeId,
-    arete: EdgeId,
-    signature_hash: Option<String>,
-    body_hash: Option<String>,
-    last_verified: DateTime<Utc>,
-    /// Drawn by a propagation, not by someone.
-    propage: bool,
+    pub(super) arete: EdgeId,
 }
 
 impl Lien {
-    /// A link that a propagation drew.
-    pub(super) fn propage(
-        entite: EntityType,
-        identifiant: Option<String>,
-        cible: NodeId,
-        arete: EdgeId,
-        last_verified: DateTime<Utc>,
-    ) -> Self {
-        Self {
-            entite,
-            identifiant,
-            cible,
-            arete,
-            signature_hash: None,
-            body_hash: None,
-            last_verified,
-            propage: true,
-        }
-    }
-
     /// The identifier that the entity has now; `None` when it is gone.
     fn nom(&self, db: &ObrainDB, etat: &Etat) -> Option<String> {
         let Some(id) = &self.identifiant else {
@@ -103,14 +79,29 @@ impl Lien {
     }
 
     fn ancre(&self, db: &ObrainDB, etat: &Etat) -> Option<NoteAnchor> {
+        let entity_id = self.nom(db, etat)?;
+        let lien = db.get_edge(self.arete)?;
+        let texte = |cle: &str| {
+            let v = lien.get_property(cle).and_then(Value::as_str);
+            v.filter(|s| !s.is_empty()).map(str::to_string)
+        };
+        let last_verified = texte("last_verified").and_then(|s| s.parse().ok());
         Some(NoteAnchor {
             entity_type: self.entite.clone(),
-            entity_id: self.nom(db, etat)?,
-            signature_hash: self.signature_hash.clone(),
-            body_hash: self.body_hash.clone(),
-            last_verified: self.last_verified,
+            entity_id,
+            signature_hash: texte("signature_hash"),
+            body_hash: texte("body_hash"),
+            last_verified: last_verified.unwrap_or_else(Utc::now),
             is_valid: true,
         })
+    }
+
+    /// Whether a propagation drew it, and not someone.
+    fn est_propage(&self, db: &ObrainDB) -> bool {
+        let dit = db
+            .store()
+            .get_edge_property(self.arete, &PropertyKey::new("propagated"));
+        dit.and_then(|v| v.as_bool()) == Some(true)
     }
 }
 
@@ -135,8 +126,9 @@ impl Rang {
 
 impl EntreeNote {
     /// Whether someone linked it to this node.
-    pub(super) fn est_liee_par_quelqu_un(&self, noeud: NodeId) -> bool {
-        self.liens.iter().any(|l| l.cible == noeud && !l.propage)
+    pub(super) fn est_liee_par_quelqu_un(&self, db: &ObrainDB, noeud: NodeId) -> bool {
+        let mut liens = self.liens.iter();
+        liens.any(|l| l.cible == noeud && !l.est_propage(db))
     }
 
     /// The entities of this kind that it is linked to.
@@ -160,63 +152,49 @@ pub(super) struct Arete {
     pub(super) arete: EdgeId,
 }
 
-/// The links of a note, read at open.
-#[derive(Default)]
-struct LiensLus {
-    liens: Vec<Lien>,
-    non_resolus: usize,
-    doublons: BTreeMap<NodeId, usize>,
-}
-
 /// At open, after every domain a note can be linked to: resolves the edges met in
-/// [`IndexNotes::reconstruire`].
+/// [`IndexNotes::reconstruire`]. Many lead to the same file: what a node is, is looked for once.
 pub(in crate::obrain) fn resoudre(db: &ObrainDB, etat: &mut Etat, rapport: &mut RapportOuverture) {
     let aretes = std::mem::take(&mut etat.notes.aretes);
-    let mut lus: HashMap<Uuid, LiensLus> = HashMap::new();
-    for Arete { note, cible, arete } in aretes {
-        let Some(e) = db.get_edge(arete) else {
-            continue;
-        };
-        let siens = lus.entry(note).or_default();
-        let Some((entite, identifiant)) = entite_du_noeud(db, etat, cible) else {
-            let etiquette = etiquette(db, cible).unwrap_or_default();
-            let genre = etiquette.parse::<EntityType>();
-            if !genre.is_ok_and(|genre| portee(&genre)) {
-                rapport.en_quarantaine.push(format!(
-                    "lien de la note {note} vers un nœud `{etiquette}` : domaine non porté, ignoré"
-                ));
+    let mut servies: HashMap<NodeId, Option<(EntityType, String)>> = HashMap::new();
+    for siennes in aretes.chunk_by(|a, b| a.note == b.note) {
+        let note = siennes[0].note;
+        let (mut liens, mut non_resolus) = (Vec::<Lien>::new(), 0);
+        let mut doublons: BTreeMap<NodeId, usize> = BTreeMap::new();
+        for &Arete { cible, arete, .. } in siennes {
+            // It may have gone since, with what it led to.
+            if db.store().edge_type(arete).is_none() {
+                continue;
             }
-            siens.non_resolus += 1;
-            etat.notes.cibles_non_servies.insert(cible);
-            continue;
-        };
-        if siens.liens.iter().any(|l| l.cible == cible) {
-            siens.non_resolus += 1;
-            *siens.doublons.entry(cible).or_insert(0) += 1;
-            continue;
+            let entite = servies
+                .entry(cible)
+                .or_insert_with(|| entite_du_noeud(db, etat, cible));
+            let Some((entite, identifiant)) = entite else {
+                let etiquette = etiquette(db, cible).unwrap_or_default();
+                let genre = etiquette.parse::<EntityType>();
+                if !genre.is_ok_and(|genre| portee(&genre)) {
+                    rapport.en_quarantaine.push(format!(
+                        "lien de la note {note} vers un nœud `{etiquette}` : domaine non porté, ignoré"
+                    ));
+                }
+                non_resolus += 1;
+                etat.notes.cibles_non_servies.insert(cible);
+                continue;
+            };
+            if liens.iter().any(|l| l.cible == cible) {
+                non_resolus += 1;
+                *doublons.entry(cible).or_insert(0) += 1;
+                continue;
+            }
+            liens.push(Lien {
+                identifiant: (!est_du_code(entite)).then(|| identifiant.clone()),
+                entite: entite.clone(),
+                cible,
+                arete,
+            });
         }
-        let texte = |cle: &str| {
-            let v = e.get_property(cle).and_then(Value::as_str);
-            v.filter(|s| !s.is_empty()).map(str::to_string)
-        };
-        siens.liens.push(Lien {
-            identifiant: (!est_du_code(&entite)).then_some(identifiant),
-            entite,
-            cible,
-            arete,
-            signature_hash: texte("signature_hash"),
-            body_hash: texte("body_hash"),
-            last_verified: texte("last_verified")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_else(Utc::now),
-            propage: e.get_property("propagated").and_then(Value::as_bool) == Some(true),
-        });
-    }
-    for (note, siens) in lus {
         if let Some(mut e) = etat.notes.desinscrire(note) {
-            e.liens = siens.liens;
-            e.non_resolus = siens.non_resolus;
-            e.doublons = siens.doublons;
+            (e.liens, e.non_resolus, e.doublons) = (liens, non_resolus, doublons);
             etat.notes.inscrire(e);
         }
     }
@@ -425,14 +403,14 @@ impl ObrainGraphStore {
                 let Some((mut e, cibles)) = bouts else {
                     return Ok(false);
                 };
-                let last_verified = Utc::now();
+                let last_verified = Utc::now().to_rfc3339();
                 for (cible, identifiant) in cibles {
                     let deja = e.liens.iter().find(|l| l.cible == cible);
-                    let (arete, propage) = (deja.map(|l| l.arete), deja.is_some_and(|l| l.propage));
+                    let arete = deja.map(|l| l.arete);
                     let proprietes = vec![
                         ("signature_hash", Value::from(signature_hash.clone())),
                         ("body_hash", Value::from(body_hash.clone())),
-                        ("last_verified", Value::from(last_verified.to_rfc3339())),
+                        ("last_verified", Value::from(last_verified.clone())),
                     ];
                     let arete = trace::tracer(w, e.noeud, cible, LIEN, arete, proprietes)?;
                     e.liens.retain(|l| l.cible != cible);
@@ -441,10 +419,6 @@ impl ObrainGraphStore {
                         identifiant: (!est_du_code(&genre)).then_some(identifiant),
                         cible,
                         arete,
-                        signature_hash: Some(signature_hash.clone()).filter(|s| !s.is_empty()),
-                        body_hash: Some(body_hash.clone()).filter(|s| !s.is_empty()),
-                        last_verified,
-                        propage,
                     });
                 }
                 w.rendre_durable()?;
@@ -652,21 +626,18 @@ impl ObrainGraphStore {
                 let total = orphelines.len();
                 let mut liees = Vec::with_capacity(total);
                 for mut e in orphelines {
-                    let last_verified = Utc::now();
                     let proprietes = vec![
                         ("propagated", Value::from(true)),
                         ("propagation_source", Value::from("project_fallback")),
-                        ("last_verified", Value::from(last_verified.to_rfc3339())),
+                        ("last_verified", Value::from(Utc::now().to_rfc3339())),
                     ];
                     let arete = trace::tracer(w, e.noeud, cible, LIEN, None, proprietes)?;
-                    let id = Some(id.clone());
-                    e.liens.push(Lien::propage(
-                        EntityType::Project,
-                        id,
+                    e.liens.push(Lien {
+                        entite: EntityType::Project,
+                        identifiant: Some(id.clone()),
                         cible,
                         arete,
-                        last_verified,
-                    ));
+                    });
                     liees.push(e);
                 }
                 if total > 0 {

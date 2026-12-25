@@ -118,7 +118,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::lpg::Edge;
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
@@ -313,11 +313,15 @@ pub(super) fn entre(db: &ObrainDB, de: NodeId, vers: NodeId, type_: &str) -> Res
         .collect())
 }
 
-/// Whether `e` is a synapse whose creation was cut inside the engine, before its first property.
+/// Whether the creation of a synapse was cut inside the engine, before its first property.
 /// Every writer gives a synapse a weight, here and in Neo4j: one without any property was never
 /// acknowledged, and holds nothing.
-pub(super) fn creation_coupee(e: &Edge) -> bool {
-    &*e.edge_type == SYNAPSE && e.properties.is_empty()
+pub(super) fn creation_coupee(db: &ObrainDB, synapse: EdgeId) -> bool {
+    let poids = db
+        .store()
+        .get_edge_property(synapse, &PropertyKey::new("weight"));
+    let vide = |e: Edge| &*e.edge_type == SYNAPSE && e.properties.is_empty();
+    poids.is_none() && db.get_edge(synapse).is_some_and(vide)
 }
 
 /// At open: delete the synapses leaving `noeud` whose creation was cut ([`creation_coupee`]).
@@ -327,7 +331,7 @@ pub(super) fn supprimer_creations_coupees(
     rapport: &mut RapportOuverture,
 ) {
     for (_, id) in db.store().edges_from(noeud, Direction::Outgoing) {
-        if db.get_edge(id).is_some_and(|e| creation_coupee(&e)) {
+        if creation_coupee(db, id) {
             db.delete_edge(id);
             rapport.brouillons_supprimes += 1;
         }

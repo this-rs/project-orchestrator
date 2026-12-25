@@ -6,7 +6,8 @@
 //!
 //! Le dossier ne doit pas exister : la base y est écrite par les méthodes du contrat, aux comptes relevés sur
 //! la base vivante le 11/11/2026 (`docs/cartographie/20-reference-migration.md`), à ce pourcentage (100 par
-//! défaut). S'il existe, la base qu'il tient est seulement mesurée. La mesure se fait dans un processus neuf :
+//! défaut). Les messages que l'on cherche étaient dans Meilisearch, et n'ont pas été comptés : cent par
+//! conversation. S'il existe, la base qu'il tient est seulement mesurée. La mesure se fait dans un processus neuf :
 //! la mémoire est celle de l'ouverture, pas de l'écriture.
 
 #[cfg(not(feature = "obrain-backend"))]
@@ -18,6 +19,9 @@ fn main() {
 #[cfg(feature = "obrain-backend")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let filtre = tracing_subscriber::EnvFilter::from_default_env();
+    let journal = tracing_subscriber::fmt().with_ansi(false);
+    journal.with_env_filter(filtre).init();
     banc::executer().await
 }
 
@@ -26,13 +30,14 @@ mod banc {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use anyhow::{ensure, Result};
+    use anyhow::{anyhow, ensure, Result};
     use chrono::{DateTime, TimeZone, Utc};
+    use nexus_claude::memory::MessageDocument;
     use project_orchestrator::meilisearch::indexes::CodeDocument;
     use project_orchestrator::meilisearch::SearchStore;
     use project_orchestrator::neo4j::models::*;
     use project_orchestrator::neo4j::traits::*;
-    use project_orchestrator::notes::{Note, NoteFilters, NoteType};
+    use project_orchestrator::notes::{EntityType, Note, NoteFilters, NoteType};
     use project_orchestrator::obrain::{Creation, ObrainGraphStore};
     use project_orchestrator::parser::FunctionCall;
     use serde_json::{from_value, json};
@@ -42,7 +47,11 @@ mod banc {
     const FICHIERS: usize = 33_789;
     const SESSIONS: usize = 2_415;
     const EVENEMENTS_PAR_SESSION: usize = 1_115;
+    const MESSAGES_PAR_SESSION: usize = 100;
     const NOTES: usize = 31_179;
+    const LIENS_PAR_NOTE: usize = 13;
+    const SYNAPSES_PAR_NOTE: usize = 3;
+    const DECLENCHEMENTS: usize = 27_489;
     const PLANS: usize = 1_153;
     const TACHES_PAR_PLAN: usize = 6;
     const COMMITS: usize = 9_880;
@@ -149,6 +158,7 @@ mod banc {
     async fn ecrire(dossier: &Path, part: usize) -> Result<()> {
         let s = ouvrir(dossier).await?;
         let recherche = s.recherche();
+        let messages = recherche.messages().expect("Obrain garde les messages");
         let h = &mut Hasard(42);
         let a = |tout: usize| (tout * part / 100).max(PROJETS);
         let projets: Vec<ProjectNode> = (0..PROJETS).map(projet).collect();
@@ -168,20 +178,38 @@ mod banc {
         }
         etape("code");
 
+        let mut notes: Vec<Uuid> = Vec::new();
         for n in 0..a(NOTES) {
             let projet = projets[n % PROJETS].id;
             let note = Note::new(Some(projet), NoteType::Gotcha, h.texte(600), "banc".into());
             s.create_note(&note).await?;
             s.set_note_embedding(note.id, &h.vecteur(), "banc").await?;
+            for _ in 0..LIENS_PAR_NOTE {
+                let vers = chemin(h.sous(fichiers / PROJETS) * PROJETS + n % PROJETS);
+                let signature = Some("5d41402abc4b2a76b9719d911017c592");
+                s.link_note_to_entity(note.id, &EntityType::File, &vers, signature, None)
+                    .await?;
+            }
+            let voisines: Vec<(Uuid, f64)> = (0..SYNAPSES_PAR_NOTE.min(notes.len()))
+                .map(|_| (notes[h.sous(notes.len())], 0.8))
+                .collect();
+            s.create_synapses(note.id, &voisines).await?;
+            notes.push(note.id);
         }
-        etape("notes");
+        etape("notes, leurs liens, leurs synapses");
 
+        let mut declencheur = None;
         for n in 0..a(PLANS) {
             let plan = json!({"id": h.uuid(), "title": format!("Plan {n}"), "description": h.texte(300),
                 "status": "in_progress", "created_at": le(n), "created_by": "banc", "priority": n % 10,
                 "project_id": projets[n % PROJETS].id});
             let plan: PlanNode = from_value(plan)?;
             s.create_plan(&plan).await?;
+            if declencheur.is_none() {
+                let sien = json!({"id": h.uuid(), "plan_id": plan.id, "trigger_type": "schedule", "config": {},
+                    "enabled": false, "cooldown_secs": 0, "last_fired": null, "fire_count": 0, "created_at": le(n)});
+                declencheur = Some(s.create_trigger(&from_value(sien)?).await?.id);
+            }
             for _ in 0..TACHES_PAR_PLAN {
                 let mut tache = TaskNode::new(h.texte(400));
                 tache.title = Some(h.texte(40));
@@ -192,7 +220,12 @@ mod banc {
                 }
             }
         }
-        etape("plans, tâches, étapes");
+        for n in 0..a(DECLENCHEMENTS) {
+            let tir = json!({"id": h.uuid(), "trigger_id": declencheur, "plan_run_id": null, "fired_at": le(n),
+                "source_payload": {"source": h.texte(100)}, "start_error": "aucune tâche"});
+            s.record_trigger_firing(&from_value(tir)?).await?;
+        }
+        etape("plans, tâches, étapes, déclenchements");
 
         for n in 0..a(COMMITS) {
             let commit = CommitNode {
@@ -239,6 +272,15 @@ mod banc {
             for lot in evenements.chunks(100) {
                 s.store_chat_events(session.id, lot.to_vec()).await?;
             }
+            let dits: Vec<MessageDocument> = (0..MESSAGES_PAR_SESSION)
+                .map(|n| {
+                    let role = ["user", "assistant"][n % 2];
+                    let (id, conversation) = (h.uuid().to_string(), session.id.to_string());
+                    MessageDocument::new(id, conversation, role, h.texte(600), n / 2, n as i64)
+                })
+                .collect();
+            let ecrits = messages.store_messages(&dits).await;
+            ecrits.map_err(|e| anyhow!("{e}"))?;
         }
         etape("conversations");
         s.close().await
@@ -339,10 +381,30 @@ mod banc {
             debut.elapsed().as_secs_f64(),
             memoire()
         );
+        // Ce que PO demande lui-même dès qu'il a démarré, en arrière-plan.
+        let recherche = s.recherche();
+        let messages = recherche.messages().expect("Obrain garde les messages");
+        macro_rules! preparer {
+            ($quoi:expr, $lecture:expr) => {{
+                let debut = Instant::now();
+                std::hint::black_box($lecture.await)?;
+                println!(
+                    "ensuite, {} : {:.1} s ; {}",
+                    $quoi,
+                    debut.elapsed().as_secs_f64(),
+                    memoire()
+                );
+            }};
+        }
+        preparer!("les noms du code", s.get_function_caller_count("", None));
+        preparer!("le code que l'on cherche", recherche.get_code_stats());
+        preparer!(
+            "les messages que l'on cherche",
+            messages.count_conversation_messages("")
+        );
         let rapport = s.rapport_d_ouverture();
         ensure!(rapport.en_quarantaine.is_empty(), "{rapport:?}");
 
-        let recherche = s.recherche();
         let h = &mut Hasard(7);
         let p = projet(3);
         let slug = Some(p.slug.as_str());

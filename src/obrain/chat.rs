@@ -93,6 +93,7 @@ mod evenements;
 use super::code::plus_proches;
 use super::task::{ecritures, supprimer_a_l_ouverture, SUPPRESSION};
 use super::vecteur::{Embedding, VecteurStocke};
+use super::vues::degre_tenu;
 use super::{conversations, etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::chat::anchor::{
     self, Anchor, AnchorActor, AnchorError, AnchorEvent, AnchorEventKind, AnchorOp, AnchorPage,
@@ -1050,6 +1051,10 @@ impl IndexChat {
         // Their edges, SPAWNED_BY re-linked after every session is indexed.
         let mut liens: Vec<(Uuid, Parentage)> = Vec::new();
         for (noeud, session) in vus {
+            let aucune = |type_: &str| degre_tenu(db, noeud, Direction::Outgoing, type_) == Some(0);
+            if ARETES_LUES.into_iter().all(aucune) {
+                continue;
+            }
             for (cible, arete) in store.edges_from(noeud, Direction::Outgoing) {
                 // Type-only pre-filter before hydrating the edge record: the
                 // walk enumerates the edges of all the events, and only the types of

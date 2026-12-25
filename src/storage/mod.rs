@@ -480,7 +480,8 @@ impl StorageBackend {
         })
         .await??;
 
-        let rapport = store.rapport_d_ouverture();
+        // What is searched is read once PO has started, and says itself what it repaired.
+        let rapport = store.rapport_sans_la_recherche();
         if *rapport != RapportOuverture::default() {
             tracing::warn!(
                 ?rapport,

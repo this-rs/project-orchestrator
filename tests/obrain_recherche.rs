@@ -434,8 +434,8 @@ async fn write_raw(base: &Path, f: impl FnOnce(&obrain_engine::ObrainDB) + Send 
 }
 
 /// An update cut between the write of `doc` and the write of `texte`: the document
-/// says one thing, the text index would be built from another. Open recomputes
-/// `texte` from `doc`. REGRESSION: without the repair, searching for the NEW word
+/// says one thing, the text index would be built from another. Reading the notes
+/// recomputes `texte` from `doc`. REGRESSION: without the repair, searching for the NEW word
 /// finds nothing and the OLD word finds a document that no longer says it.
 #[tokio::test]
 async fn a_torn_update_is_repaired_at_open() {
@@ -637,12 +637,18 @@ async fn an_id_is_required_and_replaces() {
 /// between its scan and its registration, for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_concurrent_with_the_first_search_are_all_indexed() {
-    let g = ObrainGraphStore::open_temporary().unwrap();
-    let s = std::sync::Arc::new(g.recherche());
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("b");
+    let g = open(&base).await;
     let lot: Vec<NoteDocument> = (0..20_000)
         .map(|i| note(&format!("a{i:05}"), "wombat", "p", "active"))
         .collect();
-    s.index_notes_batch(&lot).await.unwrap();
+    g.recherche().index_notes_batch(&lot).await.unwrap();
+    g.close().await.unwrap();
+    drop(g);
+    // The first search after a start reads the notes.
+    let g = open(&base).await;
+    let s = std::sync::Arc::new(g.recherche());
     let ecrivain = {
         let s = s.clone();
         tokio::spawn(async move {
