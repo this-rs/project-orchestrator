@@ -273,6 +273,8 @@ pub struct MockGraphStore {
     /// Makes `get_session_links` and `get_session_links_batch` fail (a graph error: the
     /// objective reminder stays silent).
     pub fail_session_links: std::sync::atomic::AtomicBool,
+    /// Makes `revoke_refresh_token` fail: the cookie of whoever signs out stays good.
+    pub fail_revocations: std::sync::atomic::AtomicBool,
     /// Tasks whose `get_task_steps` fails (a graph error, not an empty list).
     pub fail_task_steps: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     /// Stall injection: `search_decisions_by_vector` sleeps this long before
@@ -724,6 +726,7 @@ impl MockGraphStore {
             fail_mark_read: std::sync::atomic::AtomicBool::new(false),
             fail_vector_search: std::sync::atomic::AtomicBool::new(false),
             fail_session_links: std::sync::atomic::AtomicBool::new(false),
+            fail_revocations: std::sync::atomic::AtomicBool::new(false),
             fail_task_steps: std::sync::Mutex::new(std::collections::HashSet::new()),
             slow_decision_vector_search: std::sync::Mutex::new(None),
             slow_chat_session_update: std::sync::Mutex::new(None),
@@ -18124,10 +18127,10 @@ impl AuthStore for MockGraphStore {
             created_at: chrono::Utc::now(),
             revoked: false,
         };
-        self.refresh_tokens
-            .write()
-            .await
-            .insert(token_hash.to_string(), token);
+        let mut tokens = self.refresh_tokens.write().await;
+        let now = token.created_at;
+        tokens.retain(|_, old| old.user_id != user_id || !(old.revoked || old.expires_at < now));
+        tokens.insert(token_hash.to_string(), token);
         Ok(())
     }
 
@@ -18145,6 +18148,12 @@ impl AuthStore for MockGraphStore {
     }
 
     async fn revoke_refresh_token(&self, token_hash: &str) -> Result<bool> {
+        if self
+            .fail_revocations
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("the revocation fails on demand");
+        }
         let mut tokens = self.refresh_tokens.write().await;
         match tokens.get_mut(token_hash) {
             Some(token) => {

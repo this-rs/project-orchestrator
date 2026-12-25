@@ -167,6 +167,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | les serveurs d'outils des autres, les secrets d'une personne, et ce qu'un projet peut joindre sur le réseau | 21 | 25/12 |
 | les moteurs que l'on branche : où ils sont, ce qui peut y partir, qui est choisi et parmi quels modèles, et ce que se disent les sessions qui travaillent ensemble | 36 | 25/12 |
 | les conversations : en ouvrir une et y parler, celles qu'il y a, ce sur quoi chacune porte, et comment le chat est réglé | 38 | 25/12 |
+| se connecter, par un mot de passe ou un compte ailleurs, ce qui tient lieu de qui s'est connecté, et les jetons que l'on donne aux outils | 15 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

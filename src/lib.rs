@@ -1104,9 +1104,9 @@ impl AuthConfig {
         }
     }
 
-    /// Returns true if password authentication is available (root account configured).
+    /// Whether one signs in with a password: somebody has one, or is let to choose one.
     pub fn has_password_auth(&self) -> bool {
-        self.root_account.is_some()
+        self.root_account.is_some() || self.allow_registration
     }
 
     /// Returns true if OIDC authentication is available (explicit or legacy Google).
@@ -3171,26 +3171,8 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         });
     }
 
-    // Pre-build OIDC client once (avoids fetching discovery document on every request)
-    let oidc_client = if let Some(ref auth_cfg) = config.auth_config {
-        match auth::oidc::OidcClient::from_auth_config(auth_cfg).await {
-            Ok(client) => {
-                tracing::info!(
-                    provider = %client.provider_name,
-                    provider_key = %client.provider_key,
-                    "OIDC client initialized at startup"
-                );
-                Some(std::sync::Arc::new(client))
-            }
-            Err(e) => {
-                // Not fatal — server can run without OIDC (password auth, Google legacy, etc.)
-                tracing::warn!("OIDC client initialization failed (auth will be unavailable): {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // It is asked nothing yet: the start does not wait for the provider.
+    let oidc_client = auth::oidc::OidcClient::of(config.auth_config.as_ref());
 
     // Subscribe to the event bus BEFORE creating ServerState (the bus lives independently)
     let reactor_receiver = event_bus.subscribe();

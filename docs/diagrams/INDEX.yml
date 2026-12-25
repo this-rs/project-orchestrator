@@ -25,8 +25,8 @@ diagrams:
     # Arbitrage : ws_auth.rs (authentification du socket, cookie/ticket) et ws_handlers.rs
     # (multiplexage des flux CRUD et graphe) ne sont PAS du chat — ils restent ici.
     covers:
-      - "backend:src/api/{mod,routes,handlers,query,ws_auth,ws_handlers,auth_handlers}.rs"
-      - "backend:src/auth/{mod,middleware,extractor}.rs"
+      - "backend:src/api/{mod,routes,handlers,query,ws_auth,ws_handlers}.rs"
+      - "backend:src/auth/{mod,middleware,extractor,session}.rs"
   - name: po-autonomic
     owner: theotime
     status: planned

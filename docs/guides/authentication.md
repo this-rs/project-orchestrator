@@ -1,6 +1,6 @@
 # Authentication Guide
 
-Multi-provider JWT-based authentication for the Project Orchestrator HTTP API and WebSocket connections. Supports password login, Google OAuth2, and generic OIDC providers (Keycloak, Auth0, Azure AD, Okta, etc.).
+Multi-provider JWT-based authentication for the Project Orchestrator HTTP API and WebSocket connections. Supports password login and OIDC providers (Google, Keycloak, Auth0, Azure AD, Okta, etc.).
 
 **Applies to:** HTTP API server (`api_server` binary)
 **Does not apply to:** MCP server (`mcp_server` binary, runs locally via stdio)
@@ -9,26 +9,26 @@ Multi-provider JWT-based authentication for the Project Orchestrator HTTP API an
 
 ## Overview
 
-Project Orchestrator uses **JWT HS256 tokens** issued after authenticating through one of three supported providers. The security model has two modes:
+Project Orchestrator uses **JWT HS256 tokens** issued after signing in with a password or with an account elsewhere. The security model has two modes:
 
 - **No-auth mode:** If the `auth` section is absent from `config.yaml`, `auth_config` is `None` and ALL requests pass through freely with anonymous claims. This is useful for local development and single-user setups.
 - **Auth mode:** If the `auth` section is present, JWT authentication is enforced on all protected routes. The specific providers available depend on which sub-sections are configured.
 
 Key principles:
 
-- **Three auth providers:** Password (root account + Neo4j-stored users), Google OAuth2 (legacy), and Generic OIDC (any OpenID Connect provider)
-- **Provider discovery:** `GET /auth/providers` lets the frontend dynamically adapt its login UI based on which providers are configured
-- **JWT tokens** are stateless and short-lived (default 8 hours)
+- **Two ways in:** a password (the root account of the configuration, and the accounts that people register), or an OpenID Connect provider
+- **Provider discovery:** `GET /auth/providers` lets the frontend dynamically adapt its login UI based on what is configured
+- **JWT tokens** are stateless and short-lived (15 minutes by default). An HttpOnly cookie renews them (7 days by default)
 - **Email restrictions** optionally limit access by domain or individual whitelist
 - **User registration** can be enabled to allow self-service password account creation
-- **WebSocket auth** uses a first-message handshake (browsers cannot set HTTP headers on WebSocket upgrades)
+- **WebSocket auth** is decided before the upgrade: by the cookie, or by a one-time ticket
 - **MCP server** runs locally over stdio and does not require authentication
 
 ---
 
 ## Architecture
 
-The system supports three authentication flows, all converging on the same JWT issuance:
+Both flows end the same way: a short-lived JWT in the body, and the cookie that renews it.
 
 ### Flow 1: Password Login
 
@@ -38,11 +38,11 @@ Frontend                         Server
    |  1. POST /auth/login           |
    |  { email, password }           |
    | -----------------------------> |
-   |                                |  2. Check root account (in-memory)
-   |                                |     OR lookup user in Neo4j
+   |                                |  2. Root account of config.yaml,
+   |                                |     OR account in the graph
    |                                |  3. Verify bcrypt hash
    |                                |  4. Generate JWT (HS256)
-   |  { token, user }              |
+   |  { token, user } + cookie      |
    | <----------------------------- |
    |                                |
    |  5. Authorization: Bearer <token>
@@ -51,39 +51,7 @@ Frontend                         Server
    | <----------------------------- |
 ```
 
-### Flow 2: Google OAuth2 (Legacy)
-
-```
-Frontend                    Server                        Google
-   |                          |                              |
-   |  1. GET /auth/google     |                              |
-   | -----------------------> |                              |
-   |  { auth_url: "..." }    |                              |
-   | <----------------------- |                              |
-   |                          |                              |
-   |  2. Redirect to Google   |                              |
-   | -------------------------------------------------------->
-   |                          |                              |
-   |  3. User consents, Google redirects with ?code=...      |
-   | <--------------------------------------------------------
-   |                          |                              |
-   |  4. POST /auth/google/callback { code: "..." }          |
-   | -----------------------> |                              |
-   |                          |  5. Exchange code for token  |
-   |                          | ---------------------------->|
-   |                          |  6. Fetch user info          |
-   |                          | ---------------------------->|
-   |                          |  { email, name, picture }    |
-   |                          | <----------------------------|
-   |                          |                              |
-   |                          |  7. Upsert user in Neo4j     |
-   |                          |  8. Generate JWT (HS256)     |
-   |                          |                              |
-   |  { token, user }        |                              |
-   | <----------------------- |                              |
-```
-
-### Flow 3: Generic OIDC
+### Flow 2: An account elsewhere (OIDC)
 
 ```
 Frontend                    Server                     OIDC Provider
@@ -108,12 +76,18 @@ Frontend                    Server                     OIDC Provider
    |                          |  { email, name, sub }        |
    |                          | <----------------------------|
    |                          |                              |
-   |                          |  7. Upsert user in Neo4j     |
+   |                          |  7. Upsert user in the graph |
    |                          |  8. Generate JWT (HS256)     |
    |                          |                              |
-   |  { token, user }        |                              |
+   |  { token, user } + cookie                               |
    | <----------------------- |                              |
 ```
+
+With `discovery_url`, the provider is asked where its endpoints are when somebody first signs in, not when the server
+starts: a server that starts offline still lets people sign in once the network is back.
+
+An address that the provider says is not verified (`email_verified: false`) is refused: an address gives access here, and
+can be the one that decides for everyone.
 
 ### JWT Claims
 
@@ -121,7 +95,7 @@ The JWT payload is identical regardless of which provider was used to authentica
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `sub` | UUID | User ID (from Neo4j, or deterministic UUID for root account) |
+| `sub` | UUID | User ID (from the graph, or deterministic UUID for root account) |
 | `email` | String | User's email address |
 | `name` | String | User's display name |
 | `iat` | Unix timestamp | Issued at |
@@ -169,7 +143,8 @@ Add the `auth` section to your `config.yaml`. All provider sub-sections are opti
 ```yaml
 auth:
   jwt_secret: "change-me-to-a-random-32-char-string!"
-  jwt_expiry_secs: 28800  # 8 hours (default)
+  access_token_expiry_secs: 900      # 15 minutes (default)
+  refresh_token_expiry_secs: 604800  # 7 days (default)
 
   # ── Root account (always available if configured) ──────────
   root_account:
@@ -212,7 +187,8 @@ auth:
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `jwt_secret` | Yes | -- | Secret key for HS256 signing (minimum 32 characters) |
-| `jwt_expiry_secs` | No | `28800` | Token lifetime in seconds (8 hours) |
+| `access_token_expiry_secs` | No | `900` | Lifetime of a token in seconds. `jwt_expiry_secs` is its former name |
+| `refresh_token_expiry_secs` | No | `604800` | Lifetime of the cookie that renews it, in seconds (7 days) |
 | `allowed_email_domain` | No | `None` | If set, only emails ending with `@<domain>` are allowed |
 | `allowed_emails` | No | `None` | Individual email whitelist (works alongside `allowed_email_domain`) |
 | `allow_registration` | No | `false` | Enable `POST /auth/register` for self-service account creation |
@@ -245,7 +221,7 @@ Name an address that `allowed_email_domain` / `allowed_emails` lets sign in: the
 | `client_id` | Yes | -- | OAuth2 client ID from your identity provider |
 | `client_secret` | Yes | -- | OAuth2 client secret |
 | `redirect_uri` | Yes | -- | Callback URL (must match provider configuration) |
-| `discovery_url` | No | `None` | OIDC `.well-known/openid-configuration` URL (auto-discovers endpoints) |
+| `discovery_url` | No | `None` | OIDC `.well-known/openid-configuration` URL (auto-discovers endpoints, at the first sign-in) |
 | `auth_endpoint` | No | `None` | Authorization endpoint (required if no `discovery_url`) |
 | `token_endpoint` | No | `None` | Token endpoint (required if no `discovery_url`) |
 | `userinfo_endpoint` | No | `None` | Userinfo endpoint (optional, fetched from discovery if available) |
@@ -268,10 +244,10 @@ Name an address that `allowed_email_domain` / `allowed_emails` lets sign in: the
 | Config State | Behavior |
 |-------------|----------|
 | No `auth` section at all | **No-auth mode** -- all requests pass through with anonymous claims |
-| `auth` present with `root_account` | Password login via `POST /auth/login` |
+| `auth` present with `root_account`, or with `allow_registration` | Password login via `POST /auth/login` |
 | `auth` present with `oidc` | Generic OIDC login via `GET /auth/oidc` + `POST /auth/oidc/callback` |
-| `auth` present with `google_*` fields | Legacy Google OAuth via `GET /auth/google` + `POST /auth/google/callback` |
-| `auth` present with multiple providers | All configured providers available simultaneously |
+| `auth` present with `google_*` fields | The same with Google. The `oidc` section wins when both are there |
+| `auth` present with `root_account` and a provider | Both are offered |
 | `auth` present but no providers configured | Auth is enforced but no way to log in (effectively locked out) |
 
 ---
@@ -305,7 +281,7 @@ auth:
     password_hash: "$2b$12$LJ3m4sFQm1MJoUqoEZnBN.ZhYcKORSVn4nh1qZk6IP6W7yR3xtGPq"
 ```
 
-> **User registration:** If `allow_registration: true` is set, anyone can create a new password-authenticated account via `POST /auth/register`. Registered users are stored in Neo4j with bcrypt-hashed passwords. You can restrict registration with `allowed_email_domain` or `allowed_emails`.
+> **User registration:** If `allow_registration: true` is set, anyone can create a new password-authenticated account via `POST /auth/register`. Registered users are stored in the graph with bcrypt-hashed passwords. You can restrict registration with `allowed_email_domain` or `allowed_emails`.
 
 ### Google OAuth2
 
@@ -438,12 +414,18 @@ auth:
 | `GET` | `/auth/providers` | Public | Discovery: returns available auth methods |
 | `POST` | `/auth/login` | Public | Email/password login |
 | `POST` | `/auth/register` | Public | Create a new password account |
-| `GET` | `/auth/google` | Public | Returns Google OAuth authorization URL (legacy) |
-| `POST` | `/auth/google/callback` | Public | Exchanges Google auth code for JWT (legacy) |
-| `GET` | `/auth/oidc` | Public | Returns OIDC authorization URL |
-| `POST` | `/auth/oidc/callback` | Public | Exchanges OIDC auth code for JWT |
+| `GET` | `/auth/oidc` | Public | Where to sign in with the provider |
+| `POST` | `/auth/oidc/callback` | Public | Exchanges the code of the provider for a session |
+| `GET` / `POST` | `/auth/google`, `/auth/google/callback` | Public | First names of the two routes above |
+| `POST` | `/auth/oidc/native/begin`, `/auth/oidc/native/complete` | In-process only | The same, from the desktop application |
+| `POST` | `/auth/refresh` | Cookie | Another JWT, and another cookie |
+| `POST` | `/auth/logout` | Cookie | Revokes the cookie and clears it |
+| `POST` | `/auth/ws-ticket` | Cookie or JWT | A one-time ticket that opens a WebSocket |
 | `GET` | `/auth/me` | Protected | Returns the authenticated user's profile |
-| `POST` | `/auth/refresh` | Protected | Issues a fresh JWT from a still-valid token |
+| `GET` / `POST` / `DELETE` | `/auth/mcp-tokens` | Protected | The tokens given to tools; `DELETE` forgets the dead ones |
+| `DELETE` | `/auth/mcp-tokens/{jti}` | Protected | Ends one |
+
+All of these but `/auth/me` and `/auth/mcp-tokens` answer `503` after 20 seconds (`PUBLIC_TIMEOUT_SECS`).
 
 ---
 
@@ -469,12 +451,19 @@ curl http://localhost:8080/auth/providers
     {
       "id": "oidc",
       "name": "Google",
-      "type": "oidc"
+      "type": "oidc",
+      "native": false,
+      "needs_http": true
     }
   ],
-  "allow_registration": true
+  "allow_registration": true,
+  "has_deciding_account": true
 }
 ```
+
+`native` says that the desktop application can sign in through the browser of the machine, and comes back on
+`native_scheme`; otherwise it `needs_http`. `has_deciding_account` is false when nobody can change the settings of the
+whole server.
 
 **Response (no auth section in config -- no-auth mode):**
 
@@ -482,7 +471,8 @@ curl http://localhost:8080/auth/providers
 {
   "auth_required": false,
   "providers": [],
-  "allow_registration": false
+  "allow_registration": false,
+  "has_deciding_account": true
 }
 ```
 
@@ -490,7 +480,9 @@ curl http://localhost:8080/auth/providers
 
 ### POST /auth/login
 
-Email/password authentication. Checks the root account first (in-memory, no DB hit), then falls back to Neo4j-stored users.
+Email/password authentication: the root account of `config.yaml`, else an account that somebody registered. Available
+when there is a root account, or when registration is open. The answer sets the cookie that renews the token:
+`refresh_token=...; HttpOnly; SameSite=Lax; Path=/; Max-Age=...`, with `Secure` when `public_url` is HTTPS.
 
 ```bash
 curl -X POST http://localhost:8080/auth/login \
@@ -513,7 +505,7 @@ Response:
 }
 ```
 
-> **Security:** Error messages never reveal whether the email exists. Both "wrong email" and "wrong password" return the same `"Invalid email or password"` error to prevent user enumeration.
+> **Security:** Nothing reveals whether the email exists. A wrong email and a wrong password get the same `"Invalid email or password"`, and take as long.
 
 ---
 
@@ -547,58 +539,17 @@ Validation rules:
 - Email must contain `@` and a valid domain
 - Password must be at least 8 characters
 - Email must pass the `allowed_email_domain` / `allowed_emails` restrictions (if configured)
-- Email must not already be registered for the "password" provider
+- Email must not already have a password account, nor be that of the account that decides for everyone: `409`
 
----
-
-### GET /auth/google (Legacy)
-
-Returns the Google OAuth authorization URL. The frontend should redirect the user to this URL.
-
-```bash
-curl http://localhost:8080/auth/google
-```
-
-Response:
-
-```json
-{
-  "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=...&redirect_uri=...&response_type=code&scope=openid%20email%20profile&access_type=offline&prompt=consent"
-}
-```
-
----
-
-### POST /auth/google/callback (Legacy)
-
-Exchanges a Google authorization code for a JWT token and user info.
-
-```bash
-curl -X POST http://localhost:8080/auth/google/callback \
-  -H "Content-Type: application/json" \
-  -d '{"code": "4/0AQlEd8x..."}'
-```
-
-Response:
-
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
-  "user": {
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "email": "alice@example.com",
-    "name": "Alice Dupont",
-    "picture_url": "https://lh3.googleusercontent.com/a/photo",
-    "is_root": false
-  }
-}
-```
+The email is kept in lowercase, without spaces around it.
 
 ---
 
 ### GET /auth/oidc
 
-Returns the OIDC authorization URL. Works with any configured OIDC provider (Google, Keycloak, Auth0, Azure AD, etc.).
+Where the browser goes to sign in with the configured provider (Google, Keycloak, Auth0, Azure AD, etc.). `?origin=` is
+the address of this server that the person comes from, when it is not that of `redirect_uri`: they come back to
+`<origin>/auth/callback`. It must be one of the allowed origins, and be given again to the callback.
 
 ```bash
 curl http://localhost:8080/auth/oidc
@@ -612,16 +563,18 @@ Response:
 }
 ```
 
+`502` when the provider does not say where its endpoints are; the next request asks it again.
+
 ---
 
 ### POST /auth/oidc/callback
 
-Exchanges an OIDC authorization code for a JWT token and user info.
+Exchanges an OIDC authorization code for a JWT token and user info, and sets the cookie as `/auth/login` does.
 
 ```bash
 curl -X POST http://localhost:8080/auth/oidc/callback \
   -H "Content-Type: application/json" \
-  -d '{"code": "abc123..."}'
+  -d '{"code": "abc123...", "origin": "https://po.example.com"}'
 ```
 
 Response:
@@ -638,6 +591,9 @@ Response:
   }
 }
 ```
+
+`400` for a code that the provider refuses, `403` for an address that it says is not verified or that this server does
+not let in, `502` when it does not answer.
 
 ---
 
@@ -657,19 +613,23 @@ Response:
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "email": "alice@example.com",
   "name": "Alice Dupont",
-  "picture_url": "https://lh3.googleusercontent.com/a/photo"
+  "picture_url": "https://lh3.googleusercontent.com/a/photo",
+  "is_root": false
 }
 ```
+
+`is_root` is true for the account that decides for everyone.
 
 ---
 
 ### POST /auth/refresh
 
-Issues a new JWT token from a still-valid (non-expired) token. The new token has a fresh expiry window.
+Issues a new JWT for the cookie, whether the previous JWT expired or not. The cookie is good once: the answer sets
+another, and the one before is refused from then on (`401`).
 
 ```bash
 curl -X POST http://localhost:8080/auth/refresh \
-  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIs..."
+  -b "refresh_token=$COOKIE" -c cookies.txt
 ```
 
 Response:
@@ -680,7 +640,34 @@ Response:
 }
 ```
 
-> **Tip:** Call this endpoint periodically (e.g., every 7 hours for an 8-hour token) to keep the session alive without requiring the user to re-authenticate.
+An address that `allowed_email_domain` / `allowed_emails` no longer lets in gets `403`.
+
+### POST /auth/logout
+
+Revokes the cookie in the database and clears it in the browser: `204`, also when there was none. When the database
+cannot revoke it, the browser still forgets it, and the answer is `500`: a copy of the cookie would still open a session.
+
+### POST /auth/ws-ticket
+
+What opens a WebSocket for a client whose upgrades carry no cookie (the macOS web view, the desktop application).
+Authenticated by the cookie, or else by `Authorization: Bearer <token>`.
+
+```json
+{ "ticket": "0b0f3c0e-6a39-4a29-9a4c-6f6c2c8f1a11" }
+```
+
+The ticket is good once, for 30 seconds: `ws://localhost:8080/ws/events?ticket=...`.
+
+### /auth/mcp-tokens
+
+What a person gives to a tool that calls this server for them over HTTP (`/mcp`).
+
+| Request | Answer |
+|---------|--------|
+| `POST /auth/mcp-tokens` `{label, expiry_days?, scope?}` | `{token, jti, label, scope, expires_at}`: the token is shown once. 90 days by default, 365 at most. `403` to an agent and to a tool |
+| `GET /auth/mcp-tokens` | those of the person, ended ones included: `[{jti, user_id, label, scope, expires_at, created_at, revoked}]` |
+| `DELETE /auth/mcp-tokens/{jti}` | `204`: it opens nothing any more. `404` when it is not theirs |
+| `DELETE /auth/mcp-tokens` | `{purged}`: forgets those that are revoked or expired |
 
 ---
 
@@ -699,12 +686,10 @@ These routes are accessible without a JWT token:
 | `/auth/providers` | Auth provider discovery |
 | `/auth/login` | Password login |
 | `/auth/register` | User registration |
-| `/auth/google` | Google OAuth login initiation (legacy) |
-| `/auth/google/callback` | Google OAuth code exchange (legacy) |
-| `/auth/oidc` | OIDC login initiation |
-| `/auth/oidc/callback` | OIDC code exchange |
-| `/ws/events` | Server-sent events WebSocket (auth via first message) |
-| `/ws/chat/{session_id}` | Chat WebSocket (auth via first message) |
+| `/auth/oidc`, `/auth/google` | OIDC login initiation |
+| `/auth/oidc/callback`, `/auth/google/callback` | OIDC code exchange |
+| `/auth/refresh`, `/auth/logout`, `/auth/ws-ticket` | The session: authenticated by the cookie |
+| `/ws/events`, `/ws/activity`, `/ws/chat/{session_id}`, `/ws/run/{run_id}` | WebSockets (cookie, or `?ticket=`) |
 
 ### Protected Routes (JWT required)
 
@@ -718,7 +703,7 @@ Everything else under `/api/*` requires a valid `Authorization: Bearer <token>` 
 - `/api/code/*` -- Code exploration
 - `/api/chat/*` -- Chat session management
 - `/auth/me` -- User profile
-- `/auth/refresh` -- Token refresh
+- `/auth/mcp-tokens` -- The tokens given to tools
 - `/hooks/wake`, `/internal/events` -- agent webhook and (deprecated) event receiver
 
 ### How the Middleware Works
@@ -749,89 +734,14 @@ This allows the entire API to function without authentication for local developm
 
 ## WebSocket Authentication
 
-WebSocket connections cannot use HTTP `Authorization` headers (browser limitation). Instead, Project Orchestrator uses a **first-message handshake** protocol.
+WebSocket connections cannot use HTTP `Authorization` headers (browser limitation). Who connects is known **before** the
+upgrade, by one of:
 
-### Handshake Protocol
+1. the `refresh_token` cookie, which a browser sends with the upgrade when it is at the address of the server;
+2. `?ticket=...`, from `POST /auth/ws-ticket`, for a client whose upgrades carry no cookie.
 
-```
-Client                              Server
-  |                                    |
-  |  1. WebSocket connect              |
-  | ---------------------------------->|
-  |  Connection established            |
-  | <----------------------------------|
-  |                                    |
-  |  2. Send auth message              |
-  |  {"type":"auth","token":"eyJ..."}  |
-  | ---------------------------------->|
-  |                                    |
-  |  3a. Valid token:                  |
-  |  {"type":"auth_ok","user":{...}}   |
-  | <----------------------------------|
-  |                                    |
-  |  3b. Invalid token:               |
-  |  {"type":"auth_error",             |
-  |   "message":"Invalid token: ..."}  |
-  | <----------------------------------|
-  |  Connection closed                 |
-  |                                    |
-```
-
-### No-Auth Mode for WebSocket
-
-When `auth_config` is `None`, the WebSocket handshake is skipped entirely. The server immediately sends an `auth_ok` response with the anonymous user and the connection proceeds without requiring a token:
-
-```json
-{
-  "type": "auth_ok",
-  "user": {
-    "id": "00000000-0000-0000-0000-000000000000",
-    "email": "anonymous@local",
-    "name": "Anonymous"
-  }
-}
-```
-
-### Client-Side Implementation
-
-After connecting, send the auth message as the **first** WebSocket message:
-
-```javascript
-const ws = new WebSocket("ws://localhost:8080/ws/events");
-
-ws.onopen = () => {
-  // Must be the FIRST message sent
-  ws.send(JSON.stringify({
-    type: "auth",
-    token: "eyJhbGciOiJIUzI1NiIs..."
-  }));
-};
-
-ws.onmessage = (event) => {
-  const msg = JSON.parse(event.data);
-
-  if (msg.type === "auth_ok") {
-    console.log("Authenticated as:", msg.user.email);
-    // Now you can send/receive regular messages
-  } else if (msg.type === "auth_error") {
-    console.error("Auth failed:", msg.message);
-    // Connection will be closed by the server
-  }
-};
-```
-
-### Auth Message Format
-
-**Client sends:**
-
-```json
-{
-  "type": "auth",
-  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-}
-```
-
-**Server responds on success:**
+With neither, or with one that opens nothing any more, the answer to the upgrade is `401`. Otherwise the first message says
+who connected:
 
 ```json
 {
@@ -844,22 +754,21 @@ ws.onmessage = (event) => {
 }
 ```
 
-**Server responds on failure:**
-
-```json
-{
-  "type": "auth_error",
-  "message": "Invalid token: ExpiredSignature"
-}
+```javascript
+const { ticket } = await fetch("/auth/ws-ticket", {
+  method: "POST",
+  credentials: "include",
+}).then((r) => r.json());
+const ws = new WebSocket(`ws://localhost:8080/ws/events?ticket=${ticket}`);
 ```
 
-### Timeout
+### No-Auth Mode for WebSocket
 
-The server waits **10 seconds** for the auth message. If no auth message is received within that window, the connection is closed with an `auth_error` message.
+When `auth_config` is `None`, everybody connects, as the anonymous user (`anonymous@local`, nil UUID).
 
 ### Token Expiry During a Stream
 
-The JWT token is validated **once** at connection time. If the token expires during an active WebSocket stream, the connection remains open. Use the `/auth/refresh` HTTP endpoint independently to obtain a new token for future connections.
+Who connects is checked **once**, at the upgrade. The connection stays open when the token or the cookie expires.
 
 ---
 
@@ -901,9 +810,9 @@ In no-auth mode, the middleware injects anonymous claims (`anonymous@local`, nil
 
 ### Password Security
 
-- Passwords are hashed with **bcrypt** (cost factor 12)
+- Passwords are hashed with **bcrypt** (cost factor 12). Four are compared at a time: a flood of sign-ins does not take every core
 - Minimum password length is **8 characters** (enforced at registration)
-- Error messages on login never reveal whether the email exists (prevents user enumeration)
+- Neither the message nor the time of a refused login reveals whether the email exists (prevents user enumeration)
 - The root account `password_hash` field accepts plaintext for convenience but logs a warning -- always use a proper bcrypt hash in production
 
 ### Email Restrictions
@@ -916,16 +825,16 @@ In no-auth mode, the middleware injects anonymous claims (`anonymous@local`, nil
 ### Token Rotation
 
 - Rotate the `jwt_secret` periodically
-- When you rotate the secret, all existing tokens are immediately invalidated
-- Users will need to re-authenticate after rotation
-- Plan rotations during low-traffic periods
+- When you rotate the secret, all existing tokens are immediately invalidated, those of the tools included
+- People who hold a cookie get a new token by themselves; to sign everybody out, the cookies have to be revoked too
+- The cookies are kept hashed (SHA-256). Those of a person that are used, revoked or expired leave the database the next time that person signs in or renews
 
 ### User Data
 
-- User records are stored in Neo4j with: `id`, `email`, `name`, `picture_url`, `auth_provider`, `external_id`, `password_hash`, `created_at`, `last_login_at`
+- User records are stored in the graph with: `id`, `email`, `name`, `picture_url`, `auth_provider`, `external_id`, `password_hash`, `created_at`, `last_login_at`
 - The `auth_provider` field distinguishes between `password` and `oidc` accounts
 - Password users store a bcrypt hash in `password_hash`; OIDC users store the provider's subject ID in `external_id`
-- The root account is never stored in Neo4j -- it is verified purely from `config.yaml` values in memory
+- The root account is never stored in the graph -- it is verified purely from `config.yaml` values in memory
 
 ---
 
@@ -934,7 +843,7 @@ In no-auth mode, the middleware injects anonymous claims (`anonymous@local`, nil
 ### "401 Unauthorized"
 
 - **Missing header:** Ensure you include `Authorization: Bearer <token>` in every request to protected routes
-- **Expired token:** Tokens expire after `jwt_expiry_secs` (default 8 hours). Use `/auth/refresh` before expiry
+- **Expired token:** Tokens expire after `access_token_expiry_secs` (15 minutes by default). `POST /auth/refresh` gives another for the cookie
 - **Invalid token:** The token may have been generated with a different `jwt_secret`. Re-authenticate
 - **Malformed header:** The header must be exactly `Bearer <token>` (capital B, one space)
 
@@ -943,9 +852,9 @@ In no-auth mode, the middleware injects anonymous claims (`anonymous@local`, nil
 - **Auth not configured:** The `auth` section is present but the specific provider you are trying to use is not configured. Check `GET /auth/providers` to see what is available
 - **Email domain restriction:** Your email does not match the `allowed_email_domain` or `allowed_emails` whitelist
 - **Registration disabled:** `POST /auth/register` returns 403 if `allow_registration` is `false`
-- **Password auth not configured:** `POST /auth/login` returns 403 if no `root_account` is defined and no password users exist
+- **Password auth not configured:** `POST /auth/login` returns 403 if no `root_account` is defined and registration is closed
 - **No deciding account:** a server-wide setting (the consent for the chats outside any project, the global provider roles, the model policy) returns `403 deciding_account_missing` when neither `root_email` nor `root_account` is configured — nobody can write it, the owner included. Set `auth.root_email`, then restart
-- **Error message check:** The response body contains a JSON `message` field with the specific reason
+- **Error message check:** The response body contains a JSON `error` field with the specific reason
 
 ### "Invalid email or password"
 
@@ -958,15 +867,14 @@ In no-auth mode, the middleware injects anonymous claims (`anonymous@local`, nil
 - **Expired code:** Authorization codes are single-use and expire quickly. Retry the login flow
 - **Wrong redirect URI:** The `redirect_uri` in config must exactly match the authorized redirect URI in your provider's console
 - **Invalid credentials:** Verify `client_id` and `client_secret` are correct
-- **Discovery URL unreachable:** If using `discovery_url`, ensure the server can reach the `.well-known/openid-configuration` endpoint
+- **"... does not answer" (502):** the server cannot reach the provider, or the `.well-known/openid-configuration` of `discovery_url`. The logs say why; the next sign-in asks again
+- **"... says that this address is not verified" (403):** the person has to confirm their address with the provider first
 
 ### WebSocket Disconnects
 
-- **No auth message sent:** The server expects an auth message within 10 seconds of connection. Send it immediately on `onopen`
-- **Wrong message format:** The first message must be `{"type":"auth","token":"..."}`. Check for typos in the `type` field
-- **Token issues:** Same token validation as HTTP applies. Check token validity
-- **Timeout:** If you see "Authentication timeout", the auth message was not sent within the 10-second window
-- **No-auth mode:** If auth is not configured, no auth message is needed. The server sends `auth_ok` with the anonymous user immediately on connect
+- **401 on the upgrade:** no `refresh_token` cookie came with it, and no ticket. The macOS web view and cross-origin clients send no cookie: ask `POST /auth/ws-ticket` first
+- **"Invalid or expired ticket":** a ticket is good once, for 30 seconds. Ask for another before each connection
+- **No-auth mode:** if auth is not configured, nothing is asked. The server sends `auth_ok` with the anonymous user on connect
 
 ### CORS Errors
 
@@ -1006,7 +914,7 @@ auth:
 ```yaml
 auth:
   jwt_secret: "$(openssl rand -hex 32)"
-  jwt_expiry_secs: 28800
+  access_token_expiry_secs: 900
   root_account:
     email: "admin@company.com"
     name: "Admin"
@@ -1046,21 +954,12 @@ curl -X POST http://localhost:8080/auth/oidc/callback \
   -H "Content-Type: application/json" \
   -d '{"code": "abc123..."}'
 
-# Get the Google login URL (legacy)
-curl http://localhost:8080/auth/google
-
-# Exchange a Google auth code (legacy)
-curl -X POST http://localhost:8080/auth/google/callback \
-  -H "Content-Type: application/json" \
-  -d '{"code": "4/0AQlEd8x..."}'
-
 # Get current user info
 curl http://localhost:8080/auth/me \
   -H "Authorization: Bearer $TOKEN"
 
-# Refresh a token
-curl -X POST http://localhost:8080/auth/refresh \
-  -H "Authorization: Bearer $TOKEN"
+# Another token, for the cookie that the login set (`-c cookies.txt`)
+curl -X POST http://localhost:8080/auth/refresh -b cookies.txt -c cookies.txt
 
 # Access a protected API endpoint
 curl http://localhost:8080/api/projects \

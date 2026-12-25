@@ -17,6 +17,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+mod accounts;
 mod analyses;
 mod analysis_profiles;
 mod backfills;
@@ -68,6 +69,7 @@ mod routing;
 mod runner_feedback;
 mod server;
 mod sharing;
+mod sign_in;
 mod skills;
 mod structure;
 mod tasks;
@@ -176,6 +178,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         routing::domain(state),
         team::domain(state),
         chats::domain(state),
+        accounts::domain(state),
     ];
     mounted(domains)
 }
@@ -187,6 +190,11 @@ pub fn public_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         server::public_domain(state),
         chats::open_domain(state),
     ])
+}
+
+/// Those that ask for nobody either, and wait for the base or for another server: `api::routes` gives them a deadline.
+pub fn sign_in_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
+    mounted(vec![sign_in::open_domain(state)])
 }
 
 fn mounted(domains: Vec<Domain>) -> Router<OrchestratorState> {

@@ -30,11 +30,12 @@ For detailed setup instructions (Google OAuth, JWT configuration, environment va
 | `/auth/providers` | Public | List available auth methods |
 | `/auth/login` | Public | Password login |
 | `/auth/register` | Public | User registration |
-| `/auth/google`, `/auth/google/callback` | Public | Google OAuth login flow |
-| `/auth/oidc`, `/auth/oidc/callback` | Public | Generic OIDC login flow |
+| `/auth/oidc`, `/auth/oidc/callback` | Public | Sign-in with a provider (Google, Okta, Keycloak...). `/auth/google`, `/auth/google/callback` are their first names |
 | `/auth/oidc/native/begin`, `/auth/oidc/native/complete` | In-process transport only | Desktop sign-in through the system browser, PKCE S256, single-use state, no HTTP listener. A request that did not enter through the native IPC transport is refused with `403 native_transport_only`. `/auth/providers` reports `native` / `needs_http` on the `oidc` entry; a client registered on an `http(s)` or loopback redirect needs the explicit HTTP path (`409 unknown_profile`). |
-| `/auth/me`, `/auth/refresh` | **Protected** | User info and token refresh |
-| `/ws/*` | Public | Auth via first WebSocket message |
+| `/auth/refresh`, `/auth/logout` | Cookie | Another token, or the end of the session |
+| `/auth/ws-ticket` | Cookie or JWT | A one-time ticket for a WebSocket |
+| `/auth/me`, `/auth/mcp-tokens` | **Protected** | The account, and the tokens it gives to tools |
+| `/ws/*` | Cookie or ticket | Checked before the upgrade: `401` otherwise |
 | `/hooks/wake` | **Protected** | Agent webhook (same handler as `/api/wake`) |
 | `POST /hooks/events/{source}/{trigger_id}` | Public (HMAC) | External event ingestion; mounted only when `ingress.enabled` (off by default) |
 | `/internal/events` | **Protected** | Internal event receiver (deprecated) |
@@ -50,170 +51,24 @@ curl -H "Authorization: Bearer <JWT>" http://localhost:8080/api/plans
 
 ## Auth Routes
 
-### GET /auth/providers -- Public
+What each answers is in the [Authentication Guide](../guides/authentication.md#api-endpoints). None of them needs a JWT but
+the last three.
 
-List available authentication methods.
-
-```bash
-curl http://localhost:8080/auth/providers
-```
-
-**Response:**
-```json
-{
-  "providers": ["password", "google", "oidc"],
-  "allow_registration": true,
-  "auth_required": true
-}
-```
-
-### POST /auth/login -- Public
-
-Login with email and password.
-
-```bash
-curl -X POST http://localhost:8080/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email": "admin@example.com", "password": "your-password"}'
-```
-
-**Response:**
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIs...",
-  "user": {
-    "email": "admin@example.com",
-    "name": "Admin",
-    "is_root": true
-  }
-}
-```
-
-### POST /auth/register -- Public
-
-Register a new user account (requires `allow_registration: true` in config).
-
-```bash
-curl -X POST http://localhost:8080/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "user@example.com",
-    "password": "secure-password",
-    "name": "New User"
-  }'
-```
-
-**Response:**
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIs...",
-  "user": {
-    "email": "user@example.com",
-    "name": "New User"
-  }
-}
-```
-
-### GET /auth/oidc -- Public
-
-Start generic OIDC login flow. Redirects to the configured OIDC provider.
-
-```bash
-curl -v http://localhost:8080/auth/oidc
-# Returns 302 redirect to OIDC provider
-```
-
-### GET /auth/oidc/callback -- Public
-
-OIDC callback. Exchanges the authorization code for a JWT token.
-
-```bash
-curl "http://localhost:8080/auth/oidc/callback?code=AUTH_CODE&state=STATE"
-```
-
-**Response:**
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIs...",
-  "user": {
-    "email": "user@provider.com",
-    "name": "User Name"
-  }
-}
-```
-
-### GET /auth/google -- Public
-
-Start Google OAuth login flow. Redirects the user to Google's consent screen.
-
-```bash
-curl -v http://localhost:8080/auth/google
-# Returns 302 redirect to Google OAuth
-```
-
-### POST /auth/google/callback -- Public
-
-OAuth callback. Exchanges the authorization code for a JWT token.
-
-```bash
-curl -X POST http://localhost:8080/auth/google/callback \
-  -H "Content-Type: application/json" \
-  -d '{
-    "code": "4/0AX4XfWh...",
-    "redirect_uri": "http://localhost:3000/callback"
-  }'
-```
-
-**Request Body:**
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `code` | string | Yes | Authorization code from Google |
-| `redirect_uri` | string | Yes | Redirect URI used in the login request |
-
-**Response:**
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIs...",
-  "user": {
-    "email": "user@example.com",
-    "name": "User Name",
-    "picture": "https://lh3.googleusercontent.com/..."
-  }
-}
-```
-
-### GET /auth/me -- Protected
-
-Get the currently authenticated user's information.
-
-```bash
-curl -H "Authorization: Bearer <JWT>" http://localhost:8080/auth/me
-```
-
-**Response:**
-```json
-{
-  "email": "user@example.com",
-  "name": "User Name",
-  "picture": "https://lh3.googleusercontent.com/..."
-}
-```
-
-### POST /auth/refresh -- Protected
-
-Refresh the JWT token.
-
-```bash
-curl -X POST http://localhost:8080/auth/refresh \
-  -H "Authorization: Bearer <JWT>"
-```
-
-**Response:**
-```json
-{
-  "token": "eyJhbGciOiJIUzI1NiIs..."
-}
-```
+| Method | Path | Says | Answers |
+|--------|------|------|---------|
+| `GET` | `/auth/providers` | | `{auth_required, providers: [{id, name, type, native?, native_scheme?, needs_http?}], allow_registration, has_deciding_account}` |
+| `POST` | `/auth/login` | `{email, password}` | `{token, user}` and the cookie; `401`, the same for a wrong email and a wrong password |
+| `POST` | `/auth/register` | `{email, password, name}` | the same; `403` unless `allow_registration`, `409` for an address that has an account |
+| `GET` | `/auth/oidc` | `?origin=` | `{auth_url}`; `502` when the provider does not answer |
+| `POST` | `/auth/oidc/callback` | `{code, origin?}` | `{token, user}` and the cookie; `400` code refused, `403` address not verified or not let in |
+| `POST` | `/auth/oidc/native/begin` | | `{auth_url, state, expires_in}`; refusals are `{error, code}` |
+| `POST` | `/auth/oidc/native/complete` | `{url}` | `{token, user}` and the cookie |
+| `POST` | `/auth/refresh` | the cookie | `{token}` and another cookie; the one before is good once |
+| `POST` | `/auth/logout` | the cookie | `204`, and the cookie is cleared |
+| `POST` | `/auth/ws-ticket` | the cookie, or a JWT | `{ticket}`: good once, for 30 seconds |
+| `GET` | `/auth/me` | | `{id, email, name, picture_url, is_root}` |
+| `GET` `POST` `DELETE` | `/auth/mcp-tokens` | `{label, expiry_days?, scope?}` | those given; a new one, shown once; `{purged}`, the dead ones forgotten |
+| `DELETE` | `/auth/mcp-tokens/{jti}` | | `204`: it opens nothing any more |
 
 ---
 

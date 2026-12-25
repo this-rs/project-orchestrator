@@ -493,6 +493,26 @@ impl IndexAuth {
         self.mcp.insert(jti, e);
     }
 
+    fn retirer_jeton(&mut self, hash: &str) {
+        if let Some(e) = self.jetons.remove(hash) {
+            let de_lui = &mut self.jetons_par_utilisateur;
+            retirer_de(de_lui, &e.jeton.user_id, &e.jeton.token_hash);
+        }
+    }
+
+    /// Ceux de cette personne qui n'ouvrent plus rien : servis, révoqués ou trop vieux. Une empreinte réservée reste :
+    /// sans elle, sa jumelle en quarantaine serait indexée à la prochaine ouverture.
+    fn jetons_morts(&self, user_id: Uuid, maintenant: DateTime<Utc>) -> Vec<(String, NodeId)> {
+        let les_siens = self.jetons_par_utilisateur.get(&user_id);
+        let les_siens = les_siens.into_iter().flatten();
+        les_siens
+            .filter_map(|hash| self.jetons.get(hash))
+            .filter(|e| e.jeton.revoked || e.jeton.expires_at < maintenant)
+            .filter(|e| !self.reserves.jetons.contains(&e.jeton.token_hash))
+            .map(|e| (e.jeton.token_hash.clone(), e.noeud))
+            .collect()
+    }
+
     fn retirer_mcp(&mut self, jti: &str) {
         if let Some(e) = self.mcp.remove(jti) {
             retirer_de(
@@ -940,10 +960,12 @@ impl AuthStore for ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w| {
-                let deja_pris = {
+                let maintenant = Utc::now();
+                let (deja_pris, morts) = {
                     let etat = w.index()?;
                     etat.auth.reserves.jeton(&hash)?;
-                    etat.auth.jetons.contains_key(&hash)
+                    let morts = etat.auth.jetons_morts(user_id, maintenant);
+                    (etat.auth.jetons.contains_key(&hash), morts)
                 };
                 if deja_pris {
                     bail!("un jeton de rafraîchissement de même empreinte existe déjà");
@@ -955,13 +977,24 @@ impl AuthStore for ObrainGraphStore {
                         ("token_hash", Value::from(hash.clone())),
                         ("user_id", Value::from(user_id.to_string())),
                         ("expires_at", Value::from(expires_at.to_rfc3339())),
-                        ("created_at", Value::from(Utc::now().to_rfc3339())),
+                        ("created_at", Value::from(maintenant.to_rfc3339())),
                         ("revoked", Value::from(false)),
                     ],
                 )?;
                 let entree = w.apres_ecriture(entree_jeton(w.db, noeud))?;
+                for (_, mort) in &morts {
+                    if !w.db.delete_node(*mort) {
+                        // La base ne dit plus ce que dit l'index : rien n'est servi avant un redémarrage.
+                        w.interne.indetermine.store(true, Ordering::Release);
+                        bail!("obrain a refusé la suppression d'un jeton de rafraîchissement : état indéterminé, redémarrer");
+                    }
+                }
                 w.rendre_durable()?;
-                w.index_mut()?.auth.inserer_jeton(entree);
+                let mut etat = w.index_mut()?;
+                for (mort, _) in &morts {
+                    etat.auth.retirer_jeton(mort);
+                }
+                etat.auth.inserer_jeton(entree);
                 Ok(())
             },
         )

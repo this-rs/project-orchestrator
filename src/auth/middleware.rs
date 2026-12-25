@@ -544,8 +544,8 @@ pub async fn enforce_token_policy(
     // key to the whole API.
     if let Some(session) = crate::auth::jwt::vault_token_session(claims) {
         // The PATH decides first, so a vault token used out of its scope keeps
-        // answering 403 whatever its session's state (the contract `api::auth_handlers`
-        // pins for the WebSocket ticket).
+        // answering 403 whatever its session's state (the contract
+        // `modules::sign_in` keeps for the WebSocket ticket).
         if !path.starts_with(VAULT_AGENT_PATH_PREFIX) {
             return Err(AppError::Forbidden(
                 "vault tokens are only valid for reading granted secrets".to_string(),
