@@ -18,6 +18,7 @@
 use crate::neo4j::traits::*;
 
 mod analysis_profiles;
+mod backfills;
 mod commits;
 pub mod components;
 mod constraints;
@@ -28,11 +29,13 @@ mod event_triggers;
 mod foundation;
 mod lifecycle_hooks;
 pub mod milestones;
+pub(crate) mod neurons;
 mod notes;
 mod personas;
 pub(crate) mod plans;
 mod releases;
 pub mod resources;
+mod runner_feedback;
 mod tasks;
 pub mod workspace_milestones;
 mod workspaces;
@@ -89,6 +92,9 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         personas::domain(state),
         notes::domain(state),
         foundation::domain(state),
+        neurons::domain(state),
+        backfills::domain(state),
+        runner_feedback::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

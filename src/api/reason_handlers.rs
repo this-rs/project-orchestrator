@@ -25,7 +25,7 @@ fn check_followed_project(
     if found.is_empty() {
         return Ok(());
     }
-    let project = crate::api::note_handlers::ensure_single_project(found)?;
+    let project = crate::modules::neurons::ensure_single_project(found)?;
     match tree_project {
         Some(p) if p != project => Err(AppError::BadRequest(
             "followed_nodes belong to a project other than the one of the reasoning tree".into(),

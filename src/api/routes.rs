@@ -18,7 +18,6 @@ use super::hook_handlers;
 use super::mcp_federation_handlers;
 use super::network_tools_handlers;
 use super::neural_routing_handlers;
-use super::note_handlers;
 use super::project_handlers;
 use super::protocol_handlers;
 use super::provider_handlers;
@@ -1222,50 +1221,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/documents/{document_id}/raw",
             get(document_handlers::get_document_raw),
         )
-        // ================================================================
-        // The neurons of the knowledge notes (the notes: src/modules/notes.rs)
-        // ================================================================
-        .route(
-            "/api/notes/neurons/search",
-            get(note_handlers::search_neurons),
-        )
-        .route(
-            "/api/notes/neurons/reinforce",
-            post(note_handlers::reinforce_neurons),
-        )
-        .route(
-            "/api/notes/neurons/decay",
-            post(note_handlers::decay_synapses),
-        )
-        .route(
-            "/api/notes/neurons/heal-scars",
-            post(note_handlers::heal_scars),
-        )
-        .route(
-            "/api/notes/consolidate-memory",
-            post(note_handlers::consolidate_memory),
-        )
-        .route(
-            "/api/notes/purge-auto-observed",
-            post(note_handlers::purge_auto_observed),
-        )
-        .route(
-            "/api/notes/neurons/archive-inactive",
-            post(note_handlers::archive_inactive_synapses),
-        )
-        // Runner feedback analysis
-        .route(
-            "/api/admin/analyze-runner-feedback",
-            post(note_handlers::analyze_runner_feedback),
-        )
-        .route(
-            "/api/admin/generate-feedback-rfcs",
-            post(note_handlers::generate_feedback_rfcs),
-        )
-        .route(
-            "/api/admin/apply-feedback-rfc",
-            post(note_handlers::apply_feedback_rfc),
-        )
         // Ego-graph around any entity (entity pages, agents)
         .route(
             "/api/graph/transverse",
@@ -1466,30 +1421,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/episodes/export-artifact",
             post(episode_handlers::export_artifact),
-        )
-        // ================================================================
-        // Admin — Embedding Backfill
-        // ================================================================
-        .route(
-            "/api/admin/backfill-embeddings",
-            post(note_handlers::start_backfill_embeddings)
-                .delete(note_handlers::cancel_backfill_embeddings),
-        )
-        .route(
-            "/api/admin/backfill-embeddings/status",
-            get(note_handlers::get_backfill_embeddings_status),
-        )
-        // ================================================================
-        // Admin — Synapse Backfill
-        // ================================================================
-        .route(
-            "/api/admin/backfill-synapses",
-            post(note_handlers::start_backfill_synapses)
-                .delete(note_handlers::cancel_backfill_synapses),
-        )
-        .route(
-            "/api/admin/backfill-synapses/status",
-            get(note_handlers::get_backfill_synapses_status),
         )
         // ================================================================
         // Admin — Decision Reindex & Backfill
