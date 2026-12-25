@@ -1385,6 +1385,7 @@ async fn cleaning_everything_leaves_the_projects_and_nothing_of_the_code() {
         entry_function: None,
         build_depth: None,
         include_relations: None,
+        filter_community: None,
     };
     store.create_feature_graph(&feature).await.unwrap();
     let written = graph(&store);

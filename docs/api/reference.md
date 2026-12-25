@@ -2219,6 +2219,38 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ---
 
+## Feature Graphs
+
+The part of the code of a project that makes a feature.
+
+### GET /api/feature-graphs -- Protected
+
+`{feature_graphs, count}`, the last changed first; `project_id` for those of one project.
+
+### POST /api/feature-graphs -- Protected
+
+`{name, description?, project_id}`: one to fill by hand. `404` when there is no such project.
+
+### POST /api/feature-graphs/auto-build -- Protected
+
+`{name, description?, project_id, entry_function, depth?, include_relations?, filter_community?}`: what surrounds a function. That is what it calls and what calls it, as far as `depth` (2, 5 at most); their files, the types of these and the traits that they implement; the files that these import. It stays in the community of the function unless `filter_community` is `false`. `include_relations` follows only some of `imports`, `implements_trait` and `implements_for`. `404` when the project has no function of this name.
+
+It is built again, as it was asked, each time the code of its project was read and analysed.
+
+### GET /api/feature-graphs/{id} -- Protected
+
+Its `entities`, each with its `role`, and with its `signature`, `docstring`, `file_path`, `line_start`, `visibility` and `importance_score` when the code says them; the `relations` between them. `DELETE` answers `{deleted}`.
+
+### POST /api/feature-graphs/{id}/entities -- Protected
+
+`{entity_type, entity_id, role?}`: a `file` by its path, from the root or from the directory of the project; a `function`, `struct`, `trait` or `enum` by its name. Added again, it keeps its role when none is said. `404` when the code of the project has no such entity.
+
+### GET /api/feature-graphs/{id}/statistics -- Protected
+
+How many entities of each kind and role, how it holds together (`cohesion`), how much it leans on the rest (`coupling`), where one enters it and leaves it. `GET /api/feature-graphs/compare?id_a=&id_b=` says what two share, and `GET /api/feature-graphs/{id}/overlapping?min_overlap=0.1` which others of its project share something with it.
+
+---
+
 ## Notes
 
 Knowledge Notes capture contextual knowledge about your codebase. See the [Knowledge Notes Guide](../guides/knowledge-notes.md) for detailed usage.

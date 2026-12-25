@@ -63,8 +63,8 @@ pub mod conformance {
     pub use crate::common::conversations::*;
     pub use crate::common::documents::*;
     pub use crate::common::feature_graphs::{
-        check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_from_a_function,
-        check_feature_graphs_are_measured,
+        check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_again_as_it_was,
+        check_a_feature_graph_is_built_from_a_function, check_feature_graphs_are_measured,
     };
     pub use crate::common::knowledge::*;
     use crate::common::linked_entities::{LinkedEntities, KINDS};
@@ -6635,6 +6635,7 @@ pub mod conformance {
             entry_function: Some("main".to_string()),
             build_depth: Some(2),
             include_relations: Some(vec!["CALLS".to_string()]),
+            filter_community: None,
         }
     }
 
@@ -13084,6 +13085,7 @@ macro_rules! feature_graph_checks {
             [
                 check_a_feature_graph_includes_the_code,
                 check_a_feature_graph_is_built_from_a_function,
+                check_a_feature_graph_is_built_again_as_it_was,
                 check_feature_graphs_are_measured,
             ]
         );

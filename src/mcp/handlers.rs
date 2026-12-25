@@ -334,6 +334,20 @@ fn unstringify_args_for_tool(tool: &str, args: &mut Value) {
     unstringify_json_values(args, declared_properties_for_tool(tool));
 }
 
+/// A feature as an agent reads it: what each of its entities is, and where. What the code says of it is there, and there
+/// can be hundreds of them.
+fn without_docs(mut feature: Value) -> Value {
+    let entities = feature["entities"].as_array_mut();
+    for entity in entities
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        entity.remove("docstring");
+    }
+    feature
+}
+
 /// Single source of truth for mega-tool dispatch: `(mega_tool, action, internal_name)`.
 ///
 /// `mega_tool_to_legacy` resolves through this table, and the tests in this module
@@ -4959,7 +4973,7 @@ impl ToolHandler {
             "get_feature_graph" => {
                 let id = extract_id(args, "id")?;
                 let result = http.get(&format!("/api/feature-graphs/{}", id)).await?;
-                Ok(Some(result))
+                Ok(Some(without_docs(result)))
             }
 
             "delete_feature_graph" => {
@@ -5017,7 +5031,7 @@ impl ToolHandler {
                 let result = http
                     .post("/api/feature-graphs/auto-build", &Value::Object(body))
                     .await?;
-                Ok(Some(result))
+                Ok(Some(without_docs(result)))
             }
 
             "get_feature_graph_statistics" => {

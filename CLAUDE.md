@@ -237,6 +237,7 @@ src/
 ├── orchestrator/
 │   ├── runner.rs        # Main orchestrator logic
 │   ├── context.rs       # Agent context builder (includes notes)
+│   ├── features.rs      # The feature graphs of a project, which follow its code
 │   ├── upkeep.rs        # What keeps a project and the base up, for a person or for a protocol
 │   └── watcher.rs       # File watcher for auto-sync
 ├── bin/

@@ -9,36 +9,44 @@ use crate::neo4j::models::{FeatureGraphDetail, FeatureGraphNode};
 use crate::obrain::code::{autour_de, Etendue};
 use crate::obrain::{Ecriture, ObrainGraphStore};
 
+/// How far a graph goes from its entry function: as it was asked.
+fn etendue(g: &FeatureGraphNode) -> Etendue {
+    Etendue {
+        pas: g.build_depth.unwrap_or(2).clamp(1, 5),
+        relations: g.include_relations.clone(),
+        bornee: g.filter_community.unwrap_or(true),
+    }
+}
+
 impl ObrainGraphStore {
-    /// Creates a graph of what surrounds its entry function.
+    /// Creates a graph of what surrounds its entry function. `None` when the project has no such function.
     pub(super) async fn construire_un_graphe(
         &self,
         graphe: FeatureGraphNode,
-        etendue: Etendue,
-    ) -> Result<FeatureGraphDetail> {
+    ) -> Result<Option<FeatureGraphDetail>> {
         let (id, projet) = (graphe.id, graphe.project_id);
         let entree = graphe.entry_function.clone().unwrap_or_default();
-        let trouvees = {
-            let entree = entree.clone();
-            self.lire_le_graphe_indexe(move |db, etat| {
+        let etendue = etendue(&graphe);
+        let trouvees = self
+            .lire_le_graphe_indexe(move |db, etat| {
                 Ok(autour_de(db, etat, projet, &entree, &etendue))
             })
-            .await?
-        };
+            .await?;
         if trouvees.is_empty() {
-            bail!("No function found matching '{entree}'");
+            return Ok(None);
         }
         self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
             Self::creer_le_graphe(w, graphe, &contenu(trouvees)).map(|_| ())
         })
         .await?;
         let detail = self.detail_du_graphe(id).await?;
+        let detail = detail.map(Some);
         detail.ok_or_else(|| anyhow!("Feature graph {id} disappeared after its build"))
     }
 
-    /// Walks again from the entry function of a graph, as far as when it was built: what is found takes
-    /// the place of what it included. `None` for a graph that was not built from a function. When there
-    /// is no such function any more, the graph stays as it is, and this fails.
+    /// Walks again from the entry function of a graph, as when it was built: what is found takes the
+    /// place of what it included. `None` for a graph that was not built from a function. When there is no
+    /// such function any more, the graph stays as it is, and this fails.
     pub(super) async fn reconstruire_un_graphe(
         &self,
         id: Uuid,
@@ -52,13 +60,7 @@ impl ObrainGraphStore {
                 let Some(entree) = &g.entry_function else {
                     return Ok(None);
                 };
-                let etendue = Etendue {
-                    pas: g.build_depth.unwrap_or(2).clamp(1, 5),
-                    relations: g.include_relations.clone(),
-                    bornee: false,
-                    elargie: false,
-                };
-                let trouvees = autour_de(db, etat, g.project_id, entree, &etendue);
+                let trouvees = autour_de(db, etat, g.project_id, entree, &etendue(g));
                 if trouvees.is_empty() {
                     bail!("No function found matching '{entree}' during refresh");
                 }

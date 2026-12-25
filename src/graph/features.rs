@@ -216,6 +216,7 @@ mod tests {
                 entry_function: None,
                 build_depth: None,
                 include_relations: None,
+                filter_community: None,
             },
             entities: entities.iter().map(entity).collect(),
             relations: vec![],

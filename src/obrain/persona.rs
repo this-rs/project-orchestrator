@@ -934,6 +934,7 @@ mod tests {
             entry_function: None,
             build_depth: None,
             include_relations: None,
+            filter_community: None,
         };
         {
             let store = ObrainGraphStore::open(&chemin, Creation::Permise).unwrap();

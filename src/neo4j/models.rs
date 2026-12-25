@@ -2645,6 +2645,9 @@ pub struct FeatureGraphNode {
     pub build_depth: Option<u32>,
     /// Relation types traversed during auto_build (None = all).
     pub include_relations: Option<Vec<String>>,
+    /// Whether auto_build stayed in the community of the entry function (None = it did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_community: Option<bool>,
 }
 
 /// Role of an entity within a feature graph.

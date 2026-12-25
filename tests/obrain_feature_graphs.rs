@@ -31,8 +31,8 @@ async fn build(
     depth: u32,
 ) -> anyhow::Result<FeatureGraphDetail> {
     let (project, run) = (c.project.id, c.name("run"));
-    s.auto_build_feature_graph("built", None, project, &run, depth, None, None)
-        .await
+    let built = s.auto_build_feature_graph("built", None, project, &run, depth, None, None);
+    Ok(built.await?.expect("the function is there"))
 }
 
 /// A build cut anywhere leaves nothing; the next one is whole.
@@ -232,7 +232,7 @@ async fn a_graph_includes_what_is_reached_and_follows_it() {
     for (id, missing) in [(graph.id, c.name("nothing")), (Uuid::new_v4(), start)] {
         let project = Some(c.project.id);
         let added = s.add_entity_to_feature_graph(id, "function", &missing, None, project);
-        assert!(added.await.is_err());
+        assert!(!added.await.unwrap());
     }
 }
 
@@ -345,12 +345,13 @@ async fn the_communities_bound_a_build_and_widen_it() {
     let free = s
         .auto_build_feature_graph("free", None, project, &c.name("run"), 2, None, Some(false))
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(paths(&free, "Function").len(), 6);
     assert_eq!(paths(&free, "File"), files);
-    // A refresh does neither.
-    let again = s.refresh_feature_graph(built.graph.id).await.unwrap();
-    let again = again.unwrap();
-    assert_eq!(paths(&again, "Function").len(), 6);
-    assert_eq!(paths(&again, "File").len(), 2);
+    // Built again, each is as it was.
+    for graph in [built, free] {
+        let again = s.refresh_feature_graph(graph.graph.id).await.unwrap();
+        assert_eq!(included(&again.unwrap()), included(&graph));
+    }
 }

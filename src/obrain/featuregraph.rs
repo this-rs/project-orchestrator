@@ -7,9 +7,10 @@
 //! # Layout (the Neo4j one)
 //!
 //! `(:FeatureGraph {id, name, description, project_id, created_at, updated_at, entry_function,
-//! build_depth, include_relations})-[:BELONGS_TO]->(:Project)`, and `-[:INCLUDES_ENTITY {role}]->` a
-//! file, a function, a struct, a trait or an enum. An absent description, function or list of relations
-//! is stored `""`, an absent depth `0`. The edges are read from the engine: the index holds the nodes.
+//! build_depth, include_relations, filter_community})-[:BELONGS_TO]->(:Project)`, and
+//! `-[:INCLUDES_ENTITY {role}]->` a file, a function, a struct, a trait or an enum. An absent description,
+//! function or list of relations is stored `""`, an absent depth `0`. The edges are read from the engine:
+//! the index holds the nodes.
 //!
 //! # Atomicity
 //!
@@ -20,9 +21,7 @@
 //!
 //! # Differences with the Neo4j adapter
 //!
-//! - A graph of a project that is not there is refused; Neo4j creates it outside any project. So are an
-//!   id already taken, and what is added to a graph that is not there or is not found in the code: there
-//!   Neo4j does nothing, and says nothing.
+//! - An id already taken is refused.
 //! - A file is added to a graph by its path or by the end of its path (`entites.rs`), by its path alone
 //!   on Neo4j.
 //! - A node with a date that does not read is quarantined at open; Neo4j reads it as "now".
@@ -40,7 +39,6 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use self::contenu::Contenu;
-use super::code::Etendue;
 use super::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use super::vues::degre;
 use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
@@ -65,7 +63,7 @@ const SOUTIEN: &str = "support";
 /// The properties a creation writes, in the order it writes them: those of
 /// Neo4j's `CREATE`, with its conventions for the absent values.
 fn proprietes_de_creation(g: &FeatureGraphNode) -> Vec<(&'static str, Value)> {
-    vec![
+    let mut proprietes = vec![
         ("id", Value::from(g.id.to_string())),
         ("name", Value::from(g.name.clone())),
         (
@@ -92,7 +90,10 @@ fn proprietes_de_creation(g: &FeatureGraphNode) -> Vec<(&'static str, Value)> {
                     .unwrap_or_default(),
             ),
         ),
-    ]
+    ];
+    let bornee = g.filter_community.map(Value::from);
+    proprietes.extend(bornee.map(|bornee| ("filter_community", bornee)));
+    proprietes
 }
 
 /// The domain value of a `FeatureGraph` node: the counterpart of
@@ -129,6 +130,7 @@ fn lire_graphe(get: &dyn Fn(&str) -> Option<Value>) -> Result<FeatureGraphNode> 
             .filter(|v| *v > 0)
             .and_then(|v| u32::try_from(v).ok()),
         include_relations: chaine("include_relations").and_then(|s| serde_json::from_str(&s).ok()),
+        filter_community: get("filter_community").and_then(|v| v.as_bool()),
     })
 }
 
@@ -405,7 +407,7 @@ impl FeatureGraphStore for ObrainGraphStore {
         entity_id: &str,
         role: Option<&str>,
         project_id: Option<Uuid>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.inclure(feature_graph_id, entity_type, entity_id, role, project_id)
             .await
     }
@@ -429,9 +431,8 @@ impl FeatureGraphStore for ObrainGraphStore {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> Result<FeatureGraphDetail> {
+    ) -> Result<Option<FeatureGraphDetail>> {
         let maintenant = Utc::now();
-        let (pas, relations) = (depth.clamp(1, 5), include_relations.map(<[_]>::to_vec));
         let graphe = FeatureGraphNode {
             id: Uuid::new_v4(),
             name: name.to_string(),
@@ -441,16 +442,11 @@ impl FeatureGraphStore for ObrainGraphStore {
             updated_at: maintenant,
             entity_count: None,
             entry_function: Some(entry_function.to_string()),
-            build_depth: Some(pas),
-            include_relations: relations.clone(),
+            build_depth: Some(depth.clamp(1, 5)),
+            include_relations: include_relations.map(<[_]>::to_vec),
+            filter_community,
         };
-        let etendue = Etendue {
-            pas,
-            relations,
-            bornee: filter_community.unwrap_or(true),
-            elargie: true,
-        };
-        self.construire_un_graphe(graphe, etendue).await
+        self.construire_un_graphe(graphe).await
     }
 
     async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>> {
@@ -526,6 +522,7 @@ mod tests {
             entry_function: None,
             build_depth: None,
             include_relations: None,
+            filter_community: None,
         }
     }
 

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
@@ -274,7 +274,8 @@ fn genre_dit(genre: &str) -> Option<EntityType> {
 
 impl ObrainGraphStore {
     /// Includes what this designates; all the symbols of a name, in the project when one is given. A
-    /// role replaces the one there was; none leaves it.
+    /// role replaces the one there was; none leaves it. `false` when there is no such thing, or no such
+    /// graph: nothing is added.
     pub(super) async fn inclure(
         &self,
         graphe: Uuid,
@@ -282,20 +283,20 @@ impl ObrainGraphStore {
         id: &str,
         role: Option<&str>,
         projet: Option<Uuid>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let genre = genre_dit(genre)
             .ok_or_else(|| anyhow!("Unsupported entity type for feature graph: {genre}"))?;
         let (id, role) = (id.to_string(), role.map(str::to_string));
         self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
             let (noeud, entites) = {
                 let etat = w.index()?;
-                let noeud = etat.graphes.noeud_de(graphe).ok_or_else(|| {
-                    anyhow!("graphe de fonctionnalités {graphe} introuvable : rien n'est ajouté")
-                })?;
+                let Some(noeud) = etat.graphes.noeud_de(graphe) else {
+                    return Ok(false);
+                };
                 (noeud, designees(w.db, &etat, &genre, &id, projet)?)
             };
             if entites.is_empty() {
-                bail!("{genre} « {id} » introuvable : rien n'est ajouté au graphe {graphe}");
+                return Ok(false);
             }
             let tenues: HashMap<NodeId, EdgeId> = voisins(w.db, noeud, Direction::Outgoing, INCLUT)
                 .into_iter()
@@ -307,7 +308,8 @@ impl ObrainGraphStore {
                     trace::tracer(w, noeud, entite, INCLUT, tenue, role.into_iter().collect())?;
                 }
             }
-            Self::dater_le_graphe(w, noeud)
+            Self::dater_le_graphe(w, noeud)?;
+            Ok(true)
         })
         .await
     }

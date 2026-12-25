@@ -3423,6 +3423,7 @@ mod tests {
                 entry_function: None,
                 build_depth: None,
                 include_relations: None,
+                filter_community: None,
             })
             .collect()
     }
@@ -3501,6 +3502,7 @@ mod tests {
                 entry_function: None,
                 build_depth: None,
                 include_relations: None,
+                filter_community: None,
             })
             .collect();
         let ctx = ProjectContext {

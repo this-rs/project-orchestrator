@@ -66,8 +66,11 @@ impl Orchestrator {
         let synced = CrudEvent::new(EntityType::Project, CrudAction::Synced, id.to_string());
         self.emit(synced.with_payload(says).in_project(Some(id)));
 
-        self.spawn_analyze_project(id);
-        self.spawn_refresh_feature_graphs(id);
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.analyze_project_safe(id).await;
+            this.follow_with_features(id).await;
+        });
         spawn_derive_architecture(self.neo4j_arc(), id);
         self.tell_protocols(id, "post_sync");
         let changed = read.files_synced + read.files_deleted > 0;
