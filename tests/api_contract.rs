@@ -25,7 +25,8 @@ use uuid::Uuid;
 
 use project_orchestrator::events::{CrudEvent, GraphEvent};
 use project_orchestrator::graph::models::{
-    AnalysisProfile, FileAnalyticsUpdate, FunctionAnalyticsUpdate, IsomorphicGroup,
+    AnalysisProfile, FileAnalyticsUpdate, FileSignalRecord, FunctionAnalyticsUpdate,
+    IsomorphicGroup,
 };
 use project_orchestrator::graph::neighborhood::{InMemoryGraph, RawNode};
 use project_orchestrator::identity::InstanceIdentity;
@@ -11741,5 +11742,390 @@ async fn the_rules_that_the_code_is_held_to() {
     for what in ["check", "rules"] {
         let uri = format!("/api/code/topology/{what}?project_slug=nobody");
         assert_eq!(api.get(&uri).await, nobody, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn the_files_that_look_alike() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let ask = |what: &str, more: Value| {
+        let uri = format!("/api/code/{what}");
+        let mut of = json!({"project_slug": "test-project"});
+        for (field, value) in more.as_object().into_iter().flatten() {
+            of[field] = value.clone();
+        }
+        let api = &api;
+        async move { api.ask("POST", &uri, Some(of)).await }
+    };
+
+    let (status, profile) = ask("structural-profile", json!({"file_path": "src/lock.rs"})).await;
+    assert_eq!(
+        (status, &profile["file_path"]),
+        (200, &json!(at("src/lock.rs")))
+    );
+    let dimensions = profile["dna"].as_array().unwrap().len();
+    assert!(dimensions > 0);
+    let has = [&profile["dimensions"], &profile["has_dna"]];
+    assert_eq!(has, [&json!(dimensions), &json!(true)]);
+
+    // All the others, the most alike first; itself is none of them.
+    let (status, twins) = ask("structural-twins", json!({"file_path": "src/start.rs"})).await;
+    let says = ["file_path", "total", "returned", "method"];
+    let expected = [
+        json!(at("src/start.rs")),
+        json!(4),
+        json!(4),
+        json!("fingerprint_v2"),
+    ];
+    assert_eq!((status, of(&twins, says)), (200, expected));
+    let found = each(&twins["twins"], "similarity");
+    let alike: Vec<f64> = found.iter().map(|s| s.as_f64().unwrap()).collect();
+    assert!(alike.is_sorted_by(|a, b| a >= b), "{alike:?}");
+    assert!(!each(&twins["twins"], "file_path").contains(&&json!(at("src/start.rs"))));
+    for signal in [
+        "fingerprint_similarity",
+        "wl_hash_match",
+        "name_similarity",
+        "size_similarity",
+    ] {
+        assert!(twins["twins"][0]["signals"][signal].is_f64(), "{signal}");
+    }
+    let (_, first) = ask(
+        "structural-twins",
+        json!({"file_path": at("src/start.rs"), "top_n": 1}),
+    )
+    .await;
+    assert_eq!(first["twins"], json!([twins["twins"][0]]));
+    assert_eq!(
+        [&first["total"], &first["returned"]],
+        [&json!(4), &json!(1)]
+    );
+
+    let (status, clusters) = ask("structural-clusters", json!({"n_clusters": 2})).await;
+    assert_eq!((status, &clusters["total_files"]), (200, &json!(5)));
+    let told = clusters["clusters"].as_array().unwrap();
+    assert_eq!(clusters["n_clusters"], json!(told.len()));
+    assert!((1..=2).contains(&told.len()), "{clusters}");
+
+    // The three files that are linked have the same surroundings, and so have the two that nothing is linked to.
+    let linked = json!([at("src/lock.rs"), at("src/run.rs"), at("src/start.rs")]);
+    let alone = json!([at("notes/old.rs"), at("web/shapes.ts")]);
+    let same = "/api/code/isomorphic?project_slug=test-project";
+    let (status, groups) = api.get(same).await;
+    let says = ["project_slug", "min_group_size", "groups_count"];
+    let expected = [json!("test-project"), json!(2), json!(2)];
+    assert_eq!((status, of(&groups, says)), (200, expected), "{groups}");
+    let members = each(&groups["groups"], "members");
+    assert_eq!(members, [&linked, &alone]);
+    let sizes = each(&groups["groups"], "size");
+    assert_eq!(sizes, [&json!(3), &json!(2)]);
+    let templates = "/api/code/structural-templates?project_slug=test-project";
+    let (_, three) = api.get(templates).await;
+    let says = ["project_slug", "min_occurrences", "template_count"];
+    let expected = [json!("test-project"), json!(3), json!(1)];
+    assert_eq!(of(&three, says), expected);
+    let (_, two) = api.get(&format!("{templates}&min_occurrences=2")).await;
+    assert_eq!(two["templates"][0], three["templates"][0]);
+    let says = ["occurrences", "exemplars", "wl_hash", "description"];
+    let root = &project.root_path;
+    let words = format!("Files in {root}/ with identical topology (2 files)");
+    let hash = groups["groups"][1]["wl_hash"].clone();
+    let expected = [json!(2), alone, hash, json!(words)];
+    assert_eq!(of(&two["templates"][1], says), expected);
+
+    // In the other projects of a workspace, among the files of the same language.
+    let other = test_project_named("other");
+    graph.create_project(&other).await.unwrap();
+    let mut group = test_workspace();
+    group.slug = "group".into();
+    graph.create_workspace(&group).await.unwrap();
+    for project in [project.id, other.id] {
+        let belongs = graph.add_project_to_workspace(group.id, project);
+        belongs.await.unwrap();
+    }
+    let whole = project.id.to_string();
+    let its_own = graph.get_project_file_signals(&whole).await.unwrap();
+    let lock = its_own
+        .iter()
+        .find(|f| f.path == at("src/lock.rs"))
+        .unwrap();
+    let there = |path: &str| FileSignalRecord {
+        path: path.into(),
+        ..lock.clone()
+    };
+    let files = vec![
+        there("/there/lock.rs"),
+        there("/there/key.rs"),
+        there("/there/lock.py"),
+    ];
+    graph.file_signals.write().await.insert(other.id, files);
+    let elsewhere = "/api/code/structural-twins/cross-project";
+    let of_lock = |workspace: &str| {
+        Some(
+            json!({"workspace_slug": workspace, "source_project_slug": "test-project",
+            "file_path": "src/lock.rs"}),
+        )
+    };
+    let (status, twins) = api.ask("POST", elsewhere, of_lock("group")).await;
+    let says = ["file_path", "source_project", "total", "returned"];
+    let expected = [
+        json!(at("src/lock.rs")),
+        json!("test-project"),
+        json!(2),
+        json!(2),
+    ];
+    assert_eq!((status, of(&twins, says)), (200, expected), "{twins}");
+    let says = ["file_path", "project_slug", "project_name"];
+    let same = [json!("/there/lock.rs"), json!("other"), json!(other.name)];
+    assert_eq!(of(&twins["twins"][0], says), same);
+    let missing = error(StatusCode::NOT_FOUND, "Workspace 'nowhere' not found");
+    assert_eq!(
+        api.ask("POST", elsewhere, of_lock("nowhere")).await,
+        missing
+    );
+
+    // One that the graph does not have is not one that looks like no other.
+    for what in ["structural-profile", "structural-twins"] {
+        assert_eq!(
+            ask(what, json!({"file_path": "src/none.rs"})).await.0,
+            404,
+            "{what}"
+        );
+        let nobody = json!({"file_path": "src/lock.rs", "project_slug": "nobody"});
+        assert_eq!(ask(what, nobody).await.0, 404, "{what}");
+    }
+    // One that was not analysed yet says so.
+    let file = FileNode {
+        path: at("src/new.rs"),
+        language: "rust".into(),
+        hash: "h".into(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    };
+    graph.upsert_file(&file).await.unwrap();
+    let its = graph.link_file_to_project(&file.path, project.id);
+    its.await.unwrap();
+    let (status, profile) = ask("structural-profile", json!({"file_path": "src/new.rs"})).await;
+    assert_eq!((status, &profile["has_dna"]), (200, &json!(false)));
+    let (status, twins) = ask("structural-twins", json!({"file_path": "src/new.rs"})).await;
+    assert_eq!(
+        (status, &twins["twins"], &twins["total"]),
+        (200, &json!([]), &json!(0))
+    );
+    assert!(twins["hint"].is_string());
+}
+
+#[tokio::test]
+async fn the_card_of_a_file() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let ask = |what: &str, path: &str| {
+        let uri = format!("/api/code/{what}?project_slug=test-project&path={path}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, card) = ask("context-card", "src/start.rs").await;
+    let says = ["path", "cc_imports_in", "cc_imports_out", "cc_version"];
+    let expected = [json!(at("src/start.rs")), json!(1), json!(1), json!(1)];
+    assert_eq!((status, of(&card, says)), (200, expected), "{card}");
+    let (status, print) = ask("fingerprint", &at("src/start.rs")).await;
+    let says = [
+        "path",
+        "project_slug",
+        "fingerprint_dims",
+        "wl_hash",
+        "structural_dna",
+    ];
+    let expected = [
+        json!(at("src/start.rs")),
+        json!("test-project"),
+        json!(17),
+        card["cc_wl_hash"].clone(),
+        card["cc_structural_dna"].clone(),
+    ];
+    assert_eq!((status, of(&print, says)), (200, expected));
+    let named = print["fingerprint_labeled"].as_array().unwrap();
+    let values: Value = named.iter().map(|one| one["value"].clone()).collect();
+    assert_eq!((named.len(), &values), (17, &print["fingerprint"]));
+    assert_eq!(named[0]["label"], "imports_in_pct");
+
+    let file = FileNode {
+        path: at("src/new.rs"),
+        language: "rust".into(),
+        hash: "h".into(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    };
+    graph.upsert_file(&file).await.unwrap();
+    let its = graph.link_file_to_project(&file.path, project.id);
+    its.await.unwrap();
+    let (status, none) = ask("context-card", "src/new.rs").await;
+    let says = [&none["path"], &none["error"]];
+    assert_eq!(
+        (status, says),
+        (200, [&json!(file.path), &json!("no_context_card")])
+    );
+    let (status, none) = ask("fingerprint", "src/new.rs").await;
+    assert_eq!(
+        (status, &none["fingerprint"], &none["wl_hash"]),
+        (200, &Value::Null, &Value::Null)
+    );
+    for what in ["context-card", "fingerprint"] {
+        assert_eq!(ask(what, "src/none.rs").await.0, 404, "{what}");
+        let nobody = format!("/api/code/{what}?project_slug=nobody&path=a");
+        assert_eq!(api.get(&nobody).await.0, 404, "{what}");
+    }
+
+    let refresh = "/api/code/context-cards/refresh";
+    let its = |slug: &str| Some(json!({"project_slug": slug}));
+    let (status, asked) = api.ask("POST", refresh, its("test-project")).await;
+    let says = [&asked["status"], &asked["project_slug"]];
+    assert_eq!(
+        (status, says),
+        (200, [&json!("triggered"), &json!("test-project")])
+    );
+    assert_eq!(api.ask("POST", refresh, its("nobody")).await.0, 404);
+}
+
+#[tokio::test]
+async fn the_links_that_a_project_lacks() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (run, lock) = (at("src/run.rs"), at("src/lock.rs"));
+    let ask = |what: &str, more: Value| {
+        let uri = format!("/api/code/{what}");
+        let mut of = json!({"project_slug": "test-project"});
+        for (field, value) in more.as_object().into_iter().flatten() {
+            of[field] = value.clone();
+        }
+        let api = &api;
+        async move { api.ask("POST", &uri, Some(of)).await }
+    };
+    let signal = |link: &Value, name: &str| {
+        let signals = link["signals"].as_array().unwrap().iter();
+        let mut its = signals.filter(|signal| signal[0] == name);
+        its.next().unwrap()[1].as_f64().unwrap()
+    };
+
+    // `run` and `lock` are two steps away, through `start`.
+    let (status, lacks) = ask("predict-links", json!({})).await;
+    let says = ["total", "top_n", "min_plausibility"];
+    assert_eq!(
+        (status, of(&lacks, says)),
+        (200, [json!(1), json!(20), json!(0.0)])
+    );
+    let link = &lacks["predictions"][0];
+    let ends: std::collections::HashSet<_> = [&link["source"], &link["target"]].into();
+    assert_eq!(ends, [&json!(run), &json!(lock)].into());
+    assert_eq!(link["suggested_relation"], "IMPORTS");
+    assert_eq!(signal(link, "co_change"), 0.0);
+    assert_eq!(lacks["confidence"]["basis"], "signal_convergence");
+
+    // That they change together counts the most.
+    for hash in ["a1", "b2", "c3"] {
+        let changed = [&run, &lock].map(|path| FileChangedInfo::from(path.clone()));
+        graph.create_commit_touches(hash, &changed).await.unwrap();
+    }
+    let (_, now) = ask("predict-links", json!({})).await;
+    let link_now = &now["predictions"][0];
+    assert_eq!(signal(link_now, "co_change"), 0.3);
+    let more = |link: &Value| link["plausibility"].as_f64().unwrap();
+    assert!(more(link_now) > more(link), "{link_now}");
+    let (_, none) = ask("predict-links", json!({"min_plausibility": 1.0})).await;
+    assert_eq!(
+        (&none["predictions"], &none["confidence"]["score"]),
+        (&json!([]), &json!(0.0))
+    );
+
+    let between = |source: &str, target: &str| json!({"source": source, "target": target});
+    let (status, one) = ask("link-plausibility", between("src/run.rs", &lock)).await;
+    assert_eq!(
+        (status, [&one["source"], &one["target"]]),
+        (200, [&json!(run), &json!(lock)])
+    );
+    assert_eq!(signal(&one, "co_change"), 0.3);
+    assert_eq!(
+        ask("link-plausibility", between("src/run.rs", "src/none.rs"))
+            .await
+            .0,
+        404
+    );
+    let nobody = json!({"project_slug": "nobody", "source": "a", "target": "b"});
+    assert_eq!(ask("link-plausibility", nobody.clone()).await.0, 404);
+    assert_eq!(ask("predict-links", nobody).await.0, 404);
+}
+
+#[tokio::test]
+async fn what_a_loss_would_do() {
+    let (_dir, project, _, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (run, start, lock) = (at("src/run.rs"), at("src/start.rs"), at("src/lock.rs"));
+    let ask = |what: &str, more: Value| {
+        let uri = format!("/api/code/{what}");
+        let mut of = json!({"project_slug": "test-project"});
+        for (field, value) in more.as_object().into_iter().flatten() {
+            of[field] = value.clone();
+        }
+        let api = &api;
+        async move { api.ask("POST", &uri, Some(of)).await }
+    };
+    // The links that alone hold two parts together, as the imports go.
+    let held = json!({"bridges": [[run, start], [start, lock]], "total": 2});
+    assert_eq!(ask("find-bridges", json!({})).await, (200, held));
+
+    // Two files are alone already; without `start`, the two that it links are too.
+    let says = [
+        "target",
+        "mode",
+        "orphaned_nodes",
+        "components_before",
+        "components_after",
+    ];
+    let (status, left) = ask("stress-test-node", json!({"target_id": "src/start.rs"})).await;
+    let expected = [
+        json!(start),
+        json!("node_removal"),
+        json!(2),
+        json!(3),
+        json!(4),
+    ];
+    assert_eq!((status, of(&left, says)), (200, expected), "{left}");
+
+    let link = |from: &str, to: &str| json!({"from_id": from, "to_id": to});
+    let (status, left) = ask("stress-test-edge", link("src/run.rs", &start)).await;
+    let says = [
+        "mode",
+        "resilience_score",
+        "components_before",
+        "components_after",
+    ];
+    let expected = [json!("edge_removal"), json!(0.0), json!(3), json!(4)];
+    assert_eq!((status, of(&left, says)), (200, expected), "{left}");
+    // To lose what is not there is not to lose nothing.
+    let absent = format!("Edge '{run}' -> '{lock}' not found in graph");
+    let refused = ask("stress-test-edge", link("src/run.rs", "src/lock.rs")).await;
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &absent));
+
+    // `run` alone leads to `start`, which alone leads to `lock`.
+    let says = ["mode", "blast_radius", "cascade_depth", "components_after"];
+    let (status, left) = ask("stress-test-cascade", json!({"target_id": run})).await;
+    let expected = [json!("cascade"), json!(3), json!(2), json!(2)];
+    assert_eq!((status, of(&left, says)), (200, expected), "{left}");
+    let (_, left) = ask(
+        "stress-test-cascade",
+        json!({"target_id": run, "max_iterations": 1}),
+    )
+    .await;
+    let expected = [json!("cascade"), json!(2), json!(1), json!(3)];
+    assert_eq!(of(&left, says), expected, "{left}");
+
+    for (what, of) in [
+        ("stress-test-node", json!({"target_id": "src/none.rs"})),
+        ("stress-test-cascade", json!({"target_id": "src/none.rs"})),
+        ("stress-test-edge", link("src/run.rs", "src/none.rs")),
+        ("find-bridges", json!({"project_slug": "nobody"})),
+    ] {
+        assert_eq!(ask(what, of).await.0, 404, "{what}");
     }
 }

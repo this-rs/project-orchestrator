@@ -1,12 +1,14 @@
 //! What the in-memory store counts of the files of a project, and what it keeps of their scores: `graph::scores` weighs
 //! them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::MockGraphStore;
 use crate::graph::scores::{self, History, Knowledge, RiskSignals};
-use crate::neo4j::models::{FileChurnScore, FileKnowledgeDensity, FileRiskScore};
+use crate::neo4j::models::{CoChangePair, FileChurnScore, FileKnowledgeDensity, FileRiskScore};
 use crate::notes::{EntityType, NoteStatus};
 
 /// The scores that were written on a file.
@@ -34,6 +36,41 @@ impl MockGraphStore {
             path,
         });
         scores::churn(history.collect())
+    }
+
+    /// The files of a project that as many commits changed together, or more: those that change the most together first.
+    /// There is nothing to compute first here, as the other stores do.
+    pub(super) async fn together_in(
+        &self,
+        project: Uuid,
+        least: i64,
+        most: i64,
+    ) -> Vec<CoChangePair> {
+        let files: BTreeSet<String> = self.files_of(project).await.into_iter().collect();
+        let mut times: BTreeMap<(&String, &String), i64> = BTreeMap::new();
+        let commits = self.commit_files.read().await;
+        for changed in commits.values() {
+            let changed: BTreeSet<&String> =
+                changed.iter().filter(|f| files.contains(*f)).collect();
+            for (n, a) in changed.iter().enumerate() {
+                for b in changed.iter().skip(n + 1) {
+                    *times.entry((a, b)).or_default() += 1;
+                }
+            }
+        }
+        let mut pairs: Vec<_> = times
+            .into_iter()
+            .filter(|(_, times)| *times >= least)
+            .collect();
+        pairs.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
+        let pairs = pairs.into_iter().take(most.max(0) as usize);
+        let pair = |((a, b), count): ((&String, &String), i64)| CoChangePair {
+            file_a: a.clone(),
+            file_b: b.clone(),
+            count,
+            last_at: None,
+        };
+        pairs.map(pair).collect()
     }
 
     pub(super) async fn knowledge_of(&self, project: Uuid) -> Vec<FileKnowledgeDensity> {

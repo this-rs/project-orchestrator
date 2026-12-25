@@ -509,8 +509,10 @@ diagrams:
     file: docs/diagrams/po-modules.mmd
     # Les domaines que this-rs sert (O-THISRS-2). Le routeur qui les monte reste a po-api, et le montage
     # experimental sous /_framework a po-this-mount : ce sont trois sujets.
+    # Et ce qu'un domaine conclut de ce qu'il a lu, calcule hors du serveur.
     covers:
       - "backend:src/modules/**"
+      - "backend:src/graph/{drawing,impact,likeness,overview,projection}.rs"
   - name: po-supervision
     owner: theotime
     status: verified

@@ -917,20 +917,20 @@ Episodes are cognitive snapshots collected from protocol runs or chat sessions: 
 Beyond basic GDS metrics, the system offers deeper structural tools:
 
 **Context Cards** — pre-computed contextual profiles per file:
-- `code(action: "get_context_card", project_slug, file_path)` — get card (dependencies, co-changers, notes, decisions, hotspot score)
+- `code(action: "get_context_card", project_slug, file_path)` — get card (centrality, community, imports and calls both ways, co-changers)
 - `code(action: "refresh_context_cards", project_slug)` — refresh all cards after significant changes
 
 **Structural DNA & Twins** — file fingerprinting based on graph topology:
 - `code(action: "get_structural_profile", project_slug, file_path)` — get DNA profile
-- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find similar files by DNA cosine
+- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find the files that look the most like one (surroundings, name, size)
 - `code(action: "cluster_dna", project_slug, n_clusters)` — K-means clustering on DNA vectors
 - `code(action: "find_cross_project_twins", workspace_slug, file_path, source_project_slug)` — twins across projects
 
-**Stress Testing** — simulate failures to find fragile points:
-- `code(action: "stress_test_node", project_slug, target_id)` — simulate node removal
-- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — simulate edge removal
-- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — cascade failure simulation
-- `code(action: "find_bridges", project_slug)` — find single points of failure
+**Stress Testing** — simulate losses to find fragile points (`target_id`, `from_id`, `to_id`: file paths):
+- `code(action: "stress_test_node", project_slug, target_id)` — what losing a file leaves alone
+- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — whether two parts of the code hold together by one import
+- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — what a file takes with it: the files that nothing else imports, and so on
+- `code(action: "find_bridges", project_slug)` — the imports that alone hold two parts of the code together
 
 **Homeostasis & Drift** — graph stability over time:
 - `code(action: "get_homeostasis", project_slug)` — stability/instability metrics
@@ -1048,9 +1048,9 @@ pub const SECTION_BP_PERSONAS_COMPACT: &str = r#"### Personas & Advanced Feature
 - Episodes feed pattern recognition for future similar situations
 
 **Structural Analysis Advanced:**
-- Context Cards: `get_context_card` (dependencies, co-changers, notes, hotspot), `refresh_context_cards` (after changes)
-- Structural DNA & Twins: `get_structural_profile` (fingerprint), `find_structural_twins` (DNA cosine similarity), `cluster_dna` (K-means), `find_cross_project_twins` (workspace-wide)
-- Stress Testing: `stress_test_node/edge/cascade` (simulate failures), `find_bridges` (single points of failure)
+- Context Cards: `get_context_card` (centrality, imports, calls, co-changers), `refresh_context_cards` (after changes)
+- Structural DNA & Twins: `get_structural_profile` (DNA), `find_structural_twins` (files that look alike), `cluster_dna` (K-means), `find_cross_project_twins` (workspace-wide)
+- Stress Testing: `stress_test_node/edge/cascade` (simulate losses), `find_bridges` (imports that alone hold two parts together)
 - Homeostasis & Drift: `get_homeostasis` (stability metrics), `get_structural_drift` (evolution tracking)
 - Link Prediction: `predict_missing_links` (discover missing edges), `check_link_plausibility` (specific link check)
 

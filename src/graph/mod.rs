@@ -50,6 +50,7 @@ pub mod guard;
 pub mod health;
 pub mod impact;
 pub mod layout;
+pub mod likeness;
 pub mod models;
 pub mod neighborhood;
 pub mod overview;

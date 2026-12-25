@@ -1,5 +1,5 @@
 %% name: po-modules
-%% covers: backend:src/modules/**
+%% covers: backend:src/modules/** backend:src/graph/{drawing,impact,likeness,overview,projection}.rs
 %% verified: d09ea9e
 %% ---
 %% PROUVE : comment un domaine de PO est servi par this-rs sans que l'API de PO change (O-THISRS-2).
@@ -11,6 +11,7 @@
 %%   src/modules/mod.rs (routes, build, Domain, Entity, Resource, List/Read/Create/Add/Update/Change/Delete/Run,
 %%   Written, Served), src/modules/{environments,constraints,lifecycle_hooks,analysis_profiles,releases,milestones,
 %%   workspace_milestones,resources,components,workspaces,commits}.rs,
+%%   src/graph/{drawing,impact,likeness,overview,projection}.rs (ce que les domaines du code et des graphes calculent),
 %%   src/api/routes.rs (create_router_with_gate_configured), xtask/src/parity.rs (MODULES_SOURCE) ;
 %%   this-rs au pin : src/server/entity_registry.rs (EntityRegistry::build_routes_with),
 %%   src/server/builder.rs (register_module, build_host).
@@ -44,6 +45,7 @@ flowchart TD
     REG --> HTTP
 
     DOM --> STORE["Arc&lt;dyn GraphStore&gt;<br/>Neo4j ou Obrain, choisi par la fabrique"]
+    DOM -- "ce qu'il a lu" --> CALCUL["ce qu'il en conclut, hors du serveur et avec ses essais<br/>src/graph/{drawing,impact,likeness,overview,projection}.rs"]
     HTTP -- "après l'écriture" --> BUS["bus d'événements de PO<br/>/ws/events"]
 
     INV["cargo xtask parity : l'inventaire lit aussi ces fichiers<br/>une route perdue en route rend la CI rouge"] -.-> MOD

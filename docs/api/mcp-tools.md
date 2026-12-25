@@ -42,7 +42,7 @@ Each mega-tool uses an **`action` parameter** to select the operation. This cons
 | [`component`](#component) | 8 | Service topology and dependencies |
 | [`chat`](#chat) | 7 | Chat sessions, messages, delegation |
 | [`feature_graph`](#feature_graph) | 9 | Feature graphs, auto-build, statistics |
-| [`code`](#code) | 36 | Code search, analysis, health, processes, bridge, topology firewall |
+| [`code`](#code) | 54 | Code search, analysis, health, processes, bridge, topology firewall |
 | [`admin`](#admin) | 25 | Sync, watch, Knowledge Fabric, maintenance, skills |
 | [`skill`](#skill) | 12 | Neural skills detection, activation |
 | [`analysis_profile`](#analysis_profile) | 4 | Edge/fusion weight presets for analysis |
@@ -440,6 +440,32 @@ With `project_slug`, what is of this project only.
 | `get_hotspots` | High-churn files | `project_slug`, `limit` |
 | `get_knowledge_gaps` | Under-documented files | `project_slug`, `limit` |
 | `get_risk_assessment` | Composite risk scores | `project_slug`, `limit` |
+| `get_homeostasis` | How far what is known of a project is from its balance | `project_slug` |
+| `get_structural_drift` | Files that no longer look like their community | `project_slug`, `warning_threshold`, `critical_threshold` |
+| `get_learning_health` | How the feedback loop of a project does | `project_slug` |
+
+### Shape of the Code
+
+A file is named from the directory of `project_slug`, or by its whole path. What follows comes from the analysis of the
+project (`admin(action: "sync_directory")`, then a few seconds).
+
+| Action | Description | Key Parameters |
+|--------|-------------|----------------|
+| `get_context_card` | What the analysis measured of a file, together | `project_slug`, `file_path` |
+| `refresh_context_cards` | Ask for the analysis that makes the cards | `project_slug` |
+| `get_fingerprint` | Place of a file in the code, in 17 numbers that compare from a project to another | `project_slug`, `file_path` |
+| `get_structural_profile` | How far a file is from the most central ones of its project | `project_slug`, `file_path` |
+| `find_structural_twins` | Files that look the most like one: surroundings, name, size | `project_slug`, `file_path`, `top_n` |
+| `find_cross_project_twins` | The same, in the other projects of a workspace | `workspace_slug`, `source_project_slug`, `file_path`, `top_n` |
+| `cluster_dna` | Files by the place that they have in the project | `project_slug`, `n_clusters` |
+| `find_isomorphic` | Files that have the same surroundings | `project_slug`, `min_group_size` |
+| `suggest_structural_templates` | Shapes that a project repeats | `project_slug`, `min_occurrences` |
+| `predict_missing_links` | Links that a project lacks the most plausibly | `project_slug`, `top_n`, `min_plausibility` |
+| `check_link_plausibility` | How plausible a link between two files is | `project_slug`, `source`, `target` |
+| `find_bridges` | Imports that alone hold two parts of the code together | `project_slug` |
+| `stress_test_node` | What losing a file leaves alone | `project_slug`, `target_id` |
+| `stress_test_edge` | Whether two parts hold together by one import | `project_slug`, `from_id`, `to_id` |
+| `stress_test_cascade` | What a file takes with it: the files that nothing else imports, and so on | `project_slug`, `target_id`, `max_iterations` |
 
 ### Bridge Subgraph & Topology Firewall
 

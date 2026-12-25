@@ -131,7 +131,7 @@ The MCP server exposes **22 mega-tools**, each with an `action` parameter to sel
 | `component` | 8 | Service topology and dependencies |
 | `chat` | 7 | Chat sessions, messages, delegation |
 | `feature_graph` | 6 | Feature graphs, auto-build from code |
-| `code` | 36 | Code search, call graphs, impact analysis, communities, health, processes, bridge, topology firewall |
+| `code` | 54 | Code search, call graphs, impact analysis, communities, health, processes, shape of the files, bridge, topology firewall |
 | `admin` | 25 | Sync, watch, Knowledge Fabric, neural maintenance, skills |
 | `skill` | 12 | Neural skills detection, activation, export/import |
 | `analysis_profile` | 4 | Edge/fusion weight presets for analysis |
@@ -194,8 +194,7 @@ src/
 │   ├── chat_handlers.rs # Chat WebSocket endpoints
 │   ├── ws_auth.rs       # WebSocket authentication helpers
 │   ├── ws_chat_handler.rs # Chat WebSocket handler (local/NATS/resume routing)
-│   ├── embedded_frontend.rs # Static SPA serving (rust-embed)
-│   └── code_handlers.rs # Code exploration endpoints
+│   └── embedded_frontend.rs # Static SPA serving (rust-embed)
 ├── modules/
 │   └── ...              # The domains served by this-rs: a file each, with its routes and its operations
 ├── chat/
@@ -667,7 +666,7 @@ Note: Full file content is NOT stored in Meilisearch. Use Neo4j for structural q
 ### Adding a new API endpoint
 
 1. The domain is in `src/modules/` (served by this-rs): add its route and its operation to its module, and what it must answer to `tests/api_contract.rs`. The steps below are for a domain that is not there yet.
-2. Add handler in `src/api/handlers.rs` or `src/api/code_handlers.rs`, and its route in `src/api/routes.rs`
+2. Add handler in `src/api/handlers.rs`, and its route in `src/api/routes.rs`
 3. Add tests in `src/api/<feature>_tests.rs` (in-process router from `test_helpers::router_with_auth`, mock stores) — the living pattern since 2026-10 (`list_routes_tests.rs`, `chat_times_tests.rs`, `refs_ws_tests.rs`, `retrieval_ledger_tests.rs`…); `tests/api_tests.rs` is the historical suite and receives no new route
 
 ### Adding a new language to parser

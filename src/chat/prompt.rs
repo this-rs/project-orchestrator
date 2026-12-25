@@ -572,20 +572,20 @@ Episodes are cognitive snapshots collected from protocol runs or chat sessions: 
 Beyond basic GDS metrics, the system offers deeper structural tools:
 
 **Context Cards** — pre-computed contextual profiles per file:
-- `code(action: "get_context_card", project_slug, file_path)` — get card (dependencies, co-changers, notes, decisions, hotspot score)
+- `code(action: "get_context_card", project_slug, file_path)` — get card (centrality, community, imports and calls both ways, co-changers)
 - `code(action: "refresh_context_cards", project_slug)` — refresh all cards after significant changes
 
 **Structural DNA & Twins** — file fingerprinting based on graph topology:
 - `code(action: "get_structural_profile", project_slug, file_path)` — get DNA profile
-- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find similar files by DNA cosine
+- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find the files that look the most like one (surroundings, name, size)
 - `code(action: "cluster_dna", project_slug, n_clusters)` — K-means clustering on DNA vectors
 - `code(action: "find_cross_project_twins", workspace_slug, file_path, source_project_slug)` — twins across projects
 
-**Stress Testing** — simulate failures to find fragile points:
-- `code(action: "stress_test_node", project_slug, target_id)` — simulate node removal
-- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — simulate edge removal
-- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — cascade failure simulation
-- `code(action: "find_bridges", project_slug)` — find single points of failure
+**Stress Testing** — simulate losses to find fragile points (`target_id`, `from_id`, `to_id`: file paths):
+- `code(action: "stress_test_node", project_slug, target_id)` — what losing a file leaves alone
+- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — whether two parts of the code hold together by one import
+- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — what a file takes with it: the files that nothing else imports, and so on
+- `code(action: "find_bridges", project_slug)` — the imports that alone hold two parts of the code together
 
 **Homeostasis & Drift** — graph stability over time:
 - `code(action: "get_homeostasis", project_slug)` — stability/instability metrics
@@ -1067,20 +1067,20 @@ Explore and analyze code.
 | get_homeostasis | `project_slug` (req) | Get graph homeostasis metrics (stability/instability) |
 | get_structural_drift | `project_slug` (req), `warning_threshold`, `critical_threshold` | Get the files that no longer look like their community |
 | get_structural_profile | `project_slug` (req), `file_path` (req) | Get structural DNA profile of a file |
-| find_structural_twins | `project_slug` (req), `file_path` (req), `top_n` | Find structurally similar files (DNA cosine) |
+| find_structural_twins | `project_slug` (req), `file_path` (req), `top_n` | Find the files that look the most like one (surroundings, name, size) |
 | cluster_dna | `project_slug` (req), `n_clusters` | K-means clustering on structural DNA |
 | find_cross_project_twins | `workspace_slug` (req), `file_path` (req), `source_project_slug` (req), `top_n` | Find twins across projects |
-| predict_missing_links | `project_slug` (req), `min_plausibility` (0-1) | Predict missing relations in graph |
-| check_link_plausibility | `project_slug` (req), `source` (req), `target` (req) | Check plausibility of a specific link |
-| stress_test_node | `project_slug` (req), `target_id` (req) | Simulate node removal impact |
-| stress_test_edge | `project_slug` (req), `from_id` (req), `to_id` (req) | Simulate edge removal impact |
-| stress_test_cascade | `project_slug` (req), `target_id` (req), `max_iterations` | Simulate cascade failure from node |
-| find_bridges | `project_slug` (req) | Find critical bridge nodes (single points of failure) |
+| predict_missing_links | `project_slug` (req), `min_plausibility` (0-1), `top_n` | Predict missing relations in graph |
+| check_link_plausibility | `project_slug` (req), `source` (req: file path), `target` (req: file path) | Check plausibility of a specific link |
+| stress_test_node | `project_slug` (req), `target_id` (req: file path) | Simulate the loss of a file |
+| stress_test_edge | `project_slug` (req), `from_id` (req: file path), `to_id` (req: file path) | Simulate the loss of an import |
+| stress_test_cascade | `project_slug` (req), `target_id` (req: file path), `max_iterations` | What a file takes with it: the files that nothing else imports, and so on |
+| find_bridges | `project_slug` (req) | Find the imports that alone hold two parts of the code together |
 | get_context_card | `project_slug` (req), `file_path` (req) | Get pre-computed context card for file |
 | refresh_context_cards | `project_slug` (req) | Refresh all context cards |
 | get_fingerprint | `project_slug` (req), `file_path` (req) | Get structural fingerprint of file |
-| find_isomorphic | `project_slug` (req), `file_path` (req) | Find isomorphic subgraphs |
-| suggest_structural_templates | `project_slug` (req) | Suggest structural templates from patterns |
+| find_isomorphic | `project_slug` (req), `min_group_size` | Find the files that have the same surroundings |
+| suggest_structural_templates | `project_slug` (req), `min_occurrences` | Suggest templates from the shapes that the project repeats |
 | get_bridge | `project_slug` (req), `source` (req), `target` (req), `max_hops`, `top_bottlenecks` | Get bridge subgraph between two nodes (bottlenecks, bridge score) |
 | check_topology | `project_slug` (req) | Check all topology rule violations |
 | list_topology_rules | `project_slug` (req) | List topology rules |

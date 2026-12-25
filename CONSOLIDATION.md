@@ -155,6 +155,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | ce qu'un changement peut toucher, ce qui relie deux parties du code, et le plan d'un changement | 4 | 25/12 |
 | ce que l'analyse trouve dans le code : communautés, santé, ce qui compte, ce qui bouge, ce qui est risqué, processus | 13 | 25/12 |
 | les règles auxquelles le code d'un projet est tenu | 4 | 25/12 |
+| à quoi ressemblent les fichiers d'un projet, les liens qui lui manquent, et ce que ferait la perte de l'un d'eux | 15 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
