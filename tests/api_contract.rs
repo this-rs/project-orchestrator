@@ -38,8 +38,8 @@ use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::mock::MockGraphStore;
 use project_orchestrator::neo4j::models::{
-    AlertNode, AlertSeverity, ConstraintType, FeatureGraphNode, FileChangedInfo, FileNode,
-    PlanStatus, ProjectNode, TaskStatus, WorkspaceNode,
+    AlertNode, AlertSeverity, ChatEventRecord, ChatSessionNode, ConstraintType, FeatureGraphNode,
+    FileChangedInfo, FileNode, PlanStatus, ProjectNode, TaskStatus, WorkspaceNode,
 };
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
@@ -16355,4 +16355,282 @@ async fn the_tools_are_called_from_elsewhere() {
         let status = closed.asks("POST", uri, Some(json!({}))).await.0;
         assert_eq!(status, 404, "{uri}");
     }
+}
+
+/// What passes on a socket.
+struct Socket(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+);
+
+impl Api {
+    /// Where the same server listens: a socket needs a connection.
+    async fn listens(&self) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let app = self.app.clone();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("ws://{at}")
+    }
+
+    /// Opens one with a ticket, and is told who opened it. The status when it is refused.
+    async fn opens(&self, at: &str, path: &str) -> Result<Socket, u16> {
+        let (_, says) = self.ask("POST", "/auth/ws-ticket", None).await;
+        let more = if path.contains('?') { '&' } else { '?' };
+        let ticket = says["ticket"].as_str().unwrap();
+        let mut socket = Socket::to(&format!("{at}{path}{more}ticket={ticket}")).await?;
+        socket.says("ready").await;
+        let hello = socket.hears().await;
+        let (_, me) = self.get("/auth/me").await;
+        let user = json!({"id": me["id"], "email": me["email"], "name": me["name"]});
+        assert_eq!([&hello["type"], &hello["user"]], [&json!("auth_ok"), &user]);
+        Ok(socket)
+    }
+}
+
+impl Socket {
+    async fn to(url: &str) -> Result<Self, u16> {
+        match tokio_tungstenite::connect_async(url).await {
+            Ok((socket, _)) => Ok(Self(socket)),
+            Err(tokio_tungstenite::tungstenite::Error::Http(no)) => Err(no.status().as_u16()),
+            Err(broken) => panic!("{broken}"),
+        }
+    }
+
+    async fn says(&mut self, text: impl ToString) {
+        let text = tokio_tungstenite::tungstenite::Message::text(text.to_string());
+        futures::SinkExt::send(&mut self.0, text).await.unwrap();
+    }
+
+    /// What is told next; the code, when that is the end.
+    async fn hears(&mut self) -> Value {
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            let next = futures::StreamExt::next(&mut self.0);
+            let next = tokio::time::timeout(Duration::from_secs(10), next).await;
+            match next
+                .expect("nothing is told")
+                .expect("it says that it closes")
+            {
+                Ok(Message::Text(text)) => return serde_json::from_str(&text).unwrap(),
+                Ok(Message::Close(why)) => return json!({"closes": u16::from(why.unwrap().code)}),
+                Ok(_) => {}
+                Err(broken) => panic!("{broken}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_changes_is_told_as_it_changes() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let api = Api::new(graph).await;
+    let at = api.listens().await;
+    let asked = format!("/ws/events?entity_types=plan&project_id={}", project.id);
+    let mut socket = api.opens(&at, &asked).await.unwrap();
+    let plan = |title: &str, project: Option<Uuid>| {
+        let plan = json!({"title": title, "description": "d", "project_id": project});
+        api.ask("POST", "/api/plans", Some(plan))
+    };
+    // Of another project: it is not told.
+    let other = test_project_named("other");
+    let (status, _) = plan("elsewhere", Some(other.id)).await;
+    assert_ne!(status, 500);
+    let (status, ours) = plan("ours", Some(project.id)).await;
+    assert_eq!(status, 200, "{ours}");
+    let told = socket.hears().await;
+    let of_it = [&told["entity_type"], &told["action"], &told["entity_id"]];
+    assert_eq!(of_it, [&json!("plan"), &json!("created"), &ours["id"]]);
+
+    for wrong in ["entity_types=plans", "layers=neurons"] {
+        let refused = api.opens(&at, &format!("/ws/events?{wrong}")).await;
+        assert_eq!(refused.err(), Some(400), "{wrong}");
+    }
+    // A ticket is good once, and nobody comes in without one.
+    for path in [
+        "/ws/events",
+        "/ws/events?ticket=another",
+        "/ws/activity",
+        "/ws/run/x",
+    ] {
+        let refused = Socket::to(&format!("{at}{path}")).await;
+        assert_eq!(refused.err(), Some(401), "{path}");
+    }
+    // What is not a socket is told so.
+    let (status, says) = api.get("/ws/events").await;
+    assert_eq!(status, 400, "{says}");
+}
+
+#[tokio::test]
+async fn what_happens_is_told_as_a_journal() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let api = Api::running(graph).await;
+    let at = api.listens().await;
+    let scope = format!("project_id={}", project.id);
+    let (_, now) = api.get(&format!("/api/activity/snapshot?{scope}")).await;
+    let seen = now["last_event_seq"].as_u64().unwrap();
+    let plan = |title: &str| {
+        let plan = json!({"title": title, "description": "d", "project_id": project.id});
+        api.ask("POST", "/api/plans", Some(plan))
+    };
+
+    // What came between the first screen and the socket comes first.
+    let (_, before) = plan("before").await;
+    let asked = format!("/ws/activity?{scope}&last_seq={seen}&entity_types=entity");
+    let mut socket = api.opens(&at, &asked).await.unwrap();
+    let ready = socket.hears().await;
+    assert_eq!(ready["kind"], "ready", "{ready}");
+    assert!(ready["seq"].as_u64() > Some(seen), "{ready}");
+    let mut of_plan = async |plan: &Value| loop {
+        let told = socket.hears().await;
+        assert_eq!(told["kind"], "activity", "{told}");
+        let event = &told["event"];
+        assert_eq!(event["project_id"], json!(project.id), "{told}");
+        if event["entity_id"] == plan["id"] {
+            break event["seq"].as_u64().unwrap();
+        }
+    };
+    let first = of_plan(&before).await;
+    let (_, after) = plan("after").await;
+    assert!(of_plan(&after).await > first);
+
+    let nowhere = format!("project_id={}", Uuid::new_v4());
+    let wrong = [
+        ("entity_types=plans", 400),
+        ("workspace_slug=ghost", 404),
+        (&nowhere, 404),
+    ];
+    for (asked, status) in wrong {
+        let refused = api.opens(&at, &format!("/ws/activity?{asked}")).await;
+        assert_eq!(refused.err(), Some(status), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn the_execution_of_a_plan_is_told_until_its_end() {
+    let graph = Arc::new(MockGraphStore::new());
+    let api = Api::running(graph.clone()).await;
+    let at = api.listens().await;
+    let (id, task, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mut run = RunnerState::new(id, Uuid::new_v4(), 2, TriggerSource::Manual);
+    let mut agent = runner::ActiveAgent::new(task, "Read".into());
+    agent.session_id = Some(session);
+    run.active_agents.push(agent);
+    run.completed_tasks.push(Uuid::new_v4());
+    graph.create_plan_run(&run).await.unwrap();
+
+    let path = format!("/ws/run/{id}");
+    let mut socket = api.opens(&at, &path).await.unwrap();
+    let status = |running: bool, agents: Value| {
+        json!({
+            "type": "run_status", "running": running, "tasks_completed": 1, "tasks_total": 2,
+            "active_sessions": agents,
+        })
+    };
+    let agent = json!({"task_id": task, "task_title": "Read", "session_id": session});
+    assert_eq!(socket.hears().await, status(true, json!([agent])));
+
+    // The server that drove it stopped without a word: it is seen.
+    run.finalize(PlanRunStatus::Interrupted);
+    graph.update_plan_run(&run).await.unwrap();
+    let mut late = api.opens(&at, &path).await.unwrap();
+    for socket in [&mut late, &mut socket] {
+        assert_eq!(socket.hears().await, status(false, json!([])));
+        assert_eq!(socket.hears().await, json!({"closes": 1000}));
+    }
+    let nowhere = api.opens(&at, &format!("/ws/run/{}", Uuid::new_v4())).await;
+    assert_eq!(nowhere.err(), Some(404));
+}
+
+#[tokio::test]
+async fn a_conversation_goes_on_both_ways_on_its_socket() {
+    let graph = Arc::new(MockGraphStore::new());
+    let session = test_chat_session(None);
+    let theirs = ChatSessionNode {
+        owner: Some(Uuid::new_v4().to_string()),
+        ..test_chat_session(None)
+    };
+    for it in [&session, &theirs] {
+        graph.create_chat_session(it).await.unwrap();
+    }
+    let said = |seq: i64, text: &str| ChatEventRecord {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        seq,
+        event_type: "user_message".into(),
+        data: json!({"type": "user_message", "content": text}).to_string(),
+        created_at: "2026-12-24T10:00:00.123Z".parse().unwrap(),
+    };
+    let events = vec![said(1, "one"), said(2, "two")];
+    graph.store_chat_events(session.id, events).await.unwrap();
+    let api = Api::running(graph.clone()).await;
+    let at = api.listens().await;
+
+    // What was said since, what waits, and then what comes.
+    let path = format!("/ws/chat/{}?last_event=1", session.id);
+    let mut socket = api.opens(&at, &path).await.unwrap();
+    let again = json!({
+        "type": "user_message", "content": "two", "seq": 2, "replaying": true,
+        "created_at": 1798106400.123,
+    });
+    assert_eq!(socket.hears().await, again);
+    let nothing_waits = json!({"type": "pending_queue", "messages": []});
+    assert_eq!(socket.hears().await, nothing_waits);
+    assert_eq!(socket.hears().await, json!({"type": "replay_complete"}));
+    let goes_on = json!({
+        "type": "auto_continue_state_changed", "session_id": session.id, "enabled": true, "seq": 0,
+    });
+    assert_eq!(socket.hears().await, goes_on);
+
+    // What is asked is answered in order. Nothing runs this conversation now.
+    let error = |why: &str| json!({"type": "error", "message": why});
+    let asked = [
+        (json!({"type": "queue_op", "op": "snapshot"}), nothing_waits),
+        (
+            json!({"type": "set_auto_continue", "enabled": false}),
+            goes_on,
+        ),
+        (
+            json!({"type": "set_permission_mode", "mode": "plan"}),
+            error("Session not active on this instance"),
+        ),
+        (
+            json!({"type": "input_response", "content": "yes"}),
+            error("Failed to send the answer: the program that asked has stopped"),
+        ),
+    ];
+    for (says, _) in &asked {
+        socket.says(says).await;
+    }
+    for (says, answer) in &asked {
+        assert_eq!(socket.hears().await, *answer, "{says}");
+    }
+    socket.says("{").await;
+    let refused = socket.hears().await;
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.starts_with("Invalid message format"), "{refused}");
+    // Who answers a program that is gone is told so: nothing was, and one waited.
+    let answer = json!({"type": "permission_response", "id": "pr_1", "allow": true});
+    socket.says(&answer).await;
+    let gone = socket.hears().await;
+    let of_it = [&gone["type"], &gone["code"], &gone["request_id"]];
+    assert_eq!(of_it, ["error", "permission_gone", "pr_1"], "{gone}");
+
+    // Somebody else's: it is read, and not answered.
+    let path = format!("/ws/chat/{}?last_event=9999999999999", theirs.id);
+    let mut socket = api.opens(&at, &path).await.unwrap();
+    while socket.hears().await["type"] != "auto_continue_state_changed" {}
+    socket.says(&answer).await;
+    let no = socket.hears().await;
+    let of_it = [&no["code"], &no["reason"], &no["request_id"]];
+    assert_eq!(of_it, ["permission_forbidden", "not_owner", "pr_1"], "{no}");
+
+    let nowhere = format!("/ws/chat/{}", Uuid::new_v4());
+    assert_eq!(api.opens(&at, &nowhere).await.err(), Some(404));
+    let without = Api::new(graph).await;
+    let at = without.listens().await;
+    assert_eq!(without.opens(&at, &path).await.err(), Some(501));
 }

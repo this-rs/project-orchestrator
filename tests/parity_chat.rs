@@ -342,7 +342,7 @@ fn diff_values(
 ///
 /// TRAP (the one this whole file exists to avoid — `gaps.md` G6): the
 /// comparator MUST NOT sort by `seq` before comparing. Every live frame carries
-/// `seq: 0` (`live_frame`, `ws_chat_handler.rs:1230`): sorting by `seq` is a
+/// `seq: 0` (`chat::event_stream::live_frame`): sorting by `seq` is a
 /// no-op on the live stream, so it would silently accept two frames that were
 /// swapped on the wire. Order is carried only by the stream order. That is why
 /// `compare` walks both sequences by POSITION and re-tokenises `seq` away

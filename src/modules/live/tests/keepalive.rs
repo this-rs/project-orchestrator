@@ -1,20 +1,16 @@
-//! La liaison chat ne se tait pas pendant qu'un tour tourne, sur un vrai
-//! serveur et un vrai client : chaque test échoue si le handler cesse de
-//! redire « ça tourne toujours » entre deux événements.
+//! A conversation says that its turn still runs, between two events that are far from each other.
 //!
-//! MESURÉ le 18/11/2026, conversation deepseek `b4f70927` (log backend) : la
-//! session parente n'a rien dit pendant **659 s** puis **273 s** (un sous-agent
-//! délégué travaillait), et la page a reconnecté la socket **huit fois en
-//! onze minutes** — chaque reconnexion rejouant tout le snapshot mi-flux, le
-//! fil restant sur « … ». La cause n'est pas le transport : c'est le chien de
-//! garde de la page (60 s sans trame sur une session qui se dit en cours) qui
-//! ne peut pas distinguer un tour silencieux d'une socket morte, parce qu'un
-//! `Ping` de WebSocket ne remonte jamais jusqu'à JavaScript.
+//! Measured on 18/11/2026 (conversation `b4f70927`): it said nothing for 659 s, then for 273 s, while a sub-agent worked, and
+//! the page opened another socket eight times in eleven minutes. A page never hears of a ping: it cannot tell a turn that
+//! has nothing to say from a socket that is dead.
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::chat::manager::{test_support, ChatManager};
@@ -28,6 +24,7 @@ type Client =
 
 pub(super) struct Rig {
     pub(super) sid: String,
+    pub(super) run: uuid::Uuid,
     pub(super) addr: std::net::SocketAddr,
 }
 
@@ -38,6 +35,7 @@ pub(super) async fn rig(streaming: bool) -> Rig {
     let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
     let session = test_chat_session(None);
     graph.create_chat_session(&session).await.unwrap();
+    let run = super::an_execution(&graph, None).await;
     let app_state = mock_app_state_with_graph(graph.clone());
     let manager = Arc::new(ChatManager::new_without_memory(
         graph.clone(),
@@ -55,7 +53,7 @@ pub(super) async fn rig(streaming: bool) -> Rig {
     .expect("an explicit CLI path is never searched for");
     test_support::insert_session_with_client(&manager, &sid, client, streaming, &[]).await;
     let addr = crate::test_helpers::serve_chat(manager, graph).await;
-    Rig { sid, addr }
+    Rig { sid, run, addr }
 }
 
 async fn connect(rig: &Rig) -> Client {
@@ -63,7 +61,11 @@ async fn connect(rig: &Rig) -> Client {
         "ws://{}/ws/chat/{}?last_event=999999999999999",
         rig.addr, rig.sid
     );
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    // The beat of the tests.
+    let mut request = url.into_client_request().unwrap();
+    let headers = request.headers_mut();
+    headers.insert("x-test-ws-ping-ms", HeaderValue::from_static("250"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     ws.send(WsMessage::text("ready")).await.unwrap();
     ws
 }

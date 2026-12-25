@@ -23694,6 +23694,9 @@ pub(crate) mod test_support {
         Arc<Mutex<VecDeque<PendingMessage>>>,
     )> {
         let (events_tx, _rx) = broadcast::channel(16);
+        // Who follows the conversation already hears it, as when a program is started.
+        let programs = &manager.agent_runtime.live_events;
+        programs.attach(session_id, &events_tx);
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(16);
         let pending_messages = Arc::new(Mutex::new(VecDeque::<PendingMessage>::new()));
         let mut pending = HashMap::new();

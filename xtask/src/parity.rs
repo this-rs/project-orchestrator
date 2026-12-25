@@ -796,13 +796,7 @@ pub fn build_inventory(
         }
         route_calls += routes.calls;
         naive_route_occurrences += routes.naive_occurrences;
-        if *file == ROUTES_SOURCE {
-            if routes.ops.is_empty() {
-                return Err(format!(
-                    "{ROUTES_SOURCE} : aucune opération `.route(` — mauvais fichier, ou parseur aveugle"
-                ));
-            }
-        } else {
+        if *file != ROUTES_SOURCE {
             module_route_calls += routes.calls;
         }
         rows.extend(routes.ops.into_iter().map(|op| Row {
@@ -813,6 +807,12 @@ pub fn build_inventory(
             line: op.line,
             extras: vec![format!("tier={}", op.tier), format!("h={}", op.handler)],
         }));
+    }
+    // The router may write none itself: it then only puts the domains together.
+    if rows.is_empty() {
+        return Err(format!(
+            "{ROUTES_SOURCE} et {MODULES_SOURCE} : aucune opération `.route(` — mauvais fichiers, ou parseur aveugle"
+        ));
     }
     let route_ops = rows.len();
     let actions = parse_mega_actions(handlers_src)?;
@@ -1436,6 +1436,13 @@ fn public_routes() -> Router<State> {
 "#;
         let err = build_inventory(&router(no_routes), HANDLERS_FIXTURE).expect_err("aucune route");
         assert!(err.contains("aucune opération"), "{err}");
+        // A router that only puts the domains together writes none: theirs count.
+        let srcs = [
+            (ROUTES_SOURCE, no_routes),
+            ("src/modules/all.rs", ROUTES_FIXTURE),
+        ];
+        let inv = build_inventory(&srcs, HANDLERS_FIXTURE).expect("the routes of the domain");
+        assert_eq!(inv.module_route_calls, inv.route_calls);
 
         let no_actions = r#"
 pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[];

@@ -11,12 +11,12 @@
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 
-use project_orchestrator::api::ws_handlers::chat_frame;
 use project_orchestrator::chat::types::ChatEvent;
 use project_orchestrator::events::{
     CrudAction, CrudEvent, EntityType, EventBus, GraphEvent, GraphEventType, GraphLayer,
     HybridEmitter, IngestionCounters, IngestionPhase, IngestionReporter, IngestionSummary,
 };
+use project_orchestrator::modules::live::said_by;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,7 +67,7 @@ fn a_chat_frame_is_tagged_chat_and_carries_the_event_untouched() {
         content: "hello".to_string(),
         parent_tool_use_id: None,
     };
-    let frame = chat_frame("session-1", &event).unwrap();
+    let frame = said_by("session-1", &event);
     let value: Value = serde_json::from_str(&frame).unwrap();
     assert_eq!(value["kind"], "chat");
     assert_eq!(value["session_id"], "session-1");

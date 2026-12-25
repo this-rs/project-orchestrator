@@ -20,5 +20,6 @@ pub mod renewal;
 pub mod session;
 #[cfg(test)]
 mod third_party_tests;
+pub mod tickets;
 pub mod token_file;
 pub mod tool_profile;

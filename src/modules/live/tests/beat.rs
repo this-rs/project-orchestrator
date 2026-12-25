@@ -1,13 +1,8 @@
-//! Un pair qui garde le TCP ouvert mais ne répond pas aux `Ping` est coupé, sur
-//! CHACUNE des quatre sockets, avec un transport BRUT qui n'auto-répond pas.
+//! Who holds its socket and answers no ping is cut, on each of the four, and who answers is not.
 //!
-//! Les tests de `keepalive_ws_tests.rs` utilisent `tokio-tungstenite`, dont le
-//! client renvoie les `Pong` tout seul dès qu'on lit le flux : ils ne peuvent
-//! pas voir ce défaut, et un simple EOF ne distingue pas « coupé par le serveur
-//! pour silence » de « coupé par le client ». Ici le client est un `TcpStream`
-//! sur lequel on écrit la poignée de main et les trames à la main : il lit les
-//! `Ping`, et ne répond que quand le test le décide. Les durées (250 ms de
-//! période, 600 ms d'échéance) sont celles de `cfg(test)` de `ws_liveness`.
+//! The clients of `tokio-tungstenite` answer the pings by themselves as soon as they are read. The one of these tests is a
+//! bare connection: it answers when the test says so, or reads nothing at all. The beat is that of the tests: a ping every
+//! 250 ms, waited for 600 ms.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -17,18 +12,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use super::keepalive_ws_tests::rig;
-use super::ws_liveness::{Liveness, WS_PING_EVERY, WS_PONG_TIMEOUT};
+use super::an_execution;
+use super::keepalive::rig;
+use crate::modules::live::beat::{BoundedSink, Liveness, BLOCKED_WRITES, LONGEST_WRITE};
 
-// ── Liveness, sans réseau ──────────────────────────────────────────────
+const EVERY: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(600);
+
+// ── The pings, without a network ───────────────────────────────────────
 
 #[tokio::test(start_paused = true)]
 async fn the_unanswered_ping_expires_after_the_timeout_not_before() {
     let mut live = Liveness::new(Duration::from_secs(60));
     let t0 = Instant::now();
-    live.next_ping(t0).unwrap();
-    assert!(live.next_ping(t0 + Duration::from_secs(30)).is_ok());
-    let err = live.next_ping(t0 + Duration::from_secs(60)).unwrap_err();
+    live.ping(t0).unwrap();
+    assert!(live.ping(t0 + Duration::from_secs(30)).is_ok());
+    let err = live.ping(t0 + Duration::from_secs(60)).unwrap_err();
     assert_eq!(err.waited, Duration::from_secs(60));
     assert_eq!(err.unanswered, 2);
 }
@@ -37,46 +36,48 @@ async fn the_unanswered_ping_expires_after_the_timeout_not_before() {
 async fn a_pong_acknowledges_its_ping_and_the_older_ones() {
     let mut live = Liveness::new(Duration::from_secs(60));
     let t0 = Instant::now();
-    let p0 = live.next_ping(t0).unwrap();
-    let p1 = live.next_ping(t0 + Duration::from_secs(30)).unwrap();
-    assert_eq!(live.pending(), 2);
+    let p0 = live.ping(t0).unwrap();
+    let p1 = live.ping(t0 + Duration::from_secs(30)).unwrap();
+    assert_eq!(live.unanswered(), 2);
     assert!(
-        live.on_pong(&p1),
+        live.answered(&p1, t0 + Duration::from_secs(31)),
         "a Pong for the newest acknowledges the older"
     );
-    assert_eq!(live.pending(), 0);
+    assert_eq!(live.unanswered(), 0);
     assert!(
-        !live.on_pong(&p0),
+        !live.answered(&p0, t0 + Duration::from_secs(32)),
         "a second Pong for a gone ping counts for nothing"
     );
-    assert!(live.next_ping(t0 + Duration::from_secs(300)).is_ok());
+    assert!(live.ping(t0 + Duration::from_secs(300)).is_ok());
 }
 
 #[tokio::test(start_paused = true)]
 async fn malformed_unsolicited_or_future_pongs_acknowledge_nothing() {
     let mut live = Liveness::new(Duration::from_secs(60));
     let t0 = Instant::now();
-    live.next_ping(t0).unwrap();
-    assert!(!live.on_pong(&[]));
-    assert!(!live.on_pong(&[0, 1, 2]));
-    assert!(!live.on_pong(&99u64.to_be_bytes()));
-    assert_eq!(live.pending(), 1);
-    assert!(live.next_ping(t0 + Duration::from_secs(60)).is_err());
+    live.ping(t0).unwrap();
+    assert!(!live.answered(&[], t0));
+    assert!(!live.answered(&[0, 1, 2], t0));
+    assert!(!live.answered(&99u64.to_be_bytes(), t0));
+    assert_eq!(live.unanswered(), 1);
+    assert!(live.ping(t0 + Duration::from_secs(60)).is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn answering_only_the_old_ping_leaves_the_new_one_due() {
     let mut live = Liveness::new(Duration::from_secs(60));
     let t0 = Instant::now();
-    let p0 = live.next_ping(t0).unwrap();
-    live.next_ping(t0 + Duration::from_secs(30)).unwrap();
-    assert!(live.on_pong(&p0));
-    // The second ping (sent at +30 s) is the oldest left: due at +90 s.
-    assert!(live.next_ping(t0 + Duration::from_secs(89)).is_ok());
-    assert!(live.next_ping(t0 + Duration::from_secs(150)).is_err());
+    let p0 = live.ping(t0).unwrap();
+    live.ping(t0 + Duration::from_secs(30)).unwrap();
+    assert!(live.answered(&p0, t0 + Duration::from_secs(40)));
+    // The second one left at +30 s, and has its whole time from the last sign of life on: a client that was blocked for
+    // long answers its pings one after the other once it reads them.
+    assert!(live.ping(t0 + Duration::from_secs(99)).is_ok());
+    let silent = live.ping(t0 + Duration::from_secs(100)).unwrap_err();
+    assert_eq!(silent.waited, Duration::from_secs(60));
 }
 
-// ── Transport brut ─────────────────────────────────────────────────────
+// ── A bare client ──────────────────────────────────────────────────────
 
 struct Raw {
     tcp: TcpStream,
@@ -88,9 +89,9 @@ enum Frame {
     Ping(Vec<u8>),
     Close,
     Other,
-    /// Le serveur a fermé le TCP (EOF ou RST).
+    /// The server has closed the connection.
     Eof,
-    /// Rien reçu dans le délai : le TCP est resté ouvert.
+    /// Nothing came in time, and the connection is still open.
     Quiet,
 }
 
@@ -125,7 +126,7 @@ impl Raw {
         }
     }
 
-    /// Une trame cliente (masquée, clé nulle : légal, la charge reste telle quelle).
+    /// A frame of a client is masked: with a key of zeros, it stays as it is.
     async fn send(&mut self, opcode: u8, payload: &[u8]) {
         let mut f = vec![0x80 | opcode];
         match payload.len() {
@@ -199,31 +200,19 @@ enum Socket {
 
 async fn open(which: Socket) -> Raw {
     let rig = rig(false).await;
-    let (path, ready) = match which {
-        Socket::Events => ("/ws/events".to_string(), true),
-        Socket::Activity => ("/ws/activity".to_string(), true),
-        Socket::Run => (format!("/ws/run/{}", uuid::Uuid::new_v4()), true),
-        Socket::Chat => (
-            format!("/ws/chat/{}?last_event=999999999999999", rig.sid),
-            true,
-        ),
-    };
-    let mut raw = Raw::connect(rig.addr, &path).await;
-    if ready {
-        raw.send(0x1, b"ready").await;
-    }
+    let mut raw = Raw::connect(rig.addr, &path_for(which, &rig.sid, rig.run)).await;
+    raw.send(0x1, b"ready").await;
     raw
 }
 
-/// Lit jusqu'à la fermeture. Renvoie (pings vus, instant de la fermeture depuis
-/// `since`). Échoue si le serveur ne ferme pas avant `limit`.
+/// Reads until the server closes: how many pings were seen, and how long after `since`. Fails when it has not by `limit`.
 async fn until_closed(raw: &mut Raw, since: Instant, limit: Duration) -> (usize, Duration) {
     let mut pings = 0;
     loop {
         match raw.next(limit.saturating_sub(since.elapsed())).await {
             Frame::Ping(_) => pings += 1,
             Frame::Close | Frame::Eof => {
-                // Après un Close, le serveur doit aussi lâcher le TCP.
+                // It then lets go of the connection too.
                 let mut tail = raw.next(Duration::from_secs(3)).await;
                 while matches!(tail, Frame::Other | Frame::Ping(_) | Frame::Close) {
                     tail = raw.next(Duration::from_secs(3)).await;
@@ -240,30 +229,29 @@ async fn until_closed(raw: &mut Raw, since: Instant, limit: Duration) -> (usize,
     }
 }
 
-/// Un pair qui lit les Ping et ne répond JAMAIS est coupé, ni avant l'échéance,
-/// ni longtemps après.
+/// Who reads the pings and never answers is cut: not before its time, nor long after.
 async fn silent_peer_is_closed(which: Socket) {
     let mut raw = open(which).await;
     let start = Instant::now();
-    let (pings, at) = until_closed(&mut raw, start, WS_PONG_TIMEOUT * 5).await;
+    let (pings, at) = until_closed(&mut raw, start, PATIENCE * 5).await;
     assert!(pings >= 2, "{which:?}: only {pings} pings before the close");
     assert!(
-        at >= WS_PONG_TIMEOUT,
-        "{which:?}: closed after {at:?}, before the timeout {WS_PONG_TIMEOUT:?}"
+        at >= PATIENCE,
+        "{which:?}: closed after {at:?}, before the timeout {PATIENCE:?}"
     );
     assert!(
-        at <= WS_PONG_TIMEOUT + WS_PING_EVERY * 3,
+        at <= PATIENCE + EVERY * 3,
         "{which:?}: closed after {at:?}, far after the timeout"
     );
 }
 
-/// Un pair qui répond correctement reste connecté sur plusieurs échéances.
+/// Who answers stays, well after the time of the first ping.
 async fn answering_peer_stays_open(which: Socket) {
     let mut raw = open(which).await;
     let start = Instant::now();
     let mut answered = 0;
-    while start.elapsed() < WS_PONG_TIMEOUT * 5 {
-        match raw.next(WS_PING_EVERY * 4).await {
+    while start.elapsed() < PATIENCE * 5 {
+        match raw.next(EVERY * 4).await {
             Frame::Ping(p) => {
                 raw.send(0xA, &p).await;
                 answered += 1;
@@ -273,22 +261,22 @@ async fn answering_peer_stays_open(which: Socket) {
         }
     }
     assert!(
-        answered as u128 >= (WS_PONG_TIMEOUT.as_millis() * 5 / WS_PING_EVERY.as_millis()) / 2,
+        answered as u128 >= (PATIENCE.as_millis() * 5 / EVERY.as_millis()) / 2,
         "{which:?}: only {answered} pings seen, the heartbeat did not run"
     );
 }
 
-/// Ni du trafic ordinaire, ni des Pong vides, inventés ou périmés ne prolongent.
+/// Neither what is said besides nor an answer that is empty, made up or that came already gives more time.
 async fn noise_does_not_extend(which: Socket) {
     let mut raw = open(which).await;
     let start = Instant::now();
     let mut first: Option<Vec<u8>> = None;
     let mut noise = tokio::time::interval(Duration::from_millis(50));
-    let limit = WS_PONG_TIMEOUT * 5;
+    let limit = PATIENCE * 5;
     let pings = loop {
         tokio::select! {
             f = raw.next(Duration::from_millis(40)) => match f {
-                // Le premier Ping est acquitté une fois, correctement.
+                // The first one is answered, once.
                 Frame::Ping(p) if first.is_none() => {
                     raw.send(0xA, &p).await;
                     first = Some(p);
@@ -297,11 +285,11 @@ async fn noise_does_not_extend(which: Socket) {
                 _ => {}
             },
             _ = noise.tick() => {
-                raw.send(0x1, b"{\"type\":\"noise\"}").await; // trafic applicatif
-                raw.send(0xA, b"").await;                       // Pong sans charge
-                raw.send(0xA, &777u64.to_be_bytes()).await;     // jamais émis
+                raw.send(0x1, b"{\"type\":\"noise\"}").await; // what a client says
+                raw.send(0xA, b"").await;                       // an empty answer
+                raw.send(0xA, &777u64.to_be_bytes()).await;     // to a ping that never left
                 if let Some(p) = &first {
-                    raw.send(0xA, p).await;                     // déjà acquitté : périmé
+                    raw.send(0xA, p).await;                     // that came already
                 }
             }
         }
@@ -310,15 +298,10 @@ async fn noise_does_not_extend(which: Socket) {
             "{which:?}: noise kept the peer alive"
         );
     };
-    // Le premier Ping a été acquitté (à ~250 ms) ; le suivant (500 ms) ne l'est
-    // jamais : échéance à 500+600, contrôlée au tick suivant. Une prolongation
-    // par le bruit repousserait la coupure bien au-delà.
+    // The first one was answered, at 250 ms. The one of 500 ms never is: its time ends at 1100 ms, which the next beat sees.
+    assert!(pings >= PATIENCE, "{which:?}: closed too early ({pings:?})");
     assert!(
-        pings >= WS_PONG_TIMEOUT,
-        "{which:?}: closed too early ({pings:?})"
-    );
-    assert!(
-        pings <= WS_PING_EVERY * 2 + WS_PONG_TIMEOUT + WS_PING_EVERY * 3,
+        pings <= EVERY * 2 + PATIENCE + EVERY * 3,
         "{which:?}: noise extended the deadline ({pings:?})"
     );
 }
@@ -345,15 +328,11 @@ per_socket! {
     chat_noise_does_not_extend => noise_does_not_extend(Socket::Chat);
 }
 
-// ── Un client qui CESSE DE LIRE ────────────────────────────────────────
+// ── A client that stops reading ────────────────────────────────────────
 //
-// Les tests ci-dessus lisent les `Ping`. Ici le client ne lit PLUS RIEN, avec
-// un tout petit tampon de réception, pendant que le serveur produit assez de
-// messages pour remplir la sortie : l'écriture applicative bloque, la boucle ne
-// revient plus à son `select!`, et sans écriture bornée l'échéance du `Pong`
-// ne s'exécute jamais. On observe côté SERVEUR : on cherche, parmi les
-// descripteurs de ce processus, celui dont le pair est l'adresse locale du
-// client (la socket acceptée) ; il doit disparaître dans un délai borné.
+// It reads nothing more, with a small buffer, while the server writes enough to fill what is between them: the write blocks,
+// and without an end of its own nothing would look at the pings again. What is looked at is on the side of the server: the
+// descriptor of this process whose peer is the client has to go.
 
 use std::sync::Arc;
 
@@ -365,6 +344,7 @@ use crate::test_helpers::{mock_app_state_with_graph, test_chat_session};
 struct Full {
     addr: SocketAddr,
     sid: String,
+    run: uuid::Uuid,
     manager: Arc<ChatManager>,
     bus: Arc<crate::events::HybridEmitter>,
 }
@@ -373,6 +353,7 @@ async fn full_rig() -> Full {
     let graph = Arc::new(crate::neo4j::mock::MockGraphStore::new());
     let session = test_chat_session(None);
     graph.create_chat_session(&session).await.unwrap();
+    let run = an_execution(&graph, None).await;
     let app_state = mock_app_state_with_graph(graph.clone());
     let manager = Arc::new(ChatManager::new_without_memory(
         graph.clone(),
@@ -398,13 +379,13 @@ async fn full_rig() -> Full {
     Full {
         addr,
         sid,
+        run,
         manager,
         bus,
     }
 }
 
-/// Y a-t-il, dans ce processus, une socket dont le pair est `client_local` ?
-/// C'est la socket acceptée par le serveur pour CE client, et elle seule.
+/// Whether this process still has the socket that it accepted from this client.
 fn server_side_socket_exists(client_local: SocketAddr) -> bool {
     use std::os::fd::FromRawFd;
     let Ok(dir) = std::fs::read_dir("/dev/fd") else {
@@ -444,14 +425,14 @@ fn crud(entity_type: EntityType, payload: serde_json::Value) -> CrudEvent {
 }
 
 /// One big application message for `which`, produced server-side.
-async fn emit_one(which: Socket, rig: &Full, run_id: uuid::Uuid) {
+async fn emit_one(which: Socket, rig: &Full) {
     match which {
         Socket::Events | Socket::Activity => rig
             .bus
             .emit(crud(EntityType::Project, serde_json::json!({ "p": big() }))),
         Socket::Run => {
             let ev = crate::runner::RunnerEvent::PlanStarted {
-                run_id,
+                run_id: rig.run,
                 plan_id: uuid::Uuid::new_v4(),
                 plan_title: big(),
                 total_tasks: 1,
@@ -472,12 +453,12 @@ async fn emit_one(which: Socket, rig: &Full, run_id: uuid::Uuid) {
     }
 }
 
-fn path_for(which: Socket, rig: &Full, run_id: uuid::Uuid) -> String {
+fn path_for(which: Socket, session: &str, run: uuid::Uuid) -> String {
     match which {
         Socket::Events => "/ws/events".to_string(),
         Socket::Activity => "/ws/activity".to_string(),
-        Socket::Run => format!("/ws/run/{run_id}"),
-        Socket::Chat => format!("/ws/chat/{}?last_event=999999999999999", rig.sid),
+        Socket::Run => format!("/ws/run/{run}"),
+        Socket::Chat => format!("/ws/chat/{session}?last_event=999999999999999"),
     }
 }
 
@@ -501,7 +482,6 @@ static BLOCKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// the overdue tick and the Pong ready. Without `biased` + reading first, the
 /// select! picks the tick and closes a live connection.
 async fn pong_race(which: Socket) {
-    use super::ws_liveness::BLOCKED_WRITES;
     use std::sync::atomic::Ordering::SeqCst;
     const N: usize = 6;
     let _g = BLOCKING.lock().await;
@@ -509,14 +489,14 @@ async fn pong_race(which: Socket) {
     // a ready Pong and an overdue tick are served, not machine speed.
     let race_pong = Duration::from_millis(2500);
     let rig = full_rig().await;
-    let run_id = uuid::Uuid::new_v4();
     let mut raws = Vec::new();
     let mut firsts = Vec::new();
     for _ in 0..N {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.set_recv_buffer_size(4096).unwrap();
         let tcp = sock.connect(rig.addr).await.unwrap();
-        let mut raw = Raw::upgrade_with(tcp, rig.addr, &path_for(which, &rig, run_id), 2500).await;
+        let mut raw =
+            Raw::upgrade_with(tcp, rig.addr, &path_for(which, &rig.sid, rig.run), 2500).await;
         raw.send(0x1, b"ready").await;
         let first = loop {
             match raw.next(Duration::from_secs(3)).await {
@@ -531,7 +511,7 @@ async fn pong_race(which: Socket) {
     // Make every server write block; the clients read nothing.
     let before = BLOCKED_WRITES.load(SeqCst);
     for _ in 0..60 {
-        emit_one(which, &rig, run_id).await;
+        emit_one(which, &rig).await;
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while BLOCKED_WRITES.load(SeqCst) < before + N as u64 {
@@ -554,7 +534,7 @@ async fn pong_race(which: Socket) {
             let until = Instant::now() + race_pong * 3;
             let mut pings = 0;
             while Instant::now() < until {
-                match raw.next(WS_PING_EVERY * 4).await {
+                match raw.next(EVERY * 4).await {
                     Frame::Ping(p) => {
                         pings += 1;
                         raw.send(0xA, &p).await;
@@ -597,25 +577,14 @@ race_tests! {
 async fn stalled_reader_is_dropped(which: Socket) {
     let _g = BLOCKING.lock().await;
     let rig = full_rig().await;
-    let run_id = uuid::Uuid::new_v4();
-    let (path, ready) = match which {
-        Socket::Events => ("/ws/events".to_string(), true),
-        Socket::Activity => ("/ws/activity".to_string(), true),
-        Socket::Run => (format!("/ws/run/{run_id}"), true),
-        Socket::Chat => (
-            format!("/ws/chat/{}?last_event=999999999999999", rig.sid),
-            true,
-        ),
-    };
+    let path = path_for(which, &rig.sid, rig.run);
     // A tiny receive buffer, set BEFORE connecting so the window stays small.
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_recv_buffer_size(4096).unwrap();
     let tcp = sock.connect(rig.addr).await.unwrap();
     let client_local = tcp.local_addr().unwrap();
     let mut raw = Raw::upgrade(tcp, rig.addr, &path).await;
-    if ready {
-        raw.send(0x1, b"ready").await;
-    }
+    raw.send(0x1, b"ready").await;
     // The handler subscribes after the upgrade (and `ready`): let it get there.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
@@ -625,15 +594,15 @@ async fn stalled_reader_is_dropped(which: Socket) {
 
     // The server produces far more than the socket buffers hold; the client reads NOTHING.
     for _ in 0..200 {
-        emit_one(which, &rig, run_id).await;
+        emit_one(which, &rig).await;
         tokio::task::yield_now().await;
     }
 
-    // Bounded: the stalled write fails after WS_SEND_TIMEOUT, the handler leaves
+    // Bounded: the stalled write fails after its limit, the handler leaves
     // its loop, the socket is dropped. Nothing else (no Pong, no read) helps it.
-    // The messages are up to ~256 KiB (activity: id + payload): WS_SEND_TIMEOUT plus
+    // The messages are up to ~256 KiB (activity: id + payload): the limit plus
     // ~32 s at the 8 KiB/s minimum rate. A wide margin: the point is `bounded`, not speed.
-    let deadline = Instant::now() + WS_PONG_TIMEOUT * 6 + Duration::from_secs(75);
+    let deadline = Instant::now() + PATIENCE * 6 + Duration::from_secs(75);
     while server_side_socket_exists(client_local) {
         assert!(
             Instant::now() < deadline,
@@ -658,7 +627,7 @@ stall_tests! {
     chat_stalled_reader_is_dropped => Socket::Chat;
 }
 
-/// Unité : une écriture bloquée échoue après le délai, sans réseau.
+/// A write that blocks fails in time.
 #[tokio::test(start_paused = true)]
 async fn a_blocked_sink_fails_after_its_limit() {
     use futures::SinkExt;
@@ -688,18 +657,14 @@ async fn a_blocked_sink_fails_after_its_limit() {
             std::task::Poll::Pending
         }
     }
-    let mut sink = super::ws_liveness::BoundedSink::with_limit(Never, Duration::from_secs(5));
+    let mut sink = BoundedSink::within(Never, Duration::from_secs(5));
     let t0 = Instant::now();
     let r = sink.send(Message::Text("x".into())).await;
     assert!(r.is_err());
     assert_eq!(t0.elapsed(), Duration::from_secs(5));
 }
 
-/// Le chemin des erreurs du handler de chat, dont l'envoi ignore son résultat
-/// (`let _ = send(...)`) : le client envoie des messages invalides dont l'erreur
-/// de désérialisation répète le long nom de variante (donc une grosse réponse
-/// à chaque fois), et ne lit rien. La connexion doit être fermée, ses
-/// descripteurs libérés, dans un délai borné.
+/// A client that sends what cannot be read, and does not read the long refusals: it is let go of as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chat_error_reply_path_with_a_client_that_stopped_reading_is_dropped() {
     let _g = BLOCKING.lock().await;
@@ -721,7 +686,7 @@ async fn chat_error_reply_path_with_a_client_that_stopped_reading_is_dropped() {
     for _ in 0..120 {
         raw.send(0x1, bad.as_bytes()).await;
     }
-    let deadline = Instant::now() + WS_PONG_TIMEOUT * 8 + Duration::from_secs(30);
+    let deadline = Instant::now() + PATIENCE * 8 + Duration::from_secs(30);
     while server_side_socket_exists(client_local) {
         assert!(
             Instant::now() < deadline,
@@ -780,7 +745,7 @@ impl futures::Sink<Message> for SlowFlush {
 async fn a_big_message_to_a_slow_but_advancing_client_is_not_cut() {
     use futures::SinkExt;
     let big = Message::Text("x".repeat(1_000_000).into()); // 122 s extra at 8 KiB/s
-    let mut ok = super::ws_liveness::BoundedSink::with_limit(
+    let mut ok = BoundedSink::within(
         SlowFlush {
             delay: Duration::from_secs(100),
             sleep: None,
@@ -793,7 +758,7 @@ async fn a_big_message_to_a_slow_but_advancing_client_is_not_cut() {
         .expect("a slow client that advances must not be cut");
     assert_eq!(t0.elapsed(), Duration::from_secs(100));
 
-    let mut stuck = super::ws_liveness::BoundedSink::with_limit(
+    let mut stuck = BoundedSink::within(
         SlowFlush {
             delay: Duration::from_secs(500),
             sleep: None,
@@ -811,7 +776,7 @@ async fn a_big_message_to_a_slow_but_advancing_client_is_not_cut() {
 async fn a_client_blocked_on_a_huge_message_is_cut_at_the_absolute_ceiling() {
     use futures::SinkExt;
     let huge = Message::Text("x".repeat(20 * 1024 * 1024).into());
-    let mut stuck = super::ws_liveness::BoundedSink::with_limit(
+    let mut stuck = BoundedSink::within(
         SlowFlush {
             delay: Duration::from_secs(1_000_000),
             sleep: None,
@@ -820,7 +785,7 @@ async fn a_client_blocked_on_a_huge_message_is_cut_at_the_absolute_ceiling() {
     );
     let t0 = Instant::now();
     assert!(stuck.send(huge).await.is_err());
-    assert_eq!(t0.elapsed(), super::ws_liveness::WS_MAX_SEND_TIMEOUT);
+    assert_eq!(t0.elapsed(), LONGEST_WRITE);
 }
 
 /// A socket whose write blocks, frees and blocks again counts ONCE in
@@ -828,20 +793,19 @@ async fn a_client_blocked_on_a_huge_message_is_cut_at_the_absolute_ceiling() {
 /// Red if every blocking episode counts.
 #[tokio::test(start_paused = true)]
 async fn a_socket_that_blocks_again_is_counted_once() {
-    use super::ws_liveness::BLOCKED_WRITES;
     use futures::SinkExt;
     use std::sync::atomic::Ordering::SeqCst;
     let _g = BLOCKING.lock().await; // no other test may raise the counter meanwhile
     let before = BLOCKED_WRITES.load(SeqCst);
     // Each write takes 400 ms (it goes pending, then completes): three episodes.
-    let mut sink = super::ws_liveness::BoundedSink::new(SlowFlush {
+    let mut sink = BoundedSink::new(SlowFlush {
         delay: Duration::from_millis(400),
         sleep: None,
     });
     for _ in 0..3 {
         sink.send(Message::Text("x".into())).await.unwrap();
     }
-    assert!(sink.was_counted());
+    assert!(sink.has_counted());
     assert_eq!(
         BLOCKED_WRITES.load(SeqCst) - before,
         1,

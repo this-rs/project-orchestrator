@@ -33,7 +33,10 @@ use crate::neo4j::traits::*;
 use crate::neo4j::GraphStore;
 
 /// The conversation that a path names.
-pub(super) async fn session(store: &dyn GraphStore, id: Uuid) -> Result<ChatSessionNode> {
+pub(in crate::modules) async fn session(
+    store: &dyn GraphStore,
+    id: Uuid,
+) -> Result<ChatSessionNode> {
     let found = store.get_chat_session(id).await?;
     found.ok_or_else(|| unknown(id))
 }

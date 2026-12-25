@@ -50,7 +50,7 @@ async fn state_on_with(
         public_url: None,
         remote_mcp: crate::RemoteMcpConfig::default(),
         ingress: Default::default(),
-        ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+        tickets: Default::default(),
         registry_remote_url: None,
         oidc_client: None,
         neural_router: crate::test_helpers::mock_neural_router(),

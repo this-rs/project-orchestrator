@@ -26,9 +26,7 @@ flowchart TD
     REQ["requête /api/environments/…"] --> COUCHES
 
     subgraph PO["routeur de PO : src/api/routes.rs"]
-        COUCHES["couches de PO : authentification, délai, garde de lecture seule, trace<br/>(posées après l'assemblage : elles couvrent les deux)"]
-        MAIN["routes encore écrites à la main<br/>protected_routes()"]
-        COUCHES --> MAIN
+        COUCHES["couches de PO : CORS, authentification, délai, garde de lecture seule, trace<br/>il n'écrit aucune route : il met les domaines ensemble, en quatre rangs<br/>(protégé, public, public sous délai, sockets)"]
     end
 
     subgraph THIS["this-rs"]

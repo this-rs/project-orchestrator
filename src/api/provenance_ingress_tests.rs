@@ -357,7 +357,7 @@ async fn rest_a_persons_direct_message_stores_its_provenance_and_changes_no_publ
 }
 
 async fn open_ws(rig: &Rig, addr: std::net::SocketAddr, session: Uuid, claims: Claims) -> Client {
-    let ticket = rig.state.ws_ticket_store.create_ticket(claims).await;
+    let ticket = rig.state.tickets.give(claims);
     let url = format!("ws://{addr}/ws/chat/{session}?last_event=999999999999999&ticket={ticket}");
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     ws.send(WsMessage::text("ready")).await.unwrap();

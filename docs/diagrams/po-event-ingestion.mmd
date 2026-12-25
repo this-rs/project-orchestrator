@@ -30,7 +30,7 @@
 %%   src/orchestrator/runner.rs — sync_directory_for_project_with_options (6 phases + finale),
 %%                             sync_file_for_project_with_options (1 evenement), is_first_sync
 %%   src/refs/registry.rs    — classify_events : Ingestion => Excluded(INFRA)
-%%   src/api/ws_handlers.rs  — forward CRUD immediat, filtre ?entity_types=
+%%   src/modules/live/changes.rs — chaque écriture aussitôt, filtre ?entity_types=
 %%   src/orchestrator/indexing.rs — Project/Synced (compteurs identiques, autre sujet)
 %%   Tests : src/events/ingestion.rs (5 tests unitaires), tests/realtime_contract.rs
 %%           (ingestion_progress_matches_the_contract)
@@ -94,7 +94,7 @@ flowchart TD
 
     HYB["⚪ HybridEmitter -> events.crud (local + NATS si configure)<br/>les CRUD ne sont PAS lotis, contrairement au graphe"]
 
-    WS["⚪ /ws/events (api/ws_handlers)<br/>filtre ?entity_types=ingestion, ?project_id="]
+    WS["⚪ /ws/events (modules/live/changes.rs)<br/>filtre ?entity_types=ingestion, ?project_id="]
 
     EMIT --> HYB --> WS
 
