@@ -32,6 +32,7 @@ pub mod milestones;
 pub(crate) mod neurons;
 mod notes;
 mod personas;
+pub(crate) mod plan_runs;
 pub(crate) mod plans;
 mod protocol_runs;
 mod protocols;
@@ -42,6 +43,7 @@ mod rfcs;
 mod runner_feedback;
 mod skills;
 mod tasks;
+mod triggers;
 pub mod workspace_milestones;
 mod workspaces;
 
@@ -105,6 +107,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         protocols::domain(state),
         protocol_runs::domain(state),
         rfcs::domain(state),
+        plan_runs::domain(state),
+        triggers::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -308,6 +312,12 @@ impl Caller {
     fn identified(&self, state: &OrchestratorState) -> Option<SpawnCaller> {
         let (claims, session) = (self.claims.as_ref(), session_header(&self.headers));
         identify_caller(claims, session, state.auth_config.is_some()).ok()
+    }
+
+    /// Whom the agents that work for them act as.
+    fn identity(&self) -> Result<Claims> {
+        let nobody = || AppError::Unauthorized("who asks is not known".into());
+        self.claims.clone().ok_or_else(nobody)
     }
 
     /// The conversation that asks: the MCP server names it, nobody else does.

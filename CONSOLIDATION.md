@@ -145,6 +145,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | skills, leur division et leur fusion, et leur passage d'un projet ou d'un serveur à l'autre | 15 | 25/12 |
 | protocoles, ce dont ils sont faits, celui qu'un moment demande, et leurs exécutions | 20 | 25/12 |
 | RFC, et la vie que mène chacune | 3 | 25/12 |
+| exécutions des plans, ce qu'elles coûtent, et ce qui les lance | 22 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

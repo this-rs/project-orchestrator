@@ -609,42 +609,54 @@ mod tests {
     #[tokio::test]
     async fn a_plain_secret_is_refused_at_creation_and_never_returned() {
         let r = rig(trigger(secured(), true)).await;
-        let plan = Uuid::new_v4();
-        let create = |config: serde_json::Value| {
-            crate::api::handlers::create_trigger(
-                State(r.state.clone()),
-                Path(plan),
-                axum::Extension(crate::auth::jwt::Claims::anonymous()),
-                Json(serde_json::json!({"trigger_type": "webhook", "config": config})),
-            )
+        let plan = crate::test_helpers::test_plan();
+        r.graph.create_plan(&plan).await.unwrap();
+        let app = crate::api::routes::create_router(r.state.clone());
+        let ask = |method: &'static str, body: String| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/api/plans/{}/triggers", plan.id))
+                .header("authorization", crate::test_helpers::test_bearer_token())
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let answer = app.oneshot(request).await.unwrap();
+                let status = answer.status();
+                let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+                let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+                (status, body)
+            }
+        };
+        let create = |config: &serde_json::Value| {
+            let asked = serde_json::json!({"trigger_type": "webhook", "config": config});
+            ask("POST", asked.to_string())
         };
         for config in [
             serde_json::json!({"source": "github", "secret": SECRET}),
             serde_json::json!({"source": "github", "secret": SECRET, "secret_ref": "vault:k"}),
             serde_json::json!({"secret": format!("vault:{VAULT_NAME}")}),
         ] {
-            let result = create(config.clone()).await;
-            match result {
-                Err(crate::api::handlers::AppError::BadRequest(msg)) => {
-                    assert!(!msg.contains(SECRET), "the refusal does not echo the value")
-                }
-                other => panic!("{config} must be refused, got ok={}", other.is_ok()),
-            }
+            let (status, why) = create(&config).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{config} must be refused");
+            assert!(!why.contains(SECRET), "the refusal does not echo the value");
         }
-        let Json(ok) = create(serde_json::json!({"source": "github", "secret_ref": "vault:k"}))
-            .await
-            .unwrap();
-        assert_eq!(ok["config"]["secret_ref"], "vault:k");
+        let named = serde_json::json!({"source": "github", "secret_ref": "vault:k"});
+        let (status, made) = create(&named).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(made.contains("vault:k"), "{made}");
         // A legacy /api/webhooks trigger may still hold a value: it is never returned.
-        let Json(legacy) = create(serde_json::json!({"secret": SECRET})).await.unwrap();
-        let listed = crate::api::handlers::list_triggers(State(r.state.clone()), Path(plan))
-            .await
-            .unwrap()
-            .0;
-        for text in [legacy.to_string(), listed.to_string()] {
-            assert!(!text.contains(SECRET), "{text}");
+        let (status, legacy) = create(&serde_json::json!({"secret": SECRET})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = ask("GET", String::new()).await;
+        for text in [legacy, listed] {
+            assert!(
+                text.contains("[redacted]") && !text.contains(SECRET),
+                "{text}"
+            );
         }
-        let stored = r.graph.list_triggers(plan).await.unwrap();
+        let stored = r.graph.list_triggers(plan.id).await.unwrap();
         assert!(stored.iter().all(|t| !format!("{t:?}").contains(SECRET)));
     }
 

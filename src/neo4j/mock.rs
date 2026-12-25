@@ -20009,18 +20009,18 @@ impl PlanRunStore for MockGraphStore {
         limit: i64,
         offset: i64,
         status: Option<&str>,
-        _workspace_slug: Option<&str>,
+        workspace_slug: Option<&str>,
     ) -> anyhow::Result<Vec<crate::runner::RunnerState>> {
         self.log_read("list_all_plan_runs")?;
+        let plans = self.plans_in_scope(None, workspace_slug).await;
         let runs = self.plan_runs.read().await;
         let mut result: Vec<_> = runs
             .values()
-            .filter(|s| {
-                if let Some(st) = status {
-                    format!("{:?}", s.status) == st
-                } else {
-                    true
-                }
+            .filter(|run| status.is_none_or(|status| run.status.to_string() == status))
+            .filter(|run| {
+                plans
+                    .as_ref()
+                    .is_none_or(|plans| plans.contains(&run.plan_id))
             })
             .cloned()
             .collect();

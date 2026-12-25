@@ -26,12 +26,14 @@ use crate::runner::persona::{
 };
 #[cfg(test)]
 use crate::runner::prompt::{build_runner_constraints, RunnerPromptContext};
+use crate::runner::pull_request;
 use crate::runner::state::{AttemptCost, BudgetBreach, RunBudget, RunnerState};
 use crate::runner::vector::VectorCollector;
 use crate::runner::verifier::TaskVerifier;
 
 #[allow(unused_imports)]
 use anyhow::{anyhow, Result};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -244,9 +246,70 @@ pub(crate) fn active_run_refusal(state: Option<&RunnerState>, plan_id: Uuid) -> 
     })
 }
 
+/// What the clients of the events are told of a run.
+fn told(event: &RunnerEvent, project: Option<Uuid>) -> CrudEvent {
+    let action = match event {
+        RunnerEvent::PlanStarted { .. } => CrudAction::Created,
+        RunnerEvent::LifecycleTransition { .. } => CrudAction::StatusChanged,
+        _ => CrudAction::Updated,
+    };
+    CrudEvent::new(EntityType::Runner, action, event.run_id().to_string())
+        .with_payload(serde_json::to_value(event).unwrap_or_default())
+        .in_project(project)
+}
+
+/// How a run ended, whatever the way.
+fn ended(state: &RunnerState, pr_url: Option<String>) -> RunnerEvent {
+    RunnerEvent::PlanCompleted {
+        run_id: state.run_id,
+        plan_id: state.plan_id,
+        status: state.status,
+        total_cost_usd: state.cost_usd,
+        total_duration_secs: state.elapsed_secs(),
+        tasks_completed: state.completed_tasks.len(),
+        tasks_failed: state.failed_tasks.len(),
+        pr_url,
+    }
+}
+
+/// Changes the status of a plan that nobody changes by hand, and says what is told of it, as when someone does: nothing
+/// when it does not change, or cannot.
+pub(crate) async fn move_plan(
+    graph: &dyn GraphStore,
+    plan_id: Uuid,
+    to: PlanStatus,
+) -> Vec<CrudEvent> {
+    let plan = match graph.get_plan(plan_id).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            warn!(%plan_id, %error, "a plan could not be read as its status changes");
+            None
+        }
+    };
+    if let Err(error) = graph.update_plan_status(plan_id, to.clone()).await {
+        warn!(%plan_id, status = %to, %error, "the status of a plan could not change");
+        return Vec::new();
+    }
+    info!(%plan_id, status = %to, "the status of a plan changed");
+    let Some(plan) = plan.filter(|plan| plan.status != to) else {
+        return Vec::new();
+    };
+    let event = |action, says| {
+        CrudEvent::new(EntityType::Plan, action, plan_id.to_string())
+            .with_payload(says)
+            .in_project(plan.project_id)
+    };
+    let (before, now) = (plan.status.to_string(), to.to_string());
+    let from_to = serde_json::json!({"old_status": before, "new_status": now});
+    vec![
+        event(CrudAction::Updated, serde_json::json!({ "status": to })),
+        event(CrudAction::StatusChanged, from_to),
+    ]
+}
+
 /// Serializes the tests (runner and API handlers) that touch the runner globals.
-#[cfg(test)]
-pub(crate) static RUNNER_GLOBALS_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+#[cfg(any(test, feature = "mock-store"))]
+pub static RUNNER_GLOBALS_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Budget override — allows updating max_cost_usd during a running execution.
@@ -595,6 +658,8 @@ pub struct PlanRunner {
     /// resumed after a restart): agents then compare the mark with the run's
     /// start time. See [`Self::claims_for_agent`].
     plan_mark_at_start: Arc<std::sync::Mutex<Option<Option<chrono::DateTime<chrono::Utc>>>>>,
+    /// The project of the plan that runs, set when it starts: what is told of the run goes to those who follow it.
+    project: Arc<std::sync::OnceLock<Uuid>>,
     /// The cancel flag of the run this runner drives: the only flag its waves,
     /// retries and listens consult. In production it IS the process flag
     /// [`RUNNER_CANCEL`] (one run per process); a test runner holds its own.
@@ -604,8 +669,19 @@ pub struct PlanRunner {
     request_spy: Arc<std::sync::Mutex<Vec<ChatRequest>>>,
 }
 
+/// Why a plan does not run, when nothing went wrong: it cannot.
+#[derive(Debug, thiserror::Error)]
+pub enum RunRefused {
+    /// Another run is under way.
+    #[error("{0}")]
+    Busy(String),
+    /// What is asked for cannot be run.
+    #[error("{0}")]
+    Unfit(String),
+}
+
 /// Result of starting a plan run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct StartResult {
     pub run_id: Uuid,
     pub plan_id: Uuid,
@@ -890,6 +966,7 @@ impl PlanRunner {
             run_max_tokens: None,
             routing: None,
             plan_mark_at_start: Default::default(),
+            project: Default::default(),
             cancel: Arc::clone(&RUNNER_CANCEL),
             #[cfg(test)]
             request_spy: Default::default(),
@@ -1016,10 +1093,18 @@ impl PlanRunner {
                 related: None,
                 payload: serde_json::json!({ "status": status_json }),
                 timestamp: chrono::Utc::now().to_rfc3339(),
-                project_id: None,
+                project_id: self.project.get().map(Uuid::to_string),
             });
         }
         Ok(())
+    }
+
+    /// The project of the plan that this runner runs.
+    fn goes_with(&self, project: Option<Uuid>) {
+        if let Some(project) = project {
+            // One runner, one run: it is set once.
+            let _ = self.project.set(project);
+        }
     }
 
     /// Emit a RunnerEvent on both the broadcast channel and the CrudEvent bus.
@@ -1056,70 +1141,41 @@ impl PlanRunner {
 
         // 2. Bridge to CrudEvent for WebSocket delivery
         if let Some(ref emitter) = self.event_emitter {
-            let (entity_id, action) = match &event {
-                RunnerEvent::PlanStarted { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Created)
-                }
-                RunnerEvent::PlanCompleted { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskStarted { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskCompleted { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskFailed { run_id, .. } => (run_id.to_string(), CrudAction::Updated),
-                RunnerEvent::TaskTimeout { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::WaveStarted { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::WaveCompleted { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::BudgetExceeded { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskCostCapExceeded { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::RunnerError { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::WorktreeRecovery { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskCompletedWithoutSteps { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::CwdMismatch { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskSpawningTimeout { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::TaskProviderRefused { run_id, .. }
-                | RunnerEvent::TaskProviderFallback { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::Updated)
-                }
-                RunnerEvent::LifecycleTransition { run_id, .. } => {
-                    (run_id.to_string(), CrudAction::StatusChanged)
-                }
-            };
-
-            let payload = serde_json::to_value(&event).unwrap_or_default();
-            emitter.emit(CrudEvent {
-                entity_type: EntityType::Runner,
-                action,
-                entity_id,
-                related: None,
-                payload,
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                project_id: None,
-            });
+            emitter.emit(told(&event, self.project.get().copied()));
         }
+    }
+
+    /// The plan is where its run leads it. Those who follow it are told, as when someone changes it: another plan can
+    /// wait for the end of this one, and what a run taught is collected then.
+    async fn move_plan(&self, plan_id: Uuid, to: PlanStatus) {
+        self.tell(move_plan(self.graph.as_ref(), plan_id, to).await);
+    }
+
+    fn tell(&self, events: Vec<CrudEvent>) {
+        if let Some(emitter) = &self.event_emitter {
+            events.into_iter().for_each(|event| emitter.emit(event));
+        }
+    }
+
+    /// A run that could not go on to its end, for a reason that is no task's.
+    async fn give_up(&self, run_id: Uuid, plan_id: Uuid, error: String) {
+        self.emit_event(RunnerEvent::RunnerError {
+            run_id,
+            message: error,
+        });
+        let ended = {
+            let mut global = RUNNER_STATE.write().await;
+            let Some(state) = global.as_mut().filter(|state| state.run_id == run_id) else {
+                return;
+            };
+            state.finalize(PlanRunStatus::Failed);
+            if let Err(error) = self.graph.update_plan_run(state).await {
+                warn!(%run_id, %error, "a run that failed could not be kept as such");
+            }
+            ended(state, None)
+        };
+        self.emit_event(ended);
+        self.move_plan(plan_id, PlanStatus::Cancelled).await;
     }
 
     /// Recover interrupted runs from Neo4j at server boot.
@@ -1238,8 +1294,7 @@ impl PlanRunner {
         }
 
         // Verify the plan still exists
-        let plan = self.graph.get_plan(plan_id).await?;
-        if plan.is_none() {
+        let Some(plan) = self.graph.get_plan(plan_id).await? else {
             warn!(
                 "Plan {} no longer exists, marking run {} as failed",
                 plan_id, run_id
@@ -1249,7 +1304,8 @@ impl PlanRunner {
             self.graph.update_plan_run(&failed_state).await?;
             // Plan no longer exists, no status to update
             return Ok(false);
-        }
+        };
+        self.goes_with(plan.project_id);
 
         // Re-compute waves (task statuses may have changed)
         let waves_result = self.graph.compute_waves(plan_id).await?;
@@ -1259,16 +1315,7 @@ impl PlanRunner {
             let mut done_state = saved_state;
             done_state.finalize(PlanRunStatus::Completed);
             self.graph.update_plan_run(&done_state).await?;
-            if let Err(e) = self
-                .graph
-                .update_plan_status(plan_id, PlanStatus::Completed)
-                .await
-            {
-                warn!(
-                    "Failed to set plan {} status to Completed on recovery: {}",
-                    plan_id, e
-                );
-            }
+            self.move_plan(plan_id, PlanStatus::Completed).await;
             return Ok(false);
         }
 
@@ -1290,7 +1337,10 @@ impl PlanRunner {
         let live = LiveRunGuard::register(run_id);
         {
             let mut global = RUNNER_STATE.write().await;
-            *global = Some(saved_state.clone());
+            *global = Some(RunnerState {
+                project_id: plan.project_id,
+                ..saved_state.clone()
+            });
         }
         self.cancel.store(false, Ordering::SeqCst);
         drop(start_guard);
@@ -1312,25 +1362,8 @@ impl PlanRunner {
             let _live = live;
             if let Err(e) = runner.execute_plan(run_id, plan_id, waves, cwd, None).await {
                 error!("Recovery execution failed for run {}: {}", run_id, e);
-                runner.emit_event(RunnerEvent::RunnerError {
-                    run_id,
-                    message: format!("Recovery failed: {}", e),
-                });
-                let mut global = RUNNER_STATE.write().await;
-                if let Some(ref mut s) = *global {
-                    s.finalize(PlanRunStatus::Failed);
-                    let _ = runner.graph.update_plan_run(s).await;
-                    if let Err(e) = runner
-                        .graph
-                        .update_plan_status(s.plan_id, PlanStatus::Cancelled)
-                        .await
-                    {
-                        warn!(
-                            "Failed to set plan {} status to Cancelled after recovery failure: {}",
-                            s.plan_id, e
-                        );
-                    }
-                }
+                let why = format!("Recovery failed: {e}");
+                runner.give_up(run_id, plan_id, why).await;
             }
         });
 
@@ -1352,37 +1385,40 @@ impl PlanRunner {
         //    the globals, so two starts cannot both pass the check.
         let start_guard = RUNNER_START_LOCK.lock().await;
         if let Some(refusal) = active_run_refusal(RUNNER_STATE.read().await.as_ref(), plan_id) {
-            return Err(anyhow!(refusal));
+            return Err(RunRefused::Busy(refusal).into());
         }
         // A budgeted run on a provider without a price has nothing to hold its
         // USD budget against: refused unless it is bounded in tokens (A21).
         if let Some(refusal) = self.unbudgetable_run_refusal().await {
-            return Err(anyhow!(refusal));
+            return Err(RunRefused::Unfit(refusal).into());
         }
 
         // 1. Check no active run exists for this plan
         let active_runs = self.graph.list_active_plan_runs().await?;
         if let Some(existing) = active_runs.iter().find(|r| r.plan_id == plan_id) {
-            return Err(anyhow!(
+            return Err(RunRefused::Busy(format!(
                 "Plan {} already has an active run: {} (status: {}). Cancel it first.",
-                plan_id,
-                existing.run_id,
-                existing.status
-            ));
+                plan_id, existing.run_id, existing.status
+            ))
+            .into());
         }
 
         // 2. Compute waves
         let waves_result = self.graph.compute_waves(plan_id).await?;
         if waves_result.waves.is_empty() {
-            return Err(anyhow!("Plan {} has no tasks to execute", plan_id));
+            let why = format!("Plan {plan_id} has no tasks to execute");
+            return Err(RunRefused::Unfit(why).into());
         }
 
         let total_waves = waves_result.waves.len();
         let total_tasks: usize = waves_result.waves.iter().map(|w| w.task_count).sum();
 
         // 3. Create RunnerState and persist
+        let plan = self.graph.get_plan(plan_id).await?;
         let run_id = Uuid::new_v4();
-        let state = RunnerState::new(run_id, plan_id, total_tasks, trigger.clone());
+        let mut state = RunnerState::new(run_id, plan_id, total_tasks, trigger.clone());
+        state.project_id = plan.as_ref().and_then(|plan| plan.project_id);
+        self.goes_with(state.project_id);
 
         // Proof of life from before the PlanRun exists in the graph: the
         // reconciliation sweep must never see this run as abandoned.
@@ -1426,19 +1462,7 @@ impl PlanRunner {
         }
         drop(start_guard);
 
-        // Transition plan status to InProgress (idempotent — warn if already in_progress)
-        if let Err(e) = self
-            .graph
-            .update_plan_status(plan_id, PlanStatus::InProgress)
-            .await
-        {
-            warn!(
-                "Failed to set plan {} status to in_progress (may already be in_progress): {}",
-                plan_id, e
-            );
-        } else {
-            info!("Plan {} status set to in_progress", plan_id);
-        }
+        self.move_plan(plan_id, PlanStatus::InProgress).await;
 
         // Route to lifecycle protocol (if available). Non-fatal — fallback on None.
         match lifecycle::route_lifecycle_protocol(&self.graph, plan_id, total_tasks).await {
@@ -1519,7 +1543,7 @@ impl PlanRunner {
         self.emit_event(RunnerEvent::PlanStarted {
             run_id,
             plan_id,
-            plan_title: String::new(), // Will be enriched by caller
+            plan_title: plan.map(|plan| plan.title).unwrap_or_default(),
             total_tasks,
             total_waves,
             prediction,
@@ -1535,27 +1559,7 @@ impl PlanRunner {
                 .await
             {
                 error!("PlanRunner execution failed: {}", e);
-                runner.emit_event(RunnerEvent::RunnerError {
-                    run_id,
-                    message: e.to_string(),
-                });
-                // Update state to failed
-                let mut global = RUNNER_STATE.write().await;
-                if let Some(ref mut s) = *global {
-                    s.finalize(PlanRunStatus::Failed);
-                    let _ = runner.graph.update_plan_run(s).await;
-                    // Also transition plan status to Cancelled (failed run)
-                    if let Err(e) = runner
-                        .graph
-                        .update_plan_status(s.plan_id, PlanStatus::Cancelled)
-                        .await
-                    {
-                        warn!(
-                            "Failed to set plan {} status to Cancelled after error: {}",
-                            s.plan_id, e
-                        );
-                    }
-                }
+                runner.give_up(run_id, plan_id, e.to_string()).await;
             }
         });
 
@@ -1610,11 +1614,13 @@ impl PlanRunner {
     ///
     /// When a `ChatManager` is provided, all active agent sessions are
     /// forcefully closed so that Claude Code subprocesses stop immediately.
+    ///
+    /// Answers what is to be told of it: the run that is stopped no longer speaks for itself.
     pub async fn force_cancel(
         run_id: Uuid,
         graph: Arc<dyn GraphStore>,
         chat_manager: Option<Arc<ChatManager>>,
-    ) -> Result<()> {
+    ) -> Result<Vec<CrudEvent>> {
         let mut global = RUNNER_STATE.write().await;
         match &mut *global {
             Some(state) if state.run_id == run_id => {
@@ -1635,16 +1641,8 @@ impl PlanRunner {
                 if let Err(e) = graph.update_plan_run(state).await {
                     error!("Failed to persist force-cancelled run to Neo4j: {}", e);
                 }
-                // Transition plan status to Cancelled
-                if let Err(e) = graph
-                    .update_plan_status(plan_id, PlanStatus::Cancelled)
-                    .await
-                {
-                    warn!(
-                        "Failed to set plan {} status to Cancelled on force-cancel: {}",
-                        plan_id, e
-                    );
-                }
+                let mut events = vec![told(&ended(state, None), state.project_id)];
+                events.extend(move_plan(graph.as_ref(), plan_id, PlanStatus::Cancelled).await);
                 info!("Runner force-cancelled run {}", run_id);
                 // Clear the global state so a new run can start
                 *global = None;
@@ -1655,7 +1653,7 @@ impl PlanRunner {
                     Self::close_agent_sessions(&cm, &session_ids).await;
                 }
 
-                Ok(())
+                Ok(events)
             }
             Some(state) => Err(anyhow!(
                 "Run {} does not match active run {}",
@@ -1686,10 +1684,13 @@ impl PlanRunner {
     /// Run id of the active run, provided it belongs to `plan_id`.
     /// Errors with "No active run" when nothing runs, or when the active run
     /// belongs to another plan (the caller must not act on someone else's run).
+    /// The last run stays in memory once it is over: it is not active.
     pub async fn active_run_id_for_plan(plan_id: Uuid) -> Result<Uuid> {
         let global = RUNNER_STATE.read().await;
         match &*global {
-            Some(state) if state.plan_id == plan_id => Ok(state.run_id),
+            Some(state) if state.plan_id == plan_id && state.status == PlanRunStatus::Running => {
+                Ok(state.run_id)
+            }
             Some(_) => Err(anyhow!("No active run for plan {}", plan_id)),
             None => Err(anyhow!("No active run")),
         }
@@ -4807,73 +4808,13 @@ impl PlanRunner {
         );
     }
 
-    /// Create a PR automatically via `gh pr create` after plan completion.
-    ///
-    /// Collects tasks and commits, generates a markdown body, and calls `gh`.
-    /// Returns the PR URL on success.
-    async fn create_auto_pr(&self, plan_id: Uuid) -> Result<String> {
-        // Get plan info
-        let plan = self
-            .graph
-            .get_plan(plan_id)
-            .await?
-            .ok_or_else(|| anyhow!("Plan {} not found for auto-PR", plan_id))?;
-
-        // Get tasks
-        let tasks = self.graph.get_plan_tasks(plan_id).await?;
-
-        // Get commits
-        let commits = self.graph.get_plan_commits(plan_id).await?;
-
-        // Build PR body
-        let mut body = format!("## {}\n\n", plan.title);
-        if !plan.description.is_empty() {
-            body.push_str(&format!("{}\n\n", plan.description));
-        }
-
-        body.push_str("### Tasks\n\n");
-        for task in &tasks {
-            use crate::neo4j::models::TaskStatus;
-            let emoji = match task.status {
-                TaskStatus::Completed => "✅",
-                TaskStatus::Failed => "❌",
-                TaskStatus::Blocked => "🚫",
-                _ => "⬜",
-            };
-            body.push_str(&format!(
-                "- {} {}\n",
-                emoji,
-                task.title.as_deref().unwrap_or("Untitled")
-            ));
-        }
-
-        if !commits.is_empty() {
-            body.push_str("\n### Commits\n\n");
-            for commit in &commits {
-                body.push_str(&format!(
-                    "- `{}` {}\n",
-                    &commit.hash[..7.min(commit.hash.len())],
-                    commit.message
-                ));
-            }
-        }
-
-        body.push_str("\n---\n🤖 Generated by PlanRunner\n");
-
-        let pr_title = format!("[PlanRunner] {}", plan.title);
-
-        let output = tokio::process::Command::new("gh")
-            .args(["pr", "create", "--title", &pr_title, "--body", &body])
-            .output()
-            .await
-            .map_err(|e| anyhow!("Failed to run gh: {}", e))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("gh pr create failed: {}", stderr));
-        }
-
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    /// Opens the pull request of the plan, from where it ran. Answers its address.
+    async fn create_auto_pr(&self, plan_id: Uuid, cwd: Option<&str>) -> Result<String> {
+        let cwd = cwd.ok_or_else(|| anyhow!("the directory of the run is not known"))?;
+        let plan = self.graph.get_plan(plan_id).await?;
+        let plan = plan.ok_or_else(|| anyhow!("Plan {plan_id} not found for auto-PR"))?;
+        let opened = pull_request::open(self.graph.as_ref(), &plan, Path::new(cwd));
+        Ok(opened.await?.pr_url)
     }
 
     /// Emit a `Step/StatusChanged` for a step the runner wrote itself.
@@ -5095,96 +5036,57 @@ impl PlanRunner {
             }
         }
 
-        // Clear budget override
-        RUNNER_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
-
         // ============================================================
         // Phase 1: Acquire write lock, finalize state, extract all
         // needed data, then DROP the lock before any async work.
         // This prevents deadlocks (create_failure_note, fire_lifecycle_transition
         // etc. may also acquire RUNNER_STATE).
         // ============================================================
-        struct StateSnapshot {
-            plan_id: Uuid,
-            project_id: Option<Uuid>,
-            lifecycle_run_id: Option<Uuid>,
-            total_cost: f64,
-            total_duration: f64,
-            completed_tasks: Vec<Uuid>,
-            failed_tasks: Vec<Uuid>,
-            started_at: chrono::DateTime<chrono::Utc>,
-        }
-
-        let snapshot = {
+        let snap = {
             let mut global = RUNNER_STATE.write().await;
-            if let Some(ref mut s) = *global {
-                s.finalize(status);
-                self.graph.update_plan_run(s).await?;
-            }
+            // A run that was taken away by force is over already, and another may have started since.
+            let Some(state) = global.as_mut().filter(|state| state.run_id == run_id) else {
+                return Ok(());
+            };
+            RUNNER_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+            state.finalize(status);
+            self.graph.update_plan_run(state).await?;
 
             // Finalize the execution vector from the collector
-            if let Some(ref state) = *global {
-                let collector = VECTOR_COLLECTOR.read().await;
-                let vector = collector.finalize(state);
-                info!(
-                    "Run {} vector: efficiency={:.2}, velocity={:.3}, stability={:.2}",
-                    run_id,
-                    vector.efficiency(),
-                    vector.velocity(),
-                    vector.stability()
-                );
-            }
-
-            // Extract everything we need, then drop the lock
-            global.as_ref().map(|s| StateSnapshot {
-                plan_id: s.plan_id,
-                project_id: s.project_id,
-                lifecycle_run_id: s.lifecycle_run_id,
-                total_cost: s.cost_usd,
-                total_duration: s.elapsed_secs(),
-                completed_tasks: s.completed_tasks.clone(),
-                failed_tasks: s.failed_tasks.clone(),
-                started_at: s.started_at,
-            })
+            let collector = VECTOR_COLLECTOR.read().await;
+            let vector = collector.finalize(state);
+            info!(
+                "Run {} vector: efficiency={:.2}, velocity={:.3}, stability={:.2}",
+                run_id,
+                vector.efficiency(),
+                vector.velocity(),
+                vector.stability()
+            );
+            state.clone()
         };
         // ============================================================
         // Write lock is now RELEASED — safe to call async methods
         // ============================================================
 
-        let snap = match snapshot {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-
         let plan_id = snap.plan_id;
         let lifecycle_run_id = snap.lifecycle_run_id;
-        let total_cost = snap.total_cost;
-        let total_duration = snap.total_duration;
-        let tc = snap.completed_tasks.len();
-        let tf = snap.failed_tasks.len();
+        let (tc, tf) = (snap.completed_tasks.len(), snap.failed_tasks.len());
 
-        // Transition plan status to match the run's terminal state
-        if plan_id != Uuid::nil() {
-            let plan_status = match status {
-                PlanRunStatus::Completed => Some(PlanStatus::Completed),
-                PlanRunStatus::CompletedWithErrors => Some(PlanStatus::InProgress),
-                PlanRunStatus::Failed | PlanRunStatus::BudgetExceeded => {
-                    Some(PlanStatus::Cancelled)
-                }
-                PlanRunStatus::Cancelled => Some(PlanStatus::Cancelled),
-                _ => None,
-            };
-            if let Some(ps) = plan_status {
-                if let Err(e) = self.graph.update_plan_status(plan_id, ps.clone()).await {
-                    warn!(
-                        "Failed to set plan {} status to {:?} (idempotent, continuing): {}",
-                        plan_id, ps, e
-                    );
-                } else {
-                    info!("Plan {} status set to {:?}", plan_id, ps);
-                }
+        // Transition plan status to match the run's terminal state. It is told once the run has nothing left to do: a
+        // plan that waits for this one starts then, in the same repository most often.
+        let plan_status = match status {
+            PlanRunStatus::Completed => Some(PlanStatus::Completed),
+            PlanRunStatus::CompletedWithErrors => Some(PlanStatus::InProgress),
+            PlanRunStatus::Failed | PlanRunStatus::BudgetExceeded | PlanRunStatus::Cancelled => {
+                Some(PlanStatus::Cancelled)
             }
-        }
+            _ => None,
+        };
+        let plan_events = match plan_status.filter(|_| plan_id != Uuid::nil()) {
+            Some(to) => move_plan(self.graph.as_ref(), plan_id, to).await,
+            None => Vec::new(),
+        };
+        let mut pr_url = None;
 
         match status {
             PlanRunStatus::Completed => {
@@ -5228,12 +5130,12 @@ impl PlanRunner {
                 // ============================================================
                 // PR decision: evaluate guard and create PR or skip
                 // ============================================================
-                let pr_url = if let Some(lc_run_id) = lifecycle_run_id {
+                pr_url = if let Some(lc_run_id) = lifecycle_run_id {
                     // Evaluate guard: has_commits && is_implementation
                     let should_pr = self.evaluate_pr_guard(plan_id).await;
                     if should_pr {
                         // Try to create PR, then fire pr_created
-                        let url = match self.create_auto_pr(plan_id).await {
+                        let url = match self.create_auto_pr(plan_id, cwd).await {
                             Ok(url) => {
                                 info!("Auto-PR created: {}", url);
                                 Some(url)
@@ -5254,7 +5156,7 @@ impl PlanRunner {
                     }
                 } else if self.config.auto_pr {
                     // Fallback: no lifecycle protocol, use config flag
-                    match self.create_auto_pr(plan_id).await {
+                    match self.create_auto_pr(plan_id, cwd).await {
                         Ok(url) => {
                             info!("Auto-PR created: {}", url);
                             Some(url)
@@ -5268,16 +5170,6 @@ impl PlanRunner {
                     None
                 };
 
-                self.emit_event(RunnerEvent::PlanCompleted {
-                    run_id,
-                    plan_id,
-                    status: PlanRunStatus::Completed,
-                    total_cost_usd: total_cost,
-                    total_duration_secs: total_duration,
-                    tasks_completed: tc,
-                    tasks_failed: tf,
-                    pr_url,
-                });
                 info!("Plan run {} completed successfully", run_id);
             }
             PlanRunStatus::CompletedWithErrors => {
@@ -5306,17 +5198,6 @@ impl PlanRunner {
                         );
                     }
                 }
-
-                self.emit_event(RunnerEvent::PlanCompleted {
-                    run_id,
-                    plan_id,
-                    status: PlanRunStatus::CompletedWithErrors,
-                    total_cost_usd: total_cost,
-                    total_duration_secs: total_duration,
-                    tasks_completed: tc,
-                    tasks_failed: tf,
-                    pr_url: None, // No auto-PR for partial runs
-                });
 
                 warn!(
                     "Plan run {} completed with errors ({} completed, {} failed)",
@@ -5365,6 +5246,8 @@ impl PlanRunner {
             _ => {}
         }
 
+        self.emit_event(ended(&snap, pr_url));
+        self.tell(plan_events);
         Ok(())
     }
 
@@ -5888,6 +5771,7 @@ impl Clone for PlanRunner {
             run_max_tokens: self.run_max_tokens,
             routing: self.routing.clone(),
             plan_mark_at_start: self.plan_mark_at_start.clone(),
+            project: self.project.clone(),
             cancel: self.cancel.clone(),
             #[cfg(test)]
             request_spy: self.request_spy.clone(),
@@ -7114,7 +6998,7 @@ mod tests {
             graph.create_step(task.id, &step).await.unwrap();
         }
 
-        crate::api::handlers::prepare_task_retry(graph.as_ref(), plan.id, task.id)
+        crate::modules::plan_runs::to_do_again(graph.as_ref(), plan.id, task.id)
             .await
             .expect("a failed task with no active run is retried");
 
@@ -7146,7 +7030,7 @@ mod tests {
     }
 
     /// A failed run leaves its unreached steps to do, and the retry of the task
-    /// goes through `prepare_task_retry` (the path `retry_plan_task` takes): the
+    /// goes through `to_do_again` (the path that `POST /run/tasks/{task_id}/retry` takes): the
     /// prompt of the retried task lists them as to-do, with no order to skip them.
     #[tokio::test]
     async fn a_retried_task_is_told_its_unreached_steps_are_still_to_do() {
@@ -7183,8 +7067,8 @@ mod tests {
             assert_eq!(step.status, StepStatus::Pending, "{}", step.description);
         }
 
-        // The retry: the same path as `retry_plan_task`.
-        crate::api::handlers::prepare_task_retry(graph.as_ref(), plan.id, task.id)
+        // The retry: the same path as `POST /run/tasks/{task_id}/retry`.
+        crate::modules::plan_runs::to_do_again(graph.as_ref(), plan.id, task.id)
             .await
             .expect("a failed task with no active run is retried");
         assert_eq!(

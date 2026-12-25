@@ -25,8 +25,8 @@
 //! | EntityType        | Created | Updated | Deleted | Linked | Unlinked | Synced | StatusChanged | Handler(s)                    |
 //! |-------------------|---------|---------|---------|--------|----------|--------|---------------|-------------------------------|
 //! | Project           | ✅      | ✅      | ✅      | —      | —        | ✅     | —             | handlers.rs, project_handlers |
-//! | Plan              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/plans.rs              |
-//! | Task              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/tasks.rs              |
+//! | Plan              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/plans.rs, runner/runner.rs |
+//! | Task              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/tasks.rs, modules/plan_runs.rs, runner/runner.rs |
 //! | DayPlan           | —       | ✅      | —       | ✅     | ✅       | —      | —             | modules/day_plan.rs           |
 //! | Step              | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | modules/tasks.rs              |
 //! | Decision          | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/decisions.rs          |
@@ -43,7 +43,7 @@
 //! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | notes/manager.rs              |
 //! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
 //! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/protocol_runs.rs, modules/rfcs.rs, notes/manager.rs |
-//! | Runner            | ✅      | ✅      | —       | —      | —        | —      | —             | runner.rs                     |
+//! | Runner            | ✅      | ✅      | —       | —      | —        | —      | ✅            | runner/runner.rs, modules/plan_runs.rs |
 //! | Alert             | ✅      | —       | —       | —      | —        | —      | —             | (system-generated)            |
 //! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |
 //! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/skills.rs, modules/protocols.rs |
@@ -51,7 +51,7 @@
 //! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
 //! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
-//! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/event_triggers.rs, handlers.rs |
+//! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/event_triggers.rs, modules/triggers.rs |
 //! | TopologyRule      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //!
 //! ## GraphEvent Coverage
