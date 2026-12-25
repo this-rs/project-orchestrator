@@ -35,7 +35,7 @@
 //! - `update_protocol_run` of a run that does not exist says « not found » (as the
 //!   in-memory store does); Neo4j answers `OptimisticLockError` for both a stale
 //!   version and a missing run. A stale version keeps the `OptimisticLockError`
-//!   text that `protocol_handlers.rs` maps to a conflict.
+//!   text that `modules/protocol_runs.rs` maps to a conflict.
 //!
 //! Read side:
 //! - A child is attached to its parent while that parent EXISTS. Neo4j attaches it

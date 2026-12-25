@@ -124,7 +124,7 @@ pub(super) async fn named(store: &dyn GraphStore, id: Uuid) -> Result<SkillNode>
 }
 
 /// The agents of a project are given its skills as they are now.
-async fn forget(project: Option<Uuid>) {
+pub(super) async fn forget(project: Option<Uuid>) {
     if let Some(project) = project {
         skill_cache().invalidate_project(&project).await;
     }
@@ -136,7 +136,7 @@ fn event(skill: &SkillNode, action: CrudAction) -> CrudEvent {
 }
 
 /// [`event`], with what it is called.
-fn told(skill: &SkillNode, action: CrudAction) -> CrudEvent {
+pub(super) fn told(skill: &SkillNode, action: CrudAction) -> CrudEvent {
     let says = json!({"name": skill.name, "project_id": skill.project_id});
     event(skill, action).with_payload(says)
 }
@@ -191,7 +191,7 @@ fn check(
 }
 
 /// Whether what makes a skill come up can be read: it is looked for in every call of an agent.
-fn can_be_met(trigger: &SkillTrigger) -> std::result::Result<(), String> {
+pub(super) fn can_be_met(trigger: &SkillTrigger) -> std::result::Result<(), String> {
     let (pattern, sure) = (&trigger.pattern_value, trigger.confidence_threshold);
     let length = pattern.len();
     if length > MAX_TRIGGER_PATTERN_LEN {

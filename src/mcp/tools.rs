@@ -1327,12 +1327,12 @@ fn protocol_tool() -> ToolDefinition {
                 "states": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Inline states to create with the protocol (create): [{\"name\": \"...\", \"state_type\": \"start|intermediate|terminal\", \"description\": \"...\", \"action\": \"...\"}]"
+                    "description": "Inline states to create with the protocol (create/compose): [{\"name\": \"...\", \"state_type\": \"start|intermediate|terminal\", \"description\": \"...\", \"action\": \"...\"}]"
                 },
                 "transitions": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Inline transitions to create with the protocol (create): [{\"from_state\": \"uuid\", \"to_state\": \"uuid\", \"trigger\": \"...\", \"guard\": \"...\"}]"
+                    "description": "Inline transitions to create with the protocol (create/compose), between the states above, by their names: [{\"from_state\": \"begin\", \"to_state\": \"end\", \"trigger\": \"...\", \"guard\": \"...\"}]"
                 },
                 "limit": {"type": "integer", "description": "Max items (list/list_runs)"},
                 "offset": {"type": "integer", "description": "Skip items (list/list_runs)"},

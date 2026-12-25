@@ -54,7 +54,7 @@ pub enum EntityType {
     Note,
     /// Conversation session — emitters: chat_handlers.rs
     ChatSession,
-    /// FSM protocol execution instance — emitters: protocol_handlers.rs
+    /// FSM protocol execution instance — emitters: modules/protocol_runs.rs (Created, Updated, Deleted, Progress)
     ProtocolRun,
     /// Autonomous plan execution agent — emitters: runner.rs
     Runner,
@@ -62,9 +62,9 @@ pub enum EntityType {
     Alert,
     /// Adaptive knowledge agent — emitters: modules/personas.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Persona,
-    /// Emergent knowledge cluster — emitters: modules/skills.rs (CRUD + member links + StatusChanged + split/merge)
+    /// Emergent knowledge cluster — emitters: modules/skills.rs (CRUD + member links + StatusChanged + split/merge), modules/protocols.rs (Created: with a protocol)
     Skill,
-    /// FSM definition (states + transitions) — emitters: protocol_handlers.rs (CRUD + state/transition/skill links), modules/skills.rs (Created: an import)
+    /// FSM definition (states + transitions) — emitters: modules/protocols.rs (CRUD + state/transition/skill links), modules/skills.rs (Created: an import)
     Protocol,
     /// Code feature subgraph — emitters: code_handlers.rs (Created, Deleted)
     FeatureGraph,

@@ -43,7 +43,6 @@ mod permission_ws_tests;
 #[cfg(test)]
 mod plain_crud_tests;
 pub mod project_handlers;
-pub mod protocol_handlers;
 #[cfg(test)]
 mod provenance_ingress_tests;
 pub mod provider_handlers;

@@ -17,6 +17,7 @@ use crate::graph::models::AnalysisProfile;
 use crate::identity::InstanceIdentity;
 use crate::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use crate::neo4j::mock::MockGraphStore;
+use crate::neo4j::models::TaskStatus;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 use crate::notes::{EntityType, NoteType};
@@ -4456,4 +4457,1250 @@ async fn until(api: &Api, uri: &str, so: impl Fn(&Value) -> bool) -> Value {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{uri} does not change")
+}
+
+#[tokio::test]
+async fn the_protocols() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, other) = (test_project(), test_project_named("other"));
+    graph.create_project(&project).await.unwrap();
+    graph.create_project(&other).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/protocols";
+    let one = |protocol: &Value| format!("{all}/{}", protocol["id"].as_str().unwrap());
+    let of = |protocol: &Value, what: &str| format!("{}/{what}", one(protocol));
+    let here = Some(project.id);
+
+    // Made with its name, or with all that can be said, its states included.
+    let (status, bare) = api
+        .ask(
+            "POST",
+            all,
+            Some(json!({"project_id": project.id, "name": "bare"})),
+        )
+        .await;
+    let whole = json!({
+        "id": bare["id"], "project_id": project.id, "name": "bare", "description": "", "skill_id": null,
+        "entry_state": bare["entry_state"], "terminal_states": [], "protocol_category": "business",
+        "trigger_mode": "manual", "trigger_config": null, "relevance_vector": null, "last_triggered_at": null,
+        "created_at": bare["created_at"], "updated_at": bare["created_at"], "states": [], "transitions": [],
+    });
+    assert_eq!((status, &bare), (201, &whole));
+    let says = json!({
+        "name": "bare", "project_id": project.id, "category": "business", "states_count": 0, "transitions_count": 0,
+    });
+    api.told("protocol", "created", &bare["id"], says, here);
+    let near =
+        json!({"phase": 0.5, "structure": 0.5, "domain": 0.5, "resource": 0.5, "lifecycle": 0.5});
+    let asked = json!({
+        "project_id": project.id, "name": "sync", "description": "after a sync", "protocol_category": "system",
+        "trigger_mode": "event", "trigger_config": {"events": ["post_sync"]}, "relevance_vector": near,
+        "states": [
+            {"name": "begin", "state_type": "start", "description": "first"},
+            {"name": "work", "action": "do_it"},
+            {"name": "end", "state_type": "terminal"},
+        ],
+    });
+    let (status, sync) = api.ask("POST", all, Some(asked.clone())).await;
+    let kept = [
+        "description",
+        "protocol_category",
+        "trigger_mode",
+        "relevance_vector",
+    ];
+    assert_eq!(status, 201);
+    for said in kept {
+        assert_eq!(sync[said], asked[said]);
+    }
+    assert_eq!(sync["trigger_config"]["events"], json!(["post_sync"]));
+    let states = sync["states"].as_array().unwrap();
+    assert_eq!((states.len(), &sync["entry_state"]), (3, &states[0]["id"]));
+    assert_eq!(sync["terminal_states"], json!([states[2]["id"]]));
+    let work = json!({
+        "id": states[1]["id"], "protocol_id": sync["id"], "name": "work", "description": "", "action": "do_it",
+        "state_type": "intermediate",
+    });
+    assert_eq!(states[1], work);
+    let (_, read) = api.get(&one(&sync)).await;
+    assert_eq!(
+        (&read["name"], read["states"].as_array().unwrap().len()),
+        (&json!("sync"), 3)
+    );
+
+    // What cannot be.
+    let long = |n: usize| "x".repeat(n);
+    for (said, why) in [
+        (json!({"name": " "}), "name cannot be empty".to_string()),
+        (
+            json!({"name": long(201)}),
+            "name too long (201 > 200 chars)".into(),
+        ),
+        (
+            json!({"description": long(5001)}),
+            "description too long (5001 > 5000 chars)".into(),
+        ),
+        (
+            json!({"protocol_category": "whim"}),
+            "Unknown protocol category: whim".into(),
+        ),
+        (
+            json!({"trigger_mode": "whim"}),
+            "Unknown trigger mode: whim".into(),
+        ),
+        (
+            json!({"trigger_config": {"schedule": "whim"}}),
+            "unsupported trigger_config.schedule 'whim': accepted values are hourly, daily, weekly"
+                .into(),
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, &why);
+        let mut made = json!({"project_id": project.id, "name": "refused"});
+        for (field, value) in said.as_object().unwrap() {
+            made[field] = value.clone();
+        }
+        assert_eq!(api.ask("POST", all, Some(made)).await, refused);
+        assert_eq!(api.ask("PUT", &one(&bare), Some(said)).await, refused);
+    }
+    for (state, why) in [
+        (json!({"name": " "}), "state name cannot be empty"),
+        (
+            json!({"name": "a", "state_type": "whim"}),
+            "Unknown state type: whim",
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, why);
+        let made = json!({"project_id": project.id, "name": "refused", "states": [state]});
+        assert_eq!(api.ask("POST", all, Some(made)).await, refused);
+        assert_eq!(
+            api.ask("POST", &of(&bare, "states"), Some(state)).await,
+            refused
+        );
+    }
+    let taken = format!(
+        "Protocol 'sync' already exists in this project (id: {})",
+        sync["id"].as_str().unwrap()
+    );
+    let taken = error(StatusCode::CONFLICT, &taken);
+    assert_eq!(api.ask("POST", all, Some(asked)).await, taken);
+    assert_eq!(
+        api.ask("PUT", &one(&bare), Some(json!({"name": "sync"})))
+            .await,
+        taken
+    );
+    let nobody = Uuid::new_v4();
+    let nowhere = error(
+        StatusCode::NOT_FOUND,
+        &format!("Project {nobody} not found"),
+    );
+    let there = json!({"project_id": nobody, "name": "lost"});
+    assert_eq!(api.ask("POST", all, Some(there.clone())).await, nowhere);
+    assert_eq!(api.ask("PUT", &one(&bare), Some(there)).await, nowhere);
+
+    // How it goes can be told with its states, by their names. What cannot be read leaves nothing behind.
+    let go = |from: &str, to: &str, trigger: &str| json!({"from_state": from, "to_state": to, "trigger": trigger});
+    let walk = |way: Value| {
+        json!({
+            "project_id": project.id, "name": "walk", "transitions": [way],
+            "states": [
+                {"name": "begin", "state_type": "start", "prompt_fragment": "first", "available_tools": ["note"]},
+                {"name": "end", "state_type": "terminal"},
+            ],
+        })
+    };
+    let mut unread = go("begin", "end", "go");
+    unread["guard_expr"] = json!("whim");
+    for (way, why) in [
+        (go("begin", "end", " "), "trigger cannot be empty"),
+        (
+            go("nowhere", "end", "go"),
+            "transition from_state 'nowhere' not found in states",
+        ),
+        (
+            go("begin", "nowhere", "go"),
+            "transition to_state 'nowhere' not found in states",
+        ),
+        (
+            go("end", "begin", "go"),
+            "Cannot add transition from terminal state 'end'",
+        ),
+        (unread, "guard_expr is not a valid guard"),
+    ] {
+        let (status, refused) = api.ask("POST", all, Some(walk(way))).await;
+        assert!(
+            status == 400 && refused["error"].as_str().unwrap().starts_with(why),
+            "{refused}"
+        );
+    }
+    let twins =
+        json!({"project_id": project.id, "name": "walk", "states": [{"name": "a"}, {"name": "a"}]});
+    let refused = error(StatusCode::BAD_REQUEST, "duplicate state names found");
+    assert_eq!(api.ask("POST", all, Some(twins)).await, refused);
+    let of_nobody = json!({"project_id": project.id, "name": "walk", "skill_id": nobody});
+    let no_skill = error(StatusCode::NOT_FOUND, &format!("Skill {nobody} not found"));
+    assert_eq!(api.ask("POST", all, Some(of_nobody)).await, no_skill);
+    let (status, walks) = api
+        .ask("POST", all, Some(walk(go("begin", "end", "go"))))
+        .await;
+    let way = ["from_state", "to_state", "trigger"].map(|f| walks["transitions"][0][f].clone());
+    let ends = [0, 1].map(|i| walks["states"][i]["id"].clone());
+    assert_eq!((status, json!(way)), (201, json!([ends[0], ends[1], "go"])));
+    assert_eq!(walks["states"][0]["prompt_fragment"], "first");
+    assert_eq!(api.ask("DELETE", &one(&walks), None).await.0, 204);
+
+    // Those of a project.
+    let names = |page: &Value| {
+        let items = page["items"].as_array().unwrap().iter();
+        let mut names: Vec<String> = items
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let (status, both) = api.get(&format!("{all}?project_id={}", project.id)).await;
+    assert_eq!(
+        (status, names(&both), &both["total"]),
+        (200, vec!["bare".into(), "sync".into()], &json!(2))
+    );
+    let of_system = format!("{all}?project_id={}&category=system&limit=1", project.id);
+    assert_eq!(names(&api.get(&of_system).await.1), ["sync"]);
+    let unknown = error(StatusCode::BAD_REQUEST, "Unknown protocol category: whim");
+    assert_eq!(
+        api.get(&format!("{all}?project_id={}&category=whim", project.id))
+            .await,
+        unknown
+    );
+    assert_eq!(api.get(all).await.0, 400);
+
+    // What is told changes; the rest stays.
+    let change = json!({"name": "steps", "description": "d", "trigger_mode": "auto", "protocol_category": "system"});
+    let (status, steps) = api.ask("PUT", &one(&bare), Some(change)).await;
+    let now = [
+        "name",
+        "description",
+        "trigger_mode",
+        "protocol_category",
+        "entry_state",
+    ]
+    .map(|f| steps[f].clone());
+    let expected = json!(["steps", "d", "auto", "system", bare["entry_state"]]);
+    assert_eq!((status, json!(now)), (200, expected));
+    let says = json!({"name": "steps", "project_id": project.id});
+    api.told("protocol", "updated", &bare["id"], says, here);
+
+    // It can go to another project, or to all of them: those who follow the one that it leaves hear of it too.
+    for to in [json!(other.id), Value::Null, json!(project.id)] {
+        let (status, moved) = api
+            .ask("PUT", &one(&bare), Some(json!({"project_id": to})))
+            .await;
+        assert_eq!((status, &moved["project_id"]), (200, &to));
+        api.told(
+            "protocol",
+            "updated",
+            &bare["id"],
+            json!({"name": "steps", "project_id": to}),
+            None,
+        );
+        assert_eq!(api.get(&one(&bare)).await.1["project_id"], to);
+    }
+
+    // Its states, and how it goes from one to the next.
+    let add = |name: &str, kind: &str| json!({"name": name, "state_type": kind});
+    let mut asked = add("begin", "start");
+    for (said, value) in [
+        ("prompt_fragment", json!("first")),
+        ("available_tools", json!(["note"])),
+        ("forbidden_actions", json!(["push"])),
+    ] {
+        asked[said] = value;
+    }
+    let (status, begin) = api.ask("POST", &of(&bare, "states"), Some(asked)).await;
+    let whole = json!({
+        "id": begin["id"], "protocol_id": bare["id"], "name": "begin", "description": "", "action": null,
+        "state_type": "start", "prompt_fragment": "first", "available_tools": ["note"], "forbidden_actions": ["push"],
+    });
+    assert_eq!((status, &begin), (201, &whole));
+    api.said("protocol", "linked", &bare["id"], |e| {
+        e["related"] == json!({"entity_type": "protocol", "entity_id": begin["id"]})
+            && e["project_id"] == json!(project.id)
+    });
+    let inner = json!({"name": "inner", "sub_protocol_id": nobody});
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Protocol {nobody} not found"),
+    );
+    assert_eq!(
+        api.ask("POST", &of(&bare, "states"), Some(inner)).await,
+        lost
+    );
+    let (_, work) = api
+        .ask("POST", &of(&bare, "states"), Some(json!({"name": "work"})))
+        .await;
+    let (_, end) = api
+        .ask("POST", &of(&bare, "states"), Some(add("end", "terminal")))
+        .await;
+    let (_, now) = api.get(&one(&bare)).await;
+    assert_eq!(
+        (&now["entry_state"], &now["terminal_states"]),
+        (&begin["id"], &json!([end["id"]]))
+    );
+    let (status, states) = api.get(&of(&bare, "states")).await;
+    assert_eq!((status, states.as_array().unwrap().len()), (200, 3));
+
+    let goes = |from: &Value, to: &Value, trigger: &str| go(id_of(from), id_of(to), trigger);
+    api.since();
+    let mut asked = goes(&begin, &work, "go");
+    asked["guard"] = json!("when it can");
+    asked["guard_expr"] = json!({"kind": "state_visited", "state": "begin"});
+    let (status, first) = api
+        .ask("POST", &of(&bare, "transitions"), Some(asked))
+        .await;
+    let whole = json!({
+        "id": first["id"], "protocol_id": bare["id"], "from_state": begin["id"], "to_state": work["id"],
+        "trigger": "go", "guard": "when it can", "guard_expr": {"kind": "state_visited", "state": "begin"},
+    });
+    assert_eq!((status, &first), (201, &whole));
+    api.said("protocol", "linked", &bare["id"], |e| {
+        e["related"] == json!({"entity_type": "protocol", "entity_id": first["id"]})
+            && e["project_id"] == json!(project.id)
+    });
+    let (_, last) = api
+        .ask(
+            "POST",
+            &of(&bare, "transitions"),
+            Some(goes(&work, &end, "finish")),
+        )
+        .await;
+    let (status, both) = api.get(&of(&bare, "transitions")).await;
+    assert_eq!((status, both.as_array().unwrap().len()), (200, 2));
+    let stranger = json!({"id": Uuid::new_v4()});
+    let named = |state: &Value| state["id"].as_str().unwrap().to_string();
+    let mut unread = goes(&begin, &work, "x");
+    unread["guard_expr"] = json!("whim");
+    for (asked, why) in [
+        (
+            goes(&begin, &work, " "),
+            "trigger cannot be empty".to_string(),
+        ),
+        (
+            goes(&begin, &work, &long(501)),
+            "trigger too long (501 > 500 chars)".into(),
+        ),
+        (
+            goes(&end, &work, "x"),
+            "Cannot add transition from terminal state 'end'".into(),
+        ),
+        (
+            goes(&work, &begin, "x"),
+            "Cannot add transition to start state 'begin'".into(),
+        ),
+        (
+            goes(&stranger, &work, "x"),
+            format!("from_state {} not found in protocol", named(&stranger)),
+        ),
+        (
+            goes(&work, &stranger, "x"),
+            format!("to_state {} not found in protocol", named(&stranger)),
+        ),
+        (unread, "guard_expr is not a valid guard".into()),
+    ] {
+        let (status, refused) = api
+            .ask("POST", &of(&bare, "transitions"), Some(asked))
+            .await;
+        assert!(
+            status == 400 && refused["error"].as_str().unwrap().starts_with(&why),
+            "{refused}"
+        );
+    }
+
+    // The skill that it is for.
+    api.since();
+    let (_, skill) = api
+        .ask(
+            "POST",
+            "/api/skills",
+            Some(json!({"project_id": project.id, "name": "s"})),
+        )
+        .await;
+    let link = json!({"skill_id": skill["id"]});
+    let (status, linked) = api
+        .ask("POST", &of(&bare, "link-skill"), Some(link.clone()))
+        .await;
+    assert_eq!((status, &linked["skill_id"]), (200, &skill["id"]));
+    api.said("protocol", "linked", &bare["id"], |e| {
+        e["related"] == json!({"entity_type": "skill", "entity_id": skill["id"]})
+            && e["project_id"] == json!(project.id)
+    });
+
+    let of_nobody = Some(json!({"skill_id": nobody}));
+    assert_eq!(
+        api.ask("POST", &of(&bare, "link-skill"), of_nobody).await,
+        no_skill
+    );
+
+    // What goes: a part of it through its own path alone, and a state with the ways that lead to it.
+    api.since();
+    let gone = |what: &str, it: &Value| {
+        error(
+            StatusCode::NOT_FOUND,
+            &format!("{what} {} not found", named(it)),
+        )
+    };
+    for (what, it, called) in [
+        ("transitions", &last, "ProtocolTransition"),
+        ("states", &work, "ProtocolState"),
+    ] {
+        let part = format!("{what}/{}", named(it));
+        assert_eq!(
+            api.ask("DELETE", &of(&sync, &part), None).await,
+            gone(called, it)
+        );
+        assert_eq!(
+            api.ask("DELETE", &of(&bare, &part), None).await,
+            (204, Value::Null)
+        );
+        let told = api.since();
+        let parts = if what == "states" {
+            vec![it, &first]
+        } else {
+            vec![it]
+        };
+        for part in parts {
+            let unlinked = told
+                .iter()
+                .filter(|e| e["action"] == "unlinked" && e["project_id"] == json!(project.id));
+            let related = json!({"entity_type": "protocol", "entity_id": part["id"]});
+            assert_eq!(
+                unlinked.filter(|e| e["related"] == related).count(),
+                1,
+                "{told:#?}"
+            );
+        }
+        assert_eq!(
+            api.ask("DELETE", &of(&bare, &part), None).await,
+            gone(called, it)
+        );
+    }
+    assert_eq!(api.get(&of(&bare, "transitions")).await, (200, json!([])));
+    let (_, again) = api
+        .ask("POST", &of(&bare, "states"), Some(add("again", "start")))
+        .await;
+    for (it, entry, ends) in [
+        (&again, &begin["id"], json!([end["id"]])),
+        (&end, &begin["id"], json!([])),
+    ] {
+        assert_eq!(
+            api.ask("DELETE", &of(&bare, &format!("states/{}", named(it))), None)
+                .await
+                .0,
+            204
+        );
+        let (_, now) = api.get(&one(&bare)).await;
+        assert_eq!(
+            (&now["entry_state"], &now["terminal_states"]),
+            (entry, &ends)
+        );
+    }
+    api.since();
+    assert_eq!(
+        api.ask("DELETE", &one(&bare), None).await,
+        (204, Value::Null)
+    );
+    api.told("protocol", "deleted", &bare["id"], Value::Null, here);
+    let lost = gone("Protocol", &bare);
+    let state = Some(json!({"name": "a"}));
+    for (method, what, body) in [
+        ("GET", one(&bare), None),
+        ("PUT", one(&bare), Some(json!({}))),
+        ("DELETE", one(&bare), None),
+        ("GET", of(&bare, "states"), None),
+        ("GET", of(&bare, "transitions"), None),
+        (
+            "DELETE",
+            of(&bare, &format!("states/{}", named(&begin))),
+            None,
+        ),
+        (
+            "DELETE",
+            of(&bare, &format!("transitions/{}", named(&first))),
+            None,
+        ),
+        ("POST", of(&bare, "states"), state),
+        (
+            "POST",
+            of(&bare, "transitions"),
+            Some(goes(&begin, &work, "x")),
+        ),
+        ("POST", of(&bare, "link-skill"), Some(link)),
+    ] {
+        assert_eq!(api.ask(method, &what, body).await, lost, "{method} {what}");
+    }
+}
+
+fn id_of(it: &Value) -> &str {
+    it["id"].as_str().unwrap()
+}
+
+/// What makes a protocol at once: three states, how it goes from one to the next, and what is known of the second.
+fn steps(project: Uuid, name: &str, note: Uuid) -> Value {
+    json!({
+        "project_id": project, "name": name, "description": "step by step", "category": "system",
+        "notes": [{"note_id": note, "state_name": "work"}],
+        "states": [
+            {"name": "begin", "state_type": "start"},
+            {"name": "work", "prompt_fragment": "with care", "available_tools": ["note"], "forbidden_actions": ["push"]},
+            {"name": "end", "state_type": "terminal"},
+        ],
+        "transitions": [
+            {"from_state": "begin", "to_state": "work", "trigger": "go"},
+            {"from_state": "work", "to_state": "end", "trigger": "finish"},
+        ],
+        "triggers": [{"pattern_type": "regex", "pattern_value": "stepwise", "confidence_threshold": 0.6}],
+    })
+}
+
+#[tokio::test]
+async fn a_protocol_is_made_at_once_and_ranked() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let note = test_note(project.id, NoteType::Tip, "one step at a time");
+    graph.create_note(&note).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/protocols";
+    let compose = format!("{all}/compose");
+    let here = Some(project.id);
+    let asked = |change: Value| {
+        let mut asked = steps(project.id, "steps", note.id);
+        for (said, value) in change.as_object().unwrap() {
+            asked[said] = value.clone();
+        }
+        asked
+    };
+
+    let call = json!({"project_id": project.id, "tool_name": "Grep", "tool_input": {"pattern": "stepwise"}});
+    assert_eq!(
+        api.ask("POST", "/api/hooks/activate", Some(call)).await.0,
+        204
+    );
+
+    // Itself, its states, how it goes, and a skill that knows the notes.
+    let (status, made) = api.ask("POST", &compose, Some(asked(json!({})))).await;
+    let whole = json!({
+        "protocol_id": made["protocol_id"], "skill_id": made["skill_id"], "states_created": 3,
+        "transitions_created": 2, "notes_linked": 1,
+    });
+    assert_eq!((status, &made), (201, &whole));
+    let says = json!({
+        "name": "steps", "project_id": project.id, "skill_id": made["skill_id"], "states_created": 3,
+        "transitions_created": 2, "notes_linked": 1, "composed": true,
+    });
+    let told = api.since();
+    has_told(
+        &told,
+        "protocol",
+        "created",
+        &made["protocol_id"],
+        &says,
+        here,
+    );
+    let says = json!({"name": "Skill: steps", "project_id": project.id});
+    has_told(&told, "skill", "created", &made["skill_id"], &says, here);
+    // Its skill comes up at once, whatever the agents were given before.
+    let call = json!({"project_id": project.id, "tool_name": "Grep", "tool_input": {"pattern": "stepwise"}});
+    let (status, given) = api
+        .ask("POST", "/api/hooks/activate", Some(call.clone()))
+        .await;
+    assert_eq!((status, &given["skill_id"]), (200, &made["skill_id"]));
+    let at = format!("{all}/{}", made["protocol_id"].as_str().unwrap());
+    let (_, read) = api.get(&at).await;
+    let said = ["name", "description", "protocol_category", "skill_id"].map(|f| read[f].clone());
+    assert_eq!(
+        json!(said),
+        json!(["steps", "step by step", "system", made["skill_id"]])
+    );
+    let states = read["states"].as_array().unwrap();
+    let named = |name: &str| states.iter().find(|s| s["name"] == name).unwrap();
+    assert_eq!(
+        (&read["entry_state"], &read["terminal_states"][0]),
+        (&named("begin")["id"], &named("end")["id"])
+    );
+    let work = ["prompt_fragment", "available_tools", "forbidden_actions"]
+        .map(|f| named("work")[f].clone());
+    assert_eq!(json!(work), json!(["with care", ["note"], ["push"]]));
+    let mut goes: Vec<[Value; 3]> = read["transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| ["from_state", "trigger", "to_state"].map(|f| t[f].clone()))
+        .collect();
+    goes.sort_by_key(|t| t[1].as_str().unwrap().to_string());
+    let [begin, work, end] = ["begin", "work", "end"].map(|name| named(name)["id"].clone());
+    assert_eq!(
+        goes,
+        [
+            [work.clone(), json!("finish"), end],
+            [begin, json!("go"), work]
+        ]
+    );
+    let skill = format!("/api/skills/{}", made["skill_id"].as_str().unwrap());
+    let (_, known) = api.get(&skill).await;
+    let said = ["name", "description", "status", "energy", "note_count"].map(|f| known[f].clone());
+    assert_eq!(
+        json!(said),
+        json!(["Skill: steps", "step by step", "active", 0.8, 1])
+    );
+
+    // What cannot be: nothing of it is left behind, its skill neither.
+    let taken = format!(
+        "Protocol 'steps' already exists in this project (id: {})",
+        made["protocol_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        api.ask("POST", &compose, Some(asked(json!({})))).await,
+        error(StatusCode::CONFLICT, &taken)
+    );
+    let goes = |from: &str, to: &str| json!({"transitions": [{"from_state": from, "to_state": to, "trigger": "go"}]});
+    let twice = json!({"from_state": "begin", "to_state": "work", "trigger": "go"});
+    for (change, why) in [
+        (json!({"name": " "}), "name cannot be empty"),
+        (
+            json!({"name": "x".repeat(201)}),
+            "name too long (201 > 200 chars)",
+        ),
+        (
+            json!({"states": [], "transitions": [], "notes": []}),
+            "at least one state is required",
+        ),
+        (
+            json!({"states": [{"name": "a"}, {"name": "a"}]}),
+            "duplicate state names found",
+        ),
+        (
+            goes("nowhere", "work"),
+            "transition from_state 'nowhere' not found in states",
+        ),
+        (
+            goes("work", "nowhere"),
+            "transition to_state 'nowhere' not found in states",
+        ),
+        (
+            json!({"notes": [{"note_id": note.id, "state_name": "nowhere"}]}),
+            "note binding state_name 'nowhere' not found in states",
+        ),
+        (
+            json!({"transitions": [twice, twice]}),
+            "duplicate transition: from 'begin' with trigger 'go' appears multiple times",
+        ),
+        (
+            json!({"transitions": [twice]}),
+            "state 'end' is unreachable from the start state",
+        ),
+        (
+            json!({"states": [{"name": "work", "state_type": "start"}], "transitions": []}),
+            "protocol must have at least one terminal state",
+        ),
+        (
+            json!({"category": "whim"}),
+            "Unknown protocol category: whim",
+        ),
+        (
+            json!({"description": "x".repeat(5001)}),
+            "description too long (5001 > 5000 chars)",
+        ),
+        (
+            json!({"states": [{"name": " "}]}),
+            "state name cannot be empty",
+        ),
+        (
+            json!({"states": [{"name": "a", "state_type": "whim"}]}),
+            "Unknown state type: whim",
+        ),
+        (
+            json!({"transitions": [{"from_state": "begin", "to_state": "work", "trigger": ""}]}),
+            "trigger cannot be empty",
+        ),
+        (
+            json!({"transitions": [{"from_state": "begin", "to_state": "work", "trigger": "go", "guard_expr": "whim"}]}),
+            "guard_expr is not a valid guard",
+        ),
+        (
+            goes("work", "begin"),
+            "Cannot add transition to start state 'begin'",
+        ),
+        (
+            json!({"triggers": [{"pattern_type": "regex", "pattern_value": "[a", "confidence_threshold": 0.6}]}),
+            "triggers[0]: invalid regex '[a'",
+        ),
+    ] {
+        let mut asked = asked(change);
+        if asked["name"] == "steps" {
+            asked["name"] = json!("refused");
+        }
+        let (status, refused) = api.ask("POST", &compose, Some(asked)).await;
+        assert!(
+            status == 400 && refused["error"].as_str().unwrap().contains(why),
+            "{refused}"
+        );
+    }
+    let nobody = Uuid::new_v4();
+    for (change, called) in [
+        (
+            json!({"notes": [{"note_id": nobody, "state_name": "work"}]}),
+            "Note",
+        ),
+        (json!({"project_id": nobody}), "Project"),
+        (
+            json!({"states": [{"name": "work", "sub_protocol_id": nobody}]}),
+            "Protocol",
+        ),
+    ] {
+        let mut asked = asked(change);
+        asked["name"] = json!("refused");
+        let lost = error(
+            StatusCode::NOT_FOUND,
+            &format!("{called} {nobody} not found"),
+        );
+        assert_eq!(api.ask("POST", &compose, Some(asked)).await, lost);
+    }
+    for there in ["skills", "protocols"] {
+        assert_eq!(
+            api.get(&format!("/api/{there}?project_id={}", project.id))
+                .await
+                .1["total"],
+            1,
+            "{there}"
+        );
+    }
+
+    // What is wrong in those that are there. One of every project counts once.
+    let bare = json!({"project_id": project.id, "name": "bare", "states": [{"name": "a", "state_type": "start"}, {"name": "b"}]});
+    let (_, bare) = api.ask("POST", all, Some(bare)).await;
+    let bare_at = format!("{all}/{}", bare["id"].as_str().unwrap());
+    api.ask("PUT", &bare_at, Some(json!({"project_id": null})))
+        .await;
+    graph
+        .create_project(&test_project_named("another"))
+        .await
+        .unwrap();
+    for uri in [
+        format!("{all}/validate?project_id={}", project.id),
+        format!("{all}/validate"),
+    ] {
+        let expected = json!({
+            "total_validated": 2, "invalid_count": 1, "valid_count": 1, "invalid_protocols": [{
+                "protocol_id": bare["id"], "protocol_name": "bare", "project_id": null,
+                "violations": [{"type": "no_terminal_state"}, {"type": "unreachable_state", "state": "b"}],
+            }],
+        });
+        assert_eq!(api.get(&uri).await, (200, expected));
+    }
+
+    // Which of them a moment asks for: told, or read in a plan.
+    let route = format!("{all}/route?project_id={}", project.id);
+    let told = "phase=planning&domain=0.9&resource=2&structure=0.1&lifecycle=0";
+    let (status, ranked) = api.get(&format!("{route}&{told}")).await;
+    let context =
+        json!({"phase": 0.25, "structure": 0.1, "domain": 0.9, "resource": 1.0, "lifecycle": 0.0});
+    assert_eq!(
+        (status, &ranked["context"], &ranked["total_evaluated"]),
+        (200, &context, &json!(2))
+    );
+    let first = &ranked["results"][0];
+    assert_eq!(
+        (
+            &first["affinity"]["score"],
+            first["affinity"]["dimensions"].as_array().unwrap().len()
+        ),
+        (&json!(0.62), 5)
+    );
+    let plan = test_plan();
+    graph.create_plan(&plan).await.unwrap();
+    let mut done = test_task();
+    done.status = TaskStatus::Completed;
+    done.affected_files = vec!["a.rs".into(), "b.rs".into()];
+    graph.create_task(plan.id, &done).await.unwrap();
+    graph.create_task(plan.id, &test_task()).await.unwrap();
+    let (_, ranked) = api
+        .get(&format!("{route}&plan_id={}&phase=review", plan.id))
+        .await;
+    assert_eq!(
+        (&ranked["context"]["phase"], &ranked["context"]["lifecycle"]),
+        (&json!(0.75), &json!(0.5))
+    );
+    assert!(ranked["context"]["structure"].as_f64().unwrap() > 0.0);
+    let no_plan = error(StatusCode::NOT_FOUND, &format!("Plan {nobody} not found"));
+    assert_eq!(api.get(&format!("{route}&plan_id={nobody}")).await, no_plan);
+    let (_, of_all) = api.get(&format!("{all}/route?project_id={nobody}")).await;
+    assert_eq!(
+        (
+            &of_all["results"][0]["protocol_name"],
+            &of_all["total_evaluated"]
+        ),
+        (&json!("bare"), &json!(1))
+    );
+
+    let simulate = format!("{all}/simulate");
+    let middle =
+        json!({"phase": 0.5, "structure": 0.5, "domain": 0.5, "resource": 0.5, "lifecycle": 0.5});
+    let asked = json!({"protocol_id": made["protocol_id"], "context": middle});
+    let (status, alike) = api.ask("POST", &simulate, Some(asked)).await;
+    let said = (
+        &alike["score"],
+        &alike["would_activate"],
+        &alike["context_used"],
+    );
+    assert_eq!((status, said), (200, (&json!(1.0), &json!(true), &middle)));
+    let asked = json!({"protocol_id": made["protocol_id"], "plan_id": plan.id});
+    let (_, planned) = api.ask("POST", &simulate, Some(asked)).await;
+    assert_eq!(
+        (
+            &planned["context_used"]["lifecycle"],
+            &planned["context_used"]["resource"]
+        ),
+        (&json!(0.5), &json!(1.0))
+    );
+    let (_, usual) = api
+        .ask(
+            "POST",
+            &simulate,
+            Some(json!({"protocol_id": made["protocol_id"]})),
+        )
+        .await;
+    assert_eq!(
+        (
+            &usual["score"],
+            &usual["dimensions"].as_array().unwrap().len()
+        ),
+        (&json!(0.95), &5)
+    );
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Protocol {nobody} not found"),
+    );
+    assert_eq!(
+        api.ask("POST", &simulate, Some(json!({"protocol_id": nobody})))
+            .await,
+        lost
+    );
+    let asked = json!({"protocol_id": made["protocol_id"], "plan_id": nobody});
+    assert_eq!(api.ask("POST", &simulate, Some(asked)).await, no_plan);
+}
+
+#[tokio::test]
+async fn a_protocol_runs() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let note = test_note(project.id, NoteType::Tip, "one step at a time");
+    graph.create_note(&note).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/protocols";
+    let (_, made) = api
+        .ask(
+            "POST",
+            &format!("{all}/compose"),
+            Some(steps(project.id, "steps", note.id)),
+        )
+        .await;
+    let protocol = &made["protocol_id"];
+    let its = format!("{all}/{}/runs", protocol.as_str().unwrap());
+    let (_, states) = api
+        .get(&format!("{all}/{}/states", protocol.as_str().unwrap()))
+        .await;
+    let state = |name: &str| {
+        states
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["id"]
+            .clone()
+    };
+    let one = |run: &Value| format!("{all}/runs/{}", run["id"].as_str().unwrap());
+    let of = |run: &Value, what: &str| format!("{}/{what}", one(run));
+    api.since();
+
+    // One at a time.
+    let plan = Uuid::new_v4();
+    let (status, run) = api.ask("POST", &its, Some(json!({"plan_id": plan}))).await;
+    let begun = &run["started_at"];
+    let whole = json!({
+        "id": run["id"], "protocol_id": protocol, "plan_id": plan, "task_id": null, "current_state": state("begin"),
+        "states_visited": [{"state_id": state("begin"), "state_name": "begin", "entered_at": begun, "trigger": null}],
+        "status": "running", "started_at": begun, "completed_at": null, "error": null, "triggered_by": "manual",
+        "depth": 0, "version": 0, "runner_managed": false,
+    });
+    assert_eq!((status, &run), (201, &whole));
+    let says =
+        json!({"protocol_id": protocol, "current_state": state("begin"), "status": "running"});
+    let here = json!(project.id);
+    api.said("protocol_run", "created", &run["id"], |e| {
+        e["payload"] == says && e["project_id"] == here
+    });
+    let busy = format!(
+        "Skipped: concurrent run already running for protocol {}",
+        protocol.as_str().unwrap()
+    );
+    assert_eq!(
+        api.ask("POST", &its, Some(json!({}))).await,
+        error(StatusCode::CONFLICT, &busy)
+    );
+    let mut read = run.clone();
+    read["children_count"] = json!(0);
+    assert_eq!(api.get(&one(&run)).await, (200, read));
+    assert_eq!(api.get(&of(&run, "children")).await, (200, json!([])));
+    let mut tree = run.clone();
+    tree["children"] = json!([]);
+    assert_eq!(api.get(&of(&run, "tree")).await, (200, tree));
+
+    // From a state to the next: what does not apply is told, and it stays where it is.
+    let fire = |trigger: &str| Some(json!({"trigger": trigger}));
+    let (status, stays) = api.ask("POST", &of(&run, "transition"), fire("fly")).await;
+    let why = format!(
+        "No transition found from state {} with trigger 'fly'",
+        state("begin").as_str().unwrap()
+    );
+    let expected = json!({
+        "success": false, "current_state": state("begin"), "current_state_name": "begin", "run_completed": false,
+        "status": "running", "error": why,
+    });
+    assert_eq!((status, &stays), (200, &expected));
+    for (trigger, name, ends, now) in [
+        ("go", "work", false, "running"),
+        ("finish", "end", true, "completed"),
+    ] {
+        let (status, goes) = api
+            .ask("POST", &of(&run, "transition"), fire(trigger))
+            .await;
+        let expected = json!({
+            "success": true, "current_state": state(name), "current_state_name": name, "run_completed": ends,
+            "status": now, "error": null,
+        });
+        assert_eq!((status, &goes), (200, &expected));
+        api.said("protocol_run", "updated", &run["id"], |e| {
+            let said = [
+                "trigger",
+                "current_state",
+                "current_state_name",
+                "run_completed",
+                "status",
+            ];
+            let said = json!(said.map(|f| e["payload"][f].clone()));
+            let of = (&e["payload"]["protocol_id"], &e["project_id"]);
+            said == json!([trigger, state(name), name, ends, now]) && of == (protocol, &here)
+        });
+        if !ends {
+            let done = json!({"state_name": "work", "sub_action": "a", "processed": 1, "total": 2, "elapsed_ms": 5});
+            assert_eq!(
+                api.ask("POST", &of(&run, "progress"), Some(done)).await,
+                (202, Value::Null)
+            );
+            let says = json!({
+                "run_id": run["id"], "state_name": "work", "sub_action": "a", "processed": 1, "total": 2,
+                "display": "1/2", "elapsed_ms": 5,
+            });
+            api.said("protocol_run", "progress", &run["id"], |e| {
+                e["payload"] == says && e["project_id"] == here
+            });
+        }
+    }
+    let (_, late) = api
+        .ask("POST", &of(&run, "transition"), fire("finish"))
+        .await;
+    let why = "Run is not active (status: completed). Cannot fire transition.";
+    assert_eq!(
+        (&late["success"], &late["error"]),
+        (&json!(false), &json!(why))
+    );
+    let ended = run["id"].as_str().unwrap();
+    for (what, why) in [
+        (
+            "cancel",
+            format!("Cannot cancel run {ended} — status is already: completed"),
+        ),
+        (
+            "fail",
+            format!("Cannot fail run {ended} — status is already: completed"),
+        ),
+        (
+            "progress",
+            "Cannot report progress on a completed run".into(),
+        ),
+    ] {
+        let body = json!({"state_name": "work", "sub_action": "a", "processed": 1, "total": 2});
+        let refused = api.ask("POST", &of(&run, what), Some(body)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, &why));
+    }
+
+    // Ended before its end.
+    let mut ended = vec![json!(run["id"])];
+    for (what, body, says) in [
+        ("cancel", json!({}), json!({"status": "cancelled"})),
+        (
+            "fail",
+            json!({"error": "no disk"}),
+            json!({"status": "failed", "error": "no disk"}),
+        ),
+        (
+            "fail",
+            json!({}),
+            json!({"status": "failed", "error": "Unknown error"}),
+        ),
+    ] {
+        let (_, run) = api.ask("POST", &its, Some(json!({}))).await;
+        let (status, now) = api.ask("POST", &of(&run, what), Some(body)).await;
+        let error = says.get("error").unwrap_or(&Value::Null);
+        assert_eq!(
+            (status, &now["status"], &now["error"]),
+            (200, &says["status"], error)
+        );
+        assert!(now["completed_at"].is_string());
+        api.said("protocol_run", "updated", &run["id"], |e| {
+            let said = says
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(said, value)| e["payload"][said] == *value);
+            said && (&e["payload"]["protocol_id"], &e["project_id"]) == (protocol, &here)
+        });
+        ended.push(run["id"].clone());
+    }
+
+    // Those of a protocol, and all of them.
+    let ids = |page: &Value| {
+        let mut ids: Vec<String> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut every: Vec<String> = ended
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    every.sort_unstable();
+    for (uri, found) in [
+        (its.clone(), every.clone()),
+        (
+            format!("{its}?status=cancelled"),
+            vec![ended[1].as_str().unwrap().to_string()],
+        ),
+        (format!("{all}/runs"), every.clone()),
+        (
+            format!("{all}/runs?status=%20&project_id={}", project.id),
+            every.clone(),
+        ),
+        (
+            format!("{all}/runs?status=completed"),
+            vec![ended[0].as_str().unwrap().to_string()],
+        ),
+        (format!("{all}/runs?status=running"), vec![]),
+        (format!("{all}/runs?project_id={}", Uuid::new_v4()), vec![]),
+    ] {
+        let (status, page) = api.get(&uri).await;
+        assert_eq!(
+            (status, ids(&page), &page["total"]),
+            (200, found.clone(), &json!(found.len())),
+            "{uri}"
+        );
+    }
+    let (_, page) = api.get(&format!("{all}/runs?limit=3&offset=1")).await;
+    let said = ["limit", "offset", "total", "has_more"].map(|f| page[f].clone());
+    assert_eq!(
+        (json!(said), ids(&page).len()),
+        (json!([3, 1, 4, false]), 3)
+    );
+    let unknown = error(StatusCode::BAD_REQUEST, "Invalid run status: whim");
+    assert_eq!(api.get(&format!("{all}/runs?status=whim")).await, unknown);
+    assert_eq!(api.get(&format!("{its}?status=whim")).await, unknown);
+
+    // What goes, and what is not there.
+    assert_eq!(
+        api.ask("DELETE", &one(&run), None).await,
+        (204, Value::Null)
+    );
+    api.told(
+        "protocol_run",
+        "deleted",
+        &run["id"],
+        Value::Null,
+        Some(project.id),
+    );
+    let id = run["id"].as_str().unwrap();
+    for (method, what, body) in [
+        ("GET", "", None),
+        ("GET", "/tree", None),
+        ("GET", "/children", None),
+        ("DELETE", "", None),
+        (
+            "POST",
+            "/progress",
+            Some(json!({"state_name": "a", "sub_action": "a", "processed": 0, "total": 0})),
+        ),
+        ("POST", "/cancel", Some(json!({}))),
+        ("POST", "/fail", Some(json!({}))),
+        ("POST", "/transition", fire("go")),
+    ] {
+        let (status, refused) = api.ask(method, &format!("{}{what}", one(&run)), body).await;
+        let why = refused["error"].as_str().unwrap();
+        assert!(
+            status == 404 && why.starts_with("ProtocolRun") && why.contains(id),
+            "{method} {what}: {why}"
+        );
+    }
+    let nobody = Uuid::new_v4();
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Protocol not found: {nobody}"),
+    );
+    assert_eq!(
+        api.ask("POST", &format!("{all}/{nobody}/runs"), Some(json!({})))
+            .await,
+        lost
+    );
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Protocol {nobody} not found"),
+    );
+    assert_eq!(api.get(&format!("{all}/{nobody}/runs")).await, lost);
+}
+
+/// A state of a protocol can be another protocol: its run goes with that of the first.
+#[tokio::test]
+async fn a_protocol_runs_in_another() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let note = test_note(project.id, NoteType::Tip, "one step at a time");
+    graph.create_note(&note).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/protocols";
+    let compose = format!("{all}/compose");
+    let (_, inner) = api
+        .ask("POST", &compose, Some(steps(project.id, "inner", note.id)))
+        .await;
+    let mut asked = steps(project.id, "outer", note.id);
+    asked["states"][1]["sub_protocol_id"] = inner["protocol_id"].clone();
+    asked["transitions"][1]["trigger"] = json!("child_completed");
+    let (_, outer) = api.ask("POST", &compose, Some(asked)).await;
+    let its = format!("{all}/{}/runs", outer["protocol_id"].as_str().unwrap());
+    let of = |run: &Value, what: &str| format!("{all}/runs/{}{what}", run.as_str().unwrap());
+    let fire = |trigger: &str| Some(json!({"trigger": trigger}));
+
+    let (_, run) = api.ask("POST", &its, Some(json!({}))).await;
+    let run = &run["id"];
+    let (_, goes) = api.ask("POST", &of(run, "/transition"), fire("go")).await;
+    let child = &goes["child_run_id"];
+    let (_, read) = api.get(&of(child, "")).await;
+    let said = ["parent_run_id", "protocol_id", "depth", "status"].map(|f| read[f].clone());
+    assert_eq!(
+        json!(said),
+        json!([run, inner["protocol_id"], 1, "running"])
+    );
+    assert_eq!(api.get(&of(run, "")).await.1["children_count"], 1);
+    let (_, children) = api.get(&of(run, "/children")).await;
+    assert_eq!(children[0]["id"], *child);
+    let (_, tree) = api.get(&of(run, "/tree")).await;
+    assert_eq!((&tree["id"], &tree["children"][0]["id"]), (run, child));
+
+    // It ends: the one that it goes with goes on.
+    api.ask("POST", &of(child, "/transition"), fire("go")).await;
+    api.since();
+    let (_, ends) = api
+        .ask("POST", &of(child, "/transition"), fire("finish"))
+        .await;
+    let done = json!({
+        "parent_run_id": run, "child_run_id": child, "protocol_id": inner["protocol_id"], "status": "completed",
+    });
+    assert_eq!(
+        (&ends["run_completed"], &ends["child_completion"]),
+        (&json!(true), &done)
+    );
+    let told = api.since();
+    let says = json!({
+        "event": "child_completed", "parent_run_id": run, "child_run_id": child, "protocol_id": inner["protocol_id"],
+        "child_status": "completed",
+    });
+    assert!(
+        told.iter()
+            .any(|e| e["entity_id"] == *run && e["payload"] == says),
+        "{told:#?}"
+    );
+    // Where that leaves the other is told as well.
+    let goes_on = |told: &[Value], status: &str, trigger: &str| {
+        let of_it = told
+            .iter()
+            .filter(|e| e["entity_id"] == *run && e["project_id"] == json!(project.id));
+        let said = ["protocol_id", "status", "trigger", "run_completed"];
+        let mut said = of_it.map(|e| json!(said.map(|f| e["payload"][f].clone())));
+        said.any(|said| said == json!([outer["protocol_id"], status, trigger, true]))
+    };
+    assert!(goes_on(&told, "completed", "child_completed"), "{told:#?}");
+    assert_eq!(api.get(&of(run, "")).await.1["status"], "completed");
+
+    // It fails: so does the other.
+    let (_, run) = api.ask("POST", &its, Some(json!({}))).await;
+    let run = &run["id"];
+    let (_, goes) = api.ask("POST", &of(run, "/transition"), fire("go")).await;
+    let child = &goes["child_run_id"];
+    api.since();
+    let (status, _) = api
+        .ask(
+            "POST",
+            &of(child, "/fail"),
+            Some(json!({"error": "no disk"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let told = api.since();
+    let says = json!({
+        "event": "child_failed", "parent_run_id": run, "child_run_id": child, "protocol_id": inner["protocol_id"],
+        "child_status": "failed",
+    });
+    assert!(
+        told.iter()
+            .any(|e| e["entity_id"] == *run && e["payload"] == says),
+        "{told:#?}"
+    );
+    let stopped = told
+        .iter()
+        .filter(|e| e["entity_id"] == *run && e["payload"]["status"] == "failed");
+    assert_eq!(stopped.count(), 1, "{told:#?}");
+    let (_, now) = api.get(&of(run, "")).await;
+    let why = format!("Child run failed: {}", child.as_str().unwrap());
+    assert_eq!(
+        (&now["status"], &now["error"]),
+        (&json!("failed"), &json!(why))
+    );
+
+    // One can be told to go with another, once: not in itself.
+    let (_, run) = api
+        .ask("POST", &its, Some(json!({"plan_id": Uuid::new_v4()})))
+        .await;
+    let with = |parent: &Value| Some(json!({"parent_run_id": parent}));
+    let inner = format!("{all}/{}/runs", inner["protocol_id"].as_str().unwrap());
+    let (status, child) = api.ask("POST", &inner, with(&run["id"])).await;
+    let said = ["parent_run_id", "plan_id", "depth"].map(|f| child[f].clone());
+    assert_eq!(
+        (status, json!(said)),
+        (201, json!([run["id"], run["plan_id"], 1]))
+    );
+    let (status, refused) = api.ask("POST", &its, with(&child["id"])).await;
+    assert!(
+        status == 400
+            && refused["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Cycle detected"),
+        "{refused}"
+    );
+    let nobody = json!(Uuid::new_v4());
+    let lost = format!("ProtocolRun {} not found", nobody.as_str().unwrap());
+    assert_eq!(
+        api.ask("POST", &inner, with(&nobody)).await,
+        error(StatusCode::NOT_FOUND, &lost)
+    );
 }

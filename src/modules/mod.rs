@@ -33,6 +33,8 @@ pub(crate) mod neurons;
 mod notes;
 mod personas;
 pub(crate) mod plans;
+mod protocol_runs;
+mod protocols;
 mod registry;
 mod releases;
 pub mod resources;
@@ -99,6 +101,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         runner_feedback::domain(state),
         skills::domain(state),
         registry::domain(state),
+        protocols::domain(state),
+        protocol_runs::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

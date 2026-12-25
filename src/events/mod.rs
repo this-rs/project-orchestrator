@@ -42,12 +42,12 @@
 //! | Component         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/components.rs         |
 //! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | notes/manager.rs              |
 //! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
-//! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | protocol_handlers.rs          |
+//! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/protocol_runs.rs      |
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | —             | runner.rs                     |
 //! | Alert             | ✅      | —       | —       | —      | —        | —      | —             | (system-generated)            |
 //! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |
-//! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/skills.rs             |
-//! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | protocol_handlers.rs, modules/skills.rs |
+//! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/skills.rs, modules/protocols.rs |
+//! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/protocols.rs, modules/skills.rs |
 //! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
 //! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
