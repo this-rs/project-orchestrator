@@ -6666,39 +6666,25 @@ impl ToolHandler {
                 let consent = extract_string(args, "consent")?;
                 let body = json!({"consent": consent});
                 let result = http
-                    .put(&format!("/api/notes/{}/consent", note_id), &body)
+                    .put(&format!("/api/notes/{}/sharing/consent", note_id), &body)
                     .await?;
                 Ok(Some(result))
             }
-            "get_sharing_history" => {
+            "get_sharing_history" | "preview_sharing" | "suggest_sharing" => {
                 let slug = extract_string(args, "project_slug")?;
-                let mut query = Vec::new();
-                if let Some(l) = args.get("limit").and_then(|v| v.as_u64()) {
-                    query.push(("limit".to_string(), l.to_string()));
+                let mut page = Vec::new();
+                for key in ["limit", "offset"] {
+                    if let Some(number) = args.get(key).and_then(Value::as_u64) {
+                        page.push((key.to_string(), number.to_string()));
+                    }
                 }
-                if let Some(o) = args.get("offset").and_then(|v| v.as_u64()) {
-                    query.push(("offset".to_string(), o.to_string()));
-                }
-                let result = if query.is_empty() {
-                    http.get(&format!("/api/projects/{}/sharing/history", slug))
-                        .await?
-                } else {
-                    http.get_with_query(&format!("/api/projects/{}/sharing/history", slug), &query)
-                        .await?
+                let what = match name {
+                    "get_sharing_history" => "history",
+                    "preview_sharing" => "preview",
+                    _ => "suggest",
                 };
-                Ok(Some(result))
-            }
-            "preview_sharing" => {
-                let slug = extract_string(args, "project_slug")?;
                 let result = http
-                    .get(&format!("/api/projects/{}/sharing/preview", slug))
-                    .await?;
-                Ok(Some(result))
-            }
-            "suggest_sharing" => {
-                let slug = extract_string(args, "project_slug")?;
-                let result = http
-                    .get(&format!("/api/projects/{}/sharing/suggest", slug))
+                    .get_with_query(&format!("/api/projects/{}/sharing/{}", slug, what), &page)
                     .await?;
                 Ok(Some(result))
             }

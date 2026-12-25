@@ -536,6 +536,12 @@ event: error             → {"message": "..."}
 - `GET /api/trajectories`, `/stats`, `/{id}`, `POST /api/trajectories/similar` — What the conversations did, step by step
 - `GET|PUT /api/neural-routing/config`, `GET /status`, `PUT /mode`, `POST /enable`, `/disable` — The router that learns from it
 
+### Sharing
+- `GET /api/projects/{slug}/sharing`, `POST …/sharing/enable`, `/disable`, `GET|PUT …/sharing/policy` — What a project lets go
+- `PUT /api/notes/{id}/sharing/consent` — What is said of one note: denied, it leaves in no exported skill
+- `GET /api/projects/{slug}/sharing/preview`, `/suggest`, `/last-report` — What would leave, what is worth it, what keeps the rest
+- `POST /api/projects/{slug}/sharing/retract`, `GET …/tombstones`, `/history` — What was taken back
+
 ### Events WebSocket
 - `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
 - `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)

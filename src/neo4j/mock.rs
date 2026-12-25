@@ -28,7 +28,7 @@ use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, Upd
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -123,7 +123,9 @@ pub struct MockGraphStore {
     pub steps: RwLock<HashMap<Uuid, StepNode>>,
     pub decisions: RwLock<HashMap<Uuid, DecisionNode>>,
     /// Sharing policy per project (what `Project.sharing_policy` holds in Neo4j).
-    pub sharing_policies: RwLock<HashMap<Uuid, crate::episodes::distill_models::SharingPolicy>>,
+    pub sharing_events: RwLock<Vec<crate::episodes::distill_models::SharingEvent>>,
+    /// By the hash of what was taken back.
+    pub tombstones: RwLock<BTreeMap<String, crate::reception::anchor::SignedTombstone>>,
     /// Pairwise project coupling (sorted key), the mock's stand-in for the four
     /// signals computed by `Neo4jClient::get_pairwise_coupling`. Unset pair = 0.0.
     pub pairwise_coupling: RwLock<HashMap<(Uuid, Uuid), f64>>,
@@ -645,7 +647,8 @@ impl MockGraphStore {
             day_plans: RwLock::new(HashMap::new()),
             steps: RwLock::new(HashMap::new()),
             decisions: RwLock::new(HashMap::new()),
-            sharing_policies: RwLock::new(HashMap::new()),
+            sharing_events: RwLock::new(Vec::new()),
+            tombstones: RwLock::new(BTreeMap::new()),
             pairwise_coupling: RwLock::new(HashMap::new()),
             isomorphic_groups: RwLock::new(Vec::new()),
             constraints: RwLock::new(HashMap::new()),
@@ -20124,17 +20127,18 @@ impl SharingStore for MockGraphStore {
         project_id: Uuid,
     ) -> anyhow::Result<Option<crate::episodes::distill_models::SharingPolicy>> {
         self.count_read();
-        Ok(self.sharing_policies.read().await.get(&project_id).cloned())
+        let projects = self.projects.read().await;
+        let project = projects.get(&project_id);
+        Ok(project.and_then(|project| project.sharing_policy.clone()))
     }
     async fn update_sharing_policy(
         &self,
         project_id: Uuid,
         policy: &crate::episodes::distill_models::SharingPolicy,
     ) -> anyhow::Result<()> {
-        self.sharing_policies
-            .write()
-            .await
-            .insert(project_id, policy.clone());
+        if let Some(project) = self.projects.write().await.get_mut(&project_id) {
+            project.sharing_policy = Some(policy.clone());
+        }
         Ok(())
     }
     async fn get_sharing_consent(
@@ -20183,31 +20187,47 @@ impl SharingStore for MockGraphStore {
     }
     async fn create_sharing_event(
         &self,
-        _event: &crate::episodes::distill_models::SharingEvent,
+        event: &crate::episodes::distill_models::SharingEvent,
     ) -> anyhow::Result<()> {
+        self.sharing_events.write().await.push(event.clone());
         Ok(())
     }
     async fn list_sharing_events(
         &self,
-        _project_id: Uuid,
-        _limit: i64,
-        _offset: i64,
+        project_id: Uuid,
+        limit: i64,
+        offset: i64,
     ) -> anyhow::Result<Vec<crate::episodes::distill_models::SharingEvent>> {
-        Ok(Vec::new())
+        let (limit, offset) = (usize::try_from(limit)?, usize::try_from(offset)?);
+        let events = self.sharing_events.read().await;
+        let told = events
+            .iter()
+            .filter(|event| event.project_id.is_none_or(|its| its == project_id));
+        let mut told: Vec<_> = told.cloned().collect();
+        told.sort_by(|a, b| (b.timestamp, &b.id).cmp(&(a.timestamp, &a.id)));
+        Ok(told.into_iter().skip(offset).take(limit).collect())
     }
     async fn persist_tombstone(
         &self,
-        _tombstone: &crate::reception::anchor::SignedTombstone,
+        tombstone: &crate::reception::anchor::SignedTombstone,
     ) -> anyhow::Result<()> {
+        let hash = tombstone.content_hash.clone();
+        self.tombstones
+            .write()
+            .await
+            .insert(hash, tombstone.clone());
         Ok(())
     }
     async fn list_tombstones(
         &self,
     ) -> anyhow::Result<Vec<crate::reception::anchor::SignedTombstone>> {
-        Ok(Vec::new())
+        Ok(self.tombstones.read().await.values().cloned().collect())
     }
-    async fn is_tombstoned(&self, _content_hash: &str) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn is_tombstoned(&self, content_hash: &str) -> anyhow::Result<bool> {
+        use crate::sharing::tombstone::is_legacy_placeholder;
+        let tombstones = self.tombstones.read().await;
+        let its = tombstones.get(content_hash);
+        Ok(its.is_some_and(|tombstone| !is_legacy_placeholder(tombstone)))
     }
 }
 

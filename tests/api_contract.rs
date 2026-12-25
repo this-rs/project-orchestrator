@@ -23,6 +23,7 @@ use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use project_orchestrator::episodes::distill_models::SharingConsent;
 use project_orchestrator::events::{CrudEvent, GraphEvent};
 use project_orchestrator::graph::models::{
     AnalysisProfile, FileAnalyticsUpdate, FileSignalRecord, FunctionAnalyticsUpdate,
@@ -4097,9 +4098,26 @@ async fn a_skill_goes_to_another_project() {
     let asked = json!({"project_id": project.id, "name": "locks", "description": "how to lock", "tags": ["db"]});
     let (_, locks) = api.ask("POST", all, Some(asked)).await;
     let at = format!("{all}/{}", locks["id"].as_str().unwrap());
-    let member = json!({"entity_type": "note", "entity_id": note.id});
-    api.ask("POST", &format!("{at}/members"), Some(member))
-        .await;
+    // What somebody denied is of the skill here, and stays here.
+    let secret = test_note(project.id, NoteType::Tip, "ours alone");
+    graph.create_note(&secret).await.unwrap();
+    let mut choice = test_decision("Never told", "it is ours");
+    choice.sharing_consent = SharingConsent::ExplicitDeny;
+    let (_, task) = a_task_to_do(&api, project.id).await;
+    let task = task.as_str().unwrap().parse().unwrap();
+    graph.create_decision(task, &choice).await.unwrap();
+    for (kind, id) in [
+        ("note", note.id),
+        ("note", secret.id),
+        ("decision", choice.id),
+    ] {
+        let member = json!({"entity_type": kind, "entity_id": id});
+        let to = format!("{at}/members");
+        assert!(api.ask("POST", &to, Some(member)).await.0 < 300, "{kind}");
+    }
+    let denied = Some(json!({"consent": "explicit_deny"}));
+    let to = format!("/api/notes/{}/sharing/consent", secret.id);
+    assert_eq!(api.ask("PUT", &to, denied).await.0, 200);
 
     // Taken out, signed by the server that it comes from.
     let (status, package) = api
@@ -4112,6 +4130,7 @@ async fn a_skill_goes_to_another_project() {
     assert_eq!((status, of), (200, (&json!("locks"), &json!("PO"))));
     let kept = json!([{"note_type": "gotcha", "importance": "medium", "content": "the lock is not reentrant", "tags": []}]);
     assert_eq!(package["notes"], kept);
+    assert_eq!(package["decisions"], json!([]));
     assert!(package["signature"]["source_did"]
         .as_str()
         .unwrap()
@@ -13208,4 +13227,267 @@ async fn what_the_conversations_did_and_the_router_that_learns_from_it() {
     }
     let (_, still) = api.get("/api/neural-routing/config").await;
     assert_eq!(still["config"]["nn"]["top_k"], 3);
+}
+
+// ============================================================================
+// What may leave a project
+// ============================================================================
+
+#[tokio::test]
+async fn what_a_project_lets_go() {
+    use project_orchestrator::notes::NoteImportance;
+    let graph = Arc::new(MockGraphStore::new());
+    let [project, other] = ["near", "far"].map(test_project_named);
+    for project in [&project, &other] {
+        graph.create_project(project).await.unwrap();
+    }
+    let long = |title: &str| format!("# {title}\n{}", "x".repeat(500));
+    let now = chrono::Utc::now();
+    // From the oldest to the newest.
+    let mut notes = Vec::new();
+    for (kind, importance, content, tags) in [
+        (NoteType::Pattern, NoteImportance::High, long("Good"), 0),
+        (
+            NoteType::Guideline,
+            NoteImportance::Critical,
+            long("Best"),
+            5,
+        ),
+        (NoteType::Gotcha, NoteImportance::Critical, long("Kept"), 5),
+        (NoteType::Tip, NoteImportance::Low, "Poor".to_string(), 0),
+    ] {
+        let mut note = test_note(project.id, kind, &content);
+        note.importance = importance;
+        note.tags = (0..tags).map(|n| n.to_string()).collect();
+        note.created_at = now + chrono::Duration::seconds(notes.len() as i64);
+        graph.create_note(&note).await.unwrap();
+        notes.push(note);
+    }
+    let [good, best, kept, poor] = [0, 1, 2, 3].map(|n| notes[n].id);
+    let mut api = Api::new(graph.clone()).await;
+    let at = "/api/projects/near/sharing";
+    let of_project = |what: &str| format!("{at}/{what}");
+
+    // Nothing leaves as long as nobody said so.
+    let off = json!({"mode": "manual", "min_shareability_score": 0.7, "l3_scan_enabled": true, "enabled": false});
+    let told = json!({"enabled": false, "policy": off});
+    assert_eq!(api.get(at).await, (200, told));
+    assert_eq!(api.get(&of_project("policy")).await, (200, off));
+    let report = async |api: &Api| {
+        let (status, report) = api.get(&of_project("last-report")).await;
+        assert_eq!(status, 200, "{report}");
+        assert!(report["generated_at"].is_string());
+        report["stats"].clone()
+    };
+    let stats = |allowed: u32, denied: u32, pending: u32, why: Value| {
+        json!({"consent_allowed": allowed, "consent_denied": denied, "consent_pending": pending,
+            "denied_reasons": why})
+    };
+    let disabled = json!([{"reason": "sharing_disabled", "count": 4}]);
+    assert_eq!(report(&api).await, stats(0, 4, 0, disabled));
+
+    // Somebody says what does.
+    let (status, on) = api.ask("POST", &of_project("enable"), None).await;
+    assert_eq!((status, &on["enabled"]), (200, &json!(true)));
+    let set = async |api: &Api, policy: Value| {
+        let to = of_project("policy");
+        api.ask("PUT", &to, Some(policy)).await
+    };
+    let rules = json!({"mode": "suggest", "type_overrides": {"Gotcha": "never"}});
+    let (status, policy) = set(&api, rules).await;
+    let expected = json!({"mode": "suggest", "min_shareability_score": 0.7, "l3_scan_enabled": true, "enabled": true,
+        "type_overrides": {"gotcha": "never"}});
+    assert_eq!((status, &policy), (200, &expected));
+    let score = "min_shareability_score must be between 0.0 and 1.0";
+    for (policy, why) in [
+        (
+            json!({"mode": "auto", "min_shareability_score": 1.5}),
+            score,
+        ),
+        (
+            json!({"mode": "auto", "min_shareability_score": -0.1}),
+            score,
+        ),
+        (
+            json!({"mode": "auto", "type_overrides": {"advice": "never"}}),
+            "Unknown note type: advice",
+        ),
+    ] {
+        let refused = set(&api, policy).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    assert_eq!(api.get(&of_project("policy")).await, (200, expected));
+
+    // What is worth it, the best first: neither what never leaves, nor what is out of date.
+    let mut old = test_note(project.id, NoteType::Guideline, &long("Old"));
+    old.importance = NoteImportance::Critical;
+    old.status = NoteStatus::Obsolete;
+    graph.create_note(&old).await.unwrap();
+    let suggested = async |api: &Api, page: &str| {
+        let (status, said) = api.get(&of_project(&format!("suggest{page}"))).await;
+        assert_eq!(status, 200, "{said}");
+        said
+    };
+    let said = suggested(&api, "").await;
+    assert_eq!(each(&said, "note_id"), [&json!(best), &json!(good)]);
+    let expected = json!({"note_id": good, "note_type": "pattern", "content_preview": "Good",
+        "shareability_score": 0.75, "reason": "Score 0.75 >= threshold 0.70, consent not yet set"});
+    assert_eq!(said[1], expected);
+    let said = suggested(&api, "?limit=1&offset=1").await;
+    assert_eq!(said, json!([expected]));
+    graph.delete_note(old.id).await.unwrap();
+
+    // What is said of a note wins, and is told.
+    api.since();
+    let agree = async |api: &Api, note: Uuid, consent: &str| {
+        let to = format!("/api/notes/{note}/sharing/consent");
+        api.ask("PUT", &to, Some(json!({"consent": consent}))).await
+    };
+    for (note, consent) in [(good, "explicit_deny"), (poor, "explicit_allow")] {
+        let agreed = json!({"note_id": note, "consent": consent, "updated": true});
+        assert_eq!(agree(&api, note, consent).await, (200, agreed));
+        let says = json!({"sharing_consent": consent});
+        api.told("note", "updated", &json!(note), says, Some(project.id));
+    }
+    let nobody = Uuid::new_v4();
+    let missing = error(StatusCode::NOT_FOUND, &format!("Note {nobody} not found"));
+    assert_eq!(agree(&api, nobody, "explicit_allow").await, missing);
+    assert_eq!(agree(&api, good, "maybe").await.0, 422);
+    let decided = async |api: &Api, page: &str| {
+        let (status, said) = api.get(&of_project(&format!("preview{page}"))).await;
+        assert_eq!(status, 200, "{said}");
+        let one = |note: &Value| json!([note["note_id"], note["decision"], note["reason"]]);
+        let all = said.as_array().unwrap().iter();
+        (all.map(one).collect::<Vec<_>>(), said[0].clone())
+    };
+    let every = [
+        json!([poor, "allow", null]),
+        json!([kept, "deny", "type_never_policy"]),
+        json!([best, "review", null]),
+        json!([good, "deny", "explicit_deny"]),
+    ];
+    let (told, first) = decided(&api, "").await;
+    assert_eq!(told, every, "the newest first");
+    let says = ["note_type", "content_preview", "consent"];
+    let expected = [json!("tip"), json!("Poor"), json!("explicit_allow")];
+    assert_eq!(of(&first, says), expected);
+    assert_eq!(decided(&api, "?limit=2&offset=1").await.0, every[1..3]);
+    let why = json!([{"reason": "explicit_deny", "count": 1}, {"reason": "type_never_policy", "count": 1}]);
+    assert_eq!(report(&api).await, stats(1, 2, 1, why.clone()));
+    assert_eq!(set(&api, json!({"mode": "auto"})).await.0, 200);
+    assert_eq!(report(&api).await, stats(2, 2, 0, why));
+
+    for (method, what) in [
+        ("GET", ""),
+        ("POST", "/enable"),
+        ("GET", "/policy"),
+        ("GET", "/preview"),
+        ("GET", "/suggest"),
+        ("GET", "/last-report"),
+        ("GET", "/tombstones"),
+        ("GET", "/history"),
+    ] {
+        let nowhere = format!("/api/projects/nowhere/sharing{what}");
+        let lost = error(StatusCode::NOT_FOUND, "Project 'nowhere' not found");
+        assert_eq!(api.ask(method, &nowhere, None).await, lost, "{what}");
+    }
+    let (status, off) = api.ask("POST", &of_project("disable"), None).await;
+    assert_eq!((status, &off["policy"]["enabled"]), (200, &json!(false)));
+    assert_eq!(off["policy"]["type_overrides"], json!({"gotcha": "never"}));
+}
+
+#[tokio::test]
+async fn what_was_shared_is_taken_back() {
+    let graph = Arc::new(MockGraphStore::new());
+    let [project, other] = ["near", "far"].map(test_project_named);
+    for project in [&project, &other] {
+        graph.create_project(project).await.unwrap();
+    }
+    let [mine, theirs] = [&project, &other]
+        .map(|project| test_note(project.id, NoteType::Tip, "One lock is enough"));
+    for note in [&mine, &theirs] {
+        graph.create_note(note).await.unwrap();
+    }
+    let mut api = Api::new(graph.clone()).await;
+    let take = async |api: &Api, what: Value| {
+        let to = "/api/projects/near/sharing/retract";
+        api.ask("POST", to, Some(what)).await
+    };
+    let nobody = Uuid::new_v4();
+    let bad = StatusCode::BAD_REQUEST;
+    for (what, refused) in [
+        (
+            json!({"reason": "why"}),
+            error(bad, "Either note_id or content_hash must be provided"),
+        ),
+        (
+            json!({"content_hash": " "}),
+            error(bad, "content_hash cannot be empty"),
+        ),
+        (
+            json!({"note_id": theirs.id}),
+            error(
+                bad,
+                &format!("note {} is not of the project near", theirs.id),
+            ),
+        ),
+        (
+            json!({"note_id": nobody}),
+            error(StatusCode::NOT_FOUND, &format!("Note {nobody} not found")),
+        ),
+    ] {
+        assert_eq!(take(&api, what).await, refused);
+    }
+    let told = async |api: &Api, project: &str, what: &str| {
+        let (status, told) = api
+            .get(&format!("/api/projects/{project}/sharing/{what}"))
+            .await;
+        assert_eq!(status, 200, "{told}");
+        told
+    };
+    assert_eq!(told(&api, "near", "history").await, json!([]));
+    api.since();
+
+    let hash = format!("note:{}", mine.id);
+    let answer = |hash: &str| {
+        let done = json!({"retracted": true, "content_hash": hash, "tombstone_persisted": true, "event_recorded": true});
+        (200, done)
+    };
+    let done = take(&api, json!({"note_id": mine.id, "reason": "too precise"})).await;
+    assert_eq!(done, answer(&hash));
+    let says = json!({"sharing_consent": "explicit_deny"});
+    api.told("note", "updated", &json!(mine.id), says, Some(project.id));
+    let done = take(&api, json!({"content_hash": "beef"})).await;
+    assert_eq!(done, answer("beef"));
+
+    let history = told(&api, "near", "history").await;
+    let taken = [&json!("beef"), &json!(hash)];
+    assert_eq!(each(&history, "content_hash"), taken, "the last first");
+    let says = ["action", "artifact_type", "target_did", "consent", "reason"];
+    let expected = [
+        "retracted",
+        "note",
+        "broadcast",
+        "explicit_deny",
+        "too precise",
+    ];
+    assert_eq!(of(&history[1], says), expected.map(Value::from));
+    let page = told(&api, "near", "history?limit=1&offset=1").await;
+    assert_eq!(page, json!([history[1]]));
+    assert_eq!(told(&api, "near", "history?limit=5000").await, history);
+    let back = api.get("/api/projects/near/sharing/history?limit=-1").await;
+    assert_eq!(back.0, 400);
+
+    let tombstones = told(&api, "near", "tombstones").await;
+    assert_eq!(each(&tombstones, "content_hash"), taken);
+    assert_eq!(tombstones[1]["issuer_did"], history[1]["source_did"]);
+    assert_eq!(tombstones[1]["reason"], "too precise");
+    for signed in tombstones.as_array().unwrap() {
+        let says = of(signed, ["verified", "legacy"]);
+        assert_eq!(says, [json!(true), json!(false)]);
+    }
+    // Another project took nothing back.
+    for what in ["tombstones", "history"] {
+        assert_eq!(told(&api, "far", what).await, json!([]), "{what}");
+    }
 }

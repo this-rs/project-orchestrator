@@ -1357,18 +1357,18 @@ Manage sharing policies and consent for P2P knowledge federation.
 
 | Action | Key Parameters | Description |
 |--------|---------------|-------------|
-| status | `project_slug` (req) | Get sharing status (enabled/disabled, policy, stats) |
+| status | `project_slug` (req) | Get sharing status (enabled/disabled, policy) |
 | enable | `project_slug` (req) | Enable sharing for project |
 | disable | `project_slug` (req) | Disable sharing for project |
-| set_policy | `project_slug` (req), `mode` (manual/suggest/auto), `min_shareability_score` (0-1), `type_overrides` | Configure sharing policy |
+| set_policy | `project_slug` (req), `mode` (manual/suggest/auto), `min_shareability_score` (0-1), `type_overrides` (note type → auto/never/review, replaces the others) | Configure sharing policy |
 | get_policy | `project_slug` (req) | Get current sharing policy |
-| set_consent | `note_id` (req), `consent` (explicit_allow/explicit_deny/not_set) | Set sharing consent on a note |
+| set_consent | `note_id` (req), `consent` (explicit_allow/explicit_deny/not_set) | Set sharing consent on a note: denied, it leaves in no exported skill |
 | history | `project_slug` (req), `limit`, `offset` | Get sharing audit trail |
-| preview | `project_slug` (req) | Preview what this project would share |
-| suggest | `project_slug` (req) | Suggest the notes worth sharing |
-| retract | `project_slug` (req) | Retract what this project shared |
-| list_tombstones | `project_slug` (req) | Tombstones of the retracted shares |
-| last_report | `project_slug` (req) | The last privacy report |
+| preview | `project_slug` (req), `limit`, `offset` | What the policy says of each note: allow, deny (with its reason) or review |
+| suggest | `project_slug` (req), `limit`, `offset` | The active notes worth sharing that nobody spoke about, the best first |
+| retract | `project_slug` (req), `note_id` or `content_hash` (req), `reason` | Take back what this project shared: signed tombstone, and the note is denied |
+| list_tombstones | `project_slug` (req) | Tombstones of what this project took back |
+| last_report | `project_slug` (req) | How many notes would leave, how many wait, and what keeps the others |
 
 ## neural_routing
 Runtime control for neural route learning (NN-based tool routing).

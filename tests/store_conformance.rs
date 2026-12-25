@@ -13358,7 +13358,7 @@ skill_checks!(neo4j_skills, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 skill_checks!(obrain_skills, ObrainFactory);
 
-/// What was shared, for the stores that keep it: the mock does not.
+/// What was shared, on every store.
 macro_rules! sharing_checks {
     ($module:ident, $factory:ident) => {
         conformance_suite!(
@@ -13372,6 +13372,7 @@ macro_rules! sharing_checks {
     };
 }
 
+sharing_checks!(mock_sharing, MockFactory);
 sharing_checks!(neo4j_sharing, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 sharing_checks!(obrain_sharing, ObrainFactory);
