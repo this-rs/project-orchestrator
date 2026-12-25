@@ -16,8 +16,6 @@ mod journal_ws_tests;
 mod keepalive_ws_tests;
 #[cfg(test)]
 pub(crate) mod list_routes_tests;
-pub mod mcp_federation_handlers;
-pub mod network_tools_handlers;
 #[cfg(test)]
 mod note_authors_tests;
 #[cfg(test)]
@@ -40,7 +38,6 @@ pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
 #[cfg(feature = "this-mount")]
 pub mod this_task_descripteur;
-pub mod vault_handlers;
 pub mod ws_activity_handler;
 #[cfg(test)]
 mod ws_activity_tests;

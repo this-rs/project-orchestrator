@@ -39,14 +39,17 @@ use crate::neo4j::traits::*;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    Extension, Json,
+    routing::{delete, get, put},
+    Extension, Json, Router,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::handlers::{AppError, OrchestratorState};
-use super::provider_handlers::require_human;
+use super::code::{Answer, Server};
+use super::{Domain, Entity, Result};
+use crate::api::handlers::{AppError, OrchestratorState};
+use crate::api::provider_handlers::require_human;
 use crate::auth::jwt::Claims;
 use crate::chat::provider::endpoint_guard::origin_of;
 use crate::chat::provider::errors::OpenFailure;
@@ -58,6 +61,43 @@ use crate::chat::provider::nexus_tools::{
 };
 use crate::chat::provider::settings::{project_scope, valid_id, GLOBAL};
 use crate::vault::{GrantScope, SecretSelector};
+
+pub(super) fn domain(state: &OrchestratorState) -> Domain {
+    Domain {
+        name: "network_tools",
+        entities: protected_routes(state),
+    }
+}
+
+fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
+    let of_a_project = Router::new()
+        .route("/api/projects/{slug}/network-tools", get(get_network_tools))
+        .route(
+            "/api/projects/{slug}/network-tools/origins",
+            put(put_origin).delete(delete_origin),
+        )
+        .route(
+            "/api/projects/{slug}/network-tools/browser",
+            put(put_browser),
+        )
+        .with_state(state.clone());
+    let engines = Router::new()
+        .route(
+            "/api/chat/search-engines",
+            get(list_search_engines)
+                .post(create_search_engine)
+                .put(put_search_engine_order),
+        )
+        .route(
+            "/api/chat/search-engines/{id}",
+            delete(delete_search_engine),
+        )
+        .with_state(state.clone());
+    vec![
+        Entity::new("network_tool", "network_tools", of_a_project),
+        Entity::new("search_engine", "search_engines", engines),
+    ]
+}
 
 /// Field names that would carry a secret VALUE. A body naming one is refused before anything
 /// else is read: the key of an engine lives in the vault, the body names it.
@@ -94,7 +134,7 @@ fn bad(code: &'static str, message: impl Into<String>) -> AppError {
 }
 
 /// The project must exist: a consent to a project nobody can open is a typo kept forever.
-async fn require_project(state: &OrchestratorState, slug: &str) -> Result<(), AppError> {
+async fn require_project(state: &OrchestratorState, slug: &str) -> Result<()> {
     match state
         .orchestrator
         .neo4j()
@@ -114,7 +154,7 @@ async fn require_project(state: &OrchestratorState, slug: &str) -> Result<(), Ap
 /// The origin a network tool is judged on: `http` or `https`, a host, no credentials. A URL is
 /// reduced to its origin (the consent is per origin, A28), exactly as the gate reduces the URL
 /// of a call ([`origin_of`]).
-pub(crate) fn tool_origin(raw: &str) -> Result<String, AppError> {
+pub(crate) fn tool_origin(raw: &str) -> Result<String> {
     let invalid = || {
         bad(
             "invalid_tool_origin",
@@ -142,7 +182,7 @@ pub(crate) fn tool_origin(raw: &str) -> Result<String, AppError> {
 async fn consented_origins(
     state: &OrchestratorState,
     slug: &str,
-) -> Result<Vec<ToolOriginConsent>, AppError> {
+) -> Result<Vec<ToolOriginConsent>> {
     let documents = state
         .orchestrator
         .neo4j()
@@ -163,10 +203,7 @@ async fn consented_origins(
     Ok(origins)
 }
 
-async fn browser_of(
-    state: &OrchestratorState,
-    slug: &str,
-) -> Result<Option<BrowserAuthorization>, AppError> {
+async fn browser_of(state: &OrchestratorState, slug: &str) -> Result<Option<BrowserAuthorization>> {
     Ok(state
         .orchestrator
         .neo4j()
@@ -176,7 +213,7 @@ async fn browser_of(
         .and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
-async fn engines(state: &OrchestratorState) -> Result<Vec<SearchProviderRecord>, AppError> {
+async fn engines(state: &OrchestratorState) -> Result<Vec<SearchProviderRecord>> {
     let mut engines: Vec<SearchProviderRecord> = state
         .orchestrator
         .neo4j()
@@ -312,10 +349,10 @@ async fn browser_available(state: &OrchestratorState) -> bool {
 }
 
 /// GET /api/projects/{slug}/network-tools
-pub async fn get_network_tools(
-    State(state): State<OrchestratorState>,
+async fn get_network_tools(
+    State(state): Server,
     Path(slug): Path<String>,
-) -> Result<Json<NetworkToolsView>, AppError> {
+) -> Answer<NetworkToolsView> {
     require_project(&state, &slug).await?;
     let origins = consented_origins(&state, &slug).await?;
     let browser = BrowserView::of(
@@ -350,7 +387,7 @@ pub struct OriginQuery {
     origin: Option<String>,
 }
 
-fn origin_body(body: &Value) -> Result<OriginBody, AppError> {
+fn origin_body(body: &Value) -> Result<OriginBody> {
     serde_json::from_value(body.clone()).map_err(|_| {
         bad(
             "invalid_tool_origin",
@@ -367,12 +404,12 @@ fn origin_body(body: &Value) -> Result<OriginBody, AppError> {
 /// consent has a single place, a single key and a single reader, whoever recorded it. This route
 /// stays human-only on purpose: an agent session cannot reach it, and its only other caller is a
 /// person answering a question the HARNESS raised about a destination the harness asserted.
-pub async fn put_origin(
-    State(state): State<OrchestratorState>,
+async fn put_origin(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Path(slug): Path<String>,
     Json(body): Json<Value>,
-) -> Result<Json<ToolOriginConsent>, AppError> {
+) -> Answer<ToolOriginConsent> {
     require_human(&state, &claims)?;
     let origin = tool_origin(&origin_body(&body)?.origin)?;
     require_project(&state, &slug).await?;
@@ -384,12 +421,12 @@ pub async fn put_origin(
 
 /// DELETE /api/projects/{slug}/network-tools/origins?origin=… — revoke (human only). A running
 /// session reads the consent at each call: its next request to that origin is refused.
-pub async fn delete_origin(
-    State(state): State<OrchestratorState>,
+async fn delete_origin(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Path(slug): Path<String>,
     Query(query): Query<OriginQuery>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode> {
     require_human(&state, &claims)?;
     let origin = tool_origin(query.origin.as_deref().unwrap_or_default())?;
     let removed = state
@@ -423,12 +460,12 @@ struct BrowserBody {
 }
 
 /// PUT /api/projects/{slug}/network-tools/browser — `{allowed}` (human only).
-pub async fn put_browser(
-    State(state): State<OrchestratorState>,
+async fn put_browser(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Path(slug): Path<String>,
     Json(body): Json<Value>,
-) -> Result<Json<BrowserView>, AppError> {
+) -> Answer<BrowserView> {
     require_human(&state, &claims)?;
     let body: BrowserBody = serde_json::from_value(body).map_err(|_| {
         bad(
@@ -479,7 +516,7 @@ struct EngineDraft {
 }
 
 /// Checks a draft and makes the record. Never echoes a value of the body.
-pub(crate) fn engine_record(body: &Value) -> Result<SearchProviderRecord, AppError> {
+pub(crate) fn engine_record(body: &Value) -> Result<SearchProviderRecord> {
     let Some(fields) = body.as_object() else {
         return Err(bad("invalid_search_engine", "the body is a JSON object"));
     };
@@ -581,10 +618,10 @@ pub struct EnginesQuery {
 }
 
 /// GET /api/chat/search-engines[?project=<slug>]
-pub async fn list_search_engines(
-    State(state): State<OrchestratorState>,
+async fn list_search_engines(
+    State(state): Server,
     Query(query): Query<EnginesQuery>,
-) -> Result<Json<Vec<SearchEngineView>>, AppError> {
+) -> Result<Json<Vec<SearchEngineView>>> {
     let consented = match query.project.as_deref() {
         Some(slug) => Some(consented_origins(&state, slug).await?),
         None => None,
@@ -604,8 +641,8 @@ pub async fn list_search_engines(
 /// await: this separate lock is only taken by these three management routes.
 pub(super) async fn with_search_engine_lock<T: Send + 'static>(
     state: &OrchestratorState,
-    change: impl std::future::Future<Output = Result<T, AppError>> + Send + 'static,
-) -> Result<T, AppError> {
+    change: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
     let path = state.vault.grant_path().with_extension("json.tools.lock");
     let guard = tokio::task::spawn_blocking(move || crate::vault::grants::lock_file(&path))
         .await
@@ -621,21 +658,21 @@ pub(super) async fn with_search_engine_lock<T: Send + 'static>(
     .map_err(|e| AppError::Internal(e.into()))?
 }
 
-async fn revoke_engine_grants(state: &OrchestratorState, id: &str) -> Result<(), AppError> {
-    let grant_id = format!("{TOOL_PROVIDER_PREFIX}{id}");
+async fn revoke_engine_grants(state: &OrchestratorState, id: &str) -> Result<()> {
+    let engine = GrantScope::Provider(format!("{TOOL_PROVIDER_PREFIX}{id}"));
     let vault = state.vault.clone();
-    tokio::task::spawn_blocking(move || vault.revoke_provider_grants(&grant_id, Utc::now()))
+    tokio::task::spawn_blocking(move || vault.revoke_all(&engine, Utc::now()))
         .await
         .map_err(|e| AppError::Internal(e.into()))??;
     Ok(())
 }
 
 /// POST /api/chat/search-engines — declare an engine (human only). 409 when the id exists.
-pub async fn create_search_engine(
-    State(state): State<OrchestratorState>,
+async fn create_search_engine(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Json(body): Json<Value>,
-) -> Result<(StatusCode, Json<SearchEngineView>), AppError> {
+) -> Result<(StatusCode, Json<SearchEngineView>)> {
     require_human(&state, &claims)?;
     let record = engine_record(&body)?;
     with_search_engine_lock(&state, insert_search_engine(state.clone(), record)).await
@@ -644,7 +681,7 @@ pub async fn create_search_engine(
 async fn insert_search_engine(
     state: OrchestratorState,
     record: SearchProviderRecord,
-) -> Result<(StatusCode, Json<SearchEngineView>), AppError> {
+) -> Result<(StatusCode, Json<SearchEngineView>)> {
     let graph = state.orchestrator.neo4j();
     let key = format!("{SEARCH_PROVIDER_PREFIX}{}", record.id);
     if graph
@@ -680,11 +717,11 @@ struct OrderBody {
 /// PUT /api/chat/search-engines — `{order: [id, …]}`: the order the engines are queried in
 /// (human only). Each id names an engine listed now, at most once; an engine left out comes after
 /// the named ones, by id. Answers the engines in their new order.
-pub async fn put_search_engine_order(
-    State(state): State<OrchestratorState>,
+async fn put_search_engine_order(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Json(body): Json<Value>,
-) -> Result<Json<Vec<SearchEngineView>>, AppError> {
+) -> Result<Json<Vec<SearchEngineView>>> {
     require_human(&state, &claims)?;
     let body: OrderBody = serde_json::from_value(body).map_err(|_| {
         bad(
@@ -731,19 +768,16 @@ pub async fn put_search_engine_order(
 
 /// DELETE /api/chat/search-engines/{id} — remove an engine and revoke the grants made to it
 /// (human only): an engine declared later under the same id starts without a key.
-pub async fn delete_search_engine(
-    State(state): State<OrchestratorState>,
+async fn delete_search_engine(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode> {
     require_human(&state, &claims)?;
     with_search_engine_lock(&state, remove_search_engine(state.clone(), id)).await
 }
 
-async fn remove_search_engine(
-    state: OrchestratorState,
-    id: String,
-) -> Result<StatusCode, AppError> {
+async fn remove_search_engine(state: OrchestratorState, id: String) -> Result<StatusCode> {
     let graph = state.orchestrator.neo4j();
     let key = format!("{SEARCH_PROVIDER_PREFIX}{id}");
     let missing = || {
@@ -791,5 +825,4 @@ pub(crate) async fn search_engine_for_grant(
 }
 
 #[cfg(test)]
-#[path = "network_tools_tests.rs"]
 mod tests;

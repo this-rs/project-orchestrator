@@ -12,7 +12,7 @@ control drives MCP tools, and a key has to be read by the server.
 | SSRF through a base URL | https outside loopback, no credentials in the URL, every resolved address public (rebinding), redirects refused, checked before every connection and again at open | `chat/provider/endpoint_guard.rs`, nexus `model/guard.rs` |
 | A key leaks | Instances hold a reference, never a value; read per request under a grant for that instance only; masked in every provider event (fail closed) before persistence and broadcast; never in an error, a journal line or the listing | `chat/provider/credentials.rs`, `vault/`, `chat/agent_runtime.rs` |
 | A reference points at a server secret | `env:` only for variables declared in `CHAT_PROVIDER_ENV_CREDENTIALS` (empty by default); the server's own secrets refused even if declared | `chat/provider/settings.rs` |
-| A key is granted to the wrong instance | A provider grant must name exactly the instance's `credential_ref` secret | `api/vault_handlers.rs` |
+| A key is granted to the wrong instance | A provider grant must name exactly the instance's `credential_ref` secret | `modules/vault.rs` |
 | Content sent where nobody agreed | Consent per project, tied to the origin and the credential reference; no project = Claude Code only; a resume re-checks | `chat/manager.rs` |
 | An API body runs a command | codex/acp never take a command line: `codex` from PATH, ACP by a preset declared on the server | `chat/provider/settings.rs` |
 | A model with no sandbox runs free | `Trust` refused for a provider without a sandbox; a run on a third party runs under `ask` | `chat/manager.rs` |

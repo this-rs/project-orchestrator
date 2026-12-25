@@ -8,13 +8,10 @@ use crate::neo4j::traits::*;
 use super::auth_handlers;
 use super::chat_handlers;
 use super::handlers::OrchestratorState;
-use super::mcp_federation_handlers;
-use super::network_tools_handlers;
 use super::provider_handlers;
 use super::quota_handlers;
 use super::routing_handlers;
 use super::team_handlers;
-use super::vault_handlers;
 use super::ws_activity_handler;
 use super::ws_chat_handler;
 use super::ws_handlers;
@@ -342,7 +339,7 @@ fn build_cors(state: &OrchestratorState) -> CorsLayer {
             header::COOKIE,
             // The browser must be able to submit the proof returned by
             // unlock. This does not change allowed origins or proof checks.
-            header::HeaderName::from_static(vault_handlers::PROOF_HEADER),
+            header::HeaderName::from_static(crate::modules::vault::PROOF_HEADER),
             // optimistic concurrency of the anchors API
             header::IF_MATCH,
         ])
@@ -520,33 +517,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
         // remote_mcp.enabled and mounted separately in `create_router` via
         // `remote_mcp_protected_routes()` (still under `require_auth`).
-        // Secrets vault (user side: a person's token; agent side: vault token)
-        .route("/api/vault", get(vault_handlers::get_vault))
-        .route("/api/vault/init", post(vault_handlers::init_vault))
-        .route("/api/vault/unlock", post(vault_handlers::unlock_vault))
-        .route("/api/vault/lock", post(vault_handlers::lock_vault))
-        .route(
-            "/api/vault/secrets/{name}",
-            axum::routing::put(vault_handlers::put_secret).delete(vault_handlers::delete_secret),
-        )
-        .route("/api/vault/grants", post(vault_handlers::create_grant))
-        .route(
-            "/api/vault/grants/{id}",
-            delete(vault_handlers::revoke_grant),
-        )
-        .route(
-            "/api/vault/requests/{id}/answer",
-            post(vault_handlers::answer_request),
-        )
-        .route("/api/vault/agent/read", post(vault_handlers::agent_read))
-        .route(
-            "/api/vault/agent/requests",
-            post(vault_handlers::agent_request),
-        )
-        .route(
-            "/api/vault/agent/available",
-            get(vault_handlers::agent_available),
-        )
         // ================================================================
         // Plans (global or legacy)
         // ================================================================
@@ -852,30 +822,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/projects/{slug}/llm-roles",
             get(provider_handlers::get_project_roles).put(provider_handlers::put_project_roles),
         )
-        // Network tools of a native session (P6): the project's consent by origin and its
-        // browser authorisation, and the search engines (tool providers `tool:<id>`).
-        .route(
-            "/api/projects/{slug}/network-tools",
-            get(network_tools_handlers::get_network_tools),
-        )
-        .route(
-            "/api/projects/{slug}/network-tools/origins",
-            put(network_tools_handlers::put_origin).delete(network_tools_handlers::delete_origin),
-        )
-        .route(
-            "/api/projects/{slug}/network-tools/browser",
-            put(network_tools_handlers::put_browser),
-        )
-        .route(
-            "/api/chat/search-engines",
-            get(network_tools_handlers::list_search_engines)
-                .post(network_tools_handlers::create_search_engine)
-                .put(network_tools_handlers::put_search_engine_order),
-        )
-        .route(
-            "/api/chat/search-engines/{id}",
-            delete(network_tools_handlers::delete_search_engine),
-        )
         // The models a person lets their Auto choose among (AUTO-L): per person, human only.
         .route(
             "/api/chat/auto-models",
@@ -933,31 +879,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/chat/cli/auth-status",
             get(chat_handlers::get_cli_auth_status),
-        )
-        // ================================================================
-        // MCP Federation (external MCP server connections)
-        // ================================================================
-        .route(
-            "/api/mcp-federation/servers",
-            get(mcp_federation_handlers::list_servers)
-                .post(mcp_federation_handlers::connect_server),
-        )
-        .route(
-            "/api/mcp-federation/servers/{id}",
-            get(mcp_federation_handlers::get_server_status)
-                .delete(mcp_federation_handlers::disconnect_server),
-        )
-        .route(
-            "/api/mcp-federation/servers/{id}/tools",
-            get(mcp_federation_handlers::list_server_tools),
-        )
-        .route(
-            "/api/mcp-federation/servers/{id}/probe",
-            post(mcp_federation_handlers::probe_server),
-        )
-        .route(
-            "/api/mcp-federation/servers/{id}/reconnect",
-            post(mcp_federation_handlers::reconnect_server),
         )
 }
 

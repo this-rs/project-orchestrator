@@ -36,6 +36,7 @@ use crate::neo4j::GraphStore;
 use crate::orchestrator::Orchestrator;
 use crate::protocol::seed_runner::ensure_default_protocols;
 use crate::skills::project_resolver::a_project_is;
+use crate::vault::{GrantScope, VaultService};
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -57,7 +58,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
                 .patch(change::<Projects>)
                 .delete(delete),
         )
-        .with_state(serve(state, Projects(state.orchestrator.clone())));
+        .with_state(serve(
+            state,
+            Projects(state.orchestrator.clone(), state.vault.clone()),
+        ));
     let plans = Router::new()
         .route("/api/projects/{slug}/plans", get(list::<Plans>))
         .with_state(serve(state, Plans(store())));
@@ -85,7 +89,7 @@ fn event(project: Uuid, action: CrudAction) -> CrudEvent {
 // Projects
 // ============================================================================
 
-struct Projects(Arc<Orchestrator>);
+struct Projects(Arc<Orchestrator>, Arc<VaultService>);
 
 impl Resource for Projects {
     type Parent = ();
@@ -305,6 +309,7 @@ async fn delete(
     let deletion = tokio::spawn(async move {
         served.resource.0.delete_project(&project).await?;
         a_project_is(project.id, None);
+        take_back(served.resource.1.clone(), &project.slug).await;
         let gone = event(project.id, CrudAction::Deleted);
         served.tell([gone.with_payload(json!({ "slug": project.slug }))]);
         anyhow::Ok(())
@@ -313,6 +318,22 @@ async fn delete(
         .await
         .context("the deletion of a project stopped")??;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The secrets that were granted to a project: one made later under its slug would have read them too.
+async fn take_back(vault: Arc<VaultService>, slug: &str) {
+    let project = GrantScope::Project(slug.to_string());
+    let taken = tokio::task::spawn_blocking(move || {
+        let now = Utc::now();
+        match vault.grants(now).iter().any(|it| it.scope == project) {
+            true => vault.revoke_all(&project, now),
+            false => Ok(()),
+        }
+    });
+    let taken = taken.await.map_err(anyhow::Error::from);
+    if let Err(error) = taken.and_then(|taken| taken.map_err(Into::into)) {
+        tracing::warn!(slug, %error, "a grant outlives its project");
+    }
 }
 
 /// The slug that a name gives.

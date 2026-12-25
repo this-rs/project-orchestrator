@@ -1566,10 +1566,7 @@ mod tests {
                 "provider_handlers.rs",
                 include_str!("../../api/provider_handlers.rs"),
             ),
-            (
-                "vault_handlers.rs",
-                include_str!("../../api/vault_handlers.rs"),
-            ),
+            ("vault.rs", include_str!("../../modules/vault.rs")),
             (
                 "chat_handlers.rs",
                 include_str!("../../api/chat_handlers.rs"),

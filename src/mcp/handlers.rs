@@ -1174,19 +1174,17 @@ impl ToolHandler {
             std::time::Duration::from_millis(timeout_ms)
         };
 
-        // 3. Execute the call with timeout (read lock — call_tool is &self)
-        let call_result = {
+        // 3. Execute the call with timeout. The registry is not held: a slow tool would keep every
+        //    conversation that opens waiting, since each of them reads it.
+        let client = {
             let reg = registry.read().await;
             let conn = reg
                 .get(server_id)
                 .ok_or_else(|| anyhow!("MCP server '{}' disconnected during call", server_id))?;
-
-            tokio::time::timeout(
-                timeout_duration,
-                conn.client.call_tool(tool_name, Some(args.clone())),
-            )
-            .await
+            conn.client.clone()
         };
+        let call = client.call_tool(tool_name, Some(args.clone()));
+        let call_result = tokio::time::timeout(timeout_duration, call).await;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -14249,7 +14247,7 @@ mod tests {
                     headers: Default::default(),
                 },
                 status: ConnectionStatus::Connected,
-                client,
+                client: client.into(),
                 // What the server declared at discovery: one read-only tool
                 // and one mutating tool. Anything else is undeclared.
                 discovered_tools: vec![

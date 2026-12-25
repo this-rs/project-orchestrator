@@ -161,9 +161,7 @@ diagrams:
     # (src/chat/provider/quota.rs) et sa lecture par Auto est decrite dans po-cognitive-routing.
     covers:
       - "backend:src/api/provider_handlers.rs"
-      - "backend:src/api/network_tools_handlers.rs"
       - "backend:src/api/quota_handlers.rs"
-      - "backend:src/api/vault_handlers.rs"
   - name: po-chat-provider
     owner: theotime
     status: verified
@@ -346,7 +344,6 @@ diagrams:
     status: planned
     covers:
       - "backend:src/mcp_federation/**"
-      - "backend:src/api/mcp_federation_handlers.rs"
       - "backend:src/chat/stages/mcp_federation_stage.rs"
   - name: po-neurons-embeddings
     owner: theotime
