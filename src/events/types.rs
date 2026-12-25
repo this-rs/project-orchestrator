@@ -20,17 +20,17 @@ use serde::{Deserialize, Serialize};
 pub enum EntityType {
     /// Tracked codebase — emitters: handlers.rs, project_handlers.rs
     Project,
-    /// Development objective — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged)
+    /// Development objective — emitters: modules/plans.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Plan,
     /// Unit of work within a plan — emitters: modules/tasks.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Task,
-    /// A user's ordered per-day task list — emitters: handlers.rs (Updated, Linked, Unlinked)
+    /// A user's ordered per-day task list — emitters: modules/day_plan.rs (Updated, Linked, Unlinked)
     DayPlan,
     /// Atomic sub-step within a task — emitters: modules/tasks.rs (Created, Updated, Deleted, StatusChanged)
     Step,
     /// Architectural decision record — emitters: modules/decisions.rs (Created, Updated, Deleted)
     Decision,
-    /// Plan constraint (performance, security, etc.) — emitters: modules/constraints.rs
+    /// Plan constraint (performance, security, etc.) — emitters: modules/constraints.rs, plan/manager.rs
     Constraint,
     /// Git commit record — emitters: handlers.rs (Created, Linked to Task/Plan)
     Commit,

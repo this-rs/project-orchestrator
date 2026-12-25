@@ -1,6 +1,6 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
 //! milestones, the workspaces with their resources and their components, the commits, the triggers on an event, the
-//! decisions, and the tasks with their steps: statuses, bodies, events.
+//! decisions, the tasks with their steps, the plans, and the day of someone: statuses, bodies, events.
 //! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
@@ -26,6 +26,8 @@ use crate::test_helpers::{
 
 struct Api {
     app: Router,
+    /// The person who asks, always the same.
+    who: String,
     events: Receiver<CrudEvent>,
     edges: Receiver<GraphEvent>,
 }
@@ -35,6 +37,7 @@ impl Api {
         let (app, bus) = router_with_auth_and_events(graph).await;
         Self {
             app,
+            who: test_bearer_token(),
             events: bus.subscribe(),
             edges: bus.subscribe_graph(),
         }
@@ -45,7 +48,7 @@ impl Api {
         let request = Request::builder()
             .method(method)
             .uri(uri)
-            .header("authorization", test_bearer_token())
+            .header("authorization", &self.who)
             .header("content-type", "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
             .unwrap();
@@ -1624,4 +1627,244 @@ async fn the_prompt_of_a_task_goes_when_the_task_changes() {
     let started = json!({"status": "in_progress"});
     assert_eq!(api.ask("PATCH", &of_task, Some(started)).await.0, 204);
     assert_eq!(kept().await.as_deref(), Some("still good"));
+}
+
+#[tokio::test]
+async fn the_plans() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/plans";
+    let one = |plan: &Value| format!("{all}/{}", plan["id"].as_str().unwrap());
+    let of = |plan: &Value, what: &str| format!("{}/{what}", one(plan));
+
+    // For a project, with what it is held to; or for none.
+    let asked = json!({
+        "title": "migrate", "description": "to obrain", "priority": 8, "project_id": project.id,
+        "constraints": [{"constraint_type": "style", "description": "rust only"}],
+    });
+    let (status, mut first) = api.ask("POST", all, Some(asked)).await;
+    let whole = json!({
+        "id": first["id"], "title": "migrate", "description": "to obrain", "status": "draft",
+        "created_at": first["created_at"], "created_by": "orchestrator", "priority": 8, "project_id": project.id,
+    });
+    assert_eq!((status, &first), (200, &whole));
+    let says = json!({"title": "migrate", "status": "draft"});
+    api.told("plan", "created", &first["id"], says, Some(project.id));
+    let asked = json!({"title": "tidy", "description": ""});
+    let (status, second) = api.ask("POST", all, Some(asked)).await;
+    let said = (&second["priority"], &second["project_id"]);
+    assert_eq!((status, said), (200, (&json!(0), &Value::Null)));
+
+    // The last made first, or as asked.
+    let page = |plans: &[&Value], total: usize, limit: usize, offset: usize, more: bool| {
+        let page = json!({"items": plans, "total": total, "limit": limit, "offset": offset, "has_more": more});
+        (200, page)
+    };
+    let both = page(&[&second, &first], 2, 50, 0, false);
+    assert_eq!(api.get(all).await, both);
+    assert_eq!(api.get(&format!("{all}?project_id=")).await, both);
+    let sorted = api
+        .get(&format!("{all}?sort_by=priority&sort_order=desc&limit=1"))
+        .await;
+    assert_eq!(sorted, page(&[&first], 2, 1, 0, true));
+    for only_first in [
+        format!("project_id={}", project.id),
+        "priority_min=5&priority_max=9".to_string(),
+        "search=obrain&status=draft,approved".to_string(),
+    ] {
+        let found = api.get(&format!("{all}?{only_first}")).await;
+        assert_eq!(found, page(&[&first], 1, 50, 0, false), "{only_first}");
+    }
+    for nothing in [
+        "status=completed",
+        "search=nowhere",
+        "workspace_slug=nowhere",
+    ] {
+        let found = api.get(&format!("{all}?{nothing}")).await;
+        assert_eq!(found, page(&[], 0, 50, 0, false), "{nothing}");
+    }
+    let unread = error(StatusCode::BAD_REQUEST, "Invalid project_id UUID");
+    assert_eq!(api.get(&format!("{all}?project_id=none")).await, unread);
+    let too_many = error(StatusCode::BAD_REQUEST, "limit cannot exceed 100");
+    assert_eq!(api.get(&format!("{all}?limit=101")).await, too_many);
+
+    // What is told changes, the rest stays. Where it stands: what it was, and what it is.
+    let change = json!({"title": "migrate it all", "priority": 9});
+    let changed = api.ask("PATCH", &one(&first), Some(change)).await;
+    assert_eq!(changed, (204, Value::Null));
+    let says = json!({"title": "migrate it all", "description": null, "priority": 9});
+    api.told("plan", "updated", &first["id"], says, None);
+    let approved = json!({"status": "approved"});
+    let changed = api.ask("PATCH", &one(&first), Some(approved)).await;
+    assert_eq!(changed, (204, Value::Null));
+    let from_to = json!({"old_status": "draft", "new_status": "approved"});
+    api.told("plan", "status_changed", &first["id"], from_to, None);
+    first["title"] = json!("migrate it all");
+    first["priority"] = json!(9);
+    first["status"] = json!("approved");
+
+    // The project that it is for.
+    let project_of = of(&second, "project");
+    let nobody = Uuid::new_v4();
+    let lost = json!({"project_id": nobody});
+    let refused = api.ask("PUT", &project_of, Some(lost)).await;
+    let no_project = format!("Project {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_project));
+    let asked = json!({"project_id": project.id});
+    let of_nobody = format!("{all}/{nobody}");
+    let project_of_nobody = format!("{of_nobody}/project");
+    let refused = api
+        .ask("PUT", &project_of_nobody, Some(asked.clone()))
+        .await;
+    let no_plan = format!("Plan {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_plan));
+    let change = json!({"title": "nobody's"});
+    let refused = api.ask("PATCH", &of_nobody, Some(change)).await;
+    let no_plan = format!("Plan not found: {nobody}");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_plan));
+    let linked = api.ask("PUT", &project_of, Some(asked.clone())).await;
+    assert_eq!(linked, (204, Value::Null));
+    api.told("plan", "linked", &second["id"], asked, None);
+    let (_, read) = api.get(&one(&second)).await;
+    assert_eq!(read["plan"]["project_id"], json!(project.id));
+    let unlinked = api.ask("DELETE", &project_of, None).await;
+    assert_eq!(unlinked, (204, Value::Null));
+    api.told("plan", "unlinked", &second["id"], Value::Null, None);
+    let (_, read) = api.get(&one(&second)).await;
+    assert_eq!(
+        read,
+        json!({"plan": second, "tasks": [], "constraints": []})
+    );
+
+    // Its tasks, one after the other: what is to do next, in what order, and what goes together.
+    let nothing = api.get(&of(&first, "next-task")).await;
+    assert_eq!(nothing, (200, Value::Null));
+    let mut tasks: Vec<Value> = Vec::new();
+    for (title, waits) in [("read", false), ("write", true)] {
+        let before: Vec<&Value> = tasks.iter().filter(|_| waits).map(|t| &t["id"]).collect();
+        let asked = json!({
+            "title": title, "description": "a task", "depends_on": before, "affected_files": ["src/a.rs"],
+            "steps": [{"description": "a step"}],
+        });
+        let (status, task) = api.ask("POST", &of(&first, "tasks"), Some(asked)).await;
+        assert_eq!(status, 200);
+        tasks.push(task);
+    }
+    let (read, write) = (&tasks[0], &tasks[1]);
+    assert_eq!(api.get(&of(&first, "next-task")).await, (200, read.clone()));
+    let (status, whole) = api.get(&one(&first)).await;
+    assert_eq!((status, &whole["plan"]), (200, &first));
+    let listed = whole["tasks"].as_array().unwrap().iter();
+    let listed: Vec<&Value> = listed.map(|details| &details["task"]).collect();
+    assert_eq!(listed, [read, write]);
+    let held = &whole["constraints"];
+    assert_eq!(held.as_array().map(Vec::len), Some(1));
+    assert_eq!(held[0]["description"], "rust only");
+
+    let (status, path) = api.get(&of(&first, "critical-path")).await;
+    assert_eq!((status, &path["length"]), (200, &json!(2)));
+    let (status, graph) = api.get(&of(&first, "dependency-graph")).await;
+    assert_eq!(status, 200);
+    let edge = json!({"from": write["id"], "to": read["id"]});
+    assert_eq!(graph["edges"], json!([edge]));
+    let pair = [
+        &graph["conflicts"][0]["task_a"],
+        &graph["conflicts"][0]["task_b"],
+    ];
+    assert!(pair.contains(&&read["id"]) && pair.contains(&&write["id"]));
+    assert_eq!(graph["feature_graphs"], json!([]));
+    let node = graph["nodes"].as_array().unwrap().iter();
+    let node = node.clone().find(|node| node["id"] == write["id"]).unwrap();
+    let step = &node["steps"][0];
+    let whole = json!({
+        "id": write["id"], "title": "write", "description": "a task", "status": "pending", "priority": null,
+        "tags": [], "affected_files": ["src/a.rs"], "assigned_to": null, "acceptance_criteria": [],
+        "step_count": 1, "completed_step_count": 0, "note_count": 0, "decision_count": 0,
+        "steps": [{"id": step["id"], "order": 0, "description": "a step", "status": step["status"]}],
+        "session_count": 0, "active_session_count": 0, "child_session_count": 0, "discussed_files": [],
+    });
+    assert_eq!(node, &whole);
+    let (status, waves) = api.get(&of(&first, "waves")).await;
+    let order = waves["waves"].as_array().unwrap().iter();
+    let order: Vec<&Value> = order.map(|wave| &wave["tasks"][0]["id"]).collect();
+    assert_eq!((status, order), (200, vec![&read["id"], &write["id"]]));
+    assert_eq!(waves["summary"]["total_tasks"], 2);
+
+    // It goes with its tasks.
+    let gone = api.ask("DELETE", &one(&first), None).await;
+    assert_eq!(gone, (204, Value::Null));
+    api.told("plan", "deleted", &first["id"], Value::Null, None);
+    let none = error(StatusCode::NOT_FOUND, "Plan not found");
+    assert_eq!(api.get(&one(&first)).await, none);
+    let task = format!("/api/tasks/{}", read["id"].as_str().unwrap());
+    assert_eq!(api.get(&task).await.0, 404);
+    assert_eq!(
+        api.ask("POST", all, Some(json!({"title": "t"}))).await.0,
+        422
+    );
+    assert_eq!(api.get(&format!("{all}/none")).await.0, 400);
+}
+
+/// What someone means to do in a day, in order: each has their own.
+#[tokio::test]
+async fn the_day_of_someone() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (plan, read, write) = (test_plan(), test_task(), test_task());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &read).await.unwrap();
+    graph.create_task(plan.id, &write).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let day = "/api/day-plan";
+    let of_day = format!("{day}?date=2027-01-04");
+    let empty = json!({"date": "2027-01-04", "tasks": []});
+    assert_eq!(api.get(&of_day).await, (200, empty));
+
+    let asked = json!({"date": "2027-01-04", "ids": [write.id, read.id]});
+    assert_eq!(api.ask("PUT", day, Some(asked)).await, (204, Value::Null));
+    let date = json!("2027-01-04");
+    let says = json!({"date": date, "task_ids": [write.id, read.id]});
+    api.told("day_plan", "updated", &date, says, None);
+    let (_, first) = api.get(&of_day).await;
+    let ids = |day: &Value| -> Vec<Value> {
+        let tasks = day["tasks"].as_array().unwrap().iter();
+        tasks.map(|task| task["id"].clone()).collect()
+    };
+    assert_eq!(ids(&first), [json!(write.id), json!(read.id)]);
+    assert!(first["tasks"][0]["order"].as_u64() < first["tasks"][1]["order"].as_u64());
+
+    // One more, one less: today when no day is told.
+    let of_write = format!("{day}/tasks/{}?date=2027-01-04", write.id);
+    assert_eq!(api.ask("DELETE", &of_write, None).await, (204, Value::Null));
+    let to = json!({"entity_type": "task", "entity_id": write.id});
+    api.said("day_plan", "unlinked", &date, |event| {
+        event["related"] == to
+    });
+    assert_eq!(ids(&api.get(&of_day).await.1), [json!(read.id)]);
+    assert_eq!(api.ask("POST", &of_write, None).await, (204, Value::Null));
+    api.said("day_plan", "linked", &date, |event| event["related"] == to);
+    assert_eq!(
+        ids(&api.get(&of_day).await.1),
+        [json!(read.id), json!(write.id)]
+    );
+    let to_today = api
+        .ask("POST", &format!("{day}/tasks/{}", read.id), None)
+        .await;
+    assert_eq!(to_today, (204, Value::Null));
+    let today = chrono::Utc::now().format("%Y-%m-%d");
+    let (_, now) = api.get(&format!("{day}?date={today}")).await;
+    assert_eq!(ids(&now), [json!(read.id)]);
+
+    let unsaid = "missing 'date' query parameter (YYYY-MM-DD)";
+    assert_eq!(api.get(day).await, error(StatusCode::BAD_REQUEST, unsaid));
+    let unread = "invalid date 'monday', expected YYYY-MM-DD";
+    let unread = error(StatusCode::BAD_REQUEST, unread);
+    assert_eq!(api.get(&format!("{day}?date=monday")).await, unread);
+    let asked = json!({"date": "2027-01-04", "ids": ["none"]});
+    let refused = api.ask("PUT", day, Some(asked)).await;
+    assert_eq!(
+        refused,
+        error(StatusCode::BAD_REQUEST, "invalid task id 'none'")
+    );
 }

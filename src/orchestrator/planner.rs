@@ -1538,7 +1538,9 @@ impl ImplementationPlanner {
             project_id: Some(project_id),
         };
 
-        let plan_node = self.plan_manager.create_plan(create_req, "planner").await?;
+        let created = self.plan_manager.create_plan(create_req, "planner").await?;
+        let (plan_node, events) = created;
+        self.plan_manager.tell(events);
         let plan_id = plan_node.id;
 
         // Link to project

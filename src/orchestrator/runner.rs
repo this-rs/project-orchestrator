@@ -4598,49 +4598,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     }
 
     // ========================================================================
-    // Orchestration loop
-    // ========================================================================
-
-    /// Run the main orchestration loop
-    pub async fn run_loop(&self, plan_id: Uuid) -> Result<()> {
-        loop {
-            // Check for next available task
-            let next_task = self.plan_manager.get_next_available_task(plan_id).await?;
-
-            match next_task {
-                Some(task) => {
-                    tracing::info!("Found available task: {}", task.description);
-                    // In a real implementation, this would dispatch to an actual agent
-                    // For now, we just log it
-                }
-                None => {
-                    // Check if plan is complete
-                    let details = self.plan_manager.get_plan_details(plan_id).await?;
-                    if let Some(d) = details {
-                        let all_complete = d
-                            .tasks
-                            .iter()
-                            .all(|t| t.task.status == TaskStatus::Completed);
-
-                        if all_complete {
-                            tracing::info!("Plan {} completed!", plan_id);
-                            self.plan_manager
-                                .update_plan_status(plan_id, PlanStatus::Completed)
-                                .await?;
-                            break;
-                        }
-                    }
-
-                    // Wait before checking again
-                    tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    // ========================================================================
     // CRUD wrappers — mutation + event emission
     // ========================================================================
 
@@ -4747,35 +4704,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             tracing::warn!(%error, "Failed to clean Meilisearch code index");
         }
         Ok(deleted)
-    }
-
-    // --- Plans (link/unlink only — CRUD is in PlanManager) ---
-
-    /// Link a plan to a project and emit event
-    pub async fn link_plan_to_project(&self, plan_id: Uuid, project_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .link_plan_to_project(plan_id, project_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Plan,
-                CrudAction::Linked,
-                plan_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"project_id": project_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Unlink a plan from its project and emit event
-    pub async fn unlink_plan_from_project(&self, plan_id: Uuid) -> Result<()> {
-        self.neo4j().unlink_plan_from_project(plan_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Plan,
-            CrudAction::Unlinked,
-            plan_id.to_string(),
-        ));
-        Ok(())
     }
 }
 
@@ -5515,33 +5443,6 @@ mod tests {
         assert_eq!(releases.len(), 0, "Releases should be cascade-deleted");
     }
 
-    // ── Plan link/unlink ─────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_link_plan_to_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let plan_id = Uuid::new_v4();
-        let project_id = Uuid::new_v4();
-        orch.link_plan_to_project(plan_id, project_id)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Plan);
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_unlink_plan_from_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.unlink_plan_from_project(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-    }
-
-    // ── Task dependencies ────────────────────────────────────────────
-
-    // ── Steps / Decisions / Constraints ──────────────────────────────
-
     // ── emit without bus (no-op, no panic) ───────────────────────────
 
     #[tokio::test]
@@ -5611,8 +5512,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Create plan via PlanManager — should also use the emitter
-        let plan = orch
+        // The events of a plan go through the emitter of the PlanManager: it is the same
+        let (plan, events) = orch
             .plan_manager()
             .create_plan(
                 crate::plan::models::CreatePlanRequest {
@@ -5626,9 +5527,9 @@ mod tests {
             )
             .await
             .unwrap();
+        orch.plan_manager().tell(events);
 
         let events = emitter.0.lock().unwrap();
-        // PlanManager should have emitted a Created event
         assert!(
             events.iter().any(|e| e.entity_type == EventEntityType::Plan
                 && e.action == CrudAction::Created
