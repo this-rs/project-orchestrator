@@ -51,9 +51,6 @@ volontaire.
 
 ## Restants (aucun départage possible — ou inutile)
 
-- `client.rs:1123` — `ORDER BY t.created_at DESC` : c'est une **chaîne de test**
-  de `is_read_only_cypher` (garde-fou lecture seule), pas une requête exécutée.
-  Aucun départage nécessaire.
 - `neighborhood.rs:139` — déjà total avant cette passe : le tri se terminait
   déjà par `coalesce(m.id, m.path, m.hash) ASC`. L'entrée « Restants » était
   périmée.

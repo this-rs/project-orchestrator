@@ -121,21 +121,16 @@ impl Neo4jClient {
             "MATCH (t:Trigger) RETURN t ORDER BY t.created_at DESC, t.id DESC"
         };
 
-        // Read-only scan over every Trigger: replayed on a transient error
-        // (e.g. Transaction.Outdated under a concurrent delete).
-        self.read_retrying(cypher, || async move {
-            let mut q = query(cypher);
-            if let Some(tt) = trigger_type {
-                q = q.param("trigger_type", tt.to_string());
-            }
-            let mut result = self.graph.execute(q).await?;
-            let mut triggers = Vec::new();
-            while let Some(row) = result.next().await? {
-                triggers.extend(Self::trigger_of_row(&row.get("t")?)?);
-            }
-            Ok(triggers)
-        })
-        .await
+        let mut q = query(cypher);
+        if let Some(tt) = trigger_type {
+            q = q.param("trigger_type", tt.to_string());
+        }
+        let mut result = self.graph.execute(q).await?;
+        let mut triggers = Vec::new();
+        while let Some(row) = result.next().await? {
+            triggers.extend(Self::trigger_of_row(&row.get("t")?)?);
+        }
+        Ok(triggers)
     }
 
     /// Disable a trigger; `reason` when the system does it (`""` stored for

@@ -19,7 +19,7 @@ L'abstraction **de types** est bonne : les signatures des traits ne nomment jama
 | Tri départagé (`ORDER BY coalesce(a.priority,0) DESC, coalesce(a.last_seen,...) DESC`) | `src/neo4j/alert.rs:98,106,211` (282 `ORDER BY` au total) | non | **trou** : l'ordre des ex æquo change les tops |
 | Index de relation `FOR ()-[r:TOUCHES]-() ON (r.file_path)` | `src/neo4j/client.rs:665-679` | `StoreCapabilities.relationship_property_index` | nommé, jamais consommé |
 | Contraintes d'unicité composites / simples | `src/neo4j/client.rs:448-477` (191 `CREATE CONSTRAINT/INDEX`) | `StoreCapabilities.composite_unique` / `unique_constraints` | nommé, jamais consommé |
-| Retry transient (`Neo.TransientError.Transaction.Outdated`) read-only vs write | `src/neo4j/client.rs:956,1010` (`read_retrying`, `retry_transient`) | non | trou de comportement |
+| Requête refaite après une erreur passagère (`Neo.TransientError.*`, un verrou mortel surtout) | le pilote, `vendor/neo4rs` (`Graph::run`, `Graph::execute`) | non | rien à porter : Obrain a un seul écrivain |
 | Décodage `BoltType`/`BoltMap`/`neo4rs::Node` | `src/neo4j/client.rs:1135-1144` et ~124 sites `Bolt*` | non (confiné à l'adaptateur — OK) | obrain n'a pas à le faire ; PO oui |
 
 **Points structurants :**

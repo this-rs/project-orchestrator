@@ -41,7 +41,7 @@ python3 "$BANC/modele_d_essai.py" 18182 &
 partir() {
   local etat=$?
   kill $(jobs -p) 2> /dev/null || true
-  [ "$etat" = 0 ] || { grep -h ' ERROR ' "$DOSSIER"/*.log | tail -20 | cut -c1-600 >&2 || true; }
+  [ "$etat" = 0 ] || { sed 's/\x1b\[[0-9;]*m//g' "$DOSSIER"/*.log | grep ' ERROR ' | tail -20 | cut -c1-600 >&2 || true; }
 }
 trap partir EXIT
 # Synchroniser tout le dépôt dans Neo4j dépasse la minute qu'une requête a d'ordinaire.
