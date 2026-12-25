@@ -2079,13 +2079,13 @@ pub trait NoteStore: Send + Sync {
 
     /// Link a document to any knowledge entity via `LINKED_TO` — the same
     /// relation `link_note_to_entity` writes, so documents live *in* the
-    /// knowledge graph rather than beside it.
+    /// knowledge graph rather than beside it. `false` when one of them is not there: nothing is linked.
     async fn link_document_to_entity(
         &self,
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// Remove the `LINKED_TO` edge between a document and an entity
     async fn unlink_document_from_entity(

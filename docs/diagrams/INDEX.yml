@@ -247,7 +247,6 @@ diagrams:
     status: planned
     covers:
       - "backend:src/documents/**"
-      - "backend:src/api/{document,workspace,project}_handlers.rs"
       - "backend:src/neo4j/{document,workspace,milestone,release,project}.rs"
   - name: po-entry-deploy
     owner: theotime
@@ -441,7 +440,6 @@ diagrams:
     file: docs/diagrams/po-refs.mmd
     covers:
       - "backend:src/refs/**"
-      - "backend:src/api/refs_handlers.rs"
   - name: po-self-graph
     owner: theotime
     status: verified

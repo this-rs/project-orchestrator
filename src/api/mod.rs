@@ -8,7 +8,6 @@ pub mod chat_handlers;
 mod chat_times_tests;
 #[cfg(test)]
 mod decision_global_tests;
-pub mod document_handlers;
 pub mod execution_place_handlers;
 pub mod handlers;
 pub mod hook_handlers;
@@ -30,7 +29,6 @@ mod provenance_ingress_tests;
 pub mod provider_handlers;
 pub mod query;
 pub mod quota_handlers;
-pub mod refs_handlers;
 #[cfg(test)]
 mod refs_ws_tests;
 #[cfg(test)]

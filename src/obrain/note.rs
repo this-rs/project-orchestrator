@@ -921,7 +921,7 @@ impl NoteStore for ObrainGraphStore {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.lier_le_document(document_id, entity_type, entity_id)
             .await
     }

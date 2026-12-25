@@ -547,7 +547,7 @@ impl Neo4jClient {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (label, field, suffix_match) = entity_match(entity_type, entity_id);
         let value = entity_match_value(entity_type, entity_id);
 
@@ -559,6 +559,7 @@ impl Neo4jClient {
                 WHERE e.{} ENDS WITH $entity_id
                 MERGE (d)-[r:LINKED_TO]->(e)
                 SET r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 label, field
             )
@@ -569,6 +570,7 @@ impl Neo4jClient {
                 MATCH (e:{} {{{}: $entity_id}})
                 MERGE (d)-[r:LINKED_TO]->(e)
                 SET r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 label, field
             )
@@ -578,8 +580,9 @@ impl Neo4jClient {
             .param("document_id", document_id.to_string())
             .param("entity_id", value);
 
-        self.graph.run(q).await?;
-        Ok(())
+        let mut rows = self.graph.execute(q).await?;
+        let linked = rows.next().await?.map(|row| row.get("linked"));
+        Ok(linked.transpose()?.unwrap_or(false))
     }
 
     /// Remove the `LINKED_TO` edge between a document and an entity.
@@ -1026,13 +1029,20 @@ mod tests {
         assert!(!store.delete_document(doc.id).await.unwrap());
     }
 
+    async fn a_kept_note(store: &MockGraphStore) -> Uuid {
+        let of = Uuid::new_v4();
+        let note = crate::test_helpers::test_note(of, crate::notes::NoteType::Tip, "One lock");
+        store.create_note(&note).await.unwrap();
+        note.id
+    }
+
     #[tokio::test]
     async fn a_document_links_to_a_note_like_any_other_node() {
         let store = MockGraphStore::new();
         let doc = a_document(None);
         store.create_document(&doc, &chunks(1)).await.unwrap();
 
-        let note_id = Uuid::new_v4();
+        let note_id = a_kept_note(&store).await;
         store
             .link_document_to_entity(doc.id, &EntityType::Note, &note_id.to_string())
             .await
@@ -1062,7 +1072,9 @@ mod tests {
         let doc = a_document(None);
         store.create_document(&doc, &chunks(1)).await.unwrap();
 
-        let decision_id = Uuid::new_v4().to_string();
+        let decision = crate::test_helpers::test_decision("One lock", "It is enough");
+        store.create_decision_global(&decision, None).await.unwrap();
+        let decision_id = decision.id.to_string();
         store
             .link_document_to_entity(doc.id, &EntityType::Decision, &decision_id)
             .await
@@ -1096,7 +1108,7 @@ mod tests {
         let doc = a_document(None);
         store.create_document(&doc, &chunks(1)).await.unwrap();
 
-        let note_id = Uuid::new_v4();
+        let note_id = a_kept_note(&store).await;
         store.link_note_to_document(note_id, doc.id).await.unwrap();
 
         // The edge is undirected for reads, exactly as the Cypher is.

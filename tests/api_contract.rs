@@ -13491,3 +13491,206 @@ async fn what_was_shared_is_taken_back() {
         assert_eq!(told(&api, "far", what).await, json!([]), "{what}");
     }
 }
+
+// ============================================================================
+// The files that somebody attaches
+// ============================================================================
+
+/// A form, as a browser sends it.
+async fn send(api: &Api, file: Option<(&str, &[u8])>, fields: &[(&str, &str)]) -> (u16, Value) {
+    const EDGE: &str = "an-edge";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        let part = format!(
+            "--{EDGE}\r\ncontent-disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        );
+        body.extend(part.into_bytes());
+    }
+    if let Some((name, bytes)) = file {
+        let says = format!("--{EDGE}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n");
+        body.extend(says.into_bytes());
+        body.extend(bytes);
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{EDGE}--\r\n").into_bytes());
+    let kind = format!("multipart/form-data; boundary={EDGE}");
+    let request = Request::post("/api/documents")
+        .header("authorization", &api.who)
+        .header("content-type", kind)
+        .body(Body::from(body));
+    let answer = api.app.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = answer.status().as_u16();
+    let said = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    (status, serde_json::from_slice(&said.unwrap()).unwrap())
+}
+
+#[tokio::test]
+async fn the_files_that_somebody_attaches() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let conversation = test_chat_session(Some(&project.slug));
+    graph.create_chat_session(&conversation).await.unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let mut state = mock_app_state_with_graph(graph.clone());
+    let config = Arc::get_mut(&mut state.config).unwrap();
+    config.documents_storage_dir = Some(there.path().to_string_lossy().into_owned());
+    config.embedding_provider = Some("disabled".into());
+    let api = Api::over(state).await;
+    let (_, task) = a_task_to_do(&api, project.id).await;
+    let [of_project, of_session, of_task] = [
+        project.id.to_string(),
+        conversation.id.to_string(),
+        task.as_str().unwrap().to_string(),
+    ];
+
+    // Its text is read, and it goes with the project and the conversation.
+    let text = b"First sentence here. Second sentence here.";
+    let places = [
+        ("project_id", &*of_project),
+        ("session_id", &*of_session),
+        ("later", "unknown"),
+    ];
+    let (status, notes) = send(&api, Some(("../notes.txt", text)), &places).await;
+    assert_eq!(status, 201, "{notes}");
+    let expected = json!({
+        "id": notes["id"], "filename": "notes.txt", "format": "plain_text", "size_bytes": text.len(),
+        "sha256": notes["sha256"], "page_count": notes["page_count"], "chunk_count": 1, "warnings": [],
+        "created_at": notes["created_at"], "project_id": project.id, "session_id": conversation.id,
+        "extracted": true, "mime_type": "text/plain; charset=utf-8",
+    });
+    assert_eq!(notes, expected);
+    let at = |document: &Value| format!("/api/documents/{}", document["id"].as_str().unwrap());
+    let (status, kept) = api.get(&at(&notes)).await;
+    let says = ["id", "filename", "sha256", "project_id", "extracted"];
+    assert_eq!((status, of(&kept, says)), (200, of(&notes, says)));
+    let (status, pieces) = api.get(&format!("{}/chunks", at(&notes))).await;
+    let piece = json!({"id": pieces["items"][0]["id"], "text": String::from_utf8_lossy(text), "start": 0,
+        "end": text.len(), "ordinal": 0});
+    let expected = json!({"items": [piece], "total": 1});
+    assert_eq!((status, pieces), (200, expected));
+
+    // Nobody reads this one: it is kept as it is, and given back so. Two megabytes are not the limit.
+    let unread = vec![0xff; 3 * 1024 * 1024];
+    let of_the_task = [("entity_type", "task"), ("entity_id", &*of_task)];
+    let (status, opaque) = send(&api, Some(("a\u{e9}.bin", &unread)), &of_the_task).await;
+    let says = ["extracted", "format", "chunk_count", "mime_type"];
+    let expected = json!([false, "binary", 0, "application/octet-stream"]);
+    assert_eq!((status, json!(of(&opaque, says))), (201, expected));
+    let warned = opaque["warnings"][0].as_str().unwrap();
+    assert!(warned.contains("not readable by the platform"), "{warned}");
+    let request = Request::get(format!("{}/raw", at(&opaque))).header("authorization", &api.who);
+    let request = request.body(Body::empty()).unwrap();
+    let raw = api.app.clone().oneshot(request).await.unwrap();
+    let headers = [
+        "content-type",
+        "content-disposition",
+        "x-content-type-options",
+    ];
+    let headers = headers.map(|name| raw.headers()[name].to_str().unwrap().to_string());
+    let expected = [
+        "application/octet-stream",
+        "attachment; filename=\"a_.bin\"",
+        "nosniff",
+    ];
+    assert_eq!(
+        (raw.status().as_u16(), headers),
+        (200, expected.map(String::from))
+    );
+    let bytes = axum::body::to_bytes(raw.into_body(), usize::MAX).await;
+    assert!(bytes.unwrap() == unread);
+
+    // Found by what they go with, the last first, page by page.
+    let (_, copy) = send(&api, Some(("copy.txt", text)), &places[..1]).await;
+    assert_eq!(copy["sha256"], notes["sha256"]);
+    for (query, expected, total) in [
+        (format!("project_id={of_project}"), vec![&copy, &notes], 2),
+        (format!("project_id={of_project}&limit=1"), vec![&copy], 2),
+        (format!("project_id={of_project}&offset=1"), vec![&notes], 2),
+        (
+            format!("entity_type=project&entity_id={of_project}"),
+            vec![&copy, &notes],
+            2,
+        ),
+        (format!("session_id={of_session}"), vec![&notes], 1),
+        (
+            format!("project_id={of_project}&session_id={of_session}"),
+            vec![&notes],
+            1,
+        ),
+        (
+            format!("entity_type=task&entity_id={of_task}"),
+            vec![&opaque],
+            1,
+        ),
+        (
+            format!("entity_type=task&entity_id={of_task}&project_id={of_project}"),
+            vec![],
+            0,
+        ),
+    ] {
+        let (status, page) = api.get(&format!("/api/documents?{query}")).await;
+        assert_eq!((status, &page["total"]), (200, &json!(total)), "{query}");
+        let expected: Vec<_> = expected.iter().map(|it| &it["id"]).collect();
+        assert_eq!(each(&page["items"], "id"), expected, "{query}");
+    }
+    let which = "one of `project_id`, `session_id` or `entity_type` + `entity_id` is required";
+    let refused = error(StatusCode::BAD_REQUEST, which);
+    assert_eq!(api.get("/api/documents").await, refused);
+
+    // What makes no sense, or goes with what is not there, is refused, and nothing is kept of it.
+    let nobody = Uuid::new_v4().to_string();
+    let unread = StatusCode::UNPROCESSABLE_ENTITY;
+    for (fields, status, why) in [
+        (
+            vec![("project_id", "it")],
+            unread,
+            "`project_id` is not a valid UUID".to_string(),
+        ),
+        (
+            vec![("entity_type", "task")],
+            unread,
+            "`entity_type` and `entity_id` must be given together".into(),
+        ),
+        (
+            vec![("entity_type", "advice"), ("entity_id", "1")],
+            unread,
+            "unknown `entity_type` \"advice\"".into(),
+        ),
+        (
+            vec![("project_id", &*nobody)],
+            StatusCode::NOT_FOUND,
+            format!("Project not found: {nobody}"),
+        ),
+        (
+            vec![("session_id", &*nobody)],
+            StatusCode::NOT_FOUND,
+            format!("Session not found: {nobody}"),
+        ),
+        (
+            vec![("entity_type", "task"), ("entity_id", &*nobody)],
+            StatusCode::NOT_FOUND,
+            format!("task {nobody} not found"),
+        ),
+    ] {
+        let refused = send(&api, Some(("lost.txt", b"Lost.")), &fields).await;
+        assert_eq!(refused, error(status, &why));
+    }
+    let refused = send(&api, None, &places[..1]).await;
+    assert_eq!(refused, error(unread, "no `file` field in the request"));
+    assert_eq!(graph.documents.read().await.len(), 3);
+
+    // The bytes go with the last document that has them.
+    let hash = notes["sha256"].as_str().unwrap();
+    let blob = there.path().join(&hash[..2]).join(&hash[2..4]).join(hash);
+    for (document, left) in [(&notes, true), (&copy, false)] {
+        let gone = api.ask("DELETE", &at(document), None).await;
+        assert_eq!((gone, blob.is_file()), ((204, Value::Null), left));
+        let lost = format!("no document {}", document["id"].as_str().unwrap());
+        let lost = error(StatusCode::NOT_FOUND, &lost);
+        assert_eq!(api.ask("DELETE", &at(document), None).await, lost);
+        for what in ["", "/chunks", "/raw"] {
+            assert_eq!(api.get(&format!("{}{what}", at(document))).await, lost);
+        }
+    }
+}

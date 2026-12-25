@@ -4,12 +4,9 @@
 //! text into chunks that can still point back at exactly where they came from,
 //! and it can tell whether a claim about a document still holds.
 //!
-//! Deliberately **not** in this module: upload handling, format decoding, and
-//! how a chunk reaches an agent's context. Those depend on product decisions
-//! (which formats, injected or searched or exposed as a tool) that this layer
-//! does not need to know about. [`store`] is the one exception that has since
-//! been settled: the original bytes are kept on local disk, addressed by their
-//! SHA-256.
+//! Deliberately **not** in this module: how a file is sent, and how a chunk
+//! reaches an agent's context. [`store`] keeps the original bytes on local disk,
+//! addressed by their SHA-256, and [`ingest`] makes a document of a file.
 //!
 //! ## Why provenance is the hard part
 //!
@@ -29,6 +26,7 @@ use crate::neo4j::traits::*;
 pub mod align;
 pub mod chunk;
 pub mod extract;
+pub mod ingest;
 pub mod store;
 
 pub use align::{locate, Alignment, AlignmentStatus};

@@ -2135,7 +2135,7 @@ impl NoteStore for Neo4jClient {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.link_document_to_entity(document_id, entity_type, entity_id)
             .await
     }

@@ -542,6 +542,12 @@ event: error             → {"message": "..."}
 - `GET /api/projects/{slug}/sharing/preview`, `/suggest`, `/last-report` — What would leave, what is worth it, what keeps the rest
 - `POST /api/projects/{slug}/sharing/retract`, `GET …/tombstones`, `/history` — What was taken back
 
+### Documents
+- `POST /api/documents` — Attach a file (multipart: `file`, and `project_id`, `session_id` or `entity_type` + `entity_id`)
+- `GET /api/documents` — Those of a project, a conversation or an entity
+- `GET /api/documents/{id}`, `/chunks`, `/raw`, `DELETE /api/documents/{id}` — One: what is known of it, its text, its bytes
+- `GET /api/refs/search`, `/kinds` — What the `#` of the composer proposes
+
 ### Events WebSocket
 - `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
 - `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)

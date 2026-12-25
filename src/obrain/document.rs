@@ -683,21 +683,22 @@ impl ObrainGraphStore {
         document: Uuid,
         genre: &EntityType,
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         admettre("NoteStore::link_document_to_entity", genre, id)?;
         let (genre, id) = (genre.clone(), id.to_string());
         self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
             let Some((noeud, cibles)) = document_et_cibles(w, document, &genre, &id)? else {
-                return Ok(());
+                return Ok(false);
             };
             let maintenant = Utc::now().to_rfc3339();
+            let trouve = !cibles.is_empty();
             for cible in cibles {
                 let tenus = aretes_de_type(w.db, noeud, Direction::Outgoing, LIEN);
                 let tenu = tenus.into_iter().find(|(n, _)| *n == cible);
                 let date = vec![("last_verified", Value::from(maintenant.clone()))];
                 trace::tracer(w, noeud, cible, LIEN, tenu.map(|(_, arete)| arete), date)?;
             }
-            Ok(())
+            Ok(trouve)
         })
         .await
     }
