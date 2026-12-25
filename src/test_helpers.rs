@@ -828,12 +828,14 @@ pub async fn router_with_auth_and_events(
     use crate::orchestrator::Orchestrator;
 
     let app_state = mock_app_state_with_graph(graph);
-    let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
-    let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
-        orchestrator.clone(),
-    )));
     let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
         crate::events::EventBus::default(),
+    )));
+    // As the server does: what the orchestrator writes is told on the same bus.
+    let orchestrator = Orchestrator::with_event_bus(app_state, event_bus.clone()).await;
+    let orchestrator = Arc::new(orchestrator.unwrap());
+    let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
+        orchestrator.clone(),
     )));
     let state = Arc::new(ServerState {
         orchestrator,

@@ -1008,11 +1008,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/plans/{plan_id}/tasks/{task_id}/enrich",
             post(handlers::enrich_task),
         )
-        // Decisions
-        .route(
-            "/api/tasks/{task_id}/decisions",
-            post(handlers::add_decision),
-        )
         // The cross-workspace "Today" cockpit: one request, every source.
         .route(
             "/api/attention",
@@ -1030,45 +1025,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             get(super::attention_aggregate::get_live_agents),
         )
         .route("/api/retrieval-ledger", get(handlers::get_retrieval_ledger))
-        .route(
-            "/api/decisions",
-            get(handlers::list_decisions).post(handlers::add_decision_global),
-        )
-        .route(
-            "/api/decisions/affecting",
-            get(handlers::get_decisions_affecting),
-        )
-        .route(
-            "/api/decisions/timeline",
-            get(handlers::get_decision_timeline),
-        )
-        .route(
-            "/api/decisions/{decision_id}",
-            get(handlers::get_decision)
-                .patch(handlers::update_decision)
-                .delete(handlers::delete_decision),
-        )
-        .route("/api/decisions/search", get(handlers::search_decisions))
-        .route(
-            "/api/decisions/search-semantic",
-            get(handlers::search_decisions_semantic),
-        )
-        // Decision Affects
-        .route(
-            "/api/decisions/{decision_id}/affects",
-            post(handlers::add_decision_affects)
-                .get(handlers::list_decision_affects)
-                .delete(handlers::remove_decision_affects_query),
-        )
-        .route(
-            "/api/decisions/{decision_id}/affects/{entity_type}/{entity_id}",
-            delete(handlers::remove_decision_affects),
-        )
-        // Decision Supersedes
-        .route(
-            "/api/decisions/{new_id}/supersedes/{old_id}",
-            post(handlers::supersede_decision),
-        )
         // Sync
         .route("/api/sync", post(handlers::sync_directory))
         .route("/api/progress", get(handlers::get_progress_batch))

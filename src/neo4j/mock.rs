@@ -11169,11 +11169,26 @@ impl DecisionStore for MockGraphStore {
 
     async fn get_decisions_affecting(
         &self,
-        _entity_type: &str,
-        _entity_id: &str,
-        _status_filter: Option<&str>,
+        entity_type: &str,
+        entity_id: &str,
+        status_filter: Option<&str>,
     ) -> Result<Vec<DecisionNode>> {
-        Ok(vec![])
+        let kind = crate::notes::models::EntityType::from_str(entity_type)
+            .map_err(|e| anyhow::anyhow!("get_decisions_affecting: invalid entity_type: {e}"))?;
+        let affects = self.decision_affects.read().await;
+        let of_it = |d: &&DecisionNode| {
+            let affects = affects.get(&d.id).into_iter().flatten();
+            let mut to = affects.map(|a| (a.entity_type.as_str(), a.entity_id.as_str()));
+            to.any(|to| to == (kind.to_string().as_str(), entity_id))
+        };
+        let decisions = self.decisions.read().await;
+        let mut found: Vec<&DecisionNode> = decisions
+            .values()
+            .filter(of_it)
+            .filter(|d| d.status.to_string() == status_filter.unwrap_or("accepted"))
+            .collect();
+        latest_first(&mut found);
+        Ok(found.into_iter().cloned().collect())
     }
 
     async fn add_decision_affects(

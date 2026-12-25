@@ -1,6 +1,6 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
-//! milestones, the workspaces with their resources and their components, the commits, and the triggers on an event:
-//! statuses, bodies, events.
+//! milestones, the workspaces with their resources and their components, the commits, the triggers on an event, and the
+//! decisions: statuses, bodies, events.
 //! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::events::CrudEvent;
+use crate::events::{CrudEvent, GraphEvent};
 use crate::graph::models::AnalysisProfile;
 use crate::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use crate::neo4j::mock::MockGraphStore;
@@ -27,13 +27,17 @@ use crate::test_helpers::{
 struct Api {
     app: Router,
     events: Receiver<CrudEvent>,
+    edges: Receiver<GraphEvent>,
 }
 
 impl Api {
     async fn new(graph: Arc<MockGraphStore>) -> Self {
         let (app, bus) = router_with_auth_and_events(graph).await;
-        let events = bus.subscribe();
-        Self { app, events }
+        Self {
+            app,
+            events: bus.subscribe(),
+            edges: bus.subscribe_graph(),
+        }
     }
 
     /// The status, and the body: `null` when there is none, a text when it is no JSON.
@@ -61,7 +65,7 @@ impl Api {
         self.ask("GET", uri, None).await
     }
 
-    /// Among the events since the last time, one says exactly this.
+    /// Among the events since the last time, one says exactly this, and no other says as much of it.
     fn told(
         &mut self,
         kind: &str,
@@ -82,8 +86,21 @@ impl Api {
         let of_it = |event: &&Value| {
             event["entity_type"] == kind && event["action"] == action && event["entity_id"] == *id
         };
-        let found = events.iter().filter(of_it).any(this);
-        assert!(found, "{kind} {action}: {events:#?}");
+        let of_it: Vec<&Value> = events.iter().filter(of_it).collect();
+        assert!(
+            matches!(of_it[..], [event] if this(event)),
+            "{kind} {action}: {events:#?}"
+        );
+    }
+
+    /// The edges that the graph drew or erased since the last time: what, from, to, of which project.
+    fn drawn(&mut self) -> Vec<[Value; 5]> {
+        let edges = std::iter::from_fn(|| self.edges.try_recv().ok());
+        let told = edges.map(|e| serde_json::to_value(e).unwrap());
+        told.map(|e| {
+            ["type", "edge_type", "node_id", "target_id", "project_id"].map(|f| e[f].clone())
+        })
+        .collect()
     }
 }
 
@@ -1040,4 +1057,191 @@ async fn the_event_triggers() {
     assert_eq!(api.ask("POST", all, Some(aimless)).await.0, 422);
     assert_eq!(api.get(&format!("{all}/none")).await.0, 400);
     assert_eq!(api.get(&format!("{all}?project_id=none")).await.0, 400);
+}
+
+#[tokio::test]
+async fn the_decisions() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, plan, task) = (test_project(), test_plan(), test_task());
+    graph.create_project(&project).await.unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    graph
+        .link_plan_to_project(plan.id, project.id)
+        .await
+        .unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/decisions";
+    let one = |decision: &Value| format!("{all}/{}", decision["id"].as_str().unwrap());
+
+    // Taken during a task, by nobody that PO knows as an agent.
+    let of_task = format!("/api/tasks/{}/decisions", task.id);
+    let asked = json!({
+        "description": "obrain keeps the data", "rationale": "one engine", "alternatives": ["neo4j"],
+        "chosen_option": "obrain",
+    });
+    let (status, mut first) = api.ask("POST", &of_task, Some(asked)).await;
+    let whole = json!({
+        "id": first["id"], "description": "obrain keeps the data", "rationale": "one engine",
+        "alternatives": ["neo4j"], "chosen_option": "obrain", "decided_by": "agent",
+        "decided_at": first["decided_at"], "status": "proposed", "scar_intensity": 0.0,
+        "sharing_consent": "not_set",
+    });
+    assert_eq!((status, &first), (200, &whole));
+    let says = json!({"task_id": task.id, "description": "obrain keeps the data"});
+    api.told("decision", "created", &first["id"], says, Some(project.id));
+    assert_eq!(api.get(&one(&first)).await, (200, first.clone()));
+
+    // Taken outside any task, about a project.
+    let asked = json!({"description": "this-rs serves the api", "rationale": "one frame", "project_id": project.id});
+    let (status, second) = api.ask("POST", all, Some(asked)).await;
+    assert_eq!((status, &second["alternatives"]), (200, &json!([])));
+    let says = json!({"description": "this-rs serves the api"});
+    api.told("decision", "created", &second["id"], says, Some(project.id));
+
+    // By status, the last taken first, each with its task and its project.
+    let listed = |decision: &Value, task: Option<Uuid>| {
+        let mut item = decision.clone();
+        item["project_id"] = json!(project.id);
+        if let Some(task) = task {
+            item["task_id"] = json!(task);
+        }
+        item
+    };
+    let items = [listed(&second, None), listed(&first, Some(task.id))];
+    let page = |items: &[Value], limit: usize, offset: usize, has_more: bool| {
+        let page = json!({"items": items, "total": 2, "limit": limit, "offset": offset, "has_more": has_more});
+        (200, page)
+    };
+    let proposed = format!("{all}?status=proposed");
+    assert_eq!(api.get(&proposed).await, page(&items, 50, 0, false));
+    let of_project = format!(
+        "{proposed}&project_id={}&workspace_slug=&limit=1",
+        project.id
+    );
+    assert_eq!(api.get(&of_project).await, page(&items[..1], 1, 0, true));
+    let rest = format!("{proposed}&limit=1000&offset=1");
+    assert_eq!(api.get(&rest).await, page(&items[1..], 200, 1, false));
+    let accepted = api.get(&format!("{all}?status=accepted")).await;
+    assert_eq!(accepted.1["items"], json!([]));
+    let unsaid = "status is required (e.g. status=proposed)";
+    assert_eq!(api.get(all).await, error(StatusCode::BAD_REQUEST, unsaid));
+    let whim = api.get(&format!("{all}?status=whim")).await;
+    let unknown = "Invalid decision status: whim";
+    assert_eq!(whim, error(StatusCode::BAD_REQUEST, unknown));
+
+    // What is told changes, the rest stays.
+    let change = json!({"rationale": "one engine, one file", "status": "accepted"});
+    let changed = api.ask("PATCH", &one(&first), Some(change)).await;
+    assert_eq!(changed, (204, Value::Null));
+    api.told("decision", "updated", &first["id"], Value::Null, None);
+    first["rationale"] = json!("one engine, one file");
+    first["status"] = json!("accepted");
+    assert_eq!(api.get(&one(&first)).await, (200, first.clone()));
+
+    // What it changes in the code.
+    let of_first = format!("{}/affects", one(&first));
+    assert_eq!(api.get(&of_first).await, (200, json!([])));
+    api.drawn();
+    let edge = |what: &str| {
+        let of = [json!(what), json!("AFFECTS"), first["id"].clone()];
+        let [what, named, from] = of;
+        [what, named, from, json!("src/a.rs"), json!(project.id)]
+    };
+    let affects =
+        json!({"entity_type": "File", "entity_id": "src/a.rs", "impact_description": "goes"});
+    let affected =
+        json!([{"entity_type": "file", "entity_id": "src/a.rs", "impact_description": "goes"}]);
+    let named = "entity_type=File&entity_id=src/a.rs";
+    let by_query = format!("{of_first}?{named}");
+    let by_path = format!("{of_first}/File/src%2Fa.rs");
+    for erased in [by_query, by_path] {
+        let linked = api.ask("POST", &of_first, Some(affects.clone())).await;
+        assert_eq!(linked, (204, Value::Null));
+        assert_eq!(api.drawn(), [edge("edge_created")]);
+        assert_eq!(api.get(&of_first).await, (200, affected.clone()));
+        let affecting = format!("{all}/affecting?{named}");
+        assert_eq!(api.get(&affecting).await, (200, json!([first])));
+        let refused = api.get(&format!("{affecting}&status=proposed")).await;
+        assert_eq!(refused, (200, json!([])));
+
+        assert_eq!(api.ask("DELETE", &erased, None).await, (204, Value::Null));
+        assert_eq!(api.drawn(), [edge("edge_removed")], "{erased}");
+        assert_eq!(api.get(&of_first).await, (200, json!([])));
+    }
+
+    // By its words.
+    let found = |uri: String| {
+        let api = &api;
+        async move {
+            let (status, found) = api.get(&uri).await;
+            let ids = found.as_array().unwrap().iter().map(|d| d["id"].clone());
+            (status, ids.collect::<Vec<_>>())
+        }
+    };
+    let only = (200, vec![first["id"].clone()]);
+    assert_eq!(found(format!("{all}/search?q=obrain")).await, only);
+    let here = format!("{all}/search?q=obrain&project_slug={}", project.slug);
+    assert_eq!(found(here).await, only);
+    let elsewhere = format!("{all}/search?q=obrain&project_slug=elsewhere");
+    assert_eq!(found(elsewhere).await, (200, vec![]));
+    let nowhere = api
+        .get(&format!("{all}/search?q=obrain&workspace_slug=nowhere"))
+        .await;
+    let none = error(StatusCode::NOT_FOUND, "Workspace not found: nowhere");
+    assert_eq!(nowhere, none);
+    assert_eq!(api.get(&format!("{all}/search")).await.0, 400);
+    assert_eq!(api.get(&format!("{all}/search-semantic")).await.0, 400);
+
+    // Which it replaces.
+    let replaces = |by: &Value, old: &str| format!("{}/supersedes/{old}", one(by));
+    let old = first["id"].as_str().unwrap().to_string();
+    let replaced = api.ask("POST", &replaces(&second, &old), None).await;
+    assert_eq!(replaced, (204, Value::Null));
+    let now = json!({"status": "superseded", "superseded_by": second["id"]});
+    api.told("decision", "updated", &first["id"], now, None);
+    first["status"] = json!("superseded");
+    assert_eq!(api.get(&one(&first)).await, (200, first.clone()));
+    let (status, searched) = api.get(&format!("{all}/search?q=obrain")).await;
+    assert_eq!((status, searched), (200, json!([first])));
+    let told = json!([
+        {"decision": second, "supersedes_chain": [first["id"]], "superseded_by": null},
+        {"decision": first, "superseded_by": second["id"]},
+    ]);
+    let (status, mut timeline) = api.get(&format!("{all}/timeline")).await;
+    timeline[0]["superseded_by"].take();
+    assert_eq!((status, timeline), (200, told.clone()));
+    let of_task = format!("{all}/timeline?task_id={}", task.id);
+    assert_eq!(api.get(&of_task).await, (200, json!([told[1]])));
+    let before = format!("{all}/timeline?to=2020-01-01T00:00:00Z");
+    assert_eq!(api.get(&before).await, (200, json!([])));
+
+    // What is not there.
+    let nobody = Uuid::new_v4();
+    let lost = format!("Decision not found: {nobody}");
+    let refused = api
+        .ask("POST", &replaces(&second, &nobody.to_string()), None)
+        .await;
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &lost));
+    let content = json!({"description": "d", "rationale": "r"});
+    let of_nobody = format!("/api/tasks/{nobody}/decisions");
+    let refused = api.ask("POST", &of_nobody, Some(content.clone())).await;
+    let no_task = format!("Task {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_task));
+    let mut elsewhere = content;
+    elsewhere["project_id"] = json!(nobody);
+    let refused = api.ask("POST", all, Some(elsewhere)).await;
+    let no_project = format!("Project {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_project));
+    let bare = json!({"description": "no reason"});
+    assert_eq!(api.ask("POST", all, Some(bare)).await.0, 422);
+
+    let gone = api.ask("DELETE", &one(&second), None).await;
+    assert_eq!(gone, (204, Value::Null));
+    api.told("decision", "deleted", &second["id"], Value::Null, None);
+    let none = error(StatusCode::NOT_FOUND, "Decision not found");
+    assert_eq!(api.get(&one(&second)).await, none);
+    let searched = api.get(&format!("{all}/search?q=this-rs")).await;
+    assert_eq!(searched, (200, json!([])));
+    assert_eq!(api.get(&format!("{all}/none")).await.0, 400);
 }
