@@ -2436,6 +2436,107 @@ or `warning`.
 `GET` lists the rules of a project (`project_slug`); `DELETE /api/code/topology/rules/{rule_id}` takes one away, and
 answers 404 when it is not there.
 
+### GET /api/code/context-card, /fingerprint -- Protected
+
+What the last analysis measured of a file (`path`, `project_slug`): its card, with how central it is, its community, its
+imports and its calls both ways and the files that change with it; or its fingerprint, 17 numbers that compare from a
+project to another, each with its name. `POST /api/code/context-cards/refresh` (`{project_slug}`) asks for the analysis
+again.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/context-card?project_slug=my-project&path=src/lib.rs"
+```
+
+A file that the graph does not have is a 404; one that was not analysed yet says so, with `error: "no_context_card"`.
+
+### POST /api/code/structural-twins -- Protected
+
+The files of a project that look the most like one: by their surroundings in the graph, their name and their size.
+
+```bash
+curl -X POST http://localhost:8080/api/code/structural-twins \
+  -H "Authorization: Bearer <JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{"project_slug": "my-project", "file_path": "src/api/users.rs", "top_n": 3}'
+```
+
+**Response:**
+```json
+{
+  "file_path": "/home/me/app/src/api/users.rs",
+  "twins": [
+    {
+      "file_path": "/home/me/app/src/api/orders.rs", "similarity": 0.94,
+      "signals": {"fingerprint_similarity": 0.99, "wl_hash_match": 1.0, "name_similarity": 0.7, "size_similarity": 0.98}
+    }
+  ],
+  "total": 119,
+  "returned": 1,
+  "method": "fingerprint_v2"
+}
+```
+
+`POST /api/code/structural-twins/cross-project` (`{workspace_slug, source_project_slug, file_path, top_n}`) looks for them
+in the other projects of a workspace, among the files of the same language: each twin says its `project_slug` and its
+`project_name`.
+
+### POST /api/code/structural-profile, /structural-clusters -- Protected
+
+How far a file is from the most central ones of its project (`{project_slug, file_path}`: `dna`), and the files of a
+project by the place that this gives them (`{project_slug, n_clusters}`, 5 when it is not said).
+
+### GET /api/code/isomorphic, /structural-templates -- Protected
+
+The files of a project that have the same surroundings, together: groups of `min_group_size` files (2 when it is not
+said); and the shapes that it repeats `min_occurrences` times (3 when it is not said), each with five examples and what
+they share.
+
+### POST /api/code/predict-links -- Protected
+
+The links that a project lacks the most plausibly: the pairs of files that have neighbours in common, weighed by these
+neighbours, how often the two change together, how near they are and how alike.
+
+```bash
+curl -X POST http://localhost:8080/api/code/predict-links \
+  -H "Authorization: Bearer <JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{"project_slug": "my-project", "top_n": 5, "min_plausibility": 0.4}'
+```
+
+`POST /api/code/link-plausibility` (`{project_slug, source, target}`) says it of two files.
+
+### POST /api/code/stress-test-node, -edge, -cascade -- Protected
+
+What would come of losing a file (`{project_slug, target_id}`), of losing an import (`{project_slug, from_id, to_id}`),
+or of losing a file and then all those that nothing else imports, step after step (`{project_slug, target_id,
+max_iterations}`). Nothing is written.
+
+```bash
+curl -X POST http://localhost:8080/api/code/stress-test-node \
+  -H "Authorization: Bearer <JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{"project_slug": "my-project", "target_id": "src/lib.rs"}'
+```
+
+**Response:**
+```json
+{
+  "target": "/home/me/app/src/lib.rs",
+  "mode": "node_removal",
+  "resilience_score": 0.97,
+  "orphaned_nodes": 4,
+  "blast_radius": 4,
+  "cascade_depth": 0,
+  "components_before": 2,
+  "components_after": 6,
+  "critical_edges": []
+}
+```
+
+`POST /api/code/find-bridges` (`{project_slug}`) gives the imports that alone hold two parts of the code together, as
+`[importer, imported]`. An import that is not there is a 404.
+
 ### POST /api/code/similar -- Protected
 
 The files that a piece of code looks like the most.

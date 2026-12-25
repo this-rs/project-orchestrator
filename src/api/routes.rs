@@ -7,7 +7,6 @@ use crate::neo4j::traits::*;
 
 use super::auth_handlers;
 use super::chat_handlers;
-use super::code_handlers;
 use super::document_handlers;
 use super::episode_handlers;
 use super::epistemic_handlers;
@@ -790,72 +789,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route("/internal/events", post(handlers::receive_event))
         // EventReactor status
         .route("/api/reactor/status", get(handlers::reactor_status))
-        // ================================================================
-        // Structural DNA
-        // ================================================================
-        .route(
-            "/api/code/structural-profile",
-            post(code_handlers::get_structural_profile),
-        )
-        .route(
-            "/api/code/structural-twins",
-            post(code_handlers::find_structural_twins),
-        )
-        .route(
-            "/api/code/structural-clusters",
-            post(code_handlers::cluster_dna),
-        )
-        .route(
-            "/api/code/structural-twins/cross-project",
-            post(code_handlers::find_cross_project_twins),
-        )
-        // ================================================================
-        // Link Prediction
-        // ================================================================
-        .route(
-            "/api/code/predict-links",
-            post(code_handlers::predict_missing_links),
-        )
-        .route(
-            "/api/code/link-plausibility",
-            post(code_handlers::check_link_plausibility),
-        )
-        // ================================================================
-        // Stress Testing
-        // ================================================================
-        .route(
-            "/api/code/stress-test-node",
-            post(code_handlers::stress_test_node),
-        )
-        .route(
-            "/api/code/stress-test-edge",
-            post(code_handlers::stress_test_edge),
-        )
-        .route(
-            "/api/code/stress-test-cascade",
-            post(code_handlers::stress_test_cascade),
-        )
-        .route("/api/code/find-bridges", post(code_handlers::find_bridges))
-        // ================================================================
-        // Context Cards (GraIL Plan 8)
-        // ================================================================
-        .route(
-            "/api/code/context-card",
-            get(code_handlers::get_context_card),
-        )
-        .route(
-            "/api/code/context-cards/refresh",
-            post(code_handlers::refresh_context_cards),
-        )
-        // ================================================================
-        // WL Fingerprint & Isomorphic Groups (GraIL Plan 7)
-        // ================================================================
-        .route("/api/code/fingerprint", get(code_handlers::get_fingerprint))
-        .route("/api/code/isomorphic", get(code_handlers::find_isomorphic))
-        .route(
-            "/api/code/structural-templates",
-            get(code_handlers::suggest_structural_templates),
-        )
         // ================================================================
         // Feedback (OutcomeTracker — closed-loop learning)
         // ================================================================

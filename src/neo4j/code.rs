@@ -463,7 +463,7 @@ impl Neo4jClient {
     /// `main` on 2026-11-23 (run 45267830143, the `store_conformance` check
     /// `check_project_scoped_suffix_lookup_filters_before_limit`), and it reaches
     /// production as a 500 on `analyze_impact` with a relative target
-    /// (`src/api/code_handlers.rs`).
+    /// (`src/modules/impact.rs`).
     ///
     /// The shape is what has to stay out of reach, not one guessed precondition:
     /// a suffix on the property carrying a uniqueness constraint, with `ORDER BY`

@@ -52,7 +52,7 @@
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
 //! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
 //! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/event_triggers.rs, modules/triggers.rs |
-//! | TopologyRule      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
+//! | TopologyRule      | ✅      | —       | ✅      | —      | —        | —      | —             | modules/topology.rs           |
 //!
 //! ## GraphEvent Coverage
 //!

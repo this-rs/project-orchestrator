@@ -10,6 +10,7 @@ use crate::neo4j::traits::*;
 mod code;
 mod processes;
 mod scores;
+mod shapes;
 mod topology;
 
 use self::code::Call;
@@ -398,6 +399,7 @@ pub struct MockGraphStore {
     pub processes_purged_for: RwLock<Vec<Uuid>>,
     pub processes: RwLock<HashMap<String, processes::KeptProcess>>,
     pub file_scores: RwLock<HashMap<String, scores::FileScores>>,
+    pub file_shapes: RwLock<HashMap<String, shapes::FileShape>>,
     pub note_anchors: RwLock<HashMap<Uuid, Vec<NoteAnchor>>>,
     pub note_supersedes: RwLock<HashMap<Uuid, Uuid>>,
     pub users: RwLock<HashMap<Uuid, UserNode>>,
@@ -784,6 +786,7 @@ impl MockGraphStore {
             processes_purged_for: RwLock::new(Vec::new()),
             processes: RwLock::new(HashMap::new()),
             file_scores: RwLock::new(HashMap::new()),
+            file_shapes: RwLock::new(HashMap::new()),
             note_anchors: RwLock::new(HashMap::new()),
             note_supersedes: RwLock::new(HashMap::new()),
             users: RwLock::new(HashMap::new()),
@@ -7354,6 +7357,7 @@ impl CodeStore for MockGraphStore {
     async fn delete_file(&self, path: &str) -> Result<()> {
         self.files.write().await.remove(path);
         self.file_scores.write().await.remove(path);
+        self.file_shapes.write().await.remove(path);
         // Remove from project_files
         let mut pf = self.project_files.write().await;
         for paths in pf.values_mut() {
@@ -11004,11 +11008,11 @@ impl CommitStore for MockGraphStore {
 
     async fn get_co_change_graph(
         &self,
-        _project_id: Uuid,
-        _min_count: i64,
-        _limit: i64,
+        project_id: Uuid,
+        min_count: i64,
+        limit: i64,
     ) -> Result<Vec<CoChangePair>> {
-        Ok(vec![])
+        Ok(self.together_in(project_id, min_count, limit).await)
     }
 
     async fn get_file_co_changers(
@@ -15479,38 +15483,48 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn batch_update_structural_dna(
         &self,
-        _updates: &[crate::graph::models::StructuralDnaUpdate],
+        updates: &[crate::graph::models::StructuralDnaUpdate],
     ) -> anyhow::Result<()> {
-        // Mock: structural DNA not stored separately in tests
+        self.write_shapes(updates, |u| &u.path, |shape, u| shape.dna = u.dna.clone())
+            .await;
         Ok(())
     }
 
     async fn batch_update_structural_fingerprints(
         &self,
-        _updates: &[crate::graph::models::StructuralFingerprintUpdate],
+        updates: &[crate::graph::models::StructuralFingerprintUpdate],
     ) -> anyhow::Result<()> {
-        // Mock: structural fingerprints not stored separately in tests
+        let write = |shape: &mut shapes::FileShape, u: &_| {
+            let u: &crate::graph::models::StructuralFingerprintUpdate = u;
+            shape.fingerprint = u.fingerprint.clone();
+        };
+        self.write_shapes(updates, |u| &u.path, write).await;
         Ok(())
     }
 
     async fn get_project_structural_fingerprints(
         &self,
-        _project_id: &str,
+        project_id: &str,
     ) -> anyhow::Result<Vec<(String, Vec<f64>)>> {
-        // Mock: no structural fingerprints in tests by default
-        Ok(vec![])
+        let written = |shape: &shapes::FileShape| Some(shape.fingerprint.clone());
+        let mut written = self.shapes_of(project_id, written).await;
+        written.retain(|(_, fingerprint)| !fingerprint.is_empty());
+        Ok(written)
     }
 
     async fn get_project_file_signals(
         &self,
         project_id: &str,
     ) -> anyhow::Result<Vec<crate::graph::models::FileSignalRecord>> {
-        // Mock: none unless a test seeded `file_signals`.
-        let signals = self.file_signals.read().await;
-        Ok(Uuid::parse_str(project_id)
+        // Those that a test seeded, or what the analysis wrote.
+        let seeded = self.file_signals.read().await;
+        let seeded = Uuid::parse_str(project_id)
             .ok()
-            .and_then(|id| signals.get(&id).cloned())
-            .unwrap_or_default())
+            .and_then(|id| seeded.get(&id).cloned());
+        match seeded {
+            Some(seeded) => Ok(seeded),
+            None => Ok(self.signals_of(project_id).await),
+        }
     }
 
     async fn write_predicted_links(
@@ -15524,19 +15538,22 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_project_structural_dna(
         &self,
-        _project_id: &str,
+        project_id: &str,
     ) -> anyhow::Result<Vec<(String, Vec<f64>)>> {
-        // Mock: no structural DNA in tests by default
-        Ok(vec![])
+        let written = |shape: &shapes::FileShape| Some(shape.dna.clone());
+        let mut written = self.shapes_of(project_id, written).await;
+        written.retain(|(_, dna)| !dna.is_empty());
+        Ok(written)
     }
 
     async fn get_file_structural_dna(
         &self,
-        _project_id: &str,
-        _path: &str,
+        project_id: &str,
+        path: &str,
     ) -> anyhow::Result<Option<Vec<f64>>> {
-        // Mock: no structural DNA in tests by default
-        Ok(None)
+        let all = self.get_project_structural_dna(project_id).await?;
+        let its = all.into_iter().find(|(file, _)| file == path);
+        Ok(its.map(|(_, dna)| dna))
     }
 
     async fn get_import_edges_among(
@@ -16011,52 +16028,73 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn batch_save_context_cards(
         &self,
-        _cards: &[crate::graph::models::ContextCard],
+        cards: &[crate::graph::models::ContextCard],
     ) -> anyhow::Result<()> {
-        // Mock: no-op (context cards not persisted in mock store)
+        self.write_shapes(
+            cards,
+            |card| &card.path,
+            |shape, card| shape.card = Some(card.clone()),
+        )
+        .await;
         Ok(())
     }
 
     async fn invalidate_context_cards(
         &self,
-        _paths: &[String],
+        paths: &[String],
         _project_id: &str,
     ) -> anyhow::Result<()> {
-        // Mock: no-op (no context cards to invalidate in mock store)
+        // The cards of the files that these import or that import them too.
+        let imports = self.import_relationships.read().await;
+        let around = imports.iter().flat_map(|(from, to)| {
+            let named = |file: &String| paths.contains(file);
+            let leans = to.iter().any(named).then_some(from);
+            let leant_on = to.iter().filter(move |_| paths.contains(from));
+            leans.into_iter().chain(leant_on)
+        });
+        let around: std::collections::HashSet<&String> = around.chain(paths).collect();
+        let mut written = self.file_shapes.write().await;
+        for (path, shape) in written.iter_mut() {
+            if let Some(card) = shape.card.as_mut().filter(|_| around.contains(path)) {
+                card.cc_version = -1;
+            }
+        }
         Ok(())
     }
 
     async fn get_context_card(
         &self,
-        _path: &str,
-        _project_id: &str,
+        path: &str,
+        project_id: &str,
     ) -> anyhow::Result<Option<crate::graph::models::ContextCard>> {
-        // Mock: no context cards stored
-        Ok(None)
+        Ok(self.card_of(path, project_id).await)
     }
 
     async fn get_context_cards_batch(
         &self,
-        _paths: &[String],
-        _project_id: &str,
+        paths: &[String],
+        project_id: &str,
     ) -> anyhow::Result<Vec<crate::graph::models::ContextCard>> {
-        // Mock: no context cards stored
-        Ok(Vec::new())
+        let cards = self.shapes_of(project_id, |shape| shape.card.clone()).await;
+        let asked = cards.into_iter().filter(|(path, _)| paths.contains(path));
+        Ok(asked.map(|(_, card)| card).collect())
     }
 
     async fn find_isomorphic_groups(
         &self,
-        _project_id: &str,
-        _min_group_size: usize,
+        project_id: &str,
+        min_group_size: usize,
     ) -> anyhow::Result<Vec<crate::graph::models::IsomorphicGroup>> {
-        // Mock: the groups declared with `isomorphic_groups` (none by default)
-        Ok(self.isomorphic_groups.read().await.clone())
+        // Those that a test declared, or what the analysis wrote.
+        let declared = self.isomorphic_groups.read().await;
+        match declared.is_empty() {
+            false => Ok(declared.clone()),
+            true => Ok(self.alike_in(project_id, min_group_size).await),
+        }
     }
 
-    async fn has_context_cards(&self, _project_id: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .mock_has_context_cards
-            .load(std::sync::atomic::Ordering::Relaxed))
+    async fn has_context_cards(&self, project_id: &str) -> anyhow::Result<bool> {
+        Ok(self.has_cards(project_id).await)
     }
 
     async fn get_note_embeddings_for_project(

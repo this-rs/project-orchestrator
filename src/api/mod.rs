@@ -9,7 +9,6 @@ pub mod auth_handlers;
 pub mod chat_handlers;
 #[cfg(test)]
 mod chat_times_tests;
-pub mod code_handlers;
 #[cfg(test)]
 mod decision_global_tests;
 pub mod document_handlers;

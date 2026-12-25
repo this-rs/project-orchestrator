@@ -51,6 +51,7 @@ mod rfcs;
 mod roadmap;
 mod runner_feedback;
 mod skills;
+mod structure;
 mod tasks;
 mod topology;
 mod triggers;
@@ -131,6 +132,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         impact::domain(state),
         analyses::domain(state),
         topology::domain(state),
+        structure::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

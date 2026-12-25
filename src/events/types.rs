@@ -74,7 +74,7 @@ pub enum EntityType {
     AnalysisProfile,
     /// Automated plan trigger (schedule/webhook/event) — emitters: modules/event_triggers.rs, modules/triggers.rs (Created, Updated, Deleted)
     Trigger,
-    /// Graph topology constraint rule — emitters: code_handlers.rs (Created, Deleted)
+    /// Graph topology constraint rule — emitters: modules/topology.rs (Created, Deleted)
     TopologyRule,
     /// Lifecycle hook (automatic action on status change) — emitters: modules/lifecycle_hooks.rs (Created, Updated, Deleted)
     LifecycleHook,
