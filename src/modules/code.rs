@@ -85,11 +85,14 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     ]
 }
 
-type Server = State<OrchestratorState>;
-type Answer<T> = Result<Json<T>>;
+pub(super) type Server = State<OrchestratorState>;
+pub(super) type Answer<T> = Result<Json<T>>;
 
 /// The project that a request names, if it names one.
-async fn asked(store: &dyn GraphStore, slug: &Option<String>) -> Result<Option<ProjectNode>> {
+pub(super) async fn asked(
+    store: &dyn GraphStore,
+    slug: &Option<String>,
+) -> Result<Option<ProjectNode>> {
     match slug {
         Some(slug) => Ok(Some(project(store, slug).await?)),
         None => Ok(None),
@@ -113,7 +116,11 @@ async fn part(
 }
 
 /// A path as the graph keeps it: from the directory of its project, when it does not start from the root.
-async fn kept_at(code: &Orchestrator, project: &ProjectNode, path: &str) -> Result<String> {
+pub(super) async fn kept_at(
+    code: &Orchestrator,
+    project: &ProjectNode,
+    path: &str,
+) -> Result<String> {
     let policy = code.path_policy(project.id).await?;
     let root = project.expanded_root_path();
     Ok(graph_file_path(path, root.as_deref(), &policy))
@@ -280,7 +287,7 @@ const MOST_LISTED: usize = 6;
 /// A file of 1 or 2 is of `project`, when it is given: with a directory inside that of another project, a path from the
 /// outer one can name a file of the inner one. The answer is a 404 otherwise. To say that nothing depends on a file
 /// that the graph does not have would be believed.
-pub(crate) async fn file_named(
+pub(super) async fn file_named(
     store: &dyn GraphStore,
     path: &str,
     project: Option<(Uuid, &str)>,
@@ -508,6 +515,22 @@ struct Calls {
     callee_details: Vec<Call>,
 }
 
+/// Where the functions of this name are: one place at least. To say that nothing calls a function that the graph does not
+/// have would be believed.
+pub(super) async fn functions_named(
+    store: &dyn GraphStore,
+    name: &str,
+    project: Option<&ProjectNode>,
+) -> Result<Vec<FunctionPlaceNode>> {
+    let places = store.find_functions(name, project.map(|p| p.id)).await?;
+    if places.is_empty() {
+        let of = project.map(|project| format!(" of project '{}'", project.slug));
+        let why = format!("No function '{name}' in the code{}", of.unwrap_or_default());
+        return Err(AppError::NotFound(why));
+    }
+    Ok(places)
+}
+
 async fn calls(State(state): Server, Query(of): Query<Function>) -> Answer<Calls> {
     let store = state.orchestrator.neo4j();
     let (callers, callees) = match of.direction.as_deref().unwrap_or("both") {
@@ -519,17 +542,11 @@ async fn calls(State(state): Server, Query(of): Query<Function>) -> Answer<Calls
             return Err(AppError::BadRequest(why));
         }
     };
-    let project = asked(store, &of.project_slug)
-        .await?
-        .map(|project| project.id);
+    let project = asked(store, &of.project_slug).await?;
     let name = of.function;
-    let defined_in = store.find_functions(&name, project).await?;
-    let Some(first) = defined_in.first().cloned() else {
-        // Nothing calls it, and it calls nothing, would be believed.
-        let of = of.project_slug.map(|slug| format!(" of project '{slug}'"));
-        let why = format!("No function '{name}' in the code{}", of.unwrap_or_default());
-        return Err(AppError::NotFound(why));
-    };
+    let defined_in = functions_named(store, &name, project.as_ref()).await?;
+    let project = project.map(|project| project.id);
+    let first = defined_in[0].clone();
     let depth = of.depth.unwrap_or(2).clamp(1, FARTHEST);
     let sure = |found: Vec<(String, String, f64, String)>| {
         let call = |(name, file_path, confidence, reason)| Call {
@@ -540,6 +557,10 @@ async fn calls(State(state): Server, Query(of): Query<Function>) -> Answer<Calls
         };
         found.into_iter().map(call).collect()
     };
+    let names = |functions: Vec<(String, String)>| {
+        let names = functions.into_iter().map(|(name, _)| name);
+        names.collect()
+    };
     let mut calls = Calls {
         file_path: first.file_path,
         line: first.line,
@@ -549,12 +570,12 @@ async fn calls(State(state): Server, Query(of): Query<Function>) -> Answer<Calls
     };
     if callers {
         let all = store.get_function_callers_by_name(&name, depth, project);
-        calls.callers = all.await?;
+        calls.callers = names(all.await?);
         calls.caller_details = sure(store.get_callers_with_confidence(&name, project).await?);
     }
     if callees {
         let all = store.get_function_callees_by_name(&name, depth, project);
-        calls.callees = all.await?;
+        calls.callees = names(all.await?);
         calls.callee_details = sure(store.get_callees_with_confidence(&name, project).await?);
     }
     calls.name = name;

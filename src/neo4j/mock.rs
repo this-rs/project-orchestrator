@@ -2402,94 +2402,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_find_callers_basic() {
-        let store = MockGraphStore::new();
-        let project = test_project();
-        seed_project(
-            &store,
-            &project,
-            &[("src/lib.rs", &["caller_a", "caller_b", "target"])],
-        )
-        .await;
-
-        store
-            .create_call_relationship(
-                "src/lib.rs::caller_a",
-                "target",
-                Some(project.id),
-                0.50,
-                "unscored",
-            )
-            .await
-            .unwrap();
-        store
-            .create_call_relationship(
-                "src/lib.rs::caller_b",
-                "target",
-                Some(project.id),
-                0.50,
-                "unscored",
-            )
-            .await
-            .unwrap();
-
-        let callers = store
-            .find_callers("src/lib.rs::target", None)
-            .await
-            .unwrap();
-        assert_eq!(callers.len(), 2);
-
-        let names: Vec<&str> = callers.iter().map(|f| f.name.as_str()).collect();
-        assert!(names.contains(&"caller_a"));
-        assert!(names.contains(&"caller_b"));
-    }
-
-    #[tokio::test]
-    async fn test_find_callers_scoped_by_project() {
-        let store = MockGraphStore::new();
-        let project_a = test_project_named("project-a");
-        let project_b = test_project_named("project-b");
-
-        seed_project(
-            &store,
-            &project_a,
-            &[("a/src/lib.rs", &["caller_a", "target"])],
-        )
-        .await;
-        seed_project(
-            &store,
-            &project_b,
-            &[("b/src/lib.rs", &["caller_b", "target"])],
-        )
-        .await;
-
-        // Both call "target" but via None (unscoped create)
-        store
-            .create_call_relationship("a/src/lib.rs::caller_a", "target", None, 0.50, "unscored")
-            .await
-            .unwrap();
-        store
-            .create_call_relationship("b/src/lib.rs::caller_b", "target", None, 0.50, "unscored")
-            .await
-            .unwrap();
-
-        // Scoped to project_a: only caller_a
-        let callers_a = store
-            .find_callers("a/src/lib.rs::target", Some(project_a.id))
-            .await
-            .unwrap();
-        assert_eq!(callers_a.len(), 1);
-        assert_eq!(callers_a[0].name, "caller_a");
-
-        // Unscoped: both callers
-        let callers_all = store
-            .find_callers("a/src/lib.rs::target", None)
-            .await
-            .unwrap();
-        assert_eq!(callers_all.len(), 2);
-    }
-
-    #[tokio::test]
     async fn test_get_function_callers_by_name_scoped() {
         let store = MockGraphStore::new();
         let project_a = test_project_named("project-a");
@@ -2522,8 +2434,8 @@ mod tests {
             .get_function_callers_by_name("target", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callers.len(), 1);
-        assert!(callers[0].contains("caller_a"));
+        let place = |name: &str, file: &str| (name.to_string(), file.to_string());
+        assert_eq!(callers, [place("caller_a", "a/src/lib.rs")]);
 
         // Unscoped: both
         let callers_all = store
@@ -2566,8 +2478,7 @@ mod tests {
             .get_function_callees_by_name("process", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callees.len(), 1);
-        assert_eq!(callees[0], "helper");
+        assert_eq!(callees, [("helper".into(), "a/src/lib.rs".into())]);
 
         // Unscoped: callees from both process functions
         let callees_all = store
@@ -2752,14 +2663,15 @@ mod tests {
             .get_function_callers_by_name("validate", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callers_a, ["handle_request"]);
+        let handler = |file: &str| ("handle_request".to_string(), file.to_string());
+        assert_eq!(callers_a, [handler("a/src/handler.rs")]);
 
         // Verify: callers scoped to project B = only handle_request from B
         let callers_b = store
             .get_function_callers_by_name("validate", 2, Some(project_b.id))
             .await
             .unwrap();
-        assert_eq!(callers_b, ["handle_request"]);
+        assert_eq!(callers_b, [handler("b/src/handler.rs")]);
 
         // Verify: caller_count scoped
         let count_a = store
@@ -8300,9 +8212,9 @@ impl CodeStore for MockGraphStore {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let calls = self.calls_around(function_name, true, depth, project_id);
-        Ok(calls.await.into_iter().map(|call| call.name).collect())
+        Ok(calls.await.into_iter().map(Call::place).collect())
     }
 
     async fn get_function_callees_by_name(
@@ -8310,9 +8222,9 @@ impl CodeStore for MockGraphStore {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let calls = self.calls_around(function_name, false, depth, project_id);
-        Ok(calls.await.into_iter().map(|call| call.name).collect())
+        Ok(calls.await.into_iter().map(Call::place).collect())
     }
 
     async fn get_callers_with_confidence(
@@ -11068,41 +10980,6 @@ impl CommitStore for MockGraphStore {
         }
 
         Ok(result)
-    }
-
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>> {
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-        // Extract function name from id
-        let func_name = function_id.rsplit("::").next().unwrap_or(function_id);
-
-        // If project_id provided, get the set of file paths belonging to this project
-        let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
-            let pf = self.project_files.read().await;
-            Some(pf.get(&pid).cloned().unwrap_or_default())
-        } else {
-            None
-        };
-
-        let mut callers = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if callees.contains(&func_name.to_string()) {
-                if let Some(f) = functions.get(caller_id) {
-                    // If scoped by project, only include callers whose file is in the project
-                    if let Some(ref paths) = project_file_paths {
-                        if !paths.contains(&f.file_path) {
-                            continue;
-                        }
-                    }
-                    callers.push(f.clone());
-                }
-            }
-        }
-        Ok(callers)
     }
 
     // ========================================================================

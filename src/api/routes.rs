@@ -791,15 +791,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // EventReactor status
         .route("/api/reactor/status", get(handlers::reactor_status))
         // ================================================================
-        // Impact analysis (the rest of the code: src/modules/code.rs)
-        // ================================================================
-        .route("/api/code/impact", get(code_handlers::analyze_impact))
-        // Multi-signal impact fusion (Plan 4)
-        .route(
-            "/api/code/impact/multi",
-            get(code_handlers::analyze_impact_v2),
-        )
-        // ================================================================
         // Structural Analytics
         // ================================================================
         .route(
@@ -852,10 +843,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/code/communities/enrich",
             post(code_handlers::enrich_communities),
         )
-        // ================================================================
-        // Bridge Subgraph (GraIL)
-        // ================================================================
-        .route("/api/code/bridge", get(code_handlers::get_bridge))
         // ================================================================
         // Topological Firewall (GraIL Plan 3)
         // ================================================================
@@ -940,13 +927,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/code/structural-templates",
             get(code_handlers::suggest_structural_templates),
-        )
-        // ================================================================
-        // Implementation Planner
-        // ================================================================
-        .route(
-            "/api/code/plan-implementation",
-            post(code_handlers::plan_implementation),
         )
         // ================================================================
         // Feedback (OutcomeTracker — closed-loop learning)

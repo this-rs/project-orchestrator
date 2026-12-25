@@ -197,7 +197,7 @@ async fn callers_by_line(store: &ObrainGraphStore, file: &str) -> Vec<(String, u
     let mut lines = Vec::new();
     for f in store.get_file_functions_summary(file).await.unwrap() {
         let id = format!("{file}:{}:{}", f.name, f.line);
-        let callers = store.find_callers(&id, None).await.unwrap().len();
+        let callers = store.appelantes_pour_essai(&id).await.unwrap().len();
         lines.push((f.name, f.line, callers));
     }
     lines
@@ -249,7 +249,7 @@ async fn a_function_that_moved_keeps_its_node_and_its_callers() {
     assert_eq!(summary.signature, format!("async fn {start}(mode: u8)"));
     assert_eq!(
         store
-            .find_callers(&id_of(&changed), None)
+            .appelantes_pour_essai(&id_of(&changed))
             .await
             .unwrap()
             .len(),
@@ -1735,15 +1735,20 @@ async fn a_directory_is_synced_edited_and_synced_again() {
     let path = |name: &str| root.join("src").join(name).to_string_lossy().into_owned();
 
     assert_eq!(sync().await, (3, 0, 0));
+    let called = |name: &str, file: &str| (name.to_string(), path(file));
     let callers = store
         .get_function_callers_by_name("start_engine", 1, here)
         .await;
-    assert_eq!(callers.unwrap(), ["drive"]);
+    assert_eq!(callers.unwrap(), [called("drive", "usage.rs")]);
     let callers = store
         .get_function_callers_by_name("warm_up", 2, here)
         .await
         .unwrap();
-    assert_eq!(callers, ["start_engine", "drive"], "the nearest first");
+    let nearest = [
+        called("start_engine", "lib.rs"),
+        called("drive", "usage.rs"),
+    ];
+    assert_eq!(callers, nearest, "the nearest first");
     let traits = store.get_type_traits("Engine").await.unwrap();
     assert_eq!(traits, ["Pilot"]);
     let names = store.get_file_symbol_names(&path("lib.rs")).await.unwrap();
@@ -1777,7 +1782,7 @@ async fn a_directory_is_synced_edited_and_synced_again() {
         .await;
     assert_eq!(
         callers.unwrap(),
-        ["drive"],
+        [called("drive", "usage.rs")],
         "from a file that was not read again"
     );
     let functions = store

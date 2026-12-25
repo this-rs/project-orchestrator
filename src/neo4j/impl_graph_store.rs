@@ -775,7 +775,7 @@ impl CodeStore for Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<Vec<(String, String)>> {
         self.get_function_callers_by_name(function_name, depth, project_id)
             .await
     }
@@ -785,7 +785,7 @@ impl CodeStore for Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<Vec<(String, String)>> {
         self.get_function_callees_by_name(function_name, depth, project_id)
             .await
     }
@@ -1476,14 +1476,6 @@ impl CommitStore for Neo4jClient {
         project_id: Option<Uuid>,
     ) -> anyhow::Result<Vec<String>> {
         self.find_impacted_files(file_path, depth, project_id).await
-    }
-
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> anyhow::Result<Vec<FunctionNode>> {
-        self.find_callers(function_id, project_id).await
     }
 
     // ========================================================================

@@ -1309,7 +1309,7 @@ impl CodeStore for ObrainGraphStore {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         self.appels_par_nom(function_name, Direction::Incoming, depth, project_id)
             .await
     }
@@ -1319,7 +1319,7 @@ impl CodeStore for ObrainGraphStore {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         self.appels_par_nom(function_name, Direction::Outgoing, depth, project_id)
             .await
     }

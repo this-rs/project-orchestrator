@@ -32,6 +32,7 @@
 //! - [`transverse`] — what belongs to no project
 //! - [`overview`] — what is known of a project, in numbers; [`projection`], its notes as points
 //! - [`layout`] — how its code is laid out: languages, modules, files that nothing is linked to
+//! - [`impact`] — what a change to the code may touch, and how risky it is
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -47,6 +48,7 @@ pub mod extraction;
 pub mod features;
 pub mod guard;
 pub mod health;
+pub mod impact;
 pub mod layout;
 pub mod models;
 pub mod neighborhood;

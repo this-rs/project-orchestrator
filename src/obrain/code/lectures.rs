@@ -515,30 +515,31 @@ impl ObrainGraphStore {
     // The calls
     // ------------------------------------------------------------------------
 
-    /// The names of the functions that the calls lead to, or come from, within `pas` steps: the nearest
-    /// first, then by file and name. One per name and file; the start and the end are in the project.
+    /// The functions that the calls lead to, or come from, within `pas` steps: the nearest first, then by file and name.
+    /// The name and the file of each, once; the start and the end are in the project.
     pub(super) async fn appels_par_nom(
         &self,
         nom: &str,
         sens: Direction,
         pas: u32,
         projet: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
             move |etat| Ok(noms_et_portee(etat, projet)),
             move |db, (noms, fichiers)| {
                 let departs = fonctions_nommees(db, &noms, &nom, &fichiers);
-                let mut dits: HashSet<(String, String)> = HashSet::new();
-                let mut noms = Vec::new();
+                let mut dites = HashSet::new();
+                let mut fonctions = Vec::new();
                 for noeud in atteints(db, &departs, sens, APPELLE, pas) {
                     let nom = texte(db, noeud, "name").unwrap_or_default();
                     let fichier = texte(db, noeud, "file_path").unwrap_or_default();
-                    if dans(&fichiers, &fichier) && dits.insert((nom.clone(), fichier)) {
-                        noms.push(nom);
+                    let fonction = (nom, fichier);
+                    if dans(&fichiers, &fonction.1) && dites.insert(fonction.clone()) {
+                        fonctions.push(fonction);
                     }
                 }
-                Ok(noms)
+                Ok(fonctions)
             },
         )
         .await
@@ -626,32 +627,17 @@ impl ObrainGraphStore {
         .await
     }
 
-    /// The functions that call a function, by file and by line.
-    pub(in crate::obrain) async fn appelantes(
-        &self,
-        id: &str,
-        projet: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>> {
+    /// The functions that call this one, and not those of its name: for the tests of what a function is.
+    pub async fn appelantes_pour_essai(&self, id: &str) -> Result<Vec<FunctionNode>> {
         let id = id.to_string();
         let de_l_id = id.clone();
         self.lire_le_graphe(
-            move |etat| Ok((fichiers_possibles(etat, &de_l_id), portee(etat, projet))),
-            move |db, (fichiers, portee)| {
+            move |etat| Ok(fichiers_possibles(etat, &de_l_id)),
+            move |db, fichiers| {
                 let appelee = designe(db, &fichiers, Genre::Fonction, &id);
                 let appelantes = appelee.map(|n| voisins(db, n, Direction::Incoming, APPELLE));
                 let appelantes = appelantes.into_iter().flatten();
-                let mut appelantes = appelantes
-                    .map(|(n, _)| fonction(db, n))
-                    .collect::<Result<Vec<_>>>()?;
-                appelantes.retain(|f| dans(&portee, &f.file_path));
-                appelantes.sort_by(|a, b| {
-                    (&a.file_path, a.line_start, &a.name).cmp(&(
-                        &b.file_path,
-                        b.line_start,
-                        &b.name,
-                    ))
-                });
-                Ok(appelantes)
+                appelantes.map(|(n, _)| fonction(db, n)).collect()
             },
         )
         .await

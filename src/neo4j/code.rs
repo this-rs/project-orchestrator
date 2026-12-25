@@ -3393,7 +3393,7 @@ impl Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let q = match project_id {
             Some(pid) => query(&format!(
                 r#"
@@ -3401,6 +3401,7 @@ impl Neo4jClient {
                 MATCH (caller:Function)-[:CALLS*1..{}]->(f)
                 WHERE EXISTS {{ MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }}
                 RETURN DISTINCT caller.name AS name, caller.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3411,6 +3412,7 @@ impl Neo4jClient {
                 MATCH (f:Function {{name: $name}})
                 MATCH (caller:Function)-[:CALLS*1..{}]->(f)
                 RETURN DISTINCT caller.name AS name, caller.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3421,8 +3423,8 @@ impl Neo4jClient {
         let mut callers = Vec::new();
 
         while let Some(row) = result.next().await? {
-            if let Ok(name) = row.get::<String>("name") {
-                callers.push(name);
+            if let (Ok(name), Ok(file)) = (row.get("name"), row.get("file")) {
+                callers.push((name, file));
             }
         }
 
@@ -3436,7 +3438,7 @@ impl Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let q = match project_id {
             Some(pid) => query(&format!(
                 r#"
@@ -3444,6 +3446,7 @@ impl Neo4jClient {
                 MATCH (f)-[:CALLS*1..{}]->(callee:Function)
                 WHERE EXISTS {{ MATCH (callee)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }}
                 RETURN DISTINCT callee.name AS name, callee.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3454,6 +3457,7 @@ impl Neo4jClient {
                 MATCH (f:Function {{name: $name}})
                 MATCH (f)-[:CALLS*1..{}]->(callee:Function)
                 RETURN DISTINCT callee.name AS name, callee.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3464,8 +3468,8 @@ impl Neo4jClient {
         let mut callees = Vec::new();
 
         while let Some(row) = result.next().await? {
-            if let Ok(name) = row.get::<String>("name") {
-                callees.push(name);
+            if let (Ok(name), Ok(file)) = (row.get("name"), row.get("file")) {
+                callees.push((name, file));
             }
         }
 
@@ -4107,61 +4111,6 @@ impl Neo4jClient {
         }
 
         Ok(paths)
-    }
-
-    /// Find all functions that call a given function
-    pub async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>> {
-        let q = match project_id {
-            Some(pid) => query(
-                r#"
-                MATCH (caller:Function)-[:CALLS]->(f:Function {id: $id})
-                WHERE EXISTS {
-                    MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p:Project {id: $project_id})
-                }
-                RETURN caller
-                "#,
-            )
-            .param("id", function_id)
-            .param("project_id", pid.to_string()),
-            None => query(
-                r#"
-                MATCH (caller:Function)-[:CALLS]->(f:Function {id: $id})
-                RETURN caller
-                "#,
-            )
-            .param("id", function_id),
-        };
-
-        let mut result = self.graph.execute(q).await?;
-        let mut functions = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let node: neo4rs::Node = row.get("caller")?;
-            functions.push(FunctionNode {
-                name: node.get("name")?,
-                visibility: Visibility::Private, // Simplified for now
-                params: vec![],
-                return_type: node.get("return_type").ok(),
-                generics: vec![],
-                is_async: node.get("is_async").unwrap_or(false),
-                is_unsafe: node.get("is_unsafe").unwrap_or(false),
-                complexity: unsigned(node.get::<i64>("complexity").unwrap_or(0), u32::MAX),
-                file_path: node.get("file_path")?,
-                line_start: unsigned(node.get::<i64>("line_start")?, u32::MAX),
-                line_end: unsigned(node.get::<i64>("line_end")?, u32::MAX),
-                docstring: node.get("docstring").ok(),
-                owner: node
-                    .get::<String>("owner_type")
-                    .ok()
-                    .map(|t| SymbolOwner::new(t, node.get::<String>("owner_trait").ok())),
-            });
-        }
-
-        Ok(functions)
     }
 
     /// Batch upsert Process nodes using UNWIND + MERGE.

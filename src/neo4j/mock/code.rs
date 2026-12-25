@@ -11,13 +11,18 @@ use crate::neo4j::models::{FunctionNode, SymbolReferenceNode};
 
 /// A function that a walk through the calls reaches, and the last call that leads to it.
 pub(super) struct Call {
-    pub(super) name: String,
+    name: String,
     file: String,
     confidence: f64,
     reason: String,
 }
 
 impl Call {
+    /// Its name, and its file.
+    pub(super) fn place(self) -> (String, String) {
+        (self.name, self.file)
+    }
+
     pub(super) fn said(self) -> (String, String, f64, String) {
         (self.name, self.file, self.confidence, self.reason)
     }
