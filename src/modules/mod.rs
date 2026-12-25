@@ -57,6 +57,7 @@ pub mod resources;
 mod rfcs;
 mod roadmap;
 mod runner_feedback;
+mod sharing;
 mod skills;
 mod structure;
 mod tasks;
@@ -149,6 +150,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         reasoning::domain(state),
         trajectories::domain(state),
         neural_routing::domain(state),
+        sharing::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

@@ -113,7 +113,7 @@ fn manager(state: &OrchestratorState) -> &NoteManager {
     state.orchestrator.note_manager()
 }
 
-fn lost(id: Uuid) -> AppError {
+pub(super) fn lost(id: Uuid) -> AppError {
     AppError::NotFound(format!("Note {id} not found"))
 }
 

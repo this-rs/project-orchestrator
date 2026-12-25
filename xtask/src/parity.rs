@@ -23,10 +23,14 @@
 //! memory and compares; `--write` regenerates the file (refused when `CI` is
 //! set, so a pipeline can never bless its own drift).
 //!
+//! `--check` also reads every path of the API that a tool asks for: one that no
+//! route serves is an action that fails, whatever the agent says.
+//!
 //! Exit codes: 0 = the inventory and the source agree, 1 = a divergence was
-//! CONSTATED (a route or an action added, removed or changed, or the inventory
-//! is missing), 2 = could not verify (source unreadable, the parser no longer
-//! understands the source, no route and no action found, bad arguments).
+//! CONSTATED (a route or an action added, removed or changed, a tool that asks
+//! what nobody serves, or the inventory is missing), 2 = could not verify
+//! (source unreadable, the parser no longer understands the source, no route and
+//! no action found, bad arguments).
 //!
 //! What it does NOT prove: that the router serves what the file says, nor that
 //! any response body agrees with anything. That is the replay
@@ -639,6 +643,85 @@ pub fn parse_mega_actions(src: &str) -> Result<Vec<McpAction>, String> {
 }
 
 // ============================================================================
+// What the tools ask
+// ============================================================================
+
+/// One path that a tool asks for, as the source writes it: `{…}` is what the agent gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// `None` when the literal is no argument of a verb: its path alone is checked.
+    pub method: Option<String>,
+    pub path: String,
+    pub line: usize,
+}
+
+/// Every literal of the tools that is a path of the API. A method of their transport says its verb first
+/// (`get_with_query`, `delete_with_body`).
+pub fn parse_tool_calls(src: &str) -> Vec<ToolCall> {
+    // A function for the tests may stand among the tools: the tests themselves start at the first attribute that is
+    // not indented.
+    let code = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+    let toks = tokenize(code);
+    let mut calls = Vec::new();
+    for (k, tok) in toks.iter().enumerate() {
+        let written = str_content(tok.text(code));
+        if tok.kind != TokKind::Str || !written.starts_with("/api/") {
+            continue;
+        }
+        // `.get("…")`, `.get(&format!("…"))`.
+        let wraps = |t: &&Tok| {
+            t.is_punct('(') || t.is_punct('&') || t.is_punct('!') || t.is_ident(code, "format")
+        };
+        let mut before = toks[..k].iter().rev().skip_while(wraps);
+        let name = before.next().map(|t| t.text(code)).unwrap_or_default();
+        let verb = name.split('_').next().unwrap_or_default();
+        let called = before.next().is_some_and(|t| t.is_punct('.'));
+        calls.push(ToolCall {
+            method: (called && VERBS.contains(&verb)).then(|| verb.to_uppercase()),
+            path: written.split('?').next().unwrap_or_default().to_string(),
+            line: tok.line,
+        });
+    }
+    calls
+}
+
+/// Whether this route answers it. What the agent gives is a part of the path, or ends one (`validate{}`: a query).
+fn serves(route: &Row, call: &ToolCall) -> bool {
+    let verb = call.method.as_deref();
+    if route.kind != 'R' || verb.is_some_and(|verb| !["ANY", verb].contains(&&*route.action)) {
+        return false;
+    }
+    let mut asked = call.path.split('/');
+    for served in route.target.split('/') {
+        let Some(part) = asked.next() else {
+            return false;
+        };
+        if served.starts_with("{*") {
+            return !part.is_empty();
+        }
+        let (says, given) = match part.split_once('{') {
+            Some((says, _)) => (says, true),
+            None => (part, false),
+        };
+        let same = match (served.starts_with('{'), given) {
+            (true, _) => !part.is_empty(),
+            (false, true) => served.starts_with(says),
+            (false, false) => served == says,
+        };
+        if !same {
+            return false;
+        }
+    }
+    asked.next().is_none()
+}
+
+/// The calls that no route answers: the tool fails, whatever the agent says.
+pub fn unserved<'a>(calls: &'a [ToolCall], rows: &[Row]) -> Vec<&'a ToolCall> {
+    let lost = |call: &&ToolCall| !rows.iter().any(|route| serves(route, call));
+    calls.iter().filter(lost).collect()
+}
+
+// ============================================================================
 // The inventory
 // ============================================================================
 
@@ -1046,6 +1129,23 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+
+    let calls = parse_tool_calls(&sources[0]);
+    if calls.is_empty() {
+        eprintln!("parity : non vérifiable — {HANDLERS_SOURCE} : aucun outil n'appelle l'API");
+        return 2;
+    }
+    let lost = unserved(&calls, &inv.rows);
+    for call in &lost {
+        let (verb, path) = (call.method.as_deref().unwrap_or("?"), &call.path);
+        println!(
+            "parity : écart — {HANDLERS_SOURCE}:{} demande {verb} {path}, qu'aucune route ne sert",
+            call.line
+        );
+    }
+    if !lost.is_empty() {
+        return 1;
+    }
 
     let drift = diff_rows(&committed, &generated);
     if committed == generated {
@@ -1507,5 +1607,65 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[];
         assert!(parse_args(&["--check".into(), "--write".into()]).is_err());
         assert!(parse_args(&["--nope".into()]).is_err());
         assert!(parse_args(&["verify".into()]).is_err());
+    }
+
+    #[test]
+    fn a_tool_that_asks_what_no_route_serves_is_found() {
+        let tools = r#"
+impl ToolHandler {
+    #[cfg(test)]
+    fn stop(&self) {}
+
+    async fn try_handle_http(&self, name: &str) -> Result<Value> {
+        // "/api/commented/out" is asked by nobody.
+        let list = http.get("/api/things").await?;
+        let one = http.delete(&format!("/api/things/{}", id)).await?;
+        let page = http.get_with_query(&format!("/api/things?limit={limit}"), &query);
+        let turned = http.post(&format!("/api/things/{id}/{verb}"), &body).await?;
+        let checked = http.get(&format!("/api/things/check{}", query_params)).await?;
+        let file = http.get(&format!("/api/files/{}", encoded)).await?;
+        let kept = format!("/api/things/{id}/agree");
+        let consent = http.put(&format!("/api/things/{}/consent", id), &body).await?;
+        let wrong_verb = http.patch("/api/things", &body).await?;
+        let not_there = "/api/nowhere";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const PATH: &str = "/api/only/in/tests";
+}
+"#;
+        let calls = parse_tool_calls(tools);
+        assert_eq!(calls.len(), 10);
+        let asks = |n: usize| (calls[n].method.as_deref(), calls[n].path.as_str());
+        assert_eq!(asks(1), (Some("DELETE"), "/api/things/{}"));
+        assert_eq!(asks(2), (Some("GET"), "/api/things"));
+        assert_eq!(asks(6), (None, "/api/things/{id}/agree"));
+
+        let serves = |verb: &str, path: &str| Row {
+            kind: 'R',
+            target: path.into(),
+            action: verb.into(),
+            file: ROUTES_SOURCE.into(),
+            line: 1,
+            extras: vec![],
+        };
+        let routes = [
+            serves("GET", "/api/things"),
+            serves("DELETE", "/api/things/{id}"),
+            serves("POST", "/api/things/{id}/start"),
+            serves("PUT", "/api/things/{id}/agree"),
+            serves("GET", "/api/things/check"),
+            serves("GET", "/api/files/{*path}"),
+        ];
+        let lost = unserved(&calls, &routes);
+        let lost: Vec<_> = lost.iter().map(|call| (&*call.path, call.line)).collect();
+        let expected = [
+            ("/api/things/{}/consent", 15),
+            ("/api/things", 16),
+            ("/api/nowhere", 17),
+        ];
+        assert_eq!(lost, expected);
     }
 }

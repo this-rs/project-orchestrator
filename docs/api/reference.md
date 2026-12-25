@@ -3202,6 +3202,29 @@ What it is told lasts until the server stops: what it does when it starts is in 
 
 ---
 
+## Sharing -- Protected
+
+What may leave a project. Nothing does as long as nobody said so: sharing is off, and `manual`, until it is told otherwise.
+
+| Route | What it does |
+|-------|--------------|
+| `GET /api/projects/{slug}/sharing` | `{"enabled", "policy"}` |
+| `POST /api/projects/{slug}/sharing/enable`, `/disable` | Turns it on or off, and answers the same |
+| `GET /api/projects/{slug}/sharing/policy` | `enabled`, `mode`, `min_shareability_score`, `type_overrides`, `l3_scan_enabled` |
+| `PUT /api/projects/{slug}/sharing/policy` | `{"enabled", "mode": "manual" \| "suggest" \| "auto", "min_shareability_score": 0.7, "type_overrides": {"gotcha": "never"}}`: what is not given stays, and `type_overrides` replaces every rule. Its keys are types of notes, its values `auto`, `never` or `review` |
+| `PUT /api/notes/{note_id}/sharing/consent` | `{"consent": "explicit_allow" \| "explicit_deny" \| "not_set"}`: it wins over the policy |
+| `GET /api/projects/{slug}/sharing/preview` | What is decided of each note, the newest first: `decision` is `allow`, `deny` (and why, in `reason`) or `review` |
+| `GET /api/projects/{slug}/sharing/suggest` | The active notes that nobody spoke about and that reach the score, the best first |
+| `GET /api/projects/{slug}/sharing/last-report` | `stats`: `consent_allowed`, `consent_denied`, `consent_pending`, and `denied_reasons` with the `count` of each `reason` |
+| `POST /api/projects/{slug}/sharing/retract` | `{"note_id" \| "content_hash", "reason"}`: signs a tombstone, and denies the note |
+| `GET /api/projects/{slug}/sharing/tombstones` | Those of what the project took back. `verified` says whether the signature holds |
+| `GET /api/projects/{slug}/sharing/history` | What was taken back, the last first: `limit` (50, at most 200), `offset` |
+
+`preview` and `suggest` answer every note, or a part with `limit` and `offset`. A note that is denied leaves in no exported or
+published skill, and no other project reads it.
+
+---
+
 ## Meilisearch Maintenance
 
 ### GET /api/meilisearch/stats -- Protected

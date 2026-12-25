@@ -732,7 +732,7 @@ Manage tasks.
 | list | `plan_id`, `search`, `limit`, `offset` | List tasks |
 | create | `plan_id` (req), `title` (req), `description`, `priority`, `tags`, `acceptance_criteria`, `affected_files` | Create task |
 | get | `task_id` (req) | Get task by UUID |
-| update | `task_id` (req), `status` (pending/in_progress/blocked/completed/failed/interrupted), `title`, `description`, `assigned_to`, `priority`, `tags`, `acceptance_criteria`, `affected_files` | Update task. A published parameter this update does not write is refused (`unsupported_fields`). A key the tool does not publish is ignored. An update that writes nothing is refused (`empty_update`). A malformed list (`acceptance_criteria`, `affected_files`) is not written and is named in `rejected_fields` of the answer |
+| update | `task_id` (req), `status` (pending/in_progress/blocked/completed/failed/interrupted), `title`, `description`, `assigned_to`, `priority`, `tags`, `acceptance_criteria`, `affected_files` | Update task. Refused: a parameter that it does not write (`unsupported_fields`), an update that writes nothing (`empty_update`). A malformed list is not written, and is named in `rejected_fields` |
 | delete | `task_id` (req) | Delete a task WITH its steps. Its decisions survive: detached, they keep their AFFECTS and belong to no task; the answer lists them in `detached_decision_ids` (`deleted_decision_ids` stays empty) |
 | get_next | `plan_id` (req) | Get next actionable task |
 | add_dependencies | `task_id` (req), `dependency_ids` (req, array) | Add task dependencies |
@@ -744,7 +744,7 @@ Manage tasks.
 | build_prompt | `plan_id` (req), `task_id` (req), `custom_sections` (array of strings) | The same section by section, with your own sections |
 | enrich | `task_id` (req), `plan_id` (optional: the task's plan by default; another plan is refused with `plan_mismatch`) | Keep the prompt that a run would send now on the task (`prompt_cache`), to look at it before the run |
 | get_sessions | `task_id` (req) | Sessions linked to this task |
-| list_execution_places | `task_id` (req) | READ-ONLY audit of a task's execution places (T5), oldest first: each event carries its `kind` (requested/confirmed/rejected/launched/launch_failed/removed/kept), the exact resolved `path`, and, for a `confirmed`, the `actor` and `detail` (whether a person answered or the harness auto-confirmed `auto:bypassPermissions`). Proxies GET /api/tasks/{id}/execution-places; mutates nothing |
+| list_execution_places | `task_id` (req) | The execution places of a task, the oldest first, read-only: `kind` (requested/confirmed/rejected/launched/launch_failed/removed/kept), `path`, and who confirmed it |
 
 ## day_plan
 Manage the user's day plan.
@@ -765,7 +765,7 @@ Manage steps within tasks.
 |--------|---------------|-------------|
 | list | `task_id` (req) | List steps for task |
 | create | `task_id` (req), `description` (req), `verification` | Create a step |
-| update | `step_id` (req), `status` (pending/in_progress/completed/skipped), `description`, `verification` | Update a step. An unknown `step_id` is an error (404). A published parameter it does not write (`task_id`) is refused (`unsupported_fields`). An update that writes nothing is refused (`empty_update`); a key the tool does not publish is ignored |
+| update | `step_id` (req), `status` (pending/in_progress/completed/skipped), `description`, `verification` | Update a step; 404 for an unknown one, refused as a task is |
 | get | `step_id` (req) | Get step by UUID |
 | delete | `step_id` (req) | Delete a step |
 | get_progress | `task_id` (req) | Get step completion progress |
@@ -1004,9 +1004,9 @@ Manage chat sessions.
 | get_session_entities | `session_id` (req), `project_id` | Get entities from session |
 | get_session_tree | `session_id` (req) | Get full session conversation tree (parent + all children recursively) |
 | get_run_sessions | `run_id` (req) | Get chat sessions associated with a ProtocolRun |
-| team_message | `text` (req), `to` (parent/children/all/member), `kind` (message/dispatch_request), `project_slug`, `task_id` | Write, live, to your team: your parent or your children. The sender is your session. `dispatch_request` asks your parent to open work you cannot (another project); the parent decides. Information, never an authorization |
+| team_message | `text` (req), `to` (parent/children/all/member), `kind` (message/dispatch_request), `project_slug`, `task_id` | Write, live, to your parent or your children. `dispatch_request` asks your parent to open work you cannot (another project); it decides. Information, never an authorization |
 | team_status | — | Your parent and children, and who is working right now |
-| run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, routed by the conversation's Auto routing (possibly another provider). Returns `child_session_id`, `provider`, `model` at once; the report arrives later as a `<task-notification>` |
+| run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, on the model that Auto picks. Returns `child_session_id`, `provider`, `model` at once; its report comes later as a `<task-notification>` |
 | associate_with | `entity_type` (req: `Plan`/`Task`), `entity_id` (req), `source` | Link the session to a plan or a task |
 | list_anchors | | The typed context anchors of this session, with the version of the set |
 | add_anchor | `target_type` (req), `target_id` (req), `roles` (default: mention), `snapshot_name`, `snapshot_path`, `snapshot_type`, `rev` | Anchor this conversation on an entity. An agent may only add a mention |
@@ -1125,8 +1125,8 @@ Admin operations.
 | reconstruct_knowledge | | Reconstruct missing knowledge links from existing graph signals |
 | heal_scars | `node_id` | Heal neural scars on a note/decision (reset scar_intensity) |
 | consolidate_memory | | Promote ephemeral notes to consolidated (based on age + activation) |
-| purge_auto_observed | `project_id`, `dry_run` (default **true**) | Report what the heuristic authors (detector, RFC detector) wrote, by status × type × importance; `dry_run=false` archives — never deletes — the ones no person confirmed |
-| archive_inactive_synapses | `project_id` (req when `dry_run=false`), `dry_run` (default **true**) | Count the synapses with an end that is an obsolete or archived note (`to_archive`, of which `protected`); `dry_run=false` archives them as FORGOTTEN — never deletes — and needs a `project_id` |
+| purge_auto_observed | `project_id`, `dry_run` (default **true**) | What the heuristic authors wrote, by status × type × importance; `dry_run=false` archives what no person confirmed |
+| archive_inactive_synapses | `project_id` (req when `dry_run=false`), `dry_run` (default **true**) | The synapses that end on an obsolete or archived note; `dry_run=false` archives them, and never deletes |
 | detect_stagnation | | Detect stagnant graph regions (low energy, no recent activity) |
 | deep_maintenance | | Run full maintenance pipeline (decay + energy + staleness + skills + anchoring + consolidation) |
 | audit_gaps | `project_id` (req) | Audit knowledge graph gaps (orphan notes, decisions without AFFECTS, skills without members) |
@@ -1206,105 +1206,33 @@ Manage Protocol FSMs (Pattern Federation).
 | report_progress | `run_id` (req), `state_name` (req), `sub_action` (req), `processed`, `total`, `elapsed_ms` | Report progress during a long-running state (emits WS event for FSM Viewer) |
 | delete_run | `run_id` (req) | Delete a protocol run |
 | route | `project_id` (req), `plan_id`, `phase`, `domain`, `resource` | Route protocols by context affinity — returns ranked list with scores per dimension and explanation |
-| compose | `project_id` (req), `name` (req), `description`, `category` (system/business), `states` (req, array of {name, state_type, description, action}), `transitions` (req, array of {from_state, to_state, trigger, guard}), `notes` (array of {note_id, state_name}), `relevance_vector`, `triggers` (array of {pattern_type, pattern_value, confidence_threshold}) | One-shot creation: creates Skill + Protocol + States + Transitions + Note→Skill links in a single call. States/transitions use **name-based** references (not UUIDs). Returns protocol_id, skill_id, counts. |
-| simulate | `protocol_id` (req), `context` ({phase, structure, domain, resource, lifecycle}), `plan_id` | Dry-run activation: computes affinity score against the protocol's relevance_vector. Returns score (0-1), would_activate (threshold 0.6), per-dimension breakdown, explanation. If `plan_id` is provided, context is auto-built from plan metrics. |
+| compose | `project_id` (req), `name` (req), `description`, `category` (system/business), `states` (req, array of {name, state_type, description, action}), `transitions` (req, array of {from_state, to_state, trigger, guard}), `notes` (array of {note_id, state_name}), `relevance_vector`, `triggers` (array of {pattern_type, pattern_value, confidence_threshold}) | A skill, its protocol, states and transitions, and its notes, in one call. States are named, not by id. Returns protocol_id, skill_id, counts |
+| simulate | `protocol_id` (req), `context` ({phase, structure, domain, resource, lifecycle}), `plan_id` | How well the protocol fits a context (that of `plan_id` if given), without running it: score (0-1), would_activate (from 0.6), each dimension, and why |
 | get_run_tree | `run_id` (req) | Get a protocol run with its full child hierarchy (parent + all nested child runs recursively) |
 | get_run_children | `run_id` (req) | Get direct child runs of a given run |
+| validate_all | `project_id` | Validate every protocol of the project |
 
-### Context Relevance Routing
+### Which protocol fits
 
-Each protocol can have a `relevance_vector` with 5 dimensions (all in [0,1]):
-- **phase**: Preferred workflow phase (0=warmup, 0.25=planning, 0.5=execution, 0.75=review, 1.0=closure)
-- **structure**: Preferred structural complexity (0=simple, 1=complex)
-- **domain**: Domain specificity (0.5=domain-agnostic)
-- **resource**: Preferred resource availability
-- **lifecycle**: Preferred lifecycle position (0=start, 1=end)
+The `relevance_vector` of a protocol says where it serves, each part from 0 to 1: **phase** (0 warm-up, 0.25 planning, 0.5 execution, 0.75 review, 1 closure), **structure** (0 simple, 1 complex), **domain** (0.5: any), **resource** (how much it takes), **lifecycle** (0 start, 1 end). `route` ranks the protocols of a project by how well they fit a context, which `plan_id` gives (phase, tasks, dependencies, progress); `simulate` says it of one, with the reasons.
 
-Use `protocol(action: "route")` to rank protocols by context affinity. When `plan_id` is provided, the context is auto-built from plan metrics (phase, task count, dependencies, completion %). The response includes per-dimension breakdown and human-readable explanation.
-
-Example workflow — routing:
+`compose` makes the whole of one in a call:
 ```
-// During execution of a complex plan:
-protocol(action: "route", project_id: "...", plan_id: "...")
-// → wave-execution scores 95% (phase match + high structure)
-// → code-review scores 60% (phase mismatch)
-```
-
-### One-Shot Composition (compose + simulate)
-
-`compose` creates a complete protocol in a single call — no need to call create, add_state, add_transition, link_to_skill separately.
-It uses **name-based** state references: transitions reference states by `from_state`/`to_state` name (not UUID).
-
-Example workflow — compose then simulate:
-```
-// 1. Compose a protocol with states, transitions and note bindings:
-protocol(action: "compose", project_id: "...", name: "code-review",
-  category: "business",
+protocol(action: "compose", project_id: "...", name: "code-review", category: "business",
   states: [
     { name: "analyze", state_type: "start", description: "Analyze code changes" },
-    { name: "review", state_type: "intermediate", description: "Review findings" },
     { name: "done", state_type: "terminal", description: "Review complete" }
   ],
-  transitions: [
-    { from_state: "analyze", to_state: "review", trigger: "analysis_complete" },
-    { from_state: "review", to_state: "done", trigger: "approved" }
-  ],
-  notes: [
-    { note_id: "...", state_name: "analyze" }
-  ],
+  transitions: [{ from_state: "analyze", to_state: "done", trigger: "approved" }],
+  notes: [{ note_id: "...", state_name: "analyze" }],
   relevance_vector: { phase: 0.75, structure: 0.6, domain: 0.5, resource: 0.5, lifecycle: 0.5 }
 )
-// → { protocol_id: "...", skill_id: "...", states_created: 3, transitions_created: 2, notes_linked: 1 }
-
-// 2. Simulate activation to test the relevance vector:
-protocol(action: "simulate", protocol_id: "...",
-  context: { phase: 0.75, structure: 0.7, domain: 0.5, resource: 0.4, lifecycle: 0.5 }
-)
-// → { score: 0.92, would_activate: true, dimensions: [...], explanation: "Strong match on phase (review)" }
-
-// 3. Or simulate with auto-built context from a plan:
-protocol(action: "simulate", protocol_id: "...", plan_id: "...")
-// → context auto-built from plan metrics (completion %, task count, complexity)
+// → { protocol_id, skill_id, states_created: 2, transitions_created: 1, notes_linked: 1 }
 ```
 
-### Skill Registry & Cross-Instance Federation
+### Skills of other projects and servers
 
-Skills can be **published** to a registry and **imported** across projects or PO instances.
-
-**SkillPackage v2 format** — portable, self-contained bundle:
-- `skill`: name, description, triggers, context_template, tags, cohesion
-- `notes[]`: type, importance, content, tags
-- `decisions[]`: description, rationale, alternatives, chosen_option
-- `protocols[]`: name, description, trigger_event, steps, tags
-- `execution_history`: activation_count, hit_rate, success_rate, last_activated
-- `source`: original project name, instance URL
-
-**Trust scoring** — computed at publish time:
-- Energy (20%) + Cohesion (20%) + Activation count (20%) + Success rate (30%) + Source diversity (10%)
-- Levels: High (≥0.8), Medium (≥0.5), Low (≥0.3), Untrusted (<0.3)
-- Higher trust → higher visibility in registry search results
-
-**Complete federation workflow:**
-```
-// 1. Compose a protocol-backed skill:
-protocol(action: "compose", project_id: "...", name: "wave-execution", ...)
-
-// 2. Export as portable SkillPackage v2:
-skill(action: "export", skill_id: "...", source_project_name: "my-project")
-
-// 3. Publish to the registry (computes trust score):
-POST /api/registry/publish { skill_id, project_id }
-
-// 4. Browse & search the registry (local + remote):
-GET /api/registry/search?query=wave&min_trust=0.5
-
-// 5. Import into another project:
-POST /api/registry/{id}/import { project_id, conflict_strategy: "merge" }
-// → creates skill + notes + decisions + synapses in target project
-```
-
-**Cross-instance discovery**: when `registry_remote_url` is configured (env `REGISTRY_REMOTE_URL` or config `registry.remote_url`), search queries both local and remote registries. Results are merged (local takes precedence on name conflicts), sorted by trust score. Remote failures are non-fatal (graceful degradation).
-| validate_all | `project_id` | Validate every protocol of the project |
+`skill(action: "export", skill_id, source_project_name)` gives a package of its own: the skill, its notes, its decisions, its protocols, and how often it served. Published in a registry, it is found by its name and by its trust score (High from 0.8, Medium from 0.5, Low from 0.3: energy, cohesion, activations, successes, diversity of its sources), and imported in another project. With `registry_remote_url` set, a search asks the remote registry too: the local one wins on a name.
 
 ## persona
 Manage living personas (adaptive knowledge agents scoped to code regions).
@@ -1357,18 +1285,18 @@ Manage sharing policies and consent for P2P knowledge federation.
 
 | Action | Key Parameters | Description |
 |--------|---------------|-------------|
-| status | `project_slug` (req) | Get sharing status (enabled/disabled, policy, stats) |
+| status | `project_slug` (req) | Get sharing status (enabled/disabled, policy) |
 | enable | `project_slug` (req) | Enable sharing for project |
 | disable | `project_slug` (req) | Disable sharing for project |
-| set_policy | `project_slug` (req), `mode` (manual/suggest/auto), `min_shareability_score` (0-1), `type_overrides` | Configure sharing policy |
+| set_policy | `project_slug` (req), `mode` (manual/suggest/auto), `min_shareability_score` (0-1), `type_overrides` (note type → auto/never/review, replaces the others) | Configure sharing policy |
 | get_policy | `project_slug` (req) | Get current sharing policy |
-| set_consent | `note_id` (req), `consent` (explicit_allow/explicit_deny/not_set) | Set sharing consent on a note |
+| set_consent | `note_id` (req), `consent` (explicit_allow/explicit_deny/not_set) | Set sharing consent on a note: denied, it leaves in no exported skill |
 | history | `project_slug` (req), `limit`, `offset` | Get sharing audit trail |
-| preview | `project_slug` (req) | Preview what this project would share |
-| suggest | `project_slug` (req) | Suggest the notes worth sharing |
-| retract | `project_slug` (req) | Retract what this project shared |
-| list_tombstones | `project_slug` (req) | Tombstones of the retracted shares |
-| last_report | `project_slug` (req) | The last privacy report |
+| preview | `project_slug` (req), `limit`, `offset` | What the policy says of each note: allow, deny (with its reason) or review |
+| suggest | `project_slug` (req), `limit`, `offset` | The active notes worth sharing that nobody spoke about, the best first |
+| retract | `project_slug` (req), `note_id` or `content_hash` (req), `reason` | Take back what this project shared: signed tombstone, and the note is denied |
+| list_tombstones | `project_slug` (req) | Tombstones of what this project took back |
+| last_report | `project_slug` (req) | How many notes would leave, how many wait, and what keeps the others |
 
 ## neural_routing
 Runtime control for neural route learning (NN-based tool routing).

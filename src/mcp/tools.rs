@@ -1408,7 +1408,7 @@ fn persona_tool() -> ToolDefinition {
 fn sharing_tool() -> ToolDefinition {
     ToolDefinition {
         name: "sharing".to_string(),
-        description: "Manage sharing policies and consent for P2P knowledge federation."
+        description: "Manage sharing policies and consent for P2P knowledge federation: what a project lets go, what is said of each note, what was taken back. A note that is denied leaves in no exported skill."
             .to_string(),
         input_schema: InputSchema {
             schema_type: "object".to_string(),
@@ -1438,7 +1438,7 @@ fn sharing_tool() -> ToolDefinition {
                 },
                 "type_overrides": {
                     "type": "object",
-                    "description": "Per note-type overrides for set_policy. Keys are note types, values are: auto, never, review"
+                    "description": "Per note-type overrides for set_policy, which replace those that were there. Keys are note types (guideline, gotcha, pattern, context, tip, observation, assertion, rfc), values are: auto, never, review"
                 },
                 "min_shareability_score": {
                     "type": "number",
@@ -1446,7 +1446,7 @@ fn sharing_tool() -> ToolDefinition {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max results for history"
+                    "description": "Max results for history (default 50, max 200), preview and suggest (default: all)"
                 },
                 "content_hash": {
                     "type": "string",
@@ -1458,7 +1458,7 @@ fn sharing_tool() -> ToolDefinition {
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Offset for history pagination"
+                    "description": "Offset for history, preview and suggest"
                 }
             })),
             required: Some(vec!["action".to_string()]),

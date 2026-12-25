@@ -39,7 +39,6 @@ mod retrieval_ledger_tests;
 mod roadmap_tests;
 pub mod routes;
 pub mod routing_handlers;
-pub mod sharing_handlers;
 pub mod team_handlers;
 pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.

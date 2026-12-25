@@ -16,7 +16,6 @@ use super::provider_handlers;
 use super::quota_handlers;
 use super::refs_handlers;
 use super::routing_handlers;
-use super::sharing_handlers;
 use super::team_handlers;
 use super::update_handlers;
 use super::vault_handlers;
@@ -546,53 +545,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
         // remote_mcp.enabled and mounted separately in `create_router` via
         // `remote_mcp_protected_routes()` (still under `require_auth`).
-        // ================================================================
-        // Sharing & Privacy (Privacy MVP)
-        // ================================================================
-        .route(
-            "/api/projects/{slug}/sharing",
-            get(sharing_handlers::get_sharing_status),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/enable",
-            post(sharing_handlers::enable_sharing),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/disable",
-            post(sharing_handlers::disable_sharing),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/policy",
-            get(sharing_handlers::get_sharing_policy).put(sharing_handlers::set_sharing_policy),
-        )
-        .route(
-            "/api/notes/{note_id}/sharing/consent",
-            axum::routing::put(sharing_handlers::set_sharing_consent),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/history",
-            get(sharing_handlers::get_sharing_history),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/preview",
-            get(sharing_handlers::preview_sharing),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/suggest",
-            get(sharing_handlers::suggest_sharing),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/retract",
-            post(sharing_handlers::retract_sharing),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/tombstones",
-            get(sharing_handlers::list_tombstones),
-        )
-        .route(
-            "/api/projects/{slug}/sharing/last-report",
-            get(sharing_handlers::get_last_privacy_report),
-        )
         // Self-update actions (status is public, in GET /api/version → `update`).
         // Human sessions only: install swaps the binary, restart ends every session.
         .route("/api/update/check", post(update_handlers::check_update))
