@@ -28,6 +28,7 @@ pub mod components;
 mod constraints;
 mod day_plan;
 pub(crate) mod decisions;
+mod documents;
 mod environments;
 mod episodes;
 mod epistemic;
@@ -50,6 +51,7 @@ mod projects;
 mod protocol_runs;
 mod protocols;
 mod reasoning;
+mod refs;
 mod registry;
 mod releases;
 mod reports;
@@ -151,6 +153,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         trajectories::domain(state),
         neural_routing::domain(state),
         sharing::domain(state),
+        documents::domain(state),
+        refs::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

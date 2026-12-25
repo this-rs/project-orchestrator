@@ -183,10 +183,8 @@ pub async fn check_a_document_is_linked(store: &dyn GraphStore) {
     for (kind, id) in &entities {
         assert!(of(kind, id).await.is_empty(), "{kind}");
         for document in [&old, &new, &old] {
-            store
-                .link_document_to_entity(document.id, kind, id)
-                .await
-                .unwrap();
+            let link = store.link_document_to_entity(document.id, kind, id);
+            assert!(link.await.unwrap(), "{kind}");
         }
         assert_eq!(of(kind, id).await, [new.id, old.id], "{kind}");
         store
@@ -196,12 +194,12 @@ pub async fn check_a_document_is_linked(store: &dyn GraphStore) {
         assert_eq!(of(kind, id).await, [old.id], "{kind}");
     }
     assert!(of(&EntityType::File, &c.usage).await.is_empty());
-    // An end that is not there links nothing.
+    // An end that is not there links nothing, and says so.
     let nowhere = Uuid::new_v4().to_string();
-    store
-        .link_document_to_entity(old.id, &EntityType::Decision, &nowhere)
-        .await
-        .unwrap();
+    let link = store.link_document_to_entity(old.id, &EntityType::Decision, &nowhere);
+    assert!(!link.await.unwrap());
+    let link = store.link_document_to_entity(Uuid::new_v4(), &entities[0].0, &entities[0].1);
+    assert!(!link.await.unwrap());
     assert!(of(&EntityType::Decision, &nowhere).await.is_empty());
 
     // Drawn from the note this time, for the one that it is linked to as for the other.

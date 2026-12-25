@@ -7,14 +7,12 @@ use crate::neo4j::traits::*;
 
 use super::auth_handlers;
 use super::chat_handlers;
-use super::document_handlers;
 use super::handlers::{self, OrchestratorState};
 use super::hook_handlers;
 use super::mcp_federation_handlers;
 use super::network_tools_handlers;
 use super::provider_handlers;
 use super::quota_handlers;
-use super::refs_handlers;
 use super::routing_handlers;
 use super::team_handlers;
 use super::update_handlers;
@@ -24,7 +22,6 @@ use super::ws_chat_handler;
 use super::ws_handlers;
 use super::ws_run_handler;
 use crate::auth::middleware::require_auth;
-use axum::extract::DefaultBodyLimit;
 use axum::http::{header, Method};
 use axum::{
     middleware::from_fn_with_state,
@@ -616,36 +613,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/tasks/{task_id}/execution-places",
             get(super::execution_place_handlers::list_execution_place_events),
         )
-        // ================================================================
-        // Documents (attachments)
-        // ================================================================
-        // The upload route carries its own body limit. axum's default is 2 MiB,
-        // which an ordinary PDF exceeds; the rejection that follows says nothing
-        // about size, so the failure reads as a mystery rather than as "too
-        // big". The limit is derived from the blob store's cap so the two
-        // cannot drift apart — see `document_handlers::upload_body_limit`.
-        .route(
-            "/api/documents",
-            get(document_handlers::list_documents).merge(
-                post(document_handlers::upload_document)
-                    .layer(DefaultBodyLimit::max(document_handlers::upload_body_limit())),
-            ),
-        )
-        .route(
-            "/api/documents/{document_id}",
-            get(document_handlers::get_document).delete(document_handlers::delete_document),
-        )
-        .route(
-            "/api/documents/{document_id}/chunks",
-            get(document_handlers::get_document_chunks),
-        )
-        .route(
-            "/api/documents/{document_id}/raw",
-            get(document_handlers::get_document_raw),
-        )
-        // Chat references: suggestions for the `#` picker (additive, read-only)
-        .route("/api/refs/search", get(refs_handlers::search_refs))
-        .route("/api/refs/kinds", get(refs_handlers::ref_kinds))
         // ================================================================
         // Chat (session management — streaming via WebSocket above)
         // ================================================================

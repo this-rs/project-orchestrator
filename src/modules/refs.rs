@@ -1,118 +1,94 @@
-//! `GET /api/refs/search`: suggestions for the `#` picker of the chat composer.
+//! What the `#` of the composer proposes: the kinds that this server knows how to find, and what answers a few letters.
 //!
-//! Additive and read-only. All the logic lives in [`crate::refs`]; this is the
-//! glue: who is asking, which store, and how a refusal is spelled.
+//! - `GET   /api/refs/kinds`, `/api/refs/search`
+//!
+//! What is found, and by whom, is in [`crate::refs`].
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+
+use super::code::Server;
+use super::{Domain, Entity};
+use crate::api::handlers::{AppError, OrchestratorState};
+use crate::auth::jwt::Claims;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
-
-use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Extension, Json,
-};
-
-use super::handlers::{AppError, OrchestratorState};
-use crate::auth::jwt::Claims;
 use crate::refs::access::{AccessPolicy, Principal};
-use crate::refs::search::{search, RefSearchParams};
+use crate::refs::search::{self, RefSearchParams};
 use crate::refs::wire::{KindsResponse, RefSearchResponse, RefsErrorBody};
 
-/// A refused search, in the shape `tests/fixtures/refs/errors.json` pins.
-pub enum RefsHttpError {
-    Invalid(RefsErrorBody),
-    App(AppError),
+pub(super) fn domain(state: &OrchestratorState) -> Domain {
+    Domain {
+        name: "refs",
+        entities: protected_routes(state),
+    }
 }
 
-impl IntoResponse for RefsHttpError {
+fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
+    let refs = Router::new()
+        .route("/api/refs/kinds", get(kinds))
+        .route("/api/refs/search", get(found))
+        .with_state(state.clone());
+    vec![Entity::new("ref", "refs", refs)]
+}
+
+/// A search that is refused says why in a shape of its own: `tests/fixtures/refs/errors.json`.
+enum Refused {
+    Asked(RefsErrorBody),
+    Other(AppError),
+}
+
+impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         match self {
-            RefsHttpError::Invalid(body) => (StatusCode::BAD_REQUEST, Json(body)).into_response(),
-            RefsHttpError::App(e) => e.into_response(),
+            Self::Asked(why) => (StatusCode::BAD_REQUEST, Json(why)).into_response(),
+            Self::Other(error) => error.into_response(),
         }
     }
 }
 
-/// GET /api/refs/kinds: the kinds this server resolves (see [`KindsResponse`]).
-pub async fn ref_kinds() -> Json<KindsResponse> {
+async fn kinds() -> Json<KindsResponse> {
     Json(KindsResponse::active())
 }
 
-/// GET /api/refs/search?q=&kinds=&project_id=&workspace_slug=&limit=
-pub async fn search_refs(
-    State(state): State<OrchestratorState>,
+/// `q`, `kinds`, `project_id`, `workspace_slug`, `limit`.
+async fn found(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
-    Query(params): Query<RefSearchParams>,
-) -> Result<Json<RefSearchResponse>, RefsHttpError> {
-    let query = params
+    Query(asked): Query<RefSearchParams>,
+) -> Result<Json<RefSearchResponse>, Refused> {
+    let query = asked
         .into_query()
-        .map_err(|e| RefsHttpError::Invalid(e.into()))?;
-    let principal = Principal::from_subject(&claims.sub);
-    let response = search(
-        state.orchestrator.neo4j_arc(),
-        &AccessPolicy::open_instance(),
-        &principal,
-        &query,
-    )
-    .await
-    .map_err(|e| RefsHttpError::App(e.into()))?;
-    Ok(Json(response))
+        .map_err(|why| Refused::Asked(why.into()))?;
+    let store = state.orchestrator.neo4j_arc();
+    let (policy, who) = (
+        AccessPolicy::open_instance(),
+        Principal::from_subject(&claims.sub),
+    );
+    let found = search::search(store, &policy, &who, &query).await;
+    found
+        .map(Json)
+        .map_err(|error| Refused::Other(error.into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::handlers::ServerState;
-    use crate::api::routes::create_router;
-    #[allow(unused_imports)]
-    use crate::neo4j::traits::*;
-    use crate::orchestrator::watcher::FileWatcher;
-    use crate::orchestrator::Orchestrator;
+    use crate::neo4j::mock::MockGraphStore;
     use crate::refs::test_support::world;
-    use crate::test_helpers::{mock_app_state_with_graph, test_auth_config, test_bearer_token};
+    use crate::test_helpers::{mock_app_state_with_graph, router_over, test_bearer_token};
     use axum::{body::Body, http::Request};
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    async fn app(graph: Arc<crate::neo4j::mock::MockGraphStore>) -> axum::Router {
-        let app_state = mock_app_state_with_graph(graph);
-        let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
-        let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
-            orchestrator.clone(),
-        )));
-        let state = Arc::new(ServerState {
-            orchestrator,
-            watcher,
-            chat_manager: None,
-            event_bus: Arc::new(crate::events::HybridEmitter::new(Arc::new(
-                crate::events::EventBus::default(),
-            ))),
-            nats_emitter: None,
-            auth_config: Some(test_auth_config()),
-            serve_frontend: false,
-            frontend_path: "./dist".to_string(),
-            setup_completed: true,
-            server_port: 6600,
-            public_url: None,
-            remote_mcp: crate::RemoteMcpConfig::default(),
-            ingress: Default::default(),
-            ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
-            registry_remote_url: None,
-            oidc_client: None,
-            neural_router: crate::test_helpers::mock_neural_router(),
-            trajectory_collector: std::sync::RwLock::new(None),
-            trajectory_store: None,
-            identity: None,
-            reactor_counters: std::sync::OnceLock::new(),
-            confidence_tracker: Arc::new(crate::graph::confidence::ConfidenceTracker::default()),
-            mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
-            model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
-            vault: crate::vault::VaultService::ephemeral(),
-        });
-        create_router(state)
+    async fn app(graph: Arc<MockGraphStore>) -> Router {
+        router_over(mock_app_state_with_graph(graph)).await.0
     }
 
-    async fn get(router: axum::Router, uri: &str, authed: bool) -> (StatusCode, serde_json::Value) {
+    async fn get(router: Router, uri: &str, authed: bool) -> (StatusCode, serde_json::Value) {
         let mut req = Request::builder().uri(uri);
         if authed {
             req = req.header("authorization", test_bearer_token());

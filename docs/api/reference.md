@@ -3225,6 +3225,48 @@ published skill, and no other project reads it.
 
 ---
 
+## Documents -- Protected
+
+The files that somebody attaches to a project, a conversation, a task…
+
+### POST /api/documents -- Protected
+
+A multipart form: `file`, and what it goes with, `project_id`, `session_id`, or `entity_type` with `entity_id`. Its text is read,
+cut in pieces, and kept with its bytes. A file that nobody reads (a `.zip`, a picture) is kept as it is, `"extracted": false`.
+The vectors come after the answer.
+
+**Response:** `201`, with `id`, `filename`, `format`, `mime_type`, `size_bytes`, `sha256`, `page_count`, `chunk_count`,
+`extracted` and `warnings`.
+
+| Refusal | When |
+|---------|------|
+| `404` | What it goes with is not there: nothing is kept |
+| `413` | The file is too big |
+| `422` | The file is broken, or there is none, or a field makes no sense |
+| `501` | This build does not read this format; the file has no fault |
+
+### GET /api/documents -- Protected
+
+Those of all that is named (`project_id`, `session_id`, `entity_type` with `entity_id`), the last first: `limit` (50), `offset`.
+
+### GET, DELETE /api/documents/{document_id} -- Protected
+
+What is known of it. Deleted, it goes with its pieces, and with its bytes when no other document has them.
+
+### GET /api/documents/{document_id}/chunks -- Protected
+
+Its text in order: `text`, `start`, `end`, `ordinal`, and the `page` when there are some.
+
+### GET /api/documents/{document_id}/raw -- Protected
+
+Its bytes, as they were sent.
+
+### GET /api/refs/search, /api/refs/kinds -- Protected
+
+What the `#` of the composer proposes for `q`, among the `kinds` that the server knows (`project_id`, `workspace_slug`, `limit`).
+
+---
+
 ## Meilisearch Maintenance
 
 ### GET /api/meilisearch/stats -- Protected

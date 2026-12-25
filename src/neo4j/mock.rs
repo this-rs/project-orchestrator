@@ -1190,6 +1190,25 @@ impl MockGraphStore {
             .collect()
     }
 
+    /// Whether it has this one, of the kinds that go by a UUID. The others are linked as they are told.
+    async fn keeps(&self, kind: &EntityType, id: &str) -> bool {
+        let Ok(id) = id.parse::<Uuid>() else {
+            return true;
+        };
+        match kind {
+            EntityType::Project => self.projects.read().await.contains_key(&id),
+            EntityType::Plan => self.plans.read().await.contains_key(&id),
+            EntityType::Task => self.tasks.read().await.contains_key(&id),
+            EntityType::Step => self.steps.read().await.contains_key(&id),
+            EntityType::Milestone => self.milestones.read().await.contains_key(&id),
+            EntityType::Release => self.releases.read().await.contains_key(&id),
+            EntityType::Decision => self.decisions.read().await.contains_key(&id),
+            EntityType::Note => self.notes.read().await.contains_key(&id),
+            EntityType::ChatSession => self.chat_sessions.read().await.contains_key(&id),
+            _ => true,
+        }
+    }
+
     /// `project_id` wins over `workspace_slug`; `None` means "no scope".
     async fn scope_projects(
         &self,
@@ -12549,14 +12568,18 @@ impl NoteStore for MockGraphStore {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let there = self.documents.read().await.contains_key(&document_id);
+        if !there || !self.keeps(entity_type, entity_id).await {
+            return Ok(false);
+        }
         let mut links = self.document_links.write().await;
         let edges = links.entry(document_id).or_default();
         let edge = (entity_type.clone(), entity_id.to_string());
         if !edges.contains(&edge) {
             edges.push(edge);
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn unlink_document_from_entity(
@@ -12595,7 +12618,8 @@ impl NoteStore for MockGraphStore {
         // The Cypher writes (:Note)-[:LINKED_TO]->(:Document); reads are
         // undirected, so the mock records the same edge once.
         self.link_document_to_entity(document_id, &EntityType::Note, &note_id.to_string())
-            .await
+            .await?;
+        Ok(())
     }
 
     // ========================================================================
