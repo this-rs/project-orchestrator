@@ -2812,21 +2812,6 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         }
     }
 
-    // Create WS ticket store (in-memory, for WKWebView cookie workaround)
-    let ws_ticket_store = Arc::new(api::ws_auth::WsTicketStore::new());
-
-    // Spawn periodic cleanup of expired WS tickets (every 60s)
-    {
-        let store = ws_ticket_store.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                store.cleanup_expired().await;
-            }
-        });
-    }
-
     // Wrap watcher in Arc<RwLock<>> and spawn the event-driven bridge.
     // The bridge listens to Project CRUD events and auto-registers/unregisters
     // projects on the watcher, regardless of the entry point (API, MCP, NATS).
@@ -3192,7 +3177,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         public_url: config.public_url.clone(),
         remote_mcp: config.remote_mcp.clone(),
         ingress: Arc::new(ingress::IngressRuntime::new(config.ingress.clone())),
-        ws_ticket_store,
+        tickets: Default::default(),
         registry_remote_url: config.registry_remote_url.clone(),
         neural_router: neural_router.clone(),
         trajectory_collector: std::sync::RwLock::new(trajectory_collector.read().unwrap().clone()),

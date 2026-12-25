@@ -17,10 +17,10 @@ use uuid::Uuid;
 use super::sessions::{session, shown, tell, unknown};
 use super::{a_person_chooses, caller, told, Signed};
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::ws_chat_handler::spawn_entity_extraction;
 use crate::auth::jwt::Claims;
 use crate::chat::attention::{permission_status, PermissionStatus};
 use crate::chat::cancel_relay::CancelRelayError;
+use crate::chat::discussed;
 use crate::chat::effort::{EffortChoice, SessionEffortError};
 use crate::chat::envelope::{self, mode_rank, SpawnCaller, TRUST_RANK};
 use crate::chat::event_stream::wire_seconds;
@@ -122,7 +122,9 @@ pub(super) async fn open(
     let opened = manager.create_session(&asked).await;
     let opened = opened.map_err(|why| AppError::from_open_error(why, provider.as_deref()))?;
     // The manager says itself that it was opened.
-    spawn_entity_extraction(&state, &opened.session_id, &asked.message);
+    if let Ok(id) = opened.session_id.parse() {
+        discussed::link(&state, id, &asked.message);
+    }
     Ok(Json(opened))
 }
 
@@ -162,7 +164,7 @@ async fn take_up(
             })?;
         }
     }
-    spawn_entity_extraction(state, id, says);
+    discussed::link(state, session_id, says);
     let resumed = json!({"project_slug": asked.project_slug, "resumed": true});
     tell(state, CrudAction::Updated, session_id, Some(resumed));
     // It keeps its place and what it may do: who takes it up learns that it only reads.
@@ -261,7 +263,7 @@ pub(super) async fn say(
     let says = compose_user_message(&store, &message.content, points, files, refs).await?;
     // One that is refused says nothing of the code.
     let named = id.to_string();
-    spawn_entity_extraction(&state, &named, &message.content);
+    discussed::link(&state, id, &message.content);
     let sent = manager.route_user_message_attributed(&named, &says, who, whose);
     match sent.await {
         Ok((routed, turn)) => Ok(Json(json!({"routed": routed, "turn_id": turn}))),

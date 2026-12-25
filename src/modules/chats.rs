@@ -8,7 +8,7 @@
 //! - `anchors`: `/api/chat/sessions/{id}/anchors`, `/api/chat/anchored-sessions`
 //! - `setup`: `/api/chat/config`, `/api/chat/models`, `/api/chat/permission-rules`, the Claude Code CLI of this server
 //!
-//! What a turn says comes on the WebSocket (`api::ws_chat_handler`); what is said here goes the same ways
+//! What a turn says comes on the WebSocket ([`super::live`]); what is said here goes the same ways
 //! ([`crate::chat::ChatManager`]). An agent writes to its own conversation and to those that it opened: `auth::middleware`
 //! sees to it.
 
@@ -25,6 +25,8 @@ mod anchors;
 mod sessions;
 mod setup;
 pub(crate) mod talk;
+
+pub(super) use sessions::session;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {

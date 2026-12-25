@@ -1,0 +1,112 @@
+//! `/ws/events`: what one asks to hear, and the conversations that come with it.
+
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+use super::{frame_where, kind, rig, Client};
+use crate::chat::manager::test_support;
+use crate::chat::types::ChatEvent;
+use crate::events::{EntityType, GraphEvent, GraphEventType, GraphLayer};
+use crate::test_helpers::test_chat_session;
+
+/// The next write that is told, by its id.
+async fn next(ws: &mut Client) -> Value {
+    let told = frame_where(ws, |it| it.get("entity_id").is_some()).await;
+    told["entity_id"].clone()
+}
+
+fn moved(layer: GraphLayer, node: &str, project: &str) -> GraphEvent {
+    GraphEvent::node(GraphEventType::NodeUpdated, layer, node, project)
+}
+
+#[tokio::test]
+async fn one_hears_the_kinds_and_the_project_that_one_asks_for() {
+    let rig = rig().await;
+    let (mine, other) = (rig.project("mine").await.id, rig.project("other").await.id);
+    let asked = format!("/ws/events?entity_types=Plan, task&project_id={mine}");
+    let mut ws = rig.connect(&asked.replace(' ', "%20")).await;
+    rig.emit(EntityType::Note, "a note", json!({}), Some(mine));
+    rig.emit(EntityType::Plan, "elsewhere", json!({}), Some(other));
+    rig.emit(EntityType::Plan, "a plan", json!({}), Some(mine));
+    // One that says no project is of all of them.
+    rig.emit(EntityType::Task, "of all", json!({}), None);
+    assert_eq!(next(&mut ws).await, "a plan");
+    assert_eq!(next(&mut ws).await, "of all");
+
+    // A name that does not exist would hear nothing, and nothing would say why.
+    for wrong in ["entity_types=plans", "layers=knowledge,neurons"] {
+        assert_eq!(rig.refused(&format!("/ws/events?{wrong}")).await, 400);
+    }
+}
+
+#[tokio::test]
+async fn what_moves_in_the_graph_comes_by_groups() {
+    let rig = rig().await;
+    let mut ws = rig
+        .connect("/ws/events?layers=neural&project_id=mine")
+        .await;
+    let bus = &rig.state.event_bus;
+    bus.emit_graph(moved(GraphLayer::Code, "not asked", "mine"));
+    bus.emit_graph(moved(GraphLayer::Neural, "elsewhere", "other"));
+    for node in 0..12 {
+        bus.emit_graph(moved(GraphLayer::Neural, &node.to_string(), "mine"));
+    }
+    // Ten at once, and the others once nothing more comes.
+    let first = kind(&mut ws, "graph_batch").await;
+    assert_eq!(first["count"], 10, "{first}");
+    assert_eq!(first["events"][0]["node_id"], "0");
+    let rest = kind(&mut ws, "graph_batch").await;
+    assert_eq!(rest["count"], 2, "{rest}");
+    assert_eq!(rest["events"][1]["node_id"], "11");
+    assert_eq!(rest["events"][1]["kind"], "graph");
+}
+
+/// It was followed only when it ran at the time when the socket was opened, and until its program stopped.
+#[tokio::test]
+async fn a_conversation_is_followed_before_it_starts_and_after_it_stops() {
+    let rig = rig().await;
+    let session = test_chat_session(None).id.to_string();
+    let other = test_chat_session(None).id.to_string();
+    let asked = format!("/ws/events?sessions={session},{other}&entity_types=alert");
+    let mut ws = rig.connect(&asked).await;
+    let says = async |content: &str| {
+        let event = ChatEvent::UserMessage {
+            content: content.into(),
+        };
+        rig.manager.emit_on_session(&session, event).await;
+    };
+    for turn in ["first", "second"] {
+        test_support::insert_live_session_without_cli(&rig.manager, &session).await;
+        says(turn).await;
+        let heard = kind(&mut ws, "chat").await;
+        assert_eq!(heard["session_id"], *session);
+        let event = json!({"type": "user_message", "content": turn});
+        assert_eq!(heard["event"], event);
+        rig.manager.close_session(&session).await.unwrap();
+        let heard = kind(&mut ws, "chat").await;
+        assert_eq!(heard["event"]["type"], "session_closed", "{heard}");
+    }
+    // One socket does not follow more than it can.
+    let many = vec![session.as_str(); 65].join(",");
+    let once = format!("/ws/events?sessions={many}");
+    rig.connect(&once).await;
+    let ids: Vec<String> = (0..65).map(|id| format!("session-{id}")).collect();
+    let many = format!("/ws/events?sessions={}", ids.join(","));
+    assert_eq!(rig.refused(&many).await, 400);
+}
+
+/// The client is told why nothing more comes, and does not take it for a failure.
+#[tokio::test]
+async fn a_socket_says_that_it_closes() {
+    let rig = rig().await;
+    let mut ws = rig.connect("/ws/events").await;
+    ws.close(None).await.unwrap();
+    let last = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = ws.next().await {
+            frame.expect("the server answers a close, and does not break the connection");
+        }
+    });
+    last.await.expect("the connection ends");
+}

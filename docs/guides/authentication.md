@@ -798,8 +798,8 @@ upgrade, by one of:
 1. the `refresh_token` cookie, which a browser sends with the upgrade when it is at the address of the server;
 2. `?ticket=...`, from `POST /auth/ws-ticket`, for a client whose upgrades carry no cookie.
 
-With neither, or with one that opens nothing any more, the answer to the upgrade is `401`. Otherwise the first message says
-who connected:
+With neither, or with one that opens nothing any more, the answer to the upgrade is `401`. Otherwise the client says `ready`, and
+the first message says who connected:
 
 ```json
 {
@@ -818,6 +818,7 @@ const { ticket } = await fetch("/auth/ws-ticket", {
   credentials: "include",
 }).then((r) => r.json());
 const ws = new WebSocket(`ws://localhost:8080/ws/events?ticket=${ticket}`);
+ws.onopen = () => ws.send("ready");
 ```
 
 ### No-Auth Mode for WebSocket

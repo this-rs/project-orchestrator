@@ -169,6 +169,9 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | les conversations : en ouvrir une et y parler, celles qu'il y a, ce sur quoi chacune porte, et comment le chat est réglé | 38 | 25/12 |
 | se connecter, par un mot de passe ou un compte ailleurs, ce qui tient lieu de qui s'est connecté, et les jetons que l'on donne aux outils | 15 | 25/12 |
 | les outils pour un programme qui est ailleurs, l'accord qu'il demande à une personne, et les événements qui viennent du dehors | 7 | 25/12 |
+| ce qui se passe, dit à mesure sur les sockets : les changements, le journal, l'exécution d'un plan, une conversation | 4 | 25/12 |
+
+Toutes les routes y sont. `src/api/routes.rs` n'en écrit plus : il met les domaines ensemble, sous leurs couches (CORS, authentification, délais, lecture seule).
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

@@ -117,47 +117,6 @@ async fn an_always_answer_from_a_non_person_is_refused_by_the_websocket_loop() {
     assert_eq!(refused["request_id"], "pr_always", "{refused}");
 }
 
-/// The predicate the loop applies: an MCP token, an agent's, the server's account or the
-/// anonymous user never answer `always`; a person's session token does; `once` / `session`
-/// and a denial are not concerned.
-#[test]
-fn only_a_person_signed_in_answers_always_on_the_websocket() {
-    use crate::api::ws_chat_handler::{lasting_answer_refused, AnswerRefusal};
-    use crate::auth::jwt::Claims;
-    use crate::chat::types::PermissionAnswerScope::{Always, Once, Session};
-    let person = Claims {
-        sub: uuid::Uuid::new_v4().to_string(),
-        email: "a@ffs.holdings".into(),
-        name: "A".into(),
-        iat: 0,
-        exp: 0,
-        token_type: None,
-        scope: None,
-        jti: None,
-    };
-    assert_eq!(lasting_answer_refused(&person, true, Always), None);
-    for kind in ["mcp", "agent_session", "vault"] {
-        let c = Claims {
-            token_type: Some(kind.into()),
-            ..person.clone()
-        };
-        assert_eq!(
-            lasting_answer_refused(&c, true, Always),
-            Some(AnswerRefusal::NotAPerson),
-            "{kind}"
-        );
-        assert_eq!(lasting_answer_refused(&c, true, Session), None, "{kind}");
-        assert_eq!(lasting_answer_refused(&c, true, Once), None, "{kind}");
-        assert_eq!(lasting_answer_refused(&c, false, Always), None, "{kind}");
-    }
-    for c in [Claims::service_account("po"), Claims::anonymous()] {
-        assert_eq!(
-            lasting_answer_refused(&c, true, Always),
-            Some(AnswerRefusal::NotAPerson)
-        );
-    }
-}
-
 /// Decision fce98b8a, review of #729 (point 6): `set_permission_mode` is refused to anyone but
 /// the session's owner (here the anonymous user of a server without authentication, on a session
 /// someone owns), before the mode changes; nothing is persisted, the scope is not lifted.
@@ -255,38 +214,4 @@ async fn a_question_answer_to_a_mirror_is_refused_by_the_websocket_loop() {
 async fn a_model_or_mode_change_on_a_mirror_is_refused_by_the_websocket_loop() {
     refused_by_a_mirror(json!({"type": "set_model", "model": "other"})).await;
     refused_by_a_mirror(json!({"type": "set_permission_mode", "mode": "plan"})).await;
-}
-
-/// The routing's own refusals reach the socket as the same flat frame, whichever way
-/// they come: its `MirrorReadOnly`, or carried by a failed resume (`Resume`) or by a send
-/// then a resume that both failed (`SendAndResume`). Any other failure keeps its text.
-#[test]
-fn a_mirror_refusal_from_the_routing_is_the_flat_frame_on_every_path() {
-    use crate::api::ws_chat_handler::{delivery_error_frame, mirror_read_only_frame};
-    use crate::chat::manager::MessageDeliveryError;
-    let flat = mirror_read_only_frame();
-    assert_eq!(flat["type"], "error");
-    assert_eq!(flat["code"], "mirror_read_only");
-    let mirror = || anyhow::Error::new(crate::chat::mirror::MirrorReadOnly);
-    assert_eq!(
-        delivery_error_frame(&MessageDeliveryError::MirrorReadOnly),
-        flat
-    );
-    assert_eq!(
-        delivery_error_frame(&MessageDeliveryError::Resume(mirror())),
-        flat
-    );
-    assert_eq!(
-        delivery_error_frame(&MessageDeliveryError::SendAndResume {
-            send: anyhow::anyhow!("no stdin"),
-            resume: mirror(),
-        }),
-        flat
-    );
-    let other = delivery_error_frame(&MessageDeliveryError::Resume(anyhow::anyhow!("boom")));
-    assert!(other.get("code").is_none());
-    assert!(other["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("Failed to resume session"));
 }

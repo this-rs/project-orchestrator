@@ -88,27 +88,15 @@ Only with `remote_mcp.enabled`; a `404` otherwise. See [the guide](../guides/aut
 
 ## WebSocket Routes
 
-### GET /ws/events -- Public
+Who opens one is known by the session cookie or by `?ticket=` (`POST /auth/ws-ticket`): `401` otherwise. The client then says
+`ready`, and is told who it is (`auth_ok`). See the [Chat & WebSocket Guide](../guides/chat-websocket.md).
 
-Connect to the CRUD event stream. Auth is performed via the first WebSocket message.
-
-Receives real-time notifications for all entity changes (create, update, delete). Events cover: projects, plans, tasks, steps, decisions, notes, milestones, releases, workspaces, and more.
-
-```bash
-wscat -c ws://localhost:8080/ws/events
-```
-
-### GET /ws/chat/{session_id} -- Public
-
-WebSocket chat with Claude. Auth is performed via the first WebSocket message.
-
-Send user messages and receive streaming response events (`AssistantText`, `Thinking`, `ToolUse`, `ToolResult`, `Error`, etc.).
-
-```bash
-wscat -c ws://localhost:8080/ws/chat/{session_id}
-```
-
-See the [Chat & WebSocket Guide](../guides/chat-websocket.md) for details.
+| Path | Query | What it tells |
+|------|-------|---------------|
+| `/ws/events` | `entity_types`, `project_id`, `layers`, `sessions` | Every write, what moves in the graph, and the conversations named |
+| `/ws/activity` | `project_id` or `workspace_slug`, `entity_types`, `statuses`, `last_seq` | The same as a journal, taken up again where one left it |
+| `/ws/chat/{session_id}` | `last_event` | A conversation, in both directions |
+| `/ws/run/{run_id}` | | The execution of a plan, and what its agents say |
 
 ---
 

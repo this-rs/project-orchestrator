@@ -6,13 +6,9 @@
 use crate::neo4j::traits::*;
 
 use super::handlers::OrchestratorState;
-use super::ws_activity_handler;
-use super::ws_chat_handler;
-use super::ws_handlers;
-use super::ws_run_handler;
 use crate::auth::middleware::require_auth;
 use axum::http::{header, Method};
-use axum::{middleware::from_fn_with_state, routing::get, Router};
+use axum::{middleware::from_fn_with_state, Router};
 use tower_http::cors::CorsLayer;
 #[cfg(not(feature = "embedded-frontend"))]
 use tower_http::services::ServeDir;
@@ -140,7 +136,7 @@ pub(crate) fn create_router_with_gate_configured(
 
     let router = public
         .merge(bounded_public)
-        .merge(websocket_routes())
+        .merge(crate::modules::websocket_routes(&state))
         .merge(protected)
         .layer(from_fn_with_state(gate, read_only_guard))
         .layer(TraceLayer::new_for_http())
@@ -321,23 +317,6 @@ fn build_cors(state: &OrchestratorState) -> CorsLayer {
 }
 
 // ============================================================================
-// Public routes (no authentication required)
-// ============================================================================
-
-/// Public WebSocket upgrades.
-///
-/// Deliberately NOT under any request timeout: a blanket timeout kills a
-/// long-lived socket mid-conversation. These authenticate themselves inside the
-/// handler (cookie, or the one-time ticket from `/auth/ws-ticket`).
-fn websocket_routes() -> Router<OrchestratorState> {
-    Router::new()
-        .route("/ws/events", get(ws_handlers::ws_events))
-        .route("/ws/activity", get(ws_activity_handler::ws_activity))
-        .route("/ws/chat/{session_id}", get(ws_chat_handler::ws_chat))
-        .route("/ws/run/{run_id}", get(ws_run_handler::ws_run))
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
@@ -397,7 +376,7 @@ mod tests {
             public_url: None,
             remote_mcp,
             ingress: Default::default(),
-            ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+            tickets: Default::default(),
             registry_remote_url: None,
             oidc_client: None,
             neural_router: crate::test_helpers::mock_neural_router(),
@@ -565,7 +544,7 @@ mod tests {
             public_url: None,
             remote_mcp,
             ingress: Default::default(),
-            ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+            tickets: Default::default(),
             registry_remote_url: None,
             oidc_client: None,
             neural_router: crate::test_helpers::mock_neural_router(),
@@ -1011,7 +990,7 @@ mod tests {
             public_url: None,
             remote_mcp: crate::RemoteMcpConfig::default(),
             ingress: Default::default(),
-            ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+            tickets: Default::default(),
             registry_remote_url: None,
             oidc_client: None,
             neural_router: crate::test_helpers::mock_neural_router(),

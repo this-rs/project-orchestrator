@@ -188,10 +188,8 @@ src/
 │   └── ...              # EventBus broadcast, EventEmitter trait, NATS emitter, HybridEmitter, WebSocket notifications
 ├── api/
 │   ├── mod.rs           # API module exports
-│   ├── routes.rs        # Route definitions (axum)
-│   ├── handlers.rs      # Context of a task, alerts, events, health of the server
-│   ├── ws_auth.rs       # WebSocket authentication helpers
-│   ├── ws_chat_handler.rs # Chat WebSocket handler (local/NATS/resume routing)
+│   ├── routes.rs        # The domains put together, under their layers: CORS, authentication, deadlines, read-only
+│   ├── handlers.rs      # The state of the server, and the errors of the API
 │   └── embedded_frontend.rs # Static SPA serving (rust-embed)
 ├── modules/
 │   └── ...              # The domains served by this-rs: a file each, with its routes and its operations
@@ -552,8 +550,11 @@ event: error             → {"message": "..."}
 - `GET /api/refs/search`, `/kinds` — What the `#` of the composer proposes
 
 ### Events WebSocket
-- `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
-- `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)
+- Opened by the session cookie or by `?ticket=` (`POST /auth/ws-ticket`); the client says `ready`, and is told `auth_ok`
+- `GET /ws/events` — Every write, what moves in the graph, and the conversations of `?sessions=` (`entity_types`, `project_id`, `layers`)
+- `GET /ws/activity` — The same as a journal, with the project of each event, from `?last_seq=`
+- `GET /ws/chat/{session_id}` — A conversation, in both directions
+- `GET /ws/run/{run_id}` — The execution of a plan, and what its agents say
 
 ### The Server Itself
 - `GET /health`, `/api/version`, `/api/setup-status` — Whether it is well, which build it is, whether it was set up (public)

@@ -47,7 +47,7 @@ pub struct ServerState {
     pub ingress: Arc<crate::ingress::IngressRuntime>,
     /// In-memory store for ephemeral WebSocket auth tickets.
     /// Used as a fallback when cookies are not sent on WS upgrades (WKWebView).
-    pub ws_ticket_store: Arc<super::ws_auth::WsTicketStore>,
+    pub tickets: crate::auth::tickets::Tickets,
     /// Remote skill registry URL (optional — enables cross-instance skill search).
     /// When set, registry search merges local + remote results.
     pub registry_remote_url: Option<String>,
@@ -416,7 +416,7 @@ pub(crate) mod tests {
             public_url: public_url.map(|s| s.to_string()),
             remote_mcp: crate::RemoteMcpConfig::default(),
             ingress: Default::default(),
-            ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+            tickets: Default::default(),
             registry_remote_url: None,
             oidc_client: None,
             neural_router: crate::test_helpers::mock_neural_router(),

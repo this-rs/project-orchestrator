@@ -13,7 +13,8 @@
 //! lists in `{data, pagination}`), so a domain brings its own, as the framework plans for a project
 //! that already has an API.
 //!
-//! `cargo xtask parity` reads the routes of every file of this directory, as it reads `routes.rs`.
+//! Every route of PO is here: `api::routes` only puts the domains together, and `cargo xtask parity` reads them in the files
+//! of this directory.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -45,6 +46,7 @@ mod impact;
 mod indexing;
 mod ingress;
 mod lifecycle_hooks;
+pub mod live;
 pub mod milestones;
 mod network_tools;
 mod neural_routing;
@@ -108,8 +110,8 @@ use crate::events::{CrudEvent, EventEmitter, GraphEvent, HybridEmitter};
 use crate::neo4j::models::WorkspaceNode;
 use crate::neo4j::GraphStore;
 
-/// The routes of every domain, to be merged with those that PO still writes by hand, under its layers:
-/// authentication, deadline, read-only guard, trace.
+/// The routes of every domain that asks who calls, for `api::routes` to put under its layers: authentication, deadline,
+/// read-only guard, trace.
 ///
 /// # Panics
 ///
@@ -202,6 +204,11 @@ pub fn bounded_public_routes(state: &OrchestratorState) -> Router<OrchestratorSt
         remote_tools::open_domain(state),
         ingress::open_domain(state),
     ])
+}
+
+/// The sockets, which look after themselves: a deadline would end them in the middle of what they say.
+pub fn websocket_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
+    mounted(vec![live::open_domain(state)])
 }
 
 fn mounted(domains: Vec<Domain>) -> Router<OrchestratorState> {

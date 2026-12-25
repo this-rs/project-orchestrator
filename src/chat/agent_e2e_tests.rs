@@ -10642,14 +10642,9 @@ mod permission_scopes {
         // A Deny clicked just before the backend's answer, through the WebSocket: refused
         // like REST and NATS (the request no longer waits), never a second answer to the CLI
         // nor a stored refusal of a call that ran.
-        let late = crate::api::ws_chat_handler::answer_permission_frame(
-            &manager,
-            &sid,
-            "req-s2",
-            false,
-            PermissionAnswerScope::Once,
-        )
-        .await;
+        let late = manager
+            .route_permission_response(&sid, "req-s2", false, PermissionAnswerScope::Once, true)
+            .await;
         assert!(
             matches!(late, Err(PermissionDeliveryError::NotPending)),
             "{late:?}"

@@ -442,7 +442,7 @@ async fn ticket(State(state): Server, headers: HeaderMap) -> Answer<Value> {
         Some(auth) => who_asks(&state, auth, &headers).await?,
         None => Claims::anonymous(),
     };
-    let ticket = state.ws_ticket_store.create_ticket(claims).await;
+    let ticket = state.tickets.give(claims);
     Ok(Json(json!({"ticket": ticket})))
 }
 

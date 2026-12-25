@@ -287,15 +287,7 @@ mod mcp_realtime {
             v["type"] == "auth_ok"
         })
         .await;
-        // The handler finishes subscribing just after sending the handshake frame.
-        tokio::time::timeout(WAIT, async {
-            while event_bus.subscriber_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the event socket is subscribed before the MCP call");
-
+        // Nothing is waited for: what happens once the socket is open is told on it.
         let mcp = ToolHandler::new(McpHttpClient::new(format!("http://{addr}"), None));
         let cwd = tempfile::tempdir().unwrap();
         let created = mcp

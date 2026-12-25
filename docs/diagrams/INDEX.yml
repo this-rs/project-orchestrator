@@ -22,11 +22,10 @@ diagrams:
   - name: po-api
     owner: theotime
     status: planned
-    # Arbitrage : ws_auth.rs (authentification du socket, cookie/ticket) et ws_handlers.rs
-    # (multiplexage des flux CRUD et graphe) ne sont PAS du chat — ils restent ici.
+    # Les sockets sont un domaine comme les autres (src/modules/live), que po-modules possede ; ici, ce qui dit qui appelle.
     covers:
-      - "backend:src/api/{mod,routes,handlers,query,ws_auth,ws_handlers}.rs"
-      - "backend:src/auth/{mod,middleware,extractor,session}.rs"
+      - "backend:src/api/{mod,routes,handlers,query}.rs"
+      - "backend:src/auth/{mod,middleware,extractor,session,tickets}.rs"
   - name: po-autonomic
     owner: theotime
     status: planned
@@ -78,19 +77,18 @@ diagrams:
     file: docs/diagrams/po-activity-hub.mmd
     # Arbitrage : le flux d'activite n'appartient ni a po-api (surface HTTP administrative) ni a
     # po-autonomic (cycle automatique du PO). C'est un sujet propre — « tout ce qui tourne, vu
-    # d'un seul flux » — porte par deux fichiers de surface et l'anneau qui les alimente.
-    # Il n'emprunte pas po-api-* : ses deux handlers ne sont pas des routes d'entite.
+    # d'un seul flux » — porte par l'instantane et l'anneau qui l'alimente. Ce qui les sert est dans src/modules
+    # (cockpit, live/activity), que po-modules possede.
     covers:
       - "backend:src/events/activity.rs"
       - "backend:src/cockpit/activity.rs"
-      - "backend:src/api/ws_activity_handler.rs"
   - name: po-chat-manager
     owner: theotime
     status: verified
     file: docs/diagrams/po-chat-manager.mmd
     covers:
       - "backend:src/chat/manager/recovery.rs"
-      - "backend:src/chat/{mod,manager,cost,anchor,anchor_resolver,eval_transverse,agent_e2e_tests,tree,drain,post_stream,control_pump,oob_listener,config,process_env,types,skill_hook,post_tool_hook,hook_ledger,cli_auth,cli_version,model_catalog,compaction_context,message_attachments,pending_queue,posture,relay,refs_wiring_tests,subagent_takeover_agent_tests,subagent_legacy_empty_tests,auto_sub_live_tests,untrusted,neutral_place,session_record,tool_clock,retrieval_trigger,segment_state,segment_tap,event_stream}.rs"
+      - "backend:src/chat/{mod,manager,cost,anchor,anchor_resolver,eval_transverse,agent_e2e_tests,tree,drain,post_stream,control_pump,oob_listener,config,process_env,types,skill_hook,post_tool_hook,hook_ledger,cli_auth,cli_version,model_catalog,compaction_context,message_attachments,pending_queue,posture,relay,refs_wiring_tests,subagent_takeover_agent_tests,subagent_legacy_empty_tests,auto_sub_live_tests,untrusted,neutral_place,session_record,tool_clock,retrieval_trigger,segment_state,segment_tap,event_stream,discussed}.rs"
       - "backend:src/notes/coactivation.rs"
       # Arbitrage (PR registre de recuperation) : le registre est appele par
       # notes::manager (entree po-knowledge-notes encore `planned`, donc sans
@@ -195,7 +193,6 @@ diagrams:
     status: verified
     file: docs/diagrams/po-chat-transport.mmd
     covers:
-      - "backend:src/api/{ws_chat_handler,refs_ws_tests,journal_ws_tests,keepalive_ws_tests}.rs"
       - "backend:src/chat/wire_contract.rs"
       - "backend:src/events/transport.rs"
       - "backend:src/events/chat_transport.rs"
@@ -476,7 +473,6 @@ diagrams:
     file: docs/diagrams/po-fd-guard.mmd
     covers:
       - "backend:src/fd_guard.rs"
-      - "backend:src/api/ws_liveness.rs"
   - name: po-this-mount
     owner: theotime
     status: verified

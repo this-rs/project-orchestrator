@@ -3,25 +3,15 @@
 use crate::neo4j::traits::*;
 
 #[cfg(test)]
-mod chat_times_tests;
-#[cfg(test)]
 mod decision_global_tests;
 pub mod handlers;
-#[cfg(test)]
-mod journal_ws_tests;
-#[cfg(test)]
-mod keepalive_ws_tests;
 #[cfg(test)]
 pub(crate) mod list_routes_tests;
 #[cfg(test)]
 mod note_authors_tests;
 #[cfg(test)]
-mod permission_ws_tests;
-#[cfg(test)]
 mod provenance_ingress_tests;
 pub mod query;
-#[cfg(test)]
-mod refs_ws_tests;
 #[cfg(test)]
 mod retrieval_ledger_tests;
 #[cfg(all(test, feature = "obrain-backend"))]
@@ -31,16 +21,6 @@ pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
 #[cfg(feature = "this-mount")]
 pub mod this_task_descripteur;
-pub mod ws_activity_handler;
-#[cfg(test)]
-mod ws_activity_tests;
-pub mod ws_auth;
-pub mod ws_chat_handler;
-pub mod ws_handlers;
-pub mod ws_liveness;
-#[cfg(test)]
-mod ws_liveness_tests;
-pub mod ws_run_handler;
 
 #[cfg(feature = "embedded-frontend")]
 pub mod embedded_frontend;
