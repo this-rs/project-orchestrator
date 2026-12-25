@@ -40,8 +40,6 @@ pub mod neural_routing_handlers;
 mod note_authors_tests;
 #[cfg(test)]
 mod permission_ws_tests;
-#[cfg(test)]
-mod plain_crud_tests;
 pub mod project_handlers;
 #[cfg(test)]
 mod provenance_ingress_tests;

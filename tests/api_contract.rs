@@ -1,5 +1,14 @@
 //! What the API answers for the domains that this-rs serves: statuses, bodies, events.
 //! Each contract was written while `src/api/` served its routes, to hold unchanged once this-rs does (`src/modules/`).
+//!
+//! A binary of its own, over the in-memory stores and without a server: the library already takes rustc to 14 GB
+//! with its tests and `obrain-backend`, on runners that have 16.
+
+// `test_helpers.rs` is also a module of the library, and names it from the root.
+use project_orchestrator::*;
+#[path = "../src/test_helpers.rs"]
+mod test_helpers;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,22 +21,21 @@ use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::events::{CrudEvent, GraphEvent};
-use crate::graph::models::AnalysisProfile;
-use crate::identity::InstanceIdentity;
-use crate::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
-use crate::neo4j::mock::MockGraphStore;
-use crate::neo4j::models::TaskStatus;
+use project_orchestrator::events::{CrudEvent, GraphEvent};
+use project_orchestrator::graph::models::AnalysisProfile;
+use project_orchestrator::identity::InstanceIdentity;
+use project_orchestrator::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
+use project_orchestrator::neo4j::mock::MockGraphStore;
+use project_orchestrator::neo4j::models::TaskStatus;
 #[allow(unused_imports)]
-use crate::neo4j::traits::*;
-use crate::notes::{EntityType, NoteType};
-use crate::skills::package::sign_package;
-use crate::skills::SkillPackage;
-use crate::test_helpers::{
+use project_orchestrator::neo4j::traits::*;
+use project_orchestrator::notes::{EntityType, NoteType};
+use project_orchestrator::skills::package::sign_package;
+use project_orchestrator::skills::SkillPackage;
+use test_helpers::{
     mock_app_state_with_graph, router_over, test_bearer_token, test_commit, test_decision,
     test_note, test_plan, test_project, test_project_named, test_step, test_task,
 };
-use crate::AppState;
 
 struct Api {
     app: Router,
@@ -2950,9 +2958,13 @@ async fn what_every_conversation_starts_from() {
 
     // What a person declares takes the place of what was proposed.
     let declared: Uuid = ids[1].as_str().unwrap().parse().unwrap();
-    crate::chat::stages::knowledge_injection::store_pinned_notes(graph.as_ref(), None, &[declared])
-        .await
-        .unwrap();
+    project_orchestrator::chat::stages::knowledge_injection::store_pinned_notes(
+        graph.as_ref(),
+        None,
+        &[declared],
+    )
+    .await
+    .unwrap();
     let (_, declared) = api.get(core).await;
     let first = &declared["pinned"][0];
     assert_eq!((&first["id"], &first["lands"]), (&ids[1], &json!(true)));
