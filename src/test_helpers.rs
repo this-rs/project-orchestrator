@@ -12,9 +12,12 @@ use crate::neo4j::models::*;
 use crate::notes::{Note, NoteImportance, NoteScope, NoteType};
 use crate::plan::models::*;
 use crate::{AppState, AuthConfig};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use neural_routing_runtime::routing_error::Result as RoutingResult;
 use neural_routing_runtime::{Trajectory, TrajectoryFilter, TrajectoryStats, TrajectoryStore};
 use std::sync::Arc;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 /// The trajectories that a test keeps, in memory.
@@ -406,6 +409,21 @@ pub fn test_auth_config() -> AuthConfig {
         google_client_secret: Some("test-client-secret".to_string()),
         google_redirect_uri: Some("http://localhost:3000/auth/callback".to_string()),
         root_email: None,
+    }
+}
+
+/// The account that decides for everybody, on a server that names one.
+pub const ROOT_EMAIL: &str = "root@ffs.holdings";
+
+/// [`test_auth_config`], on a server that names [`ROOT_EMAIL`]: who holds a [`test_bearer_token`] is not it.
+pub fn test_auth_config_with_root() -> AuthConfig {
+    AuthConfig {
+        root_account: Some(crate::RootAccountConfig {
+            email: ROOT_EMAIL.to_string(),
+            name: "Root".to_string(),
+            password_hash: "unused".to_string(),
+        }),
+        ..test_auth_config()
     }
 }
 
@@ -854,6 +872,43 @@ pub async fn server_state_from(state: AppState) -> Arc<crate::api::handlers::Ser
         model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
         vault: crate::vault::VaultService::ephemeral(),
     })
+}
+
+/// [`server_state_from`], with who runs its conversations, and the accounts of `auth`.
+pub async fn server_state_with(
+    state: AppState,
+    chat: Option<Arc<crate::chat::manager::ChatManager>>,
+    auth: Option<AuthConfig>,
+) -> Arc<crate::api::handlers::ServerState> {
+    let mut state = server_state_from(state).await;
+    let set = Arc::get_mut(&mut state).expect("nobody else has it yet");
+    set.chat_manager = chat;
+    set.auth_config = auth;
+    state
+}
+
+/// A request of who holds this token (`Bearer ...`), with what it says.
+pub fn asks(who: &str, method: &str, uri: &str, says: Option<&serde_json::Value>) -> Request<Body> {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", who);
+    let request = match says {
+        Some(says) => request
+            .header("content-type", "application/json")
+            .body(Body::from(says.to_string())),
+        None => request.body(Body::empty()),
+    };
+    request.unwrap()
+}
+
+/// What the server answers: its status, and the body as it is written.
+pub async fn answers(app: &axum::Router, asked: Request<Body>) -> (StatusCode, String) {
+    let answer = app.clone().oneshot(asked).await.unwrap();
+    let status = answer.status();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+    let body = String::from_utf8_lossy(&body.await.unwrap()).into_owned();
+    (status, body)
 }
 
 /// The real router (no-auth mode) on a loopback port, its chat served by

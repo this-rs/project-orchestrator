@@ -843,7 +843,7 @@ Manage the provider instances: the harness/engine a chat session runs on.
 | models | `id` (req) | The models the instance declares, or the ones its endpoint lists |
 | scan_host_key | `host` (req), `ssh_port` | The public key a machine presents, and its fingerprint, for a human to compare |
 
-`allow_trust` (a machine that runs without asking) and a pinned `host_key` need a person's agreement: on a session that does not run in trust they answer `provider_trust_needs_a_human` / `provider_host_key_needs_a_human` — ask the user, in Settings → Providers.
+`allow_trust` (a machine that runs without asking), a pinned `host_key`, `auto_consent` and a credential that would go to another place (`base_url` or `credential_ref` changed) need a person's agreement: on a session that does not run in trust they answer `provider_trust_needs_a_human` / `provider_host_key_needs_a_human` / `provider_consent_needs_a_human` / `provider_credential_needs_a_human` — ask the user, in Settings → Providers.
 
 ## validate
 Run a command, keep the full output in a content-addressed artifact, return a bounded digest.

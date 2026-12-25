@@ -405,6 +405,23 @@ async fn without_consent_nothing_reaches_the_endpoint() {
         .is_empty());
 }
 
+/// `auto_consent` (B30): its person said that nobody is asked. The choice of an engine let it through and the opening
+/// refused it. What is sent there is journaled like the rest.
+#[tokio::test]
+async fn an_instance_that_asks_nobody_is_opened_without_a_consent() {
+    let fake = FakeOpenAi::start(script());
+    let graph = Arc::new(MockGraphStore::new());
+    let mut record = instance(&fake, "none");
+    record.auto_consent = true;
+    store_instance(&graph, &record).await;
+    let manager = manager(graph.clone(), true);
+    let asked = request(Some("local"), Some("proj"), "default");
+    let opened = manager.create_session(&asked).await.unwrap();
+    let sent = graph.list_llm_settings("journal", "send:").await.unwrap();
+    assert_eq!(sent.len(), 1);
+    manager.close_session(&opened.session_id).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_consent_for_another_origin_does_not_hold() {
     let fake = FakeOpenAi::start(script());

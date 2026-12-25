@@ -16,12 +16,12 @@ use uuid::Uuid;
 
 use super::{list, serve, Domain, Entity, List, Resource, Result, Served};
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::provider_handlers::require_root;
 use crate::auth::jwt::Claims;
 use crate::chat::stages::knowledge_injection::{
     foundation_budget_chars, foundation_entry, foundation_landing, load_pinned_notes,
     pinned_notes_scope, store_pinned_notes, MAX_PINNED_NOTES, PINNED_NOTE_CHARS,
 };
+use crate::modules::who::who_decides_for_all;
 use crate::neo4j::models::ProjectNode;
 use crate::neo4j::GraphStore;
 use crate::notes::{Note, NoteFilters, NoteImportance, NoteStatus};
@@ -124,7 +124,7 @@ async fn pin(
             Some(project(store, slug).await?.id)
         }
         None => {
-            require_root(state, &claims)?;
+            who_decides_for_all(state, &claims)?;
             None
         }
     };

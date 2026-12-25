@@ -145,7 +145,6 @@ diagrams:
       - "backend:src/chat/{agent_runtime,agent_adoption_lifetime_tests,agent_hooks,cancel_relay,effort,effort_tests,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
       - "backend:src/chat/provider/{transcripts,hooks}.rs"
       - "backend:src/chat/manager/tests/effort.rs"
-      - "backend:src/api/team_handlers.rs"
       - "backend:src/chat/activation_registry.rs"
       # Arbitrage GEO (26/11) : le digest de resultat d'outil est la meme
       # preoccupation que `spill.rs` (externaliser une sortie d'outil trop
@@ -156,12 +155,11 @@ diagrams:
     owner: theotime
     status: verified
     file: docs/diagrams/po-provider-settings.mmd
-    # Arbitrage QUOTA : les ROUTES du quota (/api/chat/providers/{id}/quota, human-only comme les
-    # autres mutations de provider) vivent ici ; le REGISTRE lui-meme est dans po-chat-provider
-    # (src/chat/provider/quota.rs) et sa lecture par Auto est decrite dans po-cognitive-routing.
+    # Les routes sont servies par src/modules/{providers,vault,network_tools}, que po-modules possede ; ici, ce qu'elles
+    # gardent. Arbitrage QUOTA : le REGISTRE est dans po-chat-provider (src/chat/provider/quota.rs) et sa lecture par
+    # Auto est decrite dans po-cognitive-routing.
     covers:
-      - "backend:src/api/provider_handlers.rs"
-      - "backend:src/api/quota_handlers.rs"
+      - "backend:src/chat/provider/{settings,store}.rs"
   - name: po-chat-provider
     owner: theotime
     status: verified
@@ -169,7 +167,7 @@ diagrams:
     # Resolveur backend seulement : le registre des providers et la table de prix sont dans nexus (A1).
     # Arbitrage : src/chat/provider/cognitive/** (routage cognitif, R2) appartient a po-cognitive-routing.
     covers:
-      - "backend:src/chat/provider/{catalog,circuit_breaker,credentials,endpoint_guard,errors,event_map,listing,mod,native_factory,nexus_tools,oneshot,outage,policy,quota,resolver,settings,store}.rs"
+      - "backend:src/chat/provider/{catalog,circuit_breaker,credentials,endpoint_guard,errors,event_map,listing,mod,native_factory,nexus_tools,oneshot,outage,policy,quota,resolver}.rs"
       - "backend:src/chat/provider/limits/**"
       - "backend:src/chat/deferred_tools.rs"
       # Arbitrage : src/logging.rs (journal persistant) existe pour garder les avis du harnais et les
@@ -184,11 +182,10 @@ diagrams:
     # sortent par le champ additif du rapport (classifiers) et par le heartbeat classifier_bench ; les
     # cartes des domaines mesures (po-skills-reasoning, po-neurons-embeddings, po-autonomic) sont planned.
     # Routage cognitif (RFC v2, decision R2) : reglages mode/stage (B-R1), puis signature, candidats,
-    # scorer, decisions, feedback, rapport (B-R2..). Les routes /api/chat/routing vivent dans routing_handlers.rs.
+    # scorer, decisions, feedback, rapport (B-R2..). Les routes /api/chat/routing vivent dans modules/routing.rs.
     covers:
       - "backend:src/chat/provider/cognitive/**"
       - "backend:src/chat/routing_modes_e2e_tests.rs"
-      - "backend:src/api/routing_handlers.rs"
       - "backend:src/neo4j/routing.rs"
       - "backend:src/neo4j/segment.rs"
       - "backend:src/runner/routing.rs"

@@ -54,6 +54,7 @@ pub(crate) mod plans;
 mod projects;
 mod protocol_runs;
 mod protocols;
+mod providers;
 mod reasoning;
 mod refs;
 mod registry;
@@ -62,17 +63,20 @@ mod reports;
 pub mod resources;
 mod rfcs;
 mod roadmap;
+mod routing;
 mod runner_feedback;
 mod server;
 mod sharing;
 mod skills;
 mod structure;
 mod tasks;
+mod team;
 mod topology;
 mod trajectories;
 mod triggers;
 mod upkeep;
 pub(crate) mod vault;
+pub(crate) mod who;
 pub mod workspace_milestones;
 mod workspaces;
 
@@ -167,6 +171,9 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         federation::domain(state),
         network_tools::domain(state),
         vault::domain(state),
+        providers::domain(state),
+        routing::domain(state),
+        team::domain(state),
     ];
     mounted(domains)
 }

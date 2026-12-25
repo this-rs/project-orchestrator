@@ -22,9 +22,7 @@ mod note_authors_tests;
 mod permission_ws_tests;
 #[cfg(test)]
 mod provenance_ingress_tests;
-pub mod provider_handlers;
 pub mod query;
-pub mod quota_handlers;
 #[cfg(test)]
 mod refs_ws_tests;
 #[cfg(test)]
@@ -32,8 +30,6 @@ mod retrieval_ledger_tests;
 #[cfg(all(test, feature = "obrain-backend"))]
 mod roadmap_tests;
 pub mod routes;
-pub mod routing_handlers;
-pub mod team_handlers;
 pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
 #[cfg(feature = "this-mount")]

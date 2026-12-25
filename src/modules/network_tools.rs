@@ -47,12 +47,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::code::{Answer, Server};
+use super::who::who_sets;
 use super::{Domain, Entity, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::provider_handlers::require_human;
 use crate::auth::jwt::Claims;
 use crate::chat::provider::endpoint_guard::origin_of;
-use crate::chat::provider::errors::OpenFailure;
 use crate::chat::provider::nexus_tools::{
     builtin_obscura_engine, order_search_providers, read_search_engine_order,
     record_origin_consent, BrowserAuthorization, SearchEngineOrder, SearchProviderRecord,
@@ -111,26 +110,8 @@ const ENGINES: &[&str] = &["brave", "searxng", "obscura"];
 /// An origin or URL longer than this is not a consent anyone reads.
 const MAX_URL_LEN: usize = 2048;
 
-/// A refusal with a stable `code`: `{error, code, retryable: false}`.
-fn refused(status: StatusCode, code: &'static str, message: impl Into<String>) -> AppError {
-    AppError::Provider(Box::new(OpenFailure {
-        status: status.as_u16(),
-        code,
-        message: message.into(),
-        provider_id: None,
-        action: None,
-        retryable: false,
-        retry_after_ms: None,
-        resets_at_ms: None,
-        fallbacks: None,
-        consent_scope: None,
-        candidates: None,
-        program: None,
-    }))
-}
-
 fn bad(code: &'static str, message: impl Into<String>) -> AppError {
-    refused(StatusCode::BAD_REQUEST, code, message)
+    AppError::refused(StatusCode::BAD_REQUEST, code, message)
 }
 
 /// The project must exist: a consent to a project nobody can open is a typo kept forever.
@@ -143,7 +124,7 @@ async fn require_project(state: &OrchestratorState, slug: &str) -> Result<()> {
         .map_err(AppError::Internal)?
     {
         Some(_) => Ok(()),
-        None => Err(refused(
+        None => Err(AppError::refused(
             StatusCode::NOT_FOUND,
             "project_not_found",
             "no project has this slug",
@@ -410,7 +391,7 @@ async fn put_origin(
     Path(slug): Path<String>,
     Json(body): Json<Value>,
 ) -> Answer<ToolOriginConsent> {
-    require_human(&state, &claims)?;
+    who_sets(&state, &claims)?;
     let origin = tool_origin(&origin_body(&body)?.origin)?;
     require_project(&state, &slug).await?;
     let consent = record_origin_consent(state.orchestrator.neo4j(), &slug, &origin, &claims.email)
@@ -427,7 +408,7 @@ async fn delete_origin(
     Path(slug): Path<String>,
     Query(query): Query<OriginQuery>,
 ) -> Result<StatusCode> {
-    require_human(&state, &claims)?;
+    who_sets(&state, &claims)?;
     let origin = tool_origin(query.origin.as_deref().unwrap_or_default())?;
     let removed = state
         .orchestrator
@@ -441,7 +422,7 @@ async fn delete_origin(
     if removed {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(refused(
+        Err(AppError::refused(
             StatusCode::NOT_FOUND,
             "tool_origin_not_found",
             "the project has no consent to this origin",
@@ -466,7 +447,7 @@ async fn put_browser(
     Path(slug): Path<String>,
     Json(body): Json<Value>,
 ) -> Answer<BrowserView> {
-    require_human(&state, &claims)?;
+    who_sets(&state, &claims)?;
     let body: BrowserBody = serde_json::from_value(body).map_err(|_| {
         bad(
             "invalid_browser_setting",
@@ -673,7 +654,7 @@ async fn create_search_engine(
     Extension(claims): Extension<Claims>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<SearchEngineView>)> {
-    require_human(&state, &claims)?;
+    who_sets(&state, &claims)?;
     let record = engine_record(&body)?;
     with_search_engine_lock(&state, insert_search_engine(state.clone(), record)).await
 }
@@ -690,7 +671,7 @@ async fn insert_search_engine(
         .map_err(AppError::Internal)?
         .is_some()
     {
-        return Err(refused(
+        return Err(AppError::refused(
             StatusCode::CONFLICT,
             "search_engine_exists",
             "a search engine already has this id",
@@ -722,7 +703,7 @@ async fn put_search_engine_order(
     Extension(claims): Extension<Claims>,
     Json(body): Json<Value>,
 ) -> Result<Json<Vec<SearchEngineView>>> {
-    require_human(&state, &claims)?;
+    who_sets(&state, &claims)?;
     let body: OrderBody = serde_json::from_value(body).map_err(|_| {
         bad(
             "invalid_search_engine_order",
@@ -773,7 +754,7 @@ async fn delete_search_engine(
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    require_human(&state, &claims)?;
+    who_sets(&state, &claims)?;
     with_search_engine_lock(&state, remove_search_engine(state.clone(), id)).await
 }
 
@@ -781,7 +762,7 @@ async fn remove_search_engine(state: OrchestratorState, id: String) -> Result<St
     let graph = state.orchestrator.neo4j();
     let key = format!("{SEARCH_PROVIDER_PREFIX}{id}");
     let missing = || {
-        refused(
+        AppError::refused(
             StatusCode::NOT_FOUND,
             "search_engine_not_found",
             "no search engine has this id",

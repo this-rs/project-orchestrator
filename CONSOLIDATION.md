@@ -165,6 +165,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | ce que le serveur dit de lui, sa version suivante, et ce que demandent les hooks d'un agent | 11 | 25/12 |
 | une tâche confiée à un agent, et le dossier à part où elle écrit quand une personne l'a permis | 6 | 25/12 |
 | les serveurs d'outils des autres, les secrets d'une personne, et ce qu'un projet peut joindre sur le réseau | 21 | 25/12 |
+| les moteurs que l'on branche : où ils sont, ce qui peut y partir, qui est choisi et parmi quels modèles, et ce que se disent les sessions qui travaillent ensemble | 36 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
