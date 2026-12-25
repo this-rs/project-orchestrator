@@ -74,7 +74,7 @@ flowchart TD
     end
 
     BACKEND_WS["⚪ backend ws_chat_handler.rs<br/>/ws/chat/{id}?last_event=N"]
-    BACKEND_REST["⚪ backend chat_handlers.rs<br/>/api/chat/*"]
+    BACKEND_REST["⚪ backend modules/chats/<br/>/api/chat/*"]
 
     subgraph transport["Transport — services/chatWebSocket.ts, wsAdapter.ts"]
         direction TB

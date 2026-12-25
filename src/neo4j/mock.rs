@@ -1096,6 +1096,25 @@ impl MockGraphStore {
         out
     }
 
+    /// The conversations that are linked to something in this way, and how each came to be: the last one first.
+    async fn sessions_that(
+        &self,
+        are_linked: impl Fn(&LinkedSessionInfo) -> Option<String>,
+    ) -> Result<Vec<SessionWithLinks>> {
+        let links = self.session_links.read().await;
+        let sessions = self.chat_sessions.read().await;
+        let found = links.iter().filter_map(|(id, links)| {
+            Some(SessionWithLinks {
+                source: are_linked(links)?,
+                session: sessions.get(id)?.clone(),
+                links: LinkedSessionInfo::default(),
+            })
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by_key(|it| std::cmp::Reverse((it.session.created_at, it.session.id)));
+        Ok(found)
+    }
+
     /// Each task with the plan that owns it.
     async fn with_their_plans(&self, tasks: Vec<TaskNode>) -> Vec<TaskWithPlan> {
         let plan_tasks = self.plan_tasks.read().await;
@@ -17721,6 +17740,18 @@ impl ChatStore for MockGraphStore {
         Ok(out)
     }
 
+    async fn get_turn_results(&self, session_id: Uuid) -> Result<Vec<ChatEventRecord>> {
+        self.log_read("get_turn_results")?;
+        let store = self.chat_events.read().await;
+        let events = store.get(&session_id).into_iter().flatten();
+        let mut results: Vec<_> = events
+            .filter(|e| e.event_type == "result")
+            .cloned()
+            .collect();
+        results.sort_by_key(|e| e.seq);
+        Ok(results)
+    }
+
     async fn get_chat_events_paginated(
         &self,
         session_id: Uuid,
@@ -17827,11 +17858,39 @@ impl ChatStore for MockGraphStore {
 
     async fn create_associated_with(
         &self,
-        _session_id: Uuid,
-        _entity_type: &str,
-        _entity_id: Uuid,
-        _source: &str,
+        session_id: Uuid,
+        entity_type: &str,
+        entity_id: Uuid,
+        source: &str,
     ) -> Result<bool> {
+        let title = match entity_type {
+            "Plan" => {
+                let plans = self.plans.read().await;
+                plans.get(&entity_id).map(|it| Some(it.title.clone()))
+            }
+            "Task" => {
+                let tasks = self.tasks.read().await;
+                tasks.get(&entity_id).map(|it| it.title.clone())
+            }
+            other => anyhow::bail!("Invalid entity_type for ASSOCIATED_WITH: {other}"),
+        };
+        let known = self.chat_sessions.read().await.contains_key(&session_id);
+        let Some(title) = title.filter(|_| known) else {
+            return Ok(false);
+        };
+        let (id, title, source) = (entity_id, title.unwrap_or_default(), source.to_string());
+        let mut links = self.session_links.write().await;
+        let links = links.entry(session_id).or_default();
+        // The first link stays as it is.
+        if entity_type == "Plan" && links.linked_plans.iter().all(|it| it.id != id) {
+            links
+                .linked_plans
+                .push(LinkedPlanInfo { id, title, source });
+        } else if entity_type == "Task" && links.linked_tasks.iter().all(|it| it.id != id) {
+            links
+                .linked_tasks
+                .push(LinkedTaskInfo { id, title, source });
+        }
         Ok(true)
     }
 
@@ -17851,12 +17910,25 @@ impl ChatStore for MockGraphStore {
             .unwrap_or_default())
     }
 
-    async fn get_sessions_for_plan(&self, _plan_id: Uuid) -> Result<Vec<SessionWithLinks>> {
-        Ok(Vec::new())
+    /// Those of its tasks too.
+    async fn get_sessions_for_plan(&self, plan_id: Uuid) -> Result<Vec<SessionWithLinks>> {
+        let tasks = self.plan_tasks.read().await;
+        let tasks = tasks.get(&plan_id).cloned().unwrap_or_default();
+        self.sessions_that(|links| {
+            let direct = links.linked_plans.iter().find(|it| it.id == plan_id);
+            let of_task = links.linked_tasks.iter().find(|it| tasks.contains(&it.id));
+            let source = direct.map(|it| &it.source);
+            source.or(of_task.map(|it| &it.source)).cloned()
+        })
+        .await
     }
 
-    async fn get_sessions_for_task(&self, _task_id: Uuid) -> Result<Vec<SessionWithLinks>> {
-        Ok(Vec::new())
+    async fn get_sessions_for_task(&self, task_id: Uuid) -> Result<Vec<SessionWithLinks>> {
+        self.sessions_that(|links| {
+            let task = links.linked_tasks.iter().find(|it| it.id == task_id);
+            task.map(|it| it.source.clone())
+        })
+        .await
     }
 
     /// The same answer as [`Self::get_session_links`], per session (the list and the

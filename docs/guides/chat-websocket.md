@@ -605,9 +605,9 @@ When a session's CLI subprocess times out, it is freed but the session data rema
 
 If the client is too slow to consume events, the broadcast channel drops older events. The server sends `{"type": "events_lagged", "skipped": N}`. The client may want to do a full state refresh from the REST API.
 
-### Chat manager not initialized
+### The chat is not enabled on this server
 
-If REST endpoints return "Chat manager not initialized", the server was started without the required chat configuration (missing `MCP_SERVER_PATH` or nexus-claude SDK not available).
+If a route answers `501` with "the chat is not enabled on this server", the server was started without the required chat configuration (missing `MCP_SERVER_PATH` or nexus-claude SDK not available). What it keeps of the sessions can still be read.
 
 ---
 

@@ -3,7 +3,6 @@
 use crate::neo4j::traits::*;
 
 pub mod auth_handlers;
-pub mod chat_handlers;
 #[cfg(test)]
 mod chat_times_tests;
 #[cfg(test)]

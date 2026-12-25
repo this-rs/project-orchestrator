@@ -355,8 +355,8 @@ async fn called(
     }
 
     let starter: Arc<dyn PlanRunStarter> = match factory(state) {
-        Some(factory) => Arc::new(factory),
-        None => Arc::new(NoPlanRunner),
+        Ok(factory) => Arc::new(factory),
+        Err(_) => Arc::new(NoPlanRunner),
     };
     let engine = Arc::new(TriggerEngine::new(store.clone()));
     let dispatcher = TriggerDispatcher::new(store, engine, starter);

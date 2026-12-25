@@ -80,12 +80,6 @@ pub struct DelegateTaskRequest {
     pub execution_place: Option<String>,
 }
 
-/// Without the conversations of the server, there is nobody to give a task to.
-fn conversations(state: &OrchestratorState) -> Result<&Arc<ChatManager>, AppError> {
-    let chat = state.chat_manager.as_ref();
-    chat.ok_or_else(|| AppError::Internal(anyhow::anyhow!("Chat manager not initialized")))
-}
-
 /// The model-related part of a delegation, as a person or an agent wrote it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DelegationTarget {
@@ -192,7 +186,7 @@ pub(crate) async fn delegate(
     task_id: Uuid,
     req: DelegateTaskRequest,
 ) -> Result<DelegateTaskOutcome, AppError> {
-    let chat_manager = conversations(state)?;
+    let chat_manager = state.chat()?;
 
     // Validate that the task exists
     let graph = state.orchestrator.neo4j_arc();

@@ -2444,6 +2444,11 @@ impl Neo4jClient {
         )
         .param("ids", ids);
 
+        self.chat_events_of(q).await
+    }
+
+    /// The events that `q` finds, each as (`id`, `session_id`, `seq`, `event_type`, `data`, `created_at`).
+    async fn chat_events_of(&self, q: neo4rs::Query) -> Result<Vec<ChatEventRecord>> {
         let mut result = self.graph.execute(q).await?;
         let mut events = Vec::new();
         while let Some(row) = result.next().await? {
@@ -2460,6 +2465,19 @@ impl Neo4jClient {
             });
         }
         Ok(events)
+    }
+
+    /// What each turn of a session ended with, in order. By the index on the session and the rank.
+    pub async fn get_turn_results(&self, session_id: Uuid) -> Result<Vec<ChatEventRecord>> {
+        let q = query(
+            "MATCH (e:ChatEvent)
+             WHERE e.session_id = $session_id AND e.seq >= 0 AND e.event_type = 'result'
+             RETURN e.id AS id, e.session_id AS session_id, e.seq AS seq,
+                    e.event_type AS event_type, e.created_at AS created_at, e.data AS data
+             ORDER BY e.seq ASC",
+        )
+        .param("session_id", session_id.to_string());
+        self.chat_events_of(q).await
     }
 
     /// Get chat events with offset-based pagination (for REST/MCP).

@@ -52,7 +52,7 @@ pub enum EntityType {
     Component,
     /// Knowledge note (guideline, gotcha, pattern, etc.) — emitters: notes/manager.rs (Created, Updated, Deleted, Linked, Unlinked)
     Note,
-    /// Conversation session — emitters: chat_handlers.rs
+    /// Conversation session — emitters: modules/chats/
     ChatSession,
     /// FSM protocol execution instance — emitters: modules/protocol_runs.rs (Created, Updated, Deleted, Progress), modules/rfcs.rs and notes/manager.rs (Updated: that of an RFC)
     ProtocolRun,

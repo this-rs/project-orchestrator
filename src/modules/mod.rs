@@ -21,6 +21,7 @@ mod analyses;
 mod analysis_profiles;
 mod backfills;
 mod briefs;
+mod chats;
 mod cockpit;
 mod code;
 mod commits;
@@ -174,6 +175,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         providers::domain(state),
         routing::domain(state),
         team::domain(state),
+        chats::domain(state),
     ];
     mounted(domains)
 }
@@ -181,7 +183,10 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
 /// Those that ask for nobody: what has to be known before one signs in. They come under no authentication, nor under any
 /// deadline but their own, and say nothing of what this server keeps.
 pub fn public_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
-    mounted(vec![server::public_domain(state)])
+    mounted(vec![
+        server::public_domain(state),
+        chats::open_domain(state),
+    ])
 }
 
 fn mounted(domains: Vec<Domain>) -> Router<OrchestratorState> {

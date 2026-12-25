@@ -159,20 +159,15 @@ struct RunPlanRequest {
 }
 
 /// What makes the runs of this server, whoever starts them: nothing does on a server that has no conversations.
-pub(super) fn factory(state: &OrchestratorState) -> Option<PlanRunnerFactory> {
-    let chat = state.chat_manager.as_ref()?;
-    Some(PlanRunnerFactory::new(
+pub(super) fn factory(state: &OrchestratorState) -> Result<PlanRunnerFactory> {
+    let chat = state.chat()?;
+    Ok(PlanRunnerFactory::new(
         chat.clone(),
         state.orchestrator.neo4j_arc(),
         state.orchestrator.context_builder().clone(),
         state.orchestrator.runner_config(),
         Some(state.event_bus.clone() as Arc<dyn EventEmitter>),
     ))
-}
-
-fn runs_here(state: &OrchestratorState) -> Result<PlanRunnerFactory> {
-    let none = || AppError::Internal(anyhow::anyhow!("Chat manager not initialized"));
-    factory(state).ok_or_else(none)
 }
 
 /// Why a run did not start: it cannot, or something went wrong.
@@ -220,7 +215,7 @@ impl Sign for UnderWay {
         let store = self.0.orchestrator.neo4j();
         plan(store, id).await?;
         is_a_provider(store, req.provider.as_deref()).await?;
-        let runner = runs_here(&self.0)?.build(RunOptions {
+        let runner = factory(&self.0)?.build(RunOptions {
             claims: Some(by.identity()?),
             max_cost_usd: req.max_cost_usd,
             provider: req.provider,
@@ -246,7 +241,7 @@ async fn again(
         ..Default::default()
     };
     // Nothing is written on a server that runs nothing.
-    let runner = runs_here(state)?.build(options);
+    let runner = factory(state)?.build(options);
     let store = state.orchestrator.neo4j();
     let project = store.get_plan(id).await?.and_then(|plan| plan.project_id);
     let is_now = |status: TaskStatus| {

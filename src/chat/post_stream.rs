@@ -2290,8 +2290,8 @@ mod integration_tests {
         }
     }
 
-    /// Link `tasks` to `session` the way `get_session_links` reads them (the mock's
-    /// `create_associated_with` is a no-op: the links are seeded explicitly).
+    /// Link `tasks` to `session` the way `get_session_links` reads them, whether the store knows them
+    /// or not.
     async fn link_tasks(graph: &MockGraphStore, session: Uuid, tasks: &[Uuid]) {
         use crate::neo4j::models::{LinkedSessionInfo, LinkedTaskInfo};
         let mut links = graph.session_links.write().await;

@@ -38,7 +38,7 @@ flowchart TD
     AUTH["⚪ ws_auth.rs ws_authenticate (po-api)<br/>cookie ou ticket à usage unique, avant l'upgrade"]
     MANAGER["⚪ ChatManager (po-chat-manager)"]
     NATS["⚪ NATS (sessions sur une autre instance)"]
-    RESTCREATE["⚪ chat_handlers::create_session (po-api)<br/>la session naît par REST, jamais par WS"]
+    RESTCREATE["⚪ modules/chats/talk.rs::open (po-modules)<br/>la session naît par REST, jamais par WS"]
 
     subgraph open["Ouverture — ws_chat → handle_ws_chat_preauthed → handle_ws_chat_loop"]
         direction TB

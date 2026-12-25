@@ -1592,10 +1592,9 @@ mod tests {
             ),
             ("who.rs", include_str!("../../modules/who.rs")),
             ("vault.rs", include_str!("../../modules/vault.rs")),
-            (
-                "chat_handlers.rs",
-                include_str!("../../api/chat_handlers.rs"),
-            ),
+            ("chats.rs", include_str!("../../modules/chats.rs")),
+            ("talk.rs", include_str!("../../modules/chats/talk.rs")),
+            ("setup.rs", include_str!("../../modules/chats/setup.rs")),
             ("middleware.rs", include_str!("../../auth/middleware.rs")),
         ];
         let literal = regex::Regex::new(r#""([a-z]+(?:_[a-z]+)+): "#).unwrap();

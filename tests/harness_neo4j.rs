@@ -573,9 +573,8 @@ mod anchors {
     }
 
     /// The version of the anchor set (`ChatSession.anchor_seq`) and the
-    /// `If-Match` check, read and written in one transaction. The same scenario
-    /// runs on the mock (`api::chat_handlers::anchors::tests::the_set_version_scenario_on_the_mock`)
-    /// with the same numbers.
+    /// `If-Match` check, read and written in one transaction. What every store
+    /// answers is in `tests/common/conversations.rs`.
     #[tokio::test]
     async fn the_set_version_and_if_match_on_real_neo4j() {
         let Some(e) = env().await else { return };

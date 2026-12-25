@@ -191,7 +191,6 @@ src/
 │   ├── routes.rs        # Route definitions (axum)
 │   ├── handlers.rs      # Context of a task, alerts, events, health of the server
 │   ├── auth_handlers.rs # Google OAuth + JWT endpoints
-│   ├── chat_handlers.rs # Chat WebSocket endpoints
 │   ├── ws_auth.rs       # WebSocket authentication helpers
 │   ├── ws_chat_handler.rs # Chat WebSocket handler (local/NATS/resume routing)
 │   └── embedded_frontend.rs # Static SPA serving (rust-embed)

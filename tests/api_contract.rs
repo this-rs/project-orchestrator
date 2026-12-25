@@ -1566,9 +1566,18 @@ async fn the_tasks() {
     let refused = api.ask("PATCH", &one(&first), Some(unknown)).await;
     let why = "model_alias 'nobody' is not defined (see /api/chat/model-aliases)";
     assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
-    let cleared = json!({"model_alias": ""});
-    let cleared = api.ask("PATCH", &one(&first), Some(cleared)).await;
-    assert_eq!(cleared, (204, Value::Null));
+    let fast = json!([{"alias": "fast", "provider": "claude-code", "model": "small"}]);
+    let defined = api
+        .ask("PUT", "/api/chat/model-aliases", Some(fast.clone()))
+        .await;
+    assert_eq!(defined, (200, fast));
+    // Set and shown, then left to the plan.
+    for (alias, shown) in [("fast", json!("fast")), ("", Value::Null)] {
+        let set = Some(json!({"model_alias": alias}));
+        let set = api.ask("PATCH", &one(&first), set).await;
+        assert_eq!(set, (204, Value::Null));
+        assert_eq!(api.get(&one(&first)).await.1["task"]["model_alias"], shown);
+    }
 
     // What goes with it, and what stays.
     let (_, decision) = api
@@ -6722,7 +6731,10 @@ async fn a_task_that_failed_is_tried_again() {
     let idle = Api::new(graph.clone()).await;
     assert_eq!(
         idle.ask("POST", &again(plan, failed), None).await,
-        error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        error(
+            StatusCode::NOT_IMPLEMENTED,
+            "the chat is not enabled on this server"
+        )
     );
     let api = Api::running(graph.clone()).await;
     let lost = format!("Task {failed} not found in plan {other}");
@@ -14836,4 +14848,465 @@ async fn the_sessions_that_work_together() {
     assert_eq!(theirs["children"][0]["session_id"], json!(child.id));
     let up = json!({"text": "open this", "kind": "dispatch_request"});
     assert_eq!(refused(&api, up).await, is(400, "team_no_parent"));
+}
+
+/// What the base knows of the conversations is said by a server that runs none.
+#[tokio::test]
+async fn the_conversations_that_there_are() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let (plan, task) = (test_plan(), test_task());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let mut parent = test_chat_session(Some(&project.slug));
+    parent.title = Some("the parser".into());
+    parent.workspace_slug = Some("tools".into());
+    parent.add_dirs = Some(vec!["/extra".into()]);
+    parent.conversation_id = Some("told".into());
+    parent.capabilities = Some(json!({"images": true}).to_string());
+    parent.provider_id = Some("deepseek".into());
+    parent.routed_by = Some("task".into());
+    parent.total_cost_usd = Some(0.5);
+    let mut child = test_chat_session(Some(&project.slug));
+    child.spawned_by = Some(chat::envelope::conversation_spawned_by(parent.id));
+    child.total_cost_usd = Some(0.25);
+    child.owner = Some(" ".into());
+    let mut other = test_chat_session(None);
+    other.owner = Some(Uuid::new_v4().to_string());
+    for session in [&parent, &child, &other] {
+        graph.create_chat_session(session).await.unwrap();
+    }
+    let spent = graph.add_chat_session_children_cost(parent.id, 0.25);
+    spent.await.unwrap();
+    let ended = |seq: i64, says: Value| neo4j::models::ChatEventRecord {
+        id: Uuid::new_v4(),
+        session_id: parent.id,
+        seq,
+        event_type: "result".into(),
+        data: says.to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    let used = json!({"input_tokens": 30, "output_tokens": 5, "cache_read_tokens": 10});
+    let turns = vec![
+        ended(2, json!({"type": "result", "model": "m", "usage": used})),
+        ended(4, json!({"type": "result"})),
+    ];
+    graph.store_chat_events(parent.id, turns).await.unwrap();
+    let mut api = Api::new(graph).await;
+
+    let all = "/api/chat/sessions";
+    let ids = |page: &Value| -> Vec<Value> {
+        let items = page["items"].as_array().unwrap().iter();
+        items.map(|it| it["id"].clone()).collect()
+    };
+    // The last one first, and those that a conversation opened when they are asked for.
+    let page = api.get(all).await.1;
+    assert_eq!(ids(&page), [json!(other.id), json!(parent.id)]);
+    let page = api
+        .get(&format!("{all}?include_detached=true&limit=2"))
+        .await
+        .1;
+    assert_eq!(ids(&page), [json!(other.id), json!(child.id)]);
+    assert_eq!(
+        (&page["total"], &page["has_more"]),
+        (&json!(3), &json!(true))
+    );
+    let of_project = format!("{all}?project_slug={}", project.slug);
+    assert_eq!(ids(&api.get(&of_project).await.1), [json!(parent.id)]);
+    assert_eq!(api.get(&format!("{all}?limit=101")).await.0, 400);
+    // The empty fields that are not said are left out: what costs, what it can do, what it does.
+    let whole = json!({
+        "id": other.id, "cli_session_id": null, "project_slug": null, "workspace_slug": null,
+        "cwd": "/tmp/test", "title": null, "model": "claude-opus-4-6", "message_count": 0,
+        "created_at": other.created_at.to_rfc3339(), "updated_at": other.updated_at.to_rfc3339(),
+        "total_cost_usd": null, "conversation_id": null, "preview": null,
+        "permission_mode": null, "add_dirs": null, "has_owner": true,
+    });
+    assert_eq!(page["items"][0], whole);
+
+    // One of them says it all.
+    let one = |id: Uuid| format!("{all}/{id}");
+    let mut whole = json!({
+        "id": parent.id, "cli_session_id": null, "project_slug": project.slug,
+        "workspace_slug": "tools", "cwd": "/tmp/test", "title": "the parser",
+        "model": "claude-opus-4-6", "message_count": 0, "provider_id": "deepseek",
+        "created_at": parent.created_at.to_rfc3339(),
+        "updated_at": parent.updated_at.to_rfc3339(), "total_cost_usd": 0.5,
+        "children_cost_usd": 0.25, "aggregated_cost_usd": 0.75, "conversation_id": "told",
+        "preview": null, "permission_mode": null, "add_dirs": ["/extra"],
+        "capabilities": {"images": true}, "routed_by": "task", "has_owner": false,
+    });
+    assert_eq!(api.get(&one(parent.id)).await, (200, whole.clone()));
+    let nobody = Uuid::new_v4();
+    let none = error(
+        StatusCode::NOT_FOUND,
+        &format!("Session {nobody} not found"),
+    );
+    assert_eq!(api.get(&one(nobody)).await, none);
+
+    // It is linked to a task by hand, and to its plan by an agent.
+    let link = format!("{}/associate", one(parent.id));
+    let to = json!({"entity_type": "Task", "entity_id": task.id});
+    let linked = api.ask("POST", &link, Some(to)).await;
+    let says = json!({
+        "created": true, "session_id": parent.id, "entity_type": "Task", "entity_id": task.id,
+        "source": "manual",
+    });
+    assert_eq!(linked, (200, says));
+    let to = json!({"entity_type": "Plan", "entity_id": plan.id, "source": "auto"});
+    assert_eq!(api.ask("POST", &link, Some(to.clone())).await.0, 200);
+    let why = "Invalid entity_type 'Note', must be 'Plan' or 'Task'";
+    let to_note = json!({"entity_type": "Note", "entity_id": nobody});
+    let refused = api.ask("POST", &link, Some(to_note)).await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    let to_none = json!({"entity_type": "Plan", "entity_id": nobody});
+    let refused = api.ask("POST", &link, Some(to_none)).await;
+    let why = format!("Plan {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &why));
+    let link = format!("{}/associate", one(nobody));
+    assert_eq!(api.ask("POST", &link, Some(to)).await, none);
+    whole["linked_plans"] = json!([{"id": plan.id, "title": plan.title, "source": "auto"}]);
+    whole["linked_tasks"] = json!([{"id": task.id, "title": task.title, "source": "manual"}]);
+    assert_eq!(api.get(&one(parent.id)).await, (200, whole.clone()));
+    // Those of a plan, and of a task, by two ways each.
+    for asked in [
+        format!("plan_id={}", plan.id),
+        format!("task_id={}", task.id),
+    ] {
+        let page = api.get(&format!("{all}?{asked}")).await.1;
+        assert_eq!(
+            (&page["total"], ids(&page)),
+            (&json!(1), vec![json!(parent.id)])
+        );
+        let shown = &page["items"][0];
+        for links in ["linked_plans", "linked_tasks"] {
+            assert_eq!(shown[links], whole[links], "{asked}");
+        }
+    }
+    for (of, source) in [
+        (format!("/api/plans/{}/sessions", plan.id), "auto"),
+        (format!("/api/tasks/{}/sessions", task.id), "manual"),
+    ] {
+        let (status, those) = api.get(&of).await;
+        assert_eq!((status, those.as_array().unwrap().len()), (200, 1));
+        assert_eq!(those[0]["session"]["id"], json!(parent.id));
+        assert_eq!(those[0]["source"], source);
+    }
+    let of_a_run = format!("/api/chat/runs/{nobody}");
+    assert_eq!(
+        api.get(&format!("{of_a_run}/sessions")).await,
+        (200, json!([]))
+    );
+    let (status, costs) = api.get(&format!("{of_a_run}/costs")).await;
+    assert_eq!((status, costs.is_object()), (200, true), "{costs}");
+
+    // Those that it opened, and what each cost.
+    let (status, children) = api.get(&format!("{}/children", one(parent.id))).await;
+    assert_eq!((status, children.as_array().unwrap().len()), (200, 1));
+    let opened = json!({
+        "type": "conversation", "parent_session_id": parent.id,
+    });
+    assert_eq!(
+        (&children[0]["id"], &children[0]["spawned_by"]),
+        (&json!(child.id), &opened)
+    );
+    assert_eq!(children[0]["has_owner"], json!(false));
+    let (status, tree) = api.get(&format!("{}/tree", one(parent.id))).await;
+    let branch = |rank: usize, field: &str| tree[rank][field].clone();
+    assert_eq!((status, tree.as_array().unwrap().len()), (200, 2), "{tree}");
+    let costs = [branch(0, "cost_usd"), branch(0, "subtree_cost_usd")];
+    assert_eq!(costs, [json!(0.5), json!(0.75)]);
+    let root = ["provider_id", "routed_by", "status", "depth"].map(|field| branch(0, field));
+    assert_eq!(
+        root,
+        [json!("deepseek"), json!("task"), json!("closed"), json!(0)]
+    );
+    assert_eq!(branch(1, "parent_session_id"), json!(parent.id));
+    let (status, usage) = api.get(&format!("{}/usage", one(parent.id))).await;
+    let read = json!({
+        "turns": 2, "turns_with_usage": 1, "input_tokens": 30, "output_tokens": 5,
+        "cache_read_tokens": 10, "cache_creation_tokens": null, "reasoning_tokens": null,
+        "cache_hit_ratio": 0.25,
+        "by_turn": [{
+            "seq": 2, "model": "m", "input_tokens": 30, "output_tokens": 5,
+            "cache_read_tokens": 10, "cache_creation_tokens": null, "reasoning_tokens": null,
+            "cache_hit_ratio": 0.25,
+        }],
+    });
+    assert_eq!((status, usage), (200, read));
+    for of in ["children", "tree", "usage", "discussed"] {
+        let of_nobody = format!("{}/{of}", one(nobody));
+        assert_eq!(api.get(&of_nobody).await, none, "{of}");
+    }
+
+    // What it talks about.
+    let discussed = format!("{}/discussed", one(parent.id));
+    let says = json!({"entities": [{"entity_type": "File", "entity_id": "src/lib.rs"}]});
+    let told = api.ask("POST", &discussed, Some(says)).await;
+    assert_eq!(told, (200, json!({"created": 1})));
+    let told = api
+        .ask("POST", &discussed, Some(json!({"entities": []})))
+        .await;
+    assert_eq!(told, (200, json!({"created": 0})));
+    let in_project = format!("{discussed}?project_id={}", project.id);
+    assert_eq!(api.get(&in_project).await, (200, json!([])));
+
+    // Nothing runs here.
+    let (status, now) = api.get("/api/chat/live-activity").await;
+    assert_eq!((status, &now["sessions"]), (200, &json!({})));
+    assert!(now["generated_at"].is_string());
+    let nothing = json!({"closed": false, "reason": "no live chat manager"});
+    let closed = api
+        .ask("POST", &format!("{}/close", one(other.id)), None)
+        .await;
+    assert_eq!(closed, (200, nothing));
+
+    api.since();
+    let named = json!({"title": "the lexer"});
+    let (status, renamed) = api.ask("PATCH", &one(parent.id), Some(named.clone())).await;
+    assert_eq!((status, &renamed["title"]), (200, &named["title"]));
+    api.told("chat_session", "updated", &json!(parent.id), named, None);
+    let refused = api.ask("PATCH", &one(nobody), Some(json!({}))).await;
+    assert_eq!(refused, none);
+    let gone = api.ask("DELETE", &one(other.id), None).await;
+    assert_eq!(gone, (200, json!({"deleted": true})));
+    api.told(
+        "chat_session",
+        "deleted",
+        &json!(other.id),
+        Value::Null,
+        None,
+    );
+    let gone = api.ask("DELETE", &one(nobody), None).await;
+    assert_eq!(gone, none);
+}
+
+/// What needs a conversation that runs is refused as such by a server that runs none, and nothing is written.
+#[tokio::test]
+async fn a_server_that_runs_no_conversation() {
+    let graph = Arc::new(MockGraphStore::new());
+    let session = test_chat_session(None);
+    graph.create_chat_session(&session).await.unwrap();
+    let api = Api::new(graph).await;
+    let one = format!("/api/chat/sessions/{}", session.id);
+    let hello = json!({"message": "hello", "cwd": "/tmp"});
+    let none = error(
+        StatusCode::NOT_IMPLEMENTED,
+        "the chat is not enabled on this server",
+    );
+    for (method, uri, says) in [
+        ("POST", "/api/chat/sessions".to_string(), Some(hello)),
+        ("GET", format!("{one}/messages"), None),
+        (
+            "POST",
+            format!("{one}/messages"),
+            Some(json!({"content": "hello"})),
+        ),
+        (
+            "POST",
+            format!("{one}/permissions/asked"),
+            Some(json!({"allow": true})),
+        ),
+        ("POST", format!("{one}/interrupt"), Some(json!({}))),
+        ("POST", format!("{one}/cancel-tools"), None),
+        ("POST", format!("{one}/cancel-task/one"), None),
+        ("GET", format!("{one}/background-tasks"), None),
+        ("PUT", format!("{one}/routing"), Some(json!({}))),
+        (
+            "PUT",
+            format!("{one}/effort"),
+            Some(json!({"effort": null})),
+        ),
+        (
+            "POST",
+            format!("{one}/switch-provider"),
+            Some(json!({"provider": "deepseek", "message": "go on"})),
+        ),
+        ("GET", "/api/chat/search?q=parser".to_string(), None),
+        ("GET", "/api/chat/config".to_string(), None),
+        ("PATCH", "/api/chat/config".to_string(), Some(json!({}))),
+        ("GET", "/api/chat/config/permissions".to_string(), None),
+        (
+            "PUT",
+            "/api/chat/config/permissions".to_string(),
+            Some(json!({"mode": "default"})),
+        ),
+        ("GET", "/api/chat/permission-rules".to_string(), None),
+    ] {
+        assert_eq!(api.ask(method, &uri, says).await, none, "{method} {uri}");
+    }
+    // The models are shown before one signs in.
+    let (status, models) = api.get("/api/chat/models").await;
+    assert_eq!((status, models[0]["id"].is_string()), (200, true));
+}
+
+/// What a conversation is about, and in what role.
+#[tokio::test]
+async fn what_a_conversation_is_anchored_on() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let session = test_chat_session(Some(&project.slug));
+    graph.create_chat_session(&session).await.unwrap();
+    let mut api = Api::new(graph).await;
+    let all = format!("/api/chat/sessions/{}/anchors", session.id);
+    let empty = json!({"session_id": session.id, "version": 0, "anchors": []});
+    assert_eq!(api.get(&all).await, (200, empty));
+
+    let on = json!({"target_type": "file", "target_id": "src/lib.rs", "snapshot_name": "lib.rs"});
+    let (status, placed) = api.ask("POST", &all, Some(on.clone())).await;
+    assert_eq!(status, 201, "{placed}");
+    let anchor = &placed["anchor"];
+    let id = anchor["id"].clone();
+    let says = ["target_type", "target_id", "snapshot_name", "by", "state"];
+    assert_eq!(
+        says.map(|field| anchor[field].clone()),
+        ["file", "src/lib.rs", "lib.rs", "user", "live"].map(Value::from)
+    );
+    assert_eq!(anchor["roles"], json!(["mention"]));
+    let changed = ["created", "changed", "version"].map(|field| placed[field].clone());
+    assert_eq!(changed, [json!(true), json!(true), json!(1)]);
+    let payload = json!({"anchors": {
+        "change": "added", "anchor_id": id, "target_type": "file", "target_id": "src/lib.rs",
+        "roles": ["mention"], "state": "live", "by": "user", "version": 1,
+    }});
+    api.told("chat_session", "updated", &json!(session.id), payload, None);
+    // What is so already changes nothing.
+    let (status, again) = api.ask("POST", &all, Some(on)).await;
+    assert_eq!(
+        (status, &again["changed"], &again["version"]),
+        (200, &json!(false), &json!(1))
+    );
+    assert!(api.since().is_empty());
+
+    let one = format!("{all}/{}", id.as_str().unwrap());
+    let promote = |version: u64| json!({"action": "promote", "role": "focus", "version": version});
+    let (status, now) = api.ask("PATCH", &one, Some(promote(1))).await;
+    assert_eq!(
+        (status, &now["anchor"]["roles"]),
+        (200, &json!(["focus", "mention"])),
+        "{now}"
+    );
+    // Whoever read the one before starts again from what it is now.
+    let (status, late) = api.ask("PATCH", &one, Some(promote(1))).await;
+    assert_eq!(
+        (status, &late["code"]),
+        (409, &json!("anchor_version_conflict"))
+    );
+    assert_eq!(late["current"]["version"], json!(2));
+    for (says, why) in [
+        (
+            json!({"action": "whim", "role": "focus"}),
+            "unknown action `whim` (expected promote or demote)",
+        ),
+        (
+            json!({"action": "promote", "role": "whim"}),
+            "unknown role `whim` (expected focus, mention or origin)",
+        ),
+    ] {
+        let refused = api.ask("PATCH", &one, Some(says)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    let whim = json!({"target_type": "whim", "target_id": "x"});
+    let (status, refused) = api.ask("POST", &all, Some(whim)).await;
+    let why = refused["error"].as_str().unwrap_or_default();
+    assert!(
+        status == 400 && why.starts_with("unknown target_type `whim` (expected one of file, "),
+        "{refused}"
+    );
+
+    // The conversations that are about a file.
+    let on = "/api/chat/anchored-sessions?target_type=file&target_id=src/lib.rs";
+    let (status, those) = api.get(on).await;
+    assert_eq!(status, 200, "{those}");
+    let items = those["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["session"]["id"], json!(session.id));
+    assert_eq!(items[0]["anchor"]["id"], id);
+    assert!(those.get("next_cursor").is_none(), "{those}");
+    for (more, why) in [
+        ("limit=0", "limit must be between 1 and 100"),
+        ("cursor=x", "invalid cursor"),
+        ("state=whim", "unknown anchor state `whim`"),
+    ] {
+        let refused = api.get(&format!("{on}&{more}")).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+
+    let (status, removed) = api.ask("DELETE", &format!("{one}?version=2"), None).await;
+    assert_eq!((status, &removed["version"]), (200, &json!(3)), "{removed}");
+    assert_eq!(api.get(&all).await.1["anchors"], json!([]));
+    assert_eq!(api.ask("DELETE", &one, None).await.0, 404);
+    let nobody = Uuid::new_v4();
+    let of_nobody = format!("/api/chat/sessions/{nobody}/anchors");
+    let none = format!("Session {nobody} not found");
+    assert_eq!(
+        api.get(&of_nobody).await,
+        error(StatusCode::NOT_FOUND, &none)
+    );
+}
+
+/// How a conversation starts, by a person; no file keeps it here.
+#[tokio::test]
+async fn how_the_chat_is_set() {
+    let mut api = Api::running(Arc::new(MockGraphStore::new())).await;
+    let (of_all, may) = ("/api/chat/config", "/api/chat/config/permissions");
+    let (status, set) = api.get(of_all).await;
+    assert_eq!(status, 200, "{set}");
+    let model = set["default_model"].clone();
+    assert!(model.is_string());
+    let whole = |mode: &str, allowed: Value, path: Value| {
+        json!({
+            "mode": mode, "allowed_tools": allowed, "disallowed_tools": [],
+            "default_model": model, "process_path": path, "claude_cli_path": null,
+            "auto_update_cli": set["auto_update_cli"], "auto_update_app": set["auto_update_app"],
+        })
+    };
+    let (mode, tools) = (set["mode"].as_str().unwrap(), &set["allowed_tools"]);
+    let as_it_is = whole(mode, tools.clone(), set["process_path"].clone());
+    assert_eq!(set, as_it_is);
+
+    let edits = json!({"mode": "acceptEdits", "allowed_tools": ["Read"], "disallowed_tools": []});
+    let now = api.ask("PUT", may, Some(edits.clone())).await;
+    assert_eq!(now, (200, edits.clone()));
+    let mut with_its_model = edits;
+    with_its_model["default_model"] = model.clone();
+    assert_eq!(api.get(may).await, (200, with_its_model));
+    let whim = json!({"mode": "whim"});
+    for (method, uri) in [("PUT", may), ("PATCH", of_all)] {
+        let (status, refused) = api.ask(method, uri, Some(whim.clone())).await;
+        let why = refused["error"].as_str().unwrap_or_default();
+        assert_eq!(status, 400, "{refused}");
+        assert!(why.starts_with("Invalid permission mode 'whim'."), "{why}");
+    }
+    // What is not said does not change, and an empty path is none.
+    let some = json!({"mode": "plan", "process_path": "/usr/bin"});
+    let now = api.ask("PATCH", of_all, Some(some)).await;
+    let set = whole("plan", json!(["Read"]), json!("/usr/bin"));
+    assert_eq!(now, (200, set));
+    let none = json!({"process_path": ""});
+    let now = api.ask("PATCH", of_all, Some(none)).await;
+    let set = whole("plan", json!(["Read"]), Value::Null);
+    assert_eq!(now, (200, set));
+
+    // How hard the models were told to think, and what a person allowed for good.
+    let (status, stalls) = api.get("/api/chat/effort/stalls").await;
+    assert_eq!((status, stalls.is_object()), (200, true), "{stalls}");
+    let rules = "/api/chat/permission-rules";
+    let kept = json!({"enabled": true, "rules": []});
+    assert_eq!(api.get(rules).await, (200, kept));
+    let nothing = Uuid::new_v4();
+    let gone = api.ask("DELETE", &format!("{rules}/{nothing}"), None).await;
+    let why = format!("no lasting permission rule {nothing}");
+    assert_eq!(gone, error(StatusCode::NOT_FOUND, &why));
+
+    // An agent sets nothing of it, and does not read what a person allowed.
+    api.who = agent_bearer(Uuid::new_v4());
+    let trust = json!({"mode": "bypassPermissions"});
+    for (method, uri) in [("PUT", may), ("PATCH", of_all)] {
+        let refused = api.ask(method, uri, Some(trust.clone())).await;
+        assert_eq!(refused.0, 403, "{method} {uri}");
+    }
+    assert_eq!(api.get(rules).await.0, 403);
 }

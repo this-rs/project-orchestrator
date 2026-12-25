@@ -123,11 +123,7 @@ pub async fn ws_chat(
 ) -> Result<impl IntoResponse, AppError> {
     let pre_upgrade_start = tokio::time::Instant::now();
 
-    // Validate that chat manager is available
-    let _chat_manager = state
-        .chat_manager
-        .as_ref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Chat manager not initialized")))?;
+    state.chat()?;
 
     // Validate that the session exists (in Neo4j or active)
     let uuid = uuid::Uuid::parse_str(&session_id)

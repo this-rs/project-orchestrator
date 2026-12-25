@@ -3950,6 +3950,10 @@ impl ChatStore for Neo4jClient {
         self.get_attention_events(session_ids).await
     }
 
+    async fn get_turn_results(&self, session_id: Uuid) -> anyhow::Result<Vec<ChatEventRecord>> {
+        self.get_turn_results(session_id).await
+    }
+
     async fn get_chat_events_paginated(
         &self,
         session_id: Uuid,
