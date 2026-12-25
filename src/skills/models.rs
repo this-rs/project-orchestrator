@@ -485,72 +485,6 @@ pub struct HookActivateResponse {
     pub contextual_note_count: usize,
 }
 
-/// Session context response for SessionStart hook
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionContextResponse {
-    /// Active skills for this project
-    pub active_skills: Vec<SkillSummary>,
-    /// Currently active plan (if any)
-    pub current_plan: Option<PlanSummary>,
-    /// Currently active task (if any)
-    pub current_task: Option<TaskSummary>,
-    /// Critical notes for this project
-    pub critical_notes: Vec<NoteSummary>,
-}
-
-/// Compact skill summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub description: String,
-    pub note_count: i64,
-    pub energy: f64,
-    pub activation_count: i64,
-    pub last_activated: Option<DateTime<Utc>>,
-}
-
-impl From<&SkillNode> for SkillSummary {
-    fn from(skill: &SkillNode) -> Self {
-        Self {
-            id: skill.id,
-            name: skill.name.clone(),
-            description: skill.description.clone(),
-            note_count: skill.note_count,
-            energy: skill.energy,
-            activation_count: skill.activation_count,
-            last_activated: skill.last_activated,
-        }
-    }
-}
-
-/// Compact plan summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlanSummary {
-    pub id: Uuid,
-    pub title: String,
-    pub status: String,
-    pub completed_tasks: i64,
-    pub total_tasks: i64,
-}
-
-/// Compact task summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskSummary {
-    pub id: Uuid,
-    pub title: String,
-    pub status: String,
-}
-
-/// Compact note summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NoteSummary {
-    pub id: Uuid,
-    pub content: String,
-    pub note_type: String,
-    pub importance: String,
-}
-
 // ============================================================================
 // Detection result types
 // ============================================================================
@@ -994,25 +928,6 @@ mod tests {
         assert_eq!(deserialized.trigger_patterns.len(), 2);
         assert_eq!(deserialized.activation_count, 42);
         assert_eq!(deserialized.note_count, 6);
-    }
-
-    // --- SkillSummary tests ---
-
-    #[test]
-    fn test_skill_summary_from_node() {
-        let skill = SkillNode::new_full(
-            Some(Uuid::new_v4()),
-            "Test Skill",
-            "Description",
-            0.7,
-            0.5,
-            vec![],
-        );
-        let summary = SkillSummary::from(&skill);
-
-        assert_eq!(summary.id, skill.id);
-        assert_eq!(summary.name, "Test Skill");
-        assert!((summary.energy - 0.7).abs() < f64::EPSILON);
     }
 
     // --- DetectionResult tests ---

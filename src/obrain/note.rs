@@ -1473,7 +1473,7 @@ impl NoteStore for ObrainGraphStore {
             // ORDER BY staleness_score DESC, importance DESC, id DESC LIMIT 500.
             notes.sort_by(|a, b| {
                 cmp_nombre(b.staleness_score, a.staleness_score)
-                    .then_with(|| b.importance.to_string().cmp(&a.importance.to_string()))
+                    .then_with(|| b.importance.cmp(&a.importance))
                     .then_with(|| b.id.cmp(&a.id))
             });
             Ok(notes.into_iter().take(500).cloned().collect())
@@ -1729,7 +1729,7 @@ fn cmp_tri(a: &EntreeNote, b: &EntreeNote, champ: &str) -> Ordering {
             nb.last_activated.as_ref(),
             |x, y| x.cmp(y),
         ),
-        "importance" => na.importance.to_string().cmp(&nb.importance.to_string()),
+        "importance" => na.importance.cmp(&nb.importance),
         "status" => na.status.to_string().cmp(&nb.status.to_string()),
         "note_type" => na.note_type.to_string().cmp(&nb.note_type.to_string()),
         "staleness_score" => cmp_nombre(na.staleness_score, nb.staleness_score),

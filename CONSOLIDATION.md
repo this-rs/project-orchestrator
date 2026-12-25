@@ -162,6 +162,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | ce qui s'apprend : ce sur quoi on peut compter, les épisodes, le raisonnement, les trajectoires et le routage qui en apprend | 22 | 25/12 |
 | ce qui peut sortir d'un projet : ce qu'il permet, l'accord de chaque note, ce qui a été repris, et leur histoire | 11 | 25/12 |
 | les fichiers que l'on joint, et ce que propose le « # » d'une conversation | 6 | 25/12 |
+| ce que le serveur dit de lui, sa version suivante, et ce que demandent les hooks d'un agent | 11 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

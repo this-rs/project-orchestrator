@@ -16,7 +16,6 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::runner::Orchestrator;
-use crate::api::hook_handlers::skill_cache;
 use crate::events::GraphEvent;
 use crate::graph::models::FabricWeights;
 use crate::neo4j::models::{ProjectNode, TransitiveCoChangeConfig};
@@ -31,6 +30,7 @@ use crate::protocol::executor::Keeper;
 use crate::protocol::hooks::{spawn_event_triggered_protocols, Driver};
 use crate::protocol::seed::seed_prompt_fragments;
 use crate::skills::activation::{auto_anchor_notes_for_project, reconstruct_knowledge_links};
+use crate::skills::cache::skill_cache;
 use crate::skills::detection::{detect_skill_candidates, ensure_synapse_graph_health};
 use crate::skills::evolution::{detect_skill_fission, detect_skill_fusion};
 use crate::skills::maintenance::{

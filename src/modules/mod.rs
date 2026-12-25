@@ -36,6 +36,7 @@ mod event_triggers;
 mod feature_graphs;
 mod foundation;
 mod graphs;
+mod hooks;
 mod impact;
 mod indexing;
 mod lifecycle_hooks;
@@ -59,6 +60,7 @@ pub mod resources;
 mod rfcs;
 mod roadmap;
 mod runner_feedback;
+mod server;
 mod sharing;
 mod skills;
 mod structure;
@@ -155,7 +157,19 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         sharing::domain(state),
         documents::domain(state),
         refs::domain(state),
+        hooks::domain(state),
+        server::domain(state),
     ];
+    mounted(domains)
+}
+
+/// Those that ask for nobody: what has to be known before one signs in. They come under no authentication, nor under any
+/// deadline but their own, and say nothing of what this server keeps.
+pub fn public_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
+    mounted(vec![server::public_domain(state)])
+}
+
+fn mounted(domains: Vec<Domain>) -> Router<OrchestratorState> {
     build(domains)
         .expect("the domains of PO register with this-rs")
         .with_state(())

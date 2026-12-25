@@ -345,10 +345,9 @@ fn refus_doublon<T>(methode: &'static str) -> Result<T> {
     )
 }
 
-/// `ORDER BY importance DESC, created_at DESC, id DESC`: the importance is compared as its stored
-/// string, as Neo4j does.
+/// The most important first, then the last written.
 fn par_importance(a: &Note, b: &Note) -> std::cmp::Ordering {
-    let cle = |n: &Note| (n.importance.to_string(), n.created_at, n.id);
+    let cle = |n: &Note| (n.importance, n.created_at, n.id);
     cle(b).cmp(&cle(a))
 }
 

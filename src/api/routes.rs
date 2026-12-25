@@ -8,14 +8,12 @@ use crate::neo4j::traits::*;
 use super::auth_handlers;
 use super::chat_handlers;
 use super::handlers::{self, OrchestratorState};
-use super::hook_handlers;
 use super::mcp_federation_handlers;
 use super::network_tools_handlers;
 use super::provider_handlers;
 use super::quota_handlers;
 use super::routing_handlers;
 use super::team_handlers;
-use super::update_handlers;
 use super::vault_handlers;
 use super::ws_activity_handler;
 use super::ws_chat_handler;
@@ -116,7 +114,7 @@ pub(crate) fn create_router_with_gate_configured(
     // and /oauth/* fall through to the 404/SPA fallback — no exposure by default.
     let remote_mcp_enabled = state.remote_mcp.enabled;
 
-    let public = public_routes();
+    let public = public_routes().merge(crate::modules::public_routes(&state));
     // External events ingestion is opt-in too (`ingress.enabled`, off by default):
     // when off, the route is not mounted and answers exactly like an unknown path.
     // It joins the bounded group: it writes to Neo4j and needs a deadline too.
@@ -412,10 +410,6 @@ fn ingress_routes() -> Router<OrchestratorState> {
 
 fn public_routes() -> Router<OrchestratorState> {
     Router::new()
-        // Health check, version & setup status
-        .route("/health", get(handlers::health))
-        .route("/api/version", get(handlers::get_version))
-        .route("/api/setup-status", get(handlers::setup_status))
         // Live Claude model catalog (Anthropic Models API + local curation, cached).
         // PUBLIC on purpose: the setup wizard at /setup runs before login and
         // needs the real list — while it was authenticated, that screen could
@@ -437,6 +431,11 @@ fn public_routes() -> Router<OrchestratorState> {
 /// A saturated pool is a server-side condition, hence `503 Service Unavailable`
 /// rather than `408 Request Timeout` — the client was not slow, the server was
 /// out of connections.
+///
+/// NOTE: `/hooks/wake` and `/internal/events` are NOT public. They mutate state
+/// (complete a task, inject an event into the bus), so they are among the
+/// protected routes of `modules::reports`; nor is `/api/hooks/*`, which says what
+/// a project knows (`modules::hooks`).
 fn bounded_public_routes() -> Router<OrchestratorState> {
     Router::new()
         // ================================================================
@@ -475,22 +474,6 @@ fn bounded_public_routes() -> Router<OrchestratorState> {
         // WS ticket (public — reads cookie to issue a short-lived WS auth ticket.
         // Workaround for WKWebView not sending cookies on WebSocket upgrades.)
         .route("/auth/ws-ticket", post(auth_handlers::ws_ticket))
-        // NOTE: `/hooks/wake` and `/internal/events` are NOT public. They mutate
-        // state (complete a task, inject an event into the bus), so they are among
-        // the protected routes of `modules::reports`.
-        // ================================================================
-        // Hook activation (public — called from Claude Code hooks, rate limited)
-        // ================================================================
-        .route("/api/hooks/activate", post(hook_handlers::activate_hook))
-        .route("/api/hooks/health", get(hook_handlers::hooks_health))
-        .route(
-            "/api/hooks/session-context",
-            get(hook_handlers::session_context),
-        )
-        .route(
-            "/api/hooks/resolve-project",
-            get(hook_handlers::resolve_project),
-        )
 }
 
 /// Public WebSocket upgrades.
@@ -519,11 +502,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Auth (protected — user info)
         // ================================================================
         .route("/auth/me", get(auth_handlers::get_me))
-        // Descriptor usage / inbound connection counters (numbers kept off the public /health).
-        .route(
-            "/api/diagnostics/resources",
-            get(handlers::resource_diagnostics),
-        )
         // ================================================================
         // MCP tokens (issue/list/revoke/purge — auth for the remote MCP transport)
         // ================================================================
@@ -542,11 +520,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
         // remote_mcp.enabled and mounted separately in `create_router` via
         // `remote_mcp_protected_routes()` (still under `require_auth`).
-        // Self-update actions (status is public, in GET /api/version → `update`).
-        // Human sessions only: install swaps the binary, restart ends every session.
-        .route("/api/update/check", post(update_handlers::check_update))
-        .route("/api/update/install", post(update_handlers::install_update))
-        .route("/api/update/restart", post(update_handlers::restart_update))
         // Secrets vault (user side: a person's token; agent side: vault token)
         .route("/api/vault", get(vault_handlers::get_vault))
         .route("/api/vault/init", post(vault_handlers::init_vault))

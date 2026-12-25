@@ -35,6 +35,7 @@ use crate::neo4j::models::{PlanNode, ProjectNode, ProjectProfile, ScaffoldingLev
 use crate::neo4j::GraphStore;
 use crate::orchestrator::Orchestrator;
 use crate::protocol::seed_runner::ensure_default_protocols;
+use crate::skills::project_resolver::a_project_is;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -224,6 +225,7 @@ impl Create for Projects {
                 None => Err(refused.into()),
             };
         }
+        a_project_is(project.id, Some(&project));
         // Those that a conversation goes by: a project is of use without them.
         let (store, id) = (self.0.neo4j_arc(), project.id);
         tokio::spawn(async move {
@@ -259,7 +261,8 @@ impl Change for Projects {
 
     async fn change(&self, slug: String, req: UpdateProjectRequest) -> Result<Vec<CrudEvent>> {
         let store = self.0.neo4j();
-        let id = project(store, &slug).await?.id;
+        let mut project = project(store, &slug).await?;
+        let id = project.id;
         if let Some(name) = &req.name {
             said("name", name)?;
         }
@@ -277,12 +280,14 @@ impl Change for Projects {
         for (field, now) in fields {
             says.extend(now.map(|now| (field.to_string(), now)));
         }
-        let moved = root_path.is_some();
+        let moved = root_path.clone();
         store
             .update_project(id, req.name, req.description, root_path, req.profile)
             .await?;
-        if moved {
+        if let Some(root_path) = moved {
             self.0.forget_paths(id).await;
+            project.root_path = root_path;
+            a_project_is(id, Some(&project));
         }
         Ok(vec![
             event(id, CrudAction::Updated).with_payload(says.into())
@@ -299,6 +304,7 @@ async fn delete(
     let project = project(served.resource.0.neo4j(), &slug).await?;
     let deletion = tokio::spawn(async move {
         served.resource.0.delete_project(&project).await?;
+        a_project_is(project.id, None);
         let gone = event(project.id, CrudAction::Deleted);
         served.tell([gone.with_payload(json!({ "slug": project.slug }))]);
         anyhow::Ok(())
