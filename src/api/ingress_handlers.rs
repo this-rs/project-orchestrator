@@ -433,7 +433,7 @@ mod tests {
     async fn rig_full(t: Trigger, ingress: IngressConfig, vault_mode: Vault, value: &str) -> Rig {
         let graph = Arc::new(MockGraphStore::new());
         let app = crate::test_helpers::mock_app_state_with_graph(graph.clone());
-        let state = crate::api::handlers::tests::mock_server_state_from(app).await;
+        let state = crate::test_helpers::server_state_from(app).await;
         let mut inner: ServerState = Arc::try_unwrap(state)
             .ok()
             .expect("the fresh state is not shared");

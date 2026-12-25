@@ -561,6 +561,10 @@ impl Act for Supersedes {
     type Answer = StatusCode;
 
     async fn act(&self, (new, old): (Uuid, Uuid)) -> Result<Written<StatusCode>> {
+        if new == old {
+            let why = format!("Decision {new} does not replace itself");
+            return Err(AppError::BadRequest(why));
+        }
         // The store writes nothing when one of them is not there, and does not say so (issue #1189).
         for id in [new, old] {
             if self.0.get_decision(id).await?.is_none() {

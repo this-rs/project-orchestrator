@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn the_planning_routes_answer_on_obrain() {
-    use crate::api::handlers::tests::mock_server_state_from;
     use crate::neo4j::models::{CommitNode, MilestoneNode, MilestoneStatus, TaskStatus};
     use crate::neo4j::models::{ReleaseNode, ReleaseStatus};
+    use crate::test_helpers::server_state_from;
     use axum::body::Body;
     use axum::http::Request;
     use chrono::Utc;
@@ -24,7 +24,7 @@ async fn the_planning_routes_answer_on_obrain() {
     let graph = Arc::new(crate::obrain::ObrainGraphStore::open_temporary().unwrap());
     let mut state = crate::test_helpers::mock_app_state();
     state.neo4j = graph.clone();
-    let app = crate::api::routes::create_router(mock_server_state_from(state).await);
+    let app = crate::api::routes::create_router(server_state_from(state).await);
 
     let project = test_project_named("planning");
     graph.create_project(&project).await.unwrap();

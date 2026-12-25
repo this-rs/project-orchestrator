@@ -7,7 +7,7 @@ use crate::neo4j::traits::*;
 
 use super::auth_handlers;
 use super::chat_handlers;
-use super::handlers::{self, OrchestratorState};
+use super::handlers::OrchestratorState;
 use super::mcp_federation_handlers;
 use super::network_tools_handlers;
 use super::provider_handlers;
@@ -560,32 +560,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/tasks/{task_id}/sessions",
             get(chat_handlers::get_task_sessions),
         )
-        // Task delegation — sub-agent orchestration
-        .route(
-            "/api/plans/{plan_id}/tasks/{task_id}/delegate",
-            post(handlers::delegate_task),
-        )
-        // T5: a delegated task in an ephemeral worktree waits for a person to confirm its place.
-        .route(
-            "/api/execution-places",
-            get(super::execution_place_handlers::list_pending_execution_places),
-        )
-        .route(
-            "/api/execution-places/{placement_id}",
-            get(super::execution_place_handlers::get_execution_place),
-        )
-        .route(
-            "/api/execution-places/{placement_id}/confirm",
-            post(super::execution_place_handlers::confirm_execution_place),
-        )
-        .route(
-            "/api/execution-places/{placement_id}/reject",
-            post(super::execution_place_handlers::reject_execution_place),
-        )
-        .route(
-            "/api/tasks/{task_id}/execution-places",
-            get(super::execution_place_handlers::list_execution_place_events),
-        )
         // ================================================================
         // Chat (session management — streaming via WebSocket above)
         // ================================================================
@@ -994,6 +968,7 @@ fn protected_routes() -> Router<OrchestratorState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::handlers;
     use crate::events::EventBus;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;

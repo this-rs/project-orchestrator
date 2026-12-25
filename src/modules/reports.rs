@@ -225,3 +225,33 @@ async fn reactions(State(state): Server) -> Json<Value> {
         "handler_errors": so_far.handler_errors,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::events::ReactorCounters;
+    use crate::test_helpers::{mock_app_state, server_state_from};
+
+    #[tokio::test]
+    async fn what_is_followed_is_counted() {
+        let state = server_state_from(mock_app_state()).await;
+        let counters = ReactorCounters::default();
+        counters.running.store(true, Ordering::Relaxed);
+        for (counter, count) in [
+            (&counters.events_received, 42),
+            (&counters.events_matched, 10),
+            (&counters.handlers_invoked, 8),
+            (&counters.handler_errors, 1),
+        ] {
+            counter.store(count, Ordering::Relaxed);
+        }
+        state.reactor_counters.set(Arc::new(counters)).unwrap();
+        let Json(told) = reactions(State(state)).await;
+        let expected = json!({"running": true, "events_received": 42, "events_matched": 10,
+            "handlers_invoked": 8, "handler_errors": 1});
+        assert_eq!(told, expected);
+    }
+}

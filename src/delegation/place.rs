@@ -1,45 +1,36 @@
-//! « Exécute dans X » over HTTP (T5): a delegated task that writes in an ephemeral worktree.
+//! « Exécute dans X » (T5): a delegated task that writes in an ephemeral worktree.
 //!
-//! - `POST /api/plans/{plan_id}/tasks/{task_id}/delegate` with `execution_place:
-//!   "ephemeral_worktree"` opens nothing: PO resolves X (`runner::ephemeral_worktree::plan`),
-//!   keeps the placement pending (`chat::place_confirmation`), writes `requested` to the audit and
-//!   answers 202 `confirmation_required`. A caller nobody is in front of is refused (403
-//!   `execution_place_no_person`), and nothing is kept.
-//! - `POST /api/execution-places/{id}/confirm` `{ "path": X }`: a PERSON (never an agent token),
-//!   the owner of the placement, naming X exactly. `confirmed` is written to the audit BEFORE
-//!   anything is made (no audit, no worktree); then the worktree is made from the frozen base,
-//!   the session opens in it (`launched`), and when the task is over the session is closed and
-//!   the worktree released (`removed`, or `kept` with the reason). A failure after the
-//!   confirmation releases the worktree at once (`launch_failed`, then `removed` / `kept`).
-//! - `POST /api/execution-places/{id}/reject`: the person says no (`rejected`).
-//! - `GET /api/execution-places/{id}`: a pending placement.
-//! - `GET /api/tasks/{task_id}/execution-places`: the audit of a task, oldest first.
-#[allow(unused_imports)]
-use crate::neo4j::traits::*;
+//! - Asked for with `execution_place: "ephemeral_worktree"`, a delegation opens nothing: PO resolves X
+//!   (`runner::ephemeral_worktree::plan`), keeps the placement pending (`chat::place_confirmation`), writes
+//!   `requested` to the audit, and says that a confirmation is required. A caller nobody is in front of is refused
+//!   (403 `execution_place_no_person`), and nothing is kept.
+//! - It is confirmed by a PERSON (never an agent's token), the owner of the placement, who names X exactly.
+//!   `confirmed` is written to the audit BEFORE anything is made (no audit, no worktree); then the worktree is made
+//!   from the frozen base, the session opens in it (`launched`), and when the task is over the session is closed and
+//!   the worktree released (`removed`, or `kept` with the reason). A failure after the confirmation releases the
+//!   worktree at once (`launch_failed`, then `removed` / `kept`).
+//! - Or the person says no (`rejected`).
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
-    Json,
-};
+use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
-use super::handlers::{
-    launch_delegation, refuse_task_already_in_flight, AppError, DelegateTaskOutcome,
-    OrchestratorState, PreparedDelegation,
-};
+use super::{launch_delegation, take_the_task, DelegateTaskOutcome, PreparedDelegation};
+use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::Claims;
 use crate::chat::envelope::{self, ParentEnvelope, SpawnCaller};
 use crate::chat::place_confirmation::{
-    person_in_front, Pending, PlacementBook, PlacementError, Requested,
+    person_in_front, Pending, PlacementBook, PlacementError, Requested, Requester,
 };
-use crate::neo4j::models::{ExecutionPlaceEvent, ExecutionPlaceEventKind};
+use crate::chat::ChatManager;
+use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
+use crate::neo4j::models::{ChatSessionNode, ExecutionPlaceEvent, ExecutionPlaceEventKind};
+#[allow(unused_imports)]
+use crate::neo4j::traits::*;
 use crate::neo4j::GraphStore;
-
 use crate::runner::ephemeral_worktree::{self, EphemeralWorktree, PlannedWorktree, ReleaseOutcome};
 
 /// The value of `execution_place` that asks for an ephemeral worktree.
@@ -287,7 +278,7 @@ impl LaunchedPlace {
 async fn asking_session(
     graph: &dyn GraphStore,
     parent: Option<&ParentEnvelope>,
-) -> Result<Option<crate::neo4j::models::ChatSessionNode>, AppError> {
+) -> Result<Option<ChatSessionNode>, AppError> {
     match parent {
         None => Ok(None),
         Some(env) => graph
@@ -347,10 +338,7 @@ pub(crate) async fn request_placement(
     // a session a person is in front of never gets here (`person_in_front` refused it above).
     let consent_in_advance = parent
         .is_some_and(|env| envelope::mode_rank(&env.ceiling) >= envelope::TRUST_RANK)
-        && matches!(
-            pending.requester,
-            crate::chat::place_confirmation::Requester::Session { .. }
-        );
+        && matches!(pending.requester, Requester::Session { .. });
     if let Requested::New(id) = requested {
         // No audit, no question: a placement nobody can trace is not kept.
         if let Err(e) = meta
@@ -371,10 +359,7 @@ pub(crate) async fn request_placement(
         }
     }
     if consent_in_advance {
-        let chat_manager = state
-            .chat_manager
-            .clone()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Chat manager not initialized")))?;
+        let chat_manager = super::conversations(state)?;
         // The path is the one PO resolved and kept, read back from the book.
         let path = meta.place.path.to_string_lossy().to_string();
         let confirmed = PLACEMENTS
@@ -382,7 +367,7 @@ pub(crate) async fn request_placement(
             .map_err(PlacementError::into_app_error)?;
         return confirm_and_launch(
             state,
-            &chat_manager,
+            chat_manager,
             confirmed,
             &meta.owner,
             Some(AUTO_CONFIRM_BYPASS),
@@ -405,7 +390,6 @@ pub(crate) async fn request_placement(
 
 /// Tell the clients a person has a question waiting (a UI shows « exécute dans X »).
 fn emit_question(state: &OrchestratorState, meta: &PlacementMeta) {
-    use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
     state.event_bus.emit(CrudEvent {
         entity_type: EntityType::Task,
         action: CrudAction::Updated,
@@ -429,7 +413,7 @@ fn emit_question(state: &OrchestratorState, meta: &PlacementMeta) {
 fn answering_person<'a>(
     state: &OrchestratorState,
     claims: Option<&'a Claims>,
-    headers: &axum::http::HeaderMap,
+    headers: &HeaderMap,
 ) -> Result<Option<&'a Claims>, AppError> {
     match envelope::identify_caller(
         claims,
@@ -441,32 +425,21 @@ fn answering_person<'a>(
     }
 }
 
-/// Body of a confirmation: the place the person was shown.
-#[derive(Debug, Deserialize)]
-pub struct ConfirmPlaceRequest {
-    pub path: String,
-}
-
-/// POST /api/execution-places/{id}/confirm — the person confirms « exécute dans X ».
-pub async fn confirm_execution_place(
-    State(state): State<OrchestratorState>,
-    claims: Option<axum::Extension<Claims>>,
-    headers: axum::http::HeaderMap,
-    Path(placement_id): Path<Uuid>,
-    Json(body): Json<ConfirmPlaceRequest>,
-) -> Result<(StatusCode, Json<DelegateTaskOutcome>), AppError> {
-    let chat_manager = state
-        .chat_manager
-        .clone()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("Chat manager not initialized")))?;
-    let claims = claims.as_ref().map(|c| &c.0);
-    let person = answering_person(&state, claims, &headers)?;
+/// The person confirms « exécute dans X », by the path they were shown.
+pub(crate) async fn confirm(
+    state: &OrchestratorState,
+    claims: Option<&Claims>,
+    headers: &HeaderMap,
+    placement_id: Uuid,
+    path: &str,
+) -> Result<DelegateTaskOutcome, AppError> {
+    let chat_manager = super::conversations(state)?;
+    let person = answering_person(state, claims, headers)?;
     let pending = PLACEMENTS
-        .confirm(placement_id, person, body.path.trim(), Utc::now())
+        .confirm(placement_id, person, path.trim(), Utc::now())
         .map_err(PlacementError::into_app_error)?;
     let actor = person.map(|c| c.sub.clone()).unwrap_or_default();
-    let launched = confirm_and_launch(&state, &chat_manager, pending, &actor, None).await?;
-    Ok((StatusCode::ACCEPTED, Json(launched)))
+    confirm_and_launch(state, chat_manager, pending, &actor, None).await
 }
 
 /// The cause the audit writes when the harness confirmed for a session in bypassPermissions.
@@ -476,7 +449,7 @@ pub const AUTO_CONFIRM_BYPASS: &str = "auto:bypassPermissions";
 /// the session in it. `cause`: `None` for a person's answer, [`AUTO_CONFIRM_BYPASS`] for the harness.
 async fn confirm_and_launch(
     state: &OrchestratorState,
-    chat_manager: &std::sync::Arc<crate::chat::manager::ChatManager>,
+    chat_manager: &Arc<ChatManager>,
     pending: Pending<PreparedDelegation>,
     actor: &str,
     cause: Option<&str>,
@@ -485,7 +458,7 @@ async fn confirm_and_launch(
     let graph = state.orchestrator.neo4j_arc();
     // #1188 §1b (B1): the task may have been delegated while this placement waited for its
     // person. Checked again here, before the audit and before any worktree is made.
-    refuse_task_already_in_flight(graph.as_ref(), chat_manager, pending.task_id).await?;
+    let taken = take_the_task(graph.as_ref(), chat_manager, pending.task_id).await?;
     // The audit comes first: no trace of who confirmed what, no worktree.
     meta.record(
         graph.as_ref(),
@@ -512,142 +485,105 @@ async fn confirm_and_launch(
     let mut prepared = pending.launch;
     prepared.chat_request.cwd = worktree.cwd();
     let place = LaunchedPlace { worktree, meta };
-    let launched = launch_delegation(state, chat_manager, prepared, Some(place)).await?;
+    let launched = launch_delegation(state, chat_manager, prepared, Some(place), taken).await?;
     Ok(DelegateTaskOutcome::Launched(launched))
 }
 
-/// POST /api/execution-places/{id}/reject — the person says no.
-pub async fn reject_execution_place(
-    State(state): State<OrchestratorState>,
-    claims: Option<axum::Extension<Claims>>,
-    headers: axum::http::HeaderMap,
-    Path(placement_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let claims = claims.as_ref().map(|c| &c.0);
-    let person = answering_person(&state, claims, &headers)?;
+/// The person says no.
+pub(crate) async fn reject(
+    state: &OrchestratorState,
+    claims: Option<&Claims>,
+    headers: &HeaderMap,
+    placement_id: Uuid,
+) -> Result<(), AppError> {
+    let person = answering_person(state, claims, headers)?;
     let pending = PLACEMENTS
         .reject(placement_id, person, Utc::now())
         .map_err(PlacementError::into_app_error)?;
     let meta = PlacementMeta::of_pending(&pending);
-    let actor = person.map(|c| c.sub.as_str());
-    let graph = state.orchestrator.neo4j_arc();
-    if let Err(e) = meta
-        .record(
-            graph.as_ref(),
-            ExecutionPlaceEventKind::Rejected,
-            actor,
-            None,
-            None,
-        )
-        .await
-    {
+    let (graph, actor) = (state.orchestrator.neo4j(), person.map(|c| c.sub.as_str()));
+    let rejected = ExecutionPlaceEventKind::Rejected;
+    if let Err(e) = meta.record(graph, rejected, actor, None, None).await {
         tracing::error!(placement_id = %placement_id, "execution-place audit entry could not be written: {e:#}");
     }
-    Ok(Json(serde_json::json!({
-        "status": "rejected",
-        "placement_id": placement_id,
-    })))
+    Ok(())
 }
 
-/// Query parameters for `GET /api/execution-places`.
-#[derive(Debug, Deserialize)]
-pub struct ListExecutionPlacesQuery {
-    pub status: Option<String>,
-}
-
-/// GET /api/execution-places?status=pending — the pending placements for the calling person.
-///
-/// Reserved to a person signed in with their own token: an agent token gets 403. Returns only the
-/// placements whose `owner` matches the caller's `sub`, never anyone else's. The `place_confirmation`
-/// book is the single source; no second store is introduced.
-pub async fn list_pending_execution_places(
-    State(state): State<OrchestratorState>,
-    claims: Option<axum::Extension<Claims>>,
-    headers: axum::http::HeaderMap,
-    Query(query): Query<ListExecutionPlacesQuery>,
-) -> Result<Json<Vec<ExecutionPlaceView>>, AppError> {
-    match query.status.as_deref() {
-        Some("pending") => {}
-        Some(other) => {
-            return Err(AppError::BadRequest(format!(
-                "unsupported status filter: {other:?} (only \"pending\" is available)"
-            )));
-        }
-        None => {
-            return Err(AppError::BadRequest(
-                "missing required query parameter: status (expected \"pending\")".to_string(),
-            ));
-        }
-    }
-    let person = answering_person(&state, claims.as_ref().map(|c| &c.0), &headers)?;
-    let sub = match person {
-        Some(c) => &c.sub,
-        // No authentication configured: no identity, no placements to show.
-        None => return Ok(Json(vec![])),
+/// What waits for the person who asks, never for anyone else: an agent's token is refused.
+pub(crate) fn waiting_for(
+    state: &OrchestratorState,
+    claims: Option<&Claims>,
+    headers: &HeaderMap,
+) -> Result<Vec<ExecutionPlaceView>, AppError> {
+    // Without accounts, nobody is known, and nothing is shown.
+    let Some(person) = answering_person(state, claims, headers)? else {
+        return Ok(vec![]);
     };
-    let views: Vec<ExecutionPlaceView> = PLACEMENTS
-        .list_for_owner(sub, Utc::now())
-        .into_iter()
-        .map(|p| ExecutionPlaceView::of(&PlacementMeta::of_pending(&p), Some(p.expires_at)))
-        .collect();
-    Ok(Json(views))
+    let waiting = PLACEMENTS.list_for_owner(&person.sub, Utc::now());
+    Ok(waiting.iter().map(view_of).collect())
 }
 
-/// The person a placement read is answered for: the `sub` of a person's own token, of their MCP
-/// token or of an agent session token minted for them (`person_behind`). A read is not an answer,
-/// so an agent reading for its person is served; the server's account, the anonymous user and
-/// any other token see nothing.
-fn reading_person(claims: Option<&axum::Extension<Claims>>) -> Option<&str> {
-    claims.and_then(|c| crate::chat::manager::person_behind(&c.0))
+fn view_of<T>(pending: &Pending<T>) -> ExecutionPlaceView {
+    ExecutionPlaceView::of(
+        &PlacementMeta::of_pending(pending),
+        Some(pending.expires_at),
+    )
 }
 
-/// GET /api/execution-places/{id} — a pending placement, to its owner only. Anyone else gets the
-/// same 404 as for a placement that does not exist.
-pub async fn get_execution_place(
-    claims: Option<axum::Extension<Claims>>,
-    Path(placement_id): Path<Uuid>,
-) -> Result<Json<ExecutionPlaceView>, AppError> {
-    let person = reading_person(claims.as_ref());
-    let pending = PLACEMENTS
+/// The person a placement is read for: the `sub` of a person's own token, of their MCP token or of an agent session
+/// token minted for them (`person_behind`). A read is not an answer, so an agent reading for its person is served; the
+/// server's account, the anonymous user and any other token see nothing.
+fn reading_person(claims: Option<&Claims>) -> Option<&str> {
+    claims.and_then(crate::chat::manager::person_behind)
+}
+
+/// One that waits, for its owner only: anybody else is told what they would be of one that does not exist.
+pub(crate) fn one(
+    claims: Option<&Claims>,
+    placement_id: Uuid,
+) -> Result<ExecutionPlaceView, AppError> {
+    let person = reading_person(claims);
+    PLACEMENTS
         .get(placement_id, Utc::now())
         .filter(|p| person == Some(p.owner.as_str()))
-        .ok_or_else(|| PlacementError::NotFound(placement_id).into_app_error())?;
-    Ok(Json(ExecutionPlaceView::of(
-        &PlacementMeta::of_pending(&pending),
-        Some(pending.expires_at),
-    )))
+        .map(|p| view_of(&p))
+        .ok_or_else(|| PlacementError::NotFound(placement_id).into_app_error())
 }
 
-/// GET /api/tasks/{task_id}/execution-places — the audit of a task, oldest first: the entries of
-/// the caller's own placements only. Nothing of theirs (another person's task, a task without
-/// placements, no person behind the token): 404, so the audit's existence does not leak.
-pub async fn list_execution_place_events(
-    State(state): State<OrchestratorState>,
-    claims: Option<axum::Extension<Claims>>,
-    Path(task_id): Path<Uuid>,
-) -> Result<Json<Vec<ExecutionPlaceEvent>>, AppError> {
-    let person = reading_person(claims.as_ref());
-    let mut events = state
-        .orchestrator
-        .neo4j_arc()
-        .list_execution_place_events(task_id)
-        .await
-        .map_err(AppError::Internal)?;
+/// The audit of a task, oldest first: what concerns the placements of whoever asks. When nothing does (another person's
+/// task, a task without any, nobody behind the token), 404: that there is an audit does not leak.
+pub(crate) async fn history(
+    state: &OrchestratorState,
+    claims: Option<&Claims>,
+    task_id: Uuid,
+) -> Result<Vec<ExecutionPlaceEvent>, AppError> {
+    let person = reading_person(claims);
+    let store = state.orchestrator.neo4j();
+    let mut events = store.list_execution_place_events(task_id).await?;
     events.retain(|e| person == Some(e.owner.as_str()));
-    if events.is_empty() {
-        return Err(AppError::NotFound(format!(
+    match events.is_empty() {
+        true => Err(AppError::NotFound(format!(
             "No execution place found for task {task_id}"
-        )));
+        ))),
+        false => Ok(events),
     }
-    Ok(Json(events))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::handlers::{delegate_task, DelegateTaskRequest};
+    use crate::delegation::DelegateTaskRequest;
+    use crate::modules::delegations::{
+        confirm as confirm_execution_place, delegate as delegate_task,
+        history as list_execution_place_events, one as get_execution_place,
+        reject as reject_execution_place, waiting as list_pending_execution_places, Answered,
+        Waiting,
+    };
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+    use axum::extract::{Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::Json;
     use std::sync::Arc;
 
     const OWNER: &str = "22222222-2222-2222-2222-222222222222";
@@ -764,7 +700,7 @@ mod tests {
             Some(axum::Extension(claims)),
             axum::http::HeaderMap::new(),
             Path(placement),
-            Json(ConfirmPlaceRequest {
+            Json(Answered {
                 path: path.to_string(),
             }),
         )
@@ -1063,8 +999,8 @@ mod tests {
 
     // ── GET /api/execution-places?status=pending ──────────────────────────────
 
-    fn query_pending() -> ListExecutionPlacesQuery {
-        ListExecutionPlacesQuery {
+    fn query_pending() -> Waiting {
+        Waiting {
             status: Some("pending".to_string()),
         }
     }
@@ -1072,7 +1008,7 @@ mod tests {
     async fn list_for(
         f: &Fixture,
         claims: Claims,
-        query: ListExecutionPlacesQuery,
+        query: Waiting,
     ) -> Result<Json<Vec<ExecutionPlaceView>>, AppError> {
         list_pending_execution_places(
             State(f.state.clone()),
@@ -1145,13 +1081,7 @@ mod tests {
         let person = Claims::person(OWNER, "p@example.org", "P");
 
         // Missing status → 400.
-        match list_for(
-            &f,
-            person.clone(),
-            ListExecutionPlacesQuery { status: None },
-        )
-        .await
-        {
+        match list_for(&f, person.clone(), Waiting { status: None }).await {
             Err(AppError::BadRequest(m)) => {
                 assert!(m.contains("status"), "{m}");
             }
@@ -1162,7 +1092,7 @@ mod tests {
         match list_for(
             &f,
             person,
-            ListExecutionPlacesQuery {
+            Waiting {
                 status: Some("completed".to_string()),
             },
         )

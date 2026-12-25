@@ -163,6 +163,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | ce qui peut sortir d'un projet : ce qu'il permet, l'accord de chaque note, ce qui a été repris, et leur histoire | 11 | 25/12 |
 | les fichiers que l'on joint, et ce que propose le « # » d'une conversation | 6 | 25/12 |
 | ce que le serveur dit de lui, sa version suivante, et ce que demandent les hooks d'un agent | 11 | 25/12 |
+| une tâche confiée à un agent, et le dossier à part où elle écrit quand une personne l'a permis | 6 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 
