@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use uuid::Uuid;
 
-use super::models::Note;
+use super::models::{EntityType, Note};
 use crate::neo4j::traits::GraphStore;
 /// Note ids grouped by owning project. Duplicates are merged; notes without a
 /// `project_id` belong to no group (they cannot be reinforced).
@@ -209,6 +209,19 @@ pub async fn reinforce_per_project(
         Some(e) => Err(e),
         None => Ok(total),
     }
+}
+
+/// Reinforces what links the notes of these files to each other, project by project: how many links were written.
+pub async fn reinforce_around(
+    graph: &dyn GraphStore,
+    files: &[String],
+    boost: f64,
+) -> Result<usize> {
+    let mut notes = Vec::new();
+    for file in files {
+        notes.extend(graph.get_notes_for_entity(&EntityType::File, file).await?);
+    }
+    reinforce_per_project(graph, &notes, boost).await
 }
 
 /// The notes of `project` only, duplicates merged.

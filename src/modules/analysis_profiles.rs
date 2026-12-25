@@ -18,7 +18,7 @@ use super::{create, delete, list, read, serve};
 use super::{Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::graph::models::{AnalysisProfile, FusionWeights};
+use crate::graph::models::{builtin_profiles, AnalysisProfile, FusionWeights};
 use crate::neo4j::GraphStore;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
@@ -40,6 +40,22 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         )
         .with_state(serve(state, Profiles(state.orchestrator.neo4j_arc())));
     vec![Entity::new("analysis_profile", "analysis_profiles", routes)]
+}
+
+/// The profile of this name, or of this identifier: one that PO comes with, one of everyone, or one of the project.
+pub(super) async fn profile(
+    store: &dyn GraphStore,
+    named: &str,
+    project: Option<Uuid>,
+) -> Result<AnalysisProfile> {
+    let is_it = |profile: &AnalysisProfile| profile.name == named || profile.id == named;
+    if let Some(profile) = builtin_profiles().into_iter().find(is_it) {
+        return Ok(profile);
+    }
+    let project = project.map(|id| id.to_string());
+    let listed = store.list_analysis_profiles(project.as_deref()).await?;
+    let found = listed.into_iter().find(is_it);
+    found.ok_or_else(|| AppError::NotFound(format!("Analysis profile '{named}' not found")))
 }
 
 struct Profiles(Arc<dyn GraphStore>);

@@ -325,7 +325,7 @@ tests/
 - `GET /api/code/references?symbol=...` - Find all references to a symbol
 - `GET /api/code/dependencies/{path}` - File imports and dependents
 - `GET /api/code/callgraph?function=...` - Function call graph, 404 when no function has this name
-- `GET /api/code/impact?target=...` - Change impact analysis (uses IMPORTS relationships)
+- `GET /api/code/impact?target=...` - What a change to a file, or to a function (`target_type=function`), may touch
 - `GET /api/code/architecture` - Codebase overview (most connected files)
 - `POST /api/code/similar` - Find similar code (`{snippet}`)
 - `GET /api/code/trait-impls?trait_name=...` - Find trait implementations

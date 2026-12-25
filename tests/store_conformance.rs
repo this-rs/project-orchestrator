@@ -480,24 +480,28 @@ pub mod conformance {
             2
         );
 
+        // Each with its file.
+        let [run, report] = ["run", "report"].map(|n| (name(n), base.usage.clone()));
         let callers = |depth, project| store.get_function_callers_by_name(&start, depth, project);
         assert!(callers(0, here).await.unwrap().is_empty());
-        assert_eq!(callers(1, here).await.unwrap(), [name("run")]);
+        assert_eq!(callers(1, here).await.unwrap(), std::slice::from_ref(&run));
         assert_eq!(
             sorted(callers(2, here).await.unwrap()),
-            sorted([name("run"), name("report")])
+            sorted([run.clone(), report.clone()])
         );
+        let caller = (name("caller"), base.elsewhere.clone());
         assert_eq!(
             sorted(callers(5, None).await.unwrap()),
-            sorted([name("run"), name("report"), name("caller")])
+            sorted([run.clone(), report.clone(), caller])
         );
-        let report = name("report");
-        let callees = |depth| store.get_function_callees_by_name(&report, depth, here);
-        assert_eq!(callees(1).await.unwrap(), [name("run")]);
-        assert_eq!(
-            sorted(callees(2).await.unwrap()),
-            sorted([name("run"), start.clone(), helper.clone()])
-        );
+        let callees = |depth| store.get_function_callees_by_name(&report.0, depth, here);
+        assert_eq!(callees(1).await.unwrap(), std::slice::from_ref(&run));
+        let called = [
+            run,
+            (start.clone(), base.engine.clone()),
+            (helper.clone(), base.usage.clone()),
+        ];
+        assert_eq!(sorted(callees(2).await.unwrap()), sorted(called));
         // The `helper` of the other file is one more function of that name.
         assert_eq!(callees(3).await.unwrap().len(), 4);
 
@@ -514,16 +518,6 @@ pub mod conformance {
             ])
         );
         assert_eq!(store.get_callees(&run, 2).await.unwrap().len(), 3);
-        let start_id = id_of(&base.start());
-        let callers = store.find_callers(&start_id, here).await.unwrap();
-        assert_eq!(callers.len(), 1);
-        assert_eq!((&callers[0].name, callers[0].line_end), (&name("run"), 12));
-        assert!(store
-            .find_callers(&start_id, there)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(store.find_callers(&start_id, None).await.unwrap().len(), 1);
 
         // What nothing calls, and that calls.
         let entries = store.get_entry_points(base.project.id, 10).await.unwrap();
@@ -636,11 +630,14 @@ pub mod conformance {
         let base = a_written_code_base(store).await;
         let (engine, elsewhere) = (&base.engine, &base.elsewhere);
         let (build, caller) = (&base.name("build"), &base.name("caller"));
-        let id = &format!("{engine}:{build}:22");
         // What is said of the file, of its function, and of the one that will call it.
         let said = |project| async move {
             let names = |calls: Vec<(String, String, f64, String)>| {
                 let names = calls.into_iter().map(|(name, ..)| name);
+                names.collect::<Vec<_>>()
+            };
+            let named = |functions: anyhow::Result<Vec<(String, String)>>| {
+                let names = functions.unwrap().into_iter().map(|(name, _)| name);
                 names.collect::<Vec<_>>()
             };
             let references = store.find_symbol_references(build, 10, project).await;
@@ -665,14 +662,8 @@ pub mod conformance {
                         .await
                         .unwrap(),
                 ),
-                store
-                    .get_function_callers_by_name(build, 1, project)
-                    .await
-                    .unwrap(),
-                store
-                    .get_function_callees_by_name(caller, 1, project)
-                    .await
-                    .unwrap(),
+                named(store.get_function_callers_by_name(build, 1, project).await),
+                named(store.get_function_callees_by_name(caller, 1, project).await),
                 vec![format!("{} callers", count.unwrap())],
             ];
             said.map(sorted)
@@ -695,11 +686,6 @@ pub mod conformance {
         ];
         for (k, (said, new)) in anywhere.iter().zip(new).enumerate() {
             assert!(said.contains(new), "{k}: {anywhere:?}");
-        }
-        // By its identifier, a function is told whatever its project: the callers are of the one asked for.
-        for (project, expected) in [(projects[0], 0), (projects[1], 1), (None, 1)] {
-            let callers = store.find_callers(id, project).await.unwrap();
-            assert_eq!(callers.len(), expected, "{project:?}");
         }
     }
 
@@ -736,7 +722,7 @@ pub mod conformance {
         let expected = expected.into_iter().chain([twin.clone(), alone.clone()]);
         assert_eq!(sorted(names.functions), sorted(expected));
         let called = store.get_function_callees_by_name(&alone, 2, here).await;
-        let called = called.unwrap().into_iter().filter(|n| *n == twin);
+        let called = called.unwrap().into_iter().filter(|(n, _)| *n == twin);
         assert_eq!(called.count(), 1, "one after the other, a name of one file");
 
         let entries = |limit| async move {

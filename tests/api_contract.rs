@@ -10804,3 +10804,406 @@ async fn how_the_code_is_laid_out() {
         );
     }
 }
+
+#[tokio::test]
+async fn what_a_change_may_touch() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (lock, start, run) = (at("src/lock.rs"), at("src/start.rs"), at("src/run.rs"));
+    // One that tests it; the directory of the project says `tmp`, and no name of it is that of a test.
+    let test = at("src/lock_test.rs");
+    let node = FileNode {
+        path: test.clone(),
+        language: "rust".into(),
+        hash: "h".into(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    };
+    graph.upsert_file(&node).await.unwrap();
+    let its = graph.link_file_to_project(&test, project.id);
+    its.await.unwrap();
+    let imports = graph.create_import_relationship(&test, &lock, "crate::lock");
+    imports.await.unwrap();
+    let decision = test_decision("One lock at a time", "It is simpler");
+    let task = test_task();
+    let plan = test_plan();
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &task).await.unwrap();
+    graph.create_decision(task.id, &decision).await.unwrap();
+    let affects = graph.add_decision_affects(decision.id, "File", &start, None);
+    affects.await.unwrap();
+
+    let impact = |more: &str| {
+        let uri = format!("/api/code/impact?{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, found) = impact("target=src/lock.rs&project_slug=test-project").await;
+    let says = [
+        "target",
+        "directly_affected",
+        "transitively_affected",
+        "test_files_affected",
+        "caller_count",
+        "risk_level",
+        "suggestion",
+    ];
+    let near = json!([test, start]);
+    let advice = format!("Run tests in: {test}. Consider reviewing: {test}, {start}");
+    let expected = [
+        json!(lock),
+        near.clone(),
+        json!([test, run, start]),
+        json!([test]),
+        json!(2),
+        json!("low"),
+        json!(advice),
+    ];
+    let sorted = |list: &Value| {
+        let mut list = list.as_array().unwrap().clone();
+        list.sort_by_key(Value::to_string);
+        json!(list)
+    };
+    let mut told = of(&found, says);
+    let mut expected = expected;
+    for list in 1..=3 {
+        (told[list], expected[list]) = (sorted(&told[list]), sorted(&expected[list]));
+    }
+    assert_eq!((status, told), (200, expected));
+    let ranked = found["ranked_affected"]["items"].as_array().unwrap().iter();
+    let ranked: Vec<_> = ranked.map(|one| one["score"].as_f64().unwrap()).collect();
+    assert_eq!(ranked, [1.0, 1.0, 0.33]);
+    assert_eq!(
+        each(&found["affecting_decisions"], "id"),
+        [&json!(decision.id)]
+    );
+    for absent in [
+        "profile_name",
+        "risk_formula",
+        "betweenness_score",
+        "affected_communities",
+    ] {
+        assert_eq!(found.get(absent), None, "{absent}");
+    }
+    assert!(found["confidence"]["score"].is_f64(), "{found}");
+
+    // Nothing leans on it: the graph knows it, and says so.
+    let (status, alone) = impact("target=notes/old.rs&project_slug=test-project").await;
+    let nothing = "Nothing in the graph depends on it";
+    assert_eq!((status, &alone["suggestion"]), (200, &json!(nothing)));
+    assert_eq!(
+        (&alone["directly_affected"], &alone["risk_level"]),
+        (&json!([]), &json!("low"))
+    );
+
+    // A function, by its name: the files of those that call it, near and far.
+    let (status, function) = impact("target=until_free&target_type=function").await;
+    let expected = [
+        json!("until_free"),
+        json!([start]),
+        json!([start, run]),
+        json!([]),
+        json!(1),
+        json!("low"),
+        json!(format!("Consider reviewing: {start}")),
+    ];
+    assert_eq!((status, of(&function, says)), (200, expected));
+    let nowhere = error(StatusCode::NOT_FOUND, "No function 'nowhere' in the code");
+    assert_eq!(impact("target=nowhere&target_type=function").await, nowhere);
+    let why = "Unknown target_type 'dance': file or function";
+    let refused = impact("target=until_free&target_type=dance").await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+
+    // Once the graph is analysed, the risk says where it comes from, and a profile weighs it.
+    let analysed = |path: &String, community_label: &str| FileAnalyticsUpdate {
+        path: path.clone(),
+        pagerank: 0.5,
+        betweenness: 0.4,
+        community_id: 3,
+        community_label: community_label.into(),
+        clustering_coefficient: 0.0,
+        component_id: 0,
+    };
+    let analysis = [
+        analysed(&lock, "locks"),
+        analysed(&start, "starts"),
+        analysed(&run, "runs"),
+    ];
+    graph.batch_update_file_analytics(&analysis).await.unwrap();
+    let (_, risky) = impact("target=src/lock.rs").await;
+    let formula =
+        "betweenness=0.40 (high bridge), 2/5 communities affected, 2 callers → score=0.64";
+    assert_eq!(
+        (&risky["risk_level"], &risky["risk_formula"]),
+        (&json!("medium"), &json!(formula))
+    );
+    assert_eq!(risky["affected_communities"], json!(["runs", "starts"]));
+    let (_, secure) = impact("target=src/lock.rs&profile=security").await;
+    assert_eq!(secure["profile_name"], "security");
+    assert_ne!(secure["risk_formula"], risky["risk_formula"]);
+    let unknown = error(StatusCode::NOT_FOUND, "Analysis profile 'none' not found");
+    assert_eq!(impact("target=src/lock.rs&profile=none").await, unknown);
+    assert_eq!(
+        impact("target=src/lock.rs&project_slug=nobody").await.0,
+        404
+    );
+    assert_eq!(impact("project_slug=test-project").await.0, 400);
+}
+
+/// The rule that turns what is written into one file of the graph, the same for every route that takes a path.
+#[tokio::test]
+async fn a_path_names_one_file() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut projects = Vec::new();
+    for (name, root) in [("outer", "/r"), ("inner", "/r/b"), ("wanted", "/w")] {
+        let mut project = test_project_named(name);
+        project.root_path = root.into();
+        graph.create_project(&project).await.unwrap();
+        projects.push(project.id);
+    }
+    let write = |path: String, project_id: Option<Uuid>| {
+        let file = FileNode {
+            path,
+            language: "rust".into(),
+            hash: "h".into(),
+            last_parsed: chrono::Utc::now(),
+            project_id,
+        };
+        let graph = &graph;
+        async move { graph.upsert_file(&file).await.unwrap() }
+    };
+    let [outer, inner, wanted] = projects[..] else {
+        unreachable!()
+    };
+    write("/r/b/src/lib.rs".into(), Some(inner)).await;
+    let api = Api::new(graph.clone()).await;
+    let ask = |target: &str, project: Option<&str>| {
+        let within = project.map(|slug| format!("&project_slug={slug}"));
+        let uri = format!(
+            "/api/code/impact?target={target}{}",
+            within.unwrap_or_default()
+        );
+        let api = &api;
+        async move {
+            let (status, said) = api.get(&uri).await;
+            let said = if status == 200 {
+                &said["target"]
+            } else {
+                &said["error"]
+            };
+            (status, said.as_str().unwrap().to_string())
+        }
+    };
+    let only = (200, "/r/b/src/lib.rs".to_string());
+    // By its whole path, from the directory of its project, or by the end of its path.
+    for (target, project) in [
+        ("/r/b/src/lib.rs", None),
+        ("/r/b/src/lib.rs", Some("inner")),
+        ("src/lib.rs", Some("inner")),
+        ("src/lib.rs", None),
+        ("./src/lib.rs", None),
+        ("lib.rs", None),
+    ] {
+        assert_eq!(ask(target, project).await, only, "{target} {project:?}");
+    }
+    // A name is taken whole.
+    let (status, why) = ask("rc/lib.rs", None).await;
+    assert!(
+        status == 404 && why.starts_with("file not found in graph: 'rc/lib.rs'"),
+        "{why}"
+    );
+    // It is in the directory of the outer project, and is not one of its files: to analyse it for that project would
+    // say that nothing depends on it.
+    for target in ["b/src/lib.rs", "/r/b/src/lib.rs"] {
+        let (status, why) = ask(target, Some("outer")).await;
+        assert!(
+            status == 404 && why.contains("not of this project"),
+            "{target}: {why}"
+        );
+        let by_signals = format!("/api/code/impact/multi?target={target}&project_slug=outer");
+        assert_eq!(api.get(&by_signals).await.0, 404);
+    }
+    let shared = "/r/b/src/lib.rs".to_string();
+    graph
+        .file_contains
+        .write()
+        .await
+        .entry(outer)
+        .or_default()
+        .push(shared);
+    assert_eq!(
+        ask("b/src/lib.rs", Some("outer")).await,
+        only,
+        "both contain it"
+    );
+
+    // Of several, none is chosen: they are listed, six at most.
+    for k in 0..5 {
+        write(format!("/a{k}/src/lib.rs"), None).await;
+    }
+    let (status, why) = ask("src/lib.rs", None).await;
+    assert!(
+        status == 400
+            && why.contains("ambiguous")
+            && why.contains("/a4/src/lib.rs, /r/b/src/lib.rs)"),
+        "{why}"
+    );
+    write("/a5/src/lib.rs".into(), None).await;
+    let (status, why) = ask("src/lib.rs", None).await;
+    assert!(
+        status == 400 && why.contains("/a5/src/lib.rs (and others)"),
+        "{why}"
+    );
+    // Those of the project alone, even when others come first.
+    write("/z/one/src/lib.rs".into(), Some(wanted)).await;
+    let its = (200, "/z/one/src/lib.rs".to_string());
+    assert_eq!(ask("src/lib.rs", Some("wanted")).await, its);
+    write("/z/two/src/lib.rs".into(), Some(wanted)).await;
+    let (status, why) = ask("src/lib.rs", Some("wanted")).await;
+    let both = "(/z/one/src/lib.rs, /z/two/src/lib.rs)";
+    assert!(status == 400 && why.contains(both), "{why}");
+}
+
+#[tokio::test]
+async fn what_a_change_may_touch_by_several_signals() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let impact = |more: &str| {
+        let uri = format!("/api/code/impact/multi?project_slug=test-project&{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, found) = impact("target=src/lock.rs").await;
+    assert_eq!((status, &found["target"]), (200, &json!(at("src/lock.rs"))));
+    let ranked = &found["ranked"]["items"];
+    assert_eq!(
+        each(ranked, "path"),
+        [&json!(at("src/start.rs")), &json!(at("src/run.rs"))]
+    );
+    assert_eq!(
+        each(ranked, "structural_score"),
+        [&json!(1.0), &json!(0.33)]
+    );
+    assert_eq!(ranked[0]["signals"], json!(["structural"]));
+    // Without a profile, it is the one of that name, weights included.
+    assert_eq!(found["profile_used"], "default");
+    let (_, asked) = impact("target=src/lock.rs&profile=default").await;
+    assert_eq!(
+        (&asked["weights"], &asked["ranked"]),
+        (&found["weights"], &found["ranked"])
+    );
+
+    // One of the project, by its name.
+    let mine: AnalysisProfile = serde_json::from_value(json!({
+        "id": Uuid::new_v4().to_string(), "project_id": project.id.to_string(), "name": "mine",
+        "description": null, "edge_weights": {}, "is_builtin": false,
+        "fusion_weights": {"structural": 1.0, "co_change": 0.0, "knowledge": 0.0, "pagerank": 0.0, "bridge": 0.0},
+    }))
+    .unwrap();
+    graph.create_analysis_profile(&mine).await.unwrap();
+    let (_, weighed) = impact("target=src/lock.rs&profile=mine").await;
+    assert_eq!(
+        (&weighed["profile_used"], &weighed["weights"]["structural"]),
+        (&json!("mine"), &json!(1.0))
+    );
+    assert_eq!(weighed["ranked"]["items"][1]["combined_score"], json!(0.33));
+
+    let unknown = error(StatusCode::NOT_FOUND, "Analysis profile 'none' not found");
+    assert_eq!(impact("target=src/lock.rs&profile=none").await, unknown);
+    assert_eq!(impact("target=none.rs").await.0, 404);
+    assert_eq!(
+        api.get("/api/code/impact/multi?target=src/lock.rs").await.0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn what_links_two_parts_of_the_code() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (run, lock) = (at("src/run.rs"), at("src/lock.rs"));
+    // What is known of both ends is known together.
+    let mut notes =
+        [(); 2].map(|()| test_note(project.id, NoteType::Tip, "it goes with the other"));
+    for (note, file) in notes.iter_mut().zip([&run, &lock]) {
+        note.project_id = Some(project.id);
+        graph.create_note(note).await.unwrap();
+        let linked = graph.link_note_to_entity(note.id, &EntityType::File, file, None, None);
+        linked.await.unwrap();
+    }
+    let bridge = |more: &str| {
+        let uri = format!("/api/code/bridge?project_slug=test-project&{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, found) = bridge("source=src/run.rs&target=src/lock.rs").await;
+    assert_eq!(
+        (status, &found["source"], &found["target"]),
+        (200, &json!(run), &json!(lock))
+    );
+    let mut paths = [&run, &lock];
+    paths.sort();
+    assert_eq!(json!(each(&found["nodes"], "path")), json!(paths));
+    assert_eq!(
+        (&found["density"], &found["bottleneck_nodes"]),
+        (&json!(0.5), &json!([]))
+    );
+    let whole = format!(
+        "source={}&target={}",
+        run.replace('/', "%2F"),
+        lock.replace('/', "%2F")
+    );
+    assert_eq!(bridge(&whole).await, (200, found));
+    let linked = async {
+        while graph.get_synapses(notes[0].id).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let linked = tokio::time::timeout(Duration::from_secs(5), linked);
+    linked
+        .await
+        .expect("the two notes are linked behind the answer");
+    assert_eq!(api.get("/api/code/bridge?source=a&target=b").await.0, 400);
+    let nobody = "/api/code/bridge?source=a&target=b&project_slug=nobody";
+    assert_eq!(api.get(nobody).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_change_is_planned() {
+    let (_dir, _, graph, mut api) = a_project_to_explore().await;
+    api.since();
+    let ask = "/api/code/plan-implementation";
+    let wish = |more: Value| {
+        let mut wish = json!({"project_slug": "test-project", "description": "Hold two at a time",
+            "entry_points": ["src/lock.rs"]});
+        for (field, value) in more.as_object().into_iter().flatten() {
+            wish[field] = value.clone();
+        }
+        Some(wish)
+    };
+    let (status, plan) = api.ask("POST", ask, wish(json!({}))).await;
+    assert_eq!((status, &plan["plan_id"]), (200, &Value::Null), "{plan}");
+    assert!(
+        plan["phases"]
+            .as_array()
+            .is_some_and(|phases| !phases.is_empty()),
+        "{plan}"
+    );
+    assert_eq!(api.since(), [] as [Value; 0], "nothing is written");
+    // Written when it is asked for, and told as any other.
+    let written = wish(json!({"scope": "file", "auto_create_plan": true}));
+    let (status, plan) = api.ask("POST", ask, written).await;
+    assert_eq!(status, 200, "{plan}");
+    let id = plan["plan_id"].as_str().unwrap().parse().unwrap();
+    assert!(graph.get_plan(id).await.unwrap().is_some());
+    has_said(&api.since(), "plan", "created", &plan["plan_id"], |_| true);
+
+    let nobody = json!({"project_slug": "nobody"});
+    let refused = api.ask("POST", ask, wish(nobody)).await;
+    assert_eq!(
+        refused,
+        error(StatusCode::NOT_FOUND, "Project 'nobody' not found")
+    );
+    let dance = json!({"scope": "dance"});
+    assert_eq!(api.ask("POST", ask, wish(dance)).await.0, 422);
+}

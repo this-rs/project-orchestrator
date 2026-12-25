@@ -397,7 +397,7 @@ Code exploration, search, and analytics (36 actions).
 | `find_references` | All usages of a symbol | `symbol`, `project_slug`, `limit` |
 | `get_file_dependencies` | File imports and dependents | `file_path`, `project_slug` |
 | `get_call_graph` | Function call graph, up to `depth` calls away (5 at most) | `function`, `depth`, `direction`, `project_slug` |
-| `analyze_impact` | Change impact analysis | `target` |
+| `analyze_impact` | What a change to a file or to a function may touch; `multi` weighs five signals | `target`, `target_type`, `project_slug`, `profile`, `multi` |
 | `get_architecture` | Codebase overview | `project_slug`, `workspace_slug` |
 | `find_similar` | Find similar code snippets | `snippet`, `project_slug`, `limit` |
 

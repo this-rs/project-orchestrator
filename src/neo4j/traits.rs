@@ -843,23 +843,23 @@ pub trait CodeStore: Send + Sync {
     /// Get files directly imported by a file
     async fn get_file_direct_imports(&self, path: &str) -> Result<Vec<FileImportNode>>;
 
-    /// Get callers chain for a function name (by name, variable depth).
-    /// When project_id is provided, scopes start/end to the same project.
+    /// The functions that call those of this name, up to `depth` calls away: the name and the file of each, once. With a
+    /// project, both ends are of it.
     async fn get_function_callers_by_name(
         &self,
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>>;
+    ) -> Result<Vec<(String, String)>>;
 
-    /// Get callees chain for a function name (by name, variable depth).
-    /// When project_id is provided, scopes start/end to the same project.
+    /// The functions that those of this name call, up to `depth` calls away, as
+    /// [`CodeStore::get_function_callers_by_name`] tells them.
     async fn get_function_callees_by_name(
         &self,
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>>;
+    ) -> Result<Vec<(String, String)>>;
 
     /// Get direct callers with confidence scores (depth 1 only).
     /// Returns (name, file_path, confidence, reason) tuples.
@@ -1505,14 +1505,6 @@ pub trait CommitStore: Send + Sync {
         depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>>;
-
-    /// Find all functions that call a given function
-    /// When project_id is provided, only return callers from the same project.
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>>;
 
     // ========================================================================
     // Task-file linking

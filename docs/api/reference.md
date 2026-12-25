@@ -2175,23 +2175,68 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/code/impact -- Protected
 
-Analyze change impact.
+What a change may touch: a file (`target_type=file`, when it is not said) or a function, by its name
+(`target_type=function`). `profile` is the name of an analysis profile, or its identifier: how much each thing weighs in
+the risk. 404 for a file or a function that the graph does not have: that nothing depends on it would be believed.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
-  "http://localhost:8080/api/code/impact?target=src/models/user.rs&target_type=file"
+  "http://localhost:8080/api/code/impact?target=src/models/user.rs&project_slug=my-project"
 ```
 
 **Response:**
 ```json
 {
-  "directly_affected": ["src/handlers/user.rs"],
-  "transitively_affected": ["src/api/mod.rs", "src/main.rs"],
-  "test_files_affected": ["tests/user_tests.rs"],
+  "target": "/home/me/app/src/models/user.rs",
+  "directly_affected": ["/home/me/app/src/handlers/user.rs"],
+  "transitively_affected": ["/home/me/app/src/handlers/user.rs", "/home/me/app/tests/user.rs"],
+  "test_files_affected": ["/home/me/app/tests/user.rs"],
+  "caller_count": 1,
   "risk_level": "medium",
-  "suggestion": "Consider updating 3 test files"
+  "suggestion": "Run tests in: /home/me/app/tests/user.rs. Consider reviewing: /home/me/app/src/handlers/user.rs",
+  "affected_communities": ["users"],
+  "betweenness_score": 0.12,
+  "risk_formula": "betweenness=0.12 (moderate bridge), 1/5 communities affected, 1 callers → score=0.25",
+  "affecting_decisions": [],
+  "ranked_affected": {"items": [], "total_candidates": 2, "score_range": [0.33, 1.0], "natural_clusters": []},
+  "confidence": {"score": 0.4, "basis": "graph_density", "sample_size": 6}
 }
 ```
+
+`transitively_affected` goes three steps away, the first ones included. The communities, the betweenness and the formula
+are there once the graph has been analysed; `affecting_decisions` when something was decided about the file, or about the
+first ones that depend on it.
+
+### GET /api/code/impact/multi -- Protected
+
+The same question to five signals, weighed by a profile (`default` when none is named): what depends on the file, what
+changes with it, what is close to it in the graph, how much is known of it, and how much it counts. `project_slug` is
+asked for. `ranked.items` gives each file with what each signal says of it, the most likely to be touched first.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/code/impact/multi?target=src/models/user.rs&project_slug=my-project"
+```
+
+### GET /api/code/bridge -- Protected
+
+What links two files of a project, or two functions by their identifiers: the nodes and the edges between `source` and
+`target`, up to `max_hops` away (3 when it is not said, 5 at most), and the `top_bottlenecks` nodes that the most ways go
+through. 404 when nothing links them.
+
+### POST /api/code/plan-implementation -- Protected
+
+The phases of a change that is told in words: what to modify, in which order, with which tests and at which risk.
+
+```bash
+curl -X POST http://localhost:8080/api/code/plan-implementation \
+  -H "Authorization: Bearer <JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{"project_slug": "my-project", "description": "Hold two locks", "entry_points": ["src/lock.rs"]}'
+```
+
+`scope` is `file`, `module` or `project`. With `auto_create_plan`, the plan is written with its tasks and their steps, and
+the answer gives its `plan_id`.
 
 ### GET /api/code/architecture -- Protected
 

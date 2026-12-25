@@ -399,14 +399,6 @@ impl CommitStore for ObrainGraphStore {
         self.fichiers_atteints(file_path, depth, project_id).await
     }
 
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>> {
-        self.appelantes(function_id, project_id).await
-    }
-
     async fn link_task_to_files(&self, task_id: Uuid, file_paths: &[String]) -> Result<()> {
         let modifie = |chemin: &String| Demande::Modification {
             tache: task_id,
