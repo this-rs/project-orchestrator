@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 pub enum EntityType {
     /// Tracked codebase — emitters: handlers.rs, project_handlers.rs
     Project,
-    /// Development objective — emitters: modules/plans.rs (Created, Updated, Deleted, StatusChanged, Linked)
+    /// Development objective — emitters: modules/plans.rs (Created, Updated, Deleted, StatusChanged, Linked), runner/runner.rs (Updated, StatusChanged: by its run)
     Plan,
-    /// Unit of work within a plan — emitters: modules/tasks.rs (Created, Updated, Deleted, StatusChanged, Linked)
+    /// Unit of work within a plan — emitters: modules/tasks.rs (Created, Updated, Deleted, StatusChanged, Linked), modules/plan_runs.rs and runner/runner.rs (Updated: by a run)
     Task,
     /// A user's ordered per-day task list — emitters: modules/day_plan.rs (Updated, Linked, Unlinked)
     DayPlan,
@@ -56,7 +56,7 @@ pub enum EntityType {
     ChatSession,
     /// FSM protocol execution instance — emitters: modules/protocol_runs.rs (Created, Updated, Deleted, Progress), modules/rfcs.rs and notes/manager.rs (Updated: that of an RFC)
     ProtocolRun,
-    /// Autonomous plan execution agent — emitters: runner.rs
+    /// Autonomous plan execution agent — emitters: runner/runner.rs, modules/plan_runs.rs (Updated: taken away by force)
     Runner,
     /// System-generated alert
     Alert,
@@ -72,7 +72,7 @@ pub enum EntityType {
     Episode,
     /// Edge/fusion weight preset — emitters: modules/analysis_profiles.rs (Created, Deleted)
     AnalysisProfile,
-    /// Automated plan trigger (schedule/webhook/event) — emitters: modules/event_triggers.rs, handlers.rs (Created, Updated, Deleted)
+    /// Automated plan trigger (schedule/webhook/event) — emitters: modules/event_triggers.rs, modules/triggers.rs (Created, Updated, Deleted)
     Trigger,
     /// Graph topology constraint rule — emitters: code_handlers.rs (Created, Deleted)
     TopologyRule,

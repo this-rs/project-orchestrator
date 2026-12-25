@@ -828,6 +828,28 @@ pub async fn router_with_auth_and_events(
 
 /// [`router_with_auth_and_events`], over what the test has set.
 pub async fn router_over(app_state: AppState) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
+    router_with(app_state, None).await
+}
+
+/// [`router_over`], on a server that can run a plan: it has conversations.
+pub async fn router_running(
+    app_state: AppState,
+) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
+    let (graph, search) = (app_state.neo4j.clone(), app_state.meili.clone());
+    let config = crate::chat::config::ChatConfig::default();
+    let chat = crate::chat::manager::ChatManager::new_without_memory(graph, search, config);
+    router_with(app_state, Some(Arc::new(chat))).await
+}
+
+/// The run that is under way is one for the whole process: a test that looks at it, or starts one, waits for its turn.
+pub async fn alone_with_the_runner() -> tokio::sync::MutexGuard<'static, ()> {
+    crate::runner::runner::RUNNER_GLOBALS_TEST_LOCK.lock().await
+}
+
+async fn router_with(
+    app_state: AppState,
+    chat_manager: Option<Arc<crate::chat::manager::ChatManager>>,
+) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
     use crate::api::handlers::ServerState;
     use crate::orchestrator::watcher::FileWatcher;
     use crate::orchestrator::Orchestrator;
@@ -845,7 +867,7 @@ pub async fn router_over(app_state: AppState) -> (axum::Router, Arc<crate::event
     let state = Arc::new(ServerState {
         orchestrator,
         watcher,
-        chat_manager: None,
+        chat_manager,
         event_bus: event_bus.clone(),
         nats_emitter: None,
         auth_config: Some(test_auth_config()),

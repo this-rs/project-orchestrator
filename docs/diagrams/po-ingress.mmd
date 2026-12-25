@@ -26,7 +26,7 @@
 %%   src/ingress/mod.rs    — purge_expired (30 jours) ; src/ingress/model.rs — ExternalEvent
 %%   src/neo4j/ingress.rs  — record / list / claim / release_external_delivery / purge_external_events_before
 %%   src/api/routes.rs (montage conditionnel), src/api/vault_handlers.rs (grant trigger:<id>),
-%%   src/api/handlers.rs (create_trigger valide, reponses masquees), src/protocol/hooks.rs (purge horaire)
+%%   src/modules/triggers.rs (creation validee, reponses masquees), src/protocol/hooks.rs (purge horaire)
 %% ---
 %% NON ETABLI : aucun horodatage signe (GitHub n'en signe pas) : un corps capture reste rejouable
 %%   s'il n'a JAMAIS ete livre ; les reservations ExternalDelivery ne sont pas purgees (sinon un corps

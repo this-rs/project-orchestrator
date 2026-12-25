@@ -9,6 +9,7 @@ use project_orchestrator::*;
 #[path = "../src/test_helpers.rs"]
 mod test_helpers;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,11 +31,15 @@ use project_orchestrator::neo4j::models::TaskStatus;
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, NoteType};
+use project_orchestrator::runner::{
+    self, PlanRunStatus, RunnerState, TriggerFiring, TriggerSource,
+};
 use project_orchestrator::skills::package::sign_package;
 use project_orchestrator::skills::SkillPackage;
 use test_helpers::{
-    mock_app_state_with_graph, router_over, test_bearer_token, test_commit, test_decision,
-    test_note, test_plan, test_project, test_project_named, test_step, test_task,
+    alone_with_the_runner, mock_app_state_with_graph, router_over, router_running,
+    test_bearer_token, test_commit, test_decision, test_note, test_plan, test_project,
+    test_project_named, test_step, test_task,
 };
 
 struct Api {
@@ -60,8 +65,16 @@ impl Api {
         Self::over(state).await
     }
 
+    /// [`Api::new`], on a server that can run a plan.
+    async fn running(graph: Arc<MockGraphStore>) -> Self {
+        Self::on(router_running(mock_app_state_with_graph(graph)).await)
+    }
+
     async fn over(state: AppState) -> Self {
-        let (app, bus) = router_over(state).await;
+        Self::on(router_over(state).await)
+    }
+
+    fn on((app, bus): (Router, Arc<project_orchestrator::events::HybridEmitter>)) -> Self {
         Self {
             app,
             who: test_bearer_token(),
@@ -95,10 +108,12 @@ impl Api {
         self.ask("GET", uri, None).await
     }
 
-    /// The events since the last time.
+    /// The events since the last time, but the word that something waits for the user: it is grouped,
+    /// and comes when its window closes.
     fn since(&mut self) -> Vec<Value> {
-        let events = std::iter::from_fn(|| self.events.try_recv().ok());
-        events.map(|e| serde_json::to_value(e).unwrap()).collect()
+        let heard = std::iter::from_fn(|| self.events.try_recv().ok());
+        let at_once = heard.filter(|e| e.entity_type != events::EntityType::AttentionChanged);
+        at_once.map(|e| serde_json::to_value(e).unwrap()).collect()
     }
 
     /// Among the events since the last time, one says exactly this, and no other says as much of it.
@@ -6225,4 +6240,1249 @@ async fn each_rfc_has_a_life_of_its_own() {
         );
         assert_eq!(api.get(&run(rfc)).await.1["status"], "cancelled");
     }
+}
+
+/// A plan that can run: its project is in a repository, and the only task of the plan is `task`.
+async fn a_plan_to_run(
+    graph: &MockGraphStore,
+    task: TaskStatus,
+) -> (tempfile::TempDir, Uuid, Uuid, Uuid) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut git = std::process::Command::new("git");
+    let git = git.args(["init", "-q"]).current_dir(dir.path()).status();
+    assert!(git.unwrap().success());
+    let mut project = test_project();
+    project.root_path = dir.path().to_string_lossy().into_owned();
+    graph.create_project(&project).await.unwrap();
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let mut one = test_task();
+    one.status = task;
+    graph.create_task(plan.id, &one).await.unwrap();
+    (dir, project.id, plan.id, one.id)
+}
+
+/// The run that this server says is under way, as another task of it would.
+async fn under_way(run: Option<RunnerState>) {
+    *runner::RUNNER_STATE.write().await = run;
+    runner::RUNNER_CANCEL.store(false, Ordering::SeqCst);
+    runner::runner::RUNNER_BUDGET.store(0, Ordering::Relaxed);
+}
+
+#[tokio::test]
+async fn a_plan_runs() {
+    let _alone = alone_with_the_runner().await;
+    under_way(None).await;
+    let graph = Arc::new(MockGraphStore::new());
+    let (dir, _, plan, done) = a_plan_to_run(&graph, TaskStatus::Completed).await;
+    let other = test_plan();
+    graph.create_plan(&other).await.unwrap();
+    let mut api = Api::running(graph.clone()).await;
+    let of = |plan: Uuid, what: &str| format!("/api/plans/{plan}/{what}");
+    let cwd = json!(dir.path());
+    let started = |more: Value| {
+        let mut asked = json!({"cwd": cwd});
+        asked
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        Some(asked)
+    };
+
+    // Nothing runs: there is nothing to stop, nor whose budget to change.
+    let idle = json!({
+        "running": false, "run_id": null, "plan_id": null, "status": null, "current_wave": null, "current_task_id": null,
+        "current_task_title": null, "active_agents": [], "progress_pct": 0.0, "tasks_completed": 0, "tasks_total": 0,
+        "elapsed_secs": 0.0, "cost_usd": 0.0, "max_cost_usd": 0.0, "notional_usd": 0.0, "tokens_used": 0, "max_tokens": null,
+    });
+    assert_eq!(api.get(&of(plan, "run/status")).await, (200, idle.clone()));
+    let budget = |usd: Value| Some(json!({"max_cost_usd": usd}));
+    for (method, what, body) in [
+        ("POST", "run/cancel", None),
+        ("POST", "run/force-cancel", None),
+        ("PATCH", "run/budget", budget(json!(3))),
+    ] {
+        assert_eq!(
+            api.ask(method, &of(plan, what), body).await,
+            error(StatusCode::NOT_FOUND, "No active run"),
+            "{what}"
+        );
+    }
+    assert_eq!(
+        api.ask("PATCH", &of(plan, "run/budget"), budget(json!(0)))
+            .await,
+        error(StatusCode::BAD_REQUEST, "max_cost_usd must be positive")
+    );
+    assert_eq!(
+        api.ask(
+            "POST",
+            &of(plan, "run"),
+            started(json!({"provider": "nobody"}))
+        )
+        .await,
+        error(StatusCode::NOT_FOUND, "unknown provider instance 'nobody'")
+    );
+
+    // It starts, once: one run at a time, whatever the plan.
+    let (status, start) = api
+        .ask(
+            "POST",
+            &of(plan, "run"),
+            started(json!({"max_cost_usd": 2.5})),
+        )
+        .await;
+    let run = start["run_id"].clone();
+    assert_eq!(
+        (status, &start),
+        (
+            202,
+            &json!({"run_id": run, "plan_id": plan, "total_waves": 1, "total_tasks": 1})
+        )
+    );
+    api.said("runner", "created", &run, |e| {
+        let said =
+            ["event", "plan_id", "total_tasks", "total_waves"].map(|f| e["payload"][f].clone());
+        json!(said) == json!(["plan_started", plan, 1, 1])
+    });
+    let ended = until(&api, &of(plan, "runs"), |runs| {
+        runs[0]["status"] != "running"
+    })
+    .await;
+    let said = [
+        "run_id",
+        "plan_id",
+        "status",
+        "total_tasks",
+        "completed_tasks",
+        "failed_tasks",
+        "triggered_by",
+        "cwd",
+    ];
+    assert_eq!(
+        json!(said.map(|f| ended[0][f].clone())),
+        json!([run, plan, "completed", 1, [done], [], "manual", cwd])
+    );
+    let one = format!("/api/runs/{}", run.as_str().unwrap());
+    let (status, read) = api.get(&one).await;
+    assert_eq!((status, &read), (200, &ended[0]));
+    let (_, now) = api.get(&of(plan, "run/status")).await;
+    let said = [
+        "running",
+        "run_id",
+        "status",
+        "progress_pct",
+        "tasks_completed",
+        "tasks_total",
+    ]
+    .map(|f| now[f].clone());
+    assert_eq!(json!(said), json!([false, run, "completed", 100.0, 1, 1]));
+    assert_eq!(
+        api.get(&of(other.id, "run/status")).await,
+        (200, idle.clone())
+    );
+    assert_eq!(
+        api.get(&format!("/api/plans/{plan}")).await.1["plan"]["status"],
+        "completed"
+    );
+
+    // Another one, which goes on: what it costs at most can change, and it can be told to stop, by its plan alone.
+    let mut going = RunnerState::new(
+        Uuid::new_v4(),
+        other.id,
+        4,
+        TriggerSource::Chat { session_id: None },
+    );
+    going.current_wave = 2;
+    going.completed_tasks = vec![Uuid::new_v4()];
+    going.cost_usd = 0.75;
+    graph.create_plan_run(&going).await.unwrap();
+    under_way(Some(going.clone())).await;
+    let busy = format!(
+        "Plan {} already has an active run: {} (status: running). Cancel it first.",
+        other.id, going.run_id
+    );
+    assert_eq!(
+        api.ask("POST", &of(other.id, "run"), started(json!({})))
+            .await,
+        error(StatusCode::CONFLICT, &busy)
+    );
+    let busy = format!(
+        "Plan {plan} not started: another plan run is active (run {} of plan {}), one run at a time.", going.run_id, other.id
+    );
+    assert_eq!(
+        api.ask("POST", &of(plan, "run"), started(json!({}))).await,
+        error(StatusCode::CONFLICT, &busy)
+    );
+    for (method, what, body) in [
+        ("POST", "run/cancel", None),
+        ("POST", "run/force-cancel", None),
+        ("PATCH", "run/budget", budget(json!(3))),
+    ] {
+        let none = format!("No active run for plan {plan}");
+        assert_eq!(
+            api.ask(method, &of(plan, what), body).await,
+            error(StatusCode::NOT_FOUND, &none),
+            "{what}"
+        );
+    }
+    let changed = json!({"updated": true, "run_id": going.run_id, "max_cost_usd": 3.5});
+    assert_eq!(
+        api.ask("PATCH", &of(other.id, "run/budget"), budget(json!(3.5)))
+            .await,
+        (200, changed)
+    );
+    let (_, now) = api.get(&of(other.id, "run/status")).await;
+    let said = [
+        "running",
+        "run_id",
+        "status",
+        "current_wave",
+        "progress_pct",
+        "tasks_completed",
+        "tasks_total",
+        "max_cost_usd",
+        "cost_usd",
+    ];
+    assert_eq!(
+        json!(said.map(|f| now[f].clone())),
+        json!([true, going.run_id, "running", 2, 25.0, 1, 4, 3.5, 0.75])
+    );
+    let (_, live) = api.get(&format!("/api/runs/{}", going.run_id)).await;
+    let said = [
+        "status",
+        "current_wave",
+        "tasks_completed",
+        "progress_pct",
+        "cost_usd",
+        "triggered_by",
+    ]
+    .map(|f| live[f].clone());
+    assert_eq!(
+        json!(said),
+        json!(["running", 2, 1, 25.0, 0.75, {"chat": {"session_id": null}}])
+    );
+    let told = json!({"cancelled": true, "run_id": going.run_id});
+    assert_eq!(
+        api.ask("POST", &of(other.id, "run/cancel"), None).await,
+        (200, told)
+    );
+    assert!(runner::RUNNER_CANCEL.load(Ordering::SeqCst));
+    let told = json!({"force_cancelled": true, "run_id": going.run_id});
+    assert_eq!(
+        api.ask("POST", &of(other.id, "run/force-cancel"), None)
+            .await,
+        (200, told)
+    );
+    assert_eq!(api.get(&of(other.id, "run/status")).await, (200, idle));
+    assert_eq!(
+        api.get(&format!("/api/runs/{}", going.run_id)).await.1["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        graph
+            .get_plan_run(going.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        PlanRunStatus::Cancelled
+    );
+    under_way(None).await;
+}
+
+#[tokio::test]
+async fn what_the_runs_of_a_plan_were() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (plan, other) = (test_plan(), test_plan());
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_plan(&other).await.unwrap();
+    let mut runs = Vec::new();
+    for (days_ago, of, status, usd) in [
+        (3, &plan, PlanRunStatus::Completed, 1.0),
+        (2, &plan, PlanRunStatus::Failed, 2.0),
+        (1, &other, PlanRunStatus::Completed, 4.0),
+        (0, &plan, PlanRunStatus::Completed, 3.0),
+    ] {
+        let mut run = RunnerState::new(Uuid::new_v4(), of.id, 2, TriggerSource::Manual);
+        run.started_at = chrono::Utc::now() - chrono::Duration::days(days_ago);
+        run.finalize(status);
+        run.cost_usd = usd;
+        graph.create_plan_run(&run).await.unwrap();
+        runs.push(run);
+    }
+    let api = Api::new(graph.clone()).await;
+    let ids = |listed: &Value| -> Vec<Value> {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["run_id"].clone())
+            .collect()
+    };
+    let expected =
+        |which: &[usize]| -> Vec<Value> { which.iter().map(|i| json!(runs[*i].run_id)).collect() };
+
+    // The latest first: those of a plan, or all of them, which say of what.
+    let its = format!("/api/plans/{}/runs", plan.id);
+    for (asked, found) in [
+        (its.clone(), &[3, 1, 0][..]),
+        (format!("{its}?limit=2"), &[3, 1]),
+        ("/api/runs".into(), &[3, 2, 1, 0]),
+        ("/api/runs?limit=2&offset=1".into(), &[2, 1]),
+        ("/api/runs?offset=9".into(), &[]),
+        (format!("/api/plans/{}/runs", Uuid::new_v4()), &[]),
+    ] {
+        let (status, listed) = api.get(&asked).await;
+        assert_eq!((status, ids(&listed)), (200, expected(found)), "{asked}");
+    }
+    let (_, listed) = api.get("/api/runs?limit=1").await;
+    let mut whole = serde_json::to_value(&runs[3]).unwrap();
+    assert_eq!(api.get(&its).await.1[0], whole);
+    whole["plan_title"] = json!(plan.title);
+    assert_eq!(listed[0], whole);
+    let nowhere = Uuid::new_v4();
+    let lost = error(StatusCode::NOT_FOUND, &format!("Run {nowhere} not found"));
+    assert_eq!(api.get(&format!("/api/runs/{nowhere}")).await, lost);
+    let one = format!("/api/runs/{}", runs[0].run_id);
+    assert_eq!(api.get(&one).await.1["cost_usd"], 1.0);
+
+    // What its agents did, and what its gates said: nothing yet.
+    let agent = an_agent_ran(
+        runs[0].run_id,
+        chrono::Utc::now(),
+        "claude-code",
+        "opus",
+        0.5,
+    );
+    graph
+        .create_agent_execution(&serde_json::from_value(agent.clone()).unwrap())
+        .await
+        .unwrap();
+    let (status, agents) = api.get(&format!("{one}/agent-executions")).await;
+    assert_eq!((status, agents.as_array().unwrap().len()), (200, 1));
+    for (said, value) in agent.as_object().unwrap() {
+        assert_eq!(&agents[0][said], value, "{said}");
+    }
+    assert_eq!(
+        api.get(&format!("{one}/gates")).await,
+        (200, json!({"run_id": runs[0].run_id, "gates": []}))
+    );
+    let nothing = json!({"build": 0.0, "tests": 0.0, "coverage": 0.0, "steps": 0.0});
+    let nothing = json!({
+        "run_id": runs[0].run_id, "score": 0.0, "delta": null, "dimensions": nothing, "trend": "unknown",
+        "total_checkpoints": 0, "best_score": 0.0, "worst_score": 0.0,
+    });
+    assert_eq!(api.get(&format!("{one}/progress")).await, (200, nothing));
+
+    // One next to the other, and what the next one should be.
+    let compared = format!("{its}/compare");
+    let these = |which: &[usize]| Some(json!({"run_ids": expected(which)}));
+    let (status, both) = api.ask("POST", &compared, these(&[0, 3])).await;
+    let cost = json!({"values": [1.0, 3.0], "min": 1.0, "max": 3.0, "avg": 2.0, "trend": both["dimensions"]["cost"]["trend"]});
+    assert_eq!((status, &both["dimensions"]["cost"]), (200, &cost));
+    let few = error(
+        StatusCode::BAD_REQUEST,
+        "At least 2 run_ids required for comparison",
+    );
+    assert_eq!(api.ask("POST", &compared, these(&[0])).await, few);
+    let (elsewhere, here) = (runs[2].run_id, plan.id);
+    let foreign = format!("Run {elsewhere} belongs to plan {}, not {here}", other.id);
+    assert_eq!(
+        api.ask("POST", &compared, these(&[0, 2])).await,
+        error(StatusCode::BAD_REQUEST, &foreign)
+    );
+    let one_is_lost = Some(json!({"run_ids": [runs[0].run_id, nowhere]}));
+    assert_eq!(api.ask("POST", &compared, one_is_lost).await, lost);
+    let (status, next) = api.ask("POST", &format!("{its}/predict"), None).await;
+    let known: Vec<&String> = next.as_object().unwrap().keys().collect();
+    assert_eq!(status, 200);
+    assert_eq!(
+        known,
+        [
+            "anomalies",
+            "confidence",
+            "estimated_cost_usd",
+            "estimated_duration_secs",
+            "success_probability",
+            "suggestions"
+        ]
+    );
+    let (_, first) = api
+        .ask(
+            "POST",
+            &format!(
+                "/api/plans/{}/runs/predict",
+                test_plan_without_runs(&graph).await
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        first["suggestions"],
+        json!(["No historical runs available for prediction"])
+    );
+}
+
+/// What an agent did in a run, as the store keeps it.
+fn an_agent_ran(
+    run: Uuid,
+    at: chrono::DateTime<chrono::Utc>,
+    provider: &str,
+    model: &str,
+    usd: f64,
+) -> Value {
+    json!({
+        "id": Uuid::new_v4(), "run_id": run, "task_id": Uuid::new_v4(), "session_id": null, "started_at": at,
+        "completed_at": null, "cost_usd": usd, "duration_secs": 12.0, "status": "completed", "tools_used": "{}",
+        "files_modified": [], "commits": [], "persona_profile": "", "vector_json": null, "report_json": null,
+        "provider_id": provider, "model": model, "cost_basis": "reported",
+    })
+}
+
+async fn test_plan_without_runs(graph: &MockGraphStore) -> Uuid {
+    let plan = test_plan();
+    graph.create_plan(&plan).await.unwrap();
+    plan.id
+}
+
+#[tokio::test]
+async fn a_task_that_failed_is_tried_again() {
+    let _alone = alone_with_the_runner().await;
+    under_way(None).await;
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, _, plan, failed) = a_plan_to_run(&graph, TaskStatus::Failed).await;
+    let (_dir, _, other, _) = a_plan_to_run(&graph, TaskStatus::Completed).await;
+    let again = |plan: Uuid, task: Uuid| format!("/api/plans/{plan}/run/tasks/{task}/retry");
+    let of = |status: TaskStatus| {
+        let graph = graph.clone();
+        async move {
+            let mut task = test_task();
+            task.status = status;
+            graph.create_task(plan, &task).await.unwrap();
+            task.id
+        }
+    };
+    let status = |task: Uuid| {
+        let graph = graph.clone();
+        async move { graph.get_task(task).await.unwrap().unwrap().status }
+    };
+
+    // A server that runs nothing says so before it touches the task.
+    let idle = Api::new(graph.clone()).await;
+    assert_eq!(
+        idle.ask("POST", &again(plan, failed), None).await,
+        error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+    );
+    let api = Api::running(graph.clone()).await;
+    let lost = format!("Task {failed} not found in plan {other}");
+    assert_eq!(
+        api.ask("POST", &again(other, failed), None).await,
+        error(StatusCode::NOT_FOUND, &lost)
+    );
+    for (is, says) in [
+        (TaskStatus::Pending, "Pending"),
+        (TaskStatus::InProgress, "InProgress"),
+        (TaskStatus::Completed, "Completed"),
+    ] {
+        let task = of(is.clone()).await;
+        let why = format!("Task {task} is {says}, only failed tasks can be retried");
+        assert_eq!(
+            api.ask("POST", &again(plan, task), None).await,
+            error(StatusCode::CONFLICT, &why)
+        );
+        assert_eq!(status(task).await, is);
+    }
+    let going = RunnerState::new(Uuid::new_v4(), plan, 1, TriggerSource::Manual);
+    graph.create_plan_run(&going).await.unwrap();
+    let why = format!(
+        "Plan {plan} has an active run ({}); wait for it to finish or cancel it before retrying a task", going.run_id
+    );
+    assert_eq!(
+        api.ask("POST", &again(plan, failed), None).await,
+        error(StatusCode::CONFLICT, &why)
+    );
+    assert_eq!(status(failed).await, TaskStatus::Failed);
+    under_way(None).await;
+}
+
+#[tokio::test]
+async fn what_the_agents_cost() {
+    let graph = Arc::new(MockGraphStore::new());
+    let day = |day: u32| {
+        format!("2026-03-{day:02}T12:00:00Z")
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+    };
+    // The last one is out of the days that are asked for; the one before it is old, and says neither its model nor why
+    // it cost that.
+    for (at, provider, model, class, route, usd, basis) in [
+        (
+            2,
+            "claude-code",
+            json!("opus"),
+            json!("complex"),
+            "default",
+            2.0,
+            json!("reported"),
+        ),
+        (
+            3,
+            "deepseek",
+            json!("ds-chat"),
+            json!("simple"),
+            "project_rule",
+            0.5,
+            json!("priced"),
+        ),
+        (
+            4,
+            "claude-code",
+            json!("opus"),
+            json!("simple"),
+            "default",
+            3.0,
+            json!("subscription"),
+        ),
+        (
+            5,
+            "local",
+            json!("llama"),
+            json!(null),
+            "run",
+            99.0,
+            json!("unknown"),
+        ),
+        (
+            6,
+            "claude-code",
+            json!(null),
+            json!(null),
+            "default",
+            0.25,
+            json!(null),
+        ),
+        (
+            20,
+            "claude-code",
+            json!("opus"),
+            json!("simple"),
+            "default",
+            1000.0,
+            json!("reported"),
+        ),
+    ] {
+        let mut ran = an_agent_ran(Uuid::new_v4(), day(at), provider, "", usd);
+        let more = json!({
+            "model": model, "task_class": class, "routed_by": route, "cost_basis": basis, "input_tokens": 100,
+            "output_tokens": 10, "verification_passed": true,
+        });
+        ran.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        graph
+            .create_agent_execution(&serde_json::from_value(ran).unwrap())
+            .await
+            .unwrap();
+    }
+    let api = Api::new(graph).await;
+    let all = "/api/runner/cost-breakdown";
+    let days = "from=2026-03-01T00:00:00Z&to=2026-03-10T00:00:00Z";
+
+    // What was paid, what would have been, and how many are not known: never added up.
+    for (asked, by, found) in [
+        (
+            days.into(),
+            "model",
+            json!([
+                ["ds-chat", 1, 0.5, 0.0, 0],
+                ["llama", 1, 0.0, 0.0, 1],
+                ["opus", 2, 2.0, 3.0, 0],
+                ["unknown", 1, 0.25, 0.0, 0]
+            ]),
+        ),
+        (
+            format!("group_by=provider&{days}"),
+            "provider",
+            json!([
+                ["claude-code", 3, 2.25, 3.0, 0],
+                ["deepseek", 1, 0.5, 0.0, 0],
+                ["local", 1, 0.0, 0.0, 1]
+            ]),
+        ),
+        (
+            format!("group_by=task_class&{days}"),
+            "task_class",
+            json!([
+                ["complex", 1, 2.0, 0.0, 0],
+                ["simple", 2, 0.5, 3.0, 0],
+                ["unclassified", 2, 0.25, 0.0, 1]
+            ]),
+        ),
+        (
+            format!("group_by=routed_by&{days}"),
+            "routed_by",
+            json!([
+                ["default", 3, 2.25, 3.0, 0],
+                ["project_rule", 1, 0.5, 0.0, 0],
+                ["run", 1, 0.0, 0.0, 1]
+            ]),
+        ),
+        ("group_by=&from=&to=".into(), "model", json!([])),
+    ] {
+        let (status, costs) = api.get(&format!("{all}?{asked}")).await;
+        let groups = costs["groups"].as_array().unwrap().iter();
+        let cost = |group: &Value| {
+            ["marginal_usd", "notional_usd", "unknown_count"].map(|f| group["cost"][f].clone())
+        };
+        let groups: Vec<Value> = groups
+            .map(|g| {
+                let [paid, notional, unknown] = cost(g);
+                json!([g["key"], g["executions"], paid, notional, unknown])
+            })
+            .collect();
+        assert_eq!(
+            (status, &costs["group_by"], json!(groups)),
+            (200, &json!(by), found),
+            "{asked} {costs}"
+        );
+    }
+    let (_, costs) = api.get(&format!("{all}?{days}")).await;
+    let opus = &costs["groups"][2];
+    assert_eq!(opus["tokens"], json!({"input": 200, "output": 20}));
+    assert_eq!(
+        json!([
+            opus["verified_first_attempt_rate"],
+            opus["median_duration_secs"]
+        ]),
+        json!([1.0, 12.0])
+    );
+
+    // The last thirty days, when it does not say.
+    let (_, costs) = api.get(all).await;
+    let at = |of: &str| {
+        costs[of]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+    };
+    assert_eq!(at("to") - at("from"), chrono::Duration::days(30));
+    for (asked, why) in [
+        (
+            "group_by=whim",
+            "unknown group_by 'whim' (expected one of: model, provider, task_class, routed_by)",
+        ),
+        (
+            "from=yesterday",
+            "'from' is not an RFC 3339 date: premature end of input",
+        ),
+        (
+            "from=2026-03-02T00:00:00Z&to=2026-03-01T00:00:00Z",
+            "'from' (2026-03-02 00:00:00 UTC) must be before 'to' (2026-03-01 00:00:00 UTC)",
+        ),
+    ] {
+        assert_eq!(
+            api.get(&format!("{all}?{asked}")).await,
+            error(StatusCode::BAD_REQUEST, why)
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_pull_request_of_a_plan() {
+    let graph = Arc::new(MockGraphStore::new());
+    let plan = test_plan();
+    graph.create_plan(&plan).await.unwrap();
+    let api = Api::new(graph).await;
+    let of = |plan: Uuid| format!("/api/plans/{plan}/run/auto-pr");
+    let early = format!(
+        "Plan is not completed (status: {:?}). Cannot create PR.",
+        plan.status
+    );
+    assert_eq!(
+        api.ask("POST", &of(plan.id), None).await,
+        error(StatusCode::BAD_REQUEST, &early)
+    );
+    let nowhere = Uuid::new_v4();
+    let lost = format!("Plan {nowhere} not found");
+    assert_eq!(
+        api.ask("POST", &of(nowhere), None).await,
+        error(StatusCode::NOT_FOUND, &lost)
+    );
+}
+
+#[tokio::test]
+async fn the_triggers_of_a_plan() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let its = format!("/api/plans/{}/triggers", plan.id);
+    let one = |trigger: &Value, what: &str| {
+        format!("/api/triggers/{}{what}", trigger["id"].as_str().unwrap())
+    };
+    assert_eq!(api.get(&its).await, (200, json!([])));
+
+    // Made by someone, in whose name its runs will be; what it keeps secret is not told back.
+    let asked = json!({"trigger_type": "webhook", "config": {"secret": "not to be told"}, "cooldown_secs": 90});
+    let (status, hook) = api.ask("POST", &its, Some(asked)).await;
+    let whole = json!({
+        "id": hook["id"], "plan_id": plan.id, "trigger_type": "webhook", "config": {"secret": "[redacted]"},
+        "enabled": true, "cooldown_secs": 90, "last_fired": null, "fire_count": 0, "created_at": hook["created_at"],
+        "author": hook["author"], "disabled_reason": null, "approved_mark": null,
+    });
+    assert_eq!((status, &hook), (200, &whole));
+    assert_eq!(
+        json!([hook["author"]["name"], hook["author"]["third_party"]]),
+        json!(["Test User", false])
+    );
+    api.said("trigger", "created", &hook["id"], |e| {
+        e["payload"] == json!({"plan_id": plan.id, "trigger_type": "webhook"})
+    });
+    let (status, nightly) = api
+        .ask(
+            "POST",
+            &its,
+            Some(json!({"config": {"cron": "0 3 * * 1-5"}})),
+        )
+        .await;
+    assert_eq!(
+        (status, &nightly["trigger_type"], &nightly["cooldown_secs"]),
+        (200, &json!("schedule"), &json!(0))
+    );
+    let (_, listed) = api.get(&its).await;
+    let mut listed = listed.as_array().unwrap().clone();
+    listed.sort_by_key(|trigger| trigger["created_at"].to_string());
+    assert_eq!(listed, [hook.clone(), nightly.clone()]);
+    for (asked, why) in [
+        (
+            json!({}),
+            "A schedule trigger needs config.cron (5 fields, UTC)",
+        ),
+        (
+            json!({"trigger_type": "whim"}),
+            "Invalid trigger_type: whim. Must be schedule, webhook, event, or chat.",
+        ),
+        (
+            json!({"trigger_type": "webhook", "config": {"source": "github"}}),
+            "a webhook trigger with a source needs config.secret_ref = \"vault:<name>\"",
+        ),
+    ] {
+        assert_eq!(
+            api.ask("POST", &its, Some(asked)).await,
+            error(StatusCode::BAD_REQUEST, why)
+        );
+    }
+    let (status, refused) = api
+        .ask(
+            "POST",
+            &its,
+            Some(json!({"config": {"cron": "61 * * * *"}})),
+        )
+        .await;
+    assert!(
+        status == 400
+            && refused["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid cron '61 * * * *'"),
+        "{refused}"
+    );
+
+    // It can be put to rest.
+    api.since();
+    for (what, enabled) in [("/disable", false), ("/enable", true)] {
+        let (status, now) = api.ask("POST", &one(&nightly, what), None).await;
+        assert_eq!(
+            (status, &now["enabled"], &now["id"]),
+            (200, &json!(enabled), &nightly["id"])
+        );
+        api.said("trigger", "updated", &nightly["id"], |e| {
+            e["payload"] == json!({"enabled": enabled})
+        });
+    }
+    let lost = json!({"id": Uuid::new_v4()});
+    let why = error(
+        StatusCode::NOT_FOUND,
+        &format!("Trigger {} not found", lost["id"].as_str().unwrap()),
+    );
+    for what in ["/disable", "/enable"] {
+        assert_eq!(
+            api.ask("POST", &one(&lost, what), None).await,
+            why,
+            "{what}"
+        );
+    }
+
+    // What it was told, and what came of it.
+    assert_eq!(api.get(&one(&nightly, "/firings")).await, (200, json!([])));
+    let firing = TriggerFiring {
+        id: Uuid::new_v4(),
+        trigger_id: serde_json::from_value(nightly["id"].clone()).unwrap(),
+        plan_run_id: None,
+        fired_at: chrono::Utc::now(),
+        source_payload: None,
+        start_error: Some("no disk".into()),
+    };
+    graph.record_trigger_firing(&firing).await.unwrap();
+    let (status, firings) = api.get(&one(&nightly, "/firings?limit=5")).await;
+    assert_eq!(
+        (status, &firings[0]["id"], &firings[0]["start_error"]),
+        (200, &json!(firing.id), &json!("no disk"))
+    );
+    assert_eq!(
+        api.get(&one(&nightly, "/firings?limit=0")).await,
+        (200, json!([]))
+    );
+
+    // It goes.
+    api.since();
+    let gone = json!({"deleted": true, "trigger_id": nightly["id"]});
+    assert_eq!(
+        api.ask("DELETE", &one(&nightly, ""), None).await,
+        (200, gone)
+    );
+    api.said("trigger", "deleted", &nightly["id"], |_| true);
+    assert_eq!(api.get(&its).await.1.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_plan_runs_when_a_hook_is_called() {
+    let _alone = alone_with_the_runner().await;
+    under_way(None).await;
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, _, plan, _) = a_plan_to_run(&graph, TaskStatus::Completed).await;
+    let api = Api::running(graph.clone()).await;
+    let idle = Api::new(graph.clone()).await;
+    let hook = |config: Value| {
+        let (api, its) = (&api, format!("/api/plans/{plan}/triggers"));
+        async move {
+            let asked = json!({"trigger_type": "webhook", "config": config});
+            let (status, made) = api.ask("POST", &its, Some(asked)).await;
+            assert_eq!(status, 200, "{made}");
+            made["id"].as_str().unwrap().to_string()
+        }
+    };
+    let at = |hook: &str| format!("/api/webhooks/{hook}");
+    let push = |branch: &str| Some(json!({"ref": format!("refs/heads/{branch}")}));
+
+    // The run starts, and the firing names it. The same call again starts nothing.
+    let plain = hook(json!({})).await;
+    let (status, fired) = api.ask("POST", &at(&plain), push("main")).await;
+    let said = ["status", "trigger_id"].map(|f| fired[f].clone());
+    assert_eq!(
+        (status, json!(said)),
+        (200, json!(["fired", plain])),
+        "{fired}"
+    );
+    let run = format!("/api/runs/{}", fired["plan_run_id"].as_str().unwrap());
+    let ran = until(&api, &run, |run| run["status"] != "running").await;
+    assert_eq!(
+        (&ran["status"], &ran["plan_id"]),
+        (&json!("completed"), &json!(plan))
+    );
+    assert_eq!(ran["triggered_by"]["webhook"]["trigger_id"], json!(plain));
+    let (_, firings) = api.get(&format!("/api/triggers/{plain}/firings")).await;
+    assert_eq!(
+        json!([firings[0]["id"], firings[0]["plan_run_id"]]),
+        json!([fired["firing_id"], fired["plan_run_id"]])
+    );
+    let skipped = json!({"status": "skipped", "reason": "Trigger guards not met (disabled, cooldown, or active run)"});
+    assert_eq!(
+        api.ask("POST", &at(&plain), push("main")).await,
+        (200, skipped)
+    );
+
+    let mut rested = graph
+        .get_trigger(plain.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    rested.last_fired = None;
+    graph.create_trigger(&rested).await.unwrap();
+    let twice = json!({"status": "duplicate", "reason": "This delivery was already handled"});
+    assert_eq!(
+        api.ask("POST", &at(&plain), push("main")).await,
+        (200, twice)
+    );
+
+    // Those that it is not for are left out.
+    let picky = hook(json!({"branch_pattern": "^main$"})).await;
+    let left =
+        json!({"status": "filtered", "reason": "Branch 'dev' does not match pattern '^main$'"});
+    assert_eq!(api.ask("POST", &at(&picky), push("dev")).await, (200, left));
+    let picky = hook(json!({"event_filter": ["release"]})).await;
+    let left = json!({"status": "filtered", "reason": "Event '' not in filter [\"release\"]"});
+    assert_eq!(
+        api.ask("POST", &at(&picky), push("main")).await,
+        (200, left)
+    );
+
+    // It cannot start: the firing says why, not the answer.
+    let vain = hook(json!({})).await;
+    let (status, failed) = idle.ask("POST", &at(&vain), push("main")).await;
+    assert_eq!((status, &failed["status"]), (200, &json!("start_failed")));
+    assert_eq!(
+        failed["error"],
+        "the plan run could not start; the reason is recorded in the trigger's firing"
+    );
+    let (_, firings) = api.get(&format!("/api/triggers/{vain}/firings")).await;
+    assert!(
+        firings[0]["start_error"].is_string() && firings[0]["plan_run_id"].is_null(),
+        "{firings}"
+    );
+
+    // Who calls signs, when there is a secret; one whose secret is in the vault has another door.
+    let signed = hook(json!({"secret": "a-long-enough-secret-0123"})).await;
+    assert_eq!(
+        api.ask("POST", &at(&signed), push("main")).await,
+        error(StatusCode::UNAUTHORIZED, "Invalid webhook signature")
+    );
+    let public = hook(json!({"source": "github", "secret_ref": "vault:k"})).await;
+    let why = format!(
+        "Trigger {public} declares a `source`: it is received only by POST /hooks/events/{{source}}/{public} (signed), not by /api/webhooks"
+    );
+    assert_eq!(
+        api.ask("POST", &at(&public), push("main")).await,
+        error(StatusCode::BAD_REQUEST, &why)
+    );
+    let asked = json!({"config": {"cron": "0 3 * * *"}});
+    let (_, nightly) = api
+        .ask("POST", &format!("/api/plans/{plan}/triggers"), Some(asked))
+        .await;
+    let nightly = nightly["id"].as_str().unwrap();
+    let why = format!("Trigger {nightly} is not a webhook trigger (type: Schedule)");
+    assert_eq!(
+        api.ask("POST", &at(nightly), push("main")).await,
+        error(StatusCode::BAD_REQUEST, &why)
+    );
+    let nowhere = Uuid::new_v4().to_string();
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Trigger {nowhere} not found"),
+    );
+    assert_eq!(api.ask("POST", &at(&nowhere), push("main")).await, lost);
+    under_way(None).await;
+}
+
+#[tokio::test]
+async fn a_run_says_how_it_goes_and_stays_as_it_ended() {
+    let _alone = alone_with_the_runner().await;
+    under_way(None).await;
+    let graph = Arc::new(MockGraphStore::new());
+    let (dir, project, plan, done) = a_plan_to_run(&graph, TaskStatus::Completed).await;
+    let empty = test_plan_without_runs(&graph).await;
+    let mut api = Api::running(graph.clone()).await;
+    let of = |plan: Uuid, what: &str| format!("/api/plans/{plan}/{what}");
+    let asked = || Some(json!({"cwd": dir.path()}));
+
+    // A plan that cannot run says why.
+    let nowhere = Uuid::new_v4();
+    let lost = error(StatusCode::NOT_FOUND, &format!("Plan {nowhere} not found"));
+    assert_eq!(api.ask("POST", &of(nowhere, "run"), asked()).await, lost);
+    let nothing = error(
+        StatusCode::BAD_REQUEST,
+        &format!("Plan {empty} has no tasks to execute"),
+    );
+    assert_eq!(api.ask("POST", &of(empty, "run"), asked()).await, nothing);
+    assert_eq!(api.since(), Vec::<Value>::new());
+
+    // Those who follow its project hear that it starts, that it ends, and where the plan is then.
+    let (_, start) = api.ask("POST", &of(plan, "run"), asked()).await;
+    let run = start["run_id"].clone();
+    let one = format!("/api/runs/{}", run.as_str().unwrap());
+    until(&api, &one, |run| run["status"] != "running").await;
+    let mut told = api.since();
+    for _ in 0..100 {
+        if told
+            .iter()
+            .any(|e| e["payload"]["new_status"] == "completed")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        told.extend(api.since());
+    }
+    let here = |e: &Value| e["project_id"] == json!(project);
+    assert!(told.iter().all(here), "{told:#?}");
+    has_said(&told, "runner", "created", &run, |e| {
+        json!([e["payload"]["event"], e["payload"]["plan_title"]])
+            == json!(["plan_started", "Test Plan"])
+    });
+    let ended = |told: &[Value], run: &Value, status: &str, tasks: usize| {
+        let ends = told
+            .iter()
+            .filter(|e| e["entity_id"] == *run && e["payload"]["event"] == "plan_completed");
+        let ends: Vec<Value> = ends
+            .map(|e| {
+                json!([
+                    e["action"],
+                    e["payload"]["status"],
+                    e["payload"]["tasks_completed"]
+                ])
+            })
+            .collect();
+        assert_eq!(ends, [json!(["updated", status, tasks])], "{told:#?}");
+    };
+    ended(&told, &run, "completed", 1);
+    let was = |told: &[Value], plan: Uuid| -> Vec<Value> {
+        let of_it = told
+            .iter()
+            .filter(|e| e["entity_type"] == "plan" && e["entity_id"] == json!(plan));
+        of_it.map(|e| json!([e["action"], e["payload"]])).collect()
+    };
+    let moved = |from: &str, to: &str| {
+        [
+            json!(["updated", {"status": to}]),
+            json!(["status_changed", {"old_status": from, "new_status": to}]),
+        ]
+    };
+    let expected = [
+        moved("draft", "in_progress"),
+        moved("in_progress", "completed"),
+    ]
+    .concat();
+    assert_eq!(was(&told, plan), expected);
+    assert_eq!(api.get(&one).await.1["project_id"], json!(project));
+
+    // Once it is over there is nothing to stop: it stays as it ended, and so does the plan.
+    let over = error(
+        StatusCode::NOT_FOUND,
+        &format!("No active run for plan {plan}"),
+    );
+    for (method, what, body) in [
+        ("POST", "run/cancel", None),
+        ("POST", "run/force-cancel", None),
+        ("PATCH", "run/budget", Some(json!({"max_cost_usd": 3}))),
+    ] {
+        assert_eq!(api.ask(method, &of(plan, what), body).await, over, "{what}");
+    }
+    assert_eq!(api.get(&one).await.1["status"], "completed");
+    assert_eq!(
+        api.get(&of(plan, "run/status")).await.1["status"],
+        "completed"
+    );
+    assert_eq!(
+        api.get(&format!("/api/plans/{plan}")).await.1["plan"]["status"],
+        "completed"
+    );
+    assert_eq!(api.since(), Vec::<Value>::new());
+
+    // One that is taken away does not speak for itself: it is told that it ended.
+    let mut stuck = RunnerState::new(Uuid::new_v4(), plan, 1, TriggerSource::Manual);
+    (stuck.project_id, stuck.completed_tasks) = (Some(project), vec![done]);
+    graph.create_plan_run(&stuck).await.unwrap();
+    under_way(Some(stuck.clone())).await;
+    assert_eq!(
+        api.ask("POST", &of(plan, "run/force-cancel"), None).await.0,
+        200
+    );
+    let told = api.since();
+    assert!(told.iter().all(here), "{told:#?}");
+    ended(&told, &json!(stuck.run_id), "cancelled", 1);
+    assert_eq!(was(&told, plan), moved("completed", "cancelled"));
+    under_way(None).await;
+}
+
+#[tokio::test]
+async fn a_task_is_not_taken_up_again_while_another_plan_runs() {
+    let _alone = alone_with_the_runner().await;
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, _, plan, failed) = a_plan_to_run(&graph, TaskStatus::Failed).await;
+    let other = RunnerState::new(Uuid::new_v4(), Uuid::new_v4(), 1, TriggerSource::Manual);
+    under_way(Some(other.clone())).await;
+    let api = Api::running(graph.clone()).await;
+    let busy = format!(
+        "Plan {plan} not started: another plan run is active (run {} of plan {}), one run at a time.",
+        other.run_id, other.plan_id
+    );
+    let again = format!("/api/plans/{plan}/run/tasks/{failed}/retry");
+    assert_eq!(
+        api.ask("POST", &again, None).await,
+        error(StatusCode::CONFLICT, &busy)
+    );
+    assert_eq!(
+        graph.get_task(failed).await.unwrap().unwrap().status,
+        TaskStatus::Failed
+    );
+    under_way(None).await;
+}
+
+#[tokio::test]
+async fn the_runs_that_are_asked_for_are_known() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let (status, workspace) = api
+        .ask("POST", "/api/workspaces", Some(json!({"name": "Here"})))
+        .await;
+    assert!(status < 300, "{workspace}");
+    let slug = workspace["slug"].as_str().unwrap();
+    let elsewhere = test_plan_without_runs(&graph).await;
+    let mut ids = Vec::new();
+    for (of, status) in [
+        (plan.id, PlanRunStatus::Completed),
+        (plan.id, PlanRunStatus::Failed),
+        (elsewhere, PlanRunStatus::Completed),
+    ] {
+        let mut run = RunnerState::new(Uuid::new_v4(), of, 1, TriggerSource::Manual);
+        run.finalize(status);
+        graph.create_plan_run(&run).await.unwrap();
+        ids.push(run.run_id);
+    }
+    let inside = json!({"project_id": project.id});
+    let (status, said) = api
+        .ask(
+            "POST",
+            &format!("/api/workspaces/{slug}/projects"),
+            Some(inside),
+        )
+        .await;
+    assert!(status < 300, "{said}");
+    for (asked, found) in [
+        ("?status=completed".into(), vec![ids[2], ids[0]]),
+        ("?status=".into(), vec![ids[2], ids[1], ids[0]]),
+        (format!("?workspace_slug={slug}"), vec![ids[1], ids[0]]),
+        (
+            format!("?workspace_slug={slug}&status=failed"),
+            vec![ids[1]],
+        ),
+        ("?workspace_slug=nowhere".into(), vec![]),
+    ] {
+        let (status, runs) = api.get(&format!("/api/runs{asked}")).await;
+        let runs: Vec<Value> = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["run_id"].clone())
+            .collect();
+        assert_eq!((status, json!(runs)), (200, json!(found)), "{asked}");
+    }
+    let whim = error(StatusCode::BAD_REQUEST, "Unknown run status: whim");
+    assert_eq!(api.get("/api/runs?status=whim").await, whim);
+
+    let nowhere = Uuid::new_v4();
+    let lost = error(StatusCode::NOT_FOUND, &format!("Run {nowhere} not found"));
+    for what in ["", "/agent-executions", "/gates", "/progress"] {
+        assert_eq!(
+            api.get(&format!("/api/runs/{nowhere}{what}")).await,
+            lost,
+            "{what}"
+        );
+    }
+    let lost = error(StatusCode::NOT_FOUND, &format!("Plan {nowhere} not found"));
+    assert_eq!(
+        api.ask("POST", &format!("/api/plans/{nowhere}/runs/predict"), None)
+            .await,
+        lost
+    );
+    let some = Some(json!({"run_ids": [ids[0], ids[1], "the last one"]}));
+    assert_eq!(
+        api.ask(
+            "POST",
+            &format!("/api/plans/{}/runs/compare", plan.id),
+            some
+        )
+        .await
+        .0,
+        422
+    );
+
+    // A pull request is opened from where the plan ran.
+    let mut done = test_plan();
+    done.status = project_orchestrator::neo4j::models::PlanStatus::Completed;
+    graph.create_plan(&done).await.unwrap();
+    let why = "no directory is known for this plan: it never ran, and goes with no project";
+    let asked = format!("/api/plans/{}/run/auto-pr", done.id);
+    assert_eq!(
+        api.ask("POST", &asked, None).await,
+        error(StatusCode::BAD_REQUEST, why)
+    );
+}
+
+#[tokio::test]
+async fn a_trigger_goes_with_a_plan_and_can_be_read() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let its = |plan: Uuid| format!("/api/plans/{plan}/triggers");
+    let nightly = || Some(json!({"config": {"cron": "0 3 * * *"}}));
+
+    let nowhere = Uuid::new_v4();
+    let lost = error(StatusCode::NOT_FOUND, &format!("Plan {nowhere} not found"));
+    assert_eq!(api.ask("POST", &its(nowhere), nightly()).await, lost);
+    // What could not be read would be for every call, or for none.
+    let hook = |config: Value| Some(json!({"trigger_type": "webhook", "config": config}));
+    let list = "config.event_filter must be a list of event names";
+    for (config, why) in [
+        (json!({"event_filter": "push"}), list),
+        (json!({"event_filter": [1]}), list),
+        (
+            json!({"branch_pattern": 1}),
+            "config.branch_pattern must be a text",
+        ),
+    ] {
+        assert_eq!(
+            api.ask("POST", &its(plan.id), hook(config)).await,
+            error(StatusCode::BAD_REQUEST, why)
+        );
+    }
+    let (status, refused) = api
+        .ask("POST", &its(plan.id), hook(json!({"branch_pattern": "("})))
+        .await;
+    assert!(
+        status == 400
+            && refused["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid config.branch_pattern: "),
+        "{refused}"
+    );
+    assert_eq!(api.since(), Vec::<Value>::new());
+    assert_eq!(api.get(&its(plan.id)).await, (200, json!([])));
+
+    // Those who follow its project hear of it.
+    let here = Some(project.id);
+    let (_, trigger) = api.ask("POST", &its(plan.id), nightly()).await;
+    api.told(
+        "trigger",
+        "created",
+        &trigger["id"],
+        json!({"plan_id": plan.id, "trigger_type": "schedule"}),
+        here,
+    );
+    let one = |id: &str, what: &str| format!("/api/triggers/{id}{what}");
+    let id = trigger["id"].as_str().unwrap();
+    for (what, enabled) in [("/disable", false), ("/enable", true)] {
+        api.ask("POST", &one(id, what), None).await;
+        api.told(
+            "trigger",
+            "updated",
+            &trigger["id"],
+            json!({"enabled": enabled}),
+            here,
+        );
+    }
+    assert_eq!(api.ask("DELETE", &one(id, ""), None).await.0, 200);
+    api.said("trigger", "deleted", &trigger["id"], |e| {
+        e["project_id"] == json!(project.id)
+    });
+
+    // One that is not there does not go, and has fired nothing.
+    let lost = error(StatusCode::NOT_FOUND, &format!("Trigger {id} not found"));
+    assert_eq!(api.ask("DELETE", &one(id, ""), None).await, lost);
+    assert_eq!(api.get(&one(id, "/firings")).await, lost);
+    assert_eq!(api.since(), Vec::<Value>::new());
 }

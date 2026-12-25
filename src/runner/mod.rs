@@ -32,6 +32,7 @@ pub mod models;
 pub mod persona;
 pub mod prompt;
 pub mod providers;
+pub mod pull_request;
 pub mod routing;
 #[allow(clippy::module_inception)]
 pub mod runner;
@@ -72,9 +73,10 @@ pub use prompt::{
     build_runner_constraints, PromptBuilder, PromptSection, RunnerPromptContext, StructuredPrompt,
 };
 pub use providers::TriggerProvider;
+pub(crate) use runner::move_plan;
 pub use runner::{
-    is_plan_run_live, reconcile_stale_runs, LiveRunGuard, PlanRunner, ReconcileReport, RunStatus,
-    RUNNER_CANCEL, RUNNER_STATE,
+    is_plan_run_live, reconcile_stale_runs, LiveRunGuard, PlanRunner, ReconcileReport, RunRefused,
+    RunStatus, StartResult, RUNNER_CANCEL, RUNNER_STATE,
 };
 pub use state::RunnerState;
 pub use trigger::TriggerEngine;

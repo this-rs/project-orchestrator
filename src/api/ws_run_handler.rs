@@ -350,22 +350,7 @@ fn extract_runner_event(
     // Try to deserialize as RunnerEvent
     let runner_event: RunnerEvent = serde_json::from_value(crud_event.payload.clone()).ok()?;
 
-    // Filter by run_id — extract from each variant
-    let event_run_id = match &runner_event {
-        RunnerEvent::PlanStarted { run_id: rid, .. }
-        | RunnerEvent::WaveStarted { run_id: rid, .. }
-        | RunnerEvent::TaskStarted { run_id: rid, .. }
-        | RunnerEvent::TaskCompleted { run_id: rid, .. }
-        | RunnerEvent::TaskFailed { run_id: rid, .. }
-        | RunnerEvent::PlanCompleted { run_id: rid, .. } => Some(*rid),
-        _ => None,
-    };
-
-    if event_run_id == Some(run_id) {
-        Some(runner_event)
-    } else {
-        None
-    }
+    Some(runner_event).filter(|event| event.run_id() == run_id)
 }
 
 /// Send a run status snapshot

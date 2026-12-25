@@ -245,6 +245,9 @@ async fn on_task_completed_cascade_steps(event: CrudEvent, state: Arc<ServerStat
 ///
 /// This provides automatic plan lifecycle management — no manual intervention needed
 /// to mark a plan as complete when all its tasks are done.
+///
+/// A plan that runs is left to its run: a task that failed can still be tried again, and what waits for the end of the
+/// plan would start while the repository is in use.
 async fn on_task_status_changed(event: CrudEvent, state: Arc<ServerState>) {
     let new_status = event
         .payload
@@ -337,27 +340,16 @@ async fn on_task_status_changed(event: CrudEvent, state: Arc<ServerState>) {
                 return;
             }
         }
+        let its_run = crate::runner::PlanRunner::active_run_id_for_plan(plan_id).await;
+        if let Ok(run_id) = its_run {
+            debug!(%plan_id, %run_id, "on_task_status_changed: the run of the plan will end it");
+            return;
+        }
 
-        if let Err(e) = state
-            .orchestrator
-            .neo4j()
-            .update_plan_status(plan_id, crate::neo4j::models::PlanStatus::Completed)
-            .await
-        {
-            error!(
-                plan_id = %plan_id,
-                error = %e,
-                "on_task_status_changed: failed to auto-complete plan"
-            );
-        } else {
-            // Emit the StatusChanged event for the plan
-            state.event_bus.emit_status_changed(
-                EntityType::Plan,
-                &plan_id.to_string(),
-                "in_progress",
-                "completed",
-                None,
-            );
+        let store = state.orchestrator.neo4j();
+        let done = crate::neo4j::models::PlanStatus::Completed;
+        for event in crate::runner::move_plan(store, plan_id, done).await {
+            state.event_bus.emit(event);
         }
     } else {
         let completed = tasks
@@ -1700,6 +1692,55 @@ mod tests {
         // Verify plan was auto-completed
         let updated_plan = neo4j.get_plan(plan_id).await.unwrap().unwrap();
         assert_eq!(updated_plan.status, PlanStatus::Completed);
+    }
+
+    /// Its run is what ends a plan while it goes on.
+    #[tokio::test]
+    async fn on_task_status_changed_leaves_a_plan_that_runs_to_its_run() {
+        use crate::runner::{PlanRunStatus, RunnerState, TriggerSource, RUNNER_STATE};
+        let _alone = crate::test_helpers::alone_with_the_runner().await;
+        let state = mock_server_state().await;
+        let neo4j = state.orchestrator.neo4j();
+        let mut plan = test_plan();
+        plan.status = PlanStatus::InProgress;
+        neo4j.create_plan(&plan).await.unwrap();
+        let mut task = test_task();
+        task.status = TaskStatus::Completed;
+        neo4j.create_task(plan.id, &task).await.unwrap();
+        let mut events = state.event_bus.subscribe();
+        let done = make_event(
+            EntityType::Task,
+            CrudAction::StatusChanged,
+            &task.id.to_string(),
+            json!({"new_status": "completed", "old_status": "in_progress"}),
+        );
+        let mut run = RunnerState::new(Uuid::new_v4(), plan.id, 1, TriggerSource::Manual);
+
+        *RUNNER_STATE.write().await = Some(run.clone());
+        on_task_status_changed(done.clone(), state.clone()).await;
+        let now = neo4j.get_plan(plan.id).await.unwrap().unwrap();
+        assert_eq!(now.status, PlanStatus::InProgress);
+        assert!(events.try_recv().is_err(), "nothing is told");
+
+        run.finalize(PlanRunStatus::Failed);
+        *RUNNER_STATE.write().await = Some(run);
+        on_task_status_changed(done, state.clone()).await;
+        let now = neo4j.get_plan(plan.id).await.unwrap().unwrap();
+        assert_eq!(now.status, PlanStatus::Completed);
+        let told: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let told: Vec<_> = told
+            .iter()
+            .map(|e| (e.action.clone(), e.payload.clone()))
+            .collect();
+        let expected = [
+            (CrudAction::Updated, json!({"status": "completed"})),
+            (
+                CrudAction::StatusChanged,
+                json!({"old_status": "in_progress", "new_status": "completed"}),
+            ),
+        ];
+        assert_eq!(told, expected);
+        *RUNNER_STATE.write().await = None;
     }
 
     #[tokio::test]
