@@ -271,6 +271,12 @@ tests/
 - `PATCH /api/tasks/{id}` - Update task
 - `POST /api/tasks/{id}/decisions` - Record decision
 
+### Delegation
+- `POST /api/plans/{plan_id}/tasks/{task_id}/delegate` - Give a task to an agent: a session of its own (`cwd`, and optionally `provider`, `model`, `custom_sections`, `execution_place`)
+- `GET /api/execution-places?status=pending` - The places that wait for the person who asks
+- `POST /api/execution-places/{id}/confirm`, `/reject` - What they answer; `GET /api/execution-places/{id}` reads one
+- `GET /api/tasks/{task_id}/execution-places` - What became of the places of a task
+
 ### Task Dependencies
 - `POST /api/tasks/{id}/dependencies` - Add dependencies after task creation
 - `DELETE /api/tasks/{id}/dependencies/{dep_id}` - Remove a dependency

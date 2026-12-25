@@ -20,5 +20,7 @@ pub mod oauth_server;
 pub mod oidc;
 pub mod refresh;
 pub mod renewal;
+#[cfg(test)]
+mod third_party_tests;
 pub mod token_file;
 pub mod tool_profile;

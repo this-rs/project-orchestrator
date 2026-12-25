@@ -486,3 +486,52 @@ impl Read for Dependencies {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::manager::test_support::{chat_config, insert_live_session_without_cli};
+    use crate::chat::ChatManager;
+    use crate::neo4j::mock::MockGraphStore;
+    use crate::neo4j::plan::TaskSessionSummary;
+    use crate::test_helpers::{
+        mock_app_state_with_graph, server_state_from, server_state_with_chat, test_task,
+    };
+
+    /// Which conversations go on is for the server to say, whatever its base remembers of them.
+    #[tokio::test]
+    async fn the_sessions_of_a_task_that_go_on_are_those_of_the_server_that_runs() {
+        let [goes_on, over] = [(); 2].map(|()| Uuid::new_v4());
+        let counted = async |linked: &str, with_conversations: bool| {
+            let graph = Arc::new(MockGraphStore::new());
+            let (plan, task) = (Uuid::new_v4(), test_task());
+            graph.create_task(plan, &task).await.unwrap();
+            let linked = TaskSessionSummary {
+                session_id: linked.to_string(),
+                title: None,
+                child_count: 0,
+            };
+            graph
+                .task_sessions
+                .write()
+                .await
+                .insert(task.id, vec![linked]);
+            let app = mock_app_state_with_graph(graph.clone());
+            let state = match with_conversations {
+                true => {
+                    let chat = ChatManager::new_without_memory(app.neo4j, app.meili, chat_config());
+                    insert_live_session_without_cli(&chat, &goes_on.to_string()).await;
+                    server_state_with_chat(Arc::new(chat), graph).await
+                }
+                false => server_state_from(app).await,
+            };
+            let drawn = Dependencies(state).read(plan, NoFilter {}).await.unwrap();
+            let task = &drawn.nodes[0];
+            (task.session_count, task.active_session_count)
+        };
+        assert_eq!(counted(&goes_on.to_string(), true).await, (1, 1));
+        assert_eq!(counted(&goes_on.to_string(), false).await, (1, 0));
+        assert_eq!(counted(&over.to_string(), true).await, (1, 0));
+        assert_eq!(counted("not-a-uuid", true).await, (1, 0));
+    }
+}

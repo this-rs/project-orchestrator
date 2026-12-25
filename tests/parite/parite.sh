@@ -37,7 +37,13 @@ YAML
 
 python3 "$BANC/vecteurs_d_essai.py" "$VECTEURS" &
 python3 "$BANC/modele_d_essai.py" 18182 &
-trap 'kill $(jobs -p) 2> /dev/null || true' EXIT
+# Sur un échec, ce que les serveurs en ont dit : une réponse 500 tait sa cause.
+partir() {
+  local etat=$?
+  kill $(jobs -p) 2> /dev/null || true
+  [ "$etat" = 0 ] || { grep -h ' ERROR ' "$DOSSIER"/*.log | tail -20 | cut -c1-600 >&2 || true; }
+}
+trap partir EXIT
 # Synchroniser tout le dépôt dans Neo4j dépasse la minute qu'une requête a d'ordinaire.
 export HTTP_REQUEST_TIMEOUT_SECS=1800
 export EMBEDDING_PROVIDER=http EMBEDDING_URL="http://127.0.0.1:$VECTEURS/v1/embeddings"

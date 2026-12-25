@@ -1696,6 +1696,50 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ---
 
+## Delegation -- Protected
+
+### POST /api/plans/{plan_id}/tasks/{task_id}/delegate
+
+Give a task of a plan to an agent: a session of its own opens with the prompt of the task, and works
+behind the answer (`202`).
+
+```bash
+curl -X POST http://localhost:8080/api/plans/$PLAN/tasks/$TASK/delegate \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{ "cwd": "/home/me/projects/my-app" }'
+```
+
+| Field | Description |
+|-------|-------------|
+| `cwd` | Where the agent works |
+| `project_slug` | The project of its session |
+| `provider`, `model`, `task_class` | The engine that somebody wants for this task; the server chooses without them |
+| `custom_sections` | What to add to the prompt |
+| `parent_session_id` | The conversation that delegates, for a person: one of their own, or one that has no owner. That of an agent is read from its token |
+| `execution_place` | `project` (as usual), or `ephemeral_worktree`: a git worktree of its own, once a person said yes |
+
+**Response (202):** `session_id`, `task_id`, `plan_id`, `prompt_preview`. The session that delegated is
+told when it ends; what it did is on the `AgentExecution` of the task.
+
+`404`: no such task in this plan. `409`: the task is already being delegated. `403`: what the caller
+asks is wider than what they may do themselves. A session that cannot open says why, with a stable `code`.
+
+### Execution places
+
+With `execution_place: "ephemeral_worktree"`, nothing opens yet: the answer is `confirmation_required`,
+with the path where the task would write. Only the person who is in front of the conversation can say
+yes, by naming that path; an agent's token is refused.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/execution-places?status=pending` | Those that wait for the person who asks |
+| GET | `/api/execution-places/{placement_id}` | One of theirs |
+| POST | `/api/execution-places/{placement_id}/confirm` | `{ "path": "…" }`: the worktree is made, and the session opens in it (`202`) |
+| POST | `/api/execution-places/{placement_id}/reject` | Nothing is made |
+| GET | `/api/tasks/{task_id}/execution-places` | What became of the places of a task, from the first |
+
+---
+
 ## Task Context
 
 ### GET /api/plans/{plan_id}/tasks/{task_id}/context -- Protected

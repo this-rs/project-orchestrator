@@ -813,6 +813,49 @@ pub async fn server_state_with_chat_and_transport(
     })
 }
 
+/// The state of a server over what the test has set, with neither accounts nor conversations.
+pub async fn server_state_from(state: AppState) -> Arc<crate::api::handlers::ServerState> {
+    use crate::api::handlers::ServerState;
+
+    let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
+        crate::events::EventBus::default(),
+    )));
+    let orchestrator = Arc::new(
+        crate::orchestrator::Orchestrator::with_event_bus(state, event_bus.clone())
+            .await
+            .unwrap(),
+    );
+    let watcher = crate::orchestrator::FileWatcher::new(orchestrator.clone());
+
+    Arc::new(ServerState {
+        orchestrator,
+        watcher: Arc::new(tokio::sync::RwLock::new(watcher)),
+        chat_manager: None,
+        event_bus,
+        nats_emitter: None,
+        auth_config: None,
+        serve_frontend: false,
+        frontend_path: "./dist".to_string(),
+        setup_completed: true,
+        server_port: 0,
+        public_url: None,
+        remote_mcp: crate::RemoteMcpConfig::default(),
+        ingress: Default::default(),
+        ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+        registry_remote_url: None,
+        oidc_client: None,
+        neural_router: mock_neural_router(),
+        trajectory_collector: std::sync::RwLock::new(None),
+        trajectory_store: None,
+        identity: None,
+        reactor_counters: std::sync::OnceLock::new(),
+        confidence_tracker: Arc::new(crate::graph::confidence::ConfidenceTracker::default()),
+        mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
+        model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
+        vault: crate::vault::VaultService::ephemeral(),
+    })
+}
+
 /// The real router (no-auth mode) on a loopback port, its chat served by
 /// `manager` over `graph`: what a WebSocket client of `/ws/chat/{id}` talks to
 /// in the tests.

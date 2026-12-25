@@ -23,6 +23,8 @@ HORS_DONNEES = {
 SANS_AGENT = "aucun agent n'exécute de plan ici : `tests/store_conformance.rs` compare les deux adaptateurs là-dessus"
 SANS_SERVEUR_MCP = "aucun serveur MCP n'est branché ici"
 SANS_REGLAGE = "personne n'a réglé cela ici"
+SANS_OBSERVATION = ("aucune route ne donne l'identifiant d'une observation : `tests/store_conformance.rs` compare les deux "
+                    "adaptateurs là-dessus")
 # La même réponse vide des deux côtés.
 MUETTES = {
     "/api/chat/runs/{run_id}/costs": SANS_AGENT,
@@ -43,8 +45,8 @@ MUETTES = {
 # Le même refus des deux côtés : son code, sa raison.
 NEGATIFS = {
     "/api/chat/team": (403, "réservée à une conversation"),
-    "/api/epistemic/{id}/standing": (404, "aucune route ne donne l'identifiant d'une observation : `tests/store_conformance.rs` "
-                                          "compare les deux adaptateurs là-dessus"),
+    "/api/epistemic/{id}/journal": (404, SANS_OBSERVATION),
+    "/api/epistemic/{id}/standing": (404, SANS_OBSERVATION),
     "/api/execution-places/{placement_id}": (404, SANS_AGENT),
     "/api/mcp-federation/servers/{id}": (404, SANS_SERVEUR_MCP),
     "/api/mcp-federation/servers/{id}/tools": (404, SANS_SERVEUR_MCP),

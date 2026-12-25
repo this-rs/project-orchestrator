@@ -19,6 +19,7 @@ pub mod auth;
 pub mod boot;
 pub mod chat;
 pub mod cockpit;
+pub(crate) mod delegation;
 pub mod documents;
 pub mod embeddings;
 pub mod episodes;

@@ -28,6 +28,7 @@ pub mod components;
 mod constraints;
 mod day_plan;
 pub(crate) mod decisions;
+pub(crate) mod delegations;
 mod documents;
 mod environments;
 mod episodes;
@@ -158,6 +159,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         documents::domain(state),
         refs::domain(state),
         hooks::domain(state),
+        delegations::domain(state),
         server::domain(state),
     ];
     mounted(domains)

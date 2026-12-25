@@ -119,16 +119,18 @@ diagrams:
     file: docs/diagrams/po-spawn-envelope.mmd
     # Arbitrage : auth/middleware.rs reste a po-api ; ici le jeton de session lie
     # (jwt.rs, jwt_crypto.rs, agent_tokens.rs) et l'enveloppe d'une session enfant (chat/envelope.rs).
+    # Une tâche déléguée (src/delegation/) est ici, sauf le dossier à part où elle écrit (place.rs).
     covers:
       - "backend:src/chat/{envelope,delegation_limits,subagents,subagent_takeover,subagent_types,subagent_type_policy_tests,auto_review,auto_review_regression_tests,subagent_review_durability_tests,mirror,session_pool,cancelled_parents}.rs"
       - "backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile,token_file,renewal}.rs"
+      - "backend:src/delegation/{mod,listen,end,tests}.rs"
   - name: po-execution-place
     owner: theotime
     status: verified
     file: docs/diagrams/po-execution-place.mmd
-    # T5 : « exécute dans X ». delegate_task (api/handlers.rs) reste a po-api, l'enveloppe a po-spawn-envelope.
+    # T5 : « exécute dans X ». La délégation elle-même et son enveloppe sont a po-spawn-envelope.
     covers:
-      - "backend:src/api/execution_place_handlers.rs"
+      - "backend:src/delegation/place.rs"
       - "backend:src/chat/place_confirmation.rs"
       - "backend:src/runner/ephemeral_worktree.rs"
       - "backend:src/neo4j/execution_place.rs"

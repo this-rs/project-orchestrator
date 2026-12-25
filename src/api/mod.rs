@@ -8,7 +8,6 @@ pub mod chat_handlers;
 mod chat_times_tests;
 #[cfg(test)]
 mod decision_global_tests;
-pub mod execution_place_handlers;
 pub mod handlers;
 pub mod ingress_handlers;
 #[cfg(test)]

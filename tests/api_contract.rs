@@ -1327,6 +1327,9 @@ async fn the_decisions() {
         .ask("POST", &replaces(&second, &nobody.to_string()), None)
         .await;
     assert_eq!(refused, error(StatusCode::NOT_FOUND, &lost));
+    let itself = format!("Decision {old} does not replace itself");
+    let refused = api.ask("POST", &replaces(&first, &old), None).await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, &itself));
     let content = json!({"description": "d", "rationale": "r"});
     let of_nobody = format!("/api/tasks/{nobody}/decisions");
     let refused = api.ask("POST", &of_nobody, Some(content.clone())).await;
@@ -13948,4 +13951,96 @@ async fn what_an_agent_is_told_before_it_uses_a_tool() {
     api.who = String::new();
     assert_eq!(before(&api, "Read", read).await.0, 401);
     assert_eq!(api.get("/api/hooks/health").await.0, 401);
+}
+
+// ============================================================================
+// A task given to an agent
+// ============================================================================
+
+/// What opens a session needs an engine: the tests of the library have one. Here, what is refused, and what it says.
+#[tokio::test]
+async fn a_task_given_to_an_agent() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut theirs = test_chat_session(Some(&project.slug));
+    theirs.owner = Some(Uuid::new_v4().to_string());
+    graph.create_chat_session(&theirs).await.unwrap();
+    let mut api = Api::running(graph.clone()).await;
+    let (plan, task) = a_task_to_do(&api, project.id).await;
+    let (another, _) = a_task_to_do(&api, project.id).await;
+    let [plan, another, task] = [&plan, &another, &task].map(|id| id.as_str().unwrap().to_string());
+    let give = async |api: &Api, plan: &str, more: Value| {
+        let mut asks = json!({"cwd": "/none"});
+        for (said, value) in more.as_object().unwrap() {
+            asks[said] = value.clone();
+        }
+        let to = format!("/api/plans/{plan}/tasks/{task}/delegate");
+        api.ask("POST", &to, Some(asks)).await
+    };
+    let lost = format!("Task {task} not found in plan {another}");
+    let lost = error(StatusCode::NOT_FOUND, &lost);
+    assert_eq!(give(&api, &another, json!({})).await, lost);
+    for (asked, why) in [
+        (
+            json!({"parent_session_id": "it"}),
+            "parent_session_id is not the id of a session: \"it\"",
+        ),
+        (
+            json!({"execution_place": "moon"}),
+            "execution_place_unknown: \"moon\" (expected \"project\" or \"ephemeral_worktree\")",
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, why);
+        assert_eq!(give(&api, &plan, asked).await, refused);
+    }
+    let (status, why) = give(&api, &plan, json!({"parent_session_id": theirs.id})).await;
+    assert_eq!(status, 403, "{why}");
+    let why = why["error"].as_str().unwrap();
+    assert!(why.starts_with("delegation_parent_not_yours"), "{why}");
+    // A task that could not be given is given again: each time, it says why.
+    for _ in 0..2 {
+        let (status, why) = give(&api, &plan, json!({"provider": "nobody-registered"})).await;
+        assert!(
+            (400..500).contains(&status) && status != 409,
+            "{status}: {why}"
+        );
+        assert!(why["code"].is_string(), "{why}");
+    }
+
+    // A place of its own is asked to a person, in a repository.
+    let apart = json!({"execution_place": "ephemeral_worktree"});
+    assert_eq!(give(&api, &plan, apart).await.0, 400);
+    let (places, nobody) = ("/api/execution-places", Uuid::new_v4());
+    let pending = format!("{places}?status=pending");
+    assert_eq!(api.get(&pending).await, (200, json!([])));
+    for (asked, why) in [
+        (
+            places.to_string(),
+            "missing required query parameter: status (expected \"pending\")",
+        ),
+        (
+            format!("{places}?status=over"),
+            "unsupported status filter: \"over\" (only \"pending\" is available)",
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, why);
+        assert_eq!(api.get(&asked).await, refused);
+    }
+    let one = format!("{places}/{nobody}");
+    let answers = ["confirm", "reject"].map(|answer| format!("{one}/{answer}"));
+    let shown = || Some(json!({"path": "/none"}));
+    assert_eq!(api.get(&one).await.0, 404);
+    for answer in &answers {
+        assert_eq!(api.ask("POST", answer, shown()).await.0, 404, "{answer}");
+    }
+    let none = format!("No execution place found for task {task}");
+    let none = error(StatusCode::NOT_FOUND, &none);
+    let of_task = format!("/api/tasks/{task}/execution-places");
+    assert_eq!(api.get(&of_task).await, none);
+    api.who = agent_bearer(Uuid::new_v4());
+    assert_eq!(api.get(&pending).await.0, 403);
+    for answer in &answers {
+        assert_eq!(api.ask("POST", answer, shown()).await.0, 403, "{answer}");
+    }
 }

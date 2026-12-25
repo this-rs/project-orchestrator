@@ -590,6 +590,9 @@ mod tests {
 
     use super::*;
     use crate::neo4j::mock::MockGraphStore;
+    use crate::test_helpers::{
+        mock_app_state_with_graph, server_state_from, test_decision, test_step, test_task,
+    };
 
     #[test]
     fn only_someone_who_ends_a_task_judges_it() {
@@ -629,5 +632,80 @@ mod tests {
         let before = learnt().await;
         judged(Arc::new(MockGraphStore::new()), Uuid::new_v4(), 1.0).await;
         assert!(learnt().await > before);
+    }
+
+    /// The log keeps what the cascade removed: the line an operator greps for
+    /// after a task disappeared, with the counts (issue #1189, review U5).
+    #[derive(Clone, Default)]
+    struct EventText(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventText {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={:?} ", field.name(), value));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", event.metadata().target(), fields.0));
+        }
+    }
+
+    /// The capture of every event of this test binary. It is the process-wide
+    /// subscriber: a thread-local one is not seen reliably by a callsite that the
+    /// other tests, running in parallel, have already registered.
+    fn captured_events() -> &'static EventText {
+        static CAPTURE: std::sync::OnceLock<EventText> = std::sync::OnceLock::new();
+        CAPTURE.get_or_init(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let capture = EventText::default();
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
+            capture
+        })
+    }
+
+    #[tokio::test]
+    async fn deleting_a_task_logs_what_went_with_it() {
+        let capture = captured_events();
+        let graph = Arc::new(MockGraphStore::new());
+        let task = test_task();
+        graph.create_task(Uuid::new_v4(), &task).await.unwrap();
+        for why in ["one", "two"] {
+            let decision = test_decision("d", why);
+            graph.create_decision(task.id, &decision).await.unwrap();
+        }
+        let step = test_step(0, "a step");
+        graph.create_step(task.id, &step).await.unwrap();
+        let state = server_state_from(mock_app_state_with_graph(graph.clone())).await;
+        let plans = state.orchestrator.plan_manager().clone();
+        Task(graph, plans).act(task.id).await.unwrap();
+
+        // The line of THIS task: other tests delete tasks in parallel.
+        let events = capture.0.lock().unwrap().clone();
+        let deletion = "task deleted with its steps, its decisions detached";
+        let its = |line: &&String| line.contains(deletion) && line.contains(&task.id.to_string());
+        let line = events.iter().find(its).expect("a line for this task");
+        for says in [
+            "decisions_detached=2",
+            "decisions_deleted=0",
+            "steps_deleted=1",
+        ] {
+            assert!(line.contains(says), "{line}");
+        }
     }
 }
