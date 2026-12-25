@@ -2,9 +2,6 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-pub mod activity_handlers;
-pub mod attention;
-pub mod attention_aggregate;
 pub mod auth_handlers;
 pub mod chat_handlers;
 #[cfg(test)]

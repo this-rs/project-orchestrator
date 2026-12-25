@@ -400,6 +400,12 @@ pub async fn check_the_alerts_that_wait(store: &dyn GraphStore) {
         store.create_alert(alert).await.unwrap();
     }
     store.acknowledge_alert(seen.id, "me").await.unwrap();
+    // It presses no more: those that wait come before it.
+    let read = store.get_alert(seen.id).await.unwrap().unwrap();
+    assert_eq!(read.acknowledged_by.as_deref(), Some("me"));
+    assert_eq!(read.priority, 0.0);
+    let (all, total) = store.list_alerts(Some(mine), None, 10, 0).await.unwrap();
+    assert_eq!((all.last().unwrap().id, total), (seen.id, 5));
     let waiting = |project, limit| async move {
         let waiting = store.list_pending_alerts(Some(project), limit).await;
         let waiting = waiting.unwrap().into_iter().map(|a| a.message);
@@ -412,7 +418,10 @@ pub async fn check_the_alerts_that_wait(store: &dyn GraphStore) {
             id: Uuid::new_v4(),
             ..again.clone()
         };
-        store.create_alert(&met).await.unwrap();
+        let kept = store.create_alert(&met).await.unwrap();
+        assert_eq!((kept.id, kept.occurrence_count), (again.id, 2));
+        let read = store.get_alert(again.id).await.unwrap().unwrap();
+        assert_eq!(json_of(&kept), json_of(&read));
     }
     let by_number = ["pressing", "old", "late", "quiet"];
     assert_eq!(waiting(mine, 10).await, by_number);

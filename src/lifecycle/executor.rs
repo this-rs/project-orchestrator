@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 use crate::api::handlers::ServerState;
+use crate::cockpit::alerts::raise;
 use crate::events::{CrudEvent, EntityType};
 use crate::lifecycle::models::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use crate::neo4j::models::{AlertNode, AlertSeverity};
@@ -257,7 +258,9 @@ async fn execute_emit_alert(
         &hook.name,
     );
 
-    state.orchestrator.neo4j().create_alert(&alert).await?;
+    let says = serde_json::json!({"hook": hook.name, "level": level});
+    let store = state.orchestrator.neo4j();
+    raise(store, Some(&*state.event_bus), &alert, says).await?;
 
     info!(level, hook = %hook.name, "Emitted alert from lifecycle hook");
     Ok(())

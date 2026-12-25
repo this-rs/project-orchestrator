@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use serde_json::json;
 use tracing::{debug, warn};
 
+use crate::cockpit::alerts::raise;
 use crate::heartbeat::{HeartbeatCheck, HeartbeatContext};
 
 /// Check for git drift on watched projects (every 10 minutes).
@@ -123,22 +125,11 @@ impl HeartbeatCheck for GitDriftCheck {
                     Some(project.id),
                     "behind-origin",
                 );
-                if let Err(e) = ctx.graph.create_alert(&alert).await {
+                let says = json!({"project": project.name, "commits_behind": commit_count});
+                if let Err(e) = raise(&*ctx.graph, ctx.emitter.as_deref(), &alert, says).await {
                     warn!(
                         "GitDriftCheck: failed to create alert for '{}': {}",
                         project.name, e
-                    );
-                }
-                if let Some(ref emitter) = ctx.emitter {
-                    emitter.emit_created(
-                        crate::events::EntityType::Alert,
-                        &alert.id.to_string(),
-                        serde_json::json!({
-                            "alert_type": "git_drift",
-                            "project": project.name,
-                            "commits_behind": commit_count,
-                        }),
-                        Some(project.id.to_string()),
                     );
                 }
             }

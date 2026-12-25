@@ -511,6 +511,13 @@ event: error             → {"message": "..."}
 - `GET /auth/me` — Get authenticated user profile (protected)
 - `POST /auth/refresh` — Refresh JWT token (protected)
 
+### Cockpit
+- `GET /api/attention` — Everything that waits for somebody (workspace_slug filter)
+- `GET /api/agents/live` — Every agent whose process is running
+- `GET /api/activity/snapshot` — What runs now, by project or workspace, with the cursor of `/ws/activity`
+- `GET /api/alerts` — What the server asks to look at, the most pressing first (project_id, workspace_slug)
+- `POST /api/alerts/{id}/acknowledge` — Somebody has seen it (acknowledged_by, optional)
+
 ### Events WebSocket
 - `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
 - `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)

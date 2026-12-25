@@ -157,6 +157,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | les règles auxquelles le code d'un projet est tenu | 4 | 25/12 |
 | à quoi ressemblent les fichiers d'un projet, les liens qui lui manquent, et ce que ferait la perte de l'un d'eux | 15 | 25/12 |
 | ce qu'un agent sait d'une tâche | 5 | 25/12 |
+| ce qui attend quelqu'un, qui travaille, ce qui tourne, et les alertes | 5 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

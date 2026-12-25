@@ -5139,7 +5139,7 @@ impl FeatureGraphStore for Neo4jClient {
 
 #[async_trait]
 impl TriggerStore for Neo4jClient {
-    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<()> {
+    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<AlertNode> {
         self.create_alert_node(alert).await
     }
     async fn list_pending_alerts(

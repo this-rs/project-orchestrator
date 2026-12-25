@@ -18,6 +18,7 @@ pub mod architecture;
 pub mod auth;
 pub mod boot;
 pub mod chat;
+pub mod cockpit;
 pub mod documents;
 pub mod embeddings;
 pub mod episodes;

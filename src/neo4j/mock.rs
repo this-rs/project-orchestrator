@@ -20544,11 +20544,31 @@ impl FeatureGraphStore for MockGraphStore {
     }
 }
 
+fn the_most_pressing_alert_first(a: &AlertNode, b: &AlertNode) -> std::cmp::Ordering {
+    let met = |alert: &AlertNode| alert.last_seen.unwrap_or(alert.created_at);
+    let press = b.priority.total_cmp(&a.priority);
+    press.then_with(|| (met(b), b.id).cmp(&(met(a), a.id)))
+}
+
 #[async_trait]
 impl TriggerStore for MockGraphStore {
-    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<()> {
-        self.alerts.write().await.insert(alert.id, alert.clone());
-        Ok(())
+    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<AlertNode> {
+        let mut alerts = self.alerts.write().await;
+        let same = |known: &&mut AlertNode| known.dedup_key == alert.dedup_key;
+        let kept = match alerts.values_mut().find(same) {
+            Some(known) => {
+                (known.severity, known.message) = (alert.severity, alert.message.clone());
+                known.occurrence_count += 1;
+                let now = Utc::now();
+                known.last_seen = Some(now);
+                let (times, seen) = (known.occurrence_count, known.acknowledged);
+                known.priority = AlertNode::compute_priority(known.severity, times, now, seen, now);
+                known.clone()
+            }
+            None => alert.clone(),
+        };
+        alerts.insert(kept.id, kept.clone());
+        Ok(kept)
     }
     async fn list_pending_alerts(
         &self,
@@ -20565,7 +20585,7 @@ impl TriggerStore for MockGraphStore {
             })
             .cloned()
             .collect();
-        result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        result.sort_by(the_most_pressing_alert_first);
         result.truncate(limit);
         Ok(result)
     }
@@ -20575,6 +20595,7 @@ impl TriggerStore for MockGraphStore {
             alert.acknowledged = true;
             alert.acknowledged_by = Some(acknowledged_by.to_string());
             alert.acknowledged_at = Some(Utc::now());
+            alert.priority = 0.0;
         }
         Ok(())
     }
@@ -20599,7 +20620,7 @@ impl TriggerStore for MockGraphStore {
             })
             .cloned()
             .collect();
-        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        all.sort_by(the_most_pressing_alert_first);
         let total = all.len();
         let page = all.into_iter().skip(offset).take(limit).collect();
         Ok((page, total))

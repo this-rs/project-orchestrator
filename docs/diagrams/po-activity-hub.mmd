@@ -1,5 +1,5 @@
 %% name: po-activity-hub
-%% covers: backend:src/events/activity.rs backend:src/api/activity_handlers.rs backend:src/api/ws_activity_handler.rs
+%% covers: backend:src/events/activity.rs backend:src/cockpit/activity.rs backend:src/api/ws_activity_handler.rs
 %% verified: f991112f
 %% ---
 %% PROUVE : ce qu'est le flux d'activite — UNE entree normalisee et sequencee par mutation,
@@ -24,6 +24,9 @@
 %%   L'INSTANTANE EST LA VERITE. Les cartes affichent des valeurs derivees cote serveur
 %%   (taches faites/total, vague, cout, etat FSM) : le front les relit au lieu de les
 %%   reconstruire depuis le flux.
+%%   LE CURSEUR D'ABORD. last_event_seq est lu AVANT le reste : ce qui arrive pendant la lecture
+%%   est rejoue, jamais saute. Et la limite s'applique apres la portee : une page de projet ne se
+%%   vide pas parce que d'autres projets travaillent.
 %% ---
 %% SOURCES LUES (backend@f991112f) :
 %%   src/events/activity.rs        — ActivityCategory::of/parse, ActivityEvent::from_crud, wire_name,
@@ -31,24 +34,24 @@
 %%                                   latest_seq,buffered}
 %%   src/events/bus.rs             — EventBus { sender, activity } ; emit = publish(activity) PUIS send(crud)
 %%   src/events/hybrid.rs          — HybridEmitter::activity (bus local, alimente aussi par le pont NATS)
-%%   src/api/activity_handlers.rs  — get_activity_snapshot : list_active_plan_runs, get_plan,
-%%                                   list_all_protocol_runs(Running), StateVisit.state_name,
-%%                                   ChatManager::session_activity_map, get_chat_session,
-%%                                   get_workspace_by_slug + list_workspace_projects
+%%   src/cockpit/activity.rs       — snapshot(portee, ce que font les conversations, curseur) :
+%%                                   list_active_plan_runs, get_plan, protocol::rfc::at_work,
+%%                                   StateVisit.state_name, get_chat_session
+%%   src/modules/cockpit.rs        — activity : curseur, portee (projet ou workspace, sinon 404),
+%%                                   ChatManager::session_activity_map, puis snapshot
 %%   src/api/ws_activity_handler.rs — ws_activity (filtres + resolution du workspace AVANT upgrade),
 %%                                   handle_activity_ws (ready -> rejeu -> live), AttributionIndex
 %%                                   (10 s, ou 2 s sur un id inconnu), Filters::accepts
 %%   src/runner/runner.rs          — le bridge RunnerEvent -> CrudEvent avec project_id: None
 %%   src/chat/manager.rs           — publish() : ChatSession/Updated { is_streaming }, project_id: None
-%%   Tests : src/events/activity.rs (7), src/events/bus.rs (1), src/api/activity_handlers.rs (2),
-%%           src/api/ws_activity_handler.rs (8)
+%%   Tests : src/events/activity.rs (7), src/events/bus.rs (1), src/cockpit/activity.rs (6),
+%%           src/api/ws_activity_handler.rs (8), tests/api_contract.rs (what_runs_is_told_at_once)
 %% ---
 %% NON ETABLI :
 %%   la boucle WebSocket elle-meme n'a pas de test de bout en bout : les tests portent sur la
 %%   logique pure (filtres, attribution, index, DTO). Le cablage `route -> handler -> socket` est
 %%   relu, pas exerce.
-%%   get_activity_snapshot n'est pas exerce contre un graphe : seuls ses DTO et son plafond de
-%%   limite sont testes. Les requetes qu'il enchaine (N+1 sur les titres de plans et les noms de
+%%   Les requetes que l'instantane enchaine (N+1 sur les titres de plans et les noms de
 %%   protocoles, caches par protocole) ne sont pas mesurees.
 %%   Aucune mesure de charge : la contrainte du plan (« >50 runs, latence <200 ms ») n'est pas
 %%   verifiee par un banc.
@@ -90,7 +93,7 @@ flowchart TD
     FROM --> REPLAY
     HUB -->|"broadcast"| LIVE
 
-    SNAP["🟠 GET /api/activity/snapshot<br/>DTO ✅ (snapshot_dtos_serialize_with_stable_names, limit_is_clamped_to_the_hard_ceiling)<br/>plan_runs (agents, vague, cout) · protocol_runs (etat courant nomme) · chat_sessions (streaming, permissions en attente, taches de fond)<br/>+ last_event_seq = curseur"]
+    SNAP["✅ GET /api/activity/snapshot<br/>tests what_runs_is_told_at_once, snapshot_dtos_serialize_with_stable_names,<br/>plan_runs_are_scoped_by_project_and_by_workspace_membership<br/>plan_runs (agents, vague, cout) · protocol_runs (etat courant nomme) · chat_sessions (streaming, permissions en attente, taches de fond)<br/>+ last_event_seq = curseur"]
     GDB["⚪ Neo4j (runs actifs, titres, protocoles, sessions)<br/>+ ChatManager::session_activity_map"]
 
     SNAP --> GDB

@@ -242,6 +242,52 @@ See the [Chat & WebSocket Guide](../guides/chat-websocket.md) for details.
 
 ---
 
+## Cockpit -- Protected
+
+What asks for somebody, who works, and what runs. `?workspace_slug=` narrows to a workspace; empty, it says nothing.
+
+### GET /api/attention -- Protected
+
+Everything that waits for somebody, in one answer: `threads` (a plan that is under way or stuck), `waiting` (a live agent asks
+a question or a permission), `orphans` (the same, whose agent is gone), `runner`, `thinking` (RFCs, decisions, notes to review,
+alerts that nobody has seen), `unattached` (conversations of no plan). A source that fails is named in `source_errors` with what
+it leaves incomplete; the rest is answered. An unknown workspace has nothing to show.
+
+### GET /api/agents/live -- Protected
+
+Every agent whose process is running, whatever started it: `agents` (those that wait for somebody first), `total`,
+`waiting_input`, `streaming`, `idle`.
+
+### GET /api/activity/snapshot -- Protected
+
+The plan runs, the protocol runs and the conversations that are under way, for a first screen.
+
+**Query:** `project_id` (wins) or `workspace_slug`; `limit`, of each family (50, at most 200), within what was asked. An unknown
+project or workspace is a `404`.
+
+`last_event_seq` is where the feed was before anything was read: connect to `/ws/activity?last_seq=…` with it, and nothing that
+happened meanwhile is missed.
+
+### GET /api/alerts -- Protected
+
+What the server asks somebody to look at, the most pressing first; those that somebody has seen come last.
+
+**Query:** `project_id` (wins) or `workspace_slug`, `limit` (50, at most 200), `offset`. The same condition met again is one alert,
+whose `occurrence_count` grows. Raising one, meeting it again and seeing it are told on `/ws/events` (`alert`, `created` then
+`updated`), under the id of the one that is kept.
+
+### POST /api/alerts/{alert_id}/acknowledge -- Protected
+
+Somebody has seen it: it presses no more. The first one who says so stays the one who did.
+
+```json
+{"acknowledged_by": "ada"}
+```
+
+It is optional (`api`); an agent signs by itself. The answer says who: `{"id": "uuid", "acknowledged": true, "acknowledged_by": "ada"}`.
+
+---
+
 ## Chat Sessions -- Protected
 
 REST endpoints for managing chat sessions. Streaming chat is handled via the WebSocket route above.

@@ -21,6 +21,7 @@ mod analyses;
 mod analysis_profiles;
 mod backfills;
 mod briefs;
+mod cockpit;
 mod code;
 mod commits;
 pub mod components;
@@ -135,6 +136,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         topology::domain(state),
         structure::domain(state),
         briefs::domain(state),
+        cockpit::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

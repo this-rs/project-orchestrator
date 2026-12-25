@@ -1,4 +1,4 @@
-//! REST snapshot of everything the orchestrator is running right now.
+//! Everything the orchestrator is running right now, at once.
 //!
 //! `GET /api/activity/snapshot` exists for one reason: a live feed alone cannot
 //! paint a first screen. A client that connects to `/ws/activity` and shows only
@@ -18,29 +18,60 @@
 //! Scoping: `project_id` wins over `workspace_slug`; with neither, every project
 //! is included. Plan runs and protocol runs are filtered on their own project;
 //! conversations are filtered on their project slug (resolved from `project_id`).
-use super::handlers::{AppError, OrchestratorState};
-use axum::{
-    extract::{Query, State},
-    Json,
-};
+#[allow(unused_imports)]
+use crate::neo4j::traits::*;
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
+
+use crate::chat::types::SessionActivity;
+use crate::neo4j::models::{ChatSessionNode, ProjectNode};
+use crate::neo4j::GraphStore;
+use crate::runner::RunnerState;
 
 /// How many runs of each family the snapshot returns by default.
 const DEFAULT_LIMIT: usize = 50;
 /// Hard ceiling, so a `?limit=` typo cannot turn the page into a full scan.
 const MAX_LIMIT: usize = 200;
 
-/// Query parameters of `GET /api/activity/snapshot`.
-#[derive(Debug, Deserialize)]
-pub struct ActivitySnapshotQuery {
-    /// Restrict to one project. Takes precedence over `workspace_slug`.
-    pub project_id: Option<Uuid>,
-    /// Restrict to the projects of one workspace.
-    pub workspace_slug: Option<String>,
-    /// Maximum number of entries per family (default 50, capped at 200).
-    pub limit: Option<usize>,
+/// Where what runs is looked for. A workspace is a set of projects, not a field of a run: they are known before anything
+/// is kept or left out.
+pub enum Scope {
+    Everywhere,
+    Project(ProjectNode),
+    Workspace {
+        slug: String,
+        projects: Vec<ProjectNode>,
+    },
+}
+
+impl Scope {
+    /// Whether what is of this project, or of none, is in it.
+    fn has_project(&self, of: Option<Uuid>) -> bool {
+        match self {
+            Scope::Everywhere => true,
+            Scope::Project(project) => of == Some(project.id),
+            Scope::Workspace { projects, .. } => projects.iter().any(|p| of == Some(p.id)),
+        }
+    }
+
+    /// A conversation can name its workspace, or only its project: most do.
+    fn has_conversation(&self, node: &ChatSessionNode) -> bool {
+        let of = node.project_slug.as_ref();
+        match self {
+            Scope::Everywhere => true,
+            Scope::Project(project) => of == Some(&project.slug),
+            Scope::Workspace { slug, projects } => {
+                node.workspace_slug.as_ref() == Some(slug)
+                    || projects.iter().any(|p| of == Some(&p.slug))
+            }
+        }
+    }
 }
 
 /// Counts per family, so a client can render the tabs before reading the lists.
@@ -177,258 +208,205 @@ fn elapsed_secs(started_at: DateTime<Utc>) -> i64 {
     (Utc::now() - started_at).num_seconds().max(0)
 }
 
-/// GET /api/activity/snapshot — what is running now, in one request.
-pub async fn get_activity_snapshot(
-    State(state): State<OrchestratorState>,
-    Query(params): Query<ActivitySnapshotQuery>,
-) -> Result<Json<ActivitySnapshot>, AppError> {
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let graph = state.orchestrator.neo4j_arc();
-
-    // Resolve the scope once: the project slug is what conversations are keyed
-    // on, and plan runs only carry a project id.
-    let project_slug = match params.project_id {
-        Some(id) => graph
-            .get_project(id)
-            .await
-            .ok()
-            .flatten()
-            .map(|p| p.slug)
-            .ok_or_else(|| AppError::NotFound(format!("project {id} not found")))?,
-        None => String::new(),
-    };
-
-    // A workspace is a set of projects, not a field on a run: resolve it once so
-    // plan runs and conversations can be filtered on membership instead of being
-    // silently included (a workspace page must not show another workspace's work).
-    let mut workspace_project_ids: Option<std::collections::HashSet<Uuid>> = None;
-    let mut workspace_project_slugs: Option<std::collections::HashSet<String>> = None;
-    if params.project_id.is_none() {
-        if let Some(slug) = params.workspace_slug.as_deref() {
-            match graph.get_workspace_by_slug(slug).await {
-                Ok(Some(workspace)) => {
-                    if let Ok(projects) = graph.list_workspace_projects(workspace.id).await {
-                        workspace_project_ids =
-                            Some(projects.iter().map(|project| project.id).collect());
-                        workspace_project_slugs = Some(
-                            projects
-                                .iter()
-                                .map(|project| project.slug.clone())
-                                .collect(),
-                        );
-                    }
-                }
-                Ok(None) => {
-                    return Err(AppError::NotFound(format!("workspace `{slug}` not found")));
-                }
-                Err(error) => return Err(AppError::Internal(error)),
-            }
-        }
-    }
-
-    // ── Plan runs ────────────────────────────────────────────────────────
-    let active_runs = graph
-        .list_active_plan_runs()
-        .await
-        .map_err(AppError::Internal)?;
-    let mut plan_runs = Vec::new();
-    for run in active_runs.into_iter().take(MAX_LIMIT) {
-        if let Some(wanted) = params.project_id {
-            if run.project_id != Some(wanted) {
-                continue;
-            }
-        }
-        if let Some(ids) = &workspace_project_ids {
-            if !run.project_id.map(|id| ids.contains(&id)).unwrap_or(false) {
-                continue;
-            }
-        }
-        if plan_runs.len() >= limit {
-            break;
-        }
-        let plan_title = match graph.get_plan(run.plan_id).await {
-            Ok(Some(plan)) => Some(plan.title),
+/// What is running now in this scope, at most so many of each family (`None`: 50).
+///
+/// `talking` is what the conversations are doing, and `last_event_seq` where the feed was: both are read before the rest.
+/// What happens meanwhile is then heard again from the feed; read last, it would be missed.
+pub async fn snapshot(
+    store: &dyn GraphStore,
+    scope: &Scope,
+    talking: HashMap<Uuid, SessionActivity>,
+    last_event_seq: u64,
+    limit: Option<usize>,
+) -> Result<ActivitySnapshot> {
+    let most = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let (plan_runs, protocol_runs, chat_sessions) = tokio::try_join!(
+        plan_runs(store, scope, most),
+        protocol_runs(store, scope, most),
+        conversations(store, scope, talking, most),
+    )?;
+    let (plans, protocols, chats) = (plan_runs.len(), protocol_runs.len(), chat_sessions.len());
+    Ok(ActivitySnapshot {
+        generated_at: Utc::now().to_rfc3339(),
+        last_event_seq,
+        project_id: match scope {
+            Scope::Project(project) => Some(project.id),
             _ => None,
-        };
-        let active_tasks = run
-            .active_agents
-            .iter()
-            .map(|agent| ActiveTaskActivity {
-                task_id: agent.task_id,
-                title: agent.task_title.clone(),
-                session_id: agent.session_id,
-                status: wire_name(&agent.status),
-                elapsed_secs: elapsed_secs(agent.started_at),
-                cost_usd: agent.cost_usd,
-            })
-            .collect();
-        plan_runs.push(PlanRunActivity {
-            run_id: run.run_id,
-            plan_id: run.plan_id,
-            plan_title,
-            status: wire_name(&run.status),
-            current_wave: run.current_wave,
-            total_tasks: run.total_tasks,
-            completed_tasks: run.completed_tasks.len(),
-            failed_tasks: run.failed_tasks.len(),
-            active_tasks,
-            git_branch: run.git_branch,
-            cwd: run.cwd,
-            started_at: run.started_at.to_rfc3339(),
-            elapsed_secs: elapsed_secs(run.started_at),
-            cost_usd: run.cost_usd,
-            tokens_used: run.tokens_used,
-            lifecycle_run_id: run.lifecycle_run_id,
-        });
-    }
+        },
+        workspace_slug: match scope {
+            Scope::Workspace { slug, .. } => Some(slug.clone()),
+            _ => None,
+        },
+        counts: ActivityCounts {
+            plan_runs: plans,
+            protocol_runs: protocols,
+            chat_sessions: chats,
+            total: plans + protocols + chats,
+        },
+        plan_runs,
+        protocol_runs,
+        chat_sessions,
+    })
+}
 
-    // ── Protocol runs ────────────────────────────────────────────────────
-    let workspace = params.workspace_slug.as_deref();
-    let at_work = crate::protocol::rfc::at_work(&*graph, params.project_id, workspace, limit);
-    let protocol_runs_raw = at_work.await.map_err(AppError::Internal)?;
-    let mut protocol_cache: std::collections::HashMap<Uuid, Option<crate::protocol::Protocol>> =
-        std::collections::HashMap::new();
-    let mut protocol_runs = Vec::with_capacity(protocol_runs_raw.len());
-    for run in protocol_runs_raw {
-        let protocol = match protocol_cache.get(&run.protocol_id) {
-            Some(cached) => cached.clone(),
+async fn plan_runs(
+    store: &dyn GraphStore,
+    scope: &Scope,
+    most: usize,
+) -> Result<Vec<PlanRunActivity>> {
+    let mut runs = store.list_active_plan_runs().await?;
+    runs.retain(|run| scope.has_project(run.project_id));
+    runs.truncate(most);
+    let mut told = Vec::with_capacity(runs.len());
+    for run in runs {
+        let plan = store.get_plan(run.plan_id).await?;
+        told.push(a_plan_run(run, plan.map(|plan| plan.title)));
+    }
+    Ok(told)
+}
+
+fn a_plan_run(run: RunnerState, plan_title: Option<String>) -> PlanRunActivity {
+    let active_tasks = run.active_agents.iter().map(|agent| ActiveTaskActivity {
+        task_id: agent.task_id,
+        title: agent.task_title.clone(),
+        session_id: agent.session_id,
+        status: wire_name(&agent.status),
+        elapsed_secs: elapsed_secs(agent.started_at),
+        cost_usd: agent.cost_usd,
+    });
+    PlanRunActivity {
+        run_id: run.run_id,
+        plan_id: run.plan_id,
+        plan_title,
+        status: wire_name(&run.status),
+        current_wave: run.current_wave,
+        total_tasks: run.total_tasks,
+        completed_tasks: run.completed_tasks.len(),
+        failed_tasks: run.failed_tasks.len(),
+        active_tasks: active_tasks.collect(),
+        started_at: run.started_at.to_rfc3339(),
+        elapsed_secs: elapsed_secs(run.started_at),
+        cost_usd: run.cost_usd,
+        tokens_used: run.tokens_used,
+        lifecycle_run_id: run.lifecycle_run_id,
+        git_branch: run.git_branch,
+        cwd: run.cwd,
+    }
+}
+
+async fn protocol_runs(
+    store: &dyn GraphStore,
+    scope: &Scope,
+    most: usize,
+) -> Result<Vec<ProtocolRunActivity>> {
+    let (project, workspace) = match scope {
+        Scope::Everywhere => (None, None),
+        Scope::Project(project) => (Some(project.id), None),
+        Scope::Workspace { slug, .. } => (None, Some(slug.as_str())),
+    };
+    let runs = crate::protocol::rfc::at_work(store, project, workspace, most).await?;
+    // The same protocol can run several times.
+    let mut names: HashMap<Uuid, Option<String>> = HashMap::new();
+    let mut told = Vec::with_capacity(runs.len());
+    for run in runs {
+        let protocol_name = match names.get(&run.protocol_id) {
+            Some(known) => known.clone(),
             None => {
-                let fetched = graph.get_protocol(run.protocol_id).await.ok().flatten();
-                protocol_cache.insert(run.protocol_id, fetched.clone());
-                fetched
+                let protocol = store.get_protocol(run.protocol_id).await?;
+                let name = protocol.map(|protocol| protocol.name);
+                names.insert(run.protocol_id, name.clone());
+                name
             }
         };
-        // The current state's name is already denormalized on the visit history
-        // (`StateVisit.state_name`), so no extra query per run: the protocol
-        // lookup below is only for the protocol's own name.
-        let current_state_name = run
-            .states_visited
-            .iter()
-            .rev()
-            .find(|visit| visit.state_id == run.current_state)
-            .map(|visit| visit.state_name.clone());
-        protocol_runs.push(ProtocolRunActivity {
+        // The name of its state is on the visit that it made of it.
+        let visits = run.states_visited.iter().rev();
+        let mut here = visits.filter(|visit| visit.state_id == run.current_state);
+        told.push(ProtocolRunActivity {
             run_id: run.id,
             protocol_id: run.protocol_id,
-            protocol_name: protocol.map(|p| p.name),
+            protocol_name,
             current_state: run.current_state,
-            current_state_name,
+            current_state_name: here.next().map(|visit| visit.state_name.clone()),
             status: wire_name(&run.status),
             states_visited: run.states_visited.len(),
             project_id: run.project_id,
             plan_id: run.plan_id,
             task_id: run.task_id,
             parent_run_id: run.parent_run_id,
-            triggered_by: run.triggered_by,
             started_at: run.started_at.to_rfc3339(),
             elapsed_secs: elapsed_secs(run.started_at),
+            triggered_by: run.triggered_by,
         });
     }
+    Ok(told)
+}
 
-    // ── Conversations doing something ────────────────────────────────────
-    let mut chat_sessions = Vec::new();
-    if let Some(chat_manager) = state.chat_manager.as_ref() {
-        let activities = chat_manager.session_activity_map().await;
-        // Deterministic order: the busiest (streaming, then background work)
-        // first, so the grid does not reshuffle on every refresh.
-        let mut ids: Vec<(Uuid, crate::chat::types::SessionActivity)> =
-            activities.into_iter().collect();
-        ids.sort_by_key(|(id, activity)| {
-            (
-                !(activity.streaming || activity.pending_permissions > 0),
-                std::cmp::Reverse(activity.background_tasks()),
-                *id,
-            )
-        });
-        for (session_id, activity) in ids.into_iter().take(limit) {
-            let node = match graph.get_chat_session(session_id).await {
-                Ok(Some(node)) => node,
-                // A session the graph does not know yet (just opened): still
-                // worth showing — it is live, that is the whole point.
-                _ => {
-                    if params.project_id.is_some() || params.workspace_slug.is_some() {
-                        continue;
-                    }
-                    chat_sessions.push(ChatSessionActivity {
-                        session_id,
-                        title: None,
-                        model: String::new(),
-                        provider_id: None,
-                        project_slug: None,
-                        message_count: 0,
-                        cost_usd: None,
-                        updated_at: Utc::now().to_rfc3339(),
-                        idle_secs: 0,
-                        preview: None,
-                        activity: ChatActivity {
-                            live: activity.live,
-                            streaming: activity.streaming,
-                            pending_permissions: activity.pending_permissions,
-                            monitors: activity.monitors,
-                            bash_tasks: activity.bash_tasks,
-                        },
-                    });
-                    continue;
-                }
-            };
-            if params.project_id.is_some()
-                && node.project_slug.as_deref() != Some(project_slug.as_str())
-            {
-                continue;
-            }
-            if params.workspace_slug.is_some()
-                && node.workspace_slug.as_deref() != params.workspace_slug.as_deref()
-            {
-                // A session can name its workspace directly, or only its project
-                // (most do). Fall back to the workspace's project list before
-                // dropping it: a workspace page exists to show exactly these.
-                let in_workspace = match (&workspace_project_slugs, node.project_slug.as_deref()) {
-                    (Some(slugs), Some(slug)) => slugs.contains(slug),
-                    _ => false,
-                };
-                if !in_workspace {
-                    continue;
-                }
-            }
-            chat_sessions.push(ChatSessionActivity {
+/// The conversations that are alive, the busiest first: a page does not shuffle them each time it reads them again.
+async fn conversations(
+    store: &dyn GraphStore,
+    scope: &Scope,
+    talking: HashMap<Uuid, SessionActivity>,
+    most: usize,
+) -> Result<Vec<ChatSessionActivity>> {
+    let mut talking: Vec<_> = talking.into_iter().collect();
+    talking.sort_by_key(|(id, does)| {
+        let at_rest = !does.streaming && does.pending_permissions == 0;
+        (at_rest, Reverse(does.background_tasks()), *id)
+    });
+    let mut told = Vec::new();
+    for (session_id, does) in talking {
+        if told.len() == most {
+            break;
+        }
+        // One that was just opened may not be written yet: it is alive, and it is nobody's for now.
+        let told_of_it = match store.get_chat_session(session_id).await? {
+            Some(node) if scope.has_conversation(&node) => a_conversation(node, does),
+            None if matches!(scope, Scope::Everywhere) => ChatSessionActivity {
                 session_id,
-                title: node.title,
-                model: node.model,
-                provider_id: node.provider_id,
-                project_slug: node.project_slug,
-                message_count: node.message_count,
-                cost_usd: node.total_cost_usd,
-                updated_at: node.updated_at.to_rfc3339(),
-                idle_secs: elapsed_secs(node.updated_at),
-                preview: node.preview,
-                activity: ChatActivity {
-                    live: activity.live,
-                    streaming: activity.streaming,
-                    pending_permissions: activity.pending_permissions,
-                    monitors: activity.monitors,
-                    bash_tasks: activity.bash_tasks,
-                },
-            });
+                title: None,
+                model: String::new(),
+                provider_id: None,
+                project_slug: None,
+                message_count: 0,
+                cost_usd: None,
+                updated_at: Utc::now().to_rfc3339(),
+                idle_secs: 0,
+                preview: None,
+                activity: does.into(),
+            },
+            _ => continue,
+        };
+        told.push(told_of_it);
+    }
+    Ok(told)
+}
+
+fn a_conversation(node: ChatSessionNode, does: SessionActivity) -> ChatSessionActivity {
+    ChatSessionActivity {
+        session_id: node.id,
+        title: node.title,
+        model: node.model,
+        provider_id: node.provider_id,
+        project_slug: node.project_slug,
+        message_count: node.message_count,
+        cost_usd: node.total_cost_usd,
+        updated_at: node.updated_at.to_rfc3339(),
+        idle_secs: elapsed_secs(node.updated_at),
+        preview: node.preview,
+        activity: does.into(),
+    }
+}
+
+impl From<SessionActivity> for ChatActivity {
+    fn from(does: SessionActivity) -> Self {
+        Self {
+            live: does.live,
+            streaming: does.streaming,
+            pending_permissions: does.pending_permissions,
+            monitors: does.monitors,
+            bash_tasks: does.bash_tasks,
         }
     }
-
-    let counts = ActivityCounts {
-        plan_runs: plan_runs.len(),
-        protocol_runs: protocol_runs.len(),
-        chat_sessions: chat_sessions.len(),
-        total: plan_runs.len() + protocol_runs.len() + chat_sessions.len(),
-    };
-
-    Ok(Json(ActivitySnapshot {
-        generated_at: Utc::now().to_rfc3339(),
-        last_event_seq: state.event_bus.activity().latest_seq(),
-        project_id: params.project_id,
-        workspace_slug: params.workspace_slug,
-        counts,
-        plan_runs,
-        protocol_runs,
-        chat_sessions,
-    }))
 }
 
 #[cfg(test)]
@@ -491,22 +469,12 @@ mod tests {
             .contains_key("cwd"));
     }
 
-    #[test]
-    fn limit_is_clamped_to_the_hard_ceiling() {
-        // Mirrors the handler's arithmetic without needing a live graph.
-        let clamp = |raw: Option<usize>| raw.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        assert_eq!(clamp(None), DEFAULT_LIMIT);
-        assert_eq!(clamp(Some(0)), 1);
-        assert_eq!(clamp(Some(10_000)), MAX_LIMIT);
-    }
-
+    #[allow(unused_imports)]
     use crate::neo4j::traits::*;
     use std::sync::Arc;
 
-    /// What the snapshot handler reads: a graph, a chat manager over it, and the
-    /// no-auth server state both are served by.
+    /// What the snapshot reads: a graph, and a chat manager over it.
     async fn rig() -> (
-        OrchestratorState,
         Arc<crate::neo4j::mock::MockGraphStore>,
         Arc<crate::chat::manager::ChatManager>,
     ) {
@@ -517,25 +485,17 @@ mod tests {
             app_state.meili.clone(),
             crate::chat::manager::test_support::chat_config(),
         ));
-        let state =
-            crate::test_helpers::server_state_with_chat(manager.clone(), graph.clone()).await;
-        (state, graph, manager)
+        (graph, manager)
     }
 
-    async fn snapshot(
-        state: &OrchestratorState,
-        project_id: Option<Uuid>,
-        workspace_slug: Option<&str>,
+    /// What runs in this scope when no conversation is alive.
+    async fn running(
+        graph: &crate::neo4j::mock::MockGraphStore,
+        scope: Scope,
         limit: Option<usize>,
-    ) -> Result<ActivitySnapshot, AppError> {
-        let query = ActivitySnapshotQuery {
-            project_id,
-            workspace_slug: workspace_slug.map(str::to_string),
-            limit,
-        };
-        get_activity_snapshot(State(state.clone()), Query(query))
-            .await
-            .map(|Json(snapshot)| snapshot)
+    ) -> ActivitySnapshot {
+        let silence = HashMap::new();
+        snapshot(graph, &scope, silence, 42, limit).await.unwrap()
     }
 
     /// A running plan run, owned by `project_id`, with one active agent.
@@ -576,29 +536,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_project_is_a_not_found_not_an_empty_snapshot() {
-        let (state, _graph, _manager) = rig().await;
-        let refused = snapshot(&state, Some(Uuid::new_v4()), None, None)
-            .await
-            .expect_err("an unknown project is refused");
-        assert!(matches!(refused, AppError::NotFound(_)), "{refused:?}");
-    }
-
-    #[tokio::test]
-    async fn an_unknown_workspace_is_a_not_found() {
-        let (state, _graph, _manager) = rig().await;
-        let refused = snapshot(&state, None, Some("no-such-workspace"), None)
-            .await
-            .expect_err("an unknown workspace is refused");
-        match refused {
-            AppError::NotFound(message) => assert!(message.contains("no-such-workspace")),
-            other => panic!("expected NotFound, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn plan_runs_are_scoped_by_project_and_by_workspace_membership() {
-        let (state, graph, _manager) = rig().await;
+        let (graph, _manager) = rig().await;
         let alpha = crate::test_helpers::test_project_named("alpha");
         let beta = crate::test_helpers::test_project_named("beta");
         let gamma = crate::test_helpers::test_project_named("gamma");
@@ -627,8 +566,8 @@ mod tests {
         }
 
         // Unscoped: every running run, the plan title resolved where the plan exists.
-        let all = snapshot(&state, None, None, None).await.ok().unwrap();
-        assert_eq!(all.counts.plan_runs, 4);
+        let all = running(&graph, Scope::Everywhere, None).await;
+        assert_eq!((all.counts.plan_runs, all.last_event_seq), (4, 42));
         let alpha_entry = all
             .plan_runs
             .iter()
@@ -661,19 +600,18 @@ mod tests {
         );
 
         // A project: only its own runs, the unowned one never leaks in.
-        let only_alpha = snapshot(&state, Some(alpha.id), None, None)
-            .await
-            .ok()
-            .unwrap();
+        let only_alpha = running(&graph, Scope::Project(alpha.clone()), None).await;
         let ids: Vec<Uuid> = only_alpha.plan_runs.iter().map(|r| r.run_id).collect();
         assert_eq!(ids, vec![in_alpha.run_id]);
         assert_eq!(only_alpha.project_id, Some(alpha.id));
 
         // A workspace: the runs of its member projects, not gamma's and not the orphan.
-        let in_ws = snapshot(&state, None, Some(&workspace.slug), None)
-            .await
-            .ok()
-            .unwrap();
+        let lane = |projects: Vec<ProjectNode>| Scope::Workspace {
+            slug: workspace.slug.clone(),
+            projects,
+        };
+        let both = lane(vec![alpha.clone(), beta.clone()]);
+        let in_ws = running(&graph, both, None).await;
         let mut ws_ids: Vec<Uuid> = in_ws.plan_runs.iter().map(|r| r.run_id).collect();
         ws_ids.sort();
         let mut expected = vec![in_alpha.run_id, in_beta.run_id];
@@ -685,17 +623,24 @@ mod tests {
         );
 
         // The per-family limit caps the list and is reflected in the counts.
-        let capped = snapshot(&state, None, None, Some(1)).await.ok().unwrap();
+        let capped = running(&graph, Scope::Everywhere, Some(1)).await;
         assert_eq!(capped.plan_runs.len(), 1);
         assert_eq!(capped.counts.plan_runs, 1);
         // A zero limit is clamped to one, never an empty page that hides everything.
-        let clamped = snapshot(&state, None, None, Some(0)).await.ok().unwrap();
+        let clamped = running(&graph, Scope::Everywhere, Some(0)).await;
         assert_eq!(clamped.plan_runs.len(), 1);
+        // It is what is told that is limited, and not what is looked at.
+        let mut latest = in_beta.clone();
+        latest.run_id = Uuid::new_v4();
+        latest.started_at = Utc::now();
+        graph.create_plan_run(&latest).await.unwrap();
+        let found = running(&graph, Scope::Project(alpha.clone()), Some(1)).await;
+        assert_eq!(found.plan_runs[0].run_id, in_alpha.run_id);
     }
 
     #[tokio::test]
     async fn protocol_runs_name_their_protocol_and_current_state() {
-        let (state, graph, _manager) = rig().await;
+        let (graph, _manager) = rig().await;
         let project = crate::test_helpers::test_project_named("ops");
         graph.create_project(&project).await.unwrap();
         let start = Uuid::new_v4();
@@ -717,7 +662,7 @@ mod tests {
             graph.create_protocol_run(run).await.unwrap();
         }
 
-        let all = snapshot(&state, None, None, None).await.ok().unwrap();
+        let all = running(&graph, Scope::Everywhere, None).await;
         assert_eq!(all.counts.protocol_runs, 3);
         let by_id = |id: Uuid| {
             all.protocol_runs
@@ -736,17 +681,14 @@ mod tests {
         assert_eq!(by_id(orphan.id).protocol_name, None);
 
         // A project scope keeps the runs whose protocol belongs to it.
-        let scoped = snapshot(&state, Some(project.id), None, None)
-            .await
-            .ok()
-            .unwrap();
+        let scoped = running(&graph, Scope::Project(project.clone()), None).await;
         assert_eq!(scoped.counts.protocol_runs, 2);
         assert!(scoped.protocol_runs.iter().all(|r| r.run_id != orphan.id));
     }
 
     #[tokio::test]
     async fn conversations_are_scoped_like_plan_runs_and_limited() {
-        let (state, graph, manager) = rig().await;
+        let (graph, manager) = rig().await;
         let alpha = crate::test_helpers::test_project_named("alpha");
         graph.create_project(&alpha).await.unwrap();
         let workspace = crate::test_helpers::test_workspace();
@@ -805,7 +747,12 @@ mod tests {
             .await,
         );
 
-        let all = snapshot(&state, None, None, None).await.ok().unwrap();
+        let alive = async |scope: Scope, limit: Option<usize>| {
+            let talking = manager.session_activity_map().await;
+            let told = snapshot(&*graph, &scope, talking, 0, limit).await;
+            told.unwrap()
+        };
+        let all = alive(Scope::Everywhere, None).await;
         assert_eq!(all.counts.chat_sessions, 7);
         let unknown_entry = all
             .chat_sessions
@@ -827,10 +774,7 @@ mod tests {
         );
 
         // A project: its conversations only; the unknown live one is not theirs.
-        let by_project = snapshot(&state, Some(alpha.id), None, None)
-            .await
-            .ok()
-            .unwrap();
+        let by_project = alive(Scope::Project(alpha.clone()), None).await;
         let project_ids: Vec<Uuid> = by_project
             .chat_sessions
             .iter()
@@ -842,10 +786,11 @@ mod tests {
         assert!(!project_ids.contains(&elsewhere.id));
 
         // A workspace: by its slug, or by the project it belongs to; the foreign one stays out.
-        let by_workspace = snapshot(&state, None, Some(&workspace.slug), None)
-            .await
-            .ok()
-            .unwrap();
+        let lane = Scope::Workspace {
+            slug: workspace.slug.clone(),
+            projects: vec![alpha.clone()],
+        };
+        let by_workspace = alive(lane, None).await;
         let ws_ids: Vec<Uuid> = by_workspace
             .chat_sessions
             .iter()
@@ -859,9 +804,11 @@ mod tests {
         assert!(!ws_ids.contains(&projectless.id));
         assert!(!ws_ids.contains(&unknown_id));
 
-        // The limit applies to conversations too.
-        let capped = snapshot(&state, None, None, Some(2)).await.ok().unwrap();
+        // The limit applies to conversations too: to those of the scope, whatever the others do.
+        let capped = alive(Scope::Everywhere, Some(2)).await;
         assert_eq!(capped.chat_sessions.len(), 2);
+        let both = alive(Scope::Project(alpha.clone()), Some(2)).await;
+        assert_eq!(both.chat_sessions.len(), 2);
         drop(handles);
     }
 

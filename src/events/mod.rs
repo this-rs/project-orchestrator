@@ -44,7 +44,7 @@
 //! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
 //! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/protocol_runs.rs, modules/rfcs.rs, notes/manager.rs |
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | ✅            | runner/runner.rs, modules/plan_runs.rs |
-//! | Alert             | ✅      | —       | —       | —      | —        | —      | —             | (system-generated)            |
+//! | Alert             | ✅      | ✅      | —       | —      | —        | —      | —             | cockpit/alerts.rs             |
 //! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |
 //! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/skills.rs, modules/protocols.rs |
 //! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/protocols.rs, modules/skills.rs |
