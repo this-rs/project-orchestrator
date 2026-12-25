@@ -2947,7 +2947,8 @@ impl Neo4jClient {
     /// Get chat sessions with DISCUSSED relations for the graph visualization.
     /// Only returns sessions that have at least 1 DISCUSSED relation.
     /// Ordered by most recent, limited to `limit` sessions.
-    /// For each session, returns top 10 discussed entities by mention_count.
+    /// For each session, returns top 10 discussed entities by mention_count, each under the
+    /// id of its node in the graph (a file: its path).
     pub async fn get_chat_graph_data(
         &self,
         project_id: Uuid,
@@ -3056,7 +3057,7 @@ impl Neo4jClient {
              WITH cs,
                   collect({
                     entity_type: target_labels[0],
-                    entity_id: COALESCE(target.path, target.name, target.id),
+                    entity_id: COALESCE(target.path, target.id, target.name),
                     mention_count: d.mention_count
                   })[..10] AS top_discussed
              UNWIND top_discussed AS disc

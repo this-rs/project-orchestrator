@@ -12,7 +12,6 @@ use super::document_handlers;
 use super::episode_handlers;
 use super::epistemic_handlers;
 use super::feedback_handlers;
-use super::graph_handlers;
 use super::handlers::{self, OrchestratorState};
 use super::hook_handlers;
 use super::mcp_federation_handlers;
@@ -560,10 +559,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Projects (multi-project support)
         // ================================================================
         .route(
-            "/api/projects/{slug}/graph",
-            get(project_handlers::get_project_graph),
-        )
-        .route(
             "/api/projects/{slug}/intelligence/summary",
             get(project_handlers::get_intelligence_summary),
         )
@@ -1094,18 +1089,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/documents/{document_id}/raw",
             get(document_handlers::get_document_raw),
         )
-        // Ego-graph around any entity (entity pages, agents)
-        .route(
-            "/api/graph/transverse",
-            get(project_handlers::get_transverse_graph),
-        )
-        .route(
-            "/api/graph/neighborhood",
-            get(graph_handlers::get_neighborhood),
-        )
-        // Read-only views of the measured schema and of a causal path between two nodes
-        .route("/api/graph/schema", get(graph_handlers::get_schema_catalog))
-        .route("/api/graph/path", get(graph_handlers::get_typed_path))
         // Chat references: suggestions for the `#` picker (additive, read-only)
         .route("/api/refs/search", get(refs_handlers::search_refs))
         .route("/api/refs/kinds", get(refs_handlers::ref_kinds))
@@ -1252,11 +1235,7 @@ fn protected_routes() -> Router<OrchestratorState> {
         // ================================================================
         // Workspaces
         // ================================================================
-        // Workspace Intelligence (aggregated graph + summary)
-        .route(
-            "/api/workspaces/{slug}/graph",
-            get(workspace_handlers::get_workspace_graph),
-        )
+        // What is known of its projects together
         .route(
             "/api/workspaces/{slug}/intelligence/summary",
             get(workspace_handlers::get_workspace_intelligence_summary),

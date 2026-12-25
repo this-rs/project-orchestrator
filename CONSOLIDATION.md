@@ -147,6 +147,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | RFC, et la vie que mène chacune | 3 | 25/12 |
 | exécutions des plans, ce qu'elles coûtent, et ce qui les lance | 22 | 25/12 |
 | projets, la lecture et la surveillance de leur code, et où en est leur travail | 10 | 25/12 |
+| graphe d'un projet et d'un workspace, voisinages, chemins, schéma, et ce qui n'est à aucun projet | 6 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

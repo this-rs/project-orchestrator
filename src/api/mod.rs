@@ -19,8 +19,6 @@ mod episode_session_tests;
 pub mod epistemic_handlers;
 pub mod execution_place_handlers;
 pub mod feedback_handlers;
-pub mod graph_handlers;
-pub mod graph_sync;
 pub mod graph_types;
 pub mod handlers;
 #[cfg(test)]

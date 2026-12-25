@@ -28,6 +28,8 @@
 //! - [`engine`] — `AnalyticsEngine` trait and `GraphAnalyticsEngine` orchestrator
 //! - [`debouncer`] — `AnalyticsDebouncer` for coalescing rapid-fire triggers
 //! - [`mock`] — `MockAnalyticsEngine` for testing (cfg(test) only)
+//! - [`drawing`] — the graph of a project as it is drawn, layer by layer; [`delta`], what changed of it
+//! - [`transverse`] — what belongs to no project
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -35,6 +37,8 @@ pub mod algorithms;
 pub mod confidence;
 pub mod cpu;
 pub mod debouncer;
+pub mod delta;
+pub mod drawing;
 pub mod engine;
 pub mod enrichment;
 pub mod extraction;
@@ -48,6 +52,7 @@ pub mod rules;
 pub mod schema;
 pub mod scores;
 pub mod topology;
+pub mod transverse;
 pub mod writer;
 
 #[cfg(test)]

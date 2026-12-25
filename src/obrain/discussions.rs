@@ -373,7 +373,7 @@ impl ObrainGraphStore {
                         .map(|d| ChatGraphDiscussed {
                             session_id: s.id.to_string(),
                             entity_type: d.genre.neo4j_label().to_string(),
-                            entity_id: d.nom(db),
+                            entity_id: d.id,
                             mention_count: d.fois,
                         }),
                 );

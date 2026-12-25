@@ -4654,24 +4654,16 @@ impl Neo4jClient {
     // Graph visualization batch queries
     // ========================================================================
 
-    /// Get all LINKED_TO edges from notes in a project to code entities (batch).
-    /// Returns (note_id, entity_type_label, entity_id).
+    /// Get all LINKED_TO edges from notes in a project (batch): `(note id, kind, id)`, the kind as an
+    /// `EntityType` says it.
     pub async fn get_project_note_entity_links(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(String, String, String)>> {
         let q = query(
             "MATCH (n:Note {project_id: $pid})-[:LINKED_TO]->(e)
-             RETURN n.id AS note_id,
-                    CASE
-                      WHEN e:File THEN 'file'
-                      WHEN e:Function THEN 'function'
-                      WHEN e:Struct THEN 'struct'
-                      WHEN e:Trait THEN 'trait'
-                      WHEN e:Enum THEN 'enum'
-                      ELSE 'unknown'
-                    END AS entity_type,
-                    COALESCE(e.path, e.id, toString(elementId(e))) AS entity_id",
+             RETURN n.id AS note_id, labels(e) AS labels,
+                    COALESCE(e.path, e.id, e.hash) AS entity_id",
         )
         .param("pid", project_id.to_string());
 
@@ -4679,10 +4671,12 @@ impl Neo4jClient {
         let mut links = Vec::new();
         while let Some(row) = result.next().await? {
             let note_id: String = row.get("note_id").unwrap_or_default();
-            let entity_type: String = row.get("entity_type").unwrap_or_default();
+            let labels: Vec<String> = row.get("labels").unwrap_or_default();
+            let kind = labels.iter().find_map(|l| l.parse::<EntityType>().ok());
+            let kind = kind.map_or("unknown".to_string(), |kind| kind.to_string());
             let entity_id: String = row.get("entity_id").unwrap_or_default();
             if !note_id.is_empty() && !entity_id.is_empty() {
-                links.push((note_id, entity_type, entity_id));
+                links.push((note_id, kind, entity_id));
             }
         }
         Ok(links)

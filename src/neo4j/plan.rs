@@ -1254,15 +1254,12 @@ impl Neo4jClient {
         project_id: Uuid,
         limit: usize,
     ) -> Result<(Vec<PmGraphNode>, Vec<PmGraphEdge>)> {
-        let pid = project_id.to_string();
-        let lim = limit as i64;
-
-        // ── Query 1: All PM nodes via UNION ──
+        // The nodes: one branch of the union for each kind, each with its own limit.
         let nodes_query = query(
             "MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(p:Plan)
              RETURN p.id AS id, 'plan' AS type, p.title AS label,
                     p.status AS status, p.priority AS priority,
-                    null AS target_date, null AS version, null AS description, null AS step_order
+                    null AS target_date, null AS version, null AS step_order, null AS created_at
              ORDER BY p.priority DESC, p.id DESC
              LIMIT $lim
 
@@ -1271,7 +1268,7 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)-[:HAS_TASK]->(t:Task)
              RETURN t.id AS id, 'task' AS type, t.title AS label,
                     t.status AS status, t.priority AS priority,
-                    null AS target_date, null AS version, null AS description, null AS step_order
+                    null AS target_date, null AS version, null AS step_order, null AS created_at
              LIMIT $lim
 
              UNION ALL
@@ -1279,7 +1276,7 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)-[:HAS_STEP]->(s:Step)
              RETURN s.id AS id, 'step' AS type, s.description AS label,
                     s.status AS status, null AS priority,
-                    null AS target_date, null AS version, null AS description, s.order AS step_order
+                    null AS target_date, null AS version, s.order AS step_order, null AS created_at
              LIMIT $lim
 
              UNION ALL
@@ -1287,7 +1284,8 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_MILESTONE]->(m:Milestone)
              RETURN m.id AS id, 'milestone' AS type, m.title AS label,
                     m.status AS status, null AS priority,
-                    m.target_date AS target_date, null AS version, m.description AS description, null AS step_order
+                    toString(m.target_date) AS target_date, null AS version, null AS step_order,
+                    null AS created_at
              LIMIT $lim
 
              UNION ALL
@@ -1295,65 +1293,48 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_RELEASE]->(r:Release)
              RETURN r.id AS id, 'release' AS type, r.title AS label,
                     r.status AS status, null AS priority,
-                    r.target_date AS target_date, r.version AS version, null AS description, null AS step_order
+                    toString(r.target_date) AS target_date, r.version AS version, null AS step_order,
+                    null AS created_at
              LIMIT $lim
 
              UNION ALL
 
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)<-[:LINKED_TO_PLAN]-(c:Commit)
-             RETURN c.sha AS id, 'commit' AS type,
-                    COALESCE(substring(c.message, 0, 60), c.sha) AS label,
-                    null AS status, null AS priority,
-                    c.timestamp AS target_date, null AS version, null AS description, null AS step_order
+             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK*0..1]->()
+                   -[:RESULTED_IN|RESOLVED_BY]->(c:Commit)
+             WITH DISTINCT c
+             ORDER BY c.timestamp DESC, c.hash DESC
              LIMIT $lim
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)<-[:LINKED_TO_TASK]-(c:Commit)
-             RETURN c.sha AS id, 'commit' AS type,
-                    COALESCE(substring(c.message, 0, 60), c.sha) AS label,
+             RETURN c.hash AS id, 'commit' AS type, c.message AS label,
                     null AS status, null AS priority,
-                    c.timestamp AS target_date, null AS version, null AS description, null AS step_order
-             LIMIT $lim",
+                    null AS target_date, null AS version, null AS step_order,
+                    toString(c.timestamp) AS created_at",
         )
-        .param("pid", pid.clone())
-        .param("lim", lim);
+        .param("pid", project_id.to_string())
+        .param("lim", limit as i64);
 
-        let mut result = self.graph.execute(nodes_query).await?;
         let mut nodes = Vec::new();
+        let mut result = self.graph.execute(nodes_query).await?;
         while let Some(row) = result.next().await? {
-            let id: String = row.get("id")?;
-            let node_type: String = row.get("type")?;
-            let label: String = row.get::<String>("label").unwrap_or_default();
-            let status: Option<String> = row.get::<Option<String>>("status").ok().flatten();
-            let priority: Option<i64> = row.get::<Option<i64>>("priority").ok().flatten();
-            let target_date: Option<String> =
-                row.get::<Option<String>>("target_date").ok().flatten();
-            let version: Option<String> = row.get::<Option<String>>("version").ok().flatten();
-            // Position of a step inside its task (Step.order): the client draws the
-            // agent's progress arc in this order instead of guessing it from the status.
-            let step_order: Option<i64> = row.get::<Option<i64>>("step_order").ok().flatten();
-
-            nodes.push(PmGraphNode {
-                id,
-                node_type,
-                label: if label.chars().count() > 80 {
-                    let truncated: String = label.chars().take(79).collect();
-                    format!("{truncated}…")
-                } else {
-                    label
-                },
-                attributes: serde_json::json!({
-                    "status": status,
-                    "priority": priority,
-                    "target_date": target_date,
-                    "version": version,
-                    "order": step_order,
-                }),
-            });
+            let text = |column: &str| row.get::<Option<String>>(column).ok().flatten();
+            let number = |column: &str| row.get::<Option<i64>>(column).ok().flatten();
+            let date = |column: &str| {
+                let said = text(column)?;
+                let read = chrono::DateTime::parse_from_rfc3339(&said).ok()?;
+                Some(read.with_timezone(&chrono::Utc).to_rfc3339())
+            };
+            let details = PmGraphDetails {
+                status: text("status"),
+                priority: number("priority"),
+                target_date: date("target_date"),
+                version: text("version"),
+                order: number("step_order"),
+                created_at: date("created_at"),
+            };
+            let label = text("label").unwrap_or_default();
+            let (id, kind): (String, String) = (row.get("id")?, row.get("type")?);
+            nodes.push(PmGraphNode::new(id, &kind, &label, details));
         }
 
-        // ── Query 2: All PM edges via UNION ──
         let edges_query = query(
             "MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)-[:HAS_TASK]->(t:Task)
              RETURN pl.id AS source, t.id AS target, 'HAS_TASK' AS rel_type
@@ -1375,37 +1356,32 @@ impl Neo4jClient {
 
              UNION ALL
 
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)<-[:LINKED_TO_PLAN]-(c:Commit)
-             RETURN c.sha AS source, pl.id AS target, 'LINKED_TO_PLAN' AS rel_type
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)<-[:LINKED_TO_TASK]-(c:Commit)
-             RETURN c.sha AS source, t.id AS target, 'LINKED_TO_TASK' AS rel_type
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)<-[:LINKED_TO_PLAN]-(c:Commit)-[r:TOUCHES]->(f:File)
-             RETURN c.sha AS source, f.path AS target, 'TOUCHES' AS rel_type
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)<-[:LINKED_TO_TASK]-(c:Commit)-[r:TOUCHES]->(f:File)
-             RETURN c.sha AS source, f.path AS target, 'TOUCHES' AS rel_type",
+             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK*0..1]->(from)
+                   -[r:RESULTED_IN|RESOLVED_BY]->(c:Commit)
+             RETURN DISTINCT from.id AS source, c.hash AS target, type(r) AS rel_type",
         )
-        .param("pid", pid);
+        .param("pid", project_id.to_string());
+        // Of the commits that are shown only: a project has many, and each touches many files.
+        let commits = nodes.iter().filter(|n| n.node_type == "commit");
+        let touched_query = query(
+            "MATCH (c:Commit)-[:TOUCHES]->(f:File)
+             WHERE c.hash IN $commits
+             RETURN DISTINCT c.hash AS source, f.path AS target, 'TOUCHES' AS rel_type",
+        )
+        .param("commits", commits.map(|c| c.id.clone()).collect::<Vec<_>>());
 
-        let mut result = self.graph.execute(edges_query).await?;
         let mut edges = Vec::new();
-        while let Some(row) = result.next().await? {
-            edges.push(PmGraphEdge {
-                source: row.get("source")?,
-                target: row.get("target")?,
-                rel_type: row.get("rel_type")?,
-                attributes: None,
-            });
+        for asked in [edges_query, touched_query] {
+            let mut result = self.graph.execute(asked).await?;
+            while let Some(row) = result.next().await? {
+                edges.push(PmGraphEdge {
+                    source: row.get("source")?,
+                    target: row.get("target")?,
+                    rel_type: row.get("rel_type")?,
+                    attributes: None,
+                });
+            }
         }
-
         Ok((nodes, edges))
     }
 }

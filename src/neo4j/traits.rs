@@ -2382,9 +2382,8 @@ pub trait AnalyticsStore: Send + Sync {
     // Graph visualization batch queries (Intelligence Visualization)
     // ========================================================================
 
-    /// Get all LINKED_TO edges from notes in a project to code entities.
-    /// Returns Vec<(note_id_string, entity_type, entity_id)>.
-    /// Used by the graph visualization endpoint to build the Knowledge layer.
+    /// What the notes of a project are linked to (`LINKED_TO`): `(note id, kind, id)`, the kind as an
+    /// `EntityType` says it, and a file under its path. The knowledge layer of the graph.
     async fn get_project_note_entity_links(
         &self,
         project_id: Uuid,
@@ -2651,10 +2650,9 @@ pub trait AnalyticsStore: Send + Sync {
     // Graph visualization queries (PM + Chat layers)
     // ========================================================================
 
-    /// Get all PM entities (plans, tasks, steps, milestones, releases) and their
-    /// inter-entity edges for the graph visualization layer.
-    /// Returns (nodes, edges) where nodes are tuples of (id, type, label, attributes_json)
-    /// and edges are tuples of (source_id, target_id, rel_type, attributes_json).
+    /// The work of a project for its graph: its plans, tasks, steps, milestones, releases, and the commits that came
+    /// of the plans and of the tasks; at most `limit` of each kind, the plans by priority and the latest commits
+    /// first. With what links them, and the files that the commits shown touched.
     async fn get_pm_graph_data(
         &self,
         project_id: Uuid,

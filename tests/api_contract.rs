@@ -24,26 +24,30 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use project_orchestrator::events::{CrudEvent, GraphEvent};
-use project_orchestrator::graph::models::AnalysisProfile;
+use project_orchestrator::graph::models::{AnalysisProfile, FileAnalyticsUpdate};
+use project_orchestrator::graph::neighborhood::{InMemoryGraph, RawNode};
 use project_orchestrator::identity::InstanceIdentity;
 use project_orchestrator::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
 use project_orchestrator::meilisearch::indexes::CodeDocument;
 use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::mock::MockGraphStore;
-use project_orchestrator::neo4j::models::{FileNode, PlanStatus, ProjectNode, TaskStatus};
+use project_orchestrator::neo4j::models::{
+    ConstraintType, FeatureGraphNode, FileNode, PlanStatus, ProjectNode, TaskStatus, WorkspaceNode,
+};
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
-use project_orchestrator::notes::{EntityType, NoteType};
+use project_orchestrator::notes::{EntityType, NoteStatus, NoteType};
+use project_orchestrator::protocol::{Protocol, ProtocolState, ProtocolTransition};
 use project_orchestrator::runner::{
     self, PlanRunStatus, RunnerState, TriggerFiring, TriggerSource,
 };
 use project_orchestrator::skills::package::sign_package;
-use project_orchestrator::skills::SkillPackage;
+use project_orchestrator::skills::{SkillNode, SkillPackage};
 use test_helpers::{
     alone_with_the_runner, mock_app_state_with_graph, router_over, router_running,
-    test_bearer_token, test_commit, test_decision, test_note, test_plan, test_project,
-    test_project_named, test_step, test_task,
+    test_bearer_token, test_chat_session, test_commit, test_constraint, test_decision, test_note,
+    test_plan, test_project, test_project_named, test_step, test_task, test_workspace,
 };
 
 struct Api {
@@ -8379,5 +8383,789 @@ async fn what_is_watched_is_what_is_said() {
     assert_eq!(
         (still.hash, still.project_id),
         (read.hash, Some(project.id))
+    );
+}
+
+// ============================================================================
+// The graphs
+// ============================================================================
+
+/// The labels of the nodes of this kind that a graph shows, in order.
+fn shown<'a>(graph: &'a Value, kind: &str) -> Vec<&'a str> {
+    let nodes = graph["nodes"].as_array().unwrap().iter();
+    let mut labels: Vec<_> = nodes
+        .filter(|node| node["type"] == kind)
+        .map(|node| node["label"].as_str().unwrap())
+        .collect();
+    labels.sort_unstable();
+    labels
+}
+
+/// The edges of a graph: what, from, to, in order.
+fn drawn(graph: &Value) -> Vec<[String; 3]> {
+    let text = |said: &Value| said.as_str().unwrap().to_string();
+    let edges = graph["edges"].as_array().unwrap().iter();
+    let edges = edges.map(|e| [&e["type"], &e["source"], &e["target"]].map(text));
+    let mut edges: Vec<_> = edges.collect();
+    edges.sort();
+    edges
+}
+
+fn edge(kind: &str, from: impl ToString, to: impl ToString) -> [String; 3] {
+    [kind.to_string(), from.to_string(), to.to_string()]
+}
+
+/// A project of three files, `main` in one community with `lib`, and `odd` in another.
+async fn a_project_to_draw(graph: &MockGraphStore, name: &str) -> (ProjectNode, [String; 3]) {
+    let project = test_project_named(name);
+    graph.create_project(&project).await.unwrap();
+    let files = ["main", "lib", "odd"].map(|file| format!("{}/{file}.rs", project.root_path));
+    let nodes = files.clone().map(|path| FileNode {
+        path,
+        language: "rust".to_string(),
+        hash: "h".to_string(),
+        last_parsed: chrono::Utc::now(),
+        project_id: Some(project.id),
+    });
+    graph.batch_upsert_files(&nodes).await.unwrap();
+    for (to, of) in [(&files[1], "crate::lib"), (&files[2], "crate::odd")] {
+        let imports = graph.create_import_relationship(&files[0], to, of);
+        imports.await.unwrap();
+    }
+    for (file, name, line) in [(&files[0], "run", 3), (&files[2], "stop", 7)] {
+        let function = serde_json::from_value(json!({
+            "name": name, "visibility": "public", "params": [], "return_type": null, "generics": [],
+            "is_async": false, "is_unsafe": false, "complexity": 1, "file_path": file,
+            "line_start": line, "line_end": line, "docstring": null,
+        }));
+        graph.upsert_function(&function.unwrap()).await.unwrap();
+    }
+    let run = format!("{}::run", files[0]);
+    let calls = graph.create_call_relationship(&run, "stop", Some(project.id), 1.0, "");
+    calls.await.unwrap();
+    let about = [(0, 0.5, "core"), (0, 0.3, "core"), (1, 0.2, "rest")];
+    let about = std::iter::zip(&files, about).map(|(path, (community_id, pagerank, label))| {
+        FileAnalyticsUpdate {
+            path: path.clone(),
+            pagerank,
+            betweenness: 0.1,
+            community_id,
+            community_label: label.to_string(),
+            clustering_coefficient: 0.0,
+            component_id: 0,
+        }
+    });
+    let about: Vec<_> = about.collect();
+    graph.batch_update_file_analytics(&about).await.unwrap();
+    (project, files)
+}
+
+#[tokio::test]
+async fn the_code_of_a_project_is_drawn() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, [main, lib, odd]) = a_project_to_draw(&graph, "Drawn").await;
+    let api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}/graph", project.slug);
+
+    // The code, when nothing is said.
+    let (status, code) = api.get(&one).await;
+    assert_eq!(status, 200);
+    let keys: Vec<_> = code.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["communities", "edges", "nodes", "stats"]);
+    let of_main = json!({
+        "id": main, "type": "file", "label": "main.rs", "layer": "code",
+        "attributes": {
+            "language": "rust", "pagerank": 0.5, "betweenness": 0.1, "community_id": 0,
+            "community_label": "core", "imports": 2, "dependents": 0,
+        },
+    });
+    let of_run = json!({
+        "id": format!("{main}:run:3"), "type": "function", "label": "run", "layer": "code",
+        "attributes": {"file_path": main, "visibility": "public", "line_start": 3},
+    });
+    let nodes = code["nodes"].as_array().unwrap();
+    assert!(
+        nodes.contains(&of_main) && nodes.contains(&of_run),
+        "{code:#}"
+    );
+    assert_eq!(shown(&code, "file"), ["lib.rs", "main.rs", "odd.rs"]);
+    let (run, stop) = (format!("{main}:run:3"), format!("{odd}:stop:7"));
+    let edges = [
+        edge("CALLS", &run, &stop),
+        edge("CONTAINS", &main, &run),
+        edge("CONTAINS", &odd, &stop),
+        edge("IMPORTS", &main, &lib),
+        edge("IMPORTS", &main, &odd),
+    ];
+    assert_eq!(drawn(&code), edges);
+    let link = json!({"source": main, "target": lib, "type": "IMPORTS", "layer": "code"});
+    assert!(code["edges"].as_array().unwrap().contains(&link));
+    assert_eq!(code["stats"], json!({"code": {"nodes": 5, "edges": 5}}));
+    let communities = code["communities"].as_array().unwrap();
+    let core = communities.iter().find(|c| c["id"] == 0).unwrap();
+    assert_eq!(
+        (&core["label"], &core["file_count"]),
+        (&json!("core"), &json!(2))
+    );
+    assert_eq!(communities.len(), 2);
+
+    // As many nodes as are asked for, the files first.
+    let (_, few) = api.get(&format!("{one}?limit=2")).await;
+    assert_eq!(
+        (shown(&few, "file").len(), shown(&few, "function").len()),
+        (2, 0)
+    );
+    let nobody = api.get("/api/projects/nobody/graph").await;
+    assert_eq!(nobody.0, 404);
+    for (asked, why) in [
+        (
+            "since=yesterday",
+            "Invalid `since`: 'yesterday' is not an ISO 8601 / RFC 3339 date-time (expected e.g. 2026-11-02T10:00:00Z)",
+        ),
+        (
+            "since=2026-11-02T10:00:00Z&updated_after=2026-11-02T11:00:00Z",
+            "`since` and `updated_after` are aliases but carry different values",
+        ),
+    ] {
+        let refused = api.get(&format!("{one}?{asked}")).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    assert_eq!(
+        api.get(&format!("{one}?include_deleted=perhaps")).await.0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn a_community_is_drawn_without_the_symbols_of_the_others() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, [main, lib, _]) = a_project_to_draw(&graph, "Community").await;
+    let api = Api::new(graph).await;
+    let core = format!("/api/projects/{}/graph?community=0", project.slug);
+    let (_, core) = api.get(&core).await;
+    let functions = shown(&core, "function");
+    assert_eq!(
+        (shown(&core, "file"), functions),
+        (vec!["lib.rs", "main.rs"], vec!["run"])
+    );
+    let run = format!("{main}:run:3");
+    assert_eq!(
+        drawn(&core),
+        [edge("CONTAINS", &main, run), edge("IMPORTS", main, lib)]
+    );
+}
+
+/// The work of a project and what is known of it, with a link of each kind; and every edge of its graph.
+async fn all_that_is_drawn(
+    graph: &MockGraphStore,
+    project: &ProjectNode,
+    [main, lib, odd]: &[String; 3],
+) -> Vec<[String; 3]> {
+    let id = project.id;
+    let mut plan = test_plan();
+    (plan.project_id, plan.status) = (Some(id), PlanStatus::InProgress);
+    graph.create_plan(&plan).await.unwrap();
+    let mut task = test_task();
+    (task.title, task.status) = (Some("the task".to_string()), TaskStatus::InProgress);
+    graph.create_task(plan.id, &task).await.unwrap();
+    let step = test_step(1, "a step");
+    graph.create_step(task.id, &step).await.unwrap();
+    let [of_plan, of_task] = ["c1", "c2"].map(|hash| test_commit(hash, "feat: it\n\nwhy"));
+    for commit in [&of_plan, &of_task] {
+        graph.create_commit(commit).await.unwrap();
+        let files = [lib.clone().into()];
+        graph
+            .create_commit_touches(&commit.hash, &files)
+            .await
+            .unwrap();
+    }
+    graph.link_commit_to_plan("c1", plan.id).await.unwrap();
+    graph.link_commit_to_task("c2", task.id).await.unwrap();
+    let constraint = test_constraint(ConstraintType::Security, "no secret in the logs");
+    graph.create_constraint(plan.id, &constraint).await.unwrap();
+
+    let [note, other, gone] =
+        ["a note", "another", "gone"].map(|said| test_note(id, NoteType::Gotcha, said));
+    for note in [&note, &other, &gone] {
+        graph.create_note(note).await.unwrap();
+    }
+    let obsolete = Some(NoteStatus::Obsolete);
+    let gone = graph.update_note(gone.id, None, None, obsolete, None, None);
+    gone.await.unwrap();
+    for (kind, to) in [
+        (EntityType::File, main.clone()),
+        (EntityType::Function, format!("{main}:run:3")),
+        (EntityType::Task, task.id.to_string()),
+    ] {
+        let linked = graph.link_note_to_entity(note.id, &kind, &to, None, None);
+        linked.await.unwrap();
+    }
+    graph
+        .create_synapses(note.id, &[(other.id, 0.8)])
+        .await
+        .unwrap();
+    let decision = test_decision("which lock", "one writer");
+    graph.create_decision(task.id, &decision).await.unwrap();
+    let affects = graph.add_decision_affects(decision.id, "File", odd, Some("less"));
+    affects.await.unwrap();
+
+    let skill = SkillNode::new(Some(id), "a skill");
+    graph.create_skill(&skill).await.unwrap();
+    let member = graph.add_skill_member(skill.id, "note", note.id);
+    member.await.unwrap();
+    let states = ["start", "end"].map(|name| (Uuid::new_v4(), name));
+    let mut protocol = Protocol::new(Some(id), "a protocol", states[0].0);
+    protocol.skill_id = Some(skill.id);
+    graph.upsert_protocol(&protocol).await.unwrap();
+    for (state, name) in states {
+        let mut node = ProtocolState::new(protocol.id, name);
+        node.id = state;
+        graph.upsert_protocol_state(&node).await.unwrap();
+    }
+    let next = ProtocolTransition::new(protocol.id, states[0].0, states[1].0, "done");
+    graph.upsert_protocol_transition(&next).await.unwrap();
+    let feature: FeatureGraphNode = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "name": "a feature", "description": null, "project_id": id,
+        "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(), "entity_count": 2,
+        "entry_function": "run", "build_depth": null, "include_relations": null,
+    }))
+    .unwrap();
+    graph.create_feature_graph(&feature).await.unwrap();
+    for (kind, member) in [("file", main.as_str()), ("function", "run")] {
+        let role = Some("entry_point");
+        let added = graph.add_entity_to_feature_graph(feature.id, kind, member, role, None);
+        added.await.unwrap();
+    }
+    let parent = test_chat_session(Some(&project.slug));
+    let mut child = test_chat_session(Some(&project.slug));
+    let by = json!({"type": "conversation", "parent_session_id": parent.id});
+    child.spawned_by = Some(by.to_string());
+    for session in [&parent, &child] {
+        graph.create_chat_session(session).await.unwrap();
+    }
+    let said = [("File", main.clone()), ("Task", task.id.to_string())];
+    let said = said.map(|(kind, id)| (kind.to_string(), id));
+    graph.add_discussed(parent.id, &said).await.unwrap();
+
+    let mut all = vec![
+        edge("IMPORTS", main, lib),
+        edge("IMPORTS", main, odd),
+        edge("CONTAINS", main, format!("{main}:run:3")),
+        edge("CONTAINS", odd, format!("{odd}:stop:7")),
+        edge("CALLS", format!("{main}:run:3"), format!("{odd}:stop:7")),
+        edge("INCLUDES_ENTITY", feature.id, main),
+        edge("INCLUDES_ENTITY", feature.id, format!("{main}:run:3")),
+        edge("LINKED_TO", note.id, main),
+        edge("LINKED_TO", note.id, format!("{main}:run:3")),
+        edge("LINKED_TO", note.id, task.id),
+        edge("AFFECTS", decision.id, odd),
+        edge("CONSTRAINED_BY", plan.id, constraint.id),
+        edge("SYNAPSE", note.id.min(other.id), note.id.max(other.id)),
+        edge("HAS_MEMBER", skill.id, note.id),
+        edge("HAS_STATE", protocol.id, states[0].0),
+        edge("HAS_STATE", protocol.id, states[1].0),
+        edge("TRANSITION", states[0].0, states[1].0),
+        edge("BELONGS_TO_SKILL", protocol.id, skill.id),
+        edge("HAS_TASK", plan.id, task.id),
+        edge("HAS_STEP", task.id, step.id),
+        edge("RESULTED_IN", plan.id, "c1"),
+        edge("RESOLVED_BY", task.id, "c2"),
+        edge("TOUCHES", "c1", lib),
+        edge("TOUCHES", "c2", lib),
+        edge("SPAWNED_BY", child.id, parent.id),
+        edge("DISCUSSED", parent.id, main),
+        edge("DISCUSSED", parent.id, task.id),
+    ];
+    all.sort();
+    all
+}
+
+const ALL_LAYERS: &str = "code,fabric,knowledge,neural,skills,behavioral,pm,chat";
+
+#[tokio::test]
+async fn every_layer_of_a_project_is_drawn_and_linked_to_the_others() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, files) = a_project_to_draw(&graph, "Layers").await;
+    let all = all_that_is_drawn(&graph, &project, &files).await;
+    let api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}/graph", project.slug);
+
+    let (_, whole) = api.get(&format!("{one}?layers={ALL_LAYERS}")).await;
+    assert_eq!(drawn(&whole), all);
+    for (kind, labels) in [
+        ("note", vec!["a note", "another"]),
+        ("decision", vec!["which lock"]),
+        ("constraint", vec!["no secret in the logs"]),
+        ("task", vec!["the task"]),
+        ("commit", vec!["feat: it", "feat: it"]),
+        ("protocol_state", vec!["end", "start"]),
+        ("feature_graph", vec!["a feature"]),
+    ] {
+        assert_eq!(shown(&whole, kind), labels);
+    }
+    let of = |kind: &str| {
+        let nodes = whole["nodes"].as_array().unwrap();
+        nodes.iter().find(|n| n["type"] == kind).unwrap()["attributes"].clone()
+    };
+    // A status is that of the API, not of the store.
+    assert_eq!(
+        [&of("plan")["status"], &of("task")["status"]],
+        ["in_progress"; 2]
+    );
+    assert_eq!(
+        (&of("step")["status"], &of("step")["order"]),
+        (&json!("pending"), &json!(1))
+    );
+    let counted: u64 = whole["stats"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|l| l["nodes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(counted as usize, whole["nodes"].as_array().unwrap().len());
+
+    // The screens ask for the code, then for the rest: nothing of what links them is lost.
+    let mut in_turn = Vec::new();
+    for layers in ["code,fabric", "pm,knowledge,neural,skills,behavioral,chat"] {
+        let (_, some) = api.get(&format!("{one}?layers={layers}")).await;
+        in_turn.extend(drawn(&some));
+    }
+    in_turn.sort();
+    assert_eq!(in_turn, all);
+
+    let refused = api.get(&format!("{one}?layers=code,planning")).await;
+    let why = "Unknown layer 'planning'. Valid layers: code, fabric, knowledge, neural, skills, behavioral, pm, chat";
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+
+    // A layer that cannot be read is not an empty one: who follows the graph would erase it.
+    graph.fail_reads.lock().unwrap().insert("list_notes");
+    let failed = api
+        .get(&format!("{one}?layers=knowledge&include_deleted=1"))
+        .await;
+    assert_eq!(failed.0, 500);
+}
+
+#[tokio::test]
+async fn every_kind_has_its_share_of_a_graph() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, files) = a_project_to_draw(&graph, "Shares").await;
+    all_that_is_drawn(&graph, &project, &files).await;
+    for n in 0..60 {
+        let note = test_note(project.id, NoteType::Tip, &format!("more {n}"));
+        graph.create_note(&note).await.unwrap();
+    }
+    let api = Api::new(graph).await;
+    // They are all there when there is room.
+    let all = format!("/api/projects/{}/graph?layers=knowledge", project.slug);
+    assert_eq!(shown(&api.get(&all).await.1, "note").len(), 62);
+    let few = format!(
+        "/api/projects/{}/graph?layers=knowledge,pm&limit=6",
+        project.slug
+    );
+    let (_, few) = api.get(&few).await;
+    let count = |kind| shown(&few, kind).len();
+    let known = ["note", "decision", "constraint"].map(count);
+    assert_eq!(known, [4, 1, 1]);
+    let work = ["plan", "task", "step", "commit"].map(count);
+    assert_eq!(work, [1, 1, 1, 2]);
+    assert_eq!(few["stats"]["knowledge"]["nodes"], 6);
+}
+
+/// It is somewhere on the graph as soon as it starts, before it discussed anything.
+#[tokio::test]
+async fn an_agent_that_works_now_is_on_the_graph_of_its_project() {
+    use project_orchestrator::graph::drawing::{draw, Asked, Layer};
+    let graph = MockGraphStore::new();
+    let project = test_project_named("Alive");
+    graph.create_project(&project).await.unwrap();
+    let here = test_chat_session(Some(&project.slug));
+    let elsewhere = test_chat_session(Some("another"));
+    for session in [&here, &elsewhere] {
+        graph.create_chat_session(session).await.unwrap();
+    }
+    let mut asked = Asked {
+        layers: [Layer::Chat].into(),
+        limit: 10,
+        community: None,
+        live: Vec::new(),
+    };
+    let quiet = draw(&graph, &project, &asked).await.unwrap();
+    assert!(quiet.nodes.is_empty(), "it discussed nothing");
+    asked.live = vec![here.id, elsewhere.id, Uuid::new_v4()];
+    let alive = draw(&graph, &project, &asked).await.unwrap();
+    let ids: Vec<_> = alive.nodes.iter().map(|n| n.id.clone()).collect();
+    assert_eq!(ids, [here.id.to_string()]);
+}
+
+#[tokio::test]
+async fn what_changed_of_a_graph_is_told() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project_named("Followed");
+    graph.create_project(&project).await.unwrap();
+    let notes = ["kept", "changed", "gone"].map(|n| test_note(project.id, NoteType::Tip, n));
+    for note in &notes {
+        graph.create_note(note).await.unwrap();
+    }
+    let skill = SkillNode::new(Some(project.id), "steady");
+    graph.create_skill(&skill).await.unwrap();
+    let [kept, changed, gone] = notes.map(|n| n.id);
+    graph.create_synapses(kept, &[(gone, 0.5)]).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let one = format!(
+        "/api/projects/{}/graph?layers=knowledge,neural,skills",
+        project.slug
+    );
+    let since = |answer: &Value, more: &str| {
+        let cursor = answer["synced_at"].as_str().unwrap().replace(':', "%3A");
+        format!("{one}&since={cursor}{more}")
+    };
+
+    let (_, first) = api.get(&format!("{one}&include_deleted=true")).await;
+    assert_eq!(first["nodes"].as_array().unwrap().len(), 4);
+    let nothing = (&json!(true), &json!([]), &json!([]));
+    let told = |answer: &Value| {
+        ["deletions_tracked", "deleted_nodes", "deleted_edges"].map(|k| answer[k].clone())
+    };
+    let [known, nodes, edges] = told(&first);
+    assert_eq!((&known, &nodes, &edges), nothing);
+
+    // One says something else, one goes with its link, and a link comes between two that do not move.
+    let content = Some("changed since".to_string());
+    let rewritten = graph.update_note(changed, content, None, None, None, None);
+    rewritten.await.unwrap();
+    graph.delete_note(gone).await.unwrap();
+    graph.delete_synapses(gone).await.unwrap();
+    graph
+        .create_synapses(kept, &[(changed, 0.4)])
+        .await
+        .unwrap();
+    let (_, second) = api.get(&since(&first, "&include_deleted=1")).await;
+    assert_eq!(shown(&second, "note"), ["changed since"]);
+    assert_eq!(
+        shown(&second, "skill"),
+        Vec::<&str>::new(),
+        "it did not change"
+    );
+    let [_, from, to] = &drawn(&second)[0];
+    let ends = [kept, changed].map(|id| id.to_string());
+    assert!(drawn(&second).len() == 1 && ends.contains(from) && ends.contains(to));
+    let [known, nodes, edges] = told(&second);
+    assert_eq!(
+        (known, nodes),
+        (json!(true), json!([{"id": gone, "deleted": true}]))
+    );
+    let edges = edges.as_array().unwrap();
+    assert_eq!(
+        (edges.len(), &edges[0]["type"]),
+        (1, &json!("SYNAPSE")),
+        "{edges:?}"
+    );
+    assert_eq!(second["since"], first["synced_at"]);
+    assert!(second["synced_at"].as_str() > first["synced_at"].as_str());
+
+    // Nothing since. And what is gone is only told to who asks for it.
+    let (_, third) = api.get(&since(&second, "")).await;
+    assert_eq!((&third["nodes"], &third["edges"]), (&json!([]), &json!([])));
+    assert_eq!(told(&third), [Value::Null, Value::Null, Value::Null]);
+
+    // A date that is no cursor: what is gone since is not known.
+    let (_, by_date) = api
+        .get(&format!(
+            "{one}&updated_after=2020-01-01T00:00:00Z&include_deleted=on"
+        ))
+        .await;
+    assert_eq!(by_date["deletions_tracked"], false);
+    assert_eq!(by_date["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(by_date["untracked_nodes"], 1, "a skill carries no date");
+}
+
+#[tokio::test]
+async fn a_workspace_is_drawn_with_all_its_projects() {
+    let graph = Arc::new(MockGraphStore::new());
+    let workspace = WorkspaceNode {
+        slug: "together".to_string(),
+        ..test_workspace()
+    };
+    graph.create_workspace(&workspace).await.unwrap();
+    let mut slugs = Vec::new();
+    for name in ["One", "Two"] {
+        let (project, files) = a_project_to_draw(&graph, name).await;
+        graph
+            .add_project_to_workspace(workspace.id, project.id)
+            .await
+            .unwrap();
+        slugs.push((project, files));
+    }
+    let api = Api::new(graph.clone()).await;
+    let all = "/api/workspaces/together/graph";
+    let (status, whole) = api.get(&format!("{all}?include_deleted=1")).await;
+    assert_eq!(status, 200);
+    let (one, [main, ..]) = &slugs[0];
+    let ids: Vec<_> = whole["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| &n["id"])
+        .collect();
+    let of_one = json!(format!("{}::{main}", one.slug));
+    let node = whole["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == of_one);
+    let of_it = &node.unwrap_or_else(|| panic!("{ids:?}"))["attributes"];
+    assert_eq!(
+        (&of_it["project_slug"], &of_it["project_name"]),
+        (&json!(one.slug), &json!("One"))
+    );
+    assert_eq!(of_it["language"], "rust");
+    assert_eq!((ids.len(), drawn(&whole).len()), (10, 10));
+    assert_eq!(whole["stats"], json!({"code": {"nodes": 10, "edges": 10}}));
+    assert_eq!(whole["cross_project_edges"], json!([]));
+    let its_files = whole["communities"][0]["key_files"].as_array().unwrap();
+    assert!(
+        its_files.iter().all(|f| f.as_str().unwrap().contains("::")),
+        "{its_files:?}"
+    );
+    let counted = |answer: &Value| {
+        let of = |p: &Value| {
+            [
+                p["slug"].clone(),
+                p["node_count"].clone(),
+                p["edge_count"].clone(),
+            ]
+        };
+        let mut projects: Vec<_> = answer["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(of)
+            .collect();
+        projects.sort_by_key(|p| p[0].to_string());
+        projects
+    };
+    let projects: Vec<_> = slugs
+        .iter()
+        .map(|(p, _)| [json!(p.slug), json!(5), json!(5)])
+        .collect();
+    assert_eq!(counted(&whole), projects);
+
+    // Since: what changed, and each project still says all that it holds.
+    let cursor = whole["synced_at"].as_str().unwrap().replace(':', "%3A");
+    let (_, after) = api
+        .get(&format!("{all}?since={cursor}&include_deleted=1"))
+        .await;
+    assert_eq!(
+        (&after["nodes"], &after["deleted_nodes"]),
+        (&json!([]), &json!([]))
+    );
+    assert_eq!(counted(&after), projects);
+    let nobody = api.get("/api/workspaces/nobody/graph").await;
+    assert_eq!(nobody.0, 404);
+}
+
+#[tokio::test]
+async fn what_is_around_something() {
+    let graph = Arc::new(MockGraphStore::new());
+    // A note with five synapses, weaker and weaker; the first leads to one that is about a file.
+    let mut around = InMemoryGraph::default();
+    let node = |id: &str, kind: &str, weight| RawNode {
+        id: id.into(),
+        node_type: kind.into(),
+        label: format!("label {id}"),
+        subtitle: None,
+        weight,
+    };
+    for n in 0..=5 {
+        around.add_node(node(&format!("n{n}"), "note", 0.5));
+    }
+    around.add_node(node("src/lib.rs", "file", 0.9));
+    for (to, weight) in [
+        ("n1", 0.9),
+        ("n2", 0.8),
+        ("n3", 0.7),
+        ("n4", 0.6),
+        ("n5", 0.1),
+    ] {
+        around.add_edge("n0", to, "SYNAPSE", weight);
+    }
+    around.add_edge("n1", "src/lib.rs", "LINKED_TO", 1.0);
+    *graph.neighborhood_graph.write().await = around;
+    let api = Api::new(graph).await;
+    let of = "/api/graph/neighborhood?entity_type=note&entity_id=n0";
+    let ids = |answer: &Value| -> Vec<String> {
+        let nodes = answer["nodes"].as_array().unwrap().iter();
+        nodes
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (status, all) = api.get(of).await;
+    assert_eq!(
+        (status, &all["center"]),
+        (200, &json!({"id": "n0", "type": "note"}))
+    );
+    let first = &all["nodes"][0];
+    assert_eq!([&first["id"], &first["layer"]], ["n0", "knowledge"]);
+    assert_eq!(
+        (&first["depth"], &all["truncated"]),
+        (&json!(0), &json!(false))
+    );
+    let stats = &all["stats"];
+    assert_eq!(stats["by_type"], json!({"note": 6, "file": 1}));
+    assert_eq!(
+        (&stats["by_rel"]["SYNAPSE"], &stats["total_before_limit"]),
+        (&json!(5), &json!(7))
+    );
+    assert_eq!(
+        (&all["params"]["depth"], &all["params"]["limit"]),
+        (&json!(2), &json!(120))
+    );
+    let file = all["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "src/lib.rs");
+    assert_eq!(file.unwrap()["depth"], 2);
+
+    // The bounds, the strongest first, and the weight from which a link is followed.
+    let (_, least) = api.get(&format!("{of}&depth=0&limit=0")).await;
+    assert_eq!(
+        (ids(&least), &least["truncated"]),
+        (vec!["n0".to_string()], &json!(true))
+    );
+    assert_eq!(
+        (&least["params"]["depth"], &least["params"]["limit"]),
+        (&json!(1), &json!(1))
+    );
+    let (_, most) = api.get(&format!("{of}&depth=99&limit=100000")).await;
+    assert_eq!(
+        (&most["params"]["depth"], &most["params"]["limit"]),
+        (&json!(3), &json!(400))
+    );
+    assert_eq!(
+        ids(&api.get(&format!("{of}&limit=3")).await.1),
+        ["n0", "n1", "n2"]
+    );
+    let (_, strong) = api.get(&format!("{of}&min_weight=0.65")).await;
+    assert!(ids(&strong).contains(&"n3".into()) && !ids(&strong).contains(&"n4".into()));
+
+    // Through the layers that are asked for; what each holds around is told of them all.
+    let (_, neural) = api.get(&format!("{of}&layers=neural&depth=3")).await;
+    assert!(!ids(&neural).contains(&"src/lib.rs".to_string()));
+    let of_file = "/api/graph/neighborhood?entity_type=file&entity_id=src%2Flib.rs&layers=neural";
+    let (_, of_file) = api.get(of_file).await;
+    assert_eq!(ids(&of_file), ["src/lib.rs"]);
+    let layers = json!({"code": 0, "knowledge": 1, "planning": 0, "neural": 1, "behavioral": 0});
+    assert_eq!(of_file["stats"]["by_layer"], layers);
+
+    let ask = |kind: &str, id: &str, more: &str| {
+        let uri = format!("/api/graph/neighborhood?entity_type={kind}&entity_id={id}{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let unsupported = ask("chat_event", "x", "").await;
+    let why = unsupported.1["error"].as_str().unwrap();
+    assert!(
+        unsupported.0 == 400
+            && why.starts_with("Unsupported entity_type 'chat_event'. Supported: ")
+    );
+    assert_eq!(
+        ask("note", "%20", "").await,
+        error(StatusCode::BAD_REQUEST, "entity_id is required")
+    );
+    let fabric = ask("note", "n0", "&layers=code,fabric").await;
+    let why = "Unknown layer 'fabric'. Valid layers: code, knowledge, planning, neural, behavioral";
+    assert_eq!(fabric, error(StatusCode::BAD_REQUEST, why));
+    let lost = error(StatusCode::NOT_FOUND, "note 'lost' not found");
+    assert_eq!(ask("note", "lost", "").await, lost);
+}
+
+#[tokio::test]
+async fn how_one_thing_led_to_another_and_what_the_base_is_made_of() {
+    let api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let path = |from: &str, to: &str, more: &str| {
+        let uri =
+            format!("/api/graph/path?from_label={from}&from_id=a&to_label={to}&to_id=a{more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, way) = path("Task", "Decision", "&max_depth=2").await;
+    assert_eq!((status, &way["max_depth"]), (200, &json!(2)));
+    // The store in memory holds no chain of causes: it cannot say that the ends are there.
+    assert_eq!(
+        (&way["endpoints_found"], &way["nodes"]),
+        (&json!(false), &json!([]))
+    );
+    let same = error(
+        StatusCode::BAD_REQUEST,
+        "from and to must be two distinct nodes",
+    );
+    assert_eq!(path("Task", "Task", "").await, same);
+    let (status, why) = path("Task)%20DETACH%20DELETE%20(n", "Decision", "").await;
+    let why = why["error"].as_str().unwrap();
+    assert!(
+        status == 400 && why.contains("is not a causal anchor"),
+        "{why}"
+    );
+
+    let (status, schema) = api.get("/api/graph/schema").await;
+    assert_eq!((status, schema["labels"].is_array()), (200, true));
+}
+
+#[tokio::test]
+async fn what_belongs_to_no_project_is_drawn_apart() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project_named("Served");
+    graph.create_project(&project).await.unwrap();
+    let skill = SkillNode::new(None, "for all");
+    graph.create_skill(&skill).await.unwrap();
+    let mut global = Vec::new();
+    for n in 0..3 {
+        let mut note = test_note(project.id, NoteType::Pattern, &format!("of nobody {n}"));
+        note.project_id = None;
+        graph.create_note(&note).await.unwrap();
+        let member = graph.add_skill_member(skill.id, "note", note.id);
+        member.await.unwrap();
+        global.push(note.id);
+    }
+    let its_own = [0, 1].map(|n| test_note(project.id, NoteType::Tip, &format!("its own {n}")));
+    for note in &its_own {
+        graph.create_note(note).await.unwrap();
+    }
+    let api = Api::new(graph.clone()).await;
+    let read = || async { api.get("/api/graph/transverse").await.1 };
+    let links = |weight| [(its_own[0].id, weight), (its_own[1].id, weight)];
+
+    // Two notes of the skill reach the project, by two links each: that is two, and not enough.
+    graph.create_synapses(global[0], &links(0.4)).await.unwrap();
+    graph.create_synapses(global[1], &links(0.4)).await.unwrap();
+    let before = read().await;
+    assert_eq!(
+        (&before["total"], &before["carriers"]),
+        (&json!(4), &json!([]))
+    );
+    assert_eq!(
+        shown(&before, "note"),
+        ["of nobody 0", "of nobody 1", "of nobody 2"]
+    );
+    let nodes = before["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().all(|n| n["attributes"]["scope"] == "global"),
+        "{nodes:?}"
+    );
+    assert_eq!(shown(&before, "skill"), ["for all"]);
+
+    graph.create_synapses(global[2], &links(0.4)).await.unwrap();
+    let after = read().await;
+    let carrier = &after["carriers"][0];
+    assert_eq!(
+        (&carrier["skill_id"], &carrier["project_id"]),
+        (&json!(skill.id), &json!(project.id))
+    );
+    let weight = carrier["weight"].as_f64().unwrap();
+    assert!(
+        carrier["notes"] == 3 && (weight - 0.4).abs() < 1e-9,
+        "{carrier}"
     );
 }

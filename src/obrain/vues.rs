@@ -18,24 +18,23 @@
 //! - **`get_project_constraints`**: the constraints of the plans of the project. A plan or a
 //!   constraint quarantined at open refuses (Neo4j serves it; dropping it in silence would be
 //!   a loss). Order: `(constraint id, plan id)`.
-//! - **`get_pm_graph_data`**: plans, tasks, steps, milestones and releases of the project,
-//!   and the edges `HAS_TASK`, `HAS_STEP`, `DEPENDS_ON`, `TARGETS_MILESTONE`. Membership is
-//!   the one the ported domains use (a plan: its `project_id` or a `HAS_PLAN` edge; a task
-//!   and a step: the index of `task.rs`; a milestone and a release: their `project_id`),
-//!   the properties are read RAW from the nodes as the Cypher reads them (a status is the
-//!   stored string). The commit branches match `(:Commit)-[:LINKED_TO_PLAN|LINKED_TO_TASK]`
-//!   edges that no writer of this repository draws (a plan's commits are `RESULTED_IN`
-//!   edges, `commit.rs`; `LINKED_TO_PLAN` is drawn from a `ProtocolRun`): they are empty
-//!   on a base written here, as on Neo4j, and the call REFUSES if such an edge from a
-//!   `Commit` exists (migrated): this read tells neither those commits nor the files they
-//!   touch. A plan with a part the task index could not read
-//!   refuses; so does a plan, a milestone or a release quarantined at open and still
-//!   attached to the project (Neo4j serves them, dropping them in silence would be a loss). Each branch has its own `LIMIT` as the reference, and no order but the plans'
-//!   (`priority DESC, id DESC`): the others are served in id order, the edges sorted by
-//!   `(type, source, target)`. A date (`target_date`) is decoded by the single decoder and
-//!   written RFC 3339 (the reference reads a string that a `datetime` does not give).
+//! - **`get_pm_graph_data`**: plans, tasks, steps, milestones, releases and commits of the
+//!   project, and the edges `HAS_TASK`, `HAS_STEP`, `DEPENDS_ON`, `TARGETS_MILESTONE`,
+//!   `RESULTED_IN` (a plan, a commit), `RESOLVED_BY` (a task, a commit) and `TOUCHES` (a commit
+//!   that is shown, a file). Membership is the one the ported domains use (a plan: its
+//!   `project_id` or a `HAS_PLAN` edge; a task and a step: the index of `task.rs`; a milestone
+//!   and a release: their `project_id`; a commit: the plans and the tasks that led to it), the
+//!   properties are read RAW from the nodes as the Cypher reads them (a status is the stored
+//!   string). A plan with a part the task index could not read refuses; so does a plan, a
+//!   milestone or a release quarantined at open and still attached to the project, and a plan
+//!   or a task linked to such a commit (Neo4j serves them, dropping them in silence would be a
+//!   loss). Each branch has its own `LIMIT` as the reference, and no order but the plans'
+//!   (`priority DESC, id DESC`) and the commits' (the latest first): the others are served in
+//!   id order, the edges sorted by `(type, source, target)`. A date is decoded by the single
+//!   decoder and written RFC 3339.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Result};
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
@@ -43,10 +42,11 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::commit::{RESOUT, RESULTAT};
 use super::decision::effets::effets;
 use super::{etiquettes, NonPorte, ObrainGraphStore};
 use crate::neo4j::models::{
-    AffectsRelation, ConstraintNode, DecisionNode, PmGraphEdge, PmGraphNode,
+    AffectsRelation, ConstraintNode, DecisionNode, PmGraphDetails, PmGraphEdge, PmGraphNode,
 };
 
 fn refus_contextuel<T>(methode: &'static str, raison: String) -> Result<T> {
@@ -251,49 +251,14 @@ fn date_brute(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<String>>
     }
 }
 
-/// The label of a node, cut as the reference cuts it: past 80 characters, 79 and `…`.
-fn etiquette_coupee(label: String) -> String {
-    if label.chars().count() > 80 {
-        let coupe: String = label.chars().take(79).collect();
-        format!("{coupe}…")
-    } else {
-        label
-    }
-}
-
-/// What a PM node carries beside its id, type and label (the reference's `attributes`).
-#[derive(Default)]
-struct ChampsPm {
-    status: Option<String>,
-    priority: Option<i64>,
-    target_date: Option<String>,
-    version: Option<String>,
-    order: Option<i64>,
-}
-
-fn noeud_pm(id: Uuid, type_: &str, label: Option<String>, c: ChampsPm) -> PmGraphNode {
-    PmGraphNode {
-        id: id.to_string(),
-        node_type: type_.to_string(),
-        label: etiquette_coupee(label.unwrap_or_default()),
-        attributes: serde_json::json!({
-            "status": c.status,
-            "priority": c.priority,
-            "target_date": c.target_date,
-            "version": c.version,
-            "order": c.order,
-        }),
-    }
-}
-
 impl ObrainGraphStore {
-    pub(super) fn vue_pm(
+    pub(super) async fn vue_pm(
         &self,
         project_id: Uuid,
         limit: usize,
     ) -> Result<(Vec<PmGraphNode>, Vec<PmGraphEdge>)> {
         const M: &str = "AnalyticsStore::get_pm_graph_data";
-        self.lire(move |db, etat| {
+        self.lire_le_graphe_indexe(move |db, etat| {
             if !etat.projets.contient(project_id) {
                 if projet_en_quarantaine(db, project_id) {
                     bail!(
@@ -360,26 +325,17 @@ impl ObrainGraphStore {
                 .collect();
             etapes.sort_by_key(|s| s.etape.id);
 
-            // The commit branches: nothing draws these edges here (module doc).
-            let from_commit = |cible: NodeId, type_: &str| -> bool {
-                aretes_de_type(db, cible, Direction::Incoming, type_)
-                    .into_iter()
-                    .any(|(source, _)| etiquettes::porte(db, source, "Commit"))
-            };
-            if plans
-                .iter()
-                .any(|(e, _)| from_commit(e.noeud, "LINKED_TO_PLAN"))
-                || taches
-                    .iter()
-                    .any(|t| from_commit(t.noeud, "LINKED_TO_TASK"))
-            {
-                return refus_contextuel(
-                    M,
-                    "un Commit porte une arête LINKED_TO_PLAN ou LINKED_TO_TASK vers ce \
-                     projet (migrée) : les commits et leurs TOUCHES vers des File ne sont pas \
-                     lus par ce backend"
-                        .to_string(),
-                );
+            // The commits that each led to, and those shown: the latest, each once.
+            let mut menes: Vec<(&str, String, String)> = Vec::new();
+            let mut commits: BTreeMap<_, String> = BTreeMap::new();
+            let sources = plans.iter().map(|(e, _)| (RESULTAT, e.plan.id, e.noeud));
+            let sources = sources.chain(taches.iter().map(|t| (RESOUT, t.tache.id, t.noeud)));
+            for (relation, source, noeud) in sources {
+                for commit in etat.commits.de(noeud)? {
+                    menes.push((relation, source.to_string(), commit.hash.clone()));
+                    let rang = Reverse((commit.timestamp, commit.hash));
+                    commits.entry(rang).or_insert(commit.message);
+                }
             }
 
             let lim = limit;
@@ -387,11 +343,11 @@ impl ObrainGraphStore {
             // 1. plans: ORDER BY priority DESC, id DESC.
             plans.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.plan.id.cmp(&a.0.plan.id)));
             for (e, priorite) in plans.iter().take(lim) {
-                noeuds.push(noeud_pm(
+                noeuds.push(PmGraphNode::new(
                     e.plan.id,
                     "plan",
-                    texte_brut(db, e.noeud, "title")?,
-                    ChampsPm {
+                    &texte_brut(db, e.noeud, "title")?.unwrap_or_default(),
+                    PmGraphDetails {
                         status: texte_brut(db, e.noeud, "status")?,
                         priority: Some(*priorite),
                         ..Default::default()
@@ -400,11 +356,11 @@ impl ObrainGraphStore {
             }
             // 2. tasks.
             for t in taches.iter().take(lim) {
-                noeuds.push(noeud_pm(
+                noeuds.push(PmGraphNode::new(
                     t.tache.id,
                     "task",
-                    texte_brut(db, t.noeud, "title")?,
-                    ChampsPm {
+                    &texte_brut(db, t.noeud, "title")?.unwrap_or_default(),
+                    PmGraphDetails {
                         status: texte_brut(db, t.noeud, "status")?,
                         priority: entier_brut(db, t.noeud, "priority")?,
                         ..Default::default()
@@ -413,11 +369,11 @@ impl ObrainGraphStore {
             }
             // 3. steps.
             for s in etapes.iter().take(lim) {
-                noeuds.push(noeud_pm(
+                noeuds.push(PmGraphNode::new(
                     s.etape.id,
                     "step",
-                    texte_brut(db, s.noeud, "description")?,
-                    ChampsPm {
+                    &texte_brut(db, s.noeud, "description")?.unwrap_or_default(),
+                    PmGraphDetails {
                         status: texte_brut(db, s.noeud, "status")?,
                         order: entier_brut(db, s.noeud, "order")?,
                         ..Default::default()
@@ -431,11 +387,11 @@ impl ObrainGraphStore {
                 .into_iter()
                 .take(lim)
             {
-                noeuds.push(noeud_pm(
+                noeuds.push(PmGraphNode::new(
                     id,
                     "milestone",
-                    texte_brut(db, n, "title")?,
-                    ChampsPm {
+                    &texte_brut(db, n, "title")?.unwrap_or_default(),
+                    PmGraphDetails {
                         status: texte_brut(db, n, "status")?,
                         target_date: date_brute(db, n, "target_date")?,
                         ..Default::default()
@@ -448,17 +404,33 @@ impl ObrainGraphStore {
                 .into_iter()
                 .take(lim)
             {
-                noeuds.push(noeud_pm(
+                noeuds.push(PmGraphNode::new(
                     id,
                     "release",
-                    texte_brut(db, n, "title")?,
-                    ChampsPm {
+                    &texte_brut(db, n, "title")?.unwrap_or_default(),
+                    PmGraphDetails {
                         status: texte_brut(db, n, "status")?,
                         target_date: date_brute(db, n, "target_date")?,
                         version: texte_brut(db, n, "version")?,
                         ..Default::default()
                     },
                 ));
+            }
+            // 6. commits: ORDER BY timestamp DESC, hash DESC. And the files that each touched.
+            let mut touches = Vec::new();
+            for (Reverse((le, hash)), message) in commits.iter().take(lim) {
+                let details = PmGraphDetails {
+                    created_at: Some(le.to_rfc3339()),
+                    ..Default::default()
+                };
+                noeuds.push(PmGraphNode::new(hash, "commit", message, details));
+                let Some(commit) = etat.commits.noeud_de(hash)? else {
+                    continue;
+                };
+                for (fichier, _) in voisins(db, commit, Direction::Outgoing, "TOUCHES") {
+                    let chemin = texte(db, fichier, "path");
+                    touches.extend(chemin.map(|chemin| (hash.clone(), chemin)));
+                }
             }
 
             // The edges, one group per branch of the reference, each sorted.
@@ -508,7 +480,16 @@ impl ObrainGraphStore {
                 jalons.extend(vises.map(|jalon| (plan.to_string(), jalon.to_string())));
             }
             groupe("TARGETS_MILESTONE", jalons);
+            for relation in [RESULTAT, RESOUT] {
+                let siens = menes.iter().filter(|(mene, ..)| *mene == relation);
+                groupe(
+                    relation,
+                    siens.map(|(_, s, h)| (s.clone(), h.clone())).collect(),
+                );
+            }
+            groupe("TOUCHES", touches);
             Ok((noeuds, aretes))
         })
+        .await
     }
 }

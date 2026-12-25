@@ -363,6 +363,8 @@ pub struct MockGraphStore {
     /// nothing (the default). Seeded by tests that need a session attached to a task and
     /// a plan — the close of a session reads exactly this to link its commits (RM-4).
     pub plan_commits: RwLock<HashMap<Uuid, Vec<String>>>,
+    /// `TOUCHES`: the files that each commit changed.
+    pub commit_files: RwLock<HashMap<String, Vec<String>>>,
     pub project_releases: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub project_milestones: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub release_tasks: RwLock<HashMap<Uuid, Vec<Uuid>>>,
@@ -748,6 +750,7 @@ impl MockGraphStore {
             task_commits: RwLock::new(HashMap::new()),
             session_links: RwLock::new(HashMap::new()),
             plan_commits: RwLock::new(HashMap::new()),
+            commit_files: RwLock::new(HashMap::new()),
             project_releases: RwLock::new(HashMap::new()),
             project_milestones: RwLock::new(HashMap::new()),
             release_tasks: RwLock::new(HashMap::new()),
@@ -6438,6 +6441,25 @@ mod cross_project_parity {
     }
 }
 
+impl MockGraphStore {
+    /// The plans of a project, each with its tasks.
+    async fn work_of(&self, project_id: Uuid) -> Vec<(PlanNode, Vec<TaskNode>)> {
+        let (linked, plans) = (self.project_plans.read().await, self.plans.read().await);
+        let (of_plans, tasks) = (self.plan_tasks.read().await, self.tasks.read().await);
+        let linked = linked.get(&project_id).into_iter().flatten();
+        let its_own = linked.filter_map(|id| plans.get(id));
+        its_own
+            .map(|plan| {
+                let ids = of_plans.get(&plan.id).into_iter().flatten();
+                (
+                    plan.clone(),
+                    ids.filter_map(|id| tasks.get(id).cloned()).collect(),
+                )
+            })
+            .collect()
+    }
+}
+
 /// What a session's `spawned_by` JSON says about its parent (mock-side reading of the
 /// `SPAWNED_BY` edge): the parent id and the spawn type, plus the run and task when the
 /// JSON names them. Anything unreadable is simply absent.
@@ -11546,15 +11568,20 @@ impl CommitStore for MockGraphStore {
     }
 
     // ========================================================================
-    // TOUCHES operations (Commit → File) — mock stubs
+    // TOUCHES operations (Commit → File) — kept for the graph of a project only
     // ========================================================================
 
     async fn create_commit_touches(
         &self,
-        _commit_hash: &str,
-        _files: &[FileChangedInfo],
+        commit_hash: &str,
+        files: &[FileChangedInfo],
     ) -> Result<()> {
-        // Mock: no-op (TOUCHES relations not tracked in mock)
+        // As a MATCH does: a file that is not there is not touched.
+        let known = self.files.read().await;
+        let files = files.iter().filter(|f| known.contains_key(&f.path));
+        let mut touched = self.commit_files.write().await;
+        let touched = touched.entry(commit_hash.to_string()).or_default();
+        touched.extend(files.map(|f| f.path.clone()));
         Ok(())
     }
 
@@ -15053,7 +15080,7 @@ impl AnalyticsStore for MockGraphStore {
                     (*target_id, source_id)
                 };
                 if seen.insert(key) {
-                    result.push((source_id.to_string(), target_id.to_string(), *weight));
+                    result.push((key.0.to_string(), key.1.to_string(), *weight));
                 }
             }
         }
@@ -15062,13 +15089,30 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_project_decisions_for_graph(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> Result<Vec<(DecisionNode, Vec<AffectsRelation>)>> {
-        // Mock: return all decisions with empty affects (simplified)
+        // Those that it holds, and those of the tasks of its plans, each once.
+        let held = self.project_decisions.read().await;
+        let mut ids: std::collections::BTreeSet<Uuid> = held
+            .get(&project_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        for (_, tasks) in self.work_of(project_id).await {
+            let of_tasks = self.task_decisions.read().await;
+            let taken = tasks.iter().filter_map(|t| of_tasks.get(&t.id));
+            ids.extend(taken.flatten());
+        }
         let decisions = self.decisions.read().await;
-        let results: Vec<(DecisionNode, Vec<AffectsRelation>)> =
-            decisions.values().map(|d| (d.clone(), vec![])).collect();
-        Ok(results)
+        let affects = self.decision_affects.read().await;
+        let mut shown: Vec<_> = ids
+            .iter()
+            .filter_map(|id| Some((decisions.get(id)?.clone(), affects.get(id).cloned())))
+            .map(|(decision, affects)| (decision, affects.unwrap_or_default()))
+            .collect();
+        shown.sort_by_key(|(d, _)| (d.decided_at, d.id));
+        Ok(shown)
     }
 
     // ========================================================================
@@ -15665,18 +15709,187 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_pm_graph_data(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> Result<(Vec<PmGraphNode>, Vec<PmGraphEdge>)> {
-        Ok((Vec::new(), Vec::new()))
+        // A status is spelled as the other stores keep it, and each kind has its own limit.
+        let kept = |status: &dyn std::fmt::Debug| Some(format!("{status:?}"));
+        let named = |status: serde_json::Value| status.as_str().map(str::to_string);
+        let date = |d: Option<chrono::DateTime<chrono::Utc>>| d.map(|d| d.to_rfc3339());
+        let (mut plans, mut tasks, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        let mut edges = Vec::new();
+        let mut edge = |source: String, target: String, rel_type: &str| {
+            edges.push(PmGraphEdge {
+                source,
+                target,
+                rel_type: rel_type.to_string(),
+                attributes: None,
+            });
+        };
+        let mut commits = std::collections::BTreeMap::new();
+        for (plan, of_plan) in self.work_of(project_id).await {
+            let id = plan.id.to_string();
+            for commit in self.get_plan_commits(plan.id).await? {
+                edge(id.clone(), commit.hash.clone(), "RESULTED_IN");
+                commits.insert((commit.timestamp, commit.hash.clone()), commit);
+            }
+            for task in of_plan {
+                let of_task = task.id.to_string();
+                edge(id.clone(), of_task.clone(), "HAS_TASK");
+                let waits = self.task_dependencies.read().await;
+                for on in waits.get(&task.id).into_iter().flatten() {
+                    edge(of_task.clone(), on.to_string(), "DEPENDS_ON");
+                }
+                for commit in self.get_task_commits(task.id).await? {
+                    edge(of_task.clone(), commit.hash.clone(), "RESOLVED_BY");
+                    commits.insert((commit.timestamp, commit.hash.clone()), commit);
+                }
+                for step in self.get_task_steps(task.id).await? {
+                    edge(of_task.clone(), step.id.to_string(), "HAS_STEP");
+                    let details = PmGraphDetails {
+                        status: kept(&step.status),
+                        order: Some(step.order.into()),
+                        ..Default::default()
+                    };
+                    steps.push(PmGraphNode::new(
+                        step.id,
+                        "step",
+                        &step.description,
+                        details,
+                    ));
+                }
+                let details = PmGraphDetails {
+                    status: kept(&task.status),
+                    priority: task.priority.map(Into::into).or(Some(0)),
+                    ..Default::default()
+                };
+                let title = task.title.as_deref().unwrap_or_default();
+                tasks.push(PmGraphNode::new(task.id, "task", title, details));
+            }
+            for (milestone, aimed_at_by) in self.milestone_plans.read().await.iter() {
+                if aimed_at_by.contains(&plan.id) {
+                    edge(id.clone(), milestone.to_string(), "TARGETS_MILESTONE");
+                }
+            }
+            let details = PmGraphDetails {
+                status: kept(&plan.status),
+                priority: Some(plan.priority.into()),
+                ..Default::default()
+            };
+            plans.push((
+                plan.priority,
+                PmGraphNode::new(plan.id, "plan", &plan.title, details),
+            ));
+        }
+        plans.sort_by(|(a, x), (b, y)| (b, &y.id).cmp(&(a, &x.id)));
+        let milestones = self.list_project_milestones(project_id).await?.into_iter();
+        let milestones = milestones.map(|m| {
+            let details = PmGraphDetails {
+                status: named(serde_json::json!(m.status)),
+                target_date: date(m.target_date),
+                ..Default::default()
+            };
+            PmGraphNode::new(m.id, "milestone", &m.title, details)
+        });
+        let releases = self.list_project_releases(project_id).await?.into_iter();
+        let releases = releases.map(|r| {
+            let details = PmGraphDetails {
+                status: named(serde_json::json!(r.status)),
+                target_date: date(r.target_date),
+                version: Some(r.version),
+                ..Default::default()
+            };
+            PmGraphNode::new(r.id, "release", &r.title.unwrap_or_default(), details)
+        });
+        let shown: Vec<CommitNode> = commits.into_values().rev().take(limit).collect();
+        let touched = self.commit_files.read().await;
+        for commit in &shown {
+            for file in touched.get(&commit.hash).into_iter().flatten() {
+                edge(commit.hash.clone(), file.clone(), "TOUCHES");
+            }
+        }
+        let shown = shown.into_iter().map(|c| {
+            let details = PmGraphDetails {
+                created_at: date(Some(c.timestamp)),
+                ..Default::default()
+            };
+            PmGraphNode::new(c.hash, "commit", &c.message, details)
+        });
+        let nodes = plans.into_iter().map(|(_, plan)| plan).take(limit);
+        let nodes = nodes.chain(tasks.into_iter().take(limit));
+        let nodes = nodes.chain(steps.into_iter().take(limit));
+        let nodes = nodes.chain(milestones.take(limit));
+        let nodes = nodes.chain(releases.take(limit));
+        Ok((nodes.chain(shown).collect(), edges))
     }
 
     async fn get_chat_graph_data(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> Result<(Vec<ChatGraphSession>, Vec<ChatGraphDiscussed>)> {
-        Ok((Vec::new(), Vec::new()))
+        let project = self.projects.read().await.get(&project_id).cloned();
+        let mut said: HashMap<Uuid, Vec<ChatGraphDiscussed>> = HashMap::new();
+        for (session, entities) in self.discussed_calls.read().await.iter() {
+            let of_it = said.entry(*session).or_default();
+            for (kind, id) in entities {
+                let known =
+                    |d: &&mut ChatGraphDiscussed| (&d.entity_type, &d.entity_id) == (kind, id);
+                match of_it.iter_mut().find(known) {
+                    Some(again) => again.mention_count += 1,
+                    None => of_it.push(ChatGraphDiscussed {
+                        session_id: session.to_string(),
+                        entity_type: kind.clone(),
+                        entity_id: id.clone(),
+                        mention_count: 1,
+                    }),
+                }
+            }
+        }
+        let all = self.chat_sessions.read().await;
+        let its_own = |s: &&ChatSessionNode| {
+            let slug = project.as_ref().map(|p| p.slug.as_str());
+            slug.is_some() && s.project_slug.as_deref() == slug && said.contains_key(&s.id)
+        };
+        let latest = |s: &&ChatSessionNode| std::cmp::Reverse((s.updated_at, s.id));
+        let mut shown: Vec<&ChatSessionNode> = all.values().filter(its_own).collect();
+        shown.sort_by_key(latest);
+        shown.truncate(limit);
+        // Their family: those that they come from, and those that come from them.
+        let parent = |s: &ChatSessionNode| spawned_by_of(s).parent.and_then(|p| p.parse().ok());
+        loop {
+            let ids: Vec<Uuid> = shown.iter().map(|s| s.id).collect();
+            let parents: Vec<Uuid> = shown.iter().filter_map(|s| parent(s)).collect();
+            let near = |s: &&ChatSessionNode| {
+                let child = parent(s).is_some_and(|p| ids.contains(&p));
+                !ids.contains(&s.id) && (child || parents.contains(&s.id))
+            };
+            let mut family: Vec<&ChatSessionNode> = all.values().filter(near).collect();
+            if family.is_empty() {
+                break;
+            }
+            family.sort_by_key(latest);
+            shown.extend(family);
+        }
+        shown.truncate(limit.saturating_mul(3));
+        let mut discussed = Vec::new();
+        for session in &shown {
+            let mut of_it = said.remove(&session.id).unwrap_or_default();
+            of_it.sort_by(|a, b| {
+                (b.mention_count, &b.entity_id).cmp(&(a.mention_count, &a.entity_id))
+            });
+            discussed.extend(of_it.into_iter().take(10));
+        }
+        let sessions = shown.iter().map(|s| ChatGraphSession {
+            id: s.id.to_string(),
+            title: s.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+            model: Some(s.model.clone()),
+            message_count: s.message_count,
+            total_cost_usd: s.total_cost_usd.unwrap_or(0.0),
+            created_at: s.created_at.to_rfc3339(),
+            parent_session_id: spawned_by_of(s).parent,
+        });
+        Ok((sessions.collect(), discussed))
     }
 
     // Feature Graphs
@@ -16532,15 +16745,18 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn list_project_symbols(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<(String, String, String, String, Option<String>, Option<i64>)>> {
         // Mock: return symbols from functions stored in mock
         let functions = self.functions.read().await;
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).map(Vec::as_slice).unwrap_or(&[]);
         let mut symbols = Vec::new();
-        for (id, func) in functions.iter() {
+        for func in functions.values().filter(|f| files.contains(&f.file_path)) {
             symbols.push((
-                id.clone(),
+                // As the real stores make it, and as the calls name it.
+                format!("{}:{}:{}", func.file_path, func.name, func.line_start),
                 func.name.clone(),
                 "function".to_string(),
                 func.file_path.clone(),
@@ -16548,6 +16764,9 @@ impl AnalyticsStore for MockGraphStore {
                 Some(func.line_start as i64),
             ));
         }
+        // ORDER BY f.path, s.line_start, s.id ASC
+        symbols.sort_by(|a, b| (&a.3, a.5, &a.0).cmp(&(&b.3, b.5, &b.0)));
+        symbols.truncate(limit);
         Ok(symbols)
     }
 
@@ -16560,9 +16779,15 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_project_constraints(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<(crate::neo4j::models::ConstraintNode, Uuid)>> {
-        Ok(vec![])
+        let mut bound = Vec::new();
+        for (plan, _) in self.work_of(project_id).await {
+            let of_plan = self.get_plan_constraints(plan.id).await?;
+            bound.extend(of_plan.into_iter().map(|c| (c, plan.id)));
+        }
+        bound.sort_by_key(|(constraint, plan)| (constraint.id.to_string(), *plan));
+        Ok(bound)
     }
 
     // ========================================================================

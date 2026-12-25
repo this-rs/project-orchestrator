@@ -1,69 +1,17 @@
-//! What is seen of a project as a whole: its graph, its embeddings, its health.
-//! What it is, and its code, are served by `modules/projects.rs` and `modules/indexing.rs`.
+//! What is seen of a project as a whole: what is known of it, its embeddings, its health.
+//! What it is, its code and its graph are served by `modules/{projects,indexing,graphs}.rs`.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
 use axum::{
     extract::{Path, Query, State},
-    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use super::graph_types::{parse_layers, GraphQuery, IntelligenceSummaryResponse};
+use super::graph_types::IntelligenceSummaryResponse;
 use super::handlers::{AppError, OrchestratorState};
-
-// ============================================================================
-// Graph Visualization Endpoint
-// ============================================================================
-
-/// GET /api/projects/:slug/graph — Multi-layer graph export for visualization
-///
-/// Returns a unified {nodes, edges, communities, stats} response.
-/// Delegates to `build_project_graph_data()` in graph_types.rs.
-pub async fn get_project_graph(
-    State(state): State<OrchestratorState>,
-    Path(slug): Path<String>,
-    Query(params): Query<GraphQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let neo4j = state.orchestrator.neo4j();
-
-    let project = neo4j
-        .get_project_by_slug(&slug)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Project not found: {}", slug)))?;
-
-    let requested_layers = parse_layers(&params.layers);
-    // Clamped: `limit` is user input and this endpoint materialises every layer.
-    let limit = params.effective_limit();
-
-    let live: Vec<_> = match state.chat_manager.as_ref() {
-        Some(cm) => cm.live_session_snapshot().await.live.into_iter().collect(),
-        None => Vec::new(),
-    };
-    let sync = super::graph_sync::SyncParams::from_query(&params)?;
-    let cursor = super::graph_sync::new_cursor();
-    let body = super::graph_sync::project_graph_response(
-        neo4j,
-        &project,
-        &requested_layers,
-        limit,
-        params.community,
-        &live,
-        &sync,
-        cursor,
-    )
-    .await?;
-
-    Ok((
-        [(
-            super::graph_sync::SYNCED_AT_HEADER,
-            super::graph_sync::format_cursor(cursor),
-        )],
-        Json(body),
-    ))
-}
 
 // ============================================================================
 // Intelligence Summary endpoint
@@ -384,21 +332,6 @@ pub async fn get_embeddings_projection(
     }))
 }
 
-/// The instance-level graph: what belongs to no project.
-///
-/// Composed from existing reads rather than a new query: a transverse note is a
-/// note, a transverse skill is a skill. `MEASURED_IN` is counted from the
-/// SYNAPSE links of each transverse skill's member notes to notes that belong to
-/// a project — "where has this competence served", not "where is it mentioned".
-pub async fn get_transverse_graph(
-    State(state): State<OrchestratorState>,
-) -> Result<Json<crate::api::graph_types::TransverseGraph>, AppError> {
-    let graph = crate::api::graph_types::collect_transverse_graph(state.orchestrator.neo4j())
-        .await
-        .map_err(AppError::Internal)?;
-    Ok(Json(graph))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,10 +403,6 @@ mod tests {
             .body(Body::empty())
             .unwrap()
     }
-
-    // ====================================================================
-    // GET /api/projects/:slug/graph tests
-    // ====================================================================
 
     use crate::graph::models::FileAnalyticsUpdate;
 
@@ -590,166 +519,6 @@ mod tests {
             model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
             vault: crate::vault::VaultService::ephemeral(),
         })
-    }
-
-    #[tokio::test]
-    async fn test_project_graph_default_code_layer() {
-        let app_state = mock_app_state();
-        let project = seed_graph_project(&app_state).await;
-        let state = state_from_app(app_state).await;
-        let app = create_router(state);
-
-        let resp = app
-            .oneshot(authed_get(&format!("/api/projects/{}/graph", project.slug)))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), AxumStatus::OK);
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        // Should have 3 file nodes (code layer)
-        let nodes = json["nodes"].as_array().unwrap();
-        assert_eq!(nodes.len(), 3);
-
-        // All nodes should be file type, code layer
-        for node in nodes {
-            assert_eq!(node["type"], "file");
-            assert_eq!(node["layer"], "code");
-        }
-
-        // Should have 2 IMPORTS edges (main->lib, main->utils)
-        let edges = json["edges"].as_array().unwrap();
-        assert_eq!(edges.len(), 2);
-        for edge in edges {
-            assert_eq!(edge["type"], "IMPORTS");
-            assert_eq!(edge["layer"], "code");
-        }
-
-        // Stats should show code layer
-        let stats = &json["stats"];
-        assert_eq!(stats["code"]["nodes"], 3);
-        assert_eq!(stats["code"]["edges"], 2);
-
-        // Communities should be present (2 communities: core + utilities)
-        let communities = json["communities"].as_array().unwrap();
-        assert_eq!(communities.len(), 2);
-
-        // Check node attributes include analytics
-        let main_node = nodes
-            .iter()
-            .find(|n| n["id"].as_str().unwrap().ends_with("main.rs"))
-            .unwrap();
-        let attrs = &main_node["attributes"];
-        assert_eq!(attrs["language"], "rust");
-        assert_eq!(attrs["pagerank"], 0.5);
-        assert_eq!(attrs["community_id"], 0);
-    }
-
-    #[tokio::test]
-    async fn test_project_graph_not_found() {
-        let state = mock_server_state().await;
-        let app = create_router(state);
-
-        let resp = app
-            .oneshot(authed_get("/api/projects/nonexistent/graph"))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), AxumStatus::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn test_project_graph_community_filter() {
-        let app_state = mock_app_state();
-        let project = seed_graph_project(&app_state).await;
-        let state = state_from_app(app_state).await;
-        let app = create_router(state);
-
-        // Filter to community 0 (core) — should get main.rs + lib.rs only
-        let resp = app
-            .oneshot(authed_get(&format!(
-                "/api/projects/{}/graph?community=0",
-                project.slug
-            )))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), AxumStatus::OK);
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        let nodes = json["nodes"].as_array().unwrap();
-        assert_eq!(nodes.len(), 2);
-        for node in nodes {
-            assert_eq!(node["attributes"]["community_id"], 0);
-        }
-
-        // Edges: only main->lib should remain (main->utils filtered out because utils is community 1)
-        let edges = json["edges"].as_array().unwrap();
-        assert_eq!(edges.len(), 1);
-        assert!(edges[0]["target"].as_str().unwrap().ends_with("lib.rs"));
-    }
-
-    #[tokio::test]
-    async fn test_project_graph_multiple_layers() {
-        let app_state = mock_app_state();
-        let project = seed_graph_project(&app_state).await;
-        let state = state_from_app(app_state).await;
-        let app = create_router(state);
-
-        // Request code + fabric layers
-        let resp = app
-            .oneshot(authed_get(&format!(
-                "/api/projects/{}/graph?layers=code,fabric",
-                project.slug
-            )))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), AxumStatus::OK);
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        // Stats should have both code and fabric layers
-        let stats = &json["stats"];
-        assert!(stats["code"].is_object());
-        assert!(stats["fabric"].is_object());
-        // Fabric edges: mock returns empty vec, so 0 edges
-        assert_eq!(stats["fabric"]["edges"], 0);
-    }
-
-    #[tokio::test]
-    async fn test_project_graph_invalid_layer_ignored() {
-        let app_state = mock_app_state();
-        let project = seed_graph_project(&app_state).await;
-        let state = state_from_app(app_state).await;
-        let app = create_router(state);
-
-        // "bogus" should be silently ignored, only "code" processed
-        let resp = app
-            .oneshot(authed_get(&format!(
-                "/api/projects/{}/graph?layers=code,bogus",
-                project.slug
-            )))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), AxumStatus::OK);
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        // Only code layer should be in stats
-        let stats = &json["stats"];
-        assert!(stats["code"].is_object());
-        assert!(stats["bogus"].is_null());
     }
 
     // ====================================================================
