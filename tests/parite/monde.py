@@ -125,7 +125,9 @@ def peupler(url, depot, sortie, suffixe=""):
     # Un fichier qui en importe d'autres et que d'autres importent.
     m.fichier = f"{depot}/src/notes/mod.rs"
     m.commit = m.ids["commit"] = ("b" if suffixe else "a") * 40
-    for domaine in (le_code, l_espace, les_reglages, les_plans, les_notes, les_livraisons, les_competences,
+    # Les réglages avant le code : une fois lu et analysé, PO demande à un modèle quelles fonctionnalités il y voit, et un
+    # accord donné entre-temps change qui répond.
+    for domaine in (les_projets, les_reglages, le_code, l_espace, les_plans, les_notes, les_livraisons, les_competences,
                     les_protocoles, le_partage, le_reste, les_conversations):
         domaine(m)
 
@@ -178,12 +180,15 @@ def completer(url, monde):
     return int(code >= 300)
 
 
-def le_code(m):
+def les_projets(m):
     projet = {"name": m.slug.upper(), "slug": m.slug, "root_path": m.depot, "description": "le projet du banc"}
     m.projet = m.creer("projet", "/api/projects", projet)
     voisin = m.slug.replace("po", "voisin")
     m.creer("voisin", "/api/projects", {"name": voisin, "slug": voisin, "root_path": f"/tmp/{voisin}"})
     m.de = {"project_id": m.projet, "project_slug": m.slug}
+
+
+def le_code(m):
     m.lire_le_code()
     # Deux fichiers qui changent ensemble plus que les autres : PO ne garde que les cinq cents premières paires.
     ensemble = [m.fichier, f"{m.depot}/src/notes/models.rs"]
