@@ -15126,7 +15126,7 @@ impl AnalyticsStore for MockGraphStore {
             releases: self.list_project_releases(project_id).await?.len(),
             conversations: sessions.len(),
             messages: sessions.iter().map(|s| s.message_count).sum(),
-            cost_usd: sessions.iter().filter_map(|s| s.total_cost_usd).sum(),
+            cost_usd: crate::utils::total(sessions.iter().filter_map(|s| s.total_cost_usd)),
             discussed: discussed.len(),
         })
     }

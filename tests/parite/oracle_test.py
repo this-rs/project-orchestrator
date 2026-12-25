@@ -180,6 +180,21 @@ class Oracle(unittest.TestCase):
         self.refuse("valeur", source, loin, route)
         self.refuse("valeur", source, copie, ROUTE)
 
+    def test_moins_zero_n_est_pas_zero(self):
+        # Le coût de deux projets sans conversation : l'énergie de leurs liens, elle, a le droit d'être proche.
+        route = "/api/workspaces/{slug}/intelligence/summary"
+        source, copie, usee = (
+            lu({"per_project": [
+                {"project_id": projet, "summary": {"chat": {"total_cost_usd": cout}, "neural": {"avg_energy": energie}}}
+                for projet in "ab"
+            ]})
+            for cout, energie in ((0.0, 0.746203), (-0.0, 0.746203), (0.0, 0.746209))
+        )
+        self.admet("identique", source, usee, route)
+        self.refuse("valeur", source, copie, route)
+        dits = set(ecarts(source["reponse"], copie["reponse"]))
+        self.assertEqual(dits, {".per_project[].summary.chat.total_cost_usd : 0.0 / -0.0"})
+
     def test_ce_qui_differe_est_montre(self):
         lue = {"id": 1, "liste": [{"nom": "a", "tags": ["x", "y"]}, {"nom": "b", "tags": []}]}
         self.assertEqual(list(ecarts(lue, copy.deepcopy(lue))), [])

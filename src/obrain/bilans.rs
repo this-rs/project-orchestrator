@@ -179,7 +179,7 @@ fn compte(db: &ObrainDB, etat: &Etat, projet: Uuid) -> ProjectCounts {
         releases: etat.releases.versions_du_projet(projet).len(),
         conversations: conversations.len(),
         messages: conversations.iter().map(|(c, _)| c.message_count).sum(),
-        cost_usd: couts.sum(),
+        cost_usd: crate::utils::total(couts),
         discussed: dites.len(),
     }
 }

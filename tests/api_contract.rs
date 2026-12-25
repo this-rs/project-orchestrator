@@ -10420,7 +10420,14 @@ async fn what_is_searched_in_the_code() {
     );
     assert_eq!(found["ranked"]["items"][0]["path"], json!(lock));
     assert_eq!(found["ranked"]["total_candidates"], 1);
-    assert_eq!(api.get("/api/code/search?q=free").await, (200, found));
+    assert_eq!(
+        api.get("/api/code/search?q=free").await,
+        (200, found.clone())
+    );
+    // Or by both, as some do.
+    let both = "/api/code/search?q=other&query=free";
+    assert_eq!(api.get(both).await, (200, found));
+    assert_eq!(api.get("/api/code/search?limit=3").await.0, 400);
     assert_eq!(api.get("/api/code/search").await.0, 400);
 
     let mut group = test_workspace();
