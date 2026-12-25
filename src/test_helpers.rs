@@ -823,11 +823,15 @@ pub async fn router_with_auth(graph: Arc<MockGraphStore>) -> axum::Router {
 pub async fn router_with_auth_and_events(
     graph: Arc<MockGraphStore>,
 ) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
+    router_over(mock_app_state_with_graph(graph)).await
+}
+
+/// [`router_with_auth_and_events`], over what the test has set.
+pub async fn router_over(app_state: AppState) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
     use crate::api::handlers::ServerState;
     use crate::orchestrator::watcher::FileWatcher;
     use crate::orchestrator::Orchestrator;
 
-    let app_state = mock_app_state_with_graph(graph);
     let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
         crate::events::EventBus::default(),
     )));

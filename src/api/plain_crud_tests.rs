@@ -1,10 +1,12 @@
 //! What the API answers for the domains that this-rs serves: statuses, bodies, events.
 //! Each contract was written while `src/api/` served its routes, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::Router;
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
@@ -18,9 +20,10 @@ use crate::neo4j::mock::MockGraphStore;
 use crate::neo4j::traits::*;
 use crate::notes::{EntityType, NoteType};
 use crate::test_helpers::{
-    router_with_auth_and_events, test_bearer_token, test_commit, test_note, test_plan,
+    mock_app_state_with_graph, router_over, test_bearer_token, test_commit, test_note, test_plan,
     test_project, test_project_named, test_step, test_task,
 };
+use crate::AppState;
 
 struct Api {
     app: Router,
@@ -32,7 +35,21 @@ struct Api {
 
 impl Api {
     async fn new(graph: Arc<MockGraphStore>) -> Self {
-        let (app, bus) = router_with_auth_and_events(graph).await;
+        Self::over(mock_app_state_with_graph(graph)).await
+    }
+
+    /// [`Api::new`], on a server that knows what two texts have in common.
+    async fn thinking(graph: Arc<MockGraphStore>) -> Self {
+        let mut state = mock_app_state_with_graph(graph);
+        let config = Arc::get_mut(&mut state.config).unwrap();
+        config.embedding_provider = Some("http".into());
+        config.embedding_url = Some(embeddings().await);
+        config.embedding_dimensions = Some(WORDS.len());
+        Self::over(state).await
+    }
+
+    async fn over(state: AppState) -> Self {
+        let (app, bus) = router_over(state).await;
         Self {
             app,
             who: test_bearer_token(),
@@ -103,6 +120,29 @@ impl Api {
         })
         .collect()
     }
+}
+
+/// The words that a text is about, one dimension each: two texts are as alike as they share them.
+const WORDS: [&str; 3] = ["plan", "cache", "lock"];
+
+/// Where a server asks for its embeddings.
+async fn embeddings() -> String {
+    async fn of(Json(asked): Json<Value>) -> Json<Value> {
+        let texts = match &asked["input"] {
+            Value::Array(texts) => texts.clone(),
+            text => vec![text.clone()],
+        };
+        let about =
+            |text: &Value| WORDS.map(|word| f32::from(text.as_str().unwrap().contains(word)));
+        let data = texts.iter().enumerate();
+        let data = data.map(|(rank, text)| json!({"index": rank, "embedding": about(text)}));
+        Json(json!({"object": "list", "model": "words", "data": data.collect::<Vec<_>>()}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let app = Router::new().fallback(post(of));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{at}/v1/embeddings")
 }
 
 fn error(status: StatusCode, message: &str) -> (u16, Value) {
@@ -2873,4 +2913,377 @@ async fn what_every_conversation_starts_from() {
         api.get(&format!("{core}?project={}", project.slug)).await.0,
         200
     );
+}
+
+/// What a job says once it is over.
+async fn over(api: &Api, job: &str) -> Value {
+    for _ in 0..100 {
+        let (status, said) = api.get(&format!("{job}/status")).await;
+        assert_eq!(status, 200);
+        if said["status"] != "running" {
+            return said;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{job} does not end");
+}
+
+#[tokio::test]
+async fn what_is_computed_behind_the_answer() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    for content in ["plan the lock", "lock the plan", "cache it"] {
+        let note = test_note(project.id, NoteType::Tip, content);
+        graph.create_note(&note).await.unwrap();
+    }
+    let api = Api::thinking(graph.clone()).await;
+
+    let (embeddings, synapses) = (
+        "/api/admin/backfill-embeddings",
+        "/api/admin/backfill-synapses",
+    );
+    for (job, name) in [(embeddings, "backfill"), (synapses, "synapse backfill")] {
+        let idle = (200, json!({"status": "idle"}));
+        assert_eq!(api.get(&format!("{job}/status")).await, idle);
+        let why = format!("No {name} job is currently running");
+        let none = error(StatusCode::BAD_REQUEST, &why);
+        assert_eq!(api.ask("DELETE", job, None).await, none);
+    }
+    for (job, asked, progress) in [
+        (
+            embeddings,
+            json!({}),
+            json!({"total": 3, "processed": 3, "errors": 0, "skipped": 0}),
+        ),
+        (
+            synapses,
+            json!({"batch_size": 2, "min_similarity": 0.9, "max_neighbors": 1}),
+            json!({
+                "total": 3, "processed": 3, "errors": 0, "skipped": 0, "synapses_created": 4, "energy_initialized": 0,
+            }),
+        ),
+        (
+            embeddings,
+            json!({"batch_size": 1}),
+            json!({"total": 0, "processed": 0, "errors": 0, "skipped": 0}),
+        ),
+    ] {
+        let (status, started) = api.ask("POST", job, Some(asked)).await;
+        let running = json!({"status": "running", "started_at": started["started_at"]});
+        assert_eq!((status, &started), (202, &running));
+        let done = over(&api, job).await;
+        let expected = json!({
+            "status": "completed", "progress": progress, "started_at": started["started_at"],
+            "finished_at": done["finished_at"],
+        });
+        assert_eq!(done, expected);
+        assert!(done["finished_at"].as_str() >= done["started_at"].as_str());
+    }
+
+    // It says why it failed.
+    let mute = Api::new(graph).await;
+    let started = mute.ask("POST", embeddings, Some(json!({}))).await;
+    assert_eq!(started.0, 202);
+    let failed = over(&mute, embeddings).await;
+    let said = (&failed["status"], &failed["error"]);
+    assert_eq!(
+        said,
+        (&json!("failed"), &json!("No embedding provider configured"))
+    );
+}
+
+#[tokio::test]
+async fn the_neurons_of_the_notes() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let [plan, lock, cache] = ["plan the work", "lock the door", "cache the rest"]
+        .map(|content| test_note(project.id, NoteType::Tip, content));
+    let elsewhere = test_note(Uuid::new_v4(), NoteType::Tip, "plan elsewhere");
+    let mut of_all = test_note(project.id, NoteType::Tip, "of all of them");
+    of_all.project_id = None;
+    for note in [&plan, &lock, &cache, &elsewhere, &of_all] {
+        graph.create_note(note).await.unwrap();
+    }
+    let mut api = Api::thinking(graph.clone()).await;
+    let embeddings = "/api/admin/backfill-embeddings";
+    api.ask("POST", embeddings, Some(json!({}))).await;
+    over(&api, embeddings).await;
+
+    // Two notes that were useful together: each is stronger, and so is what links them.
+    let together = "/api/notes/neurons/reinforce";
+    // One that is told twice was not useful twice.
+    let asked = json!({"note_ids": [plan.id, lock.id, plan.id]});
+    let stronger = json!({
+        "neurons_boosted": 2, "synapses_reinforced": 2, "notes_wired": 2, "energy_boost": 0.2, "synapse_boost": 0.05,
+    });
+    assert_eq!(
+        api.ask("POST", together, Some(asked)).await,
+        (200, stronger)
+    );
+    let of = |id: Uuid| json!(["reinforcement", null, id, null, project.id]);
+    assert_eq!(json!(api.drawn()), json!([of(plan.id), of(lock.id)]));
+    let asked = json!({"note_ids": [plan.id, lock.id], "energy_boost": 0.5, "synapse_boost": 0.5});
+    let (status, stronger) = api.ask("POST", together, Some(asked)).await;
+    let boosts = (&stronger["energy_boost"], &stronger["synapse_boost"]);
+    assert_eq!((status, boosts), (200, (&json!(0.5), &json!(0.5))));
+    api.drawn();
+    let nobody = Uuid::new_v4();
+    let alone = format!("note {} has no project_id: cannot be reinforced", of_all.id);
+    for (ids, status, why) in [
+        (
+            vec![],
+            400,
+            "note_ids must contain at least 2 distinct UUIDs (got 0)".to_string(),
+        ),
+        (
+            vec![plan.id, plan.id],
+            400,
+            "note_ids must contain at least 2 distinct UUIDs (got 1)".into(),
+        ),
+        (
+            vec![plan.id, elsewhere.id],
+            400,
+            "note_ids span several projects: reinforcement is per project".into(),
+        ),
+        (vec![of_all.id, plan.id], 400, alone),
+        (
+            vec![plan.id, nobody],
+            404,
+            format!("Note {nobody} not found"),
+        ),
+    ] {
+        let refused = api
+            .ask("POST", together, Some(json!({"note_ids": ids})))
+            .await;
+        assert_eq!(refused, (status, json!({"error": why})), "{ids:?}");
+    }
+    assert!(api.drawn().is_empty());
+
+    // A thought: the note that the words wake up, then the one that it wakes up, through what links them.
+    let thought = format!(
+        "/api/notes/neurons/search?query=the%20plan&project_slug={}",
+        project.slug
+    );
+    let (status, woken) = api.get(&thought).await;
+    assert_eq!(status, 200);
+    let (first, then) = (&woken["results"][0], &woken["results"][1]);
+    let said = |of: &Value| {
+        json!([
+            of["id"],
+            of["content"],
+            of["source"]["type"],
+            of["project_id"]
+        ])
+    };
+    assert_eq!(
+        said(first),
+        json!([plan.id, "plan the work", "direct", project.id])
+    );
+    assert_eq!(
+        said(then),
+        json!([lock.id, "lock the door", "propagated", project.id])
+    );
+    assert_eq!(
+        then["source"],
+        json!({"type": "propagated", "via": plan.id, "hops": 1})
+    );
+    let mut whole = first
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    whole.sort_unstable();
+    let fields = [
+        "activation_score",
+        "content",
+        "energy",
+        "id",
+        "importance",
+        "note_type",
+        "project_id",
+        "source",
+        "tags",
+    ];
+    assert_eq!(whole, fields);
+    let how = &woken["metadata"];
+    let spread = json!({
+        "total_activated": 2, "direct_matches": 1, "propagated_matches": 1, "query_time_ms": how["query_time_ms"],
+        "max_hops": 2, "min_score": 0.1,
+    });
+    assert_eq!(how, &spread);
+
+    // Those who look at the graph see it go: what the words woke up, what came of it, then the end.
+    let mut phases = vec![];
+    while phases.len() < 3 {
+        let shown = tokio::time::timeout(Duration::from_secs(5), api.edges.recv()).await;
+        let shown = serde_json::to_value(shown.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            (&shown["type"], &shown["project_id"]),
+            (&json!("activation"), &json!(project.id))
+        );
+        phases.push(shown["delta"].clone());
+    }
+    let (at_first, at_last) = (&first["activation_score"], &then["activation_score"]);
+    let ids = (plan.id.to_string(), lock.id.to_string());
+    let nothing = |phase: &str| {
+        json!({
+            "direct_ids": [], "propagated": [], "scores": {}, "active_edges": [], "query": "the plan", "phase": phase,
+        })
+    };
+    let mut direct = nothing("direct");
+    direct["direct_ids"] = json!([plan.id]);
+    direct["scores"][&ids.0] = at_first.clone();
+    let mut propagating = nothing("propagating");
+    propagating["propagated"] = json!([{"id": lock.id, "via": plan.id, "score": at_last}]);
+    propagating["scores"] = json!({ids.0.as_str(): at_first, ids.1.as_str(): at_last});
+    propagating["active_edges"] = json!([format!("{}-{}", ids.0, ids.1)]);
+    assert_eq!(phases, [direct, propagating, nothing("done")]);
+
+    // Everywhere, without spreading, nothing is shown.
+    let (_, everywhere) = api
+        .get("/api/notes/neurons/search?query=plan&max_hops=0&max_results=5")
+        .await;
+    assert_eq!(everywhere["metadata"]["direct_matches"], 2);
+    assert!(api.drawn().is_empty());
+    let nowhere = "/api/notes/neurons/search?query=plan&project_slug=nowhere";
+    let lost = error(StatusCode::NOT_FOUND, "Project not found: nowhere");
+    assert_eq!(api.get(nowhere).await, lost);
+    assert_eq!(api.get("/api/notes/neurons/search").await.0, 400);
+    let mute = Api::new(graph.clone()).await;
+    let why = "Spreading activation unavailable: no embedding provider configured";
+    let mute = mute.get("/api/notes/neurons/search?query=plan").await;
+    assert_eq!(mute, error(StatusCode::BAD_REQUEST, why));
+
+    // What time does to what links them, and what is taken from them.
+    let fade = "/api/notes/neurons/decay";
+    for (asked, decay, prune) in [
+        (json!({}), 0.01, 0.1),
+        (
+            json!({"decay_amount": 0.2, "prune_threshold": 0.05}),
+            0.2,
+            0.05,
+        ),
+    ] {
+        let faded = json!({
+            "synapses_decayed": 2, "synapses_pruned": 0, "decay_amount": decay, "prune_threshold": prune,
+        });
+        assert_eq!(api.ask("POST", fade, Some(asked)).await, (200, faded));
+    }
+    assert!(api.drawn().is_empty());
+    let heal = "/api/notes/neurons/heal-scars";
+    for (id, healed) in [(plan.id, true), (nobody, false)] {
+        let asked = Some(json!({"node_id": id}));
+        let answer = json!({"healed": healed, "node_id": id});
+        assert_eq!(api.ask("POST", heal, asked).await, (200, answer));
+    }
+    let slept = json!({"promoted": 0, "archived": 0, "total_processed": 0});
+    assert_eq!(
+        api.ask("POST", "/api/notes/consolidate-memory", None).await,
+        (200, slept)
+    );
+
+    // Counting is asked for, writing has to be.
+    let (nowhere, machines) = (
+        "/api/notes/neurons/archive-inactive",
+        "/api/notes/purge-auto-observed",
+    );
+    let here = json!({"project_id": project.id, "dry_run": false});
+    let (_, counted) = api.ask("POST", nowhere, Some(json!({}))).await;
+    let said = [
+        "dry_run",
+        "project_id",
+        "to_archive",
+        "protected",
+        "archived",
+    ]
+    .map(|f| counted[f].clone());
+    assert_eq!(json!(said), json!([true, null, 0, 0, 0]));
+    let archived = json!({
+        "dry_run": false, "project_id": project.id, "to_archive": 0, "protected": 0, "archived": 0, "remaining": 0,
+    });
+    assert_eq!(
+        api.ask("POST", nowhere, Some(here.clone())).await,
+        (200, archived)
+    );
+    let (status, refused) = api
+        .ask("POST", nowhere, Some(json!({"dry_run": false})))
+        .await;
+    let why = refused["error"].as_str().unwrap();
+    assert!(status == 400 && why.starts_with("archive_inactive_requires_project"));
+    let (_, counted) = api.ask("POST", machines, Some(json!({}))).await;
+    let said = ["dry_run", "project_id", "before", "archived"].map(|f| counted[f].clone());
+    assert_eq!(json!(said), json!([true, null, [], 0]));
+    let purged = json!({"dry_run": false, "project_id": project.id, "before": [], "archived": 0, "after": []});
+    assert_eq!(api.ask("POST", machines, Some(here)).await, (200, purged));
+}
+
+#[tokio::test]
+async fn what_the_runs_taught() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut seen = vec![];
+    for run in 0..4 {
+        let mut note = test_note(
+            project.id,
+            NoteType::Observation,
+            &format!("run {run}: committed by hand"),
+        );
+        note.tags = vec!["runner-feedback".into(), "runner-manual-action".into()];
+        graph.create_note(&note).await.unwrap();
+        seen.push(note.id.to_string());
+    }
+    let api = Api::new(graph.clone()).await;
+    let analyze = "/api/admin/analyze-runner-feedback";
+    let of_project = format!("{analyze}?project_id={}", project.id);
+    for asked in [analyze, of_project.as_str()] {
+        let (status, report) = api.ask("POST", asked, None).await;
+        let counts = (&report["total_notes_analyzed"], &report["actionable_count"]);
+        assert_eq!((status, counts), (200, (&json!(4), &json!(1))));
+        let pattern = &report["patterns"][0];
+        assert_eq!(
+            (&pattern["count"], &pattern["is_actionable"]),
+            (&json!(4), &json!(true))
+        );
+        let evidence = pattern["evidence_note_ids"].as_array().unwrap().iter();
+        let mut evidence: Vec<&str> = evidence.map(|id| id.as_str().unwrap()).collect();
+        evidence.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(evidence, seen);
+    }
+    let elsewhere = format!("{analyze}?project_id={}", Uuid::new_v4());
+    let (_, nothing) = api.ask("POST", &elsewhere, None).await;
+    assert_eq!(
+        (&nothing["total_notes_analyzed"], &nothing["patterns"]),
+        (&json!(0), &json!([]))
+    );
+
+    // Something can be done about it: an RFC says what, and gives its protocol once it is accepted.
+    let of_project = Some(json!({"project_id": project.id}));
+    let (status, proposed) = api
+        .ask("POST", "/api/admin/generate-feedback-rfcs", of_project)
+        .await;
+    let rfc = proposed["rfc_ids"][0].clone();
+    let expected = json!({"actionable_patterns": 1, "rfcs_created": 1, "rfc_ids": [rfc]});
+    assert_eq!((status, &proposed), (200, &expected));
+    let accept = |rfc: Value| Some(json!({"rfc_note_id": rfc, "project_id": project.id}));
+    let apply = "/api/admin/apply-feedback-rfc";
+    let (status, applied) = api.ask("POST", apply, accept(rfc.clone())).await;
+    let of_it = (&applied["rfc_note_id"], &applied["project_id"]);
+    assert_eq!((status, of_it), (200, (&rfc, &json!(project.id))));
+    assert!(applied["protocol_spec"].is_object() && applied["trust"]["score"].is_number());
+    let (_, accepted) = api
+        .get(&format!("/api/notes/{}", rfc.as_str().unwrap()))
+        .await;
+    assert_eq!(accepted["status"], "archived");
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        "RFC note not found or not a valid runner-feedback RFC",
+    );
+    for no_rfc in [json!(seen[0]), json!(Uuid::new_v4())] {
+        assert_eq!(api.ask("POST", apply, accept(no_rfc)).await, lost);
+    }
 }
