@@ -743,22 +743,6 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/api/tasks/{task_id}/execution-places",
             get(super::execution_place_handlers::list_execution_place_events),
         )
-        // The cross-workspace "Today" cockpit: one request, every source.
-        .route(
-            "/api/attention",
-            get(super::attention_aggregate::get_attention),
-        )
-        // Live Activity Hub: what every run of the scope is doing, in one
-        // request, plus the sequence number the live feed resumes from.
-        .route(
-            "/api/activity/snapshot",
-            get(super::activity_handlers::get_activity_snapshot),
-        )
-        // Every agent whose CLI is running right now, whatever started it.
-        .route(
-            "/api/agents/live",
-            get(super::attention_aggregate::get_live_agents),
-        )
         .route("/api/retrieval-ledger", get(handlers::get_retrieval_ledger))
         // Webhooks (protected — /api prefix)
         .route("/api/wake", post(handlers::wake))
@@ -834,14 +818,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/episodes/export-artifact",
             post(episode_handlers::export_artifact),
-        )
-        // ================================================================
-        // Alerts (HeartbeatEngine)
-        // ================================================================
-        .route("/api/alerts", get(handlers::list_alerts))
-        .route(
-            "/api/alerts/{alert_id}/acknowledge",
-            post(handlers::acknowledge_alert),
         )
         // ================================================================
         // Chat (session management — streaming via WebSocket above)

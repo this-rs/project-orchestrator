@@ -13290,8 +13290,8 @@ conversation_checks!(neo4j_conversations, Neo4jFactory);
 conversation_checks!(obrain_conversations, ObrainFactory);
 
 /// What starts by itself, and what was run (`tests/common/triggers.rs`, `runs.rs`; obrain:
-/// `src/obrain/planrun.rs`, `trigger.rs`, `protocol.rs`, `protocolrun.rs`). On the mock, what a project
-/// plans only: it keeps half of the rest.
+/// `src/obrain/planrun.rs`, `trigger.rs`, `protocol.rs`, `protocolrun.rs`). On the mock, the alerts and what a
+/// project plans only: it keeps half of the rest.
 macro_rules! run_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
@@ -13317,7 +13317,11 @@ macro_rules! run_checks {
 conformance_suite!(
     mock_runs,
     MockFactory,
-    [check_what_a_project_plans, check_a_project_is_counted]
+    [
+        check_the_alerts_that_wait,
+        check_what_a_project_plans,
+        check_a_project_is_counted,
+    ]
 );
 run_checks!(neo4j_runs, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]

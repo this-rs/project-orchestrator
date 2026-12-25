@@ -82,7 +82,7 @@ diagrams:
     # Il n'emprunte pas po-api-* : ses deux handlers ne sont pas des routes d'entite.
     covers:
       - "backend:src/events/activity.rs"
-      - "backend:src/api/activity_handlers.rs"
+      - "backend:src/cockpit/activity.rs"
       - "backend:src/api/ws_activity_handler.rs"
   - name: po-chat-manager
     owner: theotime
@@ -513,6 +513,7 @@ diagrams:
     covers:
       - "backend:src/modules/**"
       - "backend:src/graph/{drawing,impact,likeness,overview,projection}.rs"
+      - "backend:src/cockpit/{mod,agents,aggregate,alerts,attention}.rs"
   - name: po-supervision
     owner: theotime
     status: verified

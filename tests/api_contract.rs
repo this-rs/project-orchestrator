@@ -36,8 +36,8 @@ use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::mock::MockGraphStore;
 use project_orchestrator::neo4j::models::{
-    ConstraintType, FeatureGraphNode, FileChangedInfo, FileNode, PlanStatus, ProjectNode,
-    TaskStatus, WorkspaceNode,
+    AlertNode, AlertSeverity, ConstraintType, FeatureGraphNode, FileChangedInfo, FileNode,
+    PlanStatus, ProjectNode, TaskStatus, WorkspaceNode,
 };
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
@@ -12306,4 +12306,217 @@ async fn the_tasks_of_a_plan_are_prepared() {
     let missing = error(StatusCode::NOT_FOUND, &format!("Plan {nobody} not found"));
     let to = format!("/api/plans/{nobody}/enrich");
     assert_eq!(api.ask("POST", &to, None).await, missing);
+}
+
+// ============================================================================
+// The cockpit
+// ============================================================================
+
+/// Two workspaces with a project in each.
+async fn two_lanes(graph: &MockGraphStore) -> [(WorkspaceNode, ProjectNode); 2] {
+    let mut lanes = Vec::new();
+    for name in ["near", "far"] {
+        let mut workspace = test_workspace();
+        (workspace.name, workspace.slug) = (name.to_string(), name.to_string());
+        let project = test_project_named(&format!("project-{name}"));
+        graph.create_workspace(&workspace).await.unwrap();
+        graph.create_project(&project).await.unwrap();
+        graph
+            .add_project_to_workspace(workspace.id, project.id)
+            .await
+            .unwrap();
+        lanes.push((workspace, project));
+    }
+    lanes.try_into().ok().unwrap()
+}
+
+#[tokio::test]
+async fn what_runs_is_told_at_once() {
+    let graph = Arc::new(MockGraphStore::new());
+    let [(_, near), (_, far)] = two_lanes(&graph).await;
+    let mut runs = Vec::new();
+    for project in [&near, &far] {
+        let plan = test_plan();
+        graph.create_plan(&plan).await.unwrap();
+        let mut run = RunnerState::new(Uuid::new_v4(), plan.id, 3, TriggerSource::Manual);
+        run.project_id = Some(project.id);
+        run.completed_tasks = vec![Uuid::new_v4()];
+        // That of the far one began first: the last comes first.
+        let ago = chrono::Duration::minutes(runs.len() as i64 * 10);
+        run.started_at = chrono::Utc::now() - ago;
+        graph.create_plan_run(&run).await.unwrap();
+        runs.push((plan, run));
+    }
+    let mut api = Api::running(graph.clone()).await;
+    let now = "/api/activity/snapshot";
+    let (status, all) = api.get(now).await;
+    let says = ["plan_runs", "protocol_runs", "chat_sessions", "total"];
+    let counts = of(&all["counts"], says);
+    assert_eq!(
+        (status, counts),
+        (200, [2, 0, 0, 2].map(|n| json!(n))),
+        "{all}"
+    );
+    assert_eq!(all["last_event_seq"], 0);
+    let (plan, run) = &runs[0];
+    let told = &all["plan_runs"][0];
+    let says = [
+        "run_id",
+        "plan_id",
+        "plan_title",
+        "status",
+        "total_tasks",
+        "completed_tasks",
+    ];
+    let expected = [
+        json!(run.run_id),
+        json!(plan.id),
+        json!(plan.title),
+        json!("running"),
+        json!(3),
+        json!(1),
+    ];
+    assert_eq!(of(told, says), expected, "{all}");
+
+    // Of a project, or of a workspace; the first wins, and at most so many: of what was asked, not of all.
+    let found = async |query: &str| {
+        let (status, found) = api.get(&format!("{now}?{query}")).await;
+        assert_eq!(status, 200, "{found}");
+        let runs = each(&found["plan_runs"], "run_id");
+        runs.into_iter().cloned().collect::<Vec<_>>()
+    };
+    let [first, second] = [0, 1].map(|n| vec![json!(runs[n].1.run_id)]);
+    assert_eq!(found("limit=1").await, first);
+    let of_far = format!("project_id={}", far.id);
+    for query in [
+        of_far.clone(),
+        format!("{of_far}&limit=1"),
+        format!("{of_far}&workspace_slug=near"),
+        "workspace_slug=far&limit=1".to_string(),
+    ] {
+        assert_eq!(found(&query).await, second, "{query}");
+    }
+    assert_eq!(found("workspace_slug=near").await, first);
+    assert_eq!(found("workspace_slug=").await.len(), 2);
+
+    // Nowhere is no place where nothing runs.
+    let nobody = Uuid::new_v4();
+    let missing = error(
+        StatusCode::NOT_FOUND,
+        &format!("Project {nobody} not found"),
+    );
+    let lost = api.get(&format!("{now}?project_id={nobody}")).await;
+    assert_eq!(lost, missing);
+    let lost = api.get(&format!("{now}?workspace_slug=nowhere")).await;
+    assert_eq!(lost.0, 404);
+
+    // Where the feed is when this is read: what comes after is asked from there.
+    let to = format!("/api/projects/{}", near.slug);
+    let renamed = Some(json!({"description": "Read again"}));
+    assert!(api.ask("PATCH", &to, renamed).await.0 < 300);
+    assert_eq!(api.since().len(), 1);
+    assert_eq!(api.get(now).await.1["last_event_seq"], 1);
+}
+
+#[tokio::test]
+async fn what_asks_for_somebody_and_who_works() {
+    let graph = Arc::new(MockGraphStore::new());
+    let [(_, near), (_, far)] = two_lanes(&graph).await;
+    let api = Api::running(graph.clone()).await;
+    for project in [&near, &far] {
+        let (kind, says) = ("git_drift".to_string(), format!("{} drifts", project.slug));
+        let alert = AlertNode::new(kind, AlertSeverity::Warning, says, Some(project.id));
+        graph.create_alert(&alert).await.unwrap();
+    }
+    let asks = async |query: &str| {
+        let (status, asked) = api.get(&format!("/api/attention{query}")).await;
+        let titles = each(&asked["thinking"], "title");
+        let mut titles: Vec<_> = titles.iter().map(|t| t.as_str().unwrap()).collect();
+        titles.sort_unstable();
+        let lanes = each(&asked["lanes"], "slug");
+        assert_eq!((status, asked.get("source_errors")), (200, None), "{asked}");
+        (titles.join(", "), json!(lanes))
+    };
+    let all = "project-far drifts, project-near drifts".to_string();
+    let every = json!(["far", "near"]);
+    assert_eq!(asks("").await, (all.clone(), every.clone()));
+    assert_eq!(asks("?workspace_slug=").await, (all, every));
+    let one = ("project-near drifts".to_string(), json!(["near"]));
+    assert_eq!(asks("?workspace_slug=near").await, one);
+    assert_eq!(asks("?workspace_slug=nowhere").await.0, "");
+
+    // Nobody works, and who works is told by what the server holds: a conversation that is written is not alive.
+    let written = test_chat_session(Some(&near.slug));
+    graph.create_chat_session(&written).await.unwrap();
+    let (status, working) = api.get("/api/agents/live").await;
+    let says = ["agents", "total", "waiting_input", "streaming", "idle"];
+    let nobody = [json!([]), json!(0), json!(0), json!(0), json!(0)];
+    assert_eq!((status, of(&working, says)), (200, nobody));
+}
+
+#[tokio::test]
+async fn an_alert_waits_until_somebody_sees_it() {
+    let graph = Arc::new(MockGraphStore::new());
+    let [(_, near), (_, far)] = two_lanes(&graph).await;
+    let mut api = Api::new(graph.clone()).await;
+    let raise = async |what: &str, severity, project: Option<Uuid>| {
+        let alert = AlertNode::new(what.to_string(), severity, format!("{what}!"), project);
+        json!(graph.create_alert(&alert).await.unwrap().id)
+    };
+    let quiet = raise("quiet", AlertSeverity::Info, Some(near.id)).await;
+    let pressing = raise("pressing", AlertSeverity::Critical, Some(near.id)).await;
+    let theirs = raise("theirs", AlertSeverity::Warning, Some(far.id)).await;
+    let of_all = raise("of all", AlertSeverity::Info, None).await;
+    let listed = async |api: &Api, query: &str| {
+        let (status, page) = api.get(&format!("/api/alerts?{query}")).await;
+        assert_eq!(status, 200, "{page}");
+        let ids = each(&page["items"], "id").into_iter().cloned();
+        let page = of(&page, ["total", "limit", "offset", "has_more"]);
+        (ids.collect::<Vec<_>>(), page)
+    };
+    // The most pressing first, then the last met.
+    let every = [&pressing, &theirs, &of_all, &quiet].map(Clone::clone);
+    let page = [json!(4), json!(50), json!(0), json!(false)];
+    assert_eq!(listed(&api, "").await, (every.to_vec(), page));
+    let page = [json!(4), json!(2), json!(1), json!(true)];
+    let some = (every[1..3].to_vec(), page);
+    assert_eq!(listed(&api, "limit=2&offset=1").await, some);
+    assert_eq!(listed(&api, "limit=5000").await.1[1], 200);
+    let near_ones = vec![pressing.clone(), quiet.clone()];
+    let of_near = format!("project_id={}", near.id);
+    for query in [
+        of_near.clone(),
+        format!("{of_near}&workspace_slug=far"),
+        "workspace_slug=near".to_string(),
+    ] {
+        assert_eq!(listed(&api, &query).await.0, near_ones, "{query}");
+    }
+    assert!(listed(&api, "workspace_slug=nowhere").await.0.is_empty());
+
+    // Somebody sees it: it is told, it presses no more, and the next one to say so is not the one who did.
+    let see = |id: &Value| format!("/api/alerts/{}/acknowledge", id.as_str().unwrap());
+    let by = |who: &str| Some(json!({"acknowledged_by": who}));
+    let seen = |id: &Value, who: &str| {
+        let seen = json!({"id": id, "acknowledged": true, "acknowledged_by": who});
+        (200, seen)
+    };
+    let first = api.ask("POST", &see(&pressing), by("ada")).await;
+    assert_eq!(first, seen(&pressing, "ada"));
+    let told = json!({"acknowledged": true, "acknowledged_by": "ada"});
+    api.told("alert", "updated", &pressing, told, Some(near.id));
+    let again = api.ask("POST", &see(&pressing), by("bob")).await;
+    assert_eq!(again, seen(&pressing, "ada"));
+    assert!(api.since().is_empty());
+    assert_eq!(
+        listed(&api, &of_near).await.0,
+        [quiet.clone(), pressing.clone()]
+    );
+    let unsigned = api.ask("POST", &see(&of_all), Some(json!({}))).await;
+    assert_eq!(unsigned, seen(&of_all, "api"));
+    let told = json!({"acknowledged": true, "acknowledged_by": "api"});
+    api.told("alert", "updated", &of_all, told, None);
+    let nobody = Uuid::new_v4();
+    let missing = error(StatusCode::NOT_FOUND, &format!("Alert not found: {nobody}"));
+    let lost = api.ask("POST", &see(&json!(nobody)), by("ada")).await;
+    assert_eq!(lost, missing);
 }

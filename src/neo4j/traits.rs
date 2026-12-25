@@ -5289,8 +5289,9 @@ pub trait TriggerStore: Send + Sync {
     // Alert operations (Heartbeat Engine)
     // ========================================================================
 
-    /// Create a new alert node.
-    async fn create_alert(&self, alert: &AlertNode) -> Result<()>;
+    /// Raises an alert. The same one met again (its `dedup_key`) is counted once more, and written as it is now, under
+    /// the id that it has: what is given back is the one that is kept.
+    async fn create_alert(&self, alert: &AlertNode) -> Result<AlertNode>;
 
     /// List pending (unacknowledged) alerts, optionally filtered by project.
     /// Returns alerts ordered by created_at DESC.
@@ -5300,7 +5301,8 @@ pub trait TriggerStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<AlertNode>>;
 
-    /// Acknowledge an alert by ID. Sets acknowledged=true and records who/when.
+    /// Acknowledge an alert by ID. Sets acknowledged=true and records who/when. It presses no more: its priority is
+    /// zero, and those that nobody has seen come before it in every list.
     async fn acknowledge_alert(&self, alert_id: Uuid, acknowledged_by: &str) -> Result<()>;
 
     /// Get a single alert by ID.

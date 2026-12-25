@@ -815,7 +815,7 @@ impl IndexSurveillance {
 
 #[async_trait]
 impl TriggerStore for ObrainGraphStore {
-    async fn create_alert(&self, alert: &AlertNode) -> Result<()> {
+    async fn create_alert(&self, alert: &AlertNode) -> Result<AlertNode> {
         let a = alert.clone();
         self.ecrire(
             || (),
@@ -897,9 +897,10 @@ impl TriggerStore for ObrainGraphStore {
                 let mut etat = w.index_mut()?;
                 // Its priority is stored now (both paths write it).
                 etat.surveillance.sans_priorite.remove(&fiche.valeur.id);
-                etat.surveillance.par_cle.insert(cle, fiche.valeur.id);
-                etat.surveillance.alertes.insert(fiche.valeur.id, fiche);
-                Ok(())
+                let gardee = fiche.valeur.clone();
+                etat.surveillance.par_cle.insert(cle, gardee.id);
+                etat.surveillance.alertes.insert(gardee.id, fiche);
+                Ok(gardee)
             },
         )
         .await
@@ -946,6 +947,7 @@ impl TriggerStore for ObrainGraphStore {
                         ("acknowledged", Some(Value::from(true))),
                         ("acknowledged_by", Some(texte(par))),
                         ("acknowledged_at", Some(instant(Utc::now()))),
+                        ("priority", Some(Value::from(0.0))),
                     ],
                     &lire_alerte,
                 )?;
