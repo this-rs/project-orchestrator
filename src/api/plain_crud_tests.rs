@@ -1,6 +1,6 @@
 //! What the API answers for the constraints of a plan, the lifecycle hooks, the analysis profiles, the releases, the
 //! milestones, the workspaces with their resources and their components, the commits, the triggers on an event, the
-//! decisions, the tasks with their steps, the plans, and the day of someone: statuses, bodies, events.
+//! decisions, the tasks with their steps, the plans, the day of someone, and the personas: statuses, bodies, events.
 //! Each was written while `src/api/` served it, to hold unchanged once this-rs does (`src/modules/`).
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use crate::neo4j::traits::*;
 use crate::notes::{EntityType, NoteType};
 use crate::test_helpers::{
     router_with_auth_and_events, test_bearer_token, test_commit, test_note, test_plan,
-    test_project, test_step, test_task,
+    test_project, test_project_named, test_step, test_task,
 };
 
 struct Api {
@@ -1867,4 +1867,356 @@ async fn the_day_of_someone() {
         refused,
         error(StatusCode::BAD_REQUEST, "invalid task id 'none'")
     );
+}
+
+#[tokio::test]
+async fn the_personas() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/personas";
+    let one = |persona: &Value| format!("{all}/{}", persona["id"].as_str().unwrap());
+    let of = |persona: &Value, what: &str| format!("{}/{what}", one(persona));
+
+    // For a project, or for all of them.
+    let asked = json!({"project_id": project.id, "name": "storage", "description": "knows obrain", "timeout_secs": 60});
+    let (status, mut first) = api.ask("POST", all, Some(asked)).await;
+    let whole = json!({
+        "id": first["id"], "project_id": project.id, "name": "storage", "description": "knows obrain",
+        "status": "emerging", "complexity_default": null, "timeout_secs": 60, "max_cost_usd": null,
+        "model_preference": null, "system_prompt_override": null, "energy": 0.5, "cohesion": 0.0,
+        "activation_count": 0, "success_rate": 0.0, "avg_duration_secs": 0.0, "last_activated": null,
+        "energy_boost_accumulated": 0.0, "energy_history": [], "origin": "manual",
+        "created_at": first["created_at"], "updated_at": null,
+    });
+    assert_eq!((status, &first), (201, &whole));
+    let says = json!({"name": "storage", "project_id": project.id, "origin": "Manual"});
+    api.told("persona", "created", &first["id"], says, Some(project.id));
+    let asked = json!({"name": "anyone", "origin": "imported"});
+    let (status, global) = api.ask("POST", all, Some(asked)).await;
+    assert_eq!((status, &global["origin"]), (201, &json!("imported")));
+
+    let page = |personas: &[&Value], total: usize, limit: usize, offset: usize| {
+        let more = offset + personas.len() < total;
+        let page = json!({"items": personas, "total": total, "limit": limit, "offset": offset, "has_more": more});
+        (200, page)
+    };
+    let of_project = format!("{all}?project_id={}", project.id);
+    assert_eq!(api.get(&of_project).await, page(&[&first], 1, 50, 0));
+    let archived = api
+        .get(&format!("{of_project}&status=archived&limit=5"))
+        .await;
+    assert_eq!(archived, page(&[], 0, 5, 0));
+    assert_eq!(api.get(&format!("{of_project}&status=whim")).await.0, 400);
+    assert_eq!(api.get(&format!("{of_project}&limit=101")).await.0, 400);
+    assert_eq!(api.get(all).await.0, 400);
+    assert_eq!(
+        api.get(&format!("{all}/global")).await,
+        (200, json!([global]))
+    );
+
+    // What is told changes, within bounds; where it stands is told apart.
+    let change =
+        json!({"name": "store", "energy": 3.0, "cohesion": 0.25, "model_preference": "opus"});
+    let (status, now) = api.ask("PUT", &one(&first), Some(change)).await;
+    first["name"] = json!("store");
+    first["energy"] = json!(1.0);
+    first["cohesion"] = json!(0.25);
+    first["model_preference"] = json!("opus");
+    first["updated_at"] = now["updated_at"].clone();
+    assert_eq!((status, &now), (200, &first));
+    let says = json!({"name": "store", "energy": 1.0, "cohesion": 0.25});
+    api.told("persona", "updated", &first["id"], says, Some(project.id));
+    let (_, now) = api
+        .ask("PUT", &one(&first), Some(json!({"status": "active"})))
+        .await;
+    let from_to = json!({"old_status": "Emerging", "new_status": "Active"});
+    api.told(
+        "persona",
+        "status_changed",
+        &first["id"],
+        from_to,
+        Some(project.id),
+    );
+    assert_eq!(api.get(&one(&first)).await, (200, now.clone()));
+    first = now;
+
+    // What it knows, what it uses, what it is made of.
+    let task = test_task();
+    graph.create_task(Uuid::new_v4(), &task).await.unwrap();
+    let note = test_note(project.id, NoteType::Gotcha, "close the base");
+    graph.create_note(&note).await.unwrap();
+    let decision =
+        json!({"description": "obrain", "rationale": "one engine", "chosen_option": "it"});
+    let taken = format!("/api/tasks/{}/decisions", task.id);
+    let (_, decision) = api.ask("POST", &taken, Some(decision)).await;
+    let decision = decision["id"].as_str().unwrap().to_string();
+    let (skill, protocol, features) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let id = &first["id"];
+    for (path, kind, to) in [
+        (format!("notes/{}", note.id), "note", note.id.to_string()),
+        (
+            format!("decisions/{decision}"),
+            "decision",
+            decision.clone(),
+        ),
+        (format!("skills/{skill}"), "skill", skill.to_string()),
+        (
+            format!("protocols/{protocol}"),
+            "protocol",
+            protocol.to_string(),
+        ),
+        (
+            format!("extends/{}", global["id"].as_str().unwrap()),
+            "persona",
+            global["id"].as_str().unwrap().into(),
+        ),
+    ] {
+        let edge = of(&first, &path);
+        let related = json!({"entity_type": kind, "entity_id": to});
+        for (method, says) in [
+            ("POST", "linked"),
+            ("DELETE", "unlinked"),
+            ("POST", "linked"),
+        ] {
+            let weight = (method == "POST").then(|| json!({"weight": 0.5}));
+            assert_eq!(
+                api.ask(method, &edge, weight).await,
+                (204, Value::Null),
+                "{method} {edge}"
+            );
+            api.said("persona", says, id, |event| event["related"] == related);
+        }
+    }
+    for (what, name, to) in [
+        ("files", "file_path", "src/obrain/a.rs"),
+        ("functions", "function_name", "open"),
+    ] {
+        let known = of(&first, what);
+        let related = json!({"entity_type": "resource", "entity_id": to});
+        for (method, says) in [
+            ("POST", "linked"),
+            ("DELETE", "unlinked"),
+            ("POST", "linked"),
+        ] {
+            let asked = json!({name: to});
+            assert_eq!(
+                api.ask(method, &known, Some(asked)).await,
+                (204, Value::Null),
+                "{method} {known}"
+            );
+            api.said("persona", says, id, |event| event["related"] == related);
+        }
+        let nameless = api.ask("POST", &known, Some(json!({name: " "}))).await;
+        let why = format!("{name} cannot be empty");
+        assert_eq!(nameless, error(StatusCode::BAD_REQUEST, &why));
+    }
+    let scoped = of(&first, &format!("feature-graphs/{features}"));
+    let related = json!({"entity_type": "feature_graph", "entity_id": features});
+    for (method, says) in [
+        ("POST", "linked"),
+        ("DELETE", "unlinked"),
+        ("POST", "linked"),
+    ] {
+        assert_eq!(api.ask(method, &scoped, None).await, (204, Value::Null));
+        api.said("persona", says, id, |event| event["related"] == related);
+    }
+    let itself = of(&first, &format!("extends/{}", id.as_str().unwrap()));
+    let why = "A persona cannot extend itself";
+    let refused = api.ask("POST", &itself, None).await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+
+    let (status, whole) = api.get(&of(&first, "subgraph")).await;
+    let weighs = |kind: &str, id: &str, weight: f64| json!([{"entity_type": kind, "entity_id": id, "weight": weight}]);
+    assert_eq!((status, &whole["persona_name"]), (200, &json!("store")));
+    assert_eq!(whole["files"], weighs("file", "src/obrain/a.rs", 1.0));
+    assert_eq!(whole["functions"], weighs("function", "open", 1.0));
+    assert_eq!(whole["notes"], weighs("note", &note.id.to_string(), 0.5));
+    assert_eq!(whole["decisions"], weighs("decision", &decision, 0.5));
+    assert_eq!(whole["skills"][0]["entity_id"], json!(skill));
+    assert_eq!(whole["protocols"][0]["entity_id"], json!(protocol));
+    assert_eq!(whole["parents"][0]["entity_id"], global["id"]);
+    assert_eq!(whole["feature_graph_id"], json!(features));
+
+    // Who knows a file: the one that does, or else the one that knows its neighbours.
+    let who = |path: &str| {
+        format!(
+            "{all}/find-for-file?project_id={}&file_path={path}",
+            project.id
+        )
+    };
+    let (status, found) = api.get(&who("src/obrain/a.rs")).await;
+    assert_eq!(
+        (status, &found),
+        (200, &json!([{"persona": first, "weight": 1.0}]))
+    );
+    assert_eq!(api.get(&who("src/obrain/c.rs")).await, (200, json!([])));
+    let asked = json!({"file_path": "src/obrain/b.rs", "weight": 7.0});
+    api.ask("POST", &of(&first, "files"), Some(asked)).await;
+    let (_, found) = api.get(&who("src/obrain/c.rs")).await;
+    assert_eq!(found[0]["persona"], first);
+    assert!(found[0]["weight"].as_f64().unwrap() < 1.0);
+
+    // What an agent is given of it. It is counted.
+    let (status, given) = api.ask("POST", &of(&first, "activate"), None).await;
+    let context = given["rendered_context"].as_str().unwrap().to_string();
+    assert_eq!(
+        (status, &given["notes_count"], &given["decisions_count"]),
+        (200, &json!(1), &json!(1))
+    );
+    for said in [
+        "# Persona: store\nknows obrain\n",
+        "## Known Files\n",
+        "- src/obrain/a.rs\n",
+        "## Known Functions\n- open\n",
+        "| w=0.5] close the base\n",
+        "- [decision | w=0.5] obrain — rationale: one engine — chosen: it\n",
+    ] {
+        assert!(context.contains(said), "{said:?} in {context}");
+    }
+    let (_, now) = api.get(&one(&first)).await;
+    assert!(now["activation_count"] == 1 && now["last_activated"].is_string());
+
+    // It goes to another project with what it knows, but not what is of this one.
+    let (status, package) = api
+        .get(&of(&first, "export?source_project_name=here"))
+        .await;
+    assert_eq!((status, &package["schema_version"]), (200, &json!(1)));
+    assert_eq!(package["persona"]["name"], "store");
+    assert_eq!(package["source"]["project_name"], "here");
+    let content = (
+        &package["notes"][0]["content"],
+        &package["decisions"][0]["description"],
+    );
+    assert_eq!(content, (&json!("close the base"), &json!("obrain")));
+    let import = format!("{all}/import");
+    let elsewhere = test_project_named("elsewhere");
+    graph.create_project(&elsewhere).await.unwrap();
+    let asked = json!({"project_id": elsewhere.id, "package": package});
+    let (status, brought) = api.ask("POST", &import, Some(asked.clone())).await;
+    let told = json!({
+        "persona_id": brought["persona_id"], "persona_name": "store", "notes_imported": 1, "decisions_imported": 1,
+        "skills_linked": 0,
+    });
+    assert_eq!((status, &brought), (201, &told));
+    let says = json!({"name": "store", "project_id": elsewhere.id, "origin": "Imported"});
+    let there = Some(elsewhere.id);
+    api.told("persona", "created", &brought["persona_id"], says, there);
+    let copy = format!("{all}/{}", brought["persona_id"].as_str().unwrap());
+    let (_, copied) = api.get(&copy).await;
+    let said = (
+        &copied["origin"],
+        &copied["activation_count"],
+        &copied["project_id"],
+    );
+    assert_eq!(said, (&json!("imported"), &json!(0), &json!(elsewhere.id)));
+    let (_, whole) = api.get(&format!("{copy}/subgraph")).await;
+    let weights = [
+        &whole["notes"][0]["weight"],
+        &whole["decisions"][0]["weight"],
+    ];
+    assert_eq!((weights, &whole["files"]), ([&json!(0.5); 2], &json!([])));
+    let (status, again) = api.ask("POST", &import, Some(asked.clone())).await;
+    assert_eq!(
+        (status, &again["persona_id"]),
+        (200, &brought["persona_id"])
+    );
+    let mut replaces = asked;
+    replaces["conflict_strategy"] = json!("replace");
+    let (status, new) = api.ask("POST", &import, Some(replaces.clone())).await;
+    assert!(status == 201 && new["persona_id"] != brought["persona_id"]);
+    let old = &brought["persona_id"];
+    api.told("persona", "deleted", old, Value::Null, None);
+    let nobody = Uuid::new_v4();
+    replaces["project_id"] = json!(nobody);
+    let refused = api.ask("POST", &import, Some(replaces)).await;
+    let no_project = format!("Project {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_project));
+    assert_eq!(api.get(&copy).await.0, 404);
+
+    // Made from the code of a project, or found there.
+    let files = ["src/api/a.rs", "src/api/b.rs", "tests/a.rs"].map(String::from);
+    graph
+        .project_files
+        .write()
+        .await
+        .insert(project.id, files.to_vec());
+    let build = format!("{all}/auto-build");
+    let asked = json!({"project_id": project.id, "name": "api", "file_pattern": "src/api/**", "entry_function": "main"});
+    let (status, built) = api.ask("POST", &build, Some(asked)).await;
+    assert_eq!((status, &built["origin"]), (201, &json!("auto_build")));
+    let says = json!({"name": "api", "project_id": project.id, "origin": "AutoBuild"});
+    api.told("persona", "created", &built["id"], says, Some(project.id));
+    assert_eq!(
+        built["description"],
+        "Auto-built persona from pattern 'src/api/**' + entry 'main'"
+    );
+    let (_, whole) = api.get(&of(&built, "subgraph")).await;
+    assert_eq!(whole["files"].as_array().map(Vec::len), Some(2));
+    assert_eq!(whole["functions"], weighs("function", "main", 1.0));
+    let nothing = json!({"project_id": project.id, "name": "api"});
+    let why = "at least one of file_pattern or entry_function is required";
+    let refused = api.ask("POST", &build, Some(nothing)).await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    let here = format!("project_id={}", project.id);
+    let kept = json!({"decayed": 0, "pruned": 0, "cohesion_updated": 0, "project_id": project.id});
+    assert_eq!(
+        api.ask("POST", &format!("{all}/maintain?{here}"), None)
+            .await,
+        (200, kept)
+    );
+    let none = json!({"proposals": [], "count": 0, "project_id": project.id});
+    assert_eq!(
+        api.ask("POST", &format!("{all}/detect?{here}"), None).await,
+        (200, none)
+    );
+    let health = format!("{all}/learning-health");
+    let (status, by_id) = api.get(&format!("{health}?{here}")).await;
+    assert_eq!((status, &by_id["persona_count"]), (200, &json!(0)));
+    let by_slug = api
+        .get(&format!("{health}?project_slug={}", project.slug))
+        .await;
+    assert_eq!(by_slug, (200, by_id));
+    let why = "Either project_id or project_slug is required";
+    assert_eq!(api.get(&health).await, error(StatusCode::BAD_REQUEST, why));
+    let lost = error(StatusCode::NOT_FOUND, "Project not found: nowhere");
+    assert_eq!(
+        api.get(&format!("{health}?project_slug=nowhere")).await,
+        lost
+    );
+
+    // What cannot be, and what is not there.
+    for (asked, why) in [
+        (json!({"name": " "}), "name cannot be empty".to_string()),
+        (
+            json!({"name": "n".repeat(201)}),
+            "name too long (201 > 200 chars)".into(),
+        ),
+        (
+            json!({"name": "n", "description": "d".repeat(10_001)}),
+            "description too long (10001 > 10000 chars)".into(),
+        ),
+        (
+            json!({"name": "n", "system_prompt_override": "s".repeat(50_001)}),
+            "system_prompt_override too long (50001 > 50000 chars)".into(),
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, &why);
+        assert_eq!(api.ask("POST", all, Some(asked.clone())).await, refused);
+        assert_eq!(api.ask("PUT", &one(&first), Some(asked)).await, refused);
+    }
+    assert_eq!(
+        api.ask("DELETE", &one(&first), None).await,
+        (204, Value::Null)
+    );
+    api.told("persona", "deleted", &first["id"], Value::Null, None);
+    let lost = format!("Persona {} not found", first["id"].as_str().unwrap());
+    let lost = error(StatusCode::NOT_FOUND, &lost);
+    assert_eq!(api.get(&one(&first)).await, lost);
+    assert_eq!(api.ask("DELETE", &one(&first), None).await, lost);
+    assert_eq!(api.ask("PUT", &one(&first), Some(json!({}))).await, lost);
+    assert_eq!(api.get(&of(&first, "export")).await, lost);
+    assert_eq!(api.get(&of(&first, "subgraph")).await, lost);
+    assert_eq!(api.ask("POST", &of(&first, "activate"), None).await, lost);
 }

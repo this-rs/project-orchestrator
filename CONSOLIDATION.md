@@ -139,6 +139,7 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | décisions, ce qu'elles changent et celles qu'elles remplacent | 10 | 24/12 |
 | tâches, ce qu'elles attendent, et leurs étapes | 11 | 25/12 |
 | plans, leur projet, et l'ordre de leurs tâches ; journée de chacun | 9 | 25/12 |
+| personas, ce qu'elles connaissent, et leur passage d'un projet à l'autre | 20 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

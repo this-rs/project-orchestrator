@@ -25,32 +25,33 @@
 //! | EntityType        | Created | Updated | Deleted | Linked | Unlinked | Synced | StatusChanged | Handler(s)                    |
 //! |-------------------|---------|---------|---------|--------|----------|--------|---------------|-------------------------------|
 //! | Project           | ✅      | ✅      | ✅      | —      | —        | ✅     | —             | handlers.rs, project_handlers |
-//! | Plan              | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | handlers.rs                   |
-//! | Task              | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | handlers.rs                   |
-//! | Step              | —       | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
-//! | Decision          | ✅      | —       | —       | ✅     | ✅       | —      | —             | handlers.rs (AFFECTS)         |
+//! | Plan              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/plans.rs              |
+//! | Task              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/tasks.rs              |
+//! | DayPlan           | —       | ✅      | —       | ✅     | ✅       | —      | —             | modules/day_plan.rs           |
+//! | Step              | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | modules/tasks.rs              |
+//! | Decision          | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/decisions.rs          |
 //! | Constraint        | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/constraints.rs        |
-//! | Commit            | ✅      | —       | —       | ✅     | —        | —      | —             | handlers.rs                   |
-//! | Release           | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | modules/releases.rs           |
-//! | Milestone         | ✅      | ✅      | ✅      | ✅     | —        | —      | ✅            | handlers.rs                   |
+//! | Commit            | ✅      | —       | —       | ✅     | —        | —      | —             | modules/commits.rs            |
+//! | Release           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/releases.rs           |
+//! | Milestone         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/milestones.rs         |
 //! | Environment       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/environments.rs       |
 //! | Deployment        | ✅      | ✅      | —       | —      | —        | —      | ✅            | modules/environments.rs       |
-//! | Workspace         | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
-//! | WorkspaceMilestone| —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
-//! | Resource          | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
-//! | Component         | —       | —       | —       | —      | —        | —      | —             | (not yet wired)               |
+//! | Workspace         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/workspaces.rs         |
+//! | WorkspaceMilestone| ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/workspace_milestones.rs |
+//! | Resource          | ✅      | ✅      | ✅      | ✅     | —        | —      | —             | modules/resources.rs          |
+//! | Component         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/components.rs         |
 //! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | note_handlers.rs              |
 //! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
 //! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | ✅            | protocol_handlers.rs          |
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | —             | runner.rs                     |
 //! | Alert             | ✅      | —       | —       | —      | —        | —      | —             | (system-generated)            |
-//! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | persona_handlers.rs           |
+//! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |
 //! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | skill_handlers.rs             |
 //! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | protocol_handlers.rs          |
 //! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
 //! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
-//! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | handlers.rs                   |
+//! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/event_triggers.rs, handlers.rs |
 //! | TopologyRule      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
 //!
 //! ## GraphEvent Coverage

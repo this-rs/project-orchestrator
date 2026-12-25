@@ -32,23 +32,23 @@ pub enum EntityType {
     Decision,
     /// Plan constraint (performance, security, etc.) — emitters: modules/constraints.rs, plan/manager.rs
     Constraint,
-    /// Git commit record — emitters: handlers.rs (Created, Linked to Task/Plan)
+    /// Git commit record — emitters: modules/commits.rs (Created, Linked to Task/Plan)
     Commit,
     /// Deliverable version — emitters: modules/releases.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Release,
-    /// Progress marker — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged, Linked)
+    /// Progress marker — emitters: modules/milestones.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Milestone,
     /// Place where a project runs (dev/staging/production) — emitters: modules/environments.rs (Created, Updated, Deleted)
     Environment,
     /// Deployment of a version to an environment — emitters: modules/environments.rs (Created, Updated, StatusChanged)
     Deployment,
-    /// Multi-project container
+    /// Multi-project container — emitters: modules/workspaces.rs (Created, Updated, Deleted, Linked)
     Workspace,
-    /// Cross-project milestone
+    /// Cross-project milestone — emitters: modules/workspace_milestones.rs (Created, Updated, Deleted, Linked)
     WorkspaceMilestone,
-    /// Shared API contract or schema
+    /// Shared API contract or schema — emitters: modules/resources.rs (Created, Updated, Deleted, Linked)
     Resource,
-    /// Service/library/database in workspace topology
+    /// Service/library/database in workspace topology — emitters: modules/components.rs (Created, Updated, Deleted, Linked)
     Component,
     /// Knowledge note (guideline, gotcha, pattern, etc.) — emitters: note_handlers.rs
     Note,
@@ -60,7 +60,7 @@ pub enum EntityType {
     Runner,
     /// System-generated alert
     Alert,
-    /// Adaptive knowledge agent — emitters: persona_handlers.rs (full CRUD + 7 link pairs + StatusChanged)
+    /// Adaptive knowledge agent — emitters: modules/personas.rs (Created, Updated, Deleted, StatusChanged, Linked)
     Persona,
     /// Emergent knowledge cluster — emitters: skill_handlers.rs (CRUD + member links + StatusChanged + split/merge)
     Skill,
@@ -72,7 +72,7 @@ pub enum EntityType {
     Episode,
     /// Edge/fusion weight preset — emitters: modules/analysis_profiles.rs (Created, Deleted)
     AnalysisProfile,
-    /// Automated plan trigger (schedule/webhook/event) — emitters: handlers.rs (Created, Updated, Deleted)
+    /// Automated plan trigger (schedule/webhook/event) — emitters: modules/event_triggers.rs, handlers.rs (Created, Updated, Deleted)
     Trigger,
     /// Graph topology constraint rule — emitters: code_handlers.rs (Created, Deleted)
     TopologyRule,

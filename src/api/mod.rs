@@ -39,7 +39,6 @@ pub mod neural_routing_handlers;
 pub mod note_handlers;
 #[cfg(test)]
 mod permission_ws_tests;
-pub mod persona_handlers;
 #[cfg(test)]
 mod plain_crud_tests;
 pub mod project_handlers;
