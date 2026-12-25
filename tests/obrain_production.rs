@@ -319,7 +319,7 @@ impl World {
             "free": s.get_task_with_full_details(self.free.id).await.unwrap(),
             "of the project": accepted(self.project.id).await.unwrap(),
             "of the second": accepted(self.second.id).await.unwrap(),
-            "with their task": s.list_every_decision().await.unwrap(),
+            "decisions": s.list_every_decision().await.unwrap(),
             "timeline": s.get_decision_timeline(None, None, None).await.unwrap(),
             "projects": s.get_decision_project_ids(&decisions).await.unwrap(),
             "commits": s.get_task_commits(self.worked.id).await.unwrap(),
@@ -713,8 +713,8 @@ async fn an_unreadable_decision_is_missed_by_name() {
     let ids: Vec<Uuid> = timeline.unwrap().iter().map(|e| e.decision.id).collect();
     assert_eq!(ids, [world.direct.id, world.replaced.id]);
     let every = store.list_every_decision().await.unwrap();
-    let every: Vec<_> = every.iter().map(|(d, task)| (d.id, *task)).collect();
-    assert_eq!(every, [(world.direct.id, None), (world.replaced.id, None)]);
+    let every: Vec<_> = every.iter().map(|d| d.id).collect();
+    assert_eq!(every, [world.direct.id, world.replaced.id]);
     let free = store.get_task_with_full_details(world.free.id).await;
     assert!(free.unwrap().unwrap().decisions.is_empty());
     store.delete_task(world.free.id).await.unwrap();
@@ -873,8 +873,8 @@ async fn an_execution_of_nothing_is_refused() {
     world.write(&store).await;
     let unknown = Uuid::new_v4();
     for (run, task, named) in [
-        (unknown, world.free.id, "son exécution de plan"),
-        (world.run.run_id, unknown, "sa tâche"),
+        (unknown, world.free.id, "Run"),
+        (world.run.run_id, unknown, "Task"),
     ] {
         let execution = AgentExecutionNode::new(run, task);
         refused(store.create_agent_execution(&execution).await, named);

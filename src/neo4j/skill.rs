@@ -333,7 +333,7 @@ impl Neo4jClient {
             .context("Failed to update Skill node")?;
 
         if result.next().await?.is_none() {
-            anyhow::bail!("Skill not found: {}", skill.id);
+            anyhow::bail!(Missing::new("Skill", skill.id));
         }
 
         Ok(())
@@ -592,12 +592,10 @@ impl Neo4jClient {
         })?;
 
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Cannot add member: skill {} or {} {} not found",
-                skill_id,
-                entity_type,
-                entity_id
-            );
+            anyhow::bail!(match self.get_skill(skill_id).await? {
+                Some(_) => Missing::new(entity_type, entity_id),
+                None => Missing::new("Skill", skill_id),
+            });
         }
 
         Ok(())
@@ -784,7 +782,7 @@ impl Neo4jClient {
         let skill = self
             .get_skill(skill_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Skill not found: {}", skill_id))?;
+            .ok_or_else(|| Missing::new("Skill", skill_id))?;
 
         // Compute adaptive energy threshold from member note distribution
         let energy_threshold = {

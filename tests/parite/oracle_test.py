@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import exceptions as admis
+import lectures
 from formes import formes, schema
 from lectures import lisible, trie
 from monde import avec_ses_notes
@@ -373,6 +374,20 @@ class Rejeu(unittest.TestCase):
         self.assertEqual(source["variable"], [".enfants[].age_secs", ".now_ms"])
         for lue, daccord in ((copie, True), (autre, False), (muette, False)):
             self.assertEqual(verdict(ROUTE, source, lue)[1], daccord, lue)
+
+    def test_un_calcul_qui_prend_chaque_fois_le_meme_temps_est_tu(self):
+        releves = []
+        for duree in (13, 3):
+            dite = {"elapsed_ms": duree, "signes": 2}
+            monde_vide = {"parametres": lambda _: str, "avec_ses_notes": lambda *_: None, "routes_lues": lambda: [ROUTE]}
+            with (tempfile.NamedTemporaryFile("w+") as monde, tempfile.NamedTemporaryFile("w+") as sortie,
+                  mock.patch.multiple(lectures, demander=lambda *_, **__: (200, dite, 1.0), **monde_vide),
+                  mock.patch("time.sleep"), contextlib.redirect_stdout(io.StringIO())):
+                monde.write('{"ids": {}}')
+                monde.flush()
+                lectures.relever("", monde.name, sortie.name)
+                releves.append(json.load(sortie)[ROUTE])
+        self.assertEqual(verdict(ROUTE, *releves)[:2], ("identique", True))
 
 
 if __name__ == "__main__":

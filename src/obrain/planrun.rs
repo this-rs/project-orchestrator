@@ -113,6 +113,7 @@ use crate::neo4j::agent_execution::{
     CostGroupBy, ExecutionType,
 };
 use crate::neo4j::traits::PlanRunStore;
+use crate::neo4j::Missing;
 use crate::runner::{
     PlanContent, PlanRunStatus, RunnerState, SignalReservation, Trigger, TriggerAuthor,
     TriggerFiring, TriggerSource, TriggerType,
@@ -921,12 +922,7 @@ impl PlanRunStore for ObrainGraphStore {
                 {
                     let etat = w.index()?;
                     if !etat.plans.par_id.contains_key(&s.plan_id) {
-                        bail!(
-                            "le plan {} n'existe pas : l'exécution {} ne peut pas s'y rattacher \
-                             (Neo4j n'écrirait rien, sans le dire)",
-                            s.plan_id,
-                            s.run_id
-                        );
+                        bail!(Missing::new("Plan", s.plan_id));
                     }
                     etat.executions.garde_reserve(
                         RUN,
@@ -951,7 +947,7 @@ impl PlanRunStore for ObrainGraphStore {
             || (),
             move |(), w: &mut Ecriture<'_>| {
                 let Some(noeud) = w.index()?.executions.runs.get(&s.run_id).map(|f| f.noeud) else {
-                    bail!("PlanRun not found: {}", s.run_id);
+                    bail!(Missing::new("Run", s.run_id));
                 };
                 let mut maj: Vec<(&'static str, Option<Value>)> = proprietes_communes_run(&s)?
                     .into_iter()
@@ -1045,12 +1041,7 @@ impl PlanRunStore for ObrainGraphStore {
                 let marque = {
                     let etat = w.index()?;
                     if !etat.plans.par_id.contains_key(&t.plan_id) {
-                        bail!(
-                            "le plan {} n'existe pas : le déclencheur {} ne peut pas s'y \
-                             rattacher (Neo4j n'écrirait rien et le rendrait comme écrit)",
-                            t.plan_id,
-                            t.id
-                        );
+                        bail!(Missing::new("Plan", t.plan_id));
                     }
                     etat.executions.garde_reserve(
                         DECLENCHEUR,
@@ -1234,12 +1225,7 @@ impl PlanRunStore for ObrainGraphStore {
                 let (noeud_declencheur, compte_avant) = {
                     let etat = w.index()?;
                     let Some(d) = etat.executions.declencheurs.get(&f.trigger_id) else {
-                        bail!(
-                            "le déclencheur {} n'existe pas : le tir {} ne peut pas être \
-                             enregistré (Neo4j n'écrirait rien, sans le dire)",
-                            f.trigger_id,
-                            f.id
-                        );
+                        bail!(Missing::new("Trigger", f.trigger_id));
                     };
                     etat.executions.garde_reserve(
                         TIR,
@@ -1599,18 +1585,11 @@ impl PlanRunStore for ObrainGraphStore {
                     let quoi = format!("l'id d'exécution {}", ae.run_id);
                     etat.executions
                         .garde_reserve(RUN, &[&ae.run_id.to_string()], &quoi)?;
-                    let run = etat.executions.runs.contains_key(&ae.run_id);
-                    if !run || etat.taches.tache(ae.task_id)?.is_none() {
-                        bail!(
-                            "l'exécution d'agent {} ne peut pas être créée : {} n'existe pas \
-                             (Neo4j n'écrirait rien, sans le dire)",
-                            ae.id,
-                            if run {
-                                format!("sa tâche {}", ae.task_id)
-                            } else {
-                                format!("son exécution de plan {}", ae.run_id)
-                            }
-                        );
+                    if !etat.executions.runs.contains_key(&ae.run_id) {
+                        bail!(Missing::new("Run", ae.run_id));
+                    }
+                    if etat.taches.tache(ae.task_id)?.is_none() {
+                        bail!(Missing::new("Task", ae.task_id));
                     }
                 }
                 let proprietes = proprietes_creation_execution(&ae);

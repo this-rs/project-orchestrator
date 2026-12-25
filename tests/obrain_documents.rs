@@ -308,20 +308,17 @@ async fn what_has_no_place_is_refused() {
     let old = pieces();
     s.create_document(&document, &old).await.unwrap();
     let of_nobody = a_document(Some(Uuid::new_v4()), "nobody.pdf", 2);
-    refused(s.create_document(&of_nobody, &[]).await, "le projet");
+    refused(s.create_document(&of_nobody, &[]).await, "Project");
     let of_no_session = Document {
         session_id: Some(Uuid::new_v4()),
         ..a_document(None, "nobody.pdf", 2)
     };
-    refused(
-        s.create_document(&of_no_session, &[]).await,
-        "la conversation",
-    );
+    refused(s.create_document(&of_no_session, &[]).await, "Session");
     let other = a_document(Some(c.project.id), "other.pdf", 3);
     let theirs = s.create_document(&other, &old[1..]).await;
     refused(theirs, "est du document");
     let missing = s.upsert_document_chunks(other.id, &pieces()).await;
-    refused(missing, "introuvable");
+    refused(missing, "not found");
     for wrong in [vec![0.0, 0.0], vec![f32::NAN, 1.0]] {
         let piece = DocumentChunk {
             embedding: Some(wrong.clone()),

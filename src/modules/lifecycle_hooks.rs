@@ -76,8 +76,12 @@ impl Read for Hooks {
 
     async fn read(&self, id: Uuid, _: NoFilter) -> Result<LifecycleHook> {
         let found = self.0.get_lifecycle_hook(id).await?;
-        found.ok_or_else(|| AppError::NotFound("Lifecycle hook not found".into()))
+        found.ok_or_else(not_found)
     }
+}
+
+fn not_found() -> AppError {
+    AppError::NotFound("Lifecycle hook not found".into())
 }
 
 impl Create for Hooks {
@@ -114,6 +118,7 @@ impl Change for Hooks {
     const CHANGED: StatusCode = StatusCode::OK;
 
     async fn change(&self, id: Uuid, req: UpdateLifecycleHookRequest) -> Result<Vec<CrudEvent>> {
+        self.0.get_lifecycle_hook(id).await?.ok_or_else(not_found)?;
         self.0.update_lifecycle_hook(id, &req).await?;
         Ok(vec![
             Self::event(id, CrudAction::Updated).with_payload(json!({"hook_id": id}))

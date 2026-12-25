@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use super::{plus_recente, Attaches, EntreeDecision, IndexDecisions};
 use crate::neo4j::models::{AffectsRelation, DecisionNode};
+use crate::neo4j::Missing;
 use crate::notes::EntityType;
 use crate::obrain::entites::{admettre, entite_du_noeud, noeuds_de, nom_du_noeud};
 use crate::obrain::vues::{aretes_de_type, texte, voisins};
@@ -172,13 +173,12 @@ impl ObrainGraphStore {
                     })
                     .transpose()?
             };
-            let Some((noeud, cibles)) = bouts.filter(|(_, cibles)| !cibles.is_empty()) else {
-                bail!(
-                    "{M}: no matching {} found for {id} (the decision {decision} or the target \
-                     entity does not exist in the graph)",
-                    genre.neo4j_label()
-                );
+            let Some((noeud, cibles)) = bouts else {
+                bail!(Missing::new("Decision", decision));
             };
+            if cibles.is_empty() {
+                bail!(Missing::new(genre.neo4j_label(), &id));
+            }
             let tenues = voisins(w.db, noeud, Direction::Outgoing, AFFECTE);
             for (cible, _) in cibles {
                 let tenue = tenues.iter().find(|(n, _)| *n == cible).map(|(_, a)| *a);
@@ -217,10 +217,8 @@ impl ObrainGraphStore {
                 aretes.map(|(_, arete)| arete).collect()
             };
             if aretes.is_empty() {
-                bail!(
-                    "{M}: no AFFECTS edge from decision {decision} to {} {id}",
-                    genre.neo4j_label()
-                );
+                let lien = format!("{decision} to {} {id}", genre.neo4j_label());
+                bail!(Missing::new("AFFECTS link from decision", lien));
             }
             for arete in aretes {
                 w.etape()?;

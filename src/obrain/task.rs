@@ -128,6 +128,7 @@ use super::{
 use crate::neo4j::models::*;
 use crate::neo4j::plan::{compute_waves_from_graph, WaveComputationResult};
 use crate::neo4j::traits::{ChampTri, SensTri, TriTaches};
+use crate::neo4j::Missing;
 use crate::plan::models::{TaskDetails, UpdateTaskRequest};
 
 pub(super) const LABEL_TACHE: &str = "Task";
@@ -1316,11 +1317,7 @@ impl ObrainGraphStore {
                         );
                     }
                     let Some(p) = etat.plans.par_id.get(&plan_id) else {
-                        bail!(
-                            "le plan {plan_id} n'existe pas : la tâche {} n'est pas créée (Neo4j \
-                             ne créerait rien et répondrait Ok ; le backend obrain le dit)",
-                            t.id
-                        );
+                        bail!(Missing::new("Plan", plan_id));
                     };
                     p.noeud
                 };

@@ -87,6 +87,7 @@ use super::task::SUPPRESSION;
 use super::vues::aretes_de_type;
 use super::{etiquettes, liens, protocolrun, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::traits::ProtocolStore;
+use crate::neo4j::Missing;
 use crate::protocol::{Protocol, ProtocolCategory, ProtocolState, ProtocolTransition};
 
 const PROTOCOLE: &str = "Protocol";
@@ -781,14 +782,11 @@ impl ObrainGraphStore {
                 let (noeud, actuel) = {
                     let etat = w.index()?;
                     let Some(f) = etat.protocoles.protocoles.get(&id) else {
-                        bail!("protocol {id} not found");
+                        bail!(Missing::new("Protocol", id));
                     };
                     if let Some(p) = projet {
                         if !etat.projets.contient(p) {
-                            bail!(
-                                "le projet {p} n'existe pas : le protocole {id} ne peut pas y être \
-                                 rattaché (Neo4j écrirait un `project_id` sans arête)"
-                            );
+                            bail!(Missing::new("Project", p));
                         }
                     }
                     (f.noeud, f.valeur.project_id)
@@ -825,12 +823,7 @@ impl ProtocolStore for ObrainGraphStore {
                     let etat = w.index()?;
                     if let Some(projet) = p.project_id {
                         if !etat.projets.contient(projet) {
-                            bail!(
-                                "le projet {projet} n'existe pas : le protocole {} ne peut pas y \
-                                 être rattaché (le backend obrain n'écrit pas un protocole \
-                                 orphelin ; Neo4j n'écrit alors rien, sans le dire)",
-                                p.id
-                            );
+                            bail!(Missing::new("Project", projet));
                         }
                     }
                     etat.protocoles
@@ -1023,12 +1016,7 @@ impl ProtocolStore for ObrainGraphStore {
                 let existant = {
                     let etat = w.index()?;
                     if !etat.protocoles.protocoles.contains_key(&s.protocol_id) {
-                        bail!(
-                            "le protocole {} n'existe pas : l'état {} ne peut pas lui être \
-                             rattaché (Neo4j n'écrit alors rien, sans le dire)",
-                            s.protocol_id,
-                            s.id
-                        );
+                        bail!(Missing::new("Protocol", s.protocol_id));
                     }
                     etat.protocoles
                         .etats
@@ -1115,12 +1103,7 @@ impl ProtocolStore for ObrainGraphStore {
                 let existant = {
                     let etat = w.index()?;
                     if !etat.protocoles.protocoles.contains_key(&t.protocol_id) {
-                        bail!(
-                            "le protocole {} n'existe pas : la transition {} ne peut pas lui \
-                             être rattachée (Neo4j n'écrit alors rien, sans le dire)",
-                            t.protocol_id,
-                            t.id
-                        );
+                        bail!(Missing::new("Protocol", t.protocol_id));
                     }
                     etat.protocoles
                         .transitions

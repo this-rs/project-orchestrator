@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::contenu::{remplacer, Contenu};
 use crate::neo4j::models::{FeatureGraphDetail, FeatureGraphNode};
+use crate::neo4j::Missing;
 use crate::obrain::code::{autour_de, Etendue};
 use crate::obrain::{Ecriture, ObrainGraphStore};
 
@@ -54,9 +55,7 @@ impl ObrainGraphStore {
         let trouvees = self
             .lire_le_graphe_indexe(move |db, etat| {
                 let e = etat.graphes.par_id.get(&id);
-                let g = &e
-                    .ok_or_else(|| anyhow!("Feature graph {id} not found"))?
-                    .graphe;
+                let g = &e.ok_or_else(|| Missing::new("Feature graph", id))?.graphe;
                 let Some(entree) = &g.entry_function else {
                     return Ok(None);
                 };

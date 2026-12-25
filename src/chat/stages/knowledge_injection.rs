@@ -569,7 +569,8 @@ async fn may_inject_referenced_decision(
 }
 
 /// Same check for decisions: only proposed/accepted decisions are injected
-/// (superseded and deprecated ones are dropped), with the recency factor.
+/// (superseded and deprecated ones are dropped), with the recency factor, and
+/// in the words that they have now: those of the search can be older.
 async fn keep_current_decisions(
     graph: &dyn crate::neo4j::traits::GraphStore,
     decisions: Vec<ScoredDecision>,
@@ -594,6 +595,8 @@ async fn keep_current_decisions(
                 return None;
             }
             scored.score *= recency_factor(decision.decided_at);
+            scored.description = decision.description;
+            scored.rationale = decision.rationale;
             Some(scored)
         })
         .collect()
@@ -2392,7 +2395,7 @@ mod tests {
         }
         let sd = |id: Uuid| ScoredDecision {
             id: id.to_string(),
-            description: String::new(),
+            description: "what the search was told once".into(),
             rationale: String::new(),
             score: 1.0,
         };
@@ -2401,10 +2404,11 @@ mod tests {
             vec![sd(accepted.id), sd(superseded.id), sd(deprecated.id)],
         )
         .await;
-        assert_eq!(
-            kept.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
-            vec![accepted.id.to_string()]
-        );
+        let [kept] = &kept[..] else {
+            panic!("only the one that holds: {kept:?}");
+        };
+        let said = [&kept.id, &kept.description, &kept.rationale];
+        assert_eq!(said, [&accepted.id.to_string(), "use A", "because"]);
     }
 
     /// T0d-bis: entity lookups (file path, symbol name) and UUID references are
@@ -4356,7 +4360,6 @@ mod tests {
                 id: decision.id.to_string(),
                 description: decision.description.clone(),
                 rationale: decision.rationale.clone(),
-                task_id: None,
                 agent: "test".to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 tags: vec![],

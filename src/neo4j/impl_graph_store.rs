@@ -1367,7 +1367,7 @@ impl DecisionStore for Neo4jClient {
         self.get_decision_embedding(decision_id).await
     }
 
-    async fn list_every_decision(&self) -> anyhow::Result<Vec<(DecisionNode, Option<Uuid>)>> {
+    async fn list_every_decision(&self) -> anyhow::Result<Vec<DecisionNode>> {
         self.list_every_decision().await
     }
 

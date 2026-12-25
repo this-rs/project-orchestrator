@@ -125,6 +125,7 @@ use crate::neo4j::models::{
     AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
 use crate::neo4j::traits::DecisionStore;
+use crate::neo4j::Missing;
 
 pub(super) mod effets;
 
@@ -451,20 +452,19 @@ impl IndexDecisions {
         self.par_id.get(&id).map(|e| &e.decision)
     }
 
-    /// What is searched of a decision, with its first task when it has one.
+    /// What is searched of a decision, with the project of its first task when it has one.
     pub(super) fn document(&self, etat: &Etat, id: Uuid) -> Result<Option<DecisionDocument>> {
         let Some(e) = self.par_id.get(&id) else {
             return Ok(None);
         };
-        let tache = e.attaches.taches.first().copied();
-        let projet = match tache {
-            Some(tache) => projet_de_la_tache(etat, tache)?,
+        let projet = match e.attaches.taches.first() {
+            Some(tache) => projet_de_la_tache(etat, *tache)?,
             None => {
                 let projet = e.attaches.projets.first();
                 projet.and_then(|projet| etat.projets.projet(*projet))
             }
         };
-        Ok(Some(DecisionDocument::of(&e.decision, tache, projet)))
+        Ok(Some(DecisionDocument::of(&e.decision, projet)))
     }
 
     /// Publish an entry returned by [`poser_proprietes_de_decision`], AFTER the
@@ -890,18 +890,14 @@ impl ObrainGraphStore {
                         Attache::Rien => None,
                         Attache::Projet(p) => {
                             let Some(n) = etat.projets.noeud_de(p) else {
-                                bail!(
-                                    "création d'une décision rattachée au projet {p} : projet \
-                                     inconnu de ce backend ; rien n'est créé"
-                                );
+                                bail!(Missing::new("Project", p));
                             };
                             attaches.projets.insert(p);
                             Some((n, APPARTIENT))
                         }
                         Attache::Tache(t) => {
                             let Some(e) = etat.taches.tache(t)? else {
-                                // The words of the reference: the route reads them (404).
-                                bail!("Failed to create decision: Task {t} not found in Neo4j");
+                                bail!(Missing::new("Task", t));
                             };
                             attaches.taches.insert(t);
                             Some((e.noeud, ECLAIRE))
@@ -1242,17 +1238,13 @@ impl DecisionStore for ObrainGraphStore {
         )
     }
 
-    async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>> {
+    async fn list_every_decision(&self) -> Result<Vec<DecisionNode>> {
         self.lire(|_, etat| {
             let idx = &etat.decisions;
             idx.signaler_les_illisibles("list_every_decision");
             let mut decisions: Vec<&EntreeDecision> = idx.par_id.values().collect();
             decisions.sort_by(|a, b| plus_recente(a, b));
-            let decrire = |e: &EntreeDecision| {
-                let tache = e.attaches.taches.iter().min().copied();
-                (e.decision.clone(), tache)
-            };
-            Ok(decisions.into_iter().map(decrire).collect())
+            Ok(decisions.iter().map(|e| e.decision.clone()).collect())
         })
     }
 

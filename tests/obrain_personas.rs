@@ -319,19 +319,16 @@ async fn what_a_persona_knows_follows_the_code() {
 
     // What is not there is not linked, and says so.
     for (persona, file) in [(p.id, "/nowhere.rs"), (Uuid::new_v4(), c.usage.as_str())] {
-        refused(s.add_persona_file(persona, file, 0.5).await, "introuvable");
+        refused(s.add_persona_file(persona, file, 0.5).await, "not found");
     }
-    refused(
-        s.add_persona_skill(p.id, Uuid::new_v4()).await,
-        "introuvable",
-    );
+    refused(s.add_persona_skill(p.id, Uuid::new_v4()).await, "not found");
     refused(
         s.set_persona_feature_graph(p.id, Uuid::new_v4()).await,
-        "introuvable",
+        "not found",
     );
     let weightless = s.add_persona_file(p.id, &c.usage, f64::NAN).await;
     refused(weightless, "non fini");
-    refused(s.merge_personas(p.id, Uuid::new_v4()).await, "introuvable");
+    refused(s.merge_personas(p.id, Uuid::new_v4()).await, "not found");
     assert!(files_of(&s, p.id).await.is_empty());
 }
 

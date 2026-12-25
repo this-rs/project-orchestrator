@@ -3,7 +3,6 @@
 use crate::neo4j::traits::*;
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::client::MeiliClient;
 use crate::neo4j::models::{DecisionNode, FunctionNode, ProjectNode};
@@ -46,11 +45,6 @@ pub struct DecisionDocument {
     pub id: String,
     pub description: String,
     pub rationale: String,
-    /// The task the decision belongs to, if any. `None` for a decision taken
-    /// outside any plan: an empty string would be a task id that names nothing,
-    /// and would look like a real one to every filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
     pub agent: String,
     pub timestamp: String,
     pub tags: Vec<String>,
@@ -174,13 +168,12 @@ impl CodeDocument {
 }
 
 impl DecisionDocument {
-    /// What is searched of a decision, with the task that recorded it and the project that it is of.
-    pub fn of(decision: &DecisionNode, task: Option<Uuid>, project: Option<&ProjectNode>) -> Self {
+    /// What is searched of a decision, with the project that it is of.
+    pub fn of(decision: &DecisionNode, project: Option<&ProjectNode>) -> Self {
         Self {
             id: decision.id.to_string(),
             description: decision.description.clone(),
             rationale: decision.rationale.clone(),
-            task_id: task.map(|t| t.to_string()),
             agent: decision.decided_by.clone(),
             timestamp: decision.decided_at.to_rfc3339(),
             tags: vec![],
@@ -295,7 +288,6 @@ mod tests {
             id: "dec-1".to_string(),
             description: "Use async/await".to_string(),
             rationale: "Better performance".to_string(),
-            task_id: Some("task-1".to_string()),
             agent: "claude".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             tags: vec!["architecture".to_string()],
@@ -318,7 +310,6 @@ mod tests {
             "id": "dec-1",
             "description": "Test",
             "rationale": "Test reason",
-            "task_id": "task-1",
             "agent": "test",
             "timestamp": "2024-01-01",
             "tags": []

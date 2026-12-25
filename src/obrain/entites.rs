@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub(super) use super::etiquettes::de as etiquette;
 use super::vues::{noeud_de_cet_id, texte};
 use super::{Etat, NonPorte};
+use crate::neo4j::Missing;
 use crate::notes::EntityType;
 
 /// Whether the domain of this entity is ported.
@@ -208,11 +209,9 @@ pub(super) fn admettre(methode: &'static str, genre: &EntityType, id: &str) -> R
         )));
     }
     let canonique = || id.parse::<Uuid>().is_ok_and(|u| u.to_string() == id);
+    // Another way to write an identifier names nothing, as in Neo4j: a node would have two links.
     if a_un_uuid(genre) && !canonique() {
-        bail!(
-            "identifiant d'entité non canonique « {id} » pour `{genre}` (attendu : UUID en \
-             minuscules, avec tirets) : refusé pour qu'un même nœud ne reçoive pas deux liens"
-        );
+        bail!(Missing::new(genre.neo4j_label(), id));
     }
     Ok(())
 }

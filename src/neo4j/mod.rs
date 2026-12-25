@@ -80,7 +80,7 @@ pub use models::*;
 pub use segment::Neo4jSegmentStore;
 pub use traits::{
     AnalyticsStore, AuthStore, ChampTri, ChatStore, CodeStore, CommitStore, DecisionStore,
-    FeatureGraphStore, FederationStore, GraphStore, NoteStore, PersonaStore, PlanRunStore,
+    FeatureGraphStore, FederationStore, GraphStore, Missing, NoteStore, PersonaStore, PlanRunStore,
     PlanStore, ProjectStore, ProtocolRunStore, ProtocolStore, ReleaseStore, SensTri, SharingStore,
     SkillStore, StoreCapabilities, TriTaches, TriggerStore, WorkspaceStore,
 };

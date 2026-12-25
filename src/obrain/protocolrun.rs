@@ -108,6 +108,7 @@ use super::protocol::{
 use super::{etiquettes, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::protocol::ProducedArtefact;
 use crate::neo4j::traits::ProtocolRunStore;
+use crate::neo4j::Missing;
 use crate::protocol::{ProtocolRun, RunStatus, RuntimeState, StateVisit};
 
 const RUN: &str = "ProtocolRun";
@@ -623,11 +624,7 @@ impl ProtocolRunStore for ObrainGraphStore {
                 {
                     let etat = w.index()?;
                     if !etat.protocoles.protocoles.contains_key(&r.protocol_id) {
-                        bail!(
-                            "le protocole {} n'existe pas : le run {} ne peut pas s'y rattacher",
-                            r.protocol_id,
-                            r.id
-                        );
+                        bail!(Missing::new("Protocol", r.protocol_id));
                     }
                     if etat.runs.runs.contains_key(&r.id) {
                         bail!("un run d'id {} existe déjà", r.id);
@@ -678,7 +675,7 @@ impl ProtocolRunStore for ObrainGraphStore {
                     let (noeud, ancien) = {
                         let etat = w.index()?;
                         let Some(f) = etat.runs.runs.get(&r.id) else {
-                            bail!("ProtocolRun not found: {}", r.id);
+                            bail!(Missing::new("Protocol run", r.id));
                         };
                         if f.valeur.version != r.version {
                             bail!(
@@ -1097,20 +1094,10 @@ impl ProtocolRunStore for ObrainGraphStore {
                 {
                     let etat = w.index()?;
                     if !etat.runs.runs.contains_key(&s.run_id) {
-                        bail!(
-                            "le run {} n'existe pas : l'état d'exécution {} ne peut pas s'y \
-                             rattacher (Neo4j n'écrit alors rien, sans le dire)",
-                            s.run_id,
-                            s.id
-                        );
+                        bail!(Missing::new("Protocol run", s.run_id));
                     }
                     if !etat.protocoles.etats.contains_key(&s.generated_by) {
-                        bail!(
-                            "l'état de protocole {} n'existe pas : il ne peut pas générer \
-                             l'état d'exécution {} (Neo4j n'écrit alors rien, sans le dire)",
-                            s.generated_by,
-                            s.id
-                        );
+                        bail!(Missing::new("Protocol state", s.generated_by));
                     }
                     if etat.runs.etats.contains_key(&s.id) {
                         bail!("un état d'exécution d'id {} existe déjà", s.id);
@@ -1256,7 +1243,10 @@ mod tests {
         let mut orphelin = run(&p, None, 10);
         orphelin.protocol_id = Uuid::new_v4();
         let e = store.create_protocol_run(&orphelin).await.unwrap_err();
-        assert!(e.to_string().contains("n'existe pas"));
+        assert_eq!(
+            e.downcast::<Missing>().unwrap(),
+            Missing::new("Protocol", orphelin.protocol_id)
+        );
     }
 
     #[tokio::test]

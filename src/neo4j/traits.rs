@@ -30,6 +30,18 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// What a call names is not there, and nothing was written. The API answers 404 with these words, where any other failure of
+/// a store is a 500 that says nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Missing(String);
+
+impl Missing {
+    pub fn new(what: &str, named: impl std::fmt::Display) -> Self {
+        Self(format!("{what} {named} not found"))
+    }
+}
+
 /// Manifest of the storage capabilities an adapter actually provides.
 ///
 /// Each flag describes one concrete feature of the underlying engine. Adapters
@@ -1413,9 +1425,8 @@ pub trait DecisionStore: Send + Sync {
     /// Retrieve the stored vector embedding for a Decision node
     async fn get_decision_embedding(&self, decision_id: Uuid) -> Result<Option<Vec<f32>>>;
 
-    /// Every decision of the base, once, the latest first; with the task that recorded it (the least of them when there
-    /// are several), if any.
-    async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>>;
+    /// Every decision of the base, once, the latest first.
+    async fn list_every_decision(&self) -> Result<Vec<DecisionNode>>;
 
     /// Get all Decision IDs that have no embedding yet (for backfill)
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>>;

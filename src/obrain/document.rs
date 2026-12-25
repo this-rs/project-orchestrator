@@ -51,6 +51,7 @@ use super::vues::{aretes_de_type, texte, voisins};
 use super::{etiquettes, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::document::{format_from_str, Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::unsigned::unsigned;
+use crate::neo4j::Missing;
 use crate::notes::EntityType;
 
 const LABEL: &str = "Document";
@@ -417,17 +418,10 @@ impl ObrainGraphStore {
                 let projet = d.project_id.map(|id| (id, etat.projets.noeud_de(id)));
                 let session = d.session_id.map(|id| (id, etat.chat.noeud_de_session(id)));
                 let mut porteurs = Vec::new();
-                for (genre, porteur) in [("le projet", projet), ("la conversation", session)] {
-                    let Some((id, noeud)) = porteur else {
-                        continue;
-                    };
-                    porteurs.push(noeud.ok_or_else(|| {
-                        anyhow!(
-                            "{genre} {id} n'existe pas : le document {} n'y serait jamais listé, il \
-                             n'est pas écrit",
-                            d.filename
-                        )
-                    })?);
+                for (genre, porteur) in [("Project", projet), ("Session", session)] {
+                    if let Some((id, noeud)) = porteur {
+                        porteurs.push(noeud.ok_or_else(|| Missing::new(genre, id))?);
+                    }
                 }
                 let fiche = etat.documents.par_id.get(&d.id);
                 let morceaux = fiche.map(|f| f.morceaux.clone()).unwrap_or_default();
@@ -501,7 +495,7 @@ impl ObrainGraphStore {
                 let etat = w.index()?;
                 refuser_ceux_d_un_autre(&etat.documents, document, &morceaux)?;
                 let fiche = etat.documents.par_id.get(&document);
-                let fiche = fiche.ok_or_else(|| anyhow!("document {document} introuvable"))?;
+                let fiche = fiche.ok_or_else(|| Missing::new("Document", document))?;
                 (fiche.noeud, fiche.morceaux.clone())
             };
             w.verifier_vivants(&[noeud], "morceaux d'un document")?;

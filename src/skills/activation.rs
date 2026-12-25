@@ -1544,17 +1544,14 @@ pub async fn auto_anchor_decision(
             path.clone()
         };
 
-        if let Err(e) = graph_store
-            .add_decision_affects(decision.id, "File", &resolved_path, None)
-            .await
-        {
-            tracing::debug!(
-                decision_id = %decision.id,
-                path = %resolved_path,
-                "Auto-anchor decision skipped (file may not exist in graph): {}",
-                e
-            );
-            continue;
+        let linked = graph_store.add_decision_affects(decision.id, "File", &resolved_path, None);
+        match linked.await {
+            Ok(()) => {}
+            Err(why) if why.is::<crate::neo4j::Missing>() => {
+                tracing::debug!(decision_id = %decision.id, %why, "a decision names a file that the code does not have");
+                continue;
+            }
+            Err(why) => return Err(why),
         }
         anchored += 1;
     }
@@ -4419,95 +4416,38 @@ mod tests {
     // Decision auto-anchoring tests
     // =========================================================================
 
+    /// Each file once, wherever the decision names it, and under the root of its project when that is known.
     #[tokio::test]
-    async fn test_auto_anchor_decision_extracts_paths() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = make_test_decision(
-            Uuid::new_v4(),
-            "Modify `src/neo4j/client.rs` to add the method",
-            "Use src/api/handlers.rs for the endpoint",
-        );
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        // MockGraphStore.add_decision_affects returns Ok(()) so both paths should anchor
-        assert_eq!(result.unwrap(), 2);
+    async fn a_decision_is_linked_to_the_files_that_it_names() {
+        let root = Some("/tmp/project/");
+        let (client, handlers) = ("src/neo4j/client.rs", "src/api/handlers.rs");
+        let under = |file: &str| format!("/tmp/project/{file}");
+        for (description, chosen, root, files) in [
+            (client, handlers, root, vec![under(handlers), under(client)]),
+            (client, client, root, vec![under(client)]),
+            (client, "Direct edit", None, vec![client.to_string()]),
+            ("A better algorithm for sorting", "Quicksort", root, vec![]),
+        ] {
+            let store = crate::neo4j::mock::MockGraphStore::new();
+            let description = format!("Modify `{description}` for the query");
+            let decision = make_test_decision(Uuid::new_v4(), &description, chosen);
+            let kept = (decision.id, decision.clone());
+            store.decisions.write().await.extend([kept]);
+            let count = auto_anchor_decision(&store, &decision, root).await;
+            assert_eq!(count.unwrap(), files.len());
+            let linked = store.list_decision_affects(decision.id).await.unwrap();
+            let linked: Vec<String> = linked.into_iter().map(|it| it.entity_id).collect();
+            assert_eq!(linked, files);
+        }
     }
 
+    /// What the base does not have is left out: it stops nothing.
     #[tokio::test]
-    async fn test_auto_anchor_decision_no_paths() {
+    async fn a_decision_that_is_gone_is_linked_to_nothing() {
         let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = make_test_decision(
-            Uuid::new_v4(),
-            "Use a better algorithm for sorting",
-            "Quicksort",
-        );
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_auto_anchor_decision_deduplicates() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = DecisionNode {
-            id: Uuid::new_v4(),
-            description: "Modify src/neo4j/client.rs for the query".to_string(),
-            rationale: "src/neo4j/client.rs is the central file".to_string(),
-            alternatives: vec![],
-            chosen_option: Some("Update src/neo4j/client.rs directly".to_string()),
-            decided_by: "test".to_string(),
-            decided_at: Utc::now(),
-            status: crate::neo4j::models::DecisionStatus::Accepted,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        };
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        // Same path in description, rationale, and chosen_option → deduplicated to 1
-        assert_eq!(result.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_auto_anchor_decision_without_root_path() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = make_test_decision(
-            Uuid::new_v4(),
-            "Modify `src/neo4j/client.rs`",
-            "Direct edit",
-        );
-
-        let result = auto_anchor_decision(&store, &decision, None).await;
-        assert!(result.is_ok());
-        // Should still work, using relative path as-is
-        assert_eq!(result.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_auto_anchor_decision_empty_rationale() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = DecisionNode {
-            id: Uuid::new_v4(),
-            description: "Modify `src/api/handlers.rs`".to_string(),
-            rationale: String::new(),
-            alternatives: vec![],
-            chosen_option: None,
-            decided_by: "test".to_string(),
-            decided_at: Utc::now(),
-            status: crate::neo4j::models::DecisionStatus::Proposed,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        };
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 1);
+        let gone = make_test_decision(Uuid::new_v4(), "Modify `src/neo4j/client.rs`", "");
+        let linked = auto_anchor_decision(&store, &gone, None).await;
+        assert_eq!(linked.unwrap(), 0);
     }
 
     // =========================================================================

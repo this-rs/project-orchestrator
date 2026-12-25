@@ -102,6 +102,7 @@ use crate::graph::models::{
 };
 use crate::neo4j::models::*;
 use crate::neo4j::traits::AnalyticsStore;
+use crate::neo4j::Missing;
 use crate::profile::{UserProfile, WorksOnRelation};
 
 const PROFIL: &str = "AnalysisProfile";
@@ -801,11 +802,7 @@ impl ObrainGraphStore {
                             .ok()
                             .is_some_and(|u| etat.projets.noeud_de(u).is_some());
                         if !existe {
-                            bail!(
-                                "le projet {pid} n'existe pas : le profil {} n'est pas créé (Neo4j \
-                                 ne créerait rien et répondrait Ok ; le backend obrain le dit)",
-                                p.id
-                            );
+                            bail!(Missing::new("Project", pid));
                         }
                     }
                 }
@@ -940,11 +937,7 @@ impl ObrainGraphStore {
                     etat.analyse.garde(UTILISATEUR, &["user_id", &p.user_id])?;
                     match etat.analyse.utilisateurs.get(&p.user_id) {
                         Some(f) => f.noeud,
-                        None => bail!(
-                            "le profil utilisateur « {} » n'existe pas : rien n'est écrit (Neo4j \
-                             ne ferait rien et répondrait Ok ; le backend obrain le dit)",
-                            p.user_id
-                        ),
+                        None => bail!(Missing::new("User profile", &p.user_id)),
                     }
                 };
                 let champs = vec![

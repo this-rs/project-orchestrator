@@ -97,6 +97,7 @@ use super::{
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neo4j::models::DecisionNode;
 use crate::neo4j::traits::SkillStore;
+use crate::neo4j::Missing;
 use crate::neurons::activation::{ActivatedNote, ActivationSource};
 use crate::notes::Note;
 use crate::skills::registry::PublishedSkill;
@@ -1036,7 +1037,7 @@ impl SkillStore for ObrainGraphStore {
             move |s, w: &mut Ecriture<'_>| {
                 let proprietes = proprietes_mutables(&s)?;
                 let Some(ancienne) = entree(w, s.id)? else {
-                    bail!("Skill not found: {}", s.id);
+                    bail!(Missing::new("Skill", s.id));
                 };
                 // New values, and the old ones they replace or remove.
                 for (cle, valeur) in proprietes {
@@ -1423,7 +1424,7 @@ impl SkillStore for ObrainGraphStore {
                 .skills
                 .par_id
                 .get(&skill_id)
-                .ok_or_else(|| anyhow!("Skill not found: {skill_id}"))?;
+                .ok_or_else(|| Missing::new("Skill", skill_id))?;
             refus_si_membre_illisible("SkillStore::activate_skill", e)?;
             // Current knowledge only, read on the RAW node as Neo4j's query does
             // (`n.energy IS NOT NULL AND n.status IN ['active', 'needs_review'] AND

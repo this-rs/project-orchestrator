@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use super::{EntreePersona, ETEND, MAITRISE, PORTEE, SAIT, SUIT, UTILISE};
 use crate::neo4j::models::{PersonaSubgraph, PersonaSubgraphStats, PersonaWeightedRelation};
+use crate::neo4j::Missing;
 use crate::notes::EntityType;
 use crate::obrain::code::changements::changent_avec;
 use crate::obrain::entites::{entite_du_noeud, etiquette, noeud_de, noeuds_de};
@@ -285,7 +286,7 @@ impl ObrainGraphStore {
     /// A persona that is there, for a write.
     fn persona_tenue(etat: &Etat, id: Uuid) -> Result<&EntreePersona> {
         let e = etat.personas.par_id.get(&id);
-        e.ok_or_else(|| anyhow!("persona {id} introuvable : aucun lien n'est écrit"))
+        Ok(e.ok_or_else(|| Missing::new("Persona", id))?)
     }
 
     pub(super) async fn lier_la_persona(&self, persona: Uuid, lien: Lien) -> Result<()> {
@@ -301,11 +302,7 @@ impl ObrainGraphStore {
                 (e.noeud, designes(w.db, &etat, e.persona.project_id, &lien)?)
             };
             if cibles.is_empty() {
-                bail!(
-                    "{} {} introuvable : la persona {persona} n'y est pas liée",
-                    lien.genre,
-                    lien.id
-                );
+                bail!(Missing::new(lien.genre.neo4j_label(), &lien.id));
             }
             tracer(w, noeud, &cibles, &lien)
         })
@@ -342,12 +339,7 @@ impl ObrainGraphStore {
                 };
                 let cible = graphe.map(|id| {
                     let graphe = noeud_de(w.db, &etat, &EntityType::FeatureGraph, &id.to_string())?;
-                    graphe.ok_or_else(|| {
-                        anyhow!(
-                            "graphe de fonctionnalités {id} introuvable : la portée de la persona \
-                             {persona} n'est pas changée"
-                        )
-                    })
+                    Ok::<_, anyhow::Error>(graphe.ok_or_else(|| Missing::new("Feature graph", id))?)
                 });
                 (noeud, cible.transpose()?)
             };
@@ -401,7 +393,7 @@ impl ObrainGraphStore {
     pub(super) async fn sous_graphe_de_la_persona(&self, id: Uuid) -> Result<PersonaSubgraph> {
         self.lire_le_graphe_indexe(move |db, etat| {
             let e = etat.personas.par_id.get(&id);
-            let e = e.ok_or_else(|| anyhow!("Persona {id} not found"))?;
+            let e = e.ok_or_else(|| Missing::new("Persona", id))?;
             sous_graphe(db, etat, e)
         })
         .await

@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{act, add, create, delete, list, read, remove, run, said, serve, update, within};
+use super::{
+    act, add, create, delete, list, read, remove, run, said, serve, there, update, within, Thing,
+};
 use super::{
     Act, Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Remove, Resource, Result, Run,
     Served, Update, Written,
@@ -473,6 +475,7 @@ impl Add for Files {
     async fn add(&self, persona: Uuid, known: KnownFile) -> Result<Vec<CrudEvent>> {
         let (path, weight) = (&known.file_path, known.weight.clamp(0.0, 1.0));
         said("file_path", path)?;
+        there(&*self.0, &[(Thing::Persona, persona)]).await?;
         self.0.add_persona_file(persona, path, weight).await?;
         Ok(vec![linked(persona, EntityType::Resource, path)])
     }
@@ -512,6 +515,7 @@ impl Add for Functions {
     async fn add(&self, persona: Uuid, known: KnownFunction) -> Result<Vec<CrudEvent>> {
         let (name, weight) = (&known.function_name, known.weight.clamp(0.0, 1.0));
         said("function_name", name)?;
+        there(&*self.0, &[(Thing::Persona, persona)]).await?;
         self.0.add_persona_function(persona, name, weight).await?;
         Ok(vec![linked(persona, EntityType::Resource, name)])
     }
@@ -562,6 +566,11 @@ impl Add for Uses {
 
     async fn add(&self, (persona, id): (Uuid, Uuid), req: HowMuch) -> Result<Vec<CrudEvent>> {
         let weight = req.weight.clamp(0.0, 1.0);
+        let used = match self.1 {
+            Used::Note => Thing::Note,
+            Used::Decision => Thing::Decision,
+        };
+        there(&*self.0, &[(Thing::Persona, persona), (used, id)]).await?;
         match self.1 {
             Used::Note => self.0.add_persona_note(persona, id, weight).await?,
             Used::Decision => self.0.add_persona_decision(persona, id, weight).await?,
@@ -615,6 +624,13 @@ impl Act for Link {
 
     async fn act(&self, (persona, id): (Uuid, Uuid)) -> Result<Written<StatusCode>> {
         let store = &self.0;
+        let to = match self.1 {
+            To::Skill => Thing::Skill,
+            To::Protocol => Thing::Protocol,
+            To::Parent => Thing::Persona,
+            To::FeatureGraph => Thing::FeatureGraph,
+        };
+        there(&**store, &[(Thing::Persona, persona), (to, id)]).await?;
         match self.1 {
             To::Skill => store.add_persona_skill(persona, id).await?,
             To::Protocol => store.add_persona_protocol(persona, id).await?,

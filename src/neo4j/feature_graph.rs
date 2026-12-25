@@ -122,11 +122,7 @@ impl Neo4jClient {
 
     pub async fn create_feature_graph(&self, fg: &FeatureGraphNode) -> Result<()> {
         let made = self.execute_with_params(creation(fg)).await?;
-        anyhow::ensure!(
-            !made.is_empty(),
-            "Project {} not found: a feature graph goes under one",
-            fg.project_id
-        );
+        anyhow::ensure!(!made.is_empty(), Missing::new("Project", fg.project_id));
         Ok(())
     }
 
@@ -845,7 +841,7 @@ impl Neo4jClient {
     /// graph stays as it is, and this fails.
     pub async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>> {
         let graph = self.get_feature_graph(id).await?;
-        let graph = graph.ok_or_else(|| anyhow::anyhow!("Feature graph {id} not found"))?;
+        let graph = graph.ok_or_else(|| Missing::new("Feature graph", id))?;
         let Some(entry) = &graph.entry_function else {
             return Ok(None);
         };

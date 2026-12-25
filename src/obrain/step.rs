@@ -31,6 +31,7 @@ use super::task::{
 };
 use super::{Ecriture, NonPorte, ObrainGraphStore};
 use crate::neo4j::models::{StepNode, StepStatus};
+use crate::neo4j::Missing;
 use crate::plan::models::UpdateStepRequest;
 
 pub(super) fn nom_statut(s: &StepStatus) -> &'static str {
@@ -158,11 +159,7 @@ impl ObrainGraphStore {
                         );
                     }
                     let Some(t) = idx.tache(task_id)? else {
-                        bail!(
-                            "la tâche {task_id} n'existe pas : l'étape {} n'est pas créée (Neo4j \
-                             ne créerait rien et répondrait Ok ; le backend obrain le dit)",
-                            s.id
-                        );
+                        bail!(Missing::new("Task", task_id));
                     };
                     t.noeud
                 };

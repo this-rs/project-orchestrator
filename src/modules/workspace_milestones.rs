@@ -23,7 +23,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::milestones::{by_plan, MilestonePlan, MilestoneProgress};
-use super::{add, create, delete, list, read, read_id, serve, update, workspace};
+use super::{add, create, delete, list, read, read_id, serve, there, update, workspace, Thing};
 use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
@@ -416,6 +416,8 @@ impl Add for Tasks {
     async fn add(&self, milestone: String, req: AddTaskRequest) -> Result<Vec<CrudEvent>> {
         let milestone = read_id(&milestone, "milestone")?;
         let task = read_id(&req.task_id, "task")?;
+        let named = [(Thing::WorkspaceMilestone, milestone), (Thing::Task, task)];
+        there(&*self.0, &named).await?;
         self.0
             .add_task_to_workspace_milestone(milestone, task)
             .await?;
@@ -447,6 +449,8 @@ impl Add for Plans {
     async fn add(&self, milestone: String, req: AddPlanRequest) -> Result<Vec<CrudEvent>> {
         let milestone = read_id(&milestone, "milestone")?;
         let plan = read_id(&req.plan_id, "plan")?;
+        let named = [(Thing::WorkspaceMilestone, milestone), (Thing::Plan, plan)];
+        there(&*self.0, &named).await?;
         self.0
             .link_plan_to_workspace_milestone(plan, milestone)
             .await?;

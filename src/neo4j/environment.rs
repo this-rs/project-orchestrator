@@ -239,10 +239,7 @@ impl Neo4jClient {
 
         let rows = self.execute_with_params(q).await?;
         if rows.is_empty() {
-            bail!(
-                "Cannot create deployment: environment {} not found",
-                dep.environment_id
-            );
+            bail!(Missing::new("Environment", dep.environment_id));
         }
 
         if let Some(sha) = dep.commit_sha.as_deref().filter(|s| !s.is_empty()) {
