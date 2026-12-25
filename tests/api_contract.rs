@@ -15324,18 +15324,32 @@ struct Browser {
     /// The last cookie, with what the browser is told of it.
     given: String,
     who: String,
+    /// Where the last answer sends it, and the session of the tools that it opened.
+    sent_to: String,
+    session: String,
 }
 
 impl Browser {
     /// On a server whose accounts are those of `auth`.
     async fn on(graph: &Arc<MockGraphStore>, auth: Option<AuthConfig>) -> Self {
+        Self::on_one_that_is_set(graph, auth, |_| ()).await
+    }
+
+    async fn on_one_that_is_set(
+        graph: &Arc<MockGraphStore>,
+        auth: Option<AuthConfig>,
+        set: impl FnOnce(&mut api::handlers::ServerState),
+    ) -> Self {
         let state = mock_app_state_with_graph(graph.clone());
-        let state = test_helpers::server_state_with(state, None, auth).await;
+        let mut state = test_helpers::server_state_with(state, None, auth).await;
+        set(Arc::get_mut(&mut state).unwrap());
         Self {
             app: api::routes::create_router(state),
             cookie: String::new(),
             given: String::new(),
             who: String::new(),
+            sent_to: String::new(),
+            session: String::new(),
         }
     }
 
@@ -15348,14 +15362,58 @@ impl Browser {
         let cookie = self.cookie.parse().unwrap();
         request.headers_mut().insert("cookie", cookie);
         let answer = self.app.clone().oneshot(request).await.unwrap();
-        if let Some(given) = answer.headers().get("set-cookie") {
-            self.given = given.to_str().unwrap().to_string();
-            self.cookie = self.given.split(';').next().unwrap().to_string();
+        let told = |name: &str| {
+            let told = answer.headers().get(name);
+            told.map(|it| it.to_str().unwrap().to_string())
+        };
+        if let Some(given) = told("set-cookie") {
+            self.cookie = given.split(';').next().unwrap().to_string();
+            self.given = given;
         }
+        self.sent_to = told("location").unwrap_or_default();
+        self.session = told("mcp-session-id").unwrap_or(std::mem::take(&mut self.session));
         let status = answer.status().as_u16();
         let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
         let body = body.unwrap();
-        (status, serde_json::from_slice(&body).unwrap_or_default())
+        let text = || Value::from(String::from_utf8_lossy(&body).into_owned());
+        let said = match body.is_empty() {
+            true => Value::Null,
+            false => serde_json::from_slice(&body).unwrap_or_else(|_| text()),
+        };
+        (status, said)
+    }
+
+    /// As a form of a page is sent.
+    async fn fills(&mut self, uri: &str, says: &[(&str, &str)]) -> (u16, Value) {
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(says)
+            .finish();
+        let request = Request::post(uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form));
+        self.sends(request.unwrap()).await
+    }
+
+    /// A message of MCP, in the session that `initialize` opened.
+    async fn calls(&mut self, method: &str, params: Value) -> (u16, Value) {
+        let says = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params});
+        let mut request = test_helpers::asks(&self.who, "POST", "/mcp", Some(&says));
+        if !self.session.is_empty() {
+            let session = self.session.parse().unwrap();
+            request.headers_mut().insert("mcp-session-id", session);
+        }
+        self.sends(request).await
+    }
+
+    /// Calls a tool: whether it failed, and what it says.
+    async fn uses(&mut self, tool: &str, asked: Value) -> (bool, String) {
+        let asked = json!({"name": tool, "arguments": asked});
+        let (status, says) = self.calls("tools/call", asked).await;
+        assert_eq!(status, 200, "{says}");
+        let done = &says["result"];
+        let text = done["content"][0]["text"].as_str();
+        let text = text.unwrap_or_else(|| panic!("{says}")).to_string();
+        (done["isError"].as_bool().unwrap_or(false), text)
     }
 
     /// Signs in, and asks with the token that comes with it.
@@ -15955,4 +16013,346 @@ async fn the_tokens_of_the_tools() {
     assert_eq!(tool.asks("GET", "/auth/me", None).await.0, 401);
     let gone = error(StatusCode::NOT_FOUND, "No such MCP token");
     assert_eq!(browser.asks("DELETE", &one, None).await, gone);
+}
+
+/// Another server, claude.ai for one, that a person lets use the tools.
+struct Program {
+    id: String,
+    verifier: &'static str,
+}
+
+impl Program {
+    const WAITS_AT: &'static str = "https://program.example.com/back?of=po";
+
+    async fn registers(browser: &mut Browser) -> Self {
+        let says = json!({"client_name": " <b>Claude</b> ", "redirect_uris": [Self::WAITS_AT]});
+        let (status, known) = browser.asks("POST", "/oauth/register", Some(says)).await;
+        assert_eq!(status, 201, "{known}");
+        let id = known["client_id"].as_str().unwrap().to_string();
+        let whole = json!({
+            "client_id": id, "client_name": "<b>Claude</b>", "redirect_uris": [Self::WAITS_AT],
+            "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"],
+            "response_types": ["code"], "client_id_issued_at": known["client_id_issued_at"],
+        });
+        assert_eq!(known, whole);
+        let verifier = "a-verifier-that-nobody-else-knows-0123456789";
+        Self { id, verifier }
+    }
+
+    /// Where it sends the person who wants to connect it.
+    fn asks(&self, scope: &str) -> String {
+        let challenge = auth::native_login::s256_challenge(self.verifier);
+        let asked = [
+            ("response_type", "code"),
+            ("client_id", &self.id),
+            ("redirect_uri", Self::WAITS_AT),
+            ("state", "its own"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("scope", scope),
+        ];
+        let asked = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(asked)
+            .finish();
+        format!("/oauth/authorize?{asked}")
+    }
+
+    /// The person reads the page, and presses a button: what comes back to the program.
+    async fn is_answered(&self, person: &mut Browser, scope: &str, button: &str) -> Vec<String> {
+        let (status, page) = person.asks("GET", &self.asks(scope), None).await;
+        assert_eq!(status, 200, "{page}");
+        let page = page.as_str().unwrap();
+        assert!(page.contains("&lt;b&gt;Claude&lt;/b&gt;"), "{page}");
+        assert!(page.contains("<code>https://program.example.com</code>"));
+        let can = match scope {
+            "mcp:read" => "can\nread everything",
+            _ => "can\nread and modify everything",
+        };
+        assert!(page.contains(can), "{page}");
+        let carried = page.split("name=\"consent_token\" value=\"").nth(1);
+        let carried = carried.unwrap().split('"').next().unwrap();
+        let answer = [("consent_token", carried), ("decision", button)];
+        let (status, says) = person.fills("/oauth/authorize", &answer).await;
+        assert_eq!(status, 303, "{says}");
+        let back = url::Url::parse(&person.sent_to).unwrap();
+        assert!(person.sent_to.starts_with(Self::WAITS_AT));
+        let told = back.query_pairs();
+        told.map(|(name, value)| format!("{name}={value}"))
+            .collect()
+    }
+
+    async fn is_let_in(&self, person: &mut Browser, scope: &str) -> Browser {
+        let back = self.is_answered(person, scope, "approve").await;
+        let code = back[1].strip_prefix("code=").unwrap().to_string();
+        let (status, given) = self.exchanges(person, &code, self.verifier).await;
+        assert_eq!(status, 200, "{given}");
+        let mut itself = person.clone();
+        itself.cookie = String::new();
+        itself.who = format!("Bearer {}", given["access_token"].as_str().unwrap());
+        itself
+    }
+
+    async fn exchanges(&self, over: &mut Browser, code: &str, verifier: &str) -> (u16, Value) {
+        let says = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", &self.id),
+            ("redirect_uri", Self::WAITS_AT),
+            ("code_verifier", verifier),
+        ];
+        over.fills("/oauth/token", &says).await
+    }
+}
+
+/// How OAuth says no.
+fn oauth_error(error: &str, why: &str) -> (u16, Value) {
+    (400, json!({"error": error, "error_description": why}))
+}
+
+#[tokio::test]
+async fn a_program_asks_a_person_for_the_tools() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut person = Browser::on_one_that_is_set(&graph, Some(with_passwords()), |server| {
+        server.remote_mcp.enabled = true;
+        server.public_url = Some("https://po.example.com/".into());
+    })
+    .await;
+    let place = "https://po.example.com";
+    let (_, gives) = person
+        .asks("GET", "/.well-known/oauth-authorization-server", None)
+        .await;
+    let says = json!({
+        "issuer": place, "authorization_endpoint": format!("{place}/oauth/authorize"),
+        "token_endpoint": format!("{place}/oauth/token"),
+        "registration_endpoint": format!("{place}/oauth/register"),
+        "response_types_supported": ["code"], "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["mcp:read", "mcp:write"],
+    });
+    assert_eq!(gives, says);
+    let (_, given) = person
+        .asks("GET", "/.well-known/oauth-protected-resource", None)
+        .await;
+    let says = json!({
+        "resource": format!("{place}/mcp"), "authorization_servers": [place],
+        "bearer_methods_supported": ["header"], "scopes_supported": ["mcp:read", "mcp:write"],
+    });
+    assert_eq!(given, says);
+
+    // Whoever comes says who they are, and where they wait: over HTTPS, or on the machine of the person.
+    let register = "/oauth/register";
+    let nowhere = person.asks("POST", register, Some(json!({}))).await;
+    let why = "redirect_uris is required";
+    assert_eq!(nowhere, oauth_error("invalid_client_metadata", why));
+    for (at, can) in [
+        ("http://localhost:8123/back", true),
+        ("http://127.0.0.1/back", true),
+        ("http://program.example.com/back", false),
+        ("http://localhost.evil.example/back", false),
+        ("http://127.0.0.1:80@evil.example/back", false),
+        ("https://claude.ai@evil.example/back", false),
+        ("ftp://claude.ai/back", false),
+        ("back", false),
+    ] {
+        let says = json!({"redirect_uris": [at]});
+        let (status, says) = person.asks("POST", register, Some(says)).await;
+        assert_eq!(status, if can { 201 } else { 400 }, "{at}: {says}");
+    }
+    let program = Program::registers(&mut person).await;
+
+    // Nobody is sent to an address that the program did not say.
+    let good = program.asks("");
+    let elsewhere = good.replace("program.example.com", "evil.example");
+    let why = "redirect_uri not registered for this client";
+    let refused = person.asks("GET", &elsewhere, None).await;
+    assert_eq!(refused, oauth_error("invalid_request", why));
+    let nobody = "/oauth/authorize?client_id=x&response_type=code";
+    let refused = person.asks("GET", nobody, None).await;
+    assert_eq!(refused, oauth_error("invalid_client", "unknown client_id"));
+    for (bad, error) in [
+        (
+            good.replace("=code&", "=token&"),
+            "unsupported_response_type",
+        ),
+        (good.replace("=S256", "=plain"), "invalid_request"),
+    ] {
+        assert_eq!(person.asks("GET", &bad, None).await.0, 303);
+        let back = asked_at(&json!(person.sent_to)).1;
+        assert_eq!(
+            (&back["error"], &back["state"]),
+            (&json!(error), &json!("its own"))
+        );
+    }
+    // They sign in first, and come back.
+    assert_eq!(person.asks("GET", &good, None).await.0, 303);
+    let (login, next) = asked_at(&json!(person.sent_to));
+    assert_eq!(login, format!("{place}/login"));
+    assert_eq!(next["next"], format!("{place}{good}"));
+    person.signs_in(ROOT_EMAIL).await;
+
+    // The page gives nothing. The button does, to who was asked only.
+    let refused = program.is_answered(&mut person, "", "deny").await;
+    let denied = "error_description=the user denied the request";
+    assert_eq!(
+        refused,
+        ["of=po", "error=access_denied", denied, "state=its own"]
+    );
+    let (_, page) = person.asks("GET", &good, None).await;
+    let page = page.as_str().unwrap();
+    let carried = page
+        .split("name=\"consent_token\" value=\"")
+        .nth(1)
+        .unwrap();
+    let carried = carried.split('"').next().unwrap();
+    let mut another = person.clone();
+    another.cookie = String::new();
+    let answer = [("consent_token", carried), ("decision", "approve")];
+    assert_eq!(another.fills("/oauth/authorize", &answer).await.0, 403);
+    for bad in ["x", &program.id] {
+        let answer = [("consent_token", bad), ("decision", "approve")];
+        let (status, says) = person.fills("/oauth/authorize", &answer).await;
+        assert_eq!((status, &says["error"]), (400, &json!("invalid_request")));
+    }
+
+    // The code is good once, for whoever asked.
+    let back = program.is_answered(&mut person, "", "approve").await;
+    assert_eq!(
+        (&back[0], &back[2]),
+        (&"of=po".into(), &"state=its own".into())
+    );
+    let code = back[1].strip_prefix("code=").unwrap();
+    let wrong = program
+        .exchanges(&mut person, code, "another verifier")
+        .await;
+    assert_eq!(
+        wrong,
+        oauth_error("invalid_grant", "PKCE verification failed")
+    );
+    let again = program.exchanges(&mut person, code, program.verifier).await;
+    let why = "unknown, expired or already-used code";
+    assert_eq!(again, oauth_error("invalid_grant", why));
+    let other = person
+        .fills("/oauth/token", &[("grant_type", "password")])
+        .await;
+    let why = "only authorization_code is supported";
+    assert_eq!(other, oauth_error("unsupported_grant_type", why));
+
+    // What it is given is seen with the other tokens of the person, and ended there.
+    let mut itself = program.is_let_in(&mut person, "openid").await;
+    let (_, kept) = person.asks("GET", "/auth/mcp-tokens", None).await;
+    let kept = &kept[0];
+    let told = (&kept["label"], &kept["scope"], &kept["revoked"]);
+    let whole = json!("mcp:read mcp:write");
+    let label = json!("OAuth: <b>Claude</b>");
+    assert_eq!(told, (&label, &whole, &json!(false)));
+    let (status, me) = itself.asks("GET", "/auth/me", None).await;
+    assert_eq!((status, &me["email"]), (200, &json!(ROOT_EMAIL)));
+    let one = format!("/auth/mcp-tokens/{}", kept["jti"].as_str().unwrap());
+    assert_eq!(person.asks("DELETE", &one, None).await.0, 204);
+    assert_eq!(itself.asks("GET", "/auth/me", None).await.0, 401);
+}
+
+#[tokio::test]
+async fn the_tools_are_called_from_elsewhere() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut person = Browser::on_one_that_is_set(&graph, Some(with_passwords()), |server| {
+        server.remote_mcp.enabled = true;
+        server.remote_mcp.rate_limit.max_requests = 20;
+    })
+    .await;
+    person.signs_in(ROOT_EMAIL).await;
+    let program = Program::registers(&mut person).await;
+    let mut writes = program.is_let_in(&mut person, "").await;
+
+    // A session, in the version that it asks for when there is one.
+    for (asks, has) in [("2024-11-05", "2024-11-05"), ("1999-01-01", "2025-06-18")] {
+        let (status, hello) = writes
+            .calls(
+                "initialize",
+                json!({"protocolVersion": asks, "capabilities": {}}),
+            )
+            .await;
+        let says = json!({
+            "protocolVersion": has, "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "project-orchestrator", "version": env!("CARGO_PKG_VERSION")},
+        });
+        assert_eq!((status, &hello["result"]), (200, &says), "{hello}");
+    }
+    assert!(!writes.session.is_empty());
+    let (_, pong) = writes.calls("ping", json!({})).await;
+    assert_eq!(pong, json!({"jsonrpc": "2.0", "id": 7, "result": {}}));
+    let (_, tools) = writes.calls("tools/list", json!({})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    assert!(tools.iter().any(|tool| tool["name"] == "project"));
+    let (_, none) = writes.calls("resources/list", json!({})).await;
+    assert_eq!(none["error"]["code"], json!(-32601), "{none}");
+
+    // A tool does what its person could do, and nothing that only a person decides.
+    let (failed, says) = writes.uses("project", json!({"action": "list"})).await;
+    assert!(!failed && says.contains(&project.slug), "{says}");
+    let new = json!({"action": "create", "name": "Another", "root_path": "/tmp/another"});
+    let (failed, says) = writes.uses("project", new.clone()).await;
+    assert!(!failed && says.contains("another"), "{says}");
+    let roles = Some(json!({"pilot": {"provider": "claude-code"}}));
+    let refused = writes.asks("PUT", "/api/chat/roles", roles).await;
+    assert_eq!(refused.0, 403, "{}", refused.1);
+
+    // One that a person let only read.
+    let mut reads = program.is_let_in(&mut person, "mcp:read").await;
+    reads.calls("initialize", json!({})).await;
+    let (failed, says) = reads.uses("project", json!({"action": "list"})).await;
+    assert!(!failed && says.contains(&project.slug), "{says}");
+    let (failed, says) = reads.uses("project", new).await;
+    assert!(failed && says.contains("this token only reads"), "{says}");
+    let refused = reads.asks("DELETE", "/api/projects/another", None).await;
+    assert_eq!(refused.0, 403, "{}", refused.1);
+
+    // A session is of who opened it, and has an end.
+    let theirs = std::mem::replace(&mut reads.session, writes.session.clone());
+    assert_eq!(reads.calls("ping", json!({})).await.0, 403);
+    reads.session = Uuid::new_v4().to_string();
+    assert_eq!(reads.calls("ping", json!({})).await.0, 404);
+    reads.session = String::new();
+    let (status, none) = reads.calls("ping", json!({})).await;
+    assert_eq!((status, &none["error"]["code"]), (400, &json!(-32600)));
+    let mut end = test_helpers::asks(&reads.who, "DELETE", "/mcp", None);
+    let session = theirs.parse().unwrap();
+    end.headers_mut().insert("mcp-session-id", session);
+    assert_eq!(reads.sends(end).await.0, 204);
+    reads.session = theirs;
+    assert_eq!(reads.calls("ping", json!({})).await.0, 404);
+    assert_eq!(reads.asks("GET", "/mcp", None).await.0, 405);
+
+    // A page of another site has no business here, whatever it sends.
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let mut sent = test_helpers::asks(&writes.who, "POST", "/mcp", Some(&hello));
+    sent.headers_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    assert_eq!(writes.sends(sent).await.0, 403);
+    // Those that it does not understand are said in its own words.
+    let batch = test_helpers::asks(&writes.who, "POST", "/mcp", Some(&json!([hello])));
+    let (status, says) = writes.sends(batch).await;
+    assert_eq!((status, &says["error"]["code"]), (200, &json!(-32600)));
+    let told = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let told = test_helpers::asks(&writes.who, "POST", "/mcp", Some(&told));
+    assert_eq!(writes.sends(told).await, (202, Value::Null));
+
+    // One that goes round in circles waits; the others do not.
+    let mut status = 200;
+    for _ in 0..30 {
+        status = writes.calls("ping", json!({})).await.0;
+    }
+    assert_eq!(status, 429);
+    assert_eq!(reads.calls("ping", json!({})).await.0, 404);
+
+    // A server says nothing of this by itself.
+    let mut closed = Browser::on(&graph, Some(with_passwords())).await;
+    closed.signs_in(ROOT_EMAIL).await;
+    for uri in ["/mcp", "/oauth/register", "/oauth/token"] {
+        let status = closed.asks("POST", uri, Some(json!({}))).await.0;
+        assert_eq!(status, 404, "{uri}");
+    }
 }

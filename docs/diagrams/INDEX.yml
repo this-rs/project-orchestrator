@@ -40,11 +40,11 @@ diagrams:
     owner: theotime
     status: verified
     file: docs/diagrams/po-ingress.mmd
-    # Arbitrage : le modele, le journal, les garde-fous et la route publique des evenements
-    # entrants appartiennent a l'ingestion, pas a po-autonomic (cycle automatique) ni a po-api
-    # (surface administrative ; po-api liste ses fichiers un par un, sans wildcard).
+    # Arbitrage : le modele, le journal et les garde-fous des evenements entrants appartiennent
+    # a l'ingestion, pas a po-autonomic (cycle automatique) ni a po-api (surface administrative ;
+    # po-api liste ses fichiers un par un, sans wildcard). La route publique est decrite ici, et
+    # son fichier (src/modules/ingress.rs) est a po-modules, comme tous les domaines.
     covers:
-      - "backend:src/api/ingress_handlers.rs"
       - "backend:src/ingress/**"
       - "backend:src/neo4j/ingress.rs"
   - name: po-event-ingestion
@@ -334,7 +334,7 @@ diagrams:
     # protocole MCP — ils appartiennent a po-desktop-native-transport. Le glob
     # ne sait pas dire « sauf », donc le reste est enumere.
     covers:
-      - "backend:src/mcp/{formatter,handlers,http_client,http_transport,mod,pipeline_handler,protocol,response_budget,server,tools}.rs"
+      - "backend:src/mcp/{formatter,handlers,http_client,mod,pipeline_handler,protocol,response_budget,server,tools}.rs"
       - "backend:src/bin/mcp_server.rs"
   - name: po-mcp-federation
     owner: theotime

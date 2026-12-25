@@ -70,6 +70,20 @@ the last three.
 | `GET` `POST` `DELETE` | `/auth/mcp-tokens` | `{label, expiry_days?, scope?}` | those given; a new one, shown once; `{purged}`, the dead ones forgotten |
 | `DELETE` | `/auth/mcp-tokens/{jti}` | | `204`: it opens nothing any more |
 
+### Tools Called From Elsewhere
+
+Only with `remote_mcp.enabled`; a `404` otherwise. See [the guide](../guides/authentication.md#tools-called-from-elsewhere-mcp).
+
+| Method | Path | Sent | Answer |
+|--------|------|------|--------|
+| `GET` | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | | Where a program asks, and what it can ask for |
+| `POST` | `/oauth/register` | `{client_name?, redirect_uris}` | `201 {client_id, ...}`; addresses are `https`, or this machine |
+| `GET` | `/oauth/authorize` | `response_type=code`, `client_id`, `redirect_uri`, `code_challenge` (S256), `scope?`, `state?` | The page that asks a person; to the sign-in first when nobody is signed in |
+| `POST` | `/oauth/authorize` | The button of the page | Back to the program, with a code or a refusal |
+| `POST` | `/oauth/token` | `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier` | `{access_token, token_type, expires_in, scope}` |
+| `POST` | `/mcp` | One JSON-RPC message, with a JWT | Its answer; `202` for a notification |
+| `DELETE` | `/mcp` | `Mcp-Session-Id` | `204`: the session is over |
+
 ---
 
 ## WebSocket Routes

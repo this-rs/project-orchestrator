@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=499 module_routes=488 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
+# counts routes=499 module_routes=495 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:857	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:848	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:849	internal=audit_gaps
@@ -447,8 +447,8 @@ M	workspace_milestone	list	src/mcp/handlers.rs:573	internal=list_workspace_miles
 M	workspace_milestone	list_all	src/mcp/handlers.rs:572	internal=list_all_workspace_milestones
 M	workspace_milestone	unlink_plan	src/mcp/handlers.rs:580	internal=unlink_plan_from_workspace_milestone
 M	workspace_milestone	update	src/mcp/handlers.rs:576	internal=update_workspace_milestone
-R	/.well-known/oauth-authorization-server	GET	src/api/routes.rs:360	tier=public	h=crate::auth::oauth_server::authorization_server_metadata
-R	/.well-known/oauth-protected-resource	GET	src/api/routes.rs:364	tier=public	h=crate::auth::oauth_server::protected_resource_metadata
+R	/.well-known/oauth-authorization-server	GET	src/modules/remote_tools.rs:43	tier=bounded_public	h=consent::who_gives
+R	/.well-known/oauth-protected-resource	GET	src/modules/remote_tools.rs:47	tier=bounded_public	h=consent::what_is_given
 R	/api/activity/snapshot	GET	src/modules/cockpit.rs:43	tier=protected	h=activity
 R	/api/admin/analyze-runner-feedback	POST	src/modules/runner_feedback.rs:26	tier=protected	h=run::<Patterns>
 R	/api/admin/apply-feedback-rfc	POST	src/modules/runner_feedback.rs:35	tier=protected	h=create::<Accepted>
@@ -1078,17 +1078,17 @@ R	/auth/refresh	POST	src/modules/sign_in.rs:62	tier=bounded_public	h=renew
 R	/auth/register	POST	src/modules/sign_in.rs:53	tier=bounded_public	h=register
 R	/auth/ws-ticket	POST	src/modules/sign_in.rs:64	tier=bounded_public	h=ticket
 R	/health	GET	src/modules/server.rs:46	tier=public	h=health
-R	/hooks/events/{source}/{trigger_id}	POST	src/api/routes.rs:397	tier=public	h=crate::api::ingress_handlers::receive_external_event
+R	/hooks/events/{source}/{trigger_id}	POST	src/modules/ingress.rs:64	tier=bounded_public	h=receive_external_event
 R	/hooks/wake	POST	src/modules/reports.rs:42	tier=protected	h=over
 R	/internal/events	POST	src/modules/reports.rs:44	tier=protected	h=happened
-R	/mcp	DELETE	src/api/routes.rs:386	tier=protected	h=crate::mcp::http_transport::mcp_delete
-R	/mcp	GET	src/api/routes.rs:386	tier=protected	h=crate::mcp::http_transport::mcp_get
-R	/mcp	POST	src/api/routes.rs:386	tier=protected	h=crate::mcp::http_transport::mcp_post
-R	/oauth/authorize	GET	src/api/routes.rs:372	tier=public	h=crate::auth::oauth_server::authorize
-R	/oauth/authorize	POST	src/api/routes.rs:372	tier=public	h=crate::auth::oauth_server::authorize_consent
-R	/oauth/register	POST	src/api/routes.rs:368	tier=public	h=crate::auth::oauth_server::register_client
-R	/oauth/token	POST	src/api/routes.rs:377	tier=public	h=crate::auth::oauth_server::token
-R	/ws/activity	GET	src/api/routes.rs:411	tier=websocket	h=ws_activity_handler::ws_activity
-R	/ws/chat/{session_id}	GET	src/api/routes.rs:412	tier=websocket	h=ws_chat_handler::ws_chat
-R	/ws/events	GET	src/api/routes.rs:410	tier=websocket	h=ws_handlers::ws_events
-R	/ws/run/{run_id}	GET	src/api/routes.rs:413	tier=websocket	h=ws_run_handler::ws_run
+R	/mcp	DELETE	src/modules/remote_tools.rs:63	tier=protected	h=tools::end
+R	/mcp	GET	src/modules/remote_tools.rs:63	tier=protected	h=tools::nothing_to_say
+R	/mcp	POST	src/modules/remote_tools.rs:63	tier=protected	h=tools::call
+R	/oauth/authorize	GET	src/modules/remote_tools.rs:52	tier=bounded_public	h=consent::ask
+R	/oauth/authorize	POST	src/modules/remote_tools.rs:52	tier=bounded_public	h=consent::answered
+R	/oauth/register	POST	src/modules/remote_tools.rs:51	tier=bounded_public	h=consent::register
+R	/oauth/token	POST	src/modules/remote_tools.rs:56	tier=bounded_public	h=consent::give
+R	/ws/activity	GET	src/api/routes.rs:336	tier=websocket	h=ws_activity_handler::ws_activity
+R	/ws/chat/{session_id}	GET	src/api/routes.rs:337	tier=websocket	h=ws_chat_handler::ws_chat
+R	/ws/events	GET	src/api/routes.rs:335	tier=websocket	h=ws_handlers::ws_events
+R	/ws/run/{run_id}	GET	src/api/routes.rs:338	tier=websocket	h=ws_run_handler::ws_run

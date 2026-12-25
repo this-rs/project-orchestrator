@@ -17,7 +17,7 @@ use super::code::{Answer, Server};
 use super::{Domain, Entity, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::extractor::AuthUser;
-use crate::auth::jwt::{encode_mcp_token, Claims};
+use crate::auth::jwt::{encode_mcp_token, Claims, SCOPES, SCOPE_ALL};
 use crate::auth::session::{self, Person};
 use crate::neo4j::models::McpTokenNode;
 #[allow(unused_imports)]
@@ -92,7 +92,6 @@ async fn me(State(state): Server, user: AuthUser) -> Answer<Account> {
 
 const DAYS: u32 = 90;
 const DAYS_AT_MOST: u32 = 365;
-const SCOPE: &str = "mcp:read mcp:write";
 
 #[derive(Deserialize)]
 struct Wanted {
@@ -121,8 +120,16 @@ async fn give(
     }
     let days = wanted.expiry_days.unwrap_or(DAYS).clamp(1, DAYS_AT_MOST);
     let lasts = Duration::days(days.into());
-    let scope = wanted.scope.as_deref();
-    let scope = scope.filter(|it| !it.trim().is_empty()).unwrap_or(SCOPE);
+    let scope = wanted.scope.as_deref().map(str::trim);
+    let scope = scope.filter(|it| !it.is_empty()).unwrap_or(SCOPE_ALL);
+    let mut words = scope.split_whitespace();
+    if let Some(unknown) = words.find(|word| !SCOPES.contains(word)) {
+        let why = format!(
+            "unknown scope `{unknown}` (expected {})",
+            SCOPES.join(" or ")
+        );
+        return Err(AppError::BadRequest(why));
+    }
 
     let (id, email, name) = (user.user_id, &user.email, &user.name);
     let (secret, seconds) = (&auth.jwt_secret, lasts.num_seconds() as u64);

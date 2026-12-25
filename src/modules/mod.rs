@@ -43,6 +43,7 @@ mod graphs;
 mod hooks;
 mod impact;
 mod indexing;
+mod ingress;
 mod lifecycle_hooks;
 pub mod milestones;
 mod network_tools;
@@ -61,6 +62,7 @@ mod reasoning;
 mod refs;
 mod registry;
 mod releases;
+mod remote_tools;
 mod reports;
 pub mod resources;
 mod rfcs;
@@ -179,6 +181,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         team::domain(state),
         chats::domain(state),
         accounts::domain(state),
+        remote_tools::domain(state),
     ];
     mounted(domains)
 }
@@ -193,8 +196,12 @@ pub fn public_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
 }
 
 /// Those that ask for nobody either, and wait for the base or for another server: `api::routes` gives them a deadline.
-pub fn sign_in_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
-    mounted(vec![sign_in::open_domain(state)])
+pub fn bounded_public_routes(state: &OrchestratorState) -> Router<OrchestratorState> {
+    mounted(vec![
+        sign_in::open_domain(state),
+        remote_tools::open_domain(state),
+        ingress::open_domain(state),
+    ])
 }
 
 fn mounted(domains: Vec<Domain>) -> Router<OrchestratorState> {

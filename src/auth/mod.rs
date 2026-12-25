@@ -14,7 +14,6 @@ pub mod jwt;
 pub mod jwt_crypto;
 pub mod middleware;
 pub mod native_login;
-pub mod oauth_server;
 pub mod oidc;
 pub mod refresh;
 pub mod renewal;
