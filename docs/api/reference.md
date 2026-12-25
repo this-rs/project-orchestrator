@@ -815,6 +815,29 @@ curl -H "Authorization: Bearer <JWT>" \
 
 `dependency_graph` holds every task of the project, and the dependencies with both ends in it.
 
+### GET /api/projects/{slug}/graph -- Protected
+
+The graph of a project, layer by layer. `GET /api/workspaces/{slug}/graph` answers the same for all the projects of a workspace: each id is prefixed with `{project slug}::`, and `projects` says what each holds.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/projects/my-project/graph?layers=code,knowledge&limit=2000"
+```
+
+**Query Parameters:**
+
+| Param | Description |
+|-------|-------------|
+| `layers` | Comma-separated: `code` (default), `fabric`, `knowledge`, `neural`, `skills`, `behavioral`, `pm`, `chat` |
+| `limit` | Nodes of a layer (default 5000, at most 20000; 5000 for a workspace). Every kind of a layer has its share of it |
+| `community` | Only the files of this community, with their symbols |
+| `since`, `updated_after` | The `synced_at` of an earlier answer: only what changed since |
+| `include_deleted` | Also what is gone since: `deleted_nodes`, `deleted_edges` |
+
+An edge is sent when both its ends are there. An end that is in a layer which was not asked for counts as there: the layers can be asked for one after the other.
+
+An answer to `since` or `include_deleted` carries `synced_at`, to send back as `since` (the header `X-Graph-Synced-At` always has it). It is known for fifteen minutes, by the process that gave it. When `deletions_tracked` is `false`, load the graph again.
+
 ---
 
 ## Environments & Deployments

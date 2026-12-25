@@ -1337,10 +1337,10 @@ fn a_step(order: u32) -> StepNode {
 
 /// `get_pm_graph_data`: the nodes of each branch (plans by `priority DESC, id DESC`, the
 /// rest by id), each branch bounded by the limit, the raw stored status, the label cut at 80
-/// characters, the edges of the four kinds; the commit branches refuse when a `Commit`
-/// carries `LINKED_TO_PLAN`.
+/// characters, the edges of the four kinds. A commit that does not read refuses (those that do:
+/// `check_what_a_project_plans`).
 #[tokio::test]
-async fn pm_graph_data_serves_the_five_entity_kinds_and_refuses_the_commit_edges() {
+async fn pm_graph_data_serves_the_work_and_refuses_what_does_not_read() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let store = open(&base).await;
@@ -1476,21 +1476,17 @@ async fn pm_graph_data_serves_the_five_entity_kinds_and_refuses_the_commit_edges
     store.close().await.unwrap();
     drop(store);
 
-    // A Commit linked to a plan of the project: the branch cannot be answered here.
+    // A plan led to a commit that does not read: what would be shown is not whole.
     let hid = high.id;
     with_engine(&base, move |db| {
         let c = db.create_node(&["Commit"]);
-        db.set_node_property(c, "sha", Value::from("abc"));
-        db.create_edge(c, node_of(db, "Plan", hid), "LINKED_TO_PLAN");
+        db.set_node_property(c, "hash", Value::from("abc"));
+        db.create_edge(node_of(db, "Plan", hid), c, "RESULTED_IN");
     })
     .await;
     let store = open(&base).await;
     let e = store.get_pm_graph_data(p.id, 10).await.unwrap_err();
-    assert_eq!(
-        e.downcast_ref::<NonPorte>(),
-        Some(&NonPorte("AnalyticsStore::get_pm_graph_data")),
-        "{e:#}"
-    );
+    assert!(format!("{e:#}").contains("quarantaine"), "{e:#}");
 }
 
 /// A decision quarantined at open (unreadable) but still attached by `HAS_DECISION`

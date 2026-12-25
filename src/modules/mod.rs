@@ -27,6 +27,7 @@ pub(crate) mod decisions;
 mod environments;
 mod event_triggers;
 mod foundation;
+mod graphs;
 mod indexing;
 mod lifecycle_hooks;
 pub mod milestones;
@@ -115,6 +116,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         projects::domain(state),
         indexing::domain(state),
         roadmap::domain(state),
+        graphs::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

@@ -683,7 +683,7 @@ Manage projects.
 | sync | `slug` (req) | Sync project from filesystem |
 | get_roadmap | `slug` (req) | Get project roadmap |
 | list_plans | `slug` (req) | List plans for project |
-| get_graph | `slug` (req), `layers` (code/knowledge/fabric/neural/skills/behavioral), `community`, `limit` | Export multi-layer graph (filterable by layer and community) |
+| get_graph | `slug` (req), `layers` (code/fabric/knowledge/neural/skills/behavioral/pm/chat), `community`, `limit` | Export multi-layer graph (filterable by layer and community) |
 | get_intelligence_summary | `slug` (req) | Get project intelligence summary (key metrics, health, active plans) |
 | get_embeddings_projection | `slug` (req) | Get 2D UMAP projection of code embeddings |
 | get_scaffolding_level | `slug` (req) | Get current scaffolding level (0-4, auto-computed from maturity) |

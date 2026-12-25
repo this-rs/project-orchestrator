@@ -157,13 +157,9 @@ pub async fn check_a_note_links_to_the_code(store: &dyn GraphStore) {
     let mut kinds: Vec<String> = links.unwrap().into_iter().map(|(_, k, _)| k).collect();
     kinds.sort();
     let known = [
-        "enum", "file", "file", "function", "function", "struct", "trait",
+        "enum", "file", "file", "function", "function", "impl", "struct", "trait",
     ];
-    assert_eq!(
-        kinds,
-        [&known[..], &["unknown"]].concat(),
-        "an impl has none"
-    );
+    assert_eq!(kinds, known);
 
     // Unlinking, by the end of the path as well.
     for _ in 0..2 {

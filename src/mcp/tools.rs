@@ -389,7 +389,7 @@ fn project_tool() -> ToolDefinition {
                 "offset": {"type": "integer", "description": "Skip items (list)"},
                 "sort_by": {"type": "string", "description": "Sort field (list)"},
                 "sort_order": {"type": "string", "description": "asc or desc (list)"},
-                "layers": {"type": "string", "description": "Comma-separated layers: code,knowledge,fabric,neural,skills,behavioral (get_graph, default: code)"},
+                "layers": {"type": "string", "description": "Comma-separated layers: code,fabric,knowledge,neural,skills,behavioral,pm,chat (get_graph, default: code)"},
                 "community": {"type": "integer", "description": "Filter by community_id (get_graph)"},
                 "level": {"type": "integer", "description": "Scaffolding level 0-4 to override, or null to clear (set_scaffolding_override)"},
                 "force": {"type": "boolean", "description": "Force a full re-sync, ignoring file hashes (sync)"},

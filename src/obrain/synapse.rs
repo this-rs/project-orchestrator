@@ -132,7 +132,7 @@ use super::{
 use crate::neo4j::models::DecisionNode;
 use crate::neurons::forgetting::DecayPolicy;
 use crate::notes::coactivation::plan_pairs;
-use crate::notes::{EntityType, Note, PROJECT_DORMANT_AFTER_DAYS};
+use crate::notes::{Note, PROJECT_DORMANT_AFTER_DAYS};
 
 pub(super) const SYNAPSE: &str = "SYNAPSE";
 pub(super) const OUBLIE: &str = "FORGOTTEN";
@@ -1272,23 +1272,8 @@ impl ObrainGraphStore {
             refus_si_notes_en_quarantaine(etat, "get_project_note_entity_links")?;
             let mut v: Vec<(String, String, String)> = Vec::new();
             for (note, genre, cible, entite) in etat.notes.liens_du_projet(db, etat, projet)? {
-                // The kinds that the Cypher names; `unknown` for any other.
-                let nomme = matches!(
-                    genre,
-                    EntityType::File
-                        | EntityType::Function
-                        | EntityType::Struct
-                        | EntityType::Trait
-                        | EntityType::Enum
-                );
-                let genre = if nomme {
-                    genre.to_string()
-                } else {
-                    "unknown".to_string()
-                };
-                // `COALESCE(e.path, e.id, ...)`: the target's `path` property when it has
-                // one, else its id (the hash of a commit, for which Neo4j gives its internal
-                // number).
+                // `COALESCE(e.path, e.id, e.hash)`: the target's `path` property when it has
+                // one, else its id (the hash of a commit).
                 let id = match propriete(db, cible, "path")? {
                     Some(p) => p
                         .as_str()
@@ -1298,7 +1283,7 @@ impl ObrainGraphStore {
                 };
                 // Neo4j drops a row with an empty id or entity id.
                 if !id.is_empty() {
-                    v.push((note.to_string(), genre, id));
+                    v.push((note.to_string(), genre.to_string(), id));
                 }
             }
             v.sort();

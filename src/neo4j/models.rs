@@ -668,13 +668,45 @@ pub struct SessionWithLinks {
 // Graph visualization — PM layer lightweight structs
 // ============================================================================
 
-/// A PM entity for the graph visualization (plan, task, step, milestone, release)
+/// A PM entity for the graph visualization (plan, task, step, milestone, release, commit)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PmGraphNode {
     pub id: String,
     pub node_type: String,
     pub label: String,
     pub attributes: serde_json::Value,
+}
+
+/// What a [`PmGraphNode`] says beside its label.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PmGraphDetails {
+    /// As it is stored: each kind has its own spelling.
+    pub status: Option<String>,
+    pub priority: Option<i64>,
+    pub target_date: Option<String>,
+    pub version: Option<String>,
+    /// Of a step, inside its task.
+    pub order: Option<i64>,
+    /// Of a commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+impl PmGraphNode {
+    /// Its label is the first line of what is said of it, cut past 80 characters.
+    pub fn new(id: impl ToString, node_type: &str, said: &str, details: PmGraphDetails) -> Self {
+        let line = said.lines().next().unwrap_or_default();
+        let label = match line.chars().count() > 80 {
+            true => line.chars().take(79).chain(['…']).collect(),
+            false => line.to_string(),
+        };
+        Self {
+            id: id.to_string(),
+            node_type: node_type.to_string(),
+            label,
+            attributes: serde_json::to_value(details).unwrap_or_default(),
+        }
+    }
 }
 
 /// A PM edge for the graph visualization

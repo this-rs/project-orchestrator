@@ -402,6 +402,44 @@ pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
     let created = store.create_constraint(theirs.id, &of_theirs);
     created.await.unwrap();
 
+    // For when, and what came of it: a commit of a plan and of its task is one.
+    let due = MilestoneNode {
+        id: Uuid::new_v4(),
+        project_id: project.id,
+        title: "due".to_string(),
+        description: None,
+        status: MilestoneStatus::Open,
+        target_date: Some(at(60)),
+        closed_at: None,
+        created_at: at(0),
+    };
+    store.create_milestone(&due).await.unwrap();
+    let targets = store.link_plan_to_milestone(first.id, due.id);
+    targets.await.unwrap();
+    let file = format!("/{}/lib.rs", project.slug);
+    let read_there = super::code_graph::a_file(&file, "rust", project.id);
+    store.batch_upsert_files(&[read_there]).await.unwrap();
+    let [old, new, abroad] = [1, 2, 3].map(|n| CommitNode {
+        hash: format!("{:032x}{n:08x}", project.id.as_u128()),
+        message: format!("commit {n}\n\nwhy"),
+        author: "someone".to_string(),
+        timestamp: at(n),
+    });
+    for commit in [&old, &new, &abroad] {
+        store.create_commit(commit).await.unwrap();
+        let touched = [file.clone().into()];
+        let touches = store.create_commit_touches(&commit.hash, &touched);
+        touches.await.unwrap();
+    }
+    for (commit, plan) in [(&old, &first), (&abroad, &theirs)] {
+        let led = store.link_commit_to_plan(&commit.hash, plan.id);
+        led.await.unwrap();
+    }
+    for (commit, task) in [(&old, &before), (&new, &after)] {
+        let led = store.link_commit_to_task(&commit.hash, task.id);
+        led.await.unwrap();
+    }
+
     let (nodes, edges) = store.get_pm_graph_data(project.id, 100).await.unwrap();
     let told = |id: Uuid, kind, label: &str, status, priority: Option<i32>, order: Option<u32>| {
         let attributes = json!({"status": status, "priority": priority, "order": order,
@@ -415,9 +453,22 @@ pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
         told(before.id, "task", "before", "Pending", Some(0), None),
         told(after.id, "task", "after", "InProgress", Some(3), None),
         told(step.id, "step", "a step", "Pending", None, Some(2)),
+        told(due.id, "milestone", "due", "open", None, None),
     ];
+    wanted[5]["attributes"]["target_date"] = json!(at(60).to_rfc3339());
+    for (commit, n) in [(&new, 2), (&old, 1)] {
+        let attributes = json!({"status": null, "priority": null, "order": null, "target_date": null,
+                                "version": null, "created_at": at(n).to_rfc3339()});
+        wanted.push(
+            json!({"id": commit.hash, "node_type": "commit", "label": format!("commit {n}"),
+                           "attributes": attributes}),
+        );
+    }
     let mut read: Vec<_> = nodes.iter().map(json_of).collect();
     assert_eq!(read[..2], wanted[..2], "the plans, the most pressing first");
+    let commits: Vec<_> = read.iter().filter(|n| n["node_type"] == "commit").collect();
+    let latest: Vec<_> = wanted[6..].iter().collect();
+    assert_eq!(commits, latest, "the commits, the latest first");
     for told in [&mut read, &mut wanted] {
         told.sort_by_key(|n| n["id"].to_string());
     }
@@ -433,9 +484,20 @@ pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
         link("HAS_STEP", before.id, step.id),
         link("HAS_TASK", first.id, before.id),
         link("HAS_TASK", first.id, after.id),
+        link("TARGETS_MILESTONE", first.id, due.id),
+        ("RESULTED_IN", first.id.to_string(), old.hash.clone()),
+        ("RESOLVED_BY", before.id.to_string(), old.hash.clone()),
+        ("RESOLVED_BY", after.id.to_string(), new.hash.clone()),
+        ("TOUCHES", old.hash.clone(), file.clone()),
+        ("TOUCHES", new.hash.clone(), file.clone()),
     ];
     wanted.sort();
     assert_eq!(links, wanted);
+    // Of the commits that are shown only, what they touched.
+    let (_, links) = store.get_pm_graph_data(project.id, 1).await.unwrap();
+    let touched = links.iter().filter(|e| e.rel_type == "TOUCHES");
+    let touched: Vec<_> = touched.map(|e| e.source.as_str()).collect();
+    assert_eq!(touched, [new.hash.as_str()]);
     let (none, links) = store.get_pm_graph_data(Uuid::new_v4(), 100).await.unwrap();
     assert!(none.is_empty() && links.is_empty());
 
@@ -446,6 +508,9 @@ pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
 
     for plan in [first.id, second.id, theirs.id] {
         store.delete_plan(plan).await.unwrap();
+    }
+    for commit in [&old, &new, &abroad] {
+        store.delete_commit(&commit.hash).await.unwrap();
     }
     for project in [&project, &other] {
         let deleted = store.delete_project(project.id, &project.name);

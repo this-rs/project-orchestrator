@@ -4590,7 +4590,6 @@ mod tests {
     async fn test_auto_anchor_decisions_for_project_with_decisions() {
         let store = crate::neo4j::mock::MockGraphStore::new();
         let project_id = Uuid::new_v4();
-        let task_id = Uuid::new_v4();
 
         // Create project
         let project = crate::neo4j::models::ProjectNode {
@@ -4617,10 +4616,12 @@ mod tests {
             "Modify `src/neo4j/client.rs` and `src/api/handlers.rs`",
             "Direct implementation",
         );
-        let mut parent = crate::test_helpers::test_task();
-        parent.id = task_id;
-        store.create_task(Uuid::new_v4(), &parent).await.unwrap();
-        store.create_decision(task_id, &decision).await.unwrap();
+        let mut plan = crate::test_helpers::test_plan();
+        plan.project_id = Some(project_id);
+        store.create_plan(&plan).await.unwrap();
+        let task = crate::test_helpers::test_task();
+        store.create_task(plan.id, &task).await.unwrap();
+        store.create_decision(task.id, &decision).await.unwrap();
 
         let result = auto_anchor_decisions_for_project(&store, project_id).await;
         assert!(result.is_ok());
@@ -4712,7 +4713,6 @@ mod tests {
     async fn test_reconstruct_knowledge_links_full() {
         let store = crate::neo4j::mock::MockGraphStore::new();
         let project_id = Uuid::new_v4();
-        let task_id = Uuid::new_v4();
 
         let project = crate::neo4j::models::ProjectNode {
             id: project_id,
@@ -4748,10 +4748,12 @@ mod tests {
             "Refactor `src/neo4j/client.rs` for performance",
             "Batch queries",
         );
-        let mut parent = crate::test_helpers::test_task();
-        parent.id = task_id;
-        store.create_task(Uuid::new_v4(), &parent).await.unwrap();
-        store.create_decision(task_id, &decision).await.unwrap();
+        let mut plan = crate::test_helpers::test_plan();
+        plan.project_id = Some(project_id);
+        store.create_plan(&plan).await.unwrap();
+        let task = crate::test_helpers::test_task();
+        store.create_task(plan.id, &task).await.unwrap();
+        store.create_decision(task.id, &decision).await.unwrap();
 
         let result = reconstruct_knowledge_links(&store, project_id).await;
         assert!(result.is_ok());

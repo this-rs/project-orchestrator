@@ -2183,7 +2183,7 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
         limit: usize,
     ) -> Result<(Vec<PmGraphNode>, Vec<PmGraphEdge>)> {
-        self.vue_pm(project_id, limit)
+        self.vue_pm(project_id, limit).await
     }
     async fn get_chat_graph_data(
         &self,

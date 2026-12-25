@@ -1,197 +1,17 @@
-//! What the projects of a workspace are together: their graph, and what PO knows of them.
+//! What is known of the projects of a workspace together.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
 use std::sync::LazyLock;
 
-use axum::extract::{Path, Query, State};
-use axum::response::IntoResponse;
+use axum::extract::{Path, State};
 use axum::Json;
 use futures::StreamExt;
 
 use super::graph_types::{
-    parse_layers, GraphQuery, IntelligenceSummaryResponse, ProjectGraphMeta,
-    ProjectIntelligenceSummary, WorkspaceGraphResponse, WorkspaceIntelligenceSummaryResponse,
+    IntelligenceSummaryResponse, ProjectIntelligenceSummary, WorkspaceIntelligenceSummaryResponse,
 };
 use super::handlers::{AppError, OrchestratorState};
-
-/// GET /api/workspaces/{slug}/graph — Multi-layer graph aggregated across all workspace projects
-pub async fn get_workspace_graph(
-    State(state): State<OrchestratorState>,
-    Path(slug): Path<String>,
-    Query(params): Query<GraphQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let neo4j = state.orchestrator.neo4j_arc();
-
-    let workspace = neo4j
-        .get_workspace_by_slug(&slug)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Workspace '{}' not found", slug)))?;
-
-    let projects = neo4j.list_workspace_projects(workspace.id).await?;
-
-    let requested_layers = parse_layers(&params.layers);
-    let sync = super::graph_sync::SyncParams::from_query(&params)?;
-    let cursor = super::graph_sync::new_cursor();
-    // Spending happens once per project: the total is `limit × #projects`.
-    let limit = params.effective_workspace_limit();
-    let live: Vec<_> = match state.chat_manager.as_ref() {
-        Some(cm) => cm.live_session_snapshot().await.live.into_iter().collect(),
-        None => Vec::new(),
-    };
-
-    // Build graph data for each project in parallel
-    let graph_futures: Vec<_> = projects
-        .iter()
-        .map(|project| {
-            let neo4j = neo4j.clone();
-            let layers = requested_layers.clone();
-            let community = params.community;
-            let project = project.clone();
-            let live = live.clone();
-            async move {
-                let result = super::graph_sync::project_graph_response(
-                    &*neo4j, &project, &layers, limit, community, &live, &sync, cursor,
-                )
-                .await;
-                (project, result)
-            }
-        })
-        .collect();
-
-    let results = futures::future::join_all(graph_futures).await;
-
-    // Merge all project results
-    let mut all_nodes = Vec::new();
-    let mut all_edges = Vec::new();
-    let mut all_communities = Vec::new();
-    let mut merged_stats = std::collections::HashMap::new();
-    let mut project_metas = Vec::new();
-    let mut workspace_sync: Option<super::graph_sync::GraphSyncInfo> = None;
-
-    for (project, result) in results {
-        let (mut nodes, mut edges, mut communities, stats, project_sync) = match result {
-            Ok(data) => (
-                data.nodes,
-                data.edges,
-                data.communities,
-                data.stats,
-                data.sync,
-            ),
-            Err(e) => {
-                tracing::warn!(project_slug = %project.slug, error = ?e, "Failed to build graph for project, skipping");
-                continue;
-            }
-        };
-
-        let project_slug = &project.slug;
-        let project_name = &project.name;
-
-        if let Some(info) = project_sync {
-            let ws = workspace_sync.get_or_insert_with(|| super::graph_sync::GraphSyncInfo {
-                synced_at: info.synced_at.clone(),
-                since: info.since.clone(),
-                ..Default::default()
-            });
-            ws.untracked_nodes += info.untracked_nodes;
-            if let Some(t) = info.deletions_tracked {
-                ws.deletions_tracked = Some(ws.deletions_tracked.unwrap_or(true) && t);
-            }
-            if let Some(dn) = info.deleted_nodes {
-                ws.deleted_nodes
-                    .get_or_insert_with(Vec::new)
-                    .extend(dn.into_iter().map(|mut d| {
-                        d.id = format!("{}::{}", project_slug, d.id);
-                        d
-                    }));
-            }
-            if let Some(de) = info.deleted_edges {
-                ws.deleted_edges
-                    .get_or_insert_with(Vec::new)
-                    .extend(de.into_iter().map(|mut d| {
-                        d.source = format!("{}::{}", project_slug, d.source);
-                        d.target = format!("{}::{}", project_slug, d.target);
-                        d
-                    }));
-            }
-        }
-
-        // Prefix node IDs with project slug to avoid collisions
-        for node in &mut nodes {
-            node.id = format!("{}::{}", project_slug, node.id);
-            // Add project info to attributes
-            let mut attrs = node.attributes.take().unwrap_or(serde_json::json!({}));
-            if let Some(obj) = attrs.as_object_mut() {
-                obj.insert("project_slug".to_string(), serde_json::json!(project_slug));
-                obj.insert("project_name".to_string(), serde_json::json!(project_name));
-            }
-            node.attributes = Some(attrs);
-        }
-
-        // Prefix edge source/target IDs
-        for edge in &mut edges {
-            edge.source = format!("{}::{}", project_slug, edge.source);
-            edge.target = format!("{}::{}", project_slug, edge.target);
-        }
-
-        // Prefix community key_files
-        for community in &mut communities {
-            community.key_files = community
-                .key_files
-                .iter()
-                .map(|f| format!("{}::{}", project_slug, f))
-                .collect();
-        }
-
-        let node_count = nodes.len();
-        let edge_count = edges.len();
-
-        project_metas.push(ProjectGraphMeta {
-            id: project.id.to_string(),
-            name: project_name.clone(),
-            slug: project_slug.clone(),
-            node_count,
-            edge_count,
-        });
-
-        all_nodes.extend(nodes);
-        all_edges.extend(edges);
-        all_communities.extend(communities);
-
-        // Merge stats (sum per layer)
-        for (layer, layer_stats) in stats {
-            let entry = merged_stats
-                .entry(layer)
-                .or_insert(super::graph_types::LayerStats { nodes: 0, edges: 0 });
-            entry.nodes += layer_stats.nodes;
-            entry.edges += layer_stats.edges;
-        }
-    }
-
-    if sync.is_active() && workspace_sync.is_none() {
-        workspace_sync = Some(super::graph_sync::GraphSyncInfo {
-            synced_at: super::graph_sync::format_cursor(cursor),
-            since: sync.since.map(super::graph_sync::format_cursor),
-            ..Default::default()
-        });
-    }
-
-    Ok((
-        [(
-            super::graph_sync::SYNCED_AT_HEADER,
-            super::graph_sync::format_cursor(cursor),
-        )],
-        Json(WorkspaceGraphResponse {
-            projects: project_metas,
-            nodes: all_nodes,
-            edges: all_edges,
-            communities: all_communities,
-            stats: merged_stats,
-            cross_project_edges: Vec::new(), // Future: detect cross-project links
-            sync: workspace_sync,
-        }),
-    ))
-}
 
 // ============================================================================
 // Workspace intelligence summary — admission control and cache
@@ -559,10 +379,9 @@ mod tests {
     use crate::neo4j::models::{MilestoneStatus, WorkspaceMilestoneNode};
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
-    use crate::notes::NoteType;
     use crate::orchestrator::{FileWatcher, Orchestrator};
     use crate::test_helpers::{
-        mock_app_state, test_bearer_token, test_note, test_plan, test_project, test_task_titled,
+        mock_app_state, test_bearer_token, test_plan, test_project, test_task_titled,
         test_workspace,
     };
     use axum::body::Body;
@@ -712,56 +531,6 @@ mod tests {
             vault: crate::vault::VaultService::ephemeral(),
         });
         (create_router(state), milestone_id, task1.id, task2.id)
-    }
-
-    #[tokio::test]
-    async fn get_workspace_graph_with_incremental_params_returns_sync_info() {
-        let app_state = mock_app_state();
-
-        let ws = test_workspace();
-        app_state.neo4j.create_workspace(&ws).await.unwrap();
-
-        let project = test_project();
-        app_state.neo4j.create_project(&project).await.unwrap();
-        app_state
-            .neo4j
-            .add_project_to_workspace(ws.id, project.id)
-            .await
-            .unwrap();
-
-        let note = test_note(project.id, NoteType::Observation, "n");
-        app_state.neo4j.create_note(&note).await.unwrap();
-
-        let app = test_app_with(app_state).await;
-
-        let uri = format!(
-            "/api/workspaces/{}/graph?layers=knowledge&include_deleted=true",
-            ws.slug
-        );
-        let resp = app.oneshot(auth_get(&uri)).await.unwrap();
-        assert_eq!(resp.status(), HttpStatus::OK);
-
-        // The cursor always travels in the header, even when the body stays unchanged.
-        assert!(
-            resp.headers().get("x-graph-synced-at").is_some(),
-            "the synced-at header carries the cursor"
-        );
-
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        // The sync info is flattened into the body (serde(flatten)), not under a `sync` key.
-        assert!(
-            json.get("synced_at").is_some(),
-            "synced_at carries the cursor"
-        );
-        assert_eq!(
-            json.get("deletions_tracked"),
-            Some(&serde_json::json!(true)),
-            "a first load with include_deleted tracks deletions from the start"
-        );
     }
 
     // ====================================================================

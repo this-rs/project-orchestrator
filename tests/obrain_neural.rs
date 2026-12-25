@@ -1581,10 +1581,10 @@ async fn the_project_synapse_reads_filter_and_order() {
     store.close().await.unwrap();
 }
 
-/// `get_project_note_entity_links`: a link to a project or a note is `unknown` (none of the
-/// code entities the Cypher names) with its id; a note of another project has none.
+/// `get_project_note_entity_links`: what each note of the project is linked to, with its kind and its
+/// id; not those of another project.
 #[tokio::test]
-async fn note_entity_links_of_a_project_are_listed_as_unknown_ids() {
+async fn the_links_of_the_notes_of_a_project_say_what_they_lead_to() {
     let store = ObrainGraphStore::open_temporary().unwrap();
     let (p, q) = (projet_actif(&store).await, projet_actif(&store).await);
     let n = des_notes(&store, Some(p.id), 2).await;
@@ -1608,12 +1608,8 @@ async fn note_entity_links_of_a_project_are_listed_as_unknown_ids() {
         .await
         .unwrap();
     let mut attendu = vec![
-        (
-            n[0].id.to_string(),
-            "unknown".to_string(),
-            n[1].id.to_string(),
-        ),
-        (n[0].id.to_string(), "unknown".to_string(), p.id.to_string()),
+        (n[0].id.to_string(), "note".to_string(), n[1].id.to_string()),
+        (n[0].id.to_string(), "project".to_string(), p.id.to_string()),
     ];
     attendu.sort();
     assert_eq!(
@@ -1973,7 +1969,7 @@ async fn an_entity_link_answers_the_target_path_when_it_has_one() {
         store.get_project_note_entity_links(p.id).await.unwrap(),
         vec![(
             n[0].id.to_string(),
-            "unknown".to_string(),
+            "project".to_string(),
             "src/lib.rs".to_string()
         )]
     );

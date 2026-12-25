@@ -177,13 +177,9 @@ impl IndexCommits {
             .map(|e| e.noeud)
     }
 
-    /// These commits, the latest first: those of the plan or of the task at `source`. `Err`
-    /// when it is linked to one that opening quarantined.
-    fn servis<'a>(
-        &self,
-        source: NodeId,
-        hashes: impl Iterator<Item = &'a String>,
-    ) -> Result<Vec<CommitNode>> {
+    /// The commits of the plan or of the task at `source`, the latest first. `Err` when it is
+    /// linked to one that opening quarantined.
+    pub(super) fn de(&self, source: NodeId) -> Result<Vec<CommitNode>> {
         if let Some(raisons) = self.incomplets.get(&source) {
             return Err(anyhow!(
                 "commit(s) en quarantaine, non lu(s) à l'ouverture ({}) ; la liste serait \
@@ -191,6 +187,9 @@ impl IndexCommits {
                 raisons.join(" ; ")
             ));
         }
+        let du_plan = self.resultats.get(&source).into_iter().flatten();
+        let de_la_tache = self.resolutions.get(&source).into_iter();
+        let hashes = du_plan.chain(de_la_tache.flat_map(HashMap::keys));
         let mut commits: Vec<CommitNode> = hashes.filter_map(|h| self.commit(h).cloned()).collect();
         commits.sort_by(|a, b| (b.timestamp, b.hash.as_str()).cmp(&(a.timestamp, a.hash.as_str())));
         Ok(commits)
@@ -574,23 +573,16 @@ impl CommitStore for ObrainGraphStore {
     }
 
     async fn get_task_commits(&self, task_id: Uuid) -> Result<Vec<CommitNode>> {
-        self.lire(|_, etat| {
-            let Some(noeud) = etat.taches.tache(task_id)?.map(|e| e.noeud) else {
-                return Ok(Vec::new());
-            };
-            let siens = etat.commits.resolutions.get(&noeud);
-            etat.commits
-                .servis(noeud, siens.into_iter().flat_map(|m| m.keys()))
+        self.lire(|_, etat| match etat.taches.tache(task_id)? {
+            Some(tache) => etat.commits.de(tache.noeud),
+            None => Ok(Vec::new()),
         })
     }
 
     async fn get_plan_commits(&self, plan_id: Uuid) -> Result<Vec<CommitNode>> {
-        self.lire(|_, etat| {
-            let Some(noeud) = etat.plans.noeud_de(plan_id) else {
-                return Ok(Vec::new());
-            };
-            let siens = etat.commits.resultats.get(&noeud);
-            etat.commits.servis(noeud, siens.into_iter().flatten())
+        self.lire(|_, etat| match etat.plans.noeud_de(plan_id) {
+            Some(plan) => etat.commits.de(plan),
+            None => Ok(Vec::new()),
         })
     }
 
