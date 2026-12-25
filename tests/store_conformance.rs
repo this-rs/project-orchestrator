@@ -12517,10 +12517,6 @@ const EXPECTED_DIVERGENCES: &[Divergence] = &[
          snake_case spelling, so `Draft` matches nothing (Neo4j: plan_status_values, then the stored PascalCase)",
     ),
     mock(
-        "check_pagination",
-        "list_notes pages over HashMap order where Neo4j pages over created_at DESC (the pages are right-sized but not in order)",
-    ),
-    mock(
         "check_note_filters",
         "a blank search (\"   \") filters on the literal whitespace where Neo4j ignores a search that is empty once trimmed",
     ),
@@ -13006,7 +13002,8 @@ code_graph_checks!(neo4j_code_graph, Neo4jFactory);
 code_graph_checks!(obrain_code_graph, ObrainFactory);
 
 /// What the knowledge says of the code (`tests/common/knowledge.rs`; obrain: `src/obrain/note/`,
-/// `src/obrain/decision/effets.rs`, `src/obrain/discussions.rs`). Not on the mock: it has no graph.
+/// `src/obrain/decision/effets.rs`, `src/obrain/discussions.rs`). On the mock, what nothing is linked to only: it
+/// has no graph.
 macro_rules! knowledge_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
@@ -13025,12 +13022,18 @@ macro_rules! knowledge_checks {
                 check_what_changes_with_what_was_discussed,
                 check_the_graph_of_the_conversations,
                 check_the_notes_that_assert_are_checked_in_turn,
-                check_the_knowledge_that_is_linked_to_nothing,
+                check_what_nothing_is_linked_to,
+                check_the_relationships_are_counted,
             ]
         );
     };
 }
 
+conformance_suite!(
+    mock_knowledge,
+    MockFactory,
+    [check_what_nothing_is_linked_to]
+);
 knowledge_checks!(neo4j_knowledge, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 knowledge_checks!(obrain_knowledge, ObrainFactory);
@@ -13266,12 +13269,17 @@ macro_rules! run_checks {
                 check_the_states_made_for_a_run,
                 check_when_a_project_was_maintained,
                 check_what_a_project_plans,
+                check_a_project_is_counted,
             ]
         );
     };
 }
 
-conformance_suite!(mock_runs, MockFactory, [check_what_a_project_plans]);
+conformance_suite!(
+    mock_runs,
+    MockFactory,
+    [check_what_a_project_plans, check_a_project_is_counted]
+);
 run_checks!(neo4j_runs, Neo4jFactory);
 #[cfg(feature = "obrain-backend")]
 run_checks!(obrain_runs, ObrainFactory);

@@ -7,6 +7,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
+use project_orchestrator::notes::{NoteStatus, NoteType};
 use project_orchestrator::protocol::{
     Protocol, ProtocolRun, ProtocolState, ProtocolTransition, RunStatus, RuntimeState,
 };
@@ -512,6 +513,164 @@ pub async fn check_what_a_project_plans(store: &dyn GraphStore) {
     for commit in [&old, &new, &abroad] {
         store.delete_commit(&commit.hash).await.unwrap();
     }
+    for project in [&project, &other] {
+        let deleted = store.delete_project(project.id, &project.name);
+        deleted.await.unwrap();
+    }
+}
+
+/// What a project holds, in numbers: each thing once, and nothing of what another holds.
+pub async fn check_a_project_is_counted(store: &dyn GraphStore) {
+    let [project, other] = [a_project(store, None).await, a_project(store, None).await];
+    let count = |project: Uuid| async move { store.count_project(project).await.unwrap() };
+    assert_eq!(count(project.id).await, ProjectCounts::default());
+
+    let path = |project: &ProjectNode, file: &str| format!("/{}/{file}", project.slug);
+    let [read, quiet, theirs] = [
+        path(&project, "read.rs"),
+        path(&project, "quiet.rs"),
+        path(&other, "theirs.rs"),
+    ];
+    for (file, project) in [(&read, &project), (&quiet, &project), (&theirs, &other)] {
+        let file = super::code_graph::a_file(file, "rust", project.id);
+        store.batch_upsert_files(&[file]).await.unwrap();
+    }
+    let functions = [(&read, "one"), (&read, "two"), (&theirs, "three")];
+    let functions = functions.map(|(file, name)| super::code_graph::a_function(file, name, (1, 2)));
+    store.batch_upsert_functions(&functions).await.unwrap();
+
+    let note = |project: &ProjectNode, kind, status| {
+        let mut note = super::knowledge::a_full_note(project.id, "a note");
+        (note.note_type, note.status) = (kind, status);
+        note
+    };
+    let notes = [
+        note(&project, NoteType::Gotcha, NoteStatus::Active),
+        note(&project, NoteType::Gotcha, NoteStatus::Archived),
+        note(&project, NoteType::Tip, NoteStatus::NeedsReview),
+        note(&project, NoteType::Tip, NoteStatus::Stale),
+        note(&other, NoteType::Rfc, NoteStatus::Active),
+    ];
+    for note in &notes {
+        store.create_note(note).await.unwrap();
+    }
+
+    let step = |description: &str| StepNode {
+        id: Uuid::new_v4(),
+        order: 0,
+        description: description.to_string(),
+        status: StepStatus::Pending,
+        verification: None,
+        created_at: at(0),
+        updated_at: None,
+        completed_at: None,
+        execution_context: None,
+        persona: None,
+    };
+    let decided = |what: &str| super::knowledge::a_dated_decision(what, 1);
+    let [first, second, abroad] =
+        [&project, &project, &other].map(|project| super::analysis::a_plan(project.id));
+    let status = [
+        (&first, TaskStatus::Completed),
+        (&first, TaskStatus::InProgress),
+        (&second, TaskStatus::Pending),
+        (&abroad, TaskStatus::Completed),
+    ];
+    for plan in [&first, &second, &abroad] {
+        store.create_plan(plan).await.unwrap();
+    }
+    for (plan, status) in status {
+        let mut task = TaskNode::new("what to do".to_string());
+        task.status = status;
+        store.create_task(plan.id, &task).await.unwrap();
+        for description in ["a step", "another"] {
+            let step = step(description);
+            store.create_step(task.id, &step).await.unwrap();
+        }
+        let decision = decided("on a task");
+        store.create_decision(task.id, &decision).await.unwrap();
+    }
+    let its_own = decided("of the project");
+    let created = store.create_decision_global(&its_own, Some(project.id));
+    created.await.unwrap();
+    let mut dated = Vec::new();
+    for (project, count) in [(&project, 2), (&other, 1)] {
+        for n in 0..count {
+            let milestone = MilestoneNode {
+                id: Uuid::new_v4(),
+                project_id: project.id,
+                title: "due".to_string(),
+                description: None,
+                status: MilestoneStatus::Open,
+                target_date: None,
+                closed_at: None,
+                created_at: at(n),
+            };
+            store.create_milestone(&milestone).await.unwrap();
+            dated.push(milestone.id);
+        }
+    }
+    let release = ReleaseNode {
+        id: Uuid::new_v4(),
+        version: "1.0".to_string(),
+        title: None,
+        description: None,
+        status: ReleaseStatus::Planned,
+        target_date: None,
+        released_at: None,
+        created_at: at(0),
+        project_id: project.id,
+    };
+    store.create_release(&release).await.unwrap();
+
+    // Two conversations about one file; one of them cost nothing yet.
+    let mut sessions = Vec::new();
+    for (project, messages, cost, about) in [
+        (&project, 3, Some(1.5), &read),
+        (&project, 4, None, &read),
+        (&other, 5, Some(2.0), &theirs),
+    ] {
+        let session = super::knowledge::a_session(Some(&project.slug), "a talk", messages);
+        store.create_chat_session(&session).await.unwrap();
+        let (id, said) = (session.id, Some(messages));
+        let updated = store.update_chat_session(id, None, None, said, cost, None, None);
+        updated.await.unwrap();
+        let about = [("File".to_string(), about.clone())];
+        assert_eq!(store.add_discussed(id, &about).await.unwrap(), 1);
+        sessions.push(id);
+    }
+
+    let counted = count(project.id).await;
+    let expected = json!({
+        "files": 2, "functions": 2, "notes": {"gotcha": 2, "tip": 2}, "to_review": 2, "decisions": 4,
+        "plans": 2, "steps": 6, "milestones": 2, "releases": 1,
+        "tasks": {"total": 3, "completed": 1, "in_progress": 1, "blocked": 0, "pending": 1,
+                  "failed": 0, "interrupted": 0},
+        "conversations": 2, "messages": 7, "cost_usd": 1.5, "discussed": 1,
+    });
+    assert_eq!(json_of(&counted), expected);
+    let theirs = count(other.id).await;
+    assert_eq!(
+        (theirs.files, theirs.functions, theirs.decisions),
+        (1, 1, 1)
+    );
+    assert_eq!((theirs.tasks.total, theirs.conversations), (1, 1));
+    assert_eq!(count(Uuid::new_v4()).await, ProjectCounts::default());
+
+    for session in sessions {
+        store.delete_chat_session(session).await.unwrap();
+    }
+    for note in &notes {
+        store.delete_note(note.id).await.unwrap();
+    }
+    for plan in [first.id, second.id, abroad.id] {
+        store.delete_plan(plan).await.unwrap();
+    }
+    for milestone in dated {
+        store.delete_milestone(milestone).await.unwrap();
+    }
+    store.delete_release(release.id).await.unwrap();
+    store.delete_decision(its_own.id).await.unwrap();
     for project in [&project, &other] {
         let deleted = store.delete_project(project.id, &project.name);
         deleted.await.unwrap();

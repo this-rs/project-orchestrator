@@ -3046,14 +3046,12 @@ pub async fn audit_gaps(
         .map_err(AppError::Internal)?
         .ok_or_else(|| AppError::NotFound(format!("Project not found: {}", project_id)))?;
 
-    let report = state
-        .orchestrator
-        .neo4j()
-        .audit_knowledge_gaps(project_id)
-        .await
-        .map_err(AppError::Internal)?;
-
-    Ok(Json(serde_json::to_value(report).unwrap()))
+    let store = state.orchestrator.neo4j();
+    let report = store.audit_knowledge_gaps(project_id).await?;
+    let mut report = serde_json::to_value(report).map_err(anyhow::Error::from)?;
+    let relationships = store.count_relationships().await?;
+    report["relationship_type_counts"] = serde_json::json!(relationships);
+    Ok(Json(report))
 }
 
 /// POST /api/admin/persist-health-report
@@ -3085,12 +3083,10 @@ pub async fn persist_health_report(
         .await
         .map_err(AppError::Internal)?;
 
-    let gaps = state
-        .orchestrator
-        .neo4j()
-        .audit_knowledge_gaps(project_id)
-        .await
-        .map_err(AppError::Internal)?;
+    let store = state.orchestrator.neo4j();
+    let gaps = store.audit_knowledge_gaps(project_id).await?;
+    let relationships = store.count_relationships().await?;
+    let balance = store.compute_homeostasis(project_id, None).await?;
 
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
@@ -3105,24 +3101,26 @@ pub async fn persist_health_report(
         },
         "gaps": {
             "total": gaps.total_gaps,
-            "orphan_notes": gaps.orphan_notes.len(),
-            "decisions_without_affects": gaps.decisions_without_affects.len(),
-            "commits_without_touches": gaps.commits_without_touches.len(),
-            "skills_without_members": gaps.skills_without_members.len(),
+            "orphan_notes": gaps.orphan_notes_total,
+            "decisions_without_affects": gaps.decisions_without_affects_total,
+            "commits_without_touches": gaps.commits_without_touches_total,
+            "skills_without_members": gaps.skills_without_members_total,
         },
-        "relationship_types": gaps.relationship_type_counts.len(),
+        "relationship_types": relationships.len(),
+        "pain_score": balance.pain_score,
     });
 
     let content = format!(
-        "## Health Report — {}\n\n### Code Health\n- God functions: {}\n- Orphan files: {}\n\n### Knowledge Gaps\n- Total gaps: {}\n- Orphan notes (no links): {}\n- Decisions without AFFECTS: {}\n- Commits without TOUCHES: {}\n- Skills without members: {}\n\n### Raw Data\n```json\n{}\n```",
+        "## Health Report — {}\n\n### Code Health\n- God functions: {}\n- Orphan files: {}\n\n### Knowledge Gaps\n- Total gaps: {}\n- Orphan notes (no links): {}\n- Decisions without AFFECTS: {}\n- Commits without TOUCHES: {}\n- Skills without members: {}\n\n### Balance\n- Pain score: {:.2}\n\n### Raw Data\n```json\n{}\n```",
         today,
         health.god_functions.len(),
         health.orphan_files.len(),
         gaps.total_gaps,
-        gaps.orphan_notes.len(),
-        gaps.decisions_without_affects.len(),
-        gaps.commits_without_touches.len(),
-        gaps.skills_without_members.len(),
+        gaps.orphan_notes_total,
+        gaps.decisions_without_affects_total,
+        gaps.commits_without_touches_total,
+        gaps.skills_without_members_total,
+        balance.pain_score,
         serde_json::to_string_pretty(&report).unwrap_or_default(),
     );
 

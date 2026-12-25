@@ -838,6 +838,22 @@ An edge is sent when both its ends are there. An end that is in a layer which wa
 
 An answer to `since` or `include_deleted` carries `synced_at`, to send back as `since` (the header `X-Graph-Synced-At` always has it). It is known for fifteen minutes, by the process that gave it. When `deletions_tracked` is `false`, load the graph again.
 
+### GET /api/projects/{slug}/intelligence/summary -- Protected
+
+What is known of a project, in numbers: `code`, `knowledge`, `fabric`, `neural`, `skills`, `behavioral`, `pm`, `chat`. Each number is exact, however much there is. `GET /api/workspaces/{slug}/intelligence/summary` answers `per_project`, and `aggregated` for all of them: an average weighs each project by what it holds, and a skill or a protocol that is for all the projects is counted once. That answer is kept for 20 seconds (`WORKSPACE_INTELLIGENCE_TTL_SECS`).
+
+### GET /api/projects/{slug}/embeddings/projection -- Protected
+
+The notes of a project as points, near one another when their embeddings are alike, with the synapses between them and the skills in the middle of their notes. `dimensions` is 2 (default) or 3. The points stay where they are until a note comes, goes or is embedded again. `method` is `umap`, `circular_fallback` when it could not be used (fewer than four notes), `none` without a note.
+
+### GET /api/projects/{slug}/health-dashboard -- Protected
+
+How a project is: its balance, what nothing is linked to in it, its ten riskiest files, its last health report, and the last run of the protocol that keeps it up (`auto-maintenance`; `null` when it has none). A part that cannot be read is `null` and is named in `unread`.
+
+### GET /api/projects/{slug}/auto-roadmap -- Protected
+
+What to do about it: `issues`, the most serious first; the plans that are approved or under way, with their progress; what the last five health reports said; when the upkeep is due. `unread` names the parts that could not be read.
+
 ---
 
 ## Environments & Deployments

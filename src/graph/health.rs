@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 
 use crate::neo4j::models::{
-    CommunityIdentity, CouplingSignals, HomeostasisRatio, HomeostasisReport, HomeostasisSeverity,
-    ScaffoldingLevel, StructuralDrift, StructuralDriftReport,
+    AuditGapsReport, CommunityIdentity, CouplingSignals, HomeostasisRatio, HomeostasisReport,
+    HomeostasisSeverity, ScaffoldingLevel, StructuralDrift, StructuralDriftReport,
 };
 
 /// What is counted of a project.
@@ -29,6 +29,22 @@ pub struct Balance {
     pub covered_hotspots: i64,
     /// The notes and the decisions that left a scar.
     pub scarred: i64,
+}
+
+/// How many the audit shows of the notes, of the decisions, of the commits and of the skills that nothing is linked to.
+pub const SHOWN_ALONE: [usize; 4] = [100, 100, 100, 50];
+
+/// What nothing is linked to in a project, each with its identifier and its text: its notes, its decisions, its
+/// commits, its skills.
+pub fn gaps(alone: [Vec<(String, String)>; 4]) -> AuditGapsReport {
+    let mut most = SHOWN_ALONE.into_iter();
+    AuditGapsReport::of(alone.map(|mut alone| {
+        alone.sort();
+        let cut = |text: &str, at| text.chars().take(at).collect::<String>();
+        let line = |(id, text): &(String, String)| format!("{} — {}", cut(id, 8), cut(text, 80));
+        let first = alone.iter().take(most.next().unwrap_or(0));
+        (alone.len(), first.map(line).collect())
+    }))
 }
 
 fn part(of: i64, among: i64, without: f64) -> f64 {

@@ -2650,6 +2650,9 @@ pub trait AnalyticsStore: Send + Sync {
     // Graph visualization queries (PM + Chat layers)
     // ========================================================================
 
+    /// What a project holds, in numbers: each one is exact, however much there is.
+    async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts>;
+
     /// The work of a project for its graph: its plans, tasks, steps, milestones, releases, and the commits that came
     /// of the plans and of the tasks; at most `limit` of each kind, the plans by priority and the latest commits
     /// first. With what links them, and the files that the commits shown touched.
@@ -3249,9 +3252,13 @@ pub trait AnalyticsStore: Send + Sync {
     // System Inference — Audit Gaps
     // ========================================================================
 
-    /// Audit the knowledge graph for gaps: orphan notes, decisions without AFFECTS,
-    /// commits without TOUCHES, skills without members.
+    /// What nothing is linked to in a project: the notes that are about nothing, the decisions that affect nothing,
+    /// the commits of its plans and of its tasks that touch no file, the skills without a member.
     async fn audit_knowledge_gaps(&self, project_id: Uuid) -> Result<AuditGapsReport>;
+
+    /// How many relationships of each type the whole base has, by name. It may walk them all: for a maintenance, not
+    /// for a page.
+    async fn count_relationships(&self) -> Result<Vec<RelTypeCount>>;
 
     // ========================================================================
     // Graph visualization helpers (sub-file symbols, inheritance, constraints)

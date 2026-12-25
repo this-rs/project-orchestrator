@@ -625,6 +625,14 @@ impl IndexSkills {
         self.par_id.values().filter(|e| vit(&e.skill)).count()
     }
 
+    /// The skills of a project without a member. One whose members could not be read at open has some.
+    pub(super) fn vides(&self, projet: Uuid) -> impl Iterator<Item = &SkillNode> {
+        let vide =
+            |e: &&EntreeSkill| e.notes.is_empty() && e.decisions.is_empty() && e.non_resolus == 0;
+        let skills = self.par_id.values().filter(vide).map(|e| &e.skill);
+        skills.filter(move |s| s.project_id == Some(projet))
+    }
+
     fn inscrire(&mut self, e: EntreeSkill) {
         let id = e.skill.id;
         for n in e.notes.keys() {

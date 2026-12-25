@@ -1096,12 +1096,10 @@ pub struct TaskCounts {
 
 impl TaskCounts {
     /// Count tasks by status.
-    pub fn from_tasks(tasks: &[TaskNode]) -> Self {
-        let mut c = Self {
-            total: tasks.len() as u32,
-            ..Self::default()
-        };
+    pub fn from_tasks<'a>(tasks: impl IntoIterator<Item = &'a TaskNode>) -> Self {
+        let mut c = Self::default();
         for t in tasks {
+            c.total += 1;
             match t.status {
                 TaskStatus::Completed => c.completed += 1,
                 TaskStatus::InProgress => c.in_progress += 1,
@@ -1113,6 +1111,28 @@ impl TaskCounts {
         }
         c
     }
+}
+
+/// What a project holds, in numbers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectCounts {
+    pub files: usize,
+    pub functions: usize,
+    /// By what they are (`gotcha`, `pattern`...), whatever became of them.
+    pub notes: std::collections::BTreeMap<String, usize>,
+    /// Those to look at again: to review, or stale.
+    pub to_review: usize,
+    pub decisions: usize,
+    pub plans: usize,
+    pub tasks: TaskCounts,
+    pub steps: usize,
+    pub milestones: usize,
+    pub releases: usize,
+    pub conversations: usize,
+    pub messages: i64,
+    pub cost_usd: f64,
+    /// The files, the symbols and the rest that its conversations mentioned, each once.
+    pub discussed: usize,
 }
 
 /// Entity kind a batch progress request is computed for.
@@ -2338,33 +2358,38 @@ pub struct CouplingMetrics {
     pub most_coupled_file: Option<String>,
 }
 
-/// Knowledge graph audit report — gaps found in entity relations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What nothing is linked to in a project: how many of each kind, and the first of them, each by the beginning of
+/// its identifier and of its text.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuditGapsReport {
-    /// Total gaps found across all categories (uses true counts, not capped samples)
     pub total_gaps: usize,
-    /// Notes without any LINKED_TO relations to code entities (sample, capped at 100)
+    /// The notes that are about nothing.
     pub orphan_notes: Vec<String>,
-    /// True total count of orphan notes (not capped by the sample limit)
-    #[serde(default)]
     pub orphan_notes_total: usize,
-    /// Decisions without AFFECTS relations (sample, capped at 100)
     pub decisions_without_affects: Vec<String>,
-    /// True total count of decisions without AFFECTS
-    #[serde(default)]
     pub decisions_without_affects_total: usize,
-    /// Commits without TOUCHES relations to files (sample, capped at 100)
+    /// The commits of its plans and of its tasks whose files are not known.
     pub commits_without_touches: Vec<String>,
-    /// True total count of commits without TOUCHES
-    #[serde(default)]
     pub commits_without_touches_total: usize,
-    /// Skills without HAS_MEMBER relations (sample, capped at 50)
     pub skills_without_members: Vec<String>,
-    /// True total count of skills without members
-    #[serde(default)]
     pub skills_without_members_total: usize,
-    /// Relationship types in the graph with their counts
-    pub relationship_type_counts: Vec<RelTypeCount>,
+}
+
+impl AuditGapsReport {
+    /// Of the notes, of the decisions, of the commits, then of the skills.
+    pub fn of([notes, decisions, commits, skills]: [(usize, Vec<String>); 4]) -> Self {
+        Self {
+            total_gaps: notes.0 + decisions.0 + commits.0 + skills.0,
+            orphan_notes_total: notes.0,
+            orphan_notes: notes.1,
+            decisions_without_affects_total: decisions.0,
+            decisions_without_affects: decisions.1,
+            commits_without_touches_total: commits.0,
+            commits_without_touches: commits.1,
+            skills_without_members_total: skills.0,
+            skills_without_members: skills.1,
+        }
+    }
 }
 
 /// A relationship type and its count in the graph.

@@ -2507,96 +2507,25 @@ async fn the_auto_observed_methods_refuse_a_quarantined_note() {
 // The audit
 // ============================================================================
 
-/// `audit_knowledge_gaps`: notes with no outgoing `LINKED_TO`, decisions with no `AFFECTS`, commits
-/// with no `TOUCHES`, skills with no `MEMBER_OF` from a note nor `MEMBER_OF_SKILL` from a decision,
-/// scoped to the project, with the true totals, the samples (`id[..8] — left(text, 80)`), and the
-/// census of every relationship type of the base (compared with a count made here, from the raw
-/// edges).
+/// `count_relationships`: every relationship type of the base by name, as counted here from the raw edges.
 #[tokio::test]
-async fn the_audit_finds_the_four_kinds_of_gap_and_counts_every_relationship() {
+async fn the_census_counts_every_relationship_of_the_base() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
-    let (p, q);
-    let (n1, n2, n3, nq);
     {
         let store = open(&base).await;
-        p = projet_actif(&store).await;
-        q = projet_actif(&store).await;
-        n1 = une_note(&store, Some(p.id)).await;
-        n2 = Note::new(
-            Some(p.id),
-            NoteType::Observation,
-            "x".repeat(100),
-            "t".into(),
-        );
-        n3 = une_note(&store, Some(p.id)).await;
-        nq = une_note(&store, Some(q.id)).await;
-        store.create_note(&n2).await.unwrap();
-        store
-            .link_note_to_entity(n1.id, &EntityType::Project, &p.id.to_string(), None, None)
-            .await
-            .unwrap();
-        store.create_synapses(n1.id, &[(n3.id, 0.5)]).await.unwrap();
+        let p = projet_actif(&store).await;
+        let [n1, n2] = [
+            une_note(&store, Some(p.id)).await,
+            une_note(&store, Some(p.id)).await,
+        ];
+        let on = p.id.to_string();
+        let lien = store.link_note_to_entity(n1.id, &EntityType::Project, &on, None, None);
+        lien.await.unwrap();
+        store.create_synapses(n1.id, &[(n2.id, 0.5)]).await.unwrap();
         store.close().await.unwrap();
     }
-    let (pid, qid, n2i, n1i) = (p.id.to_string(), q.id.to_string(), n2.id, n1.id);
-    let recensement = base_brute(&base, move |db| {
-        let mk = |label: &str, props: Vec<(&str, Value)>| etiquettes::creer_avec(db, label, props);
-        let (d1, d2) = (Uuid::new_v4(), Uuid::new_v4());
-        let decision = |id: Uuid, projet: &str, desc: &str| {
-            mk(
-                "Decision",
-                vec![
-                    ("id", Value::from(id.to_string())),
-                    ("description", Value::from(desc.to_string())),
-                    ("rationale", Value::from("r")),
-                    ("decided_at", Value::from("2026-01-01T00:00:00Z")),
-                    ("project_id", Value::from(projet.to_string())),
-                ],
-            )
-        };
-        let (nd1, nd2) = (
-            decision(d1, &pid, "sans lien"),
-            decision(d2, &pid, "avec lien"),
-        );
-        decision(Uuid::new_v4(), &qid, "ailleurs");
-        db.create_edge(nd2, noeud(db, "Note", n1i), "AFFECTS");
-        let commit = |hash: &str, msg: &str, projet: &str| {
-            mk(
-                "Commit",
-                vec![
-                    ("hash", Value::from(hash.to_string())),
-                    ("message", Value::from(msg.to_string())),
-                    ("project_id", Value::from(projet.to_string())),
-                ],
-            )
-        };
-        commit("abcdef0123456789", &"m".repeat(100), &pid);
-        let c2 = commit("fedcba9876543210", "touche", &pid);
-        commit("0000000000000000", "ailleurs", &qid);
-        let fichier = mk("File", vec![("path", Value::from("a.rs"))]);
-        db.create_edge(c2, fichier, "TOUCHES");
-        let skill = |nom: &str, projet: &str| {
-            mk(
-                "Skill",
-                vec![
-                    ("id", Value::from(Uuid::new_v4().to_string())),
-                    ("name", Value::from(nom.to_string())),
-                    ("project_id", Value::from(projet.to_string())),
-                ],
-            )
-        };
-        let (_s1, s2, s3, s4) = (
-            skill("vide", &pid),
-            skill("par note", &pid),
-            skill("par fichier", &pid),
-            skill("par decision", &pid),
-        );
-        db.create_edge(noeud(db, "Note", n2i), s2, "MEMBER_OF");
-        db.create_edge(fichier, s3, "MEMBER_OF");
-        db.create_edge(nd1, s4, "MEMBER_OF_SKILL");
-        skill("ailleurs", &qid);
-        // The census, counted here from the raw edges.
+    let recensement = base_brute(&base, |db| {
         let mut m: std::collections::BTreeMap<String, i64> = Default::default();
         for n in db.store().all_node_ids() {
             for (_, e) in db.store().edges_from(n, Direction::Outgoing) {
@@ -2607,82 +2536,11 @@ async fn the_audit_finds_the_four_kinds_of_gap_and_counts_every_relationship() {
         m
     })
     .await;
+    assert_eq!((recensement["LINKED_TO"], recensement["SYNAPSE"]), (1, 2));
     let store = open(&base).await;
-    let r = store.audit_knowledge_gaps(p.id).await.unwrap();
-    // `n2` and `n3` have no LINKED_TO (the other project's note is out).
-    assert_eq!(r.orphan_notes_total, 2);
-    let mut paires = [
-        (n2.id.to_string(), "x".repeat(80)),
-        (n3.id.to_string(), "c".to_string()),
-    ];
-    paires.sort();
-    let attendu: Vec<String> = paires
-        .iter()
-        .map(|(i, c)| format!("{} — {c}", &i[..8]))
-        .collect();
-    assert_eq!(r.orphan_notes, attendu, "sorted by id, `left(content, 80)`");
-    // The decision with no AFFECTS: the one with `d2` is out, the other project's too.
-    assert_eq!(r.decisions_without_affects_total, 1);
-    assert!(
-        r.decisions_without_affects[0].ends_with("— sans lien"),
-        "{:?}",
-        r.decisions_without_affects
-    );
-    assert_eq!(r.commits_without_touches_total, 1);
-    assert_eq!(
-        r.commits_without_touches,
-        vec![format!("abcdef01 — {}", "m".repeat(80))]
-    );
-    // Skills: `vide` and `par fichier` (a MEMBER_OF from a File is not a member).
-    assert_eq!(r.skills_without_members_total, 2);
-    let mut noms: Vec<&str> = r
-        .skills_without_members
-        .iter()
-        .map(|l| l.split(" — ").nth(1).unwrap())
-        .collect();
-    noms.sort();
-    assert_eq!(noms, vec!["par fichier", "vide"]);
-    assert_eq!(r.total_gaps, 2 + 1 + 1 + 2);
-    // The census: every relationship type, ordered by name, the counts of the raw base.
-    let obtenu: Vec<(String, i64)> = r
-        .relationship_type_counts
-        .iter()
-        .map(|x| (x.rel_type.clone(), x.count))
-        .collect();
-    assert_eq!(obtenu, recensement.clone().into_iter().collect::<Vec<_>>());
-    let compte = |t: &str| recensement.get(t).copied().unwrap_or(0);
-    assert_eq!(
-        (compte("LINKED_TO"), compte("AFFECTS"), compte("TOUCHES")),
-        (1, 1, 1)
-    );
-    assert_eq!(
-        (
-            compte("MEMBER_OF"),
-            compte("MEMBER_OF_SKILL"),
-            compte("SYNAPSE")
-        ),
-        (2, 1, 2)
-    );
-    // The other project sees its own gaps only.
-    let rq = store.audit_knowledge_gaps(q.id).await.unwrap();
-    assert_eq!(
-        (
-            rq.orphan_notes_total,
-            rq.decisions_without_affects_total,
-            rq.commits_without_touches_total,
-            rq.skills_without_members_total
-        ),
-        (1, 1, 1, 1)
-    );
-    let _ = nq;
-    assert_eq!(
-        store
-            .audit_knowledge_gaps(Uuid::new_v4())
-            .await
-            .unwrap()
-            .total_gaps,
-        0
-    );
+    let lus = store.count_relationships().await.unwrap();
+    let lus: Vec<(String, i64)> = lus.into_iter().map(|c| (c.rel_type, c.count)).collect();
+    assert_eq!(lus, recensement.into_iter().collect::<Vec<_>>());
 }
 
 /// The samples are capped (100; the true total is not) and ordered by id.

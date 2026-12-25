@@ -5,8 +5,9 @@ use crate::neo4j::traits::*;
 use super::client::Neo4jClient;
 use super::models::*;
 use super::unsigned::unsigned;
-use crate::graph::{health, scores};
-use anyhow::Result;
+use crate::graph::health::{self, SHOWN_ALONE};
+use crate::graph::scores;
+use anyhow::{Context, Result};
 use neo4rs::query;
 use uuid::Uuid;
 
@@ -2021,169 +2022,61 @@ impl Neo4jClient {
     }
 
     // ========================================================================
-    // Audit Gaps — Knowledge graph gap detection for system-inference protocol
+    // What nothing is linked to
     // ========================================================================
 
-    /// Audit the knowledge graph for a project and return a structured gap report.
-    /// Detects: orphan notes, decisions without AFFECTS, commits without TOUCHES,
-    /// skills without members, and dynamic relationship type inventory.
     pub async fn audit_knowledge_gaps(&self, project_id: Uuid) -> Result<AuditGapsReport> {
-        let pid = project_id.to_string();
-
-        // 1. Notes without any LINKED_TO relations
-        let orphan_notes_q = query(
-            r#"
-            MATCH (n:Note {project_id: $pid})
-            WHERE NOT (n)-[:LINKED_TO]->()
-            RETURN n.id AS id, left(n.content, 80) AS preview
-            LIMIT 100
-            "#,
-        )
-        .param("pid", pid.clone());
-
-        let mut orphan_notes = Vec::new();
-        let mut rows = self.graph.execute(orphan_notes_q).await?;
-        while let Some(row) = rows.next().await? {
-            let id: String = row.get("id").unwrap_or_default();
-            let preview: String = row.get("preview").unwrap_or_default();
-            orphan_notes.push(format!("{} — {}", &id[..8.min(id.len())], preview));
-        }
-
-        // 2. Decisions without AFFECTS relations
-        let decisions_q = query(
-            r#"
-            MATCH (d:Decision)
-            WHERE d.project_id = $pid
-            AND NOT (d)-[:AFFECTS]->()
-            RETURN d.id AS id, left(d.description, 80) AS preview
-            LIMIT 100
-            "#,
-        )
-        .param("pid", pid.clone());
-
-        let mut decisions_without_affects = Vec::new();
-        let mut rows = self.graph.execute(decisions_q).await?;
-        while let Some(row) = rows.next().await? {
-            let id: String = row.get("id").unwrap_or_default();
-            let preview: String = row.get("preview").unwrap_or_default();
-            decisions_without_affects.push(format!("{} — {}", &id[..8.min(id.len())], preview));
-        }
-
-        // 3. Commits without TOUCHES relations
-        let commits_q = query(
-            r#"
-            MATCH (c:Commit {project_id: $pid})
-            WHERE NOT (c)-[:TOUCHES]->()
-            RETURN c.hash AS hash, left(c.message, 80) AS msg
-            LIMIT 100
-            "#,
-        )
-        .param("pid", pid.clone());
-
-        let mut commits_without_touches = Vec::new();
-        let mut rows = self.graph.execute(commits_q).await?;
-        while let Some(row) = rows.next().await? {
-            let hash: String = row.get("hash").unwrap_or_default();
-            let msg: String = row.get("msg").unwrap_or_default();
-            commits_without_touches.push(format!("{} — {}", &hash[..8.min(hash.len())], msg));
-        }
-
-        // 4. Skills with no members. Membership is modelled as INCOMING edges
-        //    (:Note)-[:MEMBER_OF]->(:Skill) and (:Decision)-[:MEMBER_OF_SKILL]->(:Skill),
-        //    NOT an outgoing (s)-[:HAS_MEMBER]->() edge (which never existed) — the
-        //    old query falsely flagged ~1100 populated skills as empty.
-        let skills_q = query(
-            r#"
-            MATCH (s:Skill {project_id: $pid})
-            WHERE NOT (:Note)-[:MEMBER_OF]->(s) AND NOT (:Decision)-[:MEMBER_OF_SKILL]->(s)
-            RETURN s.id AS id, s.name AS name
-            LIMIT 50
-            "#,
-        )
-        .param("pid", pid.clone());
-
-        let mut skills_without_members = Vec::new();
-        let mut rows = self.graph.execute(skills_q).await?;
-        while let Some(row) = rows.next().await? {
-            let id: String = row.get("id").unwrap_or_default();
-            let name: String = row.get("name").unwrap_or_default();
-            skills_without_members.push(format!("{} — {}", &id[..8.min(id.len())], name));
-        }
-
-        // 5. Dynamic relationship type inventory with actual counts
-        // (2026-08-12) UN SEUL scan au lieu d'un par type : la forme
-        // CALL db.relationshipTypes() + sous-requête était décomposée par le
-        // pont neo4j→obrain en ~32 scans complets PARALLÈLES des arêtes —
-        // mesuré en production : file de verrous de 28 à 40 s sur la base
-        // po à chaque audit (94 des 105 vrais locks d'une heure entière).
-        // group-by sur type(r) : même résultat, un seul passage.
-        let rel_types_q = query(
-            r#"
-            MATCH ()-[r]->()
-            RETURN type(r) AS rel_type, count(r) AS cnt
-            ORDER BY rel_type
-            "#,
+        let decisions = format!(
+            "{} WHERE proj.id = $pid AND NOT (d)-[:AFFECTS]->() WITH DISTINCT d AS it",
+            super::decision::DECISION_PROJECT_PATH
         );
-
-        let mut relationship_type_counts = Vec::new();
-        if let Ok(mut rows) = self.graph.execute(rel_types_q).await {
-            while let Some(row) = rows.next().await? {
-                let rel_type: String = row.get("rel_type").unwrap_or_default();
-                let count: i64 = row.get("cnt").unwrap_or(0);
-                relationship_type_counts.push(RelTypeCount { rel_type, count });
-            }
+        let alone = [
+            (
+                "(it:Note {project_id: $pid}) WHERE NOT (it)-[:LINKED_TO]->() WITH it",
+                ["id", "content"],
+            ),
+            (decisions.as_str(), ["id", "description"]),
+            (
+                "(:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK*0..1]->()
+                       -[:RESULTED_IN|RESOLVED_BY]->(it:Commit)
+                 WHERE NOT (it)-[:TOUCHES]->() WITH DISTINCT it",
+                ["hash", "message"],
+            ),
+            // A member leads to its skill (`MEMBER_OF`, `MEMBER_OF_SKILL`): no edge leaves the skill for it.
+            (
+                "(it:Skill {project_id: $pid})
+                 WHERE NOT (:Note)-[:MEMBER_OF]->(it) AND NOT (:Decision)-[:MEMBER_OF_SKILL]->(it) WITH it",
+                ["id", "name"],
+            ),
+        ];
+        let mut found: [(usize, Vec<String>); 4] = Default::default();
+        let shown = found.iter_mut().zip(SHOWN_ALONE);
+        for ((what, [id, text]), (found, most)) in alone.into_iter().zip(shown) {
+            let asked = query(&format!(
+                "MATCH {what} ORDER BY it.{id}
+                 RETURN count(it) AS total,
+                        collect(left(it.{id}, 8) + ' — ' + left(coalesce(it.{text}, ''), 80))[..{most}]
+                        AS first"
+            ));
+            let asked = asked.param("pid", project_id.to_string());
+            let mut rows = self.graph.execute(asked).await?;
+            let row = rows.next().await?.context("a count is one row")?;
+            *found = (row.get::<i64>("total")? as usize, row.get("first")?);
         }
+        Ok(AuditGapsReport::of(found))
+    }
 
-        // True totals (not capped by the sample LIMITs above). The sample vecs
-        // are for preview; these counts drive the dashboard so a large backlog
-        // is no longer hidden behind the LIMIT 100 ceiling.
-        let count_one = |cypher: &'static str| {
-            let q = query(cypher).param("pid", pid.clone());
-            async move {
-                let mut n = 0usize;
-                if let Ok(mut rows) = self.graph.execute(q).await {
-                    if let Ok(Some(row)) = rows.next().await {
-                        n = row.get::<i64>("cnt").unwrap_or(0) as usize;
-                    }
-                }
-                n
-            }
-        };
-
-        let orphan_notes_total = count_one(
-            "MATCH (n:Note {project_id: $pid}) WHERE NOT (n)-[:LINKED_TO]->() RETURN count(n) AS cnt",
-        )
-        .await;
-        let decisions_without_affects_total = count_one(
-            "MATCH (d:Decision) WHERE d.project_id = $pid AND NOT (d)-[:AFFECTS]->() RETURN count(d) AS cnt",
-        )
-        .await;
-        let commits_without_touches_total = count_one(
-            "MATCH (c:Commit {project_id: $pid}) WHERE NOT (c)-[:TOUCHES]->() RETURN count(c) AS cnt",
-        )
-        .await;
-        let skills_without_members_total = count_one(
-            "MATCH (s:Skill {project_id: $pid}) WHERE NOT (:Note)-[:MEMBER_OF]->(s) AND NOT (:Decision)-[:MEMBER_OF_SKILL]->(s) RETURN count(s) AS cnt",
-        )
-        .await;
-
-        let total_gaps = orphan_notes_total
-            + decisions_without_affects_total
-            + commits_without_touches_total
-            + skills_without_members_total;
-
-        Ok(AuditGapsReport {
-            total_gaps,
-            orphan_notes,
-            orphan_notes_total,
-            decisions_without_affects,
-            decisions_without_affects_total,
-            commits_without_touches,
-            commits_without_touches_total,
-            skills_without_members,
-            skills_without_members_total,
-            relationship_type_counts,
-        })
+    /// In one pass: behind the bridge from Neo4j to obrain, one count per type walked every relationship each time.
+    pub async fn count_relationships(&self) -> Result<Vec<RelTypeCount>> {
+        let asked =
+            "MATCH ()-[r]->() RETURN type(r) AS rel_type, count(r) AS count ORDER BY rel_type";
+        let mut rows = self.graph.execute(query(asked)).await?;
+        let mut counts = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let (rel_type, count) = (row.get("rel_type")?, row.get("count")?);
+            counts.push(RelTypeCount { rel_type, count });
+        }
+        Ok(counts)
     }
 
     // ========================================================================

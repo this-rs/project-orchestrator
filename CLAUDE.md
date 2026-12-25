@@ -189,15 +189,13 @@ src/
 ├── api/
 │   ├── mod.rs           # API module exports
 │   ├── routes.rs        # Route definitions (axum)
-│   ├── handlers.rs      # Plan/Task/Decision handlers
+│   ├── handlers.rs      # Context of a task, administration, alerts, search maintenance
 │   ├── auth_handlers.rs # Google OAuth + JWT endpoints
 │   ├── chat_handlers.rs # Chat WebSocket endpoints
 │   ├── ws_auth.rs       # WebSocket authentication helpers
 │   ├── ws_chat_handler.rs # Chat WebSocket handler (local/NATS/resume routing)
-│   ├── project_handlers.rs # Project-specific endpoints
 │   ├── embedded_frontend.rs # Static SPA serving (rust-embed)
-│   ├── code_handlers.rs # Code exploration endpoints
-│   └── workspace_handlers.rs # Workspace endpoints
+│   └── code_handlers.rs # Code exploration endpoints
 ├── modules/
 │   └── ...              # The domains served by this-rs: a file each, with its routes and its operations
 ├── chat/

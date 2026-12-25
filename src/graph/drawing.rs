@@ -642,7 +642,7 @@ impl Drawing<'_> {
 }
 
 /// The reads that each node of a layer has, some at once, in their order.
-pub(super) fn each<T, F>(reads: impl Iterator<Item = F>) -> impl Future<Output = Result<Vec<T>>>
+pub(crate) fn each<T, F>(reads: impl Iterator<Item = F>) -> impl Future<Output = Result<Vec<T>>>
 where
     F: Future<Output = Result<T>>,
 {

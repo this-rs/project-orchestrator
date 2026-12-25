@@ -2139,7 +2139,10 @@ impl AnalyticsStore for ObrainGraphStore {
         self.memes_formes(project_id, min_group_size).await
     }
     async fn audit_knowledge_gaps(&self, project_id: Uuid) -> Result<AuditGapsReport> {
-        self.memoire_lacunes(project_id).await
+        self.lacunes_du_projet(project_id).await
+    }
+    async fn count_relationships(&self) -> Result<Vec<RelTypeCount>> {
+        self.relations_de_la_base()
     }
 
     // ---- sub-lot A8 ----
@@ -2177,6 +2180,9 @@ impl AnalyticsStore for ObrainGraphStore {
         project_id: Uuid,
     ) -> Result<Vec<(DecisionNode, Vec<AffectsRelation>)>> {
         self.vue_decisions(project_id).await
+    }
+    async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts> {
+        self.compte_du_projet(project_id).await
     }
     async fn get_pm_graph_data(
         &self,

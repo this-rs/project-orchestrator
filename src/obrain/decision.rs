@@ -511,15 +511,22 @@ impl IndexDecisions {
             .unwrap_or_default()
     }
 
-    /// The decisions of a project, directly or through its tasks, with their node, in
-    /// `(decided_at, id)` order (a total order: Neo4j states none). For the project's graph.
+    /// The decisions of a project, directly or through its tasks, with their node.
+    pub(super) fn siennes<'a>(
+        &'a self,
+        etat: &'a Etat,
+        projet: Uuid,
+    ) -> impl Iterator<Item = (&'a DecisionNode, NodeId)> {
+        let dedans = move |e: &&EntreeDecision| e.attaches.tous_les_projets(etat).contains(&projet);
+        let siennes = self.par_id.values().filter(dedans);
+        siennes.map(|e| (&e.decision, e.noeud))
+    }
+
+    /// [`Self::siennes`], in `(decided_at, id)` order (a total order: Neo4j states none). For the project's graph.
     pub(super) fn du_projet(&self, etat: &Etat, projet: Uuid) -> Vec<(DecisionNode, NodeId)> {
-        let dedans = |e: &&EntreeDecision| e.attaches.tous_les_projets(etat).contains(&projet);
-        let mut v: Vec<&EntreeDecision> = self.par_id.values().filter(dedans).collect();
-        v.sort_by(|a, b| plus_recente(b, a));
-        v.into_iter()
-            .map(|e| (e.decision.clone(), e.noeud))
-            .collect()
+        let mut v: Vec<_> = self.siennes(etat, projet).collect();
+        v.sort_by_key(|(d, _)| (d.decided_at, d.id));
+        v.into_iter().map(|(d, noeud)| (d.clone(), noeud)).collect()
     }
 
     /// The decisions that a project holds itself (`HAS_DECISION`), not through a task.

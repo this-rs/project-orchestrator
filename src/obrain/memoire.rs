@@ -111,21 +111,10 @@
 //! `archived`, one property per note (each is atomic), for the active notes of the scope that no
 //! person confirmed. Both refuse when a note was quarantined.
 //!
-//! # The audit (`audit_knowledge_gaps`)
+//! # The census (`count_relationships`)
 //!
-//! Notes without an outgoing `LINKED_TO`, decisions without an outgoing `AFFECTS`, commits without
-//! an outgoing `TOUCHES`, skills with no incoming `MEMBER_OF` from a note nor `MEMBER_OF_SKILL`
-//! from a decision, and the census of every relationship type of the base. Read on the engine's
-//! nodes and edges, not on the indexes (it is what Neo4j's `MATCH` sees, quarantined nodes
-//! included): the true totals, the samples (100, 50 for the skills) sorted by id, since Cypher
-//! gives no order. A node whose key is unreadable refuses (Neo4j prints an empty one).
-//! Two of those totals are ALWAYS 0, on this backend AND on Neo4j, and that is inherited rather
-//! than reproduced by accident: `decisions_without_affects` and `commits_without_touches` are
-//! selected on the raw `project_id` property, which NEITHER engine writes on a `Decision`
-//! (attached by the `HAS_DECISION` edge, `src/obrain/decision.rs:28`) nor on a `Commit`. Neo4j's
-//! `MATCH (d:Decision) WHERE d.project_id = $pid` (`src/neo4j/analytics.rs:2504`) selects the same
-//! empty set. The port keeps that behaviour instead of diverging silently: the defect is on both
-//! sides and is tracked as a follow-up.
+//! Every relationship type of the base, by name, with how many there are. What nothing is linked to in a project
+//! (`audit_knowledge_gaps`) is counted from the indexes (`bilans.rs`).
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -143,8 +132,8 @@ use super::synapse::{
     Arete, Genre, OUBLIE, SYNAPSE,
 };
 use super::task::ecritures;
-use super::{decision, etiquettes, note, Ecriture, Etat, ObrainGraphStore};
-use crate::neo4j::models::{AuditGapsReport, RelTypeCount};
+use super::{decision, note, Ecriture, Etat, ObrainGraphStore};
+use crate::neo4j::models::RelTypeCount;
 use crate::neurons::forgetting::{
     DecayPolicy, PassReport, FORGOTTEN_BY_DECAY, FORGOTTEN_ENDPOINT_INACTIVE,
     INACTIVE_ARCHIVE_BATCH, INACTIVE_ARCHIVE_MAX_BATCHES,
@@ -154,7 +143,6 @@ use crate::notes::{ChangeType, MemoryHorizon, NoteChange, LINK_KEEPING_NOTE_STAT
 
 /// What a pass heals of a scar: `0.02 · 0.05` (`SCAR_DECAY_PER_PASS` in `neo4j/note.rs`).
 const CICATRISATION_PAR_PASSE: f64 = 0.02 * 0.05;
-const BROUILLON: &str = "_brouillon";
 
 // ============================================================================
 // The forgetting passes
@@ -1072,173 +1060,41 @@ impl ObrainGraphStore {
 }
 
 // ============================================================================
-// The audit
+// The census
 // ============================================================================
 
-/// `left(s, n)`: the first `n` characters.
-fn gauche(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-
-/// `"{id[..8]} — {preview}"`.
-fn ligne_d_audit(cle: &str, apercu: &str) -> String {
-    format!("{} — {}", gauche(cle, 8), apercu)
-}
-
-/// A string property of a node, absent as `None`, a non-string as an error.
-fn chaine_brute(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<String>> {
-    match propriete(db, noeud, cle)? {
-        None => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| anyhow!("nœud {noeud:?} : `{cle}` n'est pas une chaîne ({v:?})")),
-    }
-}
-
-/// The key of a node a gap names: required (Neo4j prints an empty one).
-fn cle_requise(db: &ObrainDB, noeud: NodeId, cle: &str, label: &str) -> Result<String> {
-    chaine_brute(db, noeud, cle)?
-        .ok_or_else(|| anyhow!("audit_knowledge_gaps : nœud {label} {noeud:?} sans `{cle}`"))
-}
-
-/// The live nodes of a label of a project (raw `project_id`), drafts left out.
-fn noeuds_du_projet(db: &ObrainDB, label: &str, pid: &str) -> Result<Vec<NodeId>> {
-    let mut v = Vec::new();
-    for noeud in etiquettes::noeuds(db, label) {
-        if propriete(db, noeud, BROUILLON)?.is_some() {
-            continue;
-        }
-        if chaine_brute(db, noeud, "project_id")?.as_deref() == Some(pid) {
-            v.push(noeud);
-        }
-    }
-    Ok(v)
-}
-
-/// Whether `noeud` has an edge of `type_` in the direction, and (when asked) from/to a node
-/// of one of the `genres`.
-fn a_une_arete(
-    db: &ObrainDB,
-    noeud: NodeId,
-    sens: Direction,
-    type_: &str,
-    genres: &[Genre],
-) -> Result<bool> {
-    for (voisin, id) in db.store().edges_from(noeud, sens) {
-        let e = db
-            .get_edge(id)
-            .ok_or_else(|| anyhow!("arête {id:?} listée par le moteur mais illisible"))?;
-        if &*e.edge_type != type_ {
-            continue;
-        }
-        if genres.is_empty() || genre_de(db, voisin)?.is_some_and(|g| genres.contains(&g)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// `MATCH ()-[r]->() RETURN type(r), count(r)`: every edge by type, from the live nodes.
-fn recensement_des_relations(db: &ObrainDB) -> Result<BTreeMap<String, i64>> {
+fn recensement_des_relations(db: &ObrainDB) -> BTreeMap<String, i64> {
     let store = db.store();
     let mut m: BTreeMap<String, i64> = BTreeMap::new();
     for noeud in store.node_ids() {
         for (_, id) in store.edges_from(noeud, Direction::Outgoing) {
-            let e = db
-                .get_edge(id)
-                .ok_or_else(|| anyhow!("arête {id:?} listée par le moteur mais illisible"))?;
-            *m.entry(e.edge_type.to_string()).or_insert(0) += 1;
+            // One that goes meanwhile is not counted.
+            if let Some(e) = db.get_edge(id) {
+                *m.entry(e.edge_type.to_string()).or_insert(0) += 1;
+            }
         }
     }
-    Ok(m)
+    m
 }
 
 impl ObrainGraphStore {
-    pub(super) async fn memoire_lacunes(&self, projet: Uuid) -> Result<AuditGapsReport> {
-        let pid = projet.to_string();
-        self.lire(|db, _| {
-            // (sort key, line)
-            let mut orphelines: Vec<(String, String)> = Vec::new();
-            for noeud in noeuds_du_projet(db, "Note", &pid)? {
-                if !a_une_arete(db, noeud, Direction::Outgoing, "LINKED_TO", &[])? {
-                    let id = cle_requise(db, noeud, "id", "Note")?;
-                    let contenu = chaine_brute(db, noeud, "content")?.unwrap_or_default();
-                    orphelines.push((id.clone(), ligne_d_audit(&id, &gauche(&contenu, 80))));
-                }
+    /// The engine's own census when it can walk the edges as `MATCH ()-[r]->()` does; otherwise they are walked here.
+    pub(super) fn relations_de_la_base(&self) -> Result<Vec<RelTypeCount>> {
+        let types = self.lire(|db, _| match db.store().walked_edge_counts_by_type() {
+            Some(comptes) => {
+                let comptes = comptes.into_iter().map(|(relation, compte)| {
+                    let compte = i64::try_from(compte);
+                    let compte = compte.map_err(|_| anyhow!("compte de `{relation}` hors i64"))?;
+                    Ok((relation, compte))
+                });
+                comptes.collect()
             }
-            let mut decisions: Vec<(String, String)> = Vec::new();
-            for noeud in noeuds_du_projet(db, "Decision", &pid)? {
-                if !a_une_arete(db, noeud, Direction::Outgoing, "AFFECTS", &[])? {
-                    let id = cle_requise(db, noeud, "id", "Decision")?;
-                    let d = chaine_brute(db, noeud, "description")?.unwrap_or_default();
-                    decisions.push((id.clone(), ligne_d_audit(&id, &gauche(&d, 80))));
-                }
-            }
-            let mut commits: Vec<(String, String)> = Vec::new();
-            for noeud in noeuds_du_projet(db, "Commit", &pid)? {
-                if !a_une_arete(db, noeud, Direction::Outgoing, "TOUCHES", &[])? {
-                    let hash = cle_requise(db, noeud, "hash", "Commit")?;
-                    let m = chaine_brute(db, noeud, "message")?.unwrap_or_default();
-                    commits.push((hash.clone(), ligne_d_audit(&hash, &gauche(&m, 80))));
-                }
-            }
-            let mut skills: Vec<(String, String)> = Vec::new();
-            for noeud in noeuds_du_projet(db, "Skill", &pid)? {
-                let membre_note =
-                    a_une_arete(db, noeud, Direction::Incoming, "MEMBER_OF", &[Genre::Note])?;
-                let membre_decision = a_une_arete(
-                    db,
-                    noeud,
-                    Direction::Incoming,
-                    "MEMBER_OF_SKILL",
-                    &[Genre::Decision],
-                )?;
-                if !membre_note && !membre_decision {
-                    let id = cle_requise(db, noeud, "id", "Skill")?;
-                    let nom = chaine_brute(db, noeud, "name")?.unwrap_or_default();
-                    skills.push((id.clone(), ligne_d_audit(&id, &nom)));
-                }
-            }
-            let (no, nd, nc, ns) = (
-                orphelines.len(),
-                decisions.len(),
-                commits.len(),
-                skills.len(),
-            );
-            let echantillon = |mut v: Vec<(String, String)>, max: usize| -> Vec<String> {
-                v.sort();
-                v.into_iter().take(max).map(|(_, l)| l).collect()
-            };
-            // Prefer the engine's own census when it can walk the edges as `MATCH ()-[r]->()`
-            // does; otherwise walk them here.
-            let types = match db.store().walked_edge_counts_by_type() {
-                Some(m) => m
-                    .into_iter()
-                    .map(|(k, v)| {
-                        i64::try_from(v)
-                            .map(|v| (k.clone(), v))
-                            .map_err(|_| anyhow!("compte de `{k}` hors i64"))
-                    })
-                    .collect::<Result<BTreeMap<_, _>>>()?,
-                None => recensement_des_relations(db)?,
-            };
-            Ok(AuditGapsReport {
-                total_gaps: no + nd + nc + ns,
-                orphan_notes: echantillon(orphelines, 100),
-                orphan_notes_total: no,
-                decisions_without_affects: echantillon(decisions, 100),
-                decisions_without_affects_total: nd,
-                commits_without_touches: echantillon(commits, 100),
-                commits_without_touches_total: nc,
-                skills_without_members: echantillon(skills, 50),
-                skills_without_members_total: ns,
-                relationship_type_counts: types
-                    .into_iter()
-                    .map(|(rel_type, count)| RelTypeCount { rel_type, count })
-                    .collect(),
-            })
-        })
+            None => Ok(recensement_des_relations(db)),
+        })?;
+        let types = types.into_iter();
+        let compte = |(rel_type, count)| RelTypeCount { rel_type, count };
+        Ok(types.map(compte).collect())
     }
 }
 
