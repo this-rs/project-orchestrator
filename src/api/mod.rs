@@ -9,10 +9,6 @@ mod chat_times_tests;
 #[cfg(test)]
 mod decision_global_tests;
 pub mod document_handlers;
-pub mod episode_handlers;
-#[cfg(test)]
-mod episode_session_tests;
-pub mod epistemic_handlers;
 pub mod execution_place_handlers;
 pub mod handlers;
 pub mod hook_handlers;
@@ -25,7 +21,6 @@ mod keepalive_ws_tests;
 pub(crate) mod list_routes_tests;
 pub mod mcp_federation_handlers;
 pub mod network_tools_handlers;
-pub mod neural_routing_handlers;
 #[cfg(test)]
 mod note_authors_tests;
 #[cfg(test)]
@@ -35,7 +30,6 @@ mod provenance_ingress_tests;
 pub mod provider_handlers;
 pub mod query;
 pub mod quota_handlers;
-pub mod reason_handlers;
 pub mod refs_handlers;
 #[cfg(test)]
 mod refs_ws_tests;
@@ -51,7 +45,6 @@ pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
 #[cfg(feature = "this-mount")]
 pub mod this_task_descripteur;
-pub mod trajectory_handlers;
 pub mod update_handlers;
 pub mod vault_handlers;
 pub mod ws_activity_handler;

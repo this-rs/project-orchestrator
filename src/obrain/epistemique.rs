@@ -94,7 +94,7 @@ use crate::epistemic::model::{
     ConsultRunUpdate, ConsultScope, ConsultStatus, ConsultTrace, ScopeEntities, TracedDeduction,
 };
 use crate::epistemic::{
-    Change, Deduction, Ingestion, Observation, RevisionRecord, Source, Standing,
+    Change, Deduction, Ingestion, Observation, RevisionError, RevisionRecord, Source, Standing,
 };
 use crate::neo4j::epistemic::{flag_str, graph_node_of, kind_str, status_str};
 use crate::reasoning::ReasoningTree;
@@ -905,7 +905,7 @@ impl IndexEpistemique {
     /// `MATCH (n)-[:DERIVED_FROM*0..]->(p)`: whether `id` can be relied on.
     fn statut(&self, id: Uuid) -> Result<Standing> {
         let Some(n) = self.noeud(id)? else {
-            bail!("unknown node {id}");
+            bail!(RevisionError::UnknownNode(id));
         };
         if n.retire {
             return Ok(Standing::Retracted);
@@ -1363,25 +1363,19 @@ impl ObrainGraphStore {
                             Some(e) => {
                                 premisses.insert(e.noeud);
                             }
-                            None => manquantes.push(p.to_string()),
+                            None => manquantes.push(*p),
                         }
                     }
                     if !manquantes.is_empty() {
-                        bail!(
-                            "déduction {} refusée : prémisses absentes de la base : {}",
-                            d.id,
-                            manquantes.join(", ")
-                        );
+                        manquantes.sort();
+                        manquantes.dedup();
+                        bail!(RevisionError::MissingPremises(manquantes));
                     }
                     let session = match d.produced_by {
                         None => None,
                         Some(id) => match Voisin::Session.trouver(w.db, &etat, id)? {
                             Some(n) => Some(n),
-                            None => bail!(
-                                "déduction {} refusée : la session {id} qui la produit n'est pas \
-                                 dans la base",
-                                d.id
-                            ),
+                            None => bail!(RevisionError::MissingProducer(id)),
                         },
                     };
                     let aretes: Vec<(&str, NodeId)> =
@@ -1434,7 +1428,7 @@ impl ObrainGraphStore {
         cause: &str,
     ) -> Result<Vec<Uuid>> {
         if a == b {
-            bail!("une contradiction demande deux nœuds différents");
+            bail!(RevisionError::SelfContradiction);
         }
         let change = if ouverte {
             Change::ContradictionOpened { with: b }
@@ -1463,10 +1457,7 @@ impl ObrainGraphStore {
                         .chain(autre)
                         .map(|id| match etat.epistemique.noeud(id)? {
                             Some(e) => Ok((id, e.noeud, e.conclusion.is_some())),
-                            None => match autre {
-                                Some(autre) => bail!("unknown node {node} or {autre}"),
-                                None => bail!("unknown node {id}"),
-                            },
+                            None => bail!(RevisionError::UnknownNode(id)),
                         })
                         .collect::<Result<_>>()?
                 };

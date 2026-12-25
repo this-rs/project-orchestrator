@@ -1202,6 +1202,22 @@ impl MockGraphStore {
         }
     }
 
+    /// The runs of a project in a status: those that say it, and those that say none, of a protocol that is its.
+    async fn protocol_runs_of(
+        &self,
+        project: Uuid,
+        status: crate::protocol::RunStatus,
+    ) -> Vec<crate::protocol::ProtocolRun> {
+        let protocols = self.protocols.read().await;
+        let runs = self.protocol_runs.read().await;
+        let its = runs.values().filter(|run| {
+            let of = protocols.get(&run.protocol_id);
+            run.status == status
+                && of.is_some_and(|of| run.project_id.or(of.project_id) == Some(project))
+        });
+        its.cloned().collect()
+    }
+
     /// The plans of the projects in scope ([`Self::scope_projects`]); `None` means "no scope".
     async fn plans_in_scope(
         &self,
@@ -11969,30 +11985,21 @@ impl NoteStore for MockGraphStore {
     }
 
     async fn create_deduction(&self, deduction: &crate::epistemic::Deduction) -> Result<()> {
-        let missing: Vec<String> = {
+        use crate::epistemic::RevisionError;
+        let missing: std::collections::BTreeSet<Uuid> = {
             let observations = self.epistemic_observations.read().await;
             let deductions = self.epistemic_deductions.read().await;
-            deduction
-                .premises
-                .iter()
-                .filter(|p| !observations.contains_key(p) && !deductions.contains_key(p))
-                .map(Uuid::to_string)
-                .collect()
+            let here = |p: &Uuid| observations.contains_key(p) || deductions.contains_key(p);
+            let premises = deduction.premises.iter().copied();
+            premises.filter(|p| !here(p)).collect()
         };
         if !missing.is_empty() {
-            anyhow::bail!(
-                "deduction {} refused: premises not in the graph: {}",
-                deduction.id,
-                missing.join(", ")
-            );
+            let missing = missing.into_iter().collect();
+            anyhow::bail!(RevisionError::MissingPremises(missing));
         }
         if let Some(session) = deduction.produced_by {
             if !self.chat_sessions.read().await.contains_key(&session) {
-                anyhow::bail!(
-                    "deduction {} refused: producing session {} is not in the graph",
-                    deduction.id,
-                    session
-                );
+                anyhow::bail!(RevisionError::MissingProducer(session));
             }
         }
         self.epistemic_deductions
@@ -19557,9 +19564,11 @@ impl ProtocolRunStore for MockGraphStore {
         artefacts.sort_by_key(|a| (a.produced_at, a.entity_id));
         Ok(artefacts)
     }
-    async fn find_active_run_for_project(&self, _project_id: Uuid) -> anyhow::Result<Option<Uuid>> {
-        // Mock: no active run
-        Ok(None)
+    async fn find_active_run_for_project(&self, project_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+        use crate::protocol::RunStatus::Running;
+        let active = self.protocol_runs_of(project_id, Running).await;
+        let last = active.iter().max_by_key(|run| (run.started_at, run.id));
+        Ok(last.map(|run| run.id))
     }
     async fn persist_reasoning_tree(
         &self,
@@ -19582,11 +19591,14 @@ impl ProtocolRunStore for MockGraphStore {
     }
     async fn list_completed_runs_for_project(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<crate::protocol::models::ProtocolRun>> {
-        // Mock: no completed runs
-        Ok(Vec::new())
+        use crate::protocol::RunStatus::Completed;
+        let mut over = self.protocol_runs_of(project_id, Completed).await;
+        over.sort_by_key(|run| std::cmp::Reverse((run.completed_at, run.id)));
+        over.truncate(limit);
+        Ok(over)
     }
     async fn create_runtime_state(
         &self,

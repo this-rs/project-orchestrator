@@ -7200,8 +7200,9 @@ impl ChatManager {
             let emb: &Vec<f32> = emb;
             if !emb.is_empty() {
                 let router_guard = nn_router.read().await;
+                let at_most = router_guard.config().inference.timeout_ms;
                 match tokio::time::timeout(
-                    std::time::Duration::from_millis(15),
+                    std::time::Duration::from_millis(at_most),
                     neural_routing_runtime::Router::route(&*router_guard, emb),
                 )
                 .await
@@ -7221,7 +7222,7 @@ impl ChatManager {
                         tracing::debug!(error = %e, "NN route query failed");
                     }
                     Err(_) => {
-                        tracing::debug!("NN route query timed out (>15ms)");
+                        tracing::debug!(at_most, "NN route query timed out");
                     }
                 }
             }

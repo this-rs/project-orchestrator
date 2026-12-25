@@ -8667,9 +8667,15 @@ pub mod conformance {
         let concluded = |statement: &str, premises: Vec<Uuid>| {
             Deduction::new(statement, "compare", 1, premises).unwrap()
         };
-        let unfounded = concluded("sans appui", vec![old.id, Uuid::new_v4()]);
-        assert!(
-            store.create_deduction(&unfounded).await.is_err(),
+        // The API answers by the reason of a refusal: any other error is a fault of the base.
+        let why = |refused: anyhow::Error| refused.downcast::<RevisionError>().unwrap();
+        let nobody = Uuid::new_v4();
+        let unfounded = concluded("sans appui", vec![old.id, nobody]);
+        let refused = store.create_deduction(&unfounded).await.unwrap_err();
+        let missing = RevisionError::MissingPremises(vec![nobody]);
+        assert_eq!(
+            why(refused),
+            missing,
             "one absent premise refuses the whole deduction"
         );
         for id in [stray.id, unfounded.id] {
@@ -8759,22 +8765,20 @@ pub mod conformance {
             .unwrap();
         expect(each([V, V, V, V, V]), "restored").await;
 
-        assert!(store
-            .set_retracted(Uuid::new_v4(), true, "x")
-            .await
-            .is_err());
-        assert!(store
-            .set_contradiction(old.id, old.id, true, "x")
-            .await
-            .is_err());
-        assert!(store
-            .set_contradiction(old.id, Uuid::new_v4(), true, "x")
-            .await
-            .is_err());
-        // The API answers this text.
-        let nobody = Uuid::new_v4();
-        let why = store.epistemic_standing(nobody).await.unwrap_err();
-        assert_eq!(why.to_string(), format!("unknown node {nobody}"));
+        let refused = [
+            store.set_retracted(nobody, true, "x").await.unwrap_err(),
+            store.epistemic_standing(nobody).await.unwrap_err(),
+        ];
+        for refused in refused {
+            assert_eq!(why(refused), RevisionError::UnknownNode(nobody));
+        }
+        for (with, expected) in [
+            (nobody, RevisionError::UnknownNode(nobody)),
+            (old.id, RevisionError::SelfContradiction),
+        ] {
+            let refused = store.set_contradiction(old.id, with, true, "x").await;
+            assert_eq!(why(refused.unwrap_err()), expected);
+        }
 
         // The in-memory store also journals the birth of a node; a base does not.
         let revisions = |node: Uuid| async move {
@@ -8887,8 +8891,8 @@ pub mod conformance {
         ConsultStatus, ScopeEntities, VoiceSpend,
     };
     use project_orchestrator::epistemic::{
-        Deduction, EpistemicStatus, Ingestion, Observation, Source, SourceKind, Standing,
-        TemporalFrame,
+        Deduction, EpistemicStatus, Ingestion, Observation, RevisionError, Source, SourceKind,
+        Standing, TemporalFrame,
     };
     use project_orchestrator::neo4j::models::{
         ChatSessionNode, FunctionNode, PersonaNode, Visibility,
@@ -9327,11 +9331,14 @@ pub mod conformance {
             Standing::Valid,
             "a deduction without provenance stays valid"
         );
+        let nobody = Uuid::new_v4();
         let stray = Deduction::new("C", "consult:p/m", 1, vec![premise.id])
             .unwrap()
-            .produced_by(Uuid::new_v4());
-        assert!(
-            store.create_deduction(&stray).await.is_err(),
+            .produced_by(nobody);
+        let refused = store.create_deduction(&stray).await.unwrap_err();
+        assert_eq!(
+            refused.downcast::<RevisionError>().unwrap(),
+            RevisionError::MissingProducer(nobody),
             "a deduction produced by an absent session is refused"
         );
         assert!(
@@ -13290,8 +13297,8 @@ conversation_checks!(neo4j_conversations, Neo4jFactory);
 conversation_checks!(obrain_conversations, ObrainFactory);
 
 /// What starts by itself, and what was run (`tests/common/triggers.rs`, `runs.rs`; obrain:
-/// `src/obrain/planrun.rs`, `trigger.rs`, `protocol.rs`, `protocolrun.rs`). On the mock, the alerts and what a
-/// project plans only: it keeps half of the rest.
+/// `src/obrain/planrun.rs`, `trigger.rs`, `protocol.rs`, `protocolrun.rs`). On the mock, the alerts, the runs of the
+/// protocols and what a project plans only: it keeps half of the rest.
 macro_rules! run_checks {
     ($backend:ident, $factory:ident) => {
         conformance_suite!(
@@ -13319,6 +13326,7 @@ conformance_suite!(
     MockFactory,
     [
         check_the_alerts_that_wait,
+        check_the_runs_of_every_protocol,
         check_what_a_project_plans,
         check_a_project_is_counted,
     ]

@@ -68,7 +68,7 @@ pub enum EntityType {
     Protocol,
     /// Code feature subgraph — emitters: modules/feature_graphs.rs (Created, Deleted)
     FeatureGraph,
-    /// Cognitive snapshot from protocol run — emitters: episode_handlers.rs (Created)
+    /// Cognitive snapshot from protocol run — emitters: modules/episodes.rs (Created)
     Episode,
     /// Edge/fusion weight preset — emitters: modules/analysis_profiles.rs (Created, Deleted)
     AnalysisProfile,
