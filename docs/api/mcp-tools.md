@@ -421,25 +421,25 @@ With `project_slug`, what is of this project only.
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `get_entry_points` | Entry points (main, handlers, CLI) | `project_slug` |
+| `get_entry_points` | Functions that nothing calls and that call others | `project_slug`, `limit` |
 | `list_processes` | All detected business processes | `project_slug` |
 | `get_process` | Steps of a process | `process_id` |
-| `detect_processes` | Run process detection | `project_slug` |
+| `detect_processes` | Find the processes of a project again | `project_slug` |
 
 ### Analytics & Health (GDS)
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
 | `get_communities` | Louvain community clusters | `project_slug`, `min_size` |
-| `enrich_communities` | Enrich community labels via LLM | `project_slug` |
-| `get_health` | Full health report (hotspots, gaps, risk, neural) | `project_slug` |
-| `get_node_importance` | PageRank, betweenness, bridge detection | `project_slug`, `node_path`, `node_type` |
+| `enrich_communities` | Compute the communities again, with their members and their cohesion | `project_slug` |
+| `get_health` | Full health report (hotspots, gaps, risk, neural); a section that could not be computed is `null` | `project_slug`, `god_function_threshold` |
+| `get_node_importance` | PageRank and betweenness of a file (by its path) or of a function (by its name), among those of its kind | `project_slug`, `node_path`, `node_type` (file/function) |
 | `plan_implementation` | AI-assisted implementation planning | `project_slug`, `description`, `entry_points`, `scope` |
 | `get_co_change_graph` | Files that change together | `project_slug` |
 | `get_file_co_changers` | Co-changers for a specific file | `file_path` |
-| `get_hotspots` | High-churn files | `project_slug` |
-| `get_knowledge_gaps` | Under-documented files | `project_slug` |
-| `get_risk_assessment` | Composite risk scores | `project_slug` |
+| `get_hotspots` | High-churn files | `project_slug`, `limit` |
+| `get_knowledge_gaps` | Under-documented files | `project_slug`, `limit` |
+| `get_risk_assessment` | Composite risk scores | `project_slug`, `limit` |
 
 ### Bridge Subgraph & Topology Firewall
 
@@ -448,7 +448,7 @@ With `project_slug`, what is of this project only.
 | `get_bridge` | Bridge subgraph between two nodes (bottlenecks, bridge score) | `project_slug`, `source`, `target`, `max_hops`, `top_bottlenecks` |
 | `check_topology` | Check all topology rule violations | `project_slug` |
 | `list_topology_rules` | List topology rules | `project_slug` |
-| `create_topology_rule` | Create topology rule | `project_slug`, `rule_type` (must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern`, `target_pattern`, `threshold`, `severity` (error/warning) |
+| `create_topology_rule` | Create topology rule | `project_slug`, `rule_type` (must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern`, `description`, `target_pattern`, `threshold`, `severity` (error/warning) |
 | `delete_topology_rule` | Delete topology rule | `rule_id` |
 | `check_file_topology` | Check if new imports would violate rules | `project_slug`, `file_path`, `new_imports` (array) |
 

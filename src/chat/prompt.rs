@@ -1048,8 +1048,8 @@ Explore and analyze code.
 | find_type_traits | `type_name` (req), `project_slug` | Find traits for type |
 | get_impl_blocks | `type_name` (req), `project_slug` | Get impl blocks for type |
 | get_communities | `project_slug` (req), `min_size` | Get code communities (Louvain) |
-| get_health | `project_slug` (req) | Get codebase health metrics |
-| get_node_importance | `project_slug` (req), `node_path` (req), `node_type` (req) | Get node importance score |
+| get_health | `project_slug` (req), `god_function_threshold` | Get codebase health metrics (`null`: not computed) |
+| get_node_importance | `project_slug` (req), `node_path` (req: path of a file, or name of a function), `node_type` (file/function) | Get node importance score, among the nodes of its kind |
 | plan_implementation | `project_slug` (req), `description` (req), `entry_points`, `scope`, `auto_create_plan` | Plan implementation from code graph |
 | get_co_change_graph | `project_slug` (req) | Get co-change graph |
 | get_file_co_changers | `file_path` (req) | Get files that co-change with file |
@@ -1059,13 +1059,13 @@ Explore and analyze code.
 | find_interface_implementors | `interface_name` (req), `project_slug` | Find interface implementors |
 | list_processes | `project_slug` (req) | List detected processes |
 | get_process | `process_id` (req) | Get process details |
-| get_entry_points | `project_slug` (req) | Get entry points |
-| enrich_communities | `project_slug` (req) | Enrich community labels via LLM |
-| get_hotspots | `project_slug` (req) | Get code hotspots |
-| get_knowledge_gaps | `project_slug` (req) | Get knowledge gaps |
-| get_risk_assessment | `project_slug` (req) | Get risk assessment |
+| get_entry_points | `project_slug` (req), `limit` | Get the functions that nothing calls and that call others |
+| enrich_communities | `project_slug` (req) | Compute the communities again, with their members and their cohesion |
+| get_hotspots | `project_slug` (req), `limit` | Get the files that change the most |
+| get_knowledge_gaps | `project_slug` (req), `limit` | Get the files that the least is known of |
+| get_risk_assessment | `project_slug` (req), `limit` | Get the riskiest files to change |
 | get_homeostasis | `project_slug` (req) | Get graph homeostasis metrics (stability/instability) |
-| get_structural_drift | `project_slug` (req) | Get structural drift over time |
+| get_structural_drift | `project_slug` (req), `warning_threshold`, `critical_threshold` | Get the files that no longer look like their community |
 | get_structural_profile | `project_slug` (req), `file_path` (req) | Get structural DNA profile of a file |
 | find_structural_twins | `project_slug` (req), `file_path` (req), `top_n` | Find structurally similar files (DNA cosine) |
 | cluster_dna | `project_slug` (req), `n_clusters` | K-means clustering on structural DNA |
@@ -1084,7 +1084,7 @@ Explore and analyze code.
 | get_bridge | `project_slug` (req), `source` (req), `target` (req), `max_hops`, `top_bottlenecks` | Get bridge subgraph between two nodes (bottlenecks, bridge score) |
 | check_topology | `project_slug` (req) | Check all topology rule violations |
 | list_topology_rules | `project_slug` (req) | List topology rules |
-| create_topology_rule | `project_slug` (req), `rule_type` (req: must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern`, `target_pattern`, `threshold`, `severity` (error/warning) | Create topology rule |
+| create_topology_rule | `project_slug` (req), `rule_type` (req: must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern` (req), `description` (req), `target_pattern`, `threshold`, `severity` (error/warning) | Create topology rule |
 | delete_topology_rule | `rule_id` (req) | Delete topology rule |
 | check_file_topology | `project_slug` (req), `file_path` (req), `new_imports` (req, array) | Check if new imports would violate rules |
 | get_learning_health | `project_slug` (req) | Learning health of the project's routing/feedback loop (personas learning-health) |

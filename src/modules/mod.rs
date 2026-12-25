@@ -17,6 +17,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+mod analyses;
 mod analysis_profiles;
 mod backfills;
 mod code;
@@ -51,6 +52,7 @@ mod roadmap;
 mod runner_feedback;
 mod skills;
 mod tasks;
+mod topology;
 mod triggers;
 mod upkeep;
 pub mod workspace_milestones;
@@ -127,6 +129,8 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         upkeep::domain(state),
         code::domain(state),
         impact::domain(state),
+        analyses::domain(state),
+        topology::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

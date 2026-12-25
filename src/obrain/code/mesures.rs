@@ -24,9 +24,9 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::analyse::Mesures;
-use super::aretes::{IMPORTE, TOUCHE};
+use super::aretes::{APPELLE, IMPORTE, TOUCHE};
 use super::changements::{compte, CO_CHANGE};
-use super::lectures::{fonctions_nommees, Lu};
+use super::lectures::{fonctions_de, fonctions_nommees, Lu};
 use crate::graph::models::IsomorphicGroup;
 use crate::graph::scores::{self, History, Knowledge, RiskSignals, Signals};
 use crate::neo4j::models::*;
@@ -277,15 +277,25 @@ impl ObrainGraphStore {
         Ok(risques)
     }
 
-    pub(super) async fn rangs_en_chiffres(&self, projet: Uuid) -> Result<ProjectPercentiles> {
-        let lire = |db: &ObrainDB, _, noeud| {
-            let lu = Lu::de(db, noeud);
-            Some((
-                lu.mesure("pagerank")?,
-                lu.mesure("betweenness").unwrap_or(0.0),
-            ))
+    pub(super) async fn rangs_en_chiffres(
+        &self,
+        projet: Uuid,
+        genre: &str,
+    ) -> Result<ProjectPercentiles> {
+        let des_fonctions = genre == "function";
+        let lire = move |db: &ObrainDB, _, fichier| {
+            let noeuds = match des_fonctions {
+                true => fonctions_de(db, fichier),
+                false => vec![fichier],
+            };
+            let rangs = noeuds.into_iter().filter_map(|noeud| {
+                let lu = Lu::de(db, noeud);
+                let traverse = lu.mesure("betweenness").unwrap_or(0.0);
+                Some((lu.mesure("pagerank")?, traverse))
+            });
+            Some(rangs.collect::<Vec<_>>())
         };
-        let rangs = self.des_fichiers_de(projet, lire).await?;
+        let rangs = self.des_fichiers_de(projet, lire).await?.concat();
         Ok(scores::percentiles(&rangs))
     }
 
@@ -413,13 +423,12 @@ impl ObrainGraphStore {
                 }
                 _ => etat.code.noeud_de(&nom).filter(|_| contenus.contains(&nom)),
             };
-            let autres = |noeud, sens| {
-                let bouts = db.store().edges_from(noeud, sens).into_iter();
-                bouts
-                    .map(|(autre, _)| autre)
-                    .collect::<HashSet<NodeId>>()
-                    .len() as i64
+            let lien = if genre == "function" {
+                APPELLE
+            } else {
+                IMPORTE
             };
+            let autres = |noeud, sens| voisins(db, noeud, sens, lien).len() as i64;
             Ok(noeud.map(|noeud| {
                 let lu = Lu::de(db, noeud);
                 NodeGdsMetrics {

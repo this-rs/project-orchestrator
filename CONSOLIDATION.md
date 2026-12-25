@@ -153,6 +153,8 @@ Fait depuis la dernière version de cette liste : fusion des correctifs obrain d
 | graphes de fonctionnalités, composés à la main ou bâtis autour d'une fonction | 7 | 25/12 |
 | ce que dit le code : ce qu'on y cherche, un fichier, une fonction, un type, et comment il est rangé | 13 | 25/12 |
 | ce qu'un changement peut toucher, ce qui relie deux parties du code, et le plan d'un changement | 4 | 25/12 |
+| ce que l'analyse trouve dans le code : communautés, santé, ce qui compte, ce qui bouge, ce qui est risqué, processus | 13 | 25/12 |
+| les règles auxquelles le code d'un projet est tenu | 4 | 25/12 |
 
 Hors chemin critique : O-THISRS-3, O-NATS-OUT, O-COG, O-REACTIVE.
 

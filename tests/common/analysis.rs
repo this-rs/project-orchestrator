@@ -12,7 +12,7 @@ use project_orchestrator::notes::{EntityType, Note, NoteStatus};
 use project_orchestrator::skills::{SkillNode, SkillStatus};
 use uuid::Uuid;
 
-use super::code_graph::{a_call, a_function, a_struct, id_of, touched, CodeBase};
+use super::code_graph::{a_call, a_file, a_function, a_struct, id_of, touched, CodeBase};
 use super::knowledge::{a_dated_decision, a_full_note, a_session};
 use super::personas::a_persona;
 
@@ -322,16 +322,15 @@ pub async fn check_the_analysis_is_written_on_the_code(store: &dyn GraphStore) {
         (mine.pagerank, mine.clustering_coefficient),
         (Some(0.3), Some(0.125))
     );
-    // Its file and `run` lead to it; it leads to a helper.
-    assert_eq!((mine.in_degree, mine.out_degree), (2, 1));
+    // `run` calls it, and it calls a helper: that a file holds it is no call.
+    assert_eq!((mine.in_degree, mine.out_degree), (1, 1));
     assert_eq!(
         (mine.node_path, mine.node_type.as_str()),
         (start.name.clone(), "function")
     );
     let engine = metrics(c.engine.clone(), "file", project).await.unwrap();
-    // The project, and the two files that import it.
-    assert_eq!((engine.in_degree, engine.fabric_pagerank), (3, None));
-    // Two relations from one node make one.
+    // The two files that import it: neither the project that holds it, nor a commit that changes it.
+    assert_eq!((engine.in_degree, engine.fabric_pagerank), (2, None));
     store
         .create_import_relationship(&c.engine, &c.usage, "x")
         .await
@@ -342,15 +341,22 @@ pub async fn check_the_analysis_is_written_on_the_code(store: &dyn GraphStore) {
         .await
         .unwrap();
     let usage = metrics(c.usage.clone(), "file", project).await.unwrap();
-    // The project, the commit, and the engine that imports it and changes with it.
-    assert_eq!(usage.in_degree, 3);
+    assert_eq!((usage.in_degree, usage.out_degree), (1, 1));
     assert!(metrics(c.engine.clone(), "file", c.other.id)
         .await
         .is_none());
 
-    let ranks = store.get_project_percentiles(project).await.unwrap();
-    assert_eq!((ranks.pagerank_p50, ranks.pagerank_p95), (0.3, 0.4));
-    near(ranks.betweenness_mean, 1.9 / 3.0);
+    let ranks = |kind: &'static str| async move {
+        let ranks = store.get_project_percentiles(project, kind).await;
+        ranks.unwrap()
+    };
+    let of_files = ranks("file").await;
+    assert_eq!((of_files.pagerank_p50, of_files.pagerank_p95), (0.3, 0.4));
+    near(of_files.betweenness_mean, 1.9 / 3.0);
+    let of_functions = ranks("function").await;
+    let between = (of_functions.pagerank_p50, of_functions.betweenness_p80);
+    assert_eq!(between, (0.5, 0.25));
+    near(of_functions.betweenness_mean, 0.2);
     let values = store.get_all_pagerank_values(project).await.unwrap();
     assert_eq!(values, [0.2, 0.3, 0.4]);
     let bridges = store.get_top_bridges_by_betweenness(project, 2).await;
@@ -1247,7 +1253,9 @@ pub async fn check_the_health_of_the_code(store: &dyn GraphStore) {
     let god = |f: &GodFunction| (f.name.clone(), f.file.clone(), f.in_degree, f.out_degree);
     let gods: Vec<_> = health.god_functions.iter().map(god).collect();
     assert_eq!(gods, [(c.name("start"), c.engine.clone(), 2, 1)]);
+    assert_eq!(health.god_function_count, 1);
     assert_eq!(health.orphan_files, std::slice::from_ref(&c.readme));
+    assert_eq!(health.orphan_file_count, 1);
     assert!(health.coupling_metrics.is_none(), "never analysed");
     let accuracy = health.prediction_accuracy.unwrap();
     assert_eq!((accuracy.sessions_analyzed, accuracy.accuracy), (0, 0.0));
@@ -1315,6 +1323,45 @@ pub async fn check_the_health_of_the_code(store: &dyn GraphStore) {
     let gods = report(2).await.god_functions;
     let gods: Vec<_> = gods.iter().map(|f| (&f.name, f.in_degree)).collect();
     assert_eq!(gods, [(&c.name("run"), 3), (&c.name("start"), 2)]);
+
+    // The first of them are told, and how many there are.
+    let alone = (0..25).map(|n| format!("{}.{n:02}", c.readme));
+    let alone: Vec<_> = alone.map(|path| a_file(&path, "text", project)).collect();
+    store.batch_upsert_files(&alone).await.unwrap();
+    for file in &alone {
+        store
+            .link_file_to_project(&file.path, project)
+            .await
+            .unwrap();
+    }
+    let called: Vec<_> = (0..12)
+        .map(|n| a_function(&c.model, &c.name(&format!("called{n}")), (100 + n, 100 + n)))
+        .collect();
+    store.batch_upsert_functions(&called).await.unwrap();
+    let calls = called
+        .iter()
+        .map(|f| a_call(&c.run(), &f.name, 0.5, "fuzzy-global"));
+    let calls: Vec<_> = calls.collect();
+    store
+        .batch_create_call_relationships(&calls, Some(project))
+        .await
+        .unwrap();
+    let health = report(1).await;
+    assert_eq!(
+        (health.god_functions.len(), health.god_function_count),
+        (10, 16)
+    );
+    assert_eq!(
+        (health.orphan_files.len(), health.orphan_file_count),
+        (20, 26)
+    );
+    let mut paths: Vec<_> = alone
+        .iter()
+        .map(|file| &file.path)
+        .chain([&c.readme])
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(health.orphan_files.iter().collect::<Vec<_>>(), paths[..20]);
 }
 
 /// What the personas of a project learned: how much of its files they know, how differently, and how what they

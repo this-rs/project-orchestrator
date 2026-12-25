@@ -8,6 +8,9 @@
 use crate::neo4j::traits::*;
 
 mod code;
+mod processes;
+mod scores;
+mod topology;
 
 use self::code::Call;
 use crate::events::trigger::EventTrigger;
@@ -393,6 +396,8 @@ pub struct MockGraphStore {
     pub fabric_written_paths: RwLock<Vec<String>>,
     /// Project ids passed to `delete_project_processes` (test observability)
     pub processes_purged_for: RwLock<Vec<Uuid>>,
+    pub processes: RwLock<HashMap<String, processes::KeptProcess>>,
+    pub file_scores: RwLock<HashMap<String, scores::FileScores>>,
     pub note_anchors: RwLock<HashMap<Uuid, Vec<NoteAnchor>>>,
     pub note_supersedes: RwLock<HashMap<Uuid, Uuid>>,
     pub users: RwLock<HashMap<Uuid, UserNode>>,
@@ -777,6 +782,8 @@ impl MockGraphStore {
             call_reasons: RwLock::new(HashMap::new()),
             fabric_written_paths: RwLock::new(Vec::new()),
             processes_purged_for: RwLock::new(Vec::new()),
+            processes: RwLock::new(HashMap::new()),
+            file_scores: RwLock::new(HashMap::new()),
             note_anchors: RwLock::new(HashMap::new()),
             note_supersedes: RwLock::new(HashMap::new()),
             users: RwLock::new(HashMap::new()),
@@ -6611,6 +6618,9 @@ impl ProjectStore for MockGraphStore {
         for env_id in env_ids {
             self.delete_environment(env_id).await?;
         }
+        self.forget_processes_of(id).await;
+        let mut rules = self.topology_rules.write().await;
+        rules.retain(|_, rule| rule.project_id != id.to_string());
         Ok(())
     }
 }
@@ -7343,6 +7353,7 @@ impl CodeStore for MockGraphStore {
 
     async fn delete_file(&self, path: &str) -> Result<()> {
         self.files.write().await.remove(path);
+        self.file_scores.write().await.remove(path);
         // Remove from project_files
         let mut pf = self.project_files.write().await;
         for paths in pf.values_mut() {
@@ -7529,16 +7540,7 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn count_orphan_files(&self, project_id: Uuid) -> Result<i64> {
-        let imports = self.import_relationships.read().await;
-        let functions = self.functions.read().await;
-        let linked = |file: &String| {
-            imports.contains_key(file)
-                || imports.values().flatten().any(|to| to == file)
-                || functions.values().any(|f| f.file_path == *file)
-        };
-        let files = self.project_files.read().await;
-        let files = files.get(&project_id).into_iter().flatten();
-        Ok(files.filter(|file| !linked(file)).count() as i64)
+        Ok(self.orphans_of(project_id).await.len() as i64)
     }
 
     async fn count_co_change_pairs(&self, _project_id: Uuid, _min_count: i64) -> Result<i64> {
@@ -8050,20 +8052,20 @@ impl CodeStore for MockGraphStore {
     // Process queries
     // ========================================================================
 
-    async fn list_processes(&self, _project_id: uuid::Uuid) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+    async fn list_processes(&self, project_id: uuid::Uuid) -> Result<Vec<serde_json::Value>> {
+        Ok(self.processes_of(project_id).await)
     }
 
-    async fn get_process_detail(&self, _process_id: &str) -> Result<Option<serde_json::Value>> {
-        Ok(None)
+    async fn get_process_detail(&self, process_id: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self.process_named(process_id).await)
     }
 
     async fn get_entry_points(
         &self,
-        _project_id: uuid::Uuid,
-        _limit: usize,
+        project_id: uuid::Uuid,
+        limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+        Ok(self.entry_points_of(project_id, limit).await)
     }
 
     // ========================================================================
@@ -8461,44 +8463,32 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn get_project_communities(&self, project_id: Uuid) -> Result<Vec<CommunityRow>> {
-        let files = self.files.read().await;
-        let fa = self.file_analytics.read().await;
-
-        // Collect files belonging to this project that have analytics
-        let project_paths: Vec<String> = files
-            .values()
-            .filter(|f| f.project_id == Some(project_id))
-            .map(|f| f.path.clone())
-            .collect();
-
-        // Group by community_id
-        let mut communities: HashMap<u32, (String, Vec<String>)> = HashMap::new();
-        for path in &project_paths {
-            if let Some(analytics) = fa.get(path) {
-                let entry = communities
-                    .entry(analytics.community_id)
-                    .or_insert_with(|| (analytics.community_label.clone(), Vec::new()));
-                entry.1.push(path.clone());
+        let files = self.project_files.read().await;
+        let measured = self.file_analytics.read().await;
+        let its = files.get(&project_id).into_iter().flatten();
+        let mut its: Vec<_> = its.filter_map(|path| measured.get(path)).collect();
+        its.sort_by(|a, b| {
+            let central = b.pagerank.total_cmp(&a.pagerank);
+            central.then_with(|| a.path.cmp(&b.path))
+        });
+        let mut communities: HashMap<u32, CommunityRow> = HashMap::new();
+        for file in its {
+            let community = communities.entry(file.community_id);
+            let community = community.or_insert_with(|| CommunityRow {
+                community_id: file.community_id.into(),
+                community_label: file.community_label.clone(),
+                file_count: 0,
+                key_files: Vec::new(),
+                unique_fingerprints: 0,
+            });
+            community.file_count += 1;
+            if community.file_count <= 3 {
+                community.key_files.push(file.path.clone());
             }
         }
-
-        // Build result sorted by file_count descending
-        let mut result: Vec<CommunityRow> = communities
-            .into_iter()
-            .map(|(cid, (label, paths))| {
-                let key_files: Vec<String> = paths.iter().take(3).cloned().collect();
-                CommunityRow {
-                    community_id: cid as i64,
-                    community_label: label,
-                    file_count: paths.len(),
-                    key_files,
-                    unique_fingerprints: 0,
-                }
-            })
-            .collect();
-
-        result.sort_by(|a, b| b.file_count.cmp(&a.file_count));
-        Ok(result)
+        let mut communities: Vec<_> = communities.into_values().collect();
+        communities.sort_by_key(|c| std::cmp::Reverse((c.file_count, c.community_id)));
+        Ok(communities)
     }
 
     async fn get_node_analytics(
@@ -8547,53 +8537,19 @@ impl CodeStore for MockGraphStore {
         project_id: Uuid,
         god_function_threshold: usize,
     ) -> Result<CodeHealthReport> {
+        let mut god_functions = self
+            .most_called_of(project_id, god_function_threshold)
+            .await;
+        let god_function_count = god_functions.len();
+        god_functions.truncate(10);
+        let mut orphan_files = self.orphans_of(project_id).await;
+        let orphan_file_count = orphan_files.len();
+        orphan_files.truncate(20);
+
         let pf = self.project_files.read().await;
         let project_paths: Vec<String> = pf.get(&project_id).cloned().unwrap_or_default();
         let project_paths_set: std::collections::HashSet<&str> =
             project_paths.iter().map(|s| s.as_str()).collect();
-
-        // --- God functions ---
-        let functions = self.functions.read().await;
-        let cr = self.call_relationships.read().await;
-
-        // Only consider functions that belong to project files
-        let project_functions: Vec<&FunctionNode> = functions
-            .values()
-            .filter(|f| project_paths_set.contains(f.file_path.as_str()))
-            .collect();
-
-        let mut god_functions = Vec::new();
-        for func in &project_functions {
-            // in_degree: how many other functions call this one
-            let in_degree = cr
-                .iter()
-                .filter(|(_, callees)| callees.contains(&func.name))
-                .count();
-            // out_degree: how many functions this one calls
-            let out_degree = cr.get(&func.name).map(|callees| callees.len()).unwrap_or(0);
-            if in_degree >= god_function_threshold {
-                god_functions.push(GodFunction {
-                    name: func.name.clone(),
-                    file: func.file_path.clone(),
-                    in_degree,
-                    out_degree,
-                });
-            }
-        }
-        god_functions.sort_by(|a, b| b.in_degree.cmp(&a.in_degree));
-
-        // --- Orphan files ---
-        let ir = self.import_relationships.read().await;
-        let mut orphan_files = Vec::new();
-        for path in &project_paths {
-            // Orphan = no imports AND no other file imports it AND no functions
-            let has_imports = ir.get(path).map(|v| !v.is_empty()).unwrap_or(false);
-            let is_imported = ir.values().any(|targets| targets.contains(path));
-            let has_functions = project_functions.iter().any(|f| f.file_path == *path);
-            if !has_imports && !is_imported && !has_functions {
-                orphan_files.push(path.clone());
-            }
-        }
 
         // --- Coupling metrics ---
         let fa = self.file_analytics.read().await;
@@ -8629,7 +8585,9 @@ impl CodeStore for MockGraphStore {
 
         Ok(CodeHealthReport {
             god_functions,
+            god_function_count,
             orphan_files,
+            orphan_file_count,
             coupling_metrics,
             prediction_accuracy: None,
         })
@@ -8909,184 +8867,80 @@ impl CodeStore for MockGraphStore {
         node_type: &str,
         project_id: Uuid,
     ) -> Result<Option<NodeGdsMetrics>> {
-        let pf = self.project_files.read().await;
-        let project_paths = pf.get(&project_id).cloned().unwrap_or_default();
-
-        match node_type {
-            "function" => {
-                let functions = self.functions.read().await;
-                // Functions are keyed by "file_path::name", so find by name
-                let func = functions
-                    .values()
-                    .find(|f| f.name == node_path && project_paths.contains(&f.file_path));
-                if func.is_none() {
-                    return Ok(None);
+        let unmeasured = NodeGdsMetrics {
+            node_path: node_path.to_string(),
+            node_type: node_type.to_string(),
+            pagerank: None,
+            betweenness: None,
+            clustering_coefficient: None,
+            community_id: None,
+            community_label: None,
+            in_degree: 0,
+            out_degree: 0,
+            fabric_pagerank: None,
+            fabric_betweenness: None,
+            fabric_community_id: None,
+            fabric_community_label: None,
+        };
+        if node_type == "function" {
+            let its = self.most_called_of(project_id, 0).await;
+            let measured = self.function_analytics.read().await;
+            let function = its.into_iter().find(|f| f.name == node_path);
+            return Ok(function.map(|function| {
+                let measured = measured.get(node_path);
+                NodeGdsMetrics {
+                    pagerank: measured.map(|m| m.pagerank),
+                    betweenness: measured.map(|m| m.betweenness),
+                    clustering_coefficient: measured.map(|m| m.clustering_coefficient),
+                    community_id: measured.map(|m| m.community_id.into()),
+                    in_degree: function.in_degree as i64,
+                    out_degree: function.out_degree as i64,
+                    ..unmeasured
                 }
-
-                let fa = self.function_analytics.read().await;
-                let cr = self.call_relationships.read().await;
-
-                let in_degree = cr
-                    .iter()
-                    .filter(|(_, callees)| callees.contains(&node_path.to_string()))
-                    .count() as i64;
-                let out_degree = cr.get(node_path).map(|c| c.len()).unwrap_or(0) as i64;
-
-                if let Some(analytics) = fa.get(node_path) {
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "function".to_string(),
-                        pagerank: Some(analytics.pagerank),
-                        betweenness: Some(analytics.betweenness),
-                        clustering_coefficient: Some(analytics.clustering_coefficient),
-                        community_id: Some(analytics.community_id as i64),
-                        community_label: None,
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                } else {
-                    // Node exists but no GDS metrics
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "function".to_string(),
-                        pagerank: None,
-                        betweenness: None,
-                        clustering_coefficient: None,
-                        community_id: None,
-                        community_label: None,
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                }
-            }
-            _ => {
-                // File
-                if !project_paths.contains(&node_path.to_string()) {
-                    return Ok(None);
-                }
-
-                let fa = self.file_analytics.read().await;
-                let ir = self.import_relationships.read().await;
-
-                let in_degree = ir
-                    .iter()
-                    .filter(|(_, targets)| targets.contains(&node_path.to_string()))
-                    .count() as i64;
-                let out_degree = ir.get(node_path).map(|t| t.len()).unwrap_or(0) as i64;
-
-                if let Some(analytics) = fa.get(node_path) {
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "file".to_string(),
-                        pagerank: Some(analytics.pagerank),
-                        betweenness: Some(analytics.betweenness),
-                        clustering_coefficient: Some(analytics.clustering_coefficient),
-                        community_id: Some(analytics.community_id as i64),
-                        community_label: Some(analytics.community_label.clone()),
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                } else {
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "file".to_string(),
-                        pagerank: None,
-                        betweenness: None,
-                        clustering_coefficient: None,
-                        community_id: None,
-                        community_label: None,
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                }
-            }
+            }));
         }
+        let files = self.project_files.read().await;
+        let its = files.get(&project_id).into_iter().flatten();
+        if !its.into_iter().any(|path| path == node_path) {
+            return Ok(None);
+        }
+        let imports = self.import_relationships.read().await;
+        let importers = imports
+            .values()
+            .filter(|to| to.iter().any(|to| to == node_path));
+        let measured = self.file_analytics.read().await;
+        let measured = measured.get(node_path);
+        Ok(Some(NodeGdsMetrics {
+            pagerank: measured.map(|m| m.pagerank),
+            betweenness: measured.map(|m| m.betweenness),
+            clustering_coefficient: measured.map(|m| m.clustering_coefficient),
+            community_id: measured.map(|m| m.community_id.into()),
+            community_label: measured.map(|m| m.community_label.clone()),
+            in_degree: importers.count() as i64,
+            out_degree: imports.get(node_path).map_or(0, |to| to.len() as i64),
+            ..unmeasured
+        }))
     }
 
-    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
-        let pf = self.project_files.read().await;
-        let project_paths = pf.get(&project_id).cloned().unwrap_or_default();
-
-        let fa = self.file_analytics.read().await;
-        let fna = self.function_analytics.read().await;
-
-        let mut pageranks: Vec<f64> = Vec::new();
-        let mut betweennesses: Vec<f64> = Vec::new();
-
-        // Collect from file analytics
-        for path in &project_paths {
-            if let Some(a) = fa.get(path) {
-                pageranks.push(a.pagerank);
-                betweennesses.push(a.betweenness);
-            }
-        }
-
-        // Collect from function analytics (functions belonging to project files)
-        let functions = self.functions.read().await;
-        for func in functions.values() {
-            if project_paths.contains(&func.file_path) {
-                if let Some(a) = fna.get(&func.name) {
-                    pageranks.push(a.pagerank);
-                    betweennesses.push(a.betweenness);
-                }
-            }
-        }
-
-        if pageranks.is_empty() {
-            return Ok(ProjectPercentiles {
-                pagerank_p50: 0.0,
-                pagerank_p80: 0.0,
-                pagerank_p95: 0.0,
-                betweenness_p50: 0.0,
-                betweenness_p80: 0.0,
-                betweenness_p95: 0.0,
-                betweenness_mean: 0.0,
-                betweenness_stddev: 0.0,
-            });
-        }
-
-        pageranks.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        betweennesses.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-        let cnt = pageranks.len();
-        let percentile = |sorted: &[f64], p: f64| -> f64 {
-            let idx = ((cnt as f64 * p) as usize).min(cnt - 1);
-            sorted[idx]
+    async fn get_project_percentiles(
+        &self,
+        project_id: Uuid,
+        node_type: &str,
+    ) -> Result<ProjectPercentiles> {
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).map_or(&[][..], |files| files);
+        let ranks: Vec<(f64, f64)> = if node_type == "function" {
+            let functions = self.functions.read().await;
+            let measured = self.function_analytics.read().await;
+            let its = functions.values().filter(|f| files.contains(&f.file_path));
+            let its = its.filter_map(|f| measured.get(&f.name));
+            its.map(|f| (f.pagerank, f.betweenness)).collect()
+        } else {
+            let measured = self.file_analytics.read().await;
+            let its = files.iter().filter_map(|path| measured.get(path));
+            its.map(|f| (f.pagerank, f.betweenness)).collect()
         };
-
-        let bw_mean: f64 = betweennesses.iter().sum::<f64>() / cnt as f64;
-        let bw_var: f64 = betweennesses
-            .iter()
-            .map(|x| (x - bw_mean).powi(2))
-            .sum::<f64>()
-            / cnt as f64;
-
-        Ok(ProjectPercentiles {
-            pagerank_p50: percentile(&pageranks, 0.5),
-            pagerank_p80: percentile(&pageranks, 0.8),
-            pagerank_p95: percentile(&pageranks, 0.95),
-            betweenness_p50: percentile(&betweennesses, 0.5),
-            betweenness_p80: percentile(&betweennesses, 0.8),
-            betweenness_p95: percentile(&betweennesses, 0.95),
-            betweenness_mean: bw_mean,
-            betweenness_stddev: bw_var.sqrt(),
-        })
+        Ok(crate::graph::scores::percentiles(&ranks))
     }
 
     async fn get_top_bridges_by_betweenness(
@@ -15494,48 +15348,7 @@ impl AnalyticsStore for MockGraphStore {
         &self,
         project_id: Uuid,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let pf = self.project_files.read().await;
-        let project_paths: std::collections::HashSet<&String> = pf
-            .get(&project_id)
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-
-        if project_paths.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-        let mut edges = Vec::new();
-
-        for (caller_id, callees) in cr.iter() {
-            // Check caller belongs to project and get its id
-            let caller_fn = match functions.get(caller_id) {
-                Some(f) if project_paths.contains(&f.file_path) => f,
-                _ => continue,
-            };
-            // Build function id matching Neo4j format: "file_path:name:line_start"
-            let caller_func_id = format!(
-                "{}:{}:{}",
-                caller_fn.file_path, caller_fn.name, caller_fn.line_start
-            );
-            for callee_name in callees {
-                // Check callee belongs to project and get its id
-                if let Some(callee_fn) = functions
-                    .values()
-                    .find(|f| f.name == *callee_name && project_paths.contains(&f.file_path))
-                {
-                    let callee_func_id = format!(
-                        "{}:{}:{}",
-                        callee_fn.file_path, callee_fn.name, callee_fn.line_start
-                    );
-                    // Return function IDs (matching the real Cypher: f1.id, f2.id)
-                    edges.push((caller_func_id.clone(), callee_func_id));
-                }
-            }
-        }
-
-        Ok(edges)
+        Ok(self.calls_within(project_id).await)
     }
 
     async fn get_project_extends_edges(
@@ -15780,102 +15593,90 @@ impl AnalyticsStore for MockGraphStore {
         })
     }
 
-    // T5.5 — Churn score
     async fn compute_churn_scores(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileChurnScore>> {
-        Ok(vec![])
+        Ok(self.churn_of(project_id).await)
     }
 
     async fn batch_update_churn_scores(
         &self,
-        _updates: &[crate::neo4j::models::FileChurnScore],
+        updates: &[crate::neo4j::models::FileChurnScore],
     ) -> anyhow::Result<()> {
+        self.write_churn(updates).await;
         Ok(())
     }
 
     async fn get_top_hotspots(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileChurnScore>> {
-        Ok(vec![])
+        Ok(self.hotspots_of(project_id, limit).await)
     }
 
-    // T5.6 — Knowledge density
     async fn compute_knowledge_density(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileKnowledgeDensity>> {
         self.log_read("compute_knowledge_density")?;
-        Ok(vec![])
+        Ok(self.knowledge_of(project_id).await)
     }
 
     async fn batch_update_knowledge_density(
         &self,
-        _updates: &[crate::neo4j::models::FileKnowledgeDensity],
+        updates: &[crate::neo4j::models::FileKnowledgeDensity],
     ) -> anyhow::Result<()> {
+        self.write_knowledge(updates).await;
         Ok(())
     }
 
     async fn get_top_knowledge_gaps(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileKnowledgeDensity>> {
-        Ok(vec![])
+        self.log_read("get_top_knowledge_gaps")?;
+        Ok(self.gaps_of(project_id, limit).await)
     }
 
-    // T5.7 — Risk score composite
     async fn compute_risk_scores(
         &self,
         project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileRiskScore>> {
         self.log_read("compute_risk_scores")?;
-        let measured = self.file_analytics.read().await;
-        let files = self.project_files.read().await;
-        let files = files.get(&project_id).into_iter().flatten();
-        // This store knows neither how much a file changes nor what is known of it.
-        let signals = files.filter_map(|path| {
-            let measured = measured.get(path)?;
-            Some(crate::graph::scores::RiskSignals {
-                path: path.clone(),
-                pagerank: measured.pagerank,
-                churn: 0.0,
-                density: 0.0,
-                betweenness: measured.betweenness,
-            })
-        });
-        Ok(crate::graph::scores::risk(signals.collect()))
+        Ok(self.risks_of(project_id).await)
     }
 
     async fn batch_update_risk_scores(
         &self,
-        _updates: &[crate::neo4j::models::FileRiskScore],
+        updates: &[crate::neo4j::models::FileRiskScore],
     ) -> anyhow::Result<()> {
+        self.write_risks(updates).await;
         Ok(())
     }
 
-    async fn get_risk_summary(&self, _project_id: Uuid) -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::json!(null))
+    async fn get_risk_summary(&self, project_id: Uuid) -> anyhow::Result<serde_json::Value> {
+        Ok(self.risk_summary_of(project_id).await)
     }
 
-    async fn batch_upsert_processes(&self, _processes: &[ProcessNode]) -> anyhow::Result<()> {
-        // No-op in mock — process persistence is tested via integration tests
+    async fn batch_upsert_processes(&self, processes: &[ProcessNode]) -> anyhow::Result<()> {
+        self.keep_processes(processes).await;
         Ok(())
     }
 
     async fn batch_create_step_relationships(
         &self,
-        _steps: &[(String, String, u32)],
+        steps: &[(String, String, u32)],
     ) -> anyhow::Result<()> {
+        self.keep_steps(steps).await;
         Ok(())
     }
 
     async fn delete_project_processes(&self, project_id: Uuid) -> anyhow::Result<u64> {
         self.processes_purged_for.write().await.push(project_id);
-        Ok(0)
+        Ok(self.forget_processes_of(project_id).await as u64)
     }
 
     // ========================================================================
@@ -15910,18 +15711,16 @@ impl AnalyticsStore for MockGraphStore {
         Ok(result)
     }
 
-    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<()> {
-        let mut rules = self.topology_rules.write().await;
-        rules.remove(rule_id);
-        Ok(())
+    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<Option<String>> {
+        let gone = self.topology_rules.write().await.remove(rule_id);
+        Ok(gone.map(|rule| rule.project_id))
     }
 
     async fn check_topology_rules(
         &self,
-        _project_id: &str,
+        project_id: &str,
     ) -> anyhow::Result<Vec<crate::graph::models::TopologyViolation>> {
-        // Mock: no graph traversal, return empty violations
-        Ok(Vec::new())
+        self.breaches_of(project_id.parse()?).await
     }
 
     async fn check_file_topology(

@@ -3021,10 +3021,7 @@ impl Neo4jClient {
         }
     }
 
-    /// Get scored entry points for a project.
-    ///
-    /// Entry points are functions with in_degree=0 on the CALLS graph,
-    /// or functions matching framework/naming patterns.
+    /// The functions of the files of a project that nothing calls and that call others: those that call the most first.
     pub async fn get_entry_points(
         &self,
         project_id: uuid::Uuid,
@@ -3032,22 +3029,14 @@ impl Neo4jClient {
     ) -> Result<Vec<serde_json::Value>> {
         let q = query(
             r#"
-            MATCH (f:Function)
-            WHERE f.project_id = $project_id OR
-                  EXISTS {
-                      MATCH (file:File {project_id: $project_id})
-                      WHERE f.file_path = file.path
-                  }
-            OPTIONAL MATCH (caller:Function)-[:CALLS]->(f)
-            WITH f, count(caller) AS in_degree
-            WHERE in_degree = 0
-            OPTIONAL MATCH (f)-[:CALLS]->(callee:Function)
-            WITH f, in_degree, count(callee) AS out_degree
-            WHERE out_degree > 0
+            MATCH (:File {project_id: $project_id})-[:CONTAINS]->(f:Function)
+            WHERE NOT EXISTS { (:Function)-[:CALLS]->(f) }
+            MATCH (f)-[:CALLS]->(callee:Function)
+            WITH f, count(DISTINCT callee) AS out_degree
             RETURN f.name AS name,
                    f.file_path AS file_path,
                    f.id AS id,
-                   in_degree,
+                   0 AS in_degree,
                    out_degree
             ORDER BY out_degree DESC, f.id DESC
             LIMIT $limit

@@ -966,7 +966,8 @@ pub trait CodeStore: Send + Sync {
     /// Detect circular dependencies between files (import cycles).
     async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>>;
 
-    /// Get GDS metrics for a specific node (file or function) in a project.
+    /// What the analysis says of a `file` of a project, by its path, or of a `function`, by its name: of several, the
+    /// most central. Its degrees are the imports of a file, by others and of others, and the calls of a function.
     async fn get_node_gds_metrics(
         &self,
         node_path: &str,
@@ -974,8 +975,13 @@ pub trait CodeStore: Send + Sync {
         project_id: Uuid,
     ) -> Result<Option<NodeGdsMetrics>>;
 
-    /// Get statistical percentiles for GDS metrics across all nodes in a project.
-    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles>;
+    /// How the ranks of the files of a project are spread, or those of its functions (`node_type`: `file`,
+    /// `function`). The two are not to be compared: a function is one of many more.
+    async fn get_project_percentiles(
+        &self,
+        project_id: Uuid,
+        node_type: &str,
+    ) -> Result<ProjectPercentiles>;
 
     /// Get top N files by betweenness centrality (bridge files).
     async fn get_top_bridges_by_betweenness(
@@ -3108,8 +3114,8 @@ pub trait AnalyticsStore: Send + Sync {
     /// List all topology rules for a project.
     async fn list_topology_rules(&self, project_id: &str) -> Result<Vec<TopologyRule>>;
 
-    /// Delete a topology rule by id.
-    async fn delete_topology_rule(&self, rule_id: &str) -> Result<()>;
+    /// Delete a topology rule, and say which project it was of: none when it is not there.
+    async fn delete_topology_rule(&self, rule_id: &str) -> Result<Option<String>>;
 
     /// Check all topology rules for a project and return violations.
     ///
