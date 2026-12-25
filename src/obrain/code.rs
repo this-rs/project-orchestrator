@@ -940,6 +940,36 @@ impl CodeStore for ObrainGraphStore {
         })
     }
 
+    async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>> {
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let fichiers: Vec<&Fichier> = match project_id {
+                Some(projet) => etat.code.du_projet(projet).collect(),
+                None => etat.code.fichiers.values().collect(),
+            };
+            let fichiers = fichiers.into_iter();
+            let mut decrits: Vec<_> = fichiers
+                .map(|f| lectures::decrire(db, f.noeud, &f.valeur))
+                .collect();
+            decrits.sort_by(|a, b| a.path.cmp(&b.path));
+            Ok(decrits)
+        })
+        .await
+    }
+
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>> {
+        let nom = name.to_string();
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let contenus = project_id.map(|projet| etat.code.contenus_de(projet));
+            let trouvees = lectures::fonctions_nommees(db, &etat.code.noms, &nom, &contenus);
+            Ok(lectures::places(db, &trouvees))
+        })
+        .await
+    }
+
     async fn get_language_stats(&self) -> Result<Vec<LanguageStatsNode>> {
         self.lire(|_, etat| Ok(stats_de(etat.code.fichiers.values().map(|f| &f.valeur))))
     }

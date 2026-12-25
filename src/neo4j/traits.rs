@@ -876,6 +876,16 @@ pub trait CodeStore: Send + Sync {
         project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>>;
 
+    /// The files of a project, or all of them, by path: how much each holds, and whether it is linked to others.
+    async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>>;
+
+    /// Where the functions of this name are, by path then by line: those that a project contains, when one is given.
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>>;
+
     /// Get language statistics across all files
     async fn get_language_stats(&self) -> Result<Vec<LanguageStatsNode>>;
 

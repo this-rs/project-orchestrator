@@ -1254,6 +1254,35 @@ pub(in crate::obrain) fn fonctions_de(db: &ObrainDB, fichier: NodeId) -> Vec<Nod
     fonctions.map(|(noeud, _)| noeud).collect()
 }
 
+/// A file in the layout of the code: how much it holds, and whether it is linked to others.
+pub(super) fn decrire(db: &ObrainDB, noeud: NodeId, fichier: &FileNode) -> FileShapeNode {
+    let symboles = enfants(db, noeud);
+    let combien = |genre| symboles.iter().filter(|(_, g)| *g == genre).count();
+    FileShapeNode {
+        path: fichier.path.clone(),
+        project_id: fichier.project_id,
+        language: fichier.language.clone(),
+        functions: combien(Genre::Fonction),
+        structs: combien(Genre::Structure),
+        linked: degre(db, noeud, Direction::Both, IMPORTE) > 0,
+    }
+}
+
+/// Where these functions are, by path then by line.
+pub(super) fn places(db: &ObrainDB, fonctions: &[NodeId]) -> Vec<FunctionPlaceNode> {
+    let place = |noeud: &NodeId| {
+        let lu = Lu::de(db, *noeud);
+        Some(FunctionPlaceNode {
+            file_path: lu.texte("file_path")?,
+            line: lu.ligne("line_start").unwrap_or(0),
+        })
+    };
+    let mut places: Vec<_> = fonctions.iter().filter_map(place).collect();
+    places.sort_by(|a, b| (&a.file_path, a.line).cmp(&(&b.file_path, b.line)));
+    places.dedup();
+    places
+}
+
 /// Whether a file imports nothing, nothing imports it, and it holds no function.
 pub(in crate::obrain) fn est_orphelin(db: &ObrainDB, fichier: NodeId) -> bool {
     degre(db, fichier, Direction::Both, IMPORTE) == 0 && fonctions_de(db, fichier).is_empty()

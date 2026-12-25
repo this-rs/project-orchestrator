@@ -2058,6 +2058,26 @@ pub struct SymbolReferenceNode {
     pub reference_type: String,
 }
 
+/// What the layout of the code is made of: a file, with how much it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileShapeNode {
+    pub path: String,
+    /// None for a file that was read for no project.
+    pub project_id: Option<Uuid>,
+    pub language: String,
+    pub functions: usize,
+    pub structs: usize,
+    /// Whether it imports a file, or a file imports it.
+    pub linked: bool,
+}
+
+/// Where a function is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionPlaceNode {
+    pub file_path: String,
+    pub line: u32,
+}
+
 /// Language statistics for architecture overview
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanguageStatsNode {

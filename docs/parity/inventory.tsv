@@ -3,450 +3,450 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=499 module_routes=256 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
-M	admin	analyze_runner_feedback	src/mcp/handlers.rs:848	internal=analyze_runner_feedback
-M	admin	archive_inactive_synapses	src/mcp/handlers.rs:839	internal=archive_inactive_synapses
-M	admin	audit_gaps	src/mcp/handlers.rs:840	internal=audit_gaps
-M	admin	auto_anchor_notes	src/mcp/handlers.rs:834	internal=auto_anchor_notes
-M	admin	backfill_decision_embeddings	src/mcp/handlers.rs:822	internal=backfill_decision_embeddings
-M	admin	backfill_discussed	src/mcp/handlers.rs:826	internal=backfill_discussed
-M	admin	backfill_note_embeddings	src/mcp/handlers.rs:823	internal=backfill_note_embeddings
-M	admin	backfill_note_embeddings_status	src/mcp/handlers.rs:824	internal=backfill_note_embeddings_status
-M	admin	backfill_synapses	src/mcp/handlers.rs:820	internal=backfill_synapses
-M	admin	backfill_touches	src/mcp/handlers.rs:825	internal=backfill_touches
-M	admin	bootstrap_knowledge_fabric	src/mcp/handlers.rs:828	internal=bootstrap_knowledge_fabric
-M	admin	cleanup_builtin_calls	src/mcp/handlers.rs:812	internal=cleanup_builtin_calls
-M	admin	cleanup_cross_project_calls	src/mcp/handlers.rs:811	internal=cleanup_cross_project_calls
-M	admin	cleanup_sync_data	src/mcp/handlers.rs:814	internal=cleanup_sync_data
-M	admin	consolidate_memory	src/mcp/handlers.rs:837	internal=consolidate_memory
-M	admin	decay_synapses	src/mcp/handlers.rs:819	internal=decay_synapses
-M	admin	deep_maintenance	src/mcp/handlers.rs:843	internal=deep_maintenance
-M	admin	delete_meilisearch_orphans	src/mcp/handlers.rs:810	internal=delete_meilisearch_orphans
-M	admin	detect_skill_fission	src/mcp/handlers.rs:831	internal=detect_skill_fission
-M	admin	detect_skill_fusion	src/mcp/handlers.rs:832	internal=detect_skill_fusion
-M	admin	detect_skills	src/mcp/handlers.rs:830	internal=detect_skills
-M	admin	detect_stagnation	src/mcp/handlers.rs:842	internal=detect_stagnation
-M	admin	get_learning_stats	src/mcp/handlers.rs:846	internal=get_learning_stats
-M	admin	heal_scars	src/mcp/handlers.rs:836	internal=heal_scars
-M	admin	install_hooks	src/mcp/handlers.rs:845	internal=install_hooks
-M	admin	learning_metrics	src/mcp/handlers.rs:847	internal=learning_metrics
-M	admin	maintain_skills	src/mcp/handlers.rs:833	internal=maintain_skills
-M	admin	meilisearch_stats	src/mcp/handlers.rs:809	internal=get_meilisearch_stats
-M	admin	migrate_calls_confidence	src/mcp/handlers.rs:813	internal=migrate_calls_confidence
-M	admin	persist_health_report	src/mcp/handlers.rs:841	internal=persist_health_report
-M	admin	purge_auto_observed	src/mcp/handlers.rs:838	internal=purge_auto_observed
-M	admin	reconstruct_knowledge	src/mcp/handlers.rs:835	internal=reconstruct_knowledge
-M	admin	reindex_decisions	src/mcp/handlers.rs:821	internal=reindex_decisions
-M	admin	reinforce_isomorphic	src/mcp/handlers.rs:829	internal=reinforce_isomorphic
-M	admin	reinforce_neurons	src/mcp/handlers.rs:818	internal=reinforce_neurons
-M	admin	search_neurons	src/mcp/handlers.rs:817	internal=search_neurons
-M	admin	seed_prompt_fragments	src/mcp/handlers.rs:844	internal=seed_prompt_fragments
-M	admin	start_watch	src/mcp/handlers.rs:806	internal=start_watch
-M	admin	stop_watch	src/mcp/handlers.rs:807	internal=stop_watch
-M	admin	sync_directory	src/mcp/handlers.rs:805	internal=sync_directory
-M	admin	update_energy_scores	src/mcp/handlers.rs:816	internal=update_energy_scores
-M	admin	update_fabric_scores	src/mcp/handlers.rs:827	internal=update_fabric_scores
-M	admin	update_staleness_scores	src/mcp/handlers.rs:815	internal=update_staleness_scores
-M	admin	watch_status	src/mcp/handlers.rs:808	internal=watch_status
-M	analysis_profile	create	src/mcp/handlers.rs:800	internal=create_analysis_profile
-M	analysis_profile	delete	src/mcp/handlers.rs:802	internal=delete_analysis_profile
-M	analysis_profile	get	src/mcp/handlers.rs:801	internal=get_analysis_profile
-M	analysis_profile	list	src/mcp/handlers.rs:799	internal=list_analysis_profiles
-M	chat	add_anchor	src/mcp/handlers.rs:611	internal=add_chat_anchor
-M	chat	add_discussed	src/mcp/handlers.rs:603	internal=add_discussed
-M	chat	associate_with	src/mcp/handlers.rs:607	internal=associate_session
-M	chat	close_session	src/mcp/handlers.rs:597	internal=close_chat_session
-M	chat	delete_session	src/mcp/handlers.rs:596	internal=delete_chat_session
-M	chat	get_children	src/mcp/handlers.rs:595	internal=get_session_children
-M	chat	get_run_sessions	src/mcp/handlers.rs:606	internal=get_run_sessions
-M	chat	get_session	src/mcp/handlers.rs:594	internal=get_chat_session
-M	chat	get_session_entities	src/mcp/handlers.rs:604	internal=get_session_entities
-M	chat	get_session_tree	src/mcp/handlers.rs:605	internal=get_session_tree
-M	chat	interrupt	src/mcp/handlers.rs:601	internal=chat_interrupt
-M	chat	list_anchored_sessions	src/mcp/handlers.rs:614	internal=list_anchored_sessions
-M	chat	list_anchors	src/mcp/handlers.rs:610	internal=list_chat_anchors
-M	chat	list_messages	src/mcp/handlers.rs:599	internal=list_chat_messages
-M	chat	list_sessions	src/mcp/handlers.rs:593	internal=list_chat_sessions
-M	chat	remove_anchor	src/mcp/handlers.rs:613	internal=remove_chat_anchor
-M	chat	run_subagent	src/mcp/handlers.rs:602	internal=chat_run_subagent
-M	chat	send_message	src/mcp/handlers.rs:598	internal=chat_send_message
-M	chat	team_message	src/mcp/handlers.rs:608	internal=team_message
-M	chat	team_status	src/mcp/handlers.rs:609	internal=team_status
-M	chat	update_anchor	src/mcp/handlers.rs:612	internal=update_chat_anchor
-M	chat	usage	src/mcp/handlers.rs:600	internal=chat_usage
-M	code	analyze_impact	src/mcp/handlers.rs:635	internal=analyze_impact
-M	code	check_file_topology	src/mcp/handlers.rs:665	internal=check_file_topology
-M	code	check_link_plausibility	src/mcp/handlers.rs:671	internal=check_link_plausibility
-M	code	check_topology	src/mcp/handlers.rs:661	internal=check_topology
-M	code	cluster_dna	src/mcp/handlers.rs:668	internal=cluster_dna
-M	code	create_topology_rule	src/mcp/handlers.rs:662	internal=create_topology_rule
-M	code	delete_topology_rule	src/mcp/handlers.rs:664	internal=delete_topology_rule
-M	code	detect_processes	src/mcp/handlers.rs:647	internal=detect_processes
-M	code	enrich_communities	src/mcp/handlers.rs:654	internal=enrich_communities
-M	code	find_bridges	src/mcp/handlers.rs:675	internal=find_bridges
-M	code	find_cross_project_twins	src/mcp/handlers.rs:669	internal=find_cross_project_twins
-M	code	find_interface_implementors	src/mcp/handlers.rs:650	internal=find_interface_implementors
-M	code	find_isomorphic	src/mcp/handlers.rs:679	internal=find_isomorphic
-M	code	find_references	src/mcp/handlers.rs:632	internal=find_references
-M	code	find_similar	src/mcp/handlers.rs:637	internal=find_similar_code
-M	code	find_structural_twins	src/mcp/handlers.rs:667	internal=find_structural_twins
-M	code	find_subclasses	src/mcp/handlers.rs:649	internal=find_subclasses
-M	code	find_trait_implementations	src/mcp/handlers.rs:638	internal=find_trait_implementations
-M	code	find_type_traits	src/mcp/handlers.rs:639	internal=find_type_traits
-M	code	get_architecture	src/mcp/handlers.rs:636	internal=get_architecture
-M	code	get_bridge	src/mcp/handlers.rs:660	internal=get_bridge
-M	code	get_call_graph	src/mcp/handlers.rs:634	internal=get_call_graph
-M	code	get_class_hierarchy	src/mcp/handlers.rs:648	internal=get_class_hierarchy
-M	code	get_co_change_graph	src/mcp/handlers.rs:645	internal=get_co_change_graph
-M	code	get_communities	src/mcp/handlers.rs:641	internal=get_code_communities
-M	code	get_context_card	src/mcp/handlers.rs:676	internal=get_context_card
-M	code	get_entry_points	src/mcp/handlers.rs:653	internal=get_entry_points
-M	code	get_file_co_changers	src/mcp/handlers.rs:646	internal=get_file_co_changers
-M	code	get_file_dependencies	src/mcp/handlers.rs:633	internal=get_file_dependencies
-M	code	get_file_symbols	src/mcp/handlers.rs:631	internal=get_file_symbols
-M	code	get_fingerprint	src/mcp/handlers.rs:678	internal=get_fingerprint
-M	code	get_health	src/mcp/handlers.rs:642	internal=get_code_health
-M	code	get_homeostasis	src/mcp/handlers.rs:658	internal=get_homeostasis
-M	code	get_hotspots	src/mcp/handlers.rs:655	internal=get_hotspots
-M	code	get_impl_blocks	src/mcp/handlers.rs:640	internal=get_impl_blocks
-M	code	get_knowledge_gaps	src/mcp/handlers.rs:656	internal=get_knowledge_gaps
-M	code	get_learning_health	src/mcp/handlers.rs:681	internal=get_learning_health
-M	code	get_node_importance	src/mcp/handlers.rs:643	internal=get_node_importance
-M	code	get_process	src/mcp/handlers.rs:652	internal=get_process
-M	code	get_risk_assessment	src/mcp/handlers.rs:657	internal=get_risk_assessment
-M	code	get_structural_drift	src/mcp/handlers.rs:659	internal=get_structural_drift
-M	code	get_structural_profile	src/mcp/handlers.rs:666	internal=get_structural_profile
-M	code	list_processes	src/mcp/handlers.rs:651	internal=list_processes
-M	code	list_topology_rules	src/mcp/handlers.rs:663	internal=list_topology_rules
-M	code	plan_implementation	src/mcp/handlers.rs:644	internal=plan_implementation
-M	code	predict_missing_links	src/mcp/handlers.rs:670	internal=predict_missing_links
-M	code	refresh_context_cards	src/mcp/handlers.rs:677	internal=refresh_context_cards
-M	code	search	src/mcp/handlers.rs:628	internal=search_code
-M	code	search_project	src/mcp/handlers.rs:629	internal=search_project_code
-M	code	search_workspace	src/mcp/handlers.rs:630	internal=search_workspace_code
-M	code	stress_test_cascade	src/mcp/handlers.rs:674	internal=stress_test_cascade
-M	code	stress_test_edge	src/mcp/handlers.rs:673	internal=stress_test_edge
-M	code	stress_test_node	src/mcp/handlers.rs:672	internal=stress_test_node
-M	code	suggest_structural_templates	src/mcp/handlers.rs:680	internal=suggest_structural_templates
-M	commit	create	src/mcp/handlers.rs:509	internal=create_commit
-M	commit	get_commit_files	src/mcp/handlers.rs:514	internal=get_commit_files
-M	commit	get_file_history	src/mcp/handlers.rs:515	internal=get_file_history
-M	commit	get_plan_commits	src/mcp/handlers.rs:513	internal=get_plan_commits
-M	commit	get_task_commits	src/mcp/handlers.rs:512	internal=get_task_commits
-M	commit	link_to_plan	src/mcp/handlers.rs:511	internal=link_commit_to_plan
-M	commit	link_to_task	src/mcp/handlers.rs:510	internal=link_commit_to_task
-M	component	add_dependency	src/mcp/handlers.rs:588	internal=add_component_dependency
-M	component	create	src/mcp/handlers.rs:584	internal=create_component
-M	component	delete	src/mcp/handlers.rs:587	internal=delete_component
-M	component	get	src/mcp/handlers.rs:585	internal=get_component
-M	component	list	src/mcp/handlers.rs:583	internal=list_components
-M	component	map_to_project	src/mcp/handlers.rs:590	internal=map_component_to_project
-M	component	remove_dependency	src/mcp/handlers.rs:589	internal=remove_component_dependency
-M	component	update	src/mcp/handlers.rs:586	internal=update_component
-M	constraint	add	src/mcp/handlers.rs:453	internal=add_constraint
-M	constraint	delete	src/mcp/handlers.rs:456	internal=delete_constraint
-M	constraint	get	src/mcp/handlers.rs:454	internal=get_constraint
-M	constraint	list	src/mcp/handlers.rs:452	internal=list_constraints
-M	constraint	update	src/mcp/handlers.rs:455	internal=update_constraint
-M	day_plan	add	src/mcp/handlers.rs:423	internal=add_to_day_plan
-M	day_plan	move_to_tomorrow	src/mcp/handlers.rs:426	internal=move_day_plan_to_tomorrow
-M	day_plan	read	src/mcp/handlers.rs:422	internal=read_day_plan
-M	day_plan	remove	src/mcp/handlers.rs:424	internal=remove_from_day_plan
-M	day_plan	reorder	src/mcp/handlers.rs:425	internal=reorder_day_plan
-M	decision	add	src/mcp/handlers.rs:438	internal=add_decision
-M	decision	add_affects	src/mcp/handlers.rs:444	internal=add_decision_affects
-M	decision	delete	src/mcp/handlers.rs:441	internal=delete_decision
-M	decision	get	src/mcp/handlers.rs:439	internal=get_decision
-M	decision	get_affecting	src/mcp/handlers.rs:447	internal=get_decisions_affecting
-M	decision	get_timeline	src/mcp/handlers.rs:449	internal=get_decision_timeline
-M	decision	list_affects	src/mcp/handlers.rs:446	internal=list_decision_affects
-M	decision	remove_affects	src/mcp/handlers.rs:445	internal=remove_decision_affects
-M	decision	search	src/mcp/handlers.rs:442	internal=search_decisions
-M	decision	search_semantic	src/mcp/handlers.rs:443	internal=search_decisions_semantic
-M	decision	supersede	src/mcp/handlers.rs:448	internal=supersede_decision
-M	decision	update	src/mcp/handlers.rs:440	internal=update_decision
-M	environment	create	src/mcp/handlers.rs:470	internal=create_environment
-M	environment	delete	src/mcp/handlers.rs:473	internal=delete_environment
-M	environment	deploy	src/mcp/handlers.rs:474	internal=create_deployment
-M	environment	get	src/mcp/handlers.rs:471	internal=get_environment
-M	environment	get_matrix	src/mcp/handlers.rs:477	internal=get_deployment_matrix
-M	environment	list	src/mcp/handlers.rs:469	internal=list_environments
-M	environment	list_deployments	src/mcp/handlers.rs:476	internal=list_deployments
-M	environment	update	src/mcp/handlers.rs:472	internal=update_environment
-M	environment	update_deployment	src/mcp/handlers.rs:475	internal=update_deployment
-M	episode	anonymize	src/mcp/handlers.rs:795	internal=anonymize_episode
-M	episode	collect	src/mcp/handlers.rs:793	internal=collect_episode
-M	episode	export_artifact	src/mcp/handlers.rs:796	internal=export_artifact
-M	episode	list	src/mcp/handlers.rs:794	internal=list_episodes
-M	feature_graph	add_entity	src/mcp/handlers.rs:620	internal=add_to_feature_graph
-M	feature_graph	auto_build	src/mcp/handlers.rs:621	internal=auto_build_feature_graph
-M	feature_graph	compare	src/mcp/handlers.rs:624	internal=compare_feature_graphs
-M	feature_graph	create	src/mcp/handlers.rs:617	internal=create_feature_graph
-M	feature_graph	delete	src/mcp/handlers.rs:622	internal=delete_feature_graph
-M	feature_graph	find_overlapping	src/mcp/handlers.rs:625	internal=find_overlapping_feature_graphs
-M	feature_graph	get	src/mcp/handlers.rs:618	internal=get_feature_graph
-M	feature_graph	get_statistics	src/mcp/handlers.rs:623	internal=get_feature_graph_statistics
-M	feature_graph	list	src/mcp/handlers.rs:619	internal=list_feature_graphs
-M	lifecycle_hook	create	src/mcp/handlers.rs:852	internal=create_lifecycle_hook
-M	lifecycle_hook	delete	src/mcp/handlers.rs:855	internal=delete_lifecycle_hook
-M	lifecycle_hook	get	src/mcp/handlers.rs:853	internal=get_lifecycle_hook
-M	lifecycle_hook	list	src/mcp/handlers.rs:851	internal=list_lifecycle_hooks
-M	lifecycle_hook	update	src/mcp/handlers.rs:854	internal=update_lifecycle_hook
-M	mcp_federation	connect	src/mcp/handlers.rs:858	internal=federation_connect
-M	mcp_federation	disconnect	src/mcp/handlers.rs:859	internal=federation_disconnect
-M	mcp_federation	list	src/mcp/handlers.rs:860	internal=federation_list
-M	mcp_federation	probe	src/mcp/handlers.rs:863	internal=federation_probe
-M	mcp_federation	reconnect	src/mcp/handlers.rs:864	internal=federation_reconnect
-M	mcp_federation	status	src/mcp/handlers.rs:861	internal=federation_status
-M	mcp_federation	tools	src/mcp/handlers.rs:862	internal=federation_tools
-M	milestone	add_task	src/mcp/handlers.rs:504	internal=add_task_to_milestone
-M	milestone	create	src/mcp/handlers.rs:499	internal=create_milestone
-M	milestone	delete	src/mcp/handlers.rs:502	internal=delete_milestone
-M	milestone	get	src/mcp/handlers.rs:500	internal=get_milestone
-M	milestone	get_progress	src/mcp/handlers.rs:503	internal=get_milestone_progress
-M	milestone	link_plan	src/mcp/handlers.rs:505	internal=link_plan_to_milestone
-M	milestone	list	src/mcp/handlers.rs:498	internal=list_milestones
-M	milestone	unlink_plan	src/mcp/handlers.rs:506	internal=unlink_plan_from_milestone
-M	milestone	update	src/mcp/handlers.rs:501	internal=update_milestone
-M	neural_routing	disable	src/mcp/handlers.rs:778	internal=disable_neural_routing
-M	neural_routing	enable	src/mcp/handlers.rs:777	internal=enable_neural_routing
-M	neural_routing	get_config	src/mcp/handlers.rs:776	internal=get_neural_routing_config
-M	neural_routing	set_mode	src/mcp/handlers.rs:779	internal=set_neural_routing_mode
-M	neural_routing	status	src/mcp/handlers.rs:775	internal=get_neural_routing_status
-M	neural_routing	update_config	src/mcp/handlers.rs:780	internal=update_neural_routing_config
-M	note	advance_rfc	src/mcp/handlers.rs:538	internal=advance_rfc
-M	note	confirm	src/mcp/handlers.rs:525	internal=confirm_note
-M	note	create	src/mcp/handlers.rs:519	internal=create_note
-M	note	delete	src/mcp/handlers.rs:522	internal=delete_note
-M	note	epistemic_contradict	src/mcp/handlers.rs:544	internal=epistemic_contradict
-M	note	epistemic_deduce	src/mcp/handlers.rs:546	internal=epistemic_deduce
-M	note	epistemic_journal	src/mcp/handlers.rs:541	internal=epistemic_journal
-M	note	epistemic_resolve	src/mcp/handlers.rs:545	internal=epistemic_resolve
-M	note	epistemic_restore	src/mcp/handlers.rs:543	internal=epistemic_restore
-M	note	epistemic_retract	src/mcp/handlers.rs:542	internal=epistemic_retract
-M	note	epistemic_standing	src/mcp/handlers.rs:540	internal=epistemic_standing
-M	note	get	src/mcp/handlers.rs:520	internal=get_note
-M	note	get_context	src/mcp/handlers.rs:530	internal=get_context_notes
-M	note	get_context_knowledge	src/mcp/handlers.rs:535	internal=get_context_knowledge
-M	note	get_entity	src/mcp/handlers.rs:536	internal=get_entity_notes
-M	note	get_needing_review	src/mcp/handlers.rs:531	internal=get_notes_needing_review
-M	note	get_propagated	src/mcp/handlers.rs:533	internal=get_propagated_notes
-M	note	get_propagated_knowledge	src/mcp/handlers.rs:534	internal=get_propagated_knowledge
-M	note	get_rfc_status	src/mcp/handlers.rs:539	internal=get_rfc_status
-M	note	invalidate	src/mcp/handlers.rs:526	internal=invalidate_note
-M	note	link_to_entity	src/mcp/handlers.rs:528	internal=link_note_to_entity
-M	note	list	src/mcp/handlers.rs:518	internal=list_notes
-M	note	list_project	src/mcp/handlers.rs:532	internal=list_project_notes
-M	note	list_rfcs	src/mcp/handlers.rs:537	internal=list_rfcs
-M	note	search	src/mcp/handlers.rs:523	internal=search_notes
-M	note	search_semantic	src/mcp/handlers.rs:524	internal=search_notes_semantic
-M	note	supersede	src/mcp/handlers.rs:527	internal=supersede_note
-M	note	unlink_from_entity	src/mcp/handlers.rs:529	internal=unlink_note_from_entity
-M	note	update	src/mcp/handlers.rs:521	internal=update_note
-M	persona	activate	src/mcp/handlers.rs:755	internal=activate_persona
-M	persona	add_decision	src/mcp/handlers.rs:744	internal=add_persona_decision
-M	persona	add_extends	src/mcp/handlers.rs:748	internal=add_persona_extends
-M	persona	add_file	src/mcp/handlers.rs:738	internal=add_persona_file
-M	persona	add_function	src/mcp/handlers.rs:740	internal=add_persona_function
-M	persona	add_note	src/mcp/handlers.rs:742	internal=add_persona_note
-M	persona	add_protocol	src/mcp/handlers.rs:736	internal=add_persona_protocol
-M	persona	add_skill	src/mcp/handlers.rs:734	internal=add_persona_skill
-M	persona	auto_build	src/mcp/handlers.rs:756	internal=auto_build_persona
-M	persona	create	src/mcp/handlers.rs:729	internal=create_persona
-M	persona	delete	src/mcp/handlers.rs:733	internal=delete_persona
-M	persona	detect	src/mcp/handlers.rs:758	internal=detect_personas
-M	persona	export	src/mcp/handlers.rs:753	internal=export_persona
-M	persona	find_for_file	src/mcp/handlers.rs:751	internal=find_personas_for_file
-M	persona	get	src/mcp/handlers.rs:730	internal=get_persona
-M	persona	get_subgraph	src/mcp/handlers.rs:750	internal=get_persona_subgraph
-M	persona	import	src/mcp/handlers.rs:754	internal=import_persona
-M	persona	list	src/mcp/handlers.rs:731	internal=list_personas
-M	persona	list_global	src/mcp/handlers.rs:752	internal=list_global_personas
-M	persona	maintain	src/mcp/handlers.rs:757	internal=maintain_personas
-M	persona	remove_decision	src/mcp/handlers.rs:745	internal=remove_persona_decision
-M	persona	remove_extends	src/mcp/handlers.rs:749	internal=remove_persona_extends
-M	persona	remove_file	src/mcp/handlers.rs:739	internal=remove_persona_file
-M	persona	remove_function	src/mcp/handlers.rs:741	internal=remove_persona_function
-M	persona	remove_note	src/mcp/handlers.rs:743	internal=remove_persona_note
-M	persona	remove_protocol	src/mcp/handlers.rs:737	internal=remove_persona_protocol
-M	persona	remove_skill	src/mcp/handlers.rs:735	internal=remove_persona_skill
-M	persona	scope_to_feature_graph	src/mcp/handlers.rs:746	internal=scope_persona_feature_graph
-M	persona	unscope_feature_graph	src/mcp/handlers.rs:747	internal=unscope_persona_feature_graph
-M	persona	update	src/mcp/handlers.rs:732	internal=update_persona
-M	plan	add_trigger	src/mcp/handlers.rs:391	internal=add_trigger
-M	plan	auto_pr	src/mcp/handlers.rs:390	internal=create_auto_pr
-M	plan	cancel_run	src/mcp/handlers.rs:389	internal=cancel_plan_run
-M	plan	compare_runs	src/mcp/handlers.rs:398	internal=compare_plan_runs
-M	plan	create	src/mcp/handlers.rs:377	internal=create_plan
-M	plan	delegate_task	src/mcp/handlers.rs:401	internal=delegate_task
-M	plan	delete	src/mcp/handlers.rs:381	internal=delete_plan
-M	plan	disable_trigger	src/mcp/handlers.rs:395	internal=disable_trigger
-M	plan	enable_trigger	src/mcp/handlers.rs:394	internal=enable_trigger
-M	plan	enrich	src/mcp/handlers.rs:400	internal=enrich_plan
-M	plan	get	src/mcp/handlers.rs:378	internal=get_plan
-M	plan	get_critical_path	src/mcp/handlers.rs:385	internal=get_critical_path
-M	plan	get_dependency_graph	src/mcp/handlers.rs:384	internal=get_dependency_graph
-M	plan	get_run	src/mcp/handlers.rs:397	internal=get_plan_run
-M	plan	get_sessions	src/mcp/handlers.rs:402	internal=get_plan_sessions
-M	plan	get_waves	src/mcp/handlers.rs:386	internal=get_waves
-M	plan	link_to_project	src/mcp/handlers.rs:382	internal=link_plan_to_project
-M	plan	list	src/mcp/handlers.rs:376	internal=list_plans
-M	plan	list_runs	src/mcp/handlers.rs:396	internal=list_plan_runs
-M	plan	list_triggers	src/mcp/handlers.rs:392	internal=list_triggers
-M	plan	predict_run	src/mcp/handlers.rs:399	internal=predict_plan_run
-M	plan	remove_trigger	src/mcp/handlers.rs:393	internal=remove_trigger
-M	plan	run	src/mcp/handlers.rs:387	internal=run_plan
-M	plan	run_status	src/mcp/handlers.rs:388	internal=get_run_status
-M	plan	unlink_from_project	src/mcp/handlers.rs:383	internal=unlink_plan_from_project
-M	plan	update	src/mcp/handlers.rs:379	internal=update_plan
-M	plan	update_status	src/mcp/handlers.rs:380	internal=update_plan_status
-M	project	create	src/mcp/handlers.rs:360	internal=create_project
-M	project	delete	src/mcp/handlers.rs:363	internal=delete_project
-M	project	get	src/mcp/handlers.rs:361	internal=get_project
-M	project	get_auto_roadmap	src/mcp/handlers.rs:373	internal=get_auto_roadmap
-M	project	get_embeddings_projection	src/mcp/handlers.rs:369	internal=get_embeddings_projection
-M	project	get_graph	src/mcp/handlers.rs:367	internal=get_project_graph
-M	project	get_health_dashboard	src/mcp/handlers.rs:372	internal=get_health_dashboard
-M	project	get_intelligence_summary	src/mcp/handlers.rs:368	internal=get_intelligence_summary
-M	project	get_roadmap	src/mcp/handlers.rs:365	internal=get_project_roadmap
-M	project	get_scaffolding_level	src/mcp/handlers.rs:370	internal=get_scaffolding_level
-M	project	list	src/mcp/handlers.rs:359	internal=list_projects
-M	project	list_plans	src/mcp/handlers.rs:366	internal=list_project_plans
-M	project	set_scaffolding_override	src/mcp/handlers.rs:371	internal=set_scaffolding_override
-M	project	sync	src/mcp/handlers.rs:364	internal=sync_project
-M	project	update	src/mcp/handlers.rs:362	internal=update_project
-M	protocol	add_state	src/mcp/handlers.rs:706	internal=add_protocol_state
-M	protocol	add_transition	src/mcp/handlers.rs:709	internal=add_protocol_transition
-M	protocol	cancel_run	src/mcp/handlers.rs:717	internal=cancel_protocol_run
-M	protocol	compose	src/mcp/handlers.rs:722	internal=compose_protocol
-M	protocol	create	src/mcp/handlers.rs:702	internal=create_protocol
-M	protocol	delete	src/mcp/handlers.rs:705	internal=delete_protocol
-M	protocol	delete_run	src/mcp/handlers.rs:720	internal=delete_protocol_run
-M	protocol	delete_state	src/mcp/handlers.rs:707	internal=delete_protocol_state
-M	protocol	delete_transition	src/mcp/handlers.rs:710	internal=delete_protocol_transition
-M	protocol	fail_run	src/mcp/handlers.rs:718	internal=fail_protocol_run
-M	protocol	get	src/mcp/handlers.rs:703	internal=get_protocol
-M	protocol	get_run	src/mcp/handlers.rs:714	internal=get_protocol_run
-M	protocol	get_run_children	src/mcp/handlers.rs:725	internal=get_protocol_run_children
-M	protocol	get_run_tree	src/mcp/handlers.rs:724	internal=get_protocol_run_tree
-M	protocol	link_to_skill	src/mcp/handlers.rs:712	internal=link_protocol_to_skill
-M	protocol	list	src/mcp/handlers.rs:701	internal=list_protocols
-M	protocol	list_runs	src/mcp/handlers.rs:715	internal=list_protocol_runs
-M	protocol	list_states	src/mcp/handlers.rs:708	internal=list_protocol_states
-M	protocol	list_transitions	src/mcp/handlers.rs:711	internal=list_protocol_transitions
-M	protocol	report_progress	src/mcp/handlers.rs:719	internal=report_protocol_progress
-M	protocol	route	src/mcp/handlers.rs:721	internal=route_protocols
-M	protocol	simulate	src/mcp/handlers.rs:723	internal=simulate_protocol
-M	protocol	start_run	src/mcp/handlers.rs:713	internal=start_protocol_run
-M	protocol	transition	src/mcp/handlers.rs:716	internal=fire_protocol_transition
-M	protocol	update	src/mcp/handlers.rs:704	internal=update_protocol
-M	protocol	validate_all	src/mcp/handlers.rs:726	internal=validate_all_protocols
-M	provider	create	src/mcp/handlers.rs:489	internal=agent_create_provider
-M	provider	delete	src/mcp/handlers.rs:491	internal=agent_delete_provider
-M	provider	get	src/mcp/handlers.rs:488	internal=agent_get_provider
-M	provider	list	src/mcp/handlers.rs:487	internal=agent_list_providers
-M	provider	models	src/mcp/handlers.rs:494	internal=agent_provider_models
-M	provider	scan_host_key	src/mcp/handlers.rs:495	internal=agent_scan_host_key
-M	provider	status	src/mcp/handlers.rs:493	internal=agent_provider_status
-M	provider	test	src/mcp/handlers.rs:492	internal=agent_test_provider
-M	provider	update	src/mcp/handlers.rs:490	internal=agent_update_provider
-M	reasoning	reason	src/mcp/handlers.rs:789	internal=reason
-M	reasoning	reason_feedback	src/mcp/handlers.rs:790	internal=reason_feedback
-M	release	add_commit	src/mcp/handlers.rs:465	internal=add_commit_to_release
-M	release	add_task	src/mcp/handlers.rs:464	internal=add_task_to_release
-M	release	create	src/mcp/handlers.rs:460	internal=create_release
-M	release	delete	src/mcp/handlers.rs:463	internal=delete_release
-M	release	get	src/mcp/handlers.rs:461	internal=get_release
-M	release	list	src/mcp/handlers.rs:459	internal=list_releases
-M	release	remove_commit	src/mcp/handlers.rs:466	internal=remove_commit_from_release
-M	release	update	src/mcp/handlers.rs:462	internal=update_release
-M	resource	create	src/mcp/handlers.rs:576	internal=create_resource
-M	resource	delete	src/mcp/handlers.rs:579	internal=delete_resource
-M	resource	get	src/mcp/handlers.rs:577	internal=get_resource
-M	resource	link_to_project	src/mcp/handlers.rs:580	internal=link_resource_to_project
-M	resource	list	src/mcp/handlers.rs:575	internal=list_resources
-M	resource	update	src/mcp/handlers.rs:578	internal=update_resource
-M	sharing	disable	src/mcp/handlers.rs:763	internal=disable_sharing
-M	sharing	enable	src/mcp/handlers.rs:762	internal=enable_sharing
-M	sharing	get_policy	src/mcp/handlers.rs:765	internal=get_sharing_policy
-M	sharing	history	src/mcp/handlers.rs:767	internal=get_sharing_history
-M	sharing	last_report	src/mcp/handlers.rs:772	internal=get_last_privacy_report
-M	sharing	list_tombstones	src/mcp/handlers.rs:771	internal=list_tombstones
-M	sharing	preview	src/mcp/handlers.rs:768	internal=preview_sharing
-M	sharing	retract	src/mcp/handlers.rs:770	internal=retract_sharing
-M	sharing	set_consent	src/mcp/handlers.rs:766	internal=set_sharing_consent
-M	sharing	set_policy	src/mcp/handlers.rs:764	internal=set_sharing_policy
-M	sharing	status	src/mcp/handlers.rs:761	internal=get_sharing_status
-M	sharing	suggest	src/mcp/handlers.rs:769	internal=suggest_sharing
-M	skill	activate	src/mcp/handlers.rs:693	internal=activate_skill
-M	skill	add_member	src/mcp/handlers.rs:691	internal=add_skill_member
-M	skill	create	src/mcp/handlers.rs:686	internal=create_skill
-M	skill	delete	src/mcp/handlers.rs:689	internal=delete_skill
-M	skill	export	src/mcp/handlers.rs:694	internal=export_skill
-M	skill	get	src/mcp/handlers.rs:687	internal=get_skill
-M	skill	get_health	src/mcp/handlers.rs:696	internal=get_skill_health
-M	skill	get_members	src/mcp/handlers.rs:690	internal=get_skill_members
-M	skill	import	src/mcp/handlers.rs:695	internal=import_skill
-M	skill	list	src/mcp/handlers.rs:684	internal=list_skills
-M	skill	merge	src/mcp/handlers.rs:698	internal=merge_skills
-M	skill	remove_member	src/mcp/handlers.rs:692	internal=remove_skill_member
-M	skill	search	src/mcp/handlers.rs:685	internal=search_skills
-M	skill	split	src/mcp/handlers.rs:697	internal=split_skill
-M	skill	update	src/mcp/handlers.rs:688	internal=update_skill
-M	step	create	src/mcp/handlers.rs:431	internal=create_step
-M	step	delete	src/mcp/handlers.rs:434	internal=delete_step
-M	step	get	src/mcp/handlers.rs:433	internal=get_step
-M	step	get_progress	src/mcp/handlers.rs:435	internal=get_step_progress
-M	step	list	src/mcp/handlers.rs:430	internal=list_steps
-M	step	update	src/mcp/handlers.rs:432	internal=update_step
-M	task	add_dependencies	src/mcp/handlers.rs:411	internal=add_task_dependencies
-M	task	build_prompt	src/mcp/handlers.rs:417	internal=build_task_prompt
-M	task	create	src/mcp/handlers.rs:406	internal=create_task
-M	task	delete	src/mcp/handlers.rs:409	internal=delete_task
-M	task	enrich	src/mcp/handlers.rs:418	internal=enrich_task
-M	task	get	src/mcp/handlers.rs:407	internal=get_task
-M	task	get_blocked_by	src/mcp/handlers.rs:414	internal=get_tasks_blocked_by
-M	task	get_blockers	src/mcp/handlers.rs:413	internal=get_task_blockers
-M	task	get_context	src/mcp/handlers.rs:415	internal=get_task_context
-M	task	get_next	src/mcp/handlers.rs:410	internal=get_next_task
-M	task	get_prompt	src/mcp/handlers.rs:416	internal=get_task_prompt
-M	task	get_sessions	src/mcp/handlers.rs:419	internal=get_task_sessions
-M	task	list	src/mcp/handlers.rs:405	internal=list_tasks
-M	task	list_execution_places	src/mcp/handlers.rs:420	internal=list_task_execution_places
-M	task	remove_dependency	src/mcp/handlers.rs:412	internal=remove_task_dependency
-M	task	update	src/mcp/handlers.rs:408	internal=update_task
-M	trajectory	get	src/mcp/handlers.rs:784	internal=get_trajectory
-M	trajectory	list	src/mcp/handlers.rs:783	internal=list_trajectories
-M	trajectory	search_similar	src/mcp/handlers.rs:785	internal=search_similar_trajectories
-M	trajectory	stats	src/mcp/handlers.rs:786	internal=get_trajectory_stats
-M	validate	check	src/mcp/handlers.rs:868	internal=validate_check
-M	validate	git_status	src/mcp/handlers.rs:869	internal=validate_git_status
-M	validate	read	src/mcp/handlers.rs:870	internal=validate_read
-M	validate	test	src/mcp/handlers.rs:867	internal=validate_test
-M	vault	list_available	src/mcp/handlers.rs:480	internal=vault_list_available
-M	vault	request_secret	src/mcp/handlers.rs:481	internal=vault_request_secret
-M	workspace	add_project	src/mcp/handlers.rs:556	internal=add_project_to_workspace
-M	workspace	create	src/mcp/handlers.rs:550	internal=create_workspace
-M	workspace	delete	src/mcp/handlers.rs:553	internal=delete_workspace
-M	workspace	derive_topology	src/mcp/handlers.rs:559	internal=derive_workspace_topology
-M	workspace	get	src/mcp/handlers.rs:551	internal=get_workspace
-M	workspace	get_coupling_matrix	src/mcp/handlers.rs:560	internal=get_coupling_matrix
-M	workspace	get_overview	src/mcp/handlers.rs:554	internal=get_workspace_overview
-M	workspace	get_topology	src/mcp/handlers.rs:558	internal=get_workspace_topology
-M	workspace	list	src/mcp/handlers.rs:549	internal=list_workspaces
-M	workspace	list_projects	src/mcp/handlers.rs:555	internal=list_workspace_projects
-M	workspace	remove_project	src/mcp/handlers.rs:557	internal=remove_project_from_workspace
-M	workspace	update	src/mcp/handlers.rs:552	internal=update_workspace
-M	workspace_milestone	add_task	src/mcp/handlers.rs:569	internal=add_task_to_workspace_milestone
-M	workspace_milestone	create	src/mcp/handlers.rs:565	internal=create_workspace_milestone
-M	workspace_milestone	delete	src/mcp/handlers.rs:568	internal=delete_workspace_milestone
-M	workspace_milestone	get	src/mcp/handlers.rs:566	internal=get_workspace_milestone
-M	workspace_milestone	get_progress	src/mcp/handlers.rs:572	internal=get_workspace_milestone_progress
-M	workspace_milestone	link_plan	src/mcp/handlers.rs:570	internal=link_plan_to_workspace_milestone
-M	workspace_milestone	list	src/mcp/handlers.rs:564	internal=list_workspace_milestones
-M	workspace_milestone	list_all	src/mcp/handlers.rs:563	internal=list_all_workspace_milestones
-M	workspace_milestone	unlink_plan	src/mcp/handlers.rs:571	internal=unlink_plan_from_workspace_milestone
-M	workspace_milestone	update	src/mcp/handlers.rs:567	internal=update_workspace_milestone
+# counts routes=499 module_routes=269 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
+M	admin	analyze_runner_feedback	src/mcp/handlers.rs:857	internal=analyze_runner_feedback
+M	admin	archive_inactive_synapses	src/mcp/handlers.rs:848	internal=archive_inactive_synapses
+M	admin	audit_gaps	src/mcp/handlers.rs:849	internal=audit_gaps
+M	admin	auto_anchor_notes	src/mcp/handlers.rs:843	internal=auto_anchor_notes
+M	admin	backfill_decision_embeddings	src/mcp/handlers.rs:831	internal=backfill_decision_embeddings
+M	admin	backfill_discussed	src/mcp/handlers.rs:835	internal=backfill_discussed
+M	admin	backfill_note_embeddings	src/mcp/handlers.rs:832	internal=backfill_note_embeddings
+M	admin	backfill_note_embeddings_status	src/mcp/handlers.rs:833	internal=backfill_note_embeddings_status
+M	admin	backfill_synapses	src/mcp/handlers.rs:829	internal=backfill_synapses
+M	admin	backfill_touches	src/mcp/handlers.rs:834	internal=backfill_touches
+M	admin	bootstrap_knowledge_fabric	src/mcp/handlers.rs:837	internal=bootstrap_knowledge_fabric
+M	admin	cleanup_builtin_calls	src/mcp/handlers.rs:821	internal=cleanup_builtin_calls
+M	admin	cleanup_cross_project_calls	src/mcp/handlers.rs:820	internal=cleanup_cross_project_calls
+M	admin	cleanup_sync_data	src/mcp/handlers.rs:823	internal=cleanup_sync_data
+M	admin	consolidate_memory	src/mcp/handlers.rs:846	internal=consolidate_memory
+M	admin	decay_synapses	src/mcp/handlers.rs:828	internal=decay_synapses
+M	admin	deep_maintenance	src/mcp/handlers.rs:852	internal=deep_maintenance
+M	admin	delete_meilisearch_orphans	src/mcp/handlers.rs:819	internal=delete_meilisearch_orphans
+M	admin	detect_skill_fission	src/mcp/handlers.rs:840	internal=detect_skill_fission
+M	admin	detect_skill_fusion	src/mcp/handlers.rs:841	internal=detect_skill_fusion
+M	admin	detect_skills	src/mcp/handlers.rs:839	internal=detect_skills
+M	admin	detect_stagnation	src/mcp/handlers.rs:851	internal=detect_stagnation
+M	admin	get_learning_stats	src/mcp/handlers.rs:855	internal=get_learning_stats
+M	admin	heal_scars	src/mcp/handlers.rs:845	internal=heal_scars
+M	admin	install_hooks	src/mcp/handlers.rs:854	internal=install_hooks
+M	admin	learning_metrics	src/mcp/handlers.rs:856	internal=learning_metrics
+M	admin	maintain_skills	src/mcp/handlers.rs:842	internal=maintain_skills
+M	admin	meilisearch_stats	src/mcp/handlers.rs:818	internal=get_meilisearch_stats
+M	admin	migrate_calls_confidence	src/mcp/handlers.rs:822	internal=migrate_calls_confidence
+M	admin	persist_health_report	src/mcp/handlers.rs:850	internal=persist_health_report
+M	admin	purge_auto_observed	src/mcp/handlers.rs:847	internal=purge_auto_observed
+M	admin	reconstruct_knowledge	src/mcp/handlers.rs:844	internal=reconstruct_knowledge
+M	admin	reindex_decisions	src/mcp/handlers.rs:830	internal=reindex_decisions
+M	admin	reinforce_isomorphic	src/mcp/handlers.rs:838	internal=reinforce_isomorphic
+M	admin	reinforce_neurons	src/mcp/handlers.rs:827	internal=reinforce_neurons
+M	admin	search_neurons	src/mcp/handlers.rs:826	internal=search_neurons
+M	admin	seed_prompt_fragments	src/mcp/handlers.rs:853	internal=seed_prompt_fragments
+M	admin	start_watch	src/mcp/handlers.rs:815	internal=start_watch
+M	admin	stop_watch	src/mcp/handlers.rs:816	internal=stop_watch
+M	admin	sync_directory	src/mcp/handlers.rs:814	internal=sync_directory
+M	admin	update_energy_scores	src/mcp/handlers.rs:825	internal=update_energy_scores
+M	admin	update_fabric_scores	src/mcp/handlers.rs:836	internal=update_fabric_scores
+M	admin	update_staleness_scores	src/mcp/handlers.rs:824	internal=update_staleness_scores
+M	admin	watch_status	src/mcp/handlers.rs:817	internal=watch_status
+M	analysis_profile	create	src/mcp/handlers.rs:809	internal=create_analysis_profile
+M	analysis_profile	delete	src/mcp/handlers.rs:811	internal=delete_analysis_profile
+M	analysis_profile	get	src/mcp/handlers.rs:810	internal=get_analysis_profile
+M	analysis_profile	list	src/mcp/handlers.rs:808	internal=list_analysis_profiles
+M	chat	add_anchor	src/mcp/handlers.rs:620	internal=add_chat_anchor
+M	chat	add_discussed	src/mcp/handlers.rs:612	internal=add_discussed
+M	chat	associate_with	src/mcp/handlers.rs:616	internal=associate_session
+M	chat	close_session	src/mcp/handlers.rs:606	internal=close_chat_session
+M	chat	delete_session	src/mcp/handlers.rs:605	internal=delete_chat_session
+M	chat	get_children	src/mcp/handlers.rs:604	internal=get_session_children
+M	chat	get_run_sessions	src/mcp/handlers.rs:615	internal=get_run_sessions
+M	chat	get_session	src/mcp/handlers.rs:603	internal=get_chat_session
+M	chat	get_session_entities	src/mcp/handlers.rs:613	internal=get_session_entities
+M	chat	get_session_tree	src/mcp/handlers.rs:614	internal=get_session_tree
+M	chat	interrupt	src/mcp/handlers.rs:610	internal=chat_interrupt
+M	chat	list_anchored_sessions	src/mcp/handlers.rs:623	internal=list_anchored_sessions
+M	chat	list_anchors	src/mcp/handlers.rs:619	internal=list_chat_anchors
+M	chat	list_messages	src/mcp/handlers.rs:608	internal=list_chat_messages
+M	chat	list_sessions	src/mcp/handlers.rs:602	internal=list_chat_sessions
+M	chat	remove_anchor	src/mcp/handlers.rs:622	internal=remove_chat_anchor
+M	chat	run_subagent	src/mcp/handlers.rs:611	internal=chat_run_subagent
+M	chat	send_message	src/mcp/handlers.rs:607	internal=chat_send_message
+M	chat	team_message	src/mcp/handlers.rs:617	internal=team_message
+M	chat	team_status	src/mcp/handlers.rs:618	internal=team_status
+M	chat	update_anchor	src/mcp/handlers.rs:621	internal=update_chat_anchor
+M	chat	usage	src/mcp/handlers.rs:609	internal=chat_usage
+M	code	analyze_impact	src/mcp/handlers.rs:644	internal=analyze_impact
+M	code	check_file_topology	src/mcp/handlers.rs:674	internal=check_file_topology
+M	code	check_link_plausibility	src/mcp/handlers.rs:680	internal=check_link_plausibility
+M	code	check_topology	src/mcp/handlers.rs:670	internal=check_topology
+M	code	cluster_dna	src/mcp/handlers.rs:677	internal=cluster_dna
+M	code	create_topology_rule	src/mcp/handlers.rs:671	internal=create_topology_rule
+M	code	delete_topology_rule	src/mcp/handlers.rs:673	internal=delete_topology_rule
+M	code	detect_processes	src/mcp/handlers.rs:656	internal=detect_processes
+M	code	enrich_communities	src/mcp/handlers.rs:663	internal=enrich_communities
+M	code	find_bridges	src/mcp/handlers.rs:684	internal=find_bridges
+M	code	find_cross_project_twins	src/mcp/handlers.rs:678	internal=find_cross_project_twins
+M	code	find_interface_implementors	src/mcp/handlers.rs:659	internal=find_interface_implementors
+M	code	find_isomorphic	src/mcp/handlers.rs:688	internal=find_isomorphic
+M	code	find_references	src/mcp/handlers.rs:641	internal=find_references
+M	code	find_similar	src/mcp/handlers.rs:646	internal=find_similar_code
+M	code	find_structural_twins	src/mcp/handlers.rs:676	internal=find_structural_twins
+M	code	find_subclasses	src/mcp/handlers.rs:658	internal=find_subclasses
+M	code	find_trait_implementations	src/mcp/handlers.rs:647	internal=find_trait_implementations
+M	code	find_type_traits	src/mcp/handlers.rs:648	internal=find_type_traits
+M	code	get_architecture	src/mcp/handlers.rs:645	internal=get_architecture
+M	code	get_bridge	src/mcp/handlers.rs:669	internal=get_bridge
+M	code	get_call_graph	src/mcp/handlers.rs:643	internal=get_call_graph
+M	code	get_class_hierarchy	src/mcp/handlers.rs:657	internal=get_class_hierarchy
+M	code	get_co_change_graph	src/mcp/handlers.rs:654	internal=get_co_change_graph
+M	code	get_communities	src/mcp/handlers.rs:650	internal=get_code_communities
+M	code	get_context_card	src/mcp/handlers.rs:685	internal=get_context_card
+M	code	get_entry_points	src/mcp/handlers.rs:662	internal=get_entry_points
+M	code	get_file_co_changers	src/mcp/handlers.rs:655	internal=get_file_co_changers
+M	code	get_file_dependencies	src/mcp/handlers.rs:642	internal=get_file_dependencies
+M	code	get_file_symbols	src/mcp/handlers.rs:640	internal=get_file_symbols
+M	code	get_fingerprint	src/mcp/handlers.rs:687	internal=get_fingerprint
+M	code	get_health	src/mcp/handlers.rs:651	internal=get_code_health
+M	code	get_homeostasis	src/mcp/handlers.rs:667	internal=get_homeostasis
+M	code	get_hotspots	src/mcp/handlers.rs:664	internal=get_hotspots
+M	code	get_impl_blocks	src/mcp/handlers.rs:649	internal=get_impl_blocks
+M	code	get_knowledge_gaps	src/mcp/handlers.rs:665	internal=get_knowledge_gaps
+M	code	get_learning_health	src/mcp/handlers.rs:690	internal=get_learning_health
+M	code	get_node_importance	src/mcp/handlers.rs:652	internal=get_node_importance
+M	code	get_process	src/mcp/handlers.rs:661	internal=get_process
+M	code	get_risk_assessment	src/mcp/handlers.rs:666	internal=get_risk_assessment
+M	code	get_structural_drift	src/mcp/handlers.rs:668	internal=get_structural_drift
+M	code	get_structural_profile	src/mcp/handlers.rs:675	internal=get_structural_profile
+M	code	list_processes	src/mcp/handlers.rs:660	internal=list_processes
+M	code	list_topology_rules	src/mcp/handlers.rs:672	internal=list_topology_rules
+M	code	plan_implementation	src/mcp/handlers.rs:653	internal=plan_implementation
+M	code	predict_missing_links	src/mcp/handlers.rs:679	internal=predict_missing_links
+M	code	refresh_context_cards	src/mcp/handlers.rs:686	internal=refresh_context_cards
+M	code	search	src/mcp/handlers.rs:637	internal=search_code
+M	code	search_project	src/mcp/handlers.rs:638	internal=search_project_code
+M	code	search_workspace	src/mcp/handlers.rs:639	internal=search_workspace_code
+M	code	stress_test_cascade	src/mcp/handlers.rs:683	internal=stress_test_cascade
+M	code	stress_test_edge	src/mcp/handlers.rs:682	internal=stress_test_edge
+M	code	stress_test_node	src/mcp/handlers.rs:681	internal=stress_test_node
+M	code	suggest_structural_templates	src/mcp/handlers.rs:689	internal=suggest_structural_templates
+M	commit	create	src/mcp/handlers.rs:518	internal=create_commit
+M	commit	get_commit_files	src/mcp/handlers.rs:523	internal=get_commit_files
+M	commit	get_file_history	src/mcp/handlers.rs:524	internal=get_file_history
+M	commit	get_plan_commits	src/mcp/handlers.rs:522	internal=get_plan_commits
+M	commit	get_task_commits	src/mcp/handlers.rs:521	internal=get_task_commits
+M	commit	link_to_plan	src/mcp/handlers.rs:520	internal=link_commit_to_plan
+M	commit	link_to_task	src/mcp/handlers.rs:519	internal=link_commit_to_task
+M	component	add_dependency	src/mcp/handlers.rs:597	internal=add_component_dependency
+M	component	create	src/mcp/handlers.rs:593	internal=create_component
+M	component	delete	src/mcp/handlers.rs:596	internal=delete_component
+M	component	get	src/mcp/handlers.rs:594	internal=get_component
+M	component	list	src/mcp/handlers.rs:592	internal=list_components
+M	component	map_to_project	src/mcp/handlers.rs:599	internal=map_component_to_project
+M	component	remove_dependency	src/mcp/handlers.rs:598	internal=remove_component_dependency
+M	component	update	src/mcp/handlers.rs:595	internal=update_component
+M	constraint	add	src/mcp/handlers.rs:462	internal=add_constraint
+M	constraint	delete	src/mcp/handlers.rs:465	internal=delete_constraint
+M	constraint	get	src/mcp/handlers.rs:463	internal=get_constraint
+M	constraint	list	src/mcp/handlers.rs:461	internal=list_constraints
+M	constraint	update	src/mcp/handlers.rs:464	internal=update_constraint
+M	day_plan	add	src/mcp/handlers.rs:432	internal=add_to_day_plan
+M	day_plan	move_to_tomorrow	src/mcp/handlers.rs:435	internal=move_day_plan_to_tomorrow
+M	day_plan	read	src/mcp/handlers.rs:431	internal=read_day_plan
+M	day_plan	remove	src/mcp/handlers.rs:433	internal=remove_from_day_plan
+M	day_plan	reorder	src/mcp/handlers.rs:434	internal=reorder_day_plan
+M	decision	add	src/mcp/handlers.rs:447	internal=add_decision
+M	decision	add_affects	src/mcp/handlers.rs:453	internal=add_decision_affects
+M	decision	delete	src/mcp/handlers.rs:450	internal=delete_decision
+M	decision	get	src/mcp/handlers.rs:448	internal=get_decision
+M	decision	get_affecting	src/mcp/handlers.rs:456	internal=get_decisions_affecting
+M	decision	get_timeline	src/mcp/handlers.rs:458	internal=get_decision_timeline
+M	decision	list_affects	src/mcp/handlers.rs:455	internal=list_decision_affects
+M	decision	remove_affects	src/mcp/handlers.rs:454	internal=remove_decision_affects
+M	decision	search	src/mcp/handlers.rs:451	internal=search_decisions
+M	decision	search_semantic	src/mcp/handlers.rs:452	internal=search_decisions_semantic
+M	decision	supersede	src/mcp/handlers.rs:457	internal=supersede_decision
+M	decision	update	src/mcp/handlers.rs:449	internal=update_decision
+M	environment	create	src/mcp/handlers.rs:479	internal=create_environment
+M	environment	delete	src/mcp/handlers.rs:482	internal=delete_environment
+M	environment	deploy	src/mcp/handlers.rs:483	internal=create_deployment
+M	environment	get	src/mcp/handlers.rs:480	internal=get_environment
+M	environment	get_matrix	src/mcp/handlers.rs:486	internal=get_deployment_matrix
+M	environment	list	src/mcp/handlers.rs:478	internal=list_environments
+M	environment	list_deployments	src/mcp/handlers.rs:485	internal=list_deployments
+M	environment	update	src/mcp/handlers.rs:481	internal=update_environment
+M	environment	update_deployment	src/mcp/handlers.rs:484	internal=update_deployment
+M	episode	anonymize	src/mcp/handlers.rs:804	internal=anonymize_episode
+M	episode	collect	src/mcp/handlers.rs:802	internal=collect_episode
+M	episode	export_artifact	src/mcp/handlers.rs:805	internal=export_artifact
+M	episode	list	src/mcp/handlers.rs:803	internal=list_episodes
+M	feature_graph	add_entity	src/mcp/handlers.rs:629	internal=add_to_feature_graph
+M	feature_graph	auto_build	src/mcp/handlers.rs:630	internal=auto_build_feature_graph
+M	feature_graph	compare	src/mcp/handlers.rs:633	internal=compare_feature_graphs
+M	feature_graph	create	src/mcp/handlers.rs:626	internal=create_feature_graph
+M	feature_graph	delete	src/mcp/handlers.rs:631	internal=delete_feature_graph
+M	feature_graph	find_overlapping	src/mcp/handlers.rs:634	internal=find_overlapping_feature_graphs
+M	feature_graph	get	src/mcp/handlers.rs:627	internal=get_feature_graph
+M	feature_graph	get_statistics	src/mcp/handlers.rs:632	internal=get_feature_graph_statistics
+M	feature_graph	list	src/mcp/handlers.rs:628	internal=list_feature_graphs
+M	lifecycle_hook	create	src/mcp/handlers.rs:861	internal=create_lifecycle_hook
+M	lifecycle_hook	delete	src/mcp/handlers.rs:864	internal=delete_lifecycle_hook
+M	lifecycle_hook	get	src/mcp/handlers.rs:862	internal=get_lifecycle_hook
+M	lifecycle_hook	list	src/mcp/handlers.rs:860	internal=list_lifecycle_hooks
+M	lifecycle_hook	update	src/mcp/handlers.rs:863	internal=update_lifecycle_hook
+M	mcp_federation	connect	src/mcp/handlers.rs:867	internal=federation_connect
+M	mcp_federation	disconnect	src/mcp/handlers.rs:868	internal=federation_disconnect
+M	mcp_federation	list	src/mcp/handlers.rs:869	internal=federation_list
+M	mcp_federation	probe	src/mcp/handlers.rs:872	internal=federation_probe
+M	mcp_federation	reconnect	src/mcp/handlers.rs:873	internal=federation_reconnect
+M	mcp_federation	status	src/mcp/handlers.rs:870	internal=federation_status
+M	mcp_federation	tools	src/mcp/handlers.rs:871	internal=federation_tools
+M	milestone	add_task	src/mcp/handlers.rs:513	internal=add_task_to_milestone
+M	milestone	create	src/mcp/handlers.rs:508	internal=create_milestone
+M	milestone	delete	src/mcp/handlers.rs:511	internal=delete_milestone
+M	milestone	get	src/mcp/handlers.rs:509	internal=get_milestone
+M	milestone	get_progress	src/mcp/handlers.rs:512	internal=get_milestone_progress
+M	milestone	link_plan	src/mcp/handlers.rs:514	internal=link_plan_to_milestone
+M	milestone	list	src/mcp/handlers.rs:507	internal=list_milestones
+M	milestone	unlink_plan	src/mcp/handlers.rs:515	internal=unlink_plan_from_milestone
+M	milestone	update	src/mcp/handlers.rs:510	internal=update_milestone
+M	neural_routing	disable	src/mcp/handlers.rs:787	internal=disable_neural_routing
+M	neural_routing	enable	src/mcp/handlers.rs:786	internal=enable_neural_routing
+M	neural_routing	get_config	src/mcp/handlers.rs:785	internal=get_neural_routing_config
+M	neural_routing	set_mode	src/mcp/handlers.rs:788	internal=set_neural_routing_mode
+M	neural_routing	status	src/mcp/handlers.rs:784	internal=get_neural_routing_status
+M	neural_routing	update_config	src/mcp/handlers.rs:789	internal=update_neural_routing_config
+M	note	advance_rfc	src/mcp/handlers.rs:547	internal=advance_rfc
+M	note	confirm	src/mcp/handlers.rs:534	internal=confirm_note
+M	note	create	src/mcp/handlers.rs:528	internal=create_note
+M	note	delete	src/mcp/handlers.rs:531	internal=delete_note
+M	note	epistemic_contradict	src/mcp/handlers.rs:553	internal=epistemic_contradict
+M	note	epistemic_deduce	src/mcp/handlers.rs:555	internal=epistemic_deduce
+M	note	epistemic_journal	src/mcp/handlers.rs:550	internal=epistemic_journal
+M	note	epistemic_resolve	src/mcp/handlers.rs:554	internal=epistemic_resolve
+M	note	epistemic_restore	src/mcp/handlers.rs:552	internal=epistemic_restore
+M	note	epistemic_retract	src/mcp/handlers.rs:551	internal=epistemic_retract
+M	note	epistemic_standing	src/mcp/handlers.rs:549	internal=epistemic_standing
+M	note	get	src/mcp/handlers.rs:529	internal=get_note
+M	note	get_context	src/mcp/handlers.rs:539	internal=get_context_notes
+M	note	get_context_knowledge	src/mcp/handlers.rs:544	internal=get_context_knowledge
+M	note	get_entity	src/mcp/handlers.rs:545	internal=get_entity_notes
+M	note	get_needing_review	src/mcp/handlers.rs:540	internal=get_notes_needing_review
+M	note	get_propagated	src/mcp/handlers.rs:542	internal=get_propagated_notes
+M	note	get_propagated_knowledge	src/mcp/handlers.rs:543	internal=get_propagated_knowledge
+M	note	get_rfc_status	src/mcp/handlers.rs:548	internal=get_rfc_status
+M	note	invalidate	src/mcp/handlers.rs:535	internal=invalidate_note
+M	note	link_to_entity	src/mcp/handlers.rs:537	internal=link_note_to_entity
+M	note	list	src/mcp/handlers.rs:527	internal=list_notes
+M	note	list_project	src/mcp/handlers.rs:541	internal=list_project_notes
+M	note	list_rfcs	src/mcp/handlers.rs:546	internal=list_rfcs
+M	note	search	src/mcp/handlers.rs:532	internal=search_notes
+M	note	search_semantic	src/mcp/handlers.rs:533	internal=search_notes_semantic
+M	note	supersede	src/mcp/handlers.rs:536	internal=supersede_note
+M	note	unlink_from_entity	src/mcp/handlers.rs:538	internal=unlink_note_from_entity
+M	note	update	src/mcp/handlers.rs:530	internal=update_note
+M	persona	activate	src/mcp/handlers.rs:764	internal=activate_persona
+M	persona	add_decision	src/mcp/handlers.rs:753	internal=add_persona_decision
+M	persona	add_extends	src/mcp/handlers.rs:757	internal=add_persona_extends
+M	persona	add_file	src/mcp/handlers.rs:747	internal=add_persona_file
+M	persona	add_function	src/mcp/handlers.rs:749	internal=add_persona_function
+M	persona	add_note	src/mcp/handlers.rs:751	internal=add_persona_note
+M	persona	add_protocol	src/mcp/handlers.rs:745	internal=add_persona_protocol
+M	persona	add_skill	src/mcp/handlers.rs:743	internal=add_persona_skill
+M	persona	auto_build	src/mcp/handlers.rs:765	internal=auto_build_persona
+M	persona	create	src/mcp/handlers.rs:738	internal=create_persona
+M	persona	delete	src/mcp/handlers.rs:742	internal=delete_persona
+M	persona	detect	src/mcp/handlers.rs:767	internal=detect_personas
+M	persona	export	src/mcp/handlers.rs:762	internal=export_persona
+M	persona	find_for_file	src/mcp/handlers.rs:760	internal=find_personas_for_file
+M	persona	get	src/mcp/handlers.rs:739	internal=get_persona
+M	persona	get_subgraph	src/mcp/handlers.rs:759	internal=get_persona_subgraph
+M	persona	import	src/mcp/handlers.rs:763	internal=import_persona
+M	persona	list	src/mcp/handlers.rs:740	internal=list_personas
+M	persona	list_global	src/mcp/handlers.rs:761	internal=list_global_personas
+M	persona	maintain	src/mcp/handlers.rs:766	internal=maintain_personas
+M	persona	remove_decision	src/mcp/handlers.rs:754	internal=remove_persona_decision
+M	persona	remove_extends	src/mcp/handlers.rs:758	internal=remove_persona_extends
+M	persona	remove_file	src/mcp/handlers.rs:748	internal=remove_persona_file
+M	persona	remove_function	src/mcp/handlers.rs:750	internal=remove_persona_function
+M	persona	remove_note	src/mcp/handlers.rs:752	internal=remove_persona_note
+M	persona	remove_protocol	src/mcp/handlers.rs:746	internal=remove_persona_protocol
+M	persona	remove_skill	src/mcp/handlers.rs:744	internal=remove_persona_skill
+M	persona	scope_to_feature_graph	src/mcp/handlers.rs:755	internal=scope_persona_feature_graph
+M	persona	unscope_feature_graph	src/mcp/handlers.rs:756	internal=unscope_persona_feature_graph
+M	persona	update	src/mcp/handlers.rs:741	internal=update_persona
+M	plan	add_trigger	src/mcp/handlers.rs:400	internal=add_trigger
+M	plan	auto_pr	src/mcp/handlers.rs:399	internal=create_auto_pr
+M	plan	cancel_run	src/mcp/handlers.rs:398	internal=cancel_plan_run
+M	plan	compare_runs	src/mcp/handlers.rs:407	internal=compare_plan_runs
+M	plan	create	src/mcp/handlers.rs:386	internal=create_plan
+M	plan	delegate_task	src/mcp/handlers.rs:410	internal=delegate_task
+M	plan	delete	src/mcp/handlers.rs:390	internal=delete_plan
+M	plan	disable_trigger	src/mcp/handlers.rs:404	internal=disable_trigger
+M	plan	enable_trigger	src/mcp/handlers.rs:403	internal=enable_trigger
+M	plan	enrich	src/mcp/handlers.rs:409	internal=enrich_plan
+M	plan	get	src/mcp/handlers.rs:387	internal=get_plan
+M	plan	get_critical_path	src/mcp/handlers.rs:394	internal=get_critical_path
+M	plan	get_dependency_graph	src/mcp/handlers.rs:393	internal=get_dependency_graph
+M	plan	get_run	src/mcp/handlers.rs:406	internal=get_plan_run
+M	plan	get_sessions	src/mcp/handlers.rs:411	internal=get_plan_sessions
+M	plan	get_waves	src/mcp/handlers.rs:395	internal=get_waves
+M	plan	link_to_project	src/mcp/handlers.rs:391	internal=link_plan_to_project
+M	plan	list	src/mcp/handlers.rs:385	internal=list_plans
+M	plan	list_runs	src/mcp/handlers.rs:405	internal=list_plan_runs
+M	plan	list_triggers	src/mcp/handlers.rs:401	internal=list_triggers
+M	plan	predict_run	src/mcp/handlers.rs:408	internal=predict_plan_run
+M	plan	remove_trigger	src/mcp/handlers.rs:402	internal=remove_trigger
+M	plan	run	src/mcp/handlers.rs:396	internal=run_plan
+M	plan	run_status	src/mcp/handlers.rs:397	internal=get_run_status
+M	plan	unlink_from_project	src/mcp/handlers.rs:392	internal=unlink_plan_from_project
+M	plan	update	src/mcp/handlers.rs:388	internal=update_plan
+M	plan	update_status	src/mcp/handlers.rs:389	internal=update_plan_status
+M	project	create	src/mcp/handlers.rs:369	internal=create_project
+M	project	delete	src/mcp/handlers.rs:372	internal=delete_project
+M	project	get	src/mcp/handlers.rs:370	internal=get_project
+M	project	get_auto_roadmap	src/mcp/handlers.rs:382	internal=get_auto_roadmap
+M	project	get_embeddings_projection	src/mcp/handlers.rs:378	internal=get_embeddings_projection
+M	project	get_graph	src/mcp/handlers.rs:376	internal=get_project_graph
+M	project	get_health_dashboard	src/mcp/handlers.rs:381	internal=get_health_dashboard
+M	project	get_intelligence_summary	src/mcp/handlers.rs:377	internal=get_intelligence_summary
+M	project	get_roadmap	src/mcp/handlers.rs:374	internal=get_project_roadmap
+M	project	get_scaffolding_level	src/mcp/handlers.rs:379	internal=get_scaffolding_level
+M	project	list	src/mcp/handlers.rs:368	internal=list_projects
+M	project	list_plans	src/mcp/handlers.rs:375	internal=list_project_plans
+M	project	set_scaffolding_override	src/mcp/handlers.rs:380	internal=set_scaffolding_override
+M	project	sync	src/mcp/handlers.rs:373	internal=sync_project
+M	project	update	src/mcp/handlers.rs:371	internal=update_project
+M	protocol	add_state	src/mcp/handlers.rs:715	internal=add_protocol_state
+M	protocol	add_transition	src/mcp/handlers.rs:718	internal=add_protocol_transition
+M	protocol	cancel_run	src/mcp/handlers.rs:726	internal=cancel_protocol_run
+M	protocol	compose	src/mcp/handlers.rs:731	internal=compose_protocol
+M	protocol	create	src/mcp/handlers.rs:711	internal=create_protocol
+M	protocol	delete	src/mcp/handlers.rs:714	internal=delete_protocol
+M	protocol	delete_run	src/mcp/handlers.rs:729	internal=delete_protocol_run
+M	protocol	delete_state	src/mcp/handlers.rs:716	internal=delete_protocol_state
+M	protocol	delete_transition	src/mcp/handlers.rs:719	internal=delete_protocol_transition
+M	protocol	fail_run	src/mcp/handlers.rs:727	internal=fail_protocol_run
+M	protocol	get	src/mcp/handlers.rs:712	internal=get_protocol
+M	protocol	get_run	src/mcp/handlers.rs:723	internal=get_protocol_run
+M	protocol	get_run_children	src/mcp/handlers.rs:734	internal=get_protocol_run_children
+M	protocol	get_run_tree	src/mcp/handlers.rs:733	internal=get_protocol_run_tree
+M	protocol	link_to_skill	src/mcp/handlers.rs:721	internal=link_protocol_to_skill
+M	protocol	list	src/mcp/handlers.rs:710	internal=list_protocols
+M	protocol	list_runs	src/mcp/handlers.rs:724	internal=list_protocol_runs
+M	protocol	list_states	src/mcp/handlers.rs:717	internal=list_protocol_states
+M	protocol	list_transitions	src/mcp/handlers.rs:720	internal=list_protocol_transitions
+M	protocol	report_progress	src/mcp/handlers.rs:728	internal=report_protocol_progress
+M	protocol	route	src/mcp/handlers.rs:730	internal=route_protocols
+M	protocol	simulate	src/mcp/handlers.rs:732	internal=simulate_protocol
+M	protocol	start_run	src/mcp/handlers.rs:722	internal=start_protocol_run
+M	protocol	transition	src/mcp/handlers.rs:725	internal=fire_protocol_transition
+M	protocol	update	src/mcp/handlers.rs:713	internal=update_protocol
+M	protocol	validate_all	src/mcp/handlers.rs:735	internal=validate_all_protocols
+M	provider	create	src/mcp/handlers.rs:498	internal=agent_create_provider
+M	provider	delete	src/mcp/handlers.rs:500	internal=agent_delete_provider
+M	provider	get	src/mcp/handlers.rs:497	internal=agent_get_provider
+M	provider	list	src/mcp/handlers.rs:496	internal=agent_list_providers
+M	provider	models	src/mcp/handlers.rs:503	internal=agent_provider_models
+M	provider	scan_host_key	src/mcp/handlers.rs:504	internal=agent_scan_host_key
+M	provider	status	src/mcp/handlers.rs:502	internal=agent_provider_status
+M	provider	test	src/mcp/handlers.rs:501	internal=agent_test_provider
+M	provider	update	src/mcp/handlers.rs:499	internal=agent_update_provider
+M	reasoning	reason	src/mcp/handlers.rs:798	internal=reason
+M	reasoning	reason_feedback	src/mcp/handlers.rs:799	internal=reason_feedback
+M	release	add_commit	src/mcp/handlers.rs:474	internal=add_commit_to_release
+M	release	add_task	src/mcp/handlers.rs:473	internal=add_task_to_release
+M	release	create	src/mcp/handlers.rs:469	internal=create_release
+M	release	delete	src/mcp/handlers.rs:472	internal=delete_release
+M	release	get	src/mcp/handlers.rs:470	internal=get_release
+M	release	list	src/mcp/handlers.rs:468	internal=list_releases
+M	release	remove_commit	src/mcp/handlers.rs:475	internal=remove_commit_from_release
+M	release	update	src/mcp/handlers.rs:471	internal=update_release
+M	resource	create	src/mcp/handlers.rs:585	internal=create_resource
+M	resource	delete	src/mcp/handlers.rs:588	internal=delete_resource
+M	resource	get	src/mcp/handlers.rs:586	internal=get_resource
+M	resource	link_to_project	src/mcp/handlers.rs:589	internal=link_resource_to_project
+M	resource	list	src/mcp/handlers.rs:584	internal=list_resources
+M	resource	update	src/mcp/handlers.rs:587	internal=update_resource
+M	sharing	disable	src/mcp/handlers.rs:772	internal=disable_sharing
+M	sharing	enable	src/mcp/handlers.rs:771	internal=enable_sharing
+M	sharing	get_policy	src/mcp/handlers.rs:774	internal=get_sharing_policy
+M	sharing	history	src/mcp/handlers.rs:776	internal=get_sharing_history
+M	sharing	last_report	src/mcp/handlers.rs:781	internal=get_last_privacy_report
+M	sharing	list_tombstones	src/mcp/handlers.rs:780	internal=list_tombstones
+M	sharing	preview	src/mcp/handlers.rs:777	internal=preview_sharing
+M	sharing	retract	src/mcp/handlers.rs:779	internal=retract_sharing
+M	sharing	set_consent	src/mcp/handlers.rs:775	internal=set_sharing_consent
+M	sharing	set_policy	src/mcp/handlers.rs:773	internal=set_sharing_policy
+M	sharing	status	src/mcp/handlers.rs:770	internal=get_sharing_status
+M	sharing	suggest	src/mcp/handlers.rs:778	internal=suggest_sharing
+M	skill	activate	src/mcp/handlers.rs:702	internal=activate_skill
+M	skill	add_member	src/mcp/handlers.rs:700	internal=add_skill_member
+M	skill	create	src/mcp/handlers.rs:695	internal=create_skill
+M	skill	delete	src/mcp/handlers.rs:698	internal=delete_skill
+M	skill	export	src/mcp/handlers.rs:703	internal=export_skill
+M	skill	get	src/mcp/handlers.rs:696	internal=get_skill
+M	skill	get_health	src/mcp/handlers.rs:705	internal=get_skill_health
+M	skill	get_members	src/mcp/handlers.rs:699	internal=get_skill_members
+M	skill	import	src/mcp/handlers.rs:704	internal=import_skill
+M	skill	list	src/mcp/handlers.rs:693	internal=list_skills
+M	skill	merge	src/mcp/handlers.rs:707	internal=merge_skills
+M	skill	remove_member	src/mcp/handlers.rs:701	internal=remove_skill_member
+M	skill	search	src/mcp/handlers.rs:694	internal=search_skills
+M	skill	split	src/mcp/handlers.rs:706	internal=split_skill
+M	skill	update	src/mcp/handlers.rs:697	internal=update_skill
+M	step	create	src/mcp/handlers.rs:440	internal=create_step
+M	step	delete	src/mcp/handlers.rs:443	internal=delete_step
+M	step	get	src/mcp/handlers.rs:442	internal=get_step
+M	step	get_progress	src/mcp/handlers.rs:444	internal=get_step_progress
+M	step	list	src/mcp/handlers.rs:439	internal=list_steps
+M	step	update	src/mcp/handlers.rs:441	internal=update_step
+M	task	add_dependencies	src/mcp/handlers.rs:420	internal=add_task_dependencies
+M	task	build_prompt	src/mcp/handlers.rs:426	internal=build_task_prompt
+M	task	create	src/mcp/handlers.rs:415	internal=create_task
+M	task	delete	src/mcp/handlers.rs:418	internal=delete_task
+M	task	enrich	src/mcp/handlers.rs:427	internal=enrich_task
+M	task	get	src/mcp/handlers.rs:416	internal=get_task
+M	task	get_blocked_by	src/mcp/handlers.rs:423	internal=get_tasks_blocked_by
+M	task	get_blockers	src/mcp/handlers.rs:422	internal=get_task_blockers
+M	task	get_context	src/mcp/handlers.rs:424	internal=get_task_context
+M	task	get_next	src/mcp/handlers.rs:419	internal=get_next_task
+M	task	get_prompt	src/mcp/handlers.rs:425	internal=get_task_prompt
+M	task	get_sessions	src/mcp/handlers.rs:428	internal=get_task_sessions
+M	task	list	src/mcp/handlers.rs:414	internal=list_tasks
+M	task	list_execution_places	src/mcp/handlers.rs:429	internal=list_task_execution_places
+M	task	remove_dependency	src/mcp/handlers.rs:421	internal=remove_task_dependency
+M	task	update	src/mcp/handlers.rs:417	internal=update_task
+M	trajectory	get	src/mcp/handlers.rs:793	internal=get_trajectory
+M	trajectory	list	src/mcp/handlers.rs:792	internal=list_trajectories
+M	trajectory	search_similar	src/mcp/handlers.rs:794	internal=search_similar_trajectories
+M	trajectory	stats	src/mcp/handlers.rs:795	internal=get_trajectory_stats
+M	validate	check	src/mcp/handlers.rs:877	internal=validate_check
+M	validate	git_status	src/mcp/handlers.rs:878	internal=validate_git_status
+M	validate	read	src/mcp/handlers.rs:879	internal=validate_read
+M	validate	test	src/mcp/handlers.rs:876	internal=validate_test
+M	vault	list_available	src/mcp/handlers.rs:489	internal=vault_list_available
+M	vault	request_secret	src/mcp/handlers.rs:490	internal=vault_request_secret
+M	workspace	add_project	src/mcp/handlers.rs:565	internal=add_project_to_workspace
+M	workspace	create	src/mcp/handlers.rs:559	internal=create_workspace
+M	workspace	delete	src/mcp/handlers.rs:562	internal=delete_workspace
+M	workspace	derive_topology	src/mcp/handlers.rs:568	internal=derive_workspace_topology
+M	workspace	get	src/mcp/handlers.rs:560	internal=get_workspace
+M	workspace	get_coupling_matrix	src/mcp/handlers.rs:569	internal=get_coupling_matrix
+M	workspace	get_overview	src/mcp/handlers.rs:563	internal=get_workspace_overview
+M	workspace	get_topology	src/mcp/handlers.rs:567	internal=get_workspace_topology
+M	workspace	list	src/mcp/handlers.rs:558	internal=list_workspaces
+M	workspace	list_projects	src/mcp/handlers.rs:564	internal=list_workspace_projects
+M	workspace	remove_project	src/mcp/handlers.rs:566	internal=remove_project_from_workspace
+M	workspace	update	src/mcp/handlers.rs:561	internal=update_workspace
+M	workspace_milestone	add_task	src/mcp/handlers.rs:578	internal=add_task_to_workspace_milestone
+M	workspace_milestone	create	src/mcp/handlers.rs:574	internal=create_workspace_milestone
+M	workspace_milestone	delete	src/mcp/handlers.rs:577	internal=delete_workspace_milestone
+M	workspace_milestone	get	src/mcp/handlers.rs:575	internal=get_workspace_milestone
+M	workspace_milestone	get_progress	src/mcp/handlers.rs:581	internal=get_workspace_milestone_progress
+M	workspace_milestone	link_plan	src/mcp/handlers.rs:579	internal=link_plan_to_workspace_milestone
+M	workspace_milestone	list	src/mcp/handlers.rs:573	internal=list_workspace_milestones
+M	workspace_milestone	list_all	src/mcp/handlers.rs:572	internal=list_all_workspace_milestones
+M	workspace_milestone	unlink_plan	src/mcp/handlers.rs:580	internal=unlink_plan_from_workspace_milestone
+M	workspace_milestone	update	src/mcp/handlers.rs:576	internal=update_workspace_milestone
 R	/.well-known/oauth-authorization-server	GET	src/api/routes.rs:381	tier=public	h=crate::auth::oauth_server::authorization_server_metadata
 R	/.well-known/oauth-protected-resource	GET	src/api/routes.rs:385	tier=public	h=crate::auth::oauth_server::protected_resource_metadata
 R	/api/activity/snapshot	GET	src/api/routes.rs:773	tier=protected	h=super::activity_handlers::get_activity_snapshot
@@ -482,163 +482,163 @@ R	/api/admin/reinforce-isomorphic	POST	src/modules/upkeep.rs:43	tier=protected	h
 R	/api/admin/seed-prompt-fragments/{project_id}	POST	src/modules/upkeep.rs:56	tier=protected	h=seed_prompts
 R	/api/admin/skill-maintenance	POST	src/modules/upkeep.rs:49	tier=protected	h=keep_skills
 R	/api/admin/update-fabric-scores	POST	src/modules/upkeep.rs:41	tier=protected	h=score_files
-R	/api/agent/providers	GET	src/api/routes.rs:1288	tier=protected	h=provider_handlers::agent_list_providers
-R	/api/agent/providers	POST	src/api/routes.rs:1288	tier=protected	h=provider_handlers::agent_create_provider
-R	/api/agent/providers/ssh-host-key	POST	src/api/routes.rs:1297	tier=protected	h=provider_handlers::agent_scan_host_key
-R	/api/agent/providers/test	POST	src/api/routes.rs:1293	tier=protected	h=provider_handlers::agent_test_provider
-R	/api/agent/providers/{id}	DELETE	src/api/routes.rs:1301	tier=protected	h=provider_handlers::agent_delete_provider
-R	/api/agent/providers/{id}	GET	src/api/routes.rs:1301	tier=protected	h=provider_handlers::agent_get_provider
-R	/api/agent/providers/{id}	PATCH	src/api/routes.rs:1301	tier=protected	h=provider_handlers::agent_update_provider
-R	/api/agent/providers/{id}/models	GET	src/api/routes.rs:1311	tier=protected	h=provider_handlers::agent_provider_models
-R	/api/agent/providers/{id}/status	GET	src/api/routes.rs:1307	tier=protected	h=provider_handlers::agent_provider_status
+R	/api/agent/providers	GET	src/api/routes.rs:1242	tier=protected	h=provider_handlers::agent_list_providers
+R	/api/agent/providers	POST	src/api/routes.rs:1242	tier=protected	h=provider_handlers::agent_create_provider
+R	/api/agent/providers/ssh-host-key	POST	src/api/routes.rs:1251	tier=protected	h=provider_handlers::agent_scan_host_key
+R	/api/agent/providers/test	POST	src/api/routes.rs:1247	tier=protected	h=provider_handlers::agent_test_provider
+R	/api/agent/providers/{id}	DELETE	src/api/routes.rs:1255	tier=protected	h=provider_handlers::agent_delete_provider
+R	/api/agent/providers/{id}	GET	src/api/routes.rs:1255	tier=protected	h=provider_handlers::agent_get_provider
+R	/api/agent/providers/{id}	PATCH	src/api/routes.rs:1255	tier=protected	h=provider_handlers::agent_update_provider
+R	/api/agent/providers/{id}/models	GET	src/api/routes.rs:1265	tier=protected	h=provider_handlers::agent_provider_models
+R	/api/agent/providers/{id}/status	GET	src/api/routes.rs:1261	tier=protected	h=provider_handlers::agent_provider_status
 R	/api/agents/live	GET	src/api/routes.rs:778	tier=protected	h=super::attention_aggregate::get_live_agents
-R	/api/alerts	GET	src/api/routes.rs:1065	tier=protected	h=handlers::list_alerts
-R	/api/alerts/{alert_id}/acknowledge	POST	src/api/routes.rs:1066	tier=protected	h=handlers::acknowledge_alert
+R	/api/alerts	GET	src/api/routes.rs:1019	tier=protected	h=handlers::list_alerts
+R	/api/alerts/{alert_id}/acknowledge	POST	src/api/routes.rs:1020	tier=protected	h=handlers::acknowledge_alert
 R	/api/analysis-profiles	GET	src/modules/analysis_profiles.rs:33	tier=protected	h=list::<Profiles>
 R	/api/analysis-profiles	POST	src/modules/analysis_profiles.rs:33	tier=protected	h=create::<Profiles>
 R	/api/analysis-profiles/{profile_id}	DELETE	src/modules/analysis_profiles.rs:37	tier=protected	h=delete::<Profiles>
 R	/api/analysis-profiles/{profile_id}	GET	src/modules/analysis_profiles.rs:37	tier=protected	h=read::<Profiles>
 R	/api/attention	GET	src/api/routes.rs:767	tier=protected	h=super::attention_aggregate::get_attention
-R	/api/chat/anchored-sessions	GET	src/api/routes.rs:1159	tier=protected	h=chat_handlers::anchors::list_anchored_sessions
-R	/api/chat/auto-models	GET	src/api/routes.rs:1387	tier=protected	h=routing_handlers::get_auto_models
-R	/api/chat/auto-models	PUT	src/api/routes.rs:1387	tier=protected	h=routing_handlers::put_auto_models
-R	/api/chat/cli/auth-status	GET	src/api/routes.rs:1440	tier=protected	h=chat_handlers::get_cli_auth_status
-R	/api/chat/cli/install	POST	src/api/routes.rs:1438	tier=protected	h=chat_handlers::install_cli
-R	/api/chat/cli/status	GET	src/api/routes.rs:1437	tier=protected	h=chat_handlers::get_cli_status
-R	/api/chat/config	GET	src/api/routes.rs:1228	tier=protected	h=chat_handlers::get_chat_config
-R	/api/chat/config	PATCH	src/api/routes.rs:1228	tier=protected	h=chat_handlers::update_chat_config
-R	/api/chat/config/permissions	GET	src/api/routes.rs:1223	tier=protected	h=chat_handlers::get_chat_permissions
-R	/api/chat/config/permissions	PUT	src/api/routes.rs:1223	tier=protected	h=chat_handlers::update_chat_permissions
-R	/api/chat/deferred-tools	DELETE	src/api/routes.rs:1401	tier=protected	h=routing_handlers::delete_deferred_tools
-R	/api/chat/deferred-tools	GET	src/api/routes.rs:1401	tier=protected	h=routing_handlers::get_deferred_tools
-R	/api/chat/deferred-tools	PUT	src/api/routes.rs:1401	tier=protected	h=routing_handlers::put_deferred_tools
-R	/api/chat/delegation-limits	DELETE	src/api/routes.rs:1393	tier=protected	h=routing_handlers::delete_delegation_limits
-R	/api/chat/delegation-limits	GET	src/api/routes.rs:1393	tier=protected	h=routing_handlers::get_delegation_limits
-R	/api/chat/delegation-limits	PUT	src/api/routes.rs:1393	tier=protected	h=routing_handlers::put_delegation_limits
-R	/api/chat/detect-path	GET	src/api/routes.rs:1233	tier=protected	h=chat_handlers::detect_path
-R	/api/chat/effective-capabilities/preview	POST	src/api/routes.rs:1427	tier=protected	h=routing_handlers::preview_effective_capabilities
-R	/api/chat/effort/stalls	GET	src/api/routes.rs:1193	tier=protected	h=chat_handlers::get_effort_stalls
-R	/api/chat/live-activity	GET	src/api/routes.rs:1082	tier=protected	h=chat_handlers::get_live_activity
-R	/api/chat/llm-consents	GET	src/api/routes.rs:1332	tier=protected	h=provider_handlers::list_no_project_consents
-R	/api/chat/llm-consents	PUT	src/api/routes.rs:1332	tier=protected	h=provider_handlers::allow_no_project_consent
-R	/api/chat/llm-consents/{provider_id}	DELETE	src/api/routes.rs:1337	tier=protected	h=provider_handlers::revoke_no_project_consent
-R	/api/chat/llm-consents/{provider_id}	PUT	src/api/routes.rs:1337	tier=protected	h=provider_handlers::allow_no_project_consent_for
-R	/api/chat/model-aliases	GET	src/api/routes.rs:1323	tier=protected	h=provider_handlers::get_aliases
-R	/api/chat/model-aliases	PUT	src/api/routes.rs:1323	tier=protected	h=provider_handlers::put_aliases
-R	/api/chat/model-policy	GET	src/api/routes.rs:1327	tier=protected	h=provider_handlers::get_policy
-R	/api/chat/model-policy	PUT	src/api/routes.rs:1327	tier=protected	h=provider_handlers::put_policy
+R	/api/chat/anchored-sessions	GET	src/api/routes.rs:1113	tier=protected	h=chat_handlers::anchors::list_anchored_sessions
+R	/api/chat/auto-models	GET	src/api/routes.rs:1341	tier=protected	h=routing_handlers::get_auto_models
+R	/api/chat/auto-models	PUT	src/api/routes.rs:1341	tier=protected	h=routing_handlers::put_auto_models
+R	/api/chat/cli/auth-status	GET	src/api/routes.rs:1394	tier=protected	h=chat_handlers::get_cli_auth_status
+R	/api/chat/cli/install	POST	src/api/routes.rs:1392	tier=protected	h=chat_handlers::install_cli
+R	/api/chat/cli/status	GET	src/api/routes.rs:1391	tier=protected	h=chat_handlers::get_cli_status
+R	/api/chat/config	GET	src/api/routes.rs:1182	tier=protected	h=chat_handlers::get_chat_config
+R	/api/chat/config	PATCH	src/api/routes.rs:1182	tier=protected	h=chat_handlers::update_chat_config
+R	/api/chat/config/permissions	GET	src/api/routes.rs:1177	tier=protected	h=chat_handlers::get_chat_permissions
+R	/api/chat/config/permissions	PUT	src/api/routes.rs:1177	tier=protected	h=chat_handlers::update_chat_permissions
+R	/api/chat/deferred-tools	DELETE	src/api/routes.rs:1355	tier=protected	h=routing_handlers::delete_deferred_tools
+R	/api/chat/deferred-tools	GET	src/api/routes.rs:1355	tier=protected	h=routing_handlers::get_deferred_tools
+R	/api/chat/deferred-tools	PUT	src/api/routes.rs:1355	tier=protected	h=routing_handlers::put_deferred_tools
+R	/api/chat/delegation-limits	DELETE	src/api/routes.rs:1347	tier=protected	h=routing_handlers::delete_delegation_limits
+R	/api/chat/delegation-limits	GET	src/api/routes.rs:1347	tier=protected	h=routing_handlers::get_delegation_limits
+R	/api/chat/delegation-limits	PUT	src/api/routes.rs:1347	tier=protected	h=routing_handlers::put_delegation_limits
+R	/api/chat/detect-path	GET	src/api/routes.rs:1187	tier=protected	h=chat_handlers::detect_path
+R	/api/chat/effective-capabilities/preview	POST	src/api/routes.rs:1381	tier=protected	h=routing_handlers::preview_effective_capabilities
+R	/api/chat/effort/stalls	GET	src/api/routes.rs:1147	tier=protected	h=chat_handlers::get_effort_stalls
+R	/api/chat/live-activity	GET	src/api/routes.rs:1036	tier=protected	h=chat_handlers::get_live_activity
+R	/api/chat/llm-consents	GET	src/api/routes.rs:1286	tier=protected	h=provider_handlers::list_no_project_consents
+R	/api/chat/llm-consents	PUT	src/api/routes.rs:1286	tier=protected	h=provider_handlers::allow_no_project_consent
+R	/api/chat/llm-consents/{provider_id}	DELETE	src/api/routes.rs:1291	tier=protected	h=provider_handlers::revoke_no_project_consent
+R	/api/chat/llm-consents/{provider_id}	PUT	src/api/routes.rs:1291	tier=protected	h=provider_handlers::allow_no_project_consent_for
+R	/api/chat/model-aliases	GET	src/api/routes.rs:1277	tier=protected	h=provider_handlers::get_aliases
+R	/api/chat/model-aliases	PUT	src/api/routes.rs:1277	tier=protected	h=provider_handlers::put_aliases
+R	/api/chat/model-policy	GET	src/api/routes.rs:1281	tier=protected	h=provider_handlers::get_policy
+R	/api/chat/model-policy	PUT	src/api/routes.rs:1281	tier=protected	h=provider_handlers::put_policy
 R	/api/chat/models	GET	src/api/routes.rs:437	tier=public	h=chat_handlers::get_model_catalog
-R	/api/chat/permission-rules	GET	src/api/routes.rs:1113	tier=protected	h=chat_handlers::list_permission_rules
-R	/api/chat/permission-rules/{id}	DELETE	src/api/routes.rs:1117	tier=protected	h=chat_handlers::revoke_permission_rule
-R	/api/chat/provider-quotas	GET	src/api/routes.rs:1268	tier=protected	h=quota_handlers::list_quotas
-R	/api/chat/providers	GET	src/api/routes.rs:1235	tier=protected	h=chat_handlers::list_providers
-R	/api/chat/providers	POST	src/api/routes.rs:1235	tier=protected	h=provider_handlers::create_provider
-R	/api/chat/providers/ssh-host-key	POST	src/api/routes.rs:1243	tier=protected	h=provider_handlers::scan_ssh_host_key
-R	/api/chat/providers/test	POST	src/api/routes.rs:1239	tier=protected	h=provider_handlers::test_provider
-R	/api/chat/providers/{id}	DELETE	src/api/routes.rs:1247	tier=protected	h=provider_handlers::delete_provider
-R	/api/chat/providers/{id}	GET	src/api/routes.rs:1247	tier=protected	h=provider_handlers::get_provider
-R	/api/chat/providers/{id}	PATCH	src/api/routes.rs:1247	tier=protected	h=provider_handlers::update_provider
-R	/api/chat/providers/{id}	PUT	src/api/routes.rs:1247	tier=protected	h=provider_handlers::update_provider
-R	/api/chat/providers/{id}/limits	GET	src/api/routes.rs:1261	tier=protected	h=provider_handlers::provider_limits
-R	/api/chat/providers/{id}/models	GET	src/api/routes.rs:1278	tier=protected	h=provider_handlers::provider_models
-R	/api/chat/providers/{id}/quota	DELETE	src/api/routes.rs:1272	tier=protected	h=quota_handlers::delete_quota
-R	/api/chat/providers/{id}/quota	GET	src/api/routes.rs:1272	tier=protected	h=quota_handlers::get_quota
-R	/api/chat/providers/{id}/quota	PUT	src/api/routes.rs:1272	tier=protected	h=quota_handlers::put_quota
-R	/api/chat/providers/{id}/status	GET	src/api/routes.rs:1254	tier=protected	h=provider_handlers::provider_status
-R	/api/chat/roles	GET	src/api/routes.rs:1319	tier=protected	h=provider_handlers::get_roles
-R	/api/chat/roles	PUT	src/api/routes.rs:1319	tier=protected	h=provider_handlers::put_roles
-R	/api/chat/routing	GET	src/api/routes.rs:1415	tier=protected	h=routing_handlers::get_routing
-R	/api/chat/routing	PUT	src/api/routes.rs:1415	tier=protected	h=routing_handlers::put_routing
-R	/api/chat/routing/decisions	GET	src/api/routes.rs:1419	tier=protected	h=routing_handlers::list_decisions
-R	/api/chat/routing/report	GET	src/api/routes.rs:1423	tier=protected	h=routing_handlers::get_report
-R	/api/chat/runs/{run_id}/costs	GET	src/api/routes.rs:1134	tier=protected	h=chat_handlers::get_run_costs
-R	/api/chat/runs/{run_id}/sessions	GET	src/api/routes.rs:1138	tier=protected	h=chat_handlers::get_run_sessions
-R	/api/chat/search	GET	src/api/routes.rs:1077	tier=protected	h=chat_handlers::search_messages
-R	/api/chat/search-engines	GET	src/api/routes.rs:1376	tier=protected	h=network_tools_handlers::list_search_engines
-R	/api/chat/search-engines	POST	src/api/routes.rs:1376	tier=protected	h=network_tools_handlers::create_search_engine
-R	/api/chat/search-engines	PUT	src/api/routes.rs:1376	tier=protected	h=network_tools_handlers::put_search_engine_order
-R	/api/chat/search-engines/{id}	DELETE	src/api/routes.rs:1382	tier=protected	h=network_tools_handlers::delete_search_engine
-R	/api/chat/send-journal	GET	src/api/routes.rs:1315	tier=protected	h=provider_handlers::send_journal
-R	/api/chat/sessions	GET	src/api/routes.rs:1073	tier=protected	h=chat_handlers::list_sessions
-R	/api/chat/sessions	POST	src/api/routes.rs:1073	tier=protected	h=chat_handlers::create_session
-R	/api/chat/sessions/backfill-previews	POST	src/api/routes.rs:1086	tier=protected	h=chat_handlers::backfill_previews
-R	/api/chat/sessions/{id}	DELETE	src/api/routes.rs:1090	tier=protected	h=chat_handlers::delete_session
-R	/api/chat/sessions/{id}	GET	src/api/routes.rs:1090	tier=protected	h=chat_handlers::get_session
-R	/api/chat/sessions/{id}	PATCH	src/api/routes.rs:1090	tier=protected	h=chat_handlers::update_session
-R	/api/chat/sessions/{id}/anchors	GET	src/api/routes.rs:1149	tier=protected	h=chat_handlers::anchors::list_anchors
-R	/api/chat/sessions/{id}/anchors	POST	src/api/routes.rs:1149	tier=protected	h=chat_handlers::anchors::add_anchor
-R	/api/chat/sessions/{id}/anchors/{anchor_id}	DELETE	src/api/routes.rs:1153	tier=protected	h=chat_handlers::anchors::remove_anchor
-R	/api/chat/sessions/{id}/anchors/{anchor_id}	PATCH	src/api/routes.rs:1153	tier=protected	h=chat_handlers::anchors::update_anchor
-R	/api/chat/sessions/{id}/associate	POST	src/api/routes.rs:1164	tier=protected	h=chat_handlers::associate_session
-R	/api/chat/sessions/{id}/background-tasks	GET	src/api/routes.rs:1214	tier=protected	h=chat_handlers::get_background_tasks
-R	/api/chat/sessions/{id}/cancel-task/{task_id}	POST	src/api/routes.rs:1218	tier=protected	h=chat_handlers::cancel_task
-R	/api/chat/sessions/{id}/cancel-tools	POST	src/api/routes.rs:1206	tier=protected	h=chat_handlers::cancel_tools
-R	/api/chat/sessions/{id}/children	GET	src/api/routes.rs:1121	tier=protected	h=chat_handlers::get_session_children
-R	/api/chat/sessions/{id}/close	POST	src/api/routes.rs:1098	tier=protected	h=chat_handlers::close_session
-R	/api/chat/sessions/{id}/discussed	GET	src/api/routes.rs:1143	tier=protected	h=chat_handlers::get_session_entities
-R	/api/chat/sessions/{id}/discussed	POST	src/api/routes.rs:1143	tier=protected	h=chat_handlers::add_discussed
-R	/api/chat/sessions/{id}/effort	PUT	src/api/routes.rs:1188	tier=protected	h=chat_handlers::set_session_effort
-R	/api/chat/sessions/{id}/interrupt	POST	src/api/routes.rs:1172	tier=protected	h=chat_handlers::interrupt_session
-R	/api/chat/sessions/{id}/messages	GET	src/api/routes.rs:1102	tier=protected	h=chat_handlers::list_messages
-R	/api/chat/sessions/{id}/messages	POST	src/api/routes.rs:1102	tier=protected	h=chat_handlers::send_session_message
-R	/api/chat/sessions/{id}/permissions/{request_id}	POST	src/api/routes.rs:1108	tier=protected	h=chat_handlers::respond_permission
-R	/api/chat/sessions/{id}/routing	PUT	src/api/routes.rs:1183	tier=protected	h=chat_handlers::set_session_routing
-R	/api/chat/sessions/{id}/switch-provider	POST	src/api/routes.rs:1199	tier=protected	h=chat_handlers::switch_provider
-R	/api/chat/sessions/{id}/tree	GET	src/api/routes.rs:1125	tier=protected	h=chat_handlers::get_session_tree
-R	/api/chat/sessions/{id}/usage	GET	src/api/routes.rs:1130	tier=protected	h=chat_handlers::get_session_usage
-R	/api/chat/subagents	POST	src/api/routes.rs:1180	tier=protected	h=chat_handlers::run_subagent
-R	/api/chat/team	GET	src/api/routes.rs:1409	tier=protected	h=team_handlers::get_team
-R	/api/chat/team/message	POST	src/api/routes.rs:1410	tier=protected	h=team_handlers::post_team_message
-R	/api/code/architecture	GET	src/api/routes.rs:820	tier=protected	h=code_handlers::get_architecture
-R	/api/code/bridge	GET	src/api/routes.rs:904	tier=protected	h=code_handlers::get_bridge
-R	/api/code/callgraph	GET	src/api/routes.rs:811	tier=protected	h=code_handlers::get_call_graph
-R	/api/code/class-hierarchy	GET	src/api/routes.rs:869	tier=protected	h=code_handlers::get_class_hierarchy
-R	/api/code/communities	GET	src/api/routes.rs:839	tier=protected	h=code_handlers::get_code_communities
-R	/api/code/communities/enrich	POST	src/api/routes.rs:897	tier=protected	h=code_handlers::enrich_communities
-R	/api/code/context-card	GET	src/api/routes.rs:973	tier=protected	h=code_handlers::get_context_card
-R	/api/code/context-cards/refresh	POST	src/api/routes.rs:977	tier=protected	h=code_handlers::refresh_context_cards
-R	/api/code/dependencies/{*file_path}	GET	src/api/routes.rs:806	tier=protected	h=code_handlers::get_file_dependencies
-R	/api/code/entry-points	GET	src/api/routes.rs:890	tier=protected	h=code_handlers::get_entry_points
-R	/api/code/find-bridges	POST	src/api/routes.rs:969	tier=protected	h=code_handlers::find_bridges
-R	/api/code/fingerprint	GET	src/api/routes.rs:984	tier=protected	h=code_handlers::get_fingerprint
-R	/api/code/health	GET	src/api/routes.rs:843	tier=protected	h=code_handlers::get_code_health
-R	/api/code/homeostasis	GET	src/api/routes.rs:861	tier=protected	h=code_handlers::get_homeostasis
-R	/api/code/hotspots	GET	src/api/routes.rs:849	tier=protected	h=code_handlers::get_change_hotspots
-R	/api/code/impact	GET	src/api/routes.rs:813	tier=protected	h=code_handlers::analyze_impact
-R	/api/code/impact/multi	GET	src/api/routes.rs:815	tier=protected	h=code_handlers::analyze_impact_v2
-R	/api/code/impl-blocks	GET	src/api/routes.rs:835	tier=protected	h=code_handlers::get_impl_blocks
-R	/api/code/interface-implementors	GET	src/api/routes.rs:874	tier=protected	h=code_handlers::find_interface_implementors
-R	/api/code/isomorphic	GET	src/api/routes.rs:985	tier=protected	h=code_handlers::find_isomorphic
-R	/api/code/knowledge-gaps	GET	src/api/routes.rs:853	tier=protected	h=code_handlers::get_knowledge_gaps
-R	/api/code/link-plausibility	POST	src/api/routes.rs:950	tier=protected	h=code_handlers::check_link_plausibility
-R	/api/code/node-importance	GET	src/api/routes.rs:844	tier=protected	h=code_handlers::get_node_importance
-R	/api/code/plan-implementation	POST	src/api/routes.rs:993	tier=protected	h=code_handlers::plan_implementation
-R	/api/code/predict-links	POST	src/api/routes.rs:946	tier=protected	h=code_handlers::predict_missing_links
-R	/api/code/processes	GET	src/api/routes.rs:885	tier=protected	h=code_handlers::list_processes
-R	/api/code/processes/detail	GET	src/api/routes.rs:886	tier=protected	h=code_handlers::get_process_detail
-R	/api/code/processes/detect	POST	src/api/routes.rs:881	tier=protected	h=code_handlers::detect_processes
-R	/api/code/references	GET	src/api/routes.rs:804	tier=protected	h=code_handlers::find_references
-R	/api/code/risk-assessment	GET	src/api/routes.rs:857	tier=protected	h=code_handlers::get_risk_assessment
-R	/api/code/search	GET	src/api/routes.rs:797	tier=protected	h=code_handlers::search_code
-R	/api/code/similar	POST	src/api/routes.rs:825	tier=protected	h=code_handlers::find_similar_code
-R	/api/code/stress-test-cascade	POST	src/api/routes.rs:965	tier=protected	h=code_handlers::stress_test_cascade
-R	/api/code/stress-test-edge	POST	src/api/routes.rs:961	tier=protected	h=code_handlers::stress_test_edge
-R	/api/code/stress-test-node	POST	src/api/routes.rs:957	tier=protected	h=code_handlers::stress_test_node
-R	/api/code/structural-clusters	POST	src/api/routes.rs:935	tier=protected	h=code_handlers::cluster_dna
-R	/api/code/structural-drift	GET	src/api/routes.rs:862	tier=protected	h=code_handlers::get_structural_drift
-R	/api/code/structural-profile	POST	src/api/routes.rs:927	tier=protected	h=code_handlers::get_structural_profile
-R	/api/code/structural-templates	GET	src/api/routes.rs:986	tier=protected	h=code_handlers::suggest_structural_templates
-R	/api/code/structural-twins	POST	src/api/routes.rs:931	tier=protected	h=code_handlers::find_structural_twins
-R	/api/code/structural-twins/cross-project	POST	src/api/routes.rs:939	tier=protected	h=code_handlers::find_cross_project_twins
-R	/api/code/subclasses	GET	src/api/routes.rs:873	tier=protected	h=code_handlers::find_subclasses
-R	/api/code/symbols/{*file_path}	GET	src/api/routes.rs:799	tier=protected	h=code_handlers::get_file_symbols
-R	/api/code/topology/check	GET	src/api/routes.rs:908	tier=protected	h=code_handlers::check_topology
-R	/api/code/topology/check-file	POST	src/api/routes.rs:920	tier=protected	h=code_handlers::check_file_topology
-R	/api/code/topology/rules	GET	src/api/routes.rs:912	tier=protected	h=code_handlers::list_topology_rules
-R	/api/code/topology/rules	POST	src/api/routes.rs:912	tier=protected	h=code_handlers::create_topology_rule
-R	/api/code/topology/rules/{rule_id}	DELETE	src/api/routes.rs:916	tier=protected	h=code_handlers::delete_topology_rule
-R	/api/code/trait-impls	GET	src/api/routes.rs:827	tier=protected	h=code_handlers::find_trait_implementations
-R	/api/code/type-traits	GET	src/api/routes.rs:831	tier=protected	h=code_handlers::find_type_traits
+R	/api/chat/permission-rules	GET	src/api/routes.rs:1067	tier=protected	h=chat_handlers::list_permission_rules
+R	/api/chat/permission-rules/{id}	DELETE	src/api/routes.rs:1071	tier=protected	h=chat_handlers::revoke_permission_rule
+R	/api/chat/provider-quotas	GET	src/api/routes.rs:1222	tier=protected	h=quota_handlers::list_quotas
+R	/api/chat/providers	GET	src/api/routes.rs:1189	tier=protected	h=chat_handlers::list_providers
+R	/api/chat/providers	POST	src/api/routes.rs:1189	tier=protected	h=provider_handlers::create_provider
+R	/api/chat/providers/ssh-host-key	POST	src/api/routes.rs:1197	tier=protected	h=provider_handlers::scan_ssh_host_key
+R	/api/chat/providers/test	POST	src/api/routes.rs:1193	tier=protected	h=provider_handlers::test_provider
+R	/api/chat/providers/{id}	DELETE	src/api/routes.rs:1201	tier=protected	h=provider_handlers::delete_provider
+R	/api/chat/providers/{id}	GET	src/api/routes.rs:1201	tier=protected	h=provider_handlers::get_provider
+R	/api/chat/providers/{id}	PATCH	src/api/routes.rs:1201	tier=protected	h=provider_handlers::update_provider
+R	/api/chat/providers/{id}	PUT	src/api/routes.rs:1201	tier=protected	h=provider_handlers::update_provider
+R	/api/chat/providers/{id}/limits	GET	src/api/routes.rs:1215	tier=protected	h=provider_handlers::provider_limits
+R	/api/chat/providers/{id}/models	GET	src/api/routes.rs:1232	tier=protected	h=provider_handlers::provider_models
+R	/api/chat/providers/{id}/quota	DELETE	src/api/routes.rs:1226	tier=protected	h=quota_handlers::delete_quota
+R	/api/chat/providers/{id}/quota	GET	src/api/routes.rs:1226	tier=protected	h=quota_handlers::get_quota
+R	/api/chat/providers/{id}/quota	PUT	src/api/routes.rs:1226	tier=protected	h=quota_handlers::put_quota
+R	/api/chat/providers/{id}/status	GET	src/api/routes.rs:1208	tier=protected	h=provider_handlers::provider_status
+R	/api/chat/roles	GET	src/api/routes.rs:1273	tier=protected	h=provider_handlers::get_roles
+R	/api/chat/roles	PUT	src/api/routes.rs:1273	tier=protected	h=provider_handlers::put_roles
+R	/api/chat/routing	GET	src/api/routes.rs:1369	tier=protected	h=routing_handlers::get_routing
+R	/api/chat/routing	PUT	src/api/routes.rs:1369	tier=protected	h=routing_handlers::put_routing
+R	/api/chat/routing/decisions	GET	src/api/routes.rs:1373	tier=protected	h=routing_handlers::list_decisions
+R	/api/chat/routing/report	GET	src/api/routes.rs:1377	tier=protected	h=routing_handlers::get_report
+R	/api/chat/runs/{run_id}/costs	GET	src/api/routes.rs:1088	tier=protected	h=chat_handlers::get_run_costs
+R	/api/chat/runs/{run_id}/sessions	GET	src/api/routes.rs:1092	tier=protected	h=chat_handlers::get_run_sessions
+R	/api/chat/search	GET	src/api/routes.rs:1031	tier=protected	h=chat_handlers::search_messages
+R	/api/chat/search-engines	GET	src/api/routes.rs:1330	tier=protected	h=network_tools_handlers::list_search_engines
+R	/api/chat/search-engines	POST	src/api/routes.rs:1330	tier=protected	h=network_tools_handlers::create_search_engine
+R	/api/chat/search-engines	PUT	src/api/routes.rs:1330	tier=protected	h=network_tools_handlers::put_search_engine_order
+R	/api/chat/search-engines/{id}	DELETE	src/api/routes.rs:1336	tier=protected	h=network_tools_handlers::delete_search_engine
+R	/api/chat/send-journal	GET	src/api/routes.rs:1269	tier=protected	h=provider_handlers::send_journal
+R	/api/chat/sessions	GET	src/api/routes.rs:1027	tier=protected	h=chat_handlers::list_sessions
+R	/api/chat/sessions	POST	src/api/routes.rs:1027	tier=protected	h=chat_handlers::create_session
+R	/api/chat/sessions/backfill-previews	POST	src/api/routes.rs:1040	tier=protected	h=chat_handlers::backfill_previews
+R	/api/chat/sessions/{id}	DELETE	src/api/routes.rs:1044	tier=protected	h=chat_handlers::delete_session
+R	/api/chat/sessions/{id}	GET	src/api/routes.rs:1044	tier=protected	h=chat_handlers::get_session
+R	/api/chat/sessions/{id}	PATCH	src/api/routes.rs:1044	tier=protected	h=chat_handlers::update_session
+R	/api/chat/sessions/{id}/anchors	GET	src/api/routes.rs:1103	tier=protected	h=chat_handlers::anchors::list_anchors
+R	/api/chat/sessions/{id}/anchors	POST	src/api/routes.rs:1103	tier=protected	h=chat_handlers::anchors::add_anchor
+R	/api/chat/sessions/{id}/anchors/{anchor_id}	DELETE	src/api/routes.rs:1107	tier=protected	h=chat_handlers::anchors::remove_anchor
+R	/api/chat/sessions/{id}/anchors/{anchor_id}	PATCH	src/api/routes.rs:1107	tier=protected	h=chat_handlers::anchors::update_anchor
+R	/api/chat/sessions/{id}/associate	POST	src/api/routes.rs:1118	tier=protected	h=chat_handlers::associate_session
+R	/api/chat/sessions/{id}/background-tasks	GET	src/api/routes.rs:1168	tier=protected	h=chat_handlers::get_background_tasks
+R	/api/chat/sessions/{id}/cancel-task/{task_id}	POST	src/api/routes.rs:1172	tier=protected	h=chat_handlers::cancel_task
+R	/api/chat/sessions/{id}/cancel-tools	POST	src/api/routes.rs:1160	tier=protected	h=chat_handlers::cancel_tools
+R	/api/chat/sessions/{id}/children	GET	src/api/routes.rs:1075	tier=protected	h=chat_handlers::get_session_children
+R	/api/chat/sessions/{id}/close	POST	src/api/routes.rs:1052	tier=protected	h=chat_handlers::close_session
+R	/api/chat/sessions/{id}/discussed	GET	src/api/routes.rs:1097	tier=protected	h=chat_handlers::get_session_entities
+R	/api/chat/sessions/{id}/discussed	POST	src/api/routes.rs:1097	tier=protected	h=chat_handlers::add_discussed
+R	/api/chat/sessions/{id}/effort	PUT	src/api/routes.rs:1142	tier=protected	h=chat_handlers::set_session_effort
+R	/api/chat/sessions/{id}/interrupt	POST	src/api/routes.rs:1126	tier=protected	h=chat_handlers::interrupt_session
+R	/api/chat/sessions/{id}/messages	GET	src/api/routes.rs:1056	tier=protected	h=chat_handlers::list_messages
+R	/api/chat/sessions/{id}/messages	POST	src/api/routes.rs:1056	tier=protected	h=chat_handlers::send_session_message
+R	/api/chat/sessions/{id}/permissions/{request_id}	POST	src/api/routes.rs:1062	tier=protected	h=chat_handlers::respond_permission
+R	/api/chat/sessions/{id}/routing	PUT	src/api/routes.rs:1137	tier=protected	h=chat_handlers::set_session_routing
+R	/api/chat/sessions/{id}/switch-provider	POST	src/api/routes.rs:1153	tier=protected	h=chat_handlers::switch_provider
+R	/api/chat/sessions/{id}/tree	GET	src/api/routes.rs:1079	tier=protected	h=chat_handlers::get_session_tree
+R	/api/chat/sessions/{id}/usage	GET	src/api/routes.rs:1084	tier=protected	h=chat_handlers::get_session_usage
+R	/api/chat/subagents	POST	src/api/routes.rs:1134	tier=protected	h=chat_handlers::run_subagent
+R	/api/chat/team	GET	src/api/routes.rs:1363	tier=protected	h=team_handlers::get_team
+R	/api/chat/team/message	POST	src/api/routes.rs:1364	tier=protected	h=team_handlers::post_team_message
+R	/api/code/architecture	GET	src/modules/code.rs:77	tier=protected	h=architecture
+R	/api/code/bridge	GET	src/api/routes.rs:858	tier=protected	h=code_handlers::get_bridge
+R	/api/code/callgraph	GET	src/modules/code.rs:63	tier=protected	h=calls
+R	/api/code/class-hierarchy	GET	src/modules/code.rs:69	tier=protected	h=hierarchy
+R	/api/code/communities	GET	src/api/routes.rs:805	tier=protected	h=code_handlers::get_code_communities
+R	/api/code/communities/enrich	POST	src/api/routes.rs:851	tier=protected	h=code_handlers::enrich_communities
+R	/api/code/context-card	GET	src/api/routes.rs:927	tier=protected	h=code_handlers::get_context_card
+R	/api/code/context-cards/refresh	POST	src/api/routes.rs:931	tier=protected	h=code_handlers::refresh_context_cards
+R	/api/code/dependencies/{*file_path}	GET	src/modules/code.rs:59	tier=protected	h=dependencies
+R	/api/code/entry-points	GET	src/api/routes.rs:844	tier=protected	h=code_handlers::get_entry_points
+R	/api/code/find-bridges	POST	src/api/routes.rs:923	tier=protected	h=code_handlers::find_bridges
+R	/api/code/fingerprint	GET	src/api/routes.rs:938	tier=protected	h=code_handlers::get_fingerprint
+R	/api/code/health	GET	src/api/routes.rs:809	tier=protected	h=code_handlers::get_code_health
+R	/api/code/homeostasis	GET	src/api/routes.rs:827	tier=protected	h=code_handlers::get_homeostasis
+R	/api/code/hotspots	GET	src/api/routes.rs:815	tier=protected	h=code_handlers::get_change_hotspots
+R	/api/code/impact	GET	src/api/routes.rs:796	tier=protected	h=code_handlers::analyze_impact
+R	/api/code/impact/multi	GET	src/api/routes.rs:798	tier=protected	h=code_handlers::analyze_impact_v2
+R	/api/code/impl-blocks	GET	src/modules/code.rs:68	tier=protected	h=impl_blocks
+R	/api/code/interface-implementors	GET	src/modules/code.rs:71	tier=protected	h=interface_implementors
+R	/api/code/isomorphic	GET	src/api/routes.rs:939	tier=protected	h=code_handlers::find_isomorphic
+R	/api/code/knowledge-gaps	GET	src/api/routes.rs:819	tier=protected	h=code_handlers::get_knowledge_gaps
+R	/api/code/link-plausibility	POST	src/api/routes.rs:904	tier=protected	h=code_handlers::check_link_plausibility
+R	/api/code/node-importance	GET	src/api/routes.rs:810	tier=protected	h=code_handlers::get_node_importance
+R	/api/code/plan-implementation	POST	src/api/routes.rs:947	tier=protected	h=code_handlers::plan_implementation
+R	/api/code/predict-links	POST	src/api/routes.rs:900	tier=protected	h=code_handlers::predict_missing_links
+R	/api/code/processes	GET	src/api/routes.rs:839	tier=protected	h=code_handlers::list_processes
+R	/api/code/processes/detail	GET	src/api/routes.rs:840	tier=protected	h=code_handlers::get_process_detail
+R	/api/code/processes/detect	POST	src/api/routes.rs:835	tier=protected	h=code_handlers::detect_processes
+R	/api/code/references	GET	src/modules/code.rs:62	tier=protected	h=references
+R	/api/code/risk-assessment	GET	src/api/routes.rs:823	tier=protected	h=code_handlers::get_risk_assessment
+R	/api/code/search	GET	src/modules/code.rs:53	tier=protected	h=search
+R	/api/code/similar	POST	src/modules/code.rs:55	tier=protected	h=similar
+R	/api/code/stress-test-cascade	POST	src/api/routes.rs:919	tier=protected	h=code_handlers::stress_test_cascade
+R	/api/code/stress-test-edge	POST	src/api/routes.rs:915	tier=protected	h=code_handlers::stress_test_edge
+R	/api/code/stress-test-node	POST	src/api/routes.rs:911	tier=protected	h=code_handlers::stress_test_node
+R	/api/code/structural-clusters	POST	src/api/routes.rs:889	tier=protected	h=code_handlers::cluster_dna
+R	/api/code/structural-drift	GET	src/api/routes.rs:828	tier=protected	h=code_handlers::get_structural_drift
+R	/api/code/structural-profile	POST	src/api/routes.rs:881	tier=protected	h=code_handlers::get_structural_profile
+R	/api/code/structural-templates	GET	src/api/routes.rs:940	tier=protected	h=code_handlers::suggest_structural_templates
+R	/api/code/structural-twins	POST	src/api/routes.rs:885	tier=protected	h=code_handlers::find_structural_twins
+R	/api/code/structural-twins/cross-project	POST	src/api/routes.rs:893	tier=protected	h=code_handlers::find_cross_project_twins
+R	/api/code/subclasses	GET	src/modules/code.rs:70	tier=protected	h=subclasses
+R	/api/code/symbols/{*file_path}	GET	src/modules/code.rs:58	tier=protected	h=symbols
+R	/api/code/topology/check	GET	src/api/routes.rs:862	tier=protected	h=code_handlers::check_topology
+R	/api/code/topology/check-file	POST	src/api/routes.rs:874	tier=protected	h=code_handlers::check_file_topology
+R	/api/code/topology/rules	GET	src/api/routes.rs:866	tier=protected	h=code_handlers::list_topology_rules
+R	/api/code/topology/rules	POST	src/api/routes.rs:866	tier=protected	h=code_handlers::create_topology_rule
+R	/api/code/topology/rules/{rule_id}	DELETE	src/api/routes.rs:870	tier=protected	h=code_handlers::delete_topology_rule
+R	/api/code/trait-impls	GET	src/modules/code.rs:66	tier=protected	h=implementors
+R	/api/code/type-traits	GET	src/modules/code.rs:67	tier=protected	h=traits
 R	/api/commits	POST	src/modules/commits.rs:45	tier=protected	h=create::<Commits>
 R	/api/commits/{commit_sha}/files	GET	src/modules/commits.rs:48	tier=protected	h=list::<Files>
 R	/api/components/{id}	DELETE	src/modules/components.rs:49	tier=protected	h=delete::<Components>
@@ -670,22 +670,22 @@ R	/api/decisions/{decision_id}/affects/{entity_type}/{entity_id}	DELETE	src/modu
 R	/api/decisions/{new_id}/supersedes/{old_id}	POST	src/modules/decisions.rs:92	tier=protected	h=act::<Supersedes>
 R	/api/deployments/{id}	PATCH	src/modules/environments.rs:68	tier=protected	h=update::<Deployments>
 R	/api/diagnostics/resources	GET	src/api/routes.rs:534	tier=protected	h=handlers::resource_diagnostics
-R	/api/documents	GET	src/api/routes.rs:1016	tier=protected	h=document_handlers::list_documents
-R	/api/documents	POST	src/api/routes.rs:1016	tier=protected	h=document_handlers::upload_document
-R	/api/documents/{document_id}	DELETE	src/api/routes.rs:1023	tier=protected	h=document_handlers::delete_document
-R	/api/documents/{document_id}	GET	src/api/routes.rs:1023	tier=protected	h=document_handlers::get_document
-R	/api/documents/{document_id}/chunks	GET	src/api/routes.rs:1027	tier=protected	h=document_handlers::get_document_chunks
-R	/api/documents/{document_id}/raw	GET	src/api/routes.rs:1031	tier=protected	h=document_handlers::get_document_raw
+R	/api/documents	GET	src/api/routes.rs:970	tier=protected	h=document_handlers::list_documents
+R	/api/documents	POST	src/api/routes.rs:970	tier=protected	h=document_handlers::upload_document
+R	/api/documents/{document_id}	DELETE	src/api/routes.rs:977	tier=protected	h=document_handlers::delete_document
+R	/api/documents/{document_id}	GET	src/api/routes.rs:977	tier=protected	h=document_handlers::get_document
+R	/api/documents/{document_id}/chunks	GET	src/api/routes.rs:981	tier=protected	h=document_handlers::get_document_chunks
+R	/api/documents/{document_id}/raw	GET	src/api/routes.rs:985	tier=protected	h=document_handlers::get_document_raw
 R	/api/entities/{entity_type}/{entity_id}/notes	GET	src/modules/notes.rs:69	tier=protected	h=of_entity
 R	/api/environments/{id}	DELETE	src/modules/environments.rs:50	tier=protected	h=delete::<Environments>
 R	/api/environments/{id}	GET	src/modules/environments.rs:50	tier=protected	h=read::<Environments>
 R	/api/environments/{id}	PATCH	src/modules/environments.rs:50	tier=protected	h=update::<Environments>
 R	/api/environments/{id}/deployments	GET	src/modules/environments.rs:64	tier=protected	h=list::<Deployments>
 R	/api/environments/{id}/deployments	POST	src/modules/environments.rs:64	tier=protected	h=create::<Deployments>
-R	/api/episodes	GET	src/api/routes.rs:1049	tier=protected	h=episode_handlers::list_episodes
-R	/api/episodes/anonymize	POST	src/api/routes.rs:1054	tier=protected	h=episode_handlers::anonymize_episode
-R	/api/episodes/collect	POST	src/api/routes.rs:1050	tier=protected	h=episode_handlers::collect_episode
-R	/api/episodes/export-artifact	POST	src/api/routes.rs:1058	tier=protected	h=episode_handlers::export_artifact
+R	/api/episodes	GET	src/api/routes.rs:1003	tier=protected	h=episode_handlers::list_episodes
+R	/api/episodes/anonymize	POST	src/api/routes.rs:1008	tier=protected	h=episode_handlers::anonymize_episode
+R	/api/episodes/collect	POST	src/api/routes.rs:1004	tier=protected	h=episode_handlers::collect_episode
+R	/api/episodes/export-artifact	POST	src/api/routes.rs:1012	tier=protected	h=episode_handlers::export_artifact
 R	/api/epistemic/contradictions	POST	src/api/routes.rs:575	tier=protected	h=epistemic_handlers::contradict
 R	/api/epistemic/contradictions/resolve	POST	src/api/routes.rs:579	tier=protected	h=epistemic_handlers::resolve_contradiction
 R	/api/epistemic/deductions	POST	src/api/routes.rs:583	tier=protected	h=epistemic_handlers::add_deduction
@@ -714,9 +714,9 @@ R	/api/feature-graphs/{id}	GET	src/modules/feature_graphs.rs:47	tier=protected	h
 R	/api/feature-graphs/{id}/entities	POST	src/modules/feature_graphs.rs:56	tier=protected	h=create::<Included>
 R	/api/feature-graphs/{id}/overlapping	GET	src/modules/feature_graphs.rs:68	tier=protected	h=list::<Near>
 R	/api/feature-graphs/{id}/statistics	GET	src/modules/feature_graphs.rs:62	tier=protected	h=read::<Measured>
-R	/api/feedback	GET	src/api/routes.rs:1000	tier=protected	h=feedback_handlers::list_feedback
-R	/api/feedback	POST	src/api/routes.rs:1000	tier=protected	h=feedback_handlers::create_feedback
-R	/api/feedback/stats	GET	src/api/routes.rs:1004	tier=protected	h=feedback_handlers::get_feedback_stats
+R	/api/feedback	GET	src/api/routes.rs:954	tier=protected	h=feedback_handlers::list_feedback
+R	/api/feedback	POST	src/api/routes.rs:954	tier=protected	h=feedback_handlers::create_feedback
+R	/api/feedback/stats	GET	src/api/routes.rs:958	tier=protected	h=feedback_handlers::get_feedback_stats
 R	/api/files/co-changers	GET	src/modules/commits.rs:66	tier=protected	h=list::<CoChangers>
 R	/api/files/history	GET	src/modules/commits.rs:63	tier=protected	h=list::<History>
 R	/api/graph/neighborhood	GET	src/modules/graphs.rs:60	tier=protected	h=read::<Around>
@@ -735,13 +735,13 @@ R	/api/lifecycle-hooks	POST	src/modules/lifecycle_hooks.rs:35	tier=protected	h=c
 R	/api/lifecycle-hooks/{hook_id}	DELETE	src/modules/lifecycle_hooks.rs:39	tier=protected	h=delete::<Hooks>
 R	/api/lifecycle-hooks/{hook_id}	GET	src/modules/lifecycle_hooks.rs:39	tier=protected	h=read::<Hooks>
 R	/api/lifecycle-hooks/{hook_id}	PATCH	src/modules/lifecycle_hooks.rs:39	tier=protected	h=change::<Hooks>
-R	/api/mcp-federation/servers	GET	src/api/routes.rs:1447	tier=protected	h=mcp_federation_handlers::list_servers
-R	/api/mcp-federation/servers	POST	src/api/routes.rs:1447	tier=protected	h=mcp_federation_handlers::connect_server
-R	/api/mcp-federation/servers/{id}	DELETE	src/api/routes.rs:1452	tier=protected	h=mcp_federation_handlers::disconnect_server
-R	/api/mcp-federation/servers/{id}	GET	src/api/routes.rs:1452	tier=protected	h=mcp_federation_handlers::get_server_status
-R	/api/mcp-federation/servers/{id}/probe	POST	src/api/routes.rs:1461	tier=protected	h=mcp_federation_handlers::probe_server
-R	/api/mcp-federation/servers/{id}/reconnect	POST	src/api/routes.rs:1465	tier=protected	h=mcp_federation_handlers::reconnect_server
-R	/api/mcp-federation/servers/{id}/tools	GET	src/api/routes.rs:1457	tier=protected	h=mcp_federation_handlers::list_server_tools
+R	/api/mcp-federation/servers	GET	src/api/routes.rs:1401	tier=protected	h=mcp_federation_handlers::list_servers
+R	/api/mcp-federation/servers	POST	src/api/routes.rs:1401	tier=protected	h=mcp_federation_handlers::connect_server
+R	/api/mcp-federation/servers/{id}	DELETE	src/api/routes.rs:1406	tier=protected	h=mcp_federation_handlers::disconnect_server
+R	/api/mcp-federation/servers/{id}	GET	src/api/routes.rs:1406	tier=protected	h=mcp_federation_handlers::get_server_status
+R	/api/mcp-federation/servers/{id}/probe	POST	src/api/routes.rs:1415	tier=protected	h=mcp_federation_handlers::probe_server
+R	/api/mcp-federation/servers/{id}/reconnect	POST	src/api/routes.rs:1419	tier=protected	h=mcp_federation_handlers::reconnect_server
+R	/api/mcp-federation/servers/{id}/tools	GET	src/api/routes.rs:1411	tier=protected	h=mcp_federation_handlers::list_server_tools
 R	/api/meilisearch/orphans	DELETE	src/modules/upkeep.rs:97	tier=protected	h=drop_orphans
 R	/api/meilisearch/stats	GET	src/modules/upkeep.rs:96	tier=protected	h=count_indexed
 R	/api/milestones/{milestone_id}	DELETE	src/modules/milestones.rs:51	tier=protected	h=delete::<Milestones>
@@ -852,8 +852,8 @@ R	/api/plans/{plan_id}/triggers	GET	src/modules/triggers.rs:51	tier=protected	h=
 R	/api/plans/{plan_id}/triggers	POST	src/modules/triggers.rs:51	tier=protected	h=sign::<OfPlan>
 R	/api/plans/{plan_id}/waves	GET	src/modules/plans.rs:71	tier=protected	h=read::<Waves>
 R	/api/progress	GET	src/modules/roadmap.rs:38	tier=protected	h=read::<Progress>
-R	/api/projects	GET	src/modules/projects.rs:52	tier=protected	h=list::<Projects>
-R	/api/projects	POST	src/modules/projects.rs:52	tier=protected	h=create::<Projects>
+R	/api/projects	GET	src/modules/projects.rs:49	tier=protected	h=list::<Projects>
+R	/api/projects	POST	src/modules/projects.rs:49	tier=protected	h=create::<Projects>
 R	/api/projects/{project_id}/co-changes	GET	src/modules/commits.rs:69	tier=protected	h=list::<CoChanges>
 R	/api/projects/{project_id}/deployment-matrix	GET	src/modules/environments.rs:58	tier=protected	h=list::<Matrix>
 R	/api/projects/{project_id}/environments	GET	src/modules/environments.rs:46	tier=protected	h=list::<Environments>
@@ -865,35 +865,35 @@ R	/api/projects/{project_id}/releases	GET	src/modules/releases.rs:40	tier=protec
 R	/api/projects/{project_id}/releases	POST	src/modules/releases.rs:40	tier=protected	h=create::<Releases>
 R	/api/projects/{project_slug}/backfill-touches	POST	src/modules/upkeep.rs:68	tier=protected	h=link_commits
 R	/api/projects/{project}/roadmap	GET	src/modules/roadmap.rs:35	tier=protected	h=read::<Roadmap>
-R	/api/projects/{slug}	DELETE	src/modules/projects.rs:56	tier=protected	h=delete
-R	/api/projects/{slug}	GET	src/modules/projects.rs:56	tier=protected	h=read::<Projects>
-R	/api/projects/{slug}	PATCH	src/modules/projects.rs:56	tier=protected	h=change::<Projects>
+R	/api/projects/{slug}	DELETE	src/modules/projects.rs:53	tier=protected	h=delete
+R	/api/projects/{slug}	GET	src/modules/projects.rs:53	tier=protected	h=read::<Projects>
+R	/api/projects/{slug}	PATCH	src/modules/projects.rs:53	tier=protected	h=change::<Projects>
 R	/api/projects/{slug}/auto-roadmap	GET	src/modules/overviews.rs:76	tier=protected	h=read::<Remedies>
-R	/api/projects/{slug}/code/search	GET	src/modules/projects.rs:67	tier=protected	h=list::<Code>
+R	/api/projects/{slug}/code/search	GET	src/modules/code.rs:54	tier=protected	h=search_in_project
 R	/api/projects/{slug}/embeddings/projection	GET	src/modules/overviews.rs:61	tier=protected	h=read::<Points>
 R	/api/projects/{slug}/graph	GET	src/modules/graphs.rs:56	tier=protected	h=of_a_project
 R	/api/projects/{slug}/health-dashboard	GET	src/modules/overviews.rs:73	tier=protected	h=read::<Health>
 R	/api/projects/{slug}/intelligence/summary	GET	src/modules/overviews.rs:49	tier=protected	h=read::<Alone>
-R	/api/projects/{slug}/llm-consent	GET	src/api/routes.rs:1342	tier=protected	h=provider_handlers::list_consents
-R	/api/projects/{slug}/llm-consent	PUT	src/api/routes.rs:1342	tier=protected	h=provider_handlers::allow_consent
-R	/api/projects/{slug}/llm-consent/{provider_id}	DELETE	src/api/routes.rs:1350	tier=protected	h=provider_handlers::revoke_consent
-R	/api/projects/{slug}/llm-consent/{provider_id}	PUT	src/api/routes.rs:1350	tier=protected	h=provider_handlers::allow_consent_for
-R	/api/projects/{slug}/llm-consents	GET	src/api/routes.rs:1346	tier=protected	h=provider_handlers::list_consents
-R	/api/projects/{slug}/llm-consents	PUT	src/api/routes.rs:1346	tier=protected	h=provider_handlers::allow_consent
-R	/api/projects/{slug}/llm-consents/{provider_id}	DELETE	src/api/routes.rs:1354	tier=protected	h=provider_handlers::revoke_consent
-R	/api/projects/{slug}/llm-consents/{provider_id}	PUT	src/api/routes.rs:1354	tier=protected	h=provider_handlers::allow_consent_for
-R	/api/projects/{slug}/llm-roles	GET	src/api/routes.rs:1358	tier=protected	h=provider_handlers::get_project_roles
-R	/api/projects/{slug}/llm-roles	PUT	src/api/routes.rs:1358	tier=protected	h=provider_handlers::put_project_roles
-R	/api/projects/{slug}/network-tools	GET	src/api/routes.rs:1364	tier=protected	h=network_tools_handlers::get_network_tools
-R	/api/projects/{slug}/network-tools/browser	PUT	src/api/routes.rs:1372	tier=protected	h=network_tools_handlers::put_browser
-R	/api/projects/{slug}/network-tools/origins	DELETE	src/api/routes.rs:1368	tier=protected	h=network_tools_handlers::delete_origin
-R	/api/projects/{slug}/network-tools/origins	PUT	src/api/routes.rs:1368	tier=protected	h=network_tools_handlers::put_origin
-R	/api/projects/{slug}/plans	GET	src/modules/projects.rs:64	tier=protected	h=list::<Plans>
-R	/api/projects/{slug}/routing	DELETE	src/api/routes.rs:1431	tier=protected	h=routing_handlers::delete_project_routing
-R	/api/projects/{slug}/routing	GET	src/api/routes.rs:1431	tier=protected	h=routing_handlers::get_project_routing
-R	/api/projects/{slug}/routing	PUT	src/api/routes.rs:1431	tier=protected	h=routing_handlers::put_project_routing
-R	/api/projects/{slug}/scaffolding	GET	src/modules/projects.rs:76	tier=protected	h=read::<Scaffolding>
-R	/api/projects/{slug}/scaffolding	PUT	src/modules/projects.rs:76	tier=protected	h=set_scaffolding
+R	/api/projects/{slug}/llm-consent	GET	src/api/routes.rs:1296	tier=protected	h=provider_handlers::list_consents
+R	/api/projects/{slug}/llm-consent	PUT	src/api/routes.rs:1296	tier=protected	h=provider_handlers::allow_consent
+R	/api/projects/{slug}/llm-consent/{provider_id}	DELETE	src/api/routes.rs:1304	tier=protected	h=provider_handlers::revoke_consent
+R	/api/projects/{slug}/llm-consent/{provider_id}	PUT	src/api/routes.rs:1304	tier=protected	h=provider_handlers::allow_consent_for
+R	/api/projects/{slug}/llm-consents	GET	src/api/routes.rs:1300	tier=protected	h=provider_handlers::list_consents
+R	/api/projects/{slug}/llm-consents	PUT	src/api/routes.rs:1300	tier=protected	h=provider_handlers::allow_consent
+R	/api/projects/{slug}/llm-consents/{provider_id}	DELETE	src/api/routes.rs:1308	tier=protected	h=provider_handlers::revoke_consent
+R	/api/projects/{slug}/llm-consents/{provider_id}	PUT	src/api/routes.rs:1308	tier=protected	h=provider_handlers::allow_consent_for
+R	/api/projects/{slug}/llm-roles	GET	src/api/routes.rs:1312	tier=protected	h=provider_handlers::get_project_roles
+R	/api/projects/{slug}/llm-roles	PUT	src/api/routes.rs:1312	tier=protected	h=provider_handlers::put_project_roles
+R	/api/projects/{slug}/network-tools	GET	src/api/routes.rs:1318	tier=protected	h=network_tools_handlers::get_network_tools
+R	/api/projects/{slug}/network-tools/browser	PUT	src/api/routes.rs:1326	tier=protected	h=network_tools_handlers::put_browser
+R	/api/projects/{slug}/network-tools/origins	DELETE	src/api/routes.rs:1322	tier=protected	h=network_tools_handlers::delete_origin
+R	/api/projects/{slug}/network-tools/origins	PUT	src/api/routes.rs:1322	tier=protected	h=network_tools_handlers::put_origin
+R	/api/projects/{slug}/plans	GET	src/modules/projects.rs:61	tier=protected	h=list::<Plans>
+R	/api/projects/{slug}/routing	DELETE	src/api/routes.rs:1385	tier=protected	h=routing_handlers::delete_project_routing
+R	/api/projects/{slug}/routing	GET	src/api/routes.rs:1385	tier=protected	h=routing_handlers::get_project_routing
+R	/api/projects/{slug}/routing	PUT	src/api/routes.rs:1385	tier=protected	h=routing_handlers::put_project_routing
+R	/api/projects/{slug}/scaffolding	GET	src/modules/projects.rs:64	tier=protected	h=read::<Scaffolding>
+R	/api/projects/{slug}/scaffolding	PUT	src/modules/projects.rs:64	tier=protected	h=set_scaffolding
 R	/api/projects/{slug}/sharing	GET	src/api/routes.rs:590	tier=protected	h=sharing_handlers::get_sharing_status
 R	/api/projects/{slug}/sharing/disable	POST	src/api/routes.rs:598	tier=protected	h=sharing_handlers::disable_sharing
 R	/api/projects/{slug}/sharing/enable	POST	src/api/routes.rs:594	tier=protected	h=sharing_handlers::enable_sharing
@@ -934,10 +934,10 @@ R	/api/protocols/{protocol_id}/transitions	GET	src/modules/protocols.rs:82	tier=
 R	/api/protocols/{protocol_id}/transitions	POST	src/modules/protocols.rs:82	tier=protected	h=create::<Transitions>
 R	/api/protocols/{protocol_id}/transitions/{transition_id}	DELETE	src/modules/protocols.rs:86	tier=protected	h=delete::<Transitions>
 R	/api/reactor/status	GET	src/api/routes.rs:792	tier=protected	h=handlers::reactor_status
-R	/api/reason	POST	src/api/routes.rs:1041	tier=protected	h=reason_handlers::reason
-R	/api/reason/{tree_id}/feedback	POST	src/api/routes.rs:1042	tier=protected	h=reason_handlers::reason_feedback
-R	/api/refs/kinds	GET	src/api/routes.rs:1037	tier=protected	h=refs_handlers::ref_kinds
-R	/api/refs/search	GET	src/api/routes.rs:1036	tier=protected	h=refs_handlers::search_refs
+R	/api/reason	POST	src/api/routes.rs:995	tier=protected	h=reason_handlers::reason
+R	/api/reason/{tree_id}/feedback	POST	src/api/routes.rs:996	tier=protected	h=reason_handlers::reason_feedback
+R	/api/refs/kinds	GET	src/api/routes.rs:991	tier=protected	h=refs_handlers::ref_kinds
+R	/api/refs/search	GET	src/api/routes.rs:990	tier=protected	h=refs_handlers::search_refs
 R	/api/registry/publish	POST	src/modules/registry.rs:37	tier=protected	h=create::<Published>
 R	/api/registry/search	GET	src/modules/registry.rs:38	tier=protected	h=list::<Published>
 R	/api/registry/{id}	GET	src/modules/registry.rs:39	tier=protected	h=read::<Published>

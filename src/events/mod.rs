@@ -48,7 +48,7 @@
 //! | Persona           | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/personas.rs           |
 //! | Skill             | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/skills.rs, modules/protocols.rs |
 //! | Protocol          | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/protocols.rs, modules/skills.rs |
-//! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | code_handlers.rs              |
+//! | FeatureGraph      | ✅      | —       | ✅      | —      | —        | —      | —             | modules/feature_graphs.rs     |
 //! | Episode           | ✅      | —       | —       | —      | —        | —      | —             | episode_handlers.rs           |
 //! | AnalysisProfile   | ✅      | —       | ✅      | —      | —        | —      | —             | modules/analysis_profiles.rs  |
 //! | Trigger           | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/event_triggers.rs, modules/triggers.rs |

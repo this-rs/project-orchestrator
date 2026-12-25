@@ -1,12 +1,11 @@
-//! The projects: what each is, its plans, and what is found in its code.
+//! The projects: what each is, its plans, and how much its agents are helped.
 //!
 //! - `GET/POST          /api/projects`
 //! - `GET/PATCH/DELETE  /api/projects/{slug}`
 //! - `GET               /api/projects/{slug}/plans`
-//! - `GET               /api/projects/{slug}/code/search`
 //! - `GET/PUT           /api/projects/{slug}/scaffolding`
 //!
-//! Its code is read by `indexing`, and the watcher takes up the directory of a project that is made or moved: it hears
+//! Its code is read by `indexing` and searched by `code`, and the watcher takes up the directory of a project that is made or moved: it hears
 //! the events of this domain (`orchestrator::watcher`).
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
@@ -32,8 +31,6 @@ use super::{
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{double_option, PaginatedResponse, PaginationParams, SearchFilter, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::meilisearch::indexes::CodeDocument;
-use crate::meilisearch::SearchStore;
 use crate::neo4j::models::{PlanNode, ProjectNode, ProjectProfile, ScaffoldingLevel};
 use crate::neo4j::GraphStore;
 use crate::orchestrator::Orchestrator;
@@ -63,22 +60,13 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let plans = Router::new()
         .route("/api/projects/{slug}/plans", get(list::<Plans>))
         .with_state(serve(state, Plans(store())));
-    let code = Router::new()
-        .route("/api/projects/{slug}/code/search", get(list::<Code>))
-        .with_state(serve(
-            state,
-            Code {
-                store: store(),
-                search: state.orchestrator.meili_arc(),
-            },
-        ));
     let help = Router::new()
         .route(
             "/api/projects/{slug}/scaffolding",
             get(read::<Scaffolding>).put(set_scaffolding),
         )
         .with_state(serve(state, Scaffolding(store())));
-    let routes = projects.merge(plans).merge(code).merge(help);
+    let routes = projects.merge(plans).merge(help);
     vec![Entity::new("project", "projects", routes)]
 }
 
@@ -392,40 +380,6 @@ impl List for Plans {
         let listed = self.0.list_plans_for_project(id, status, limit, offset);
         let (plans, total) = listed.await?;
         Ok(PaginatedResponse::new(plans, total, limit, offset))
-    }
-}
-
-/// The files of a project, by what they say.
-struct Code {
-    store: Arc<dyn GraphStore>,
-    search: Arc<dyn SearchStore>,
-}
-
-impl Resource for Code {
-    /// The slug of a project.
-    type Parent = String;
-    type Id = ();
-}
-
-/// Query parameters for searching the code of a project
-#[derive(Deserialize)]
-struct CodeWanted {
-    q: String,
-    limit: Option<usize>,
-    language: Option<String>,
-}
-
-impl List for Code {
-    type Filter = CodeWanted;
-    type Answer = Vec<CodeDocument>;
-
-    async fn list(&self, slug: String, wanted: CodeWanted) -> Result<Vec<CodeDocument>> {
-        project(&*self.store, &slug).await?;
-        let limit = wanted.limit.unwrap_or(10).min(100);
-        let (language, here) = (wanted.language.as_deref(), Some(slug.as_str()));
-        let search = &self.search;
-        let found = search.search_code_in_project(&wanted.q, limit, language, here);
-        Ok(found.await?)
     }
 }
 

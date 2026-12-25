@@ -321,13 +321,13 @@ tests/
 
 ### Code Exploration
 - `GET /api/code/search?q=...` - Semantic search (with ranking scores)
-- `GET /api/code/symbols/{path}` - File symbols (functions, structs, imports with details)
+- `GET /api/code/symbols/{path}` - What a file holds (functions, structs, traits, enums, imports); a relative path is from the directory of `project_slug`
 - `GET /api/code/references?symbol=...` - Find all references to a symbol
 - `GET /api/code/dependencies/{path}` - File imports and dependents
-- `GET /api/code/callgraph?function=...` - Function call graph
+- `GET /api/code/callgraph?function=...` - Function call graph, 404 when no function has this name
 - `GET /api/code/impact?target=...` - Change impact analysis (uses IMPORTS relationships)
 - `GET /api/code/architecture` - Codebase overview (most connected files)
-- `GET /api/code/similar` - Find similar code (POST with snippet)
+- `POST /api/code/similar` - Find similar code (`{snippet}`)
 - `GET /api/code/trait-impls?trait_name=...` - Find trait implementations
 - `GET /api/code/type-traits?type_name=...` - Find traits for a type
 - `GET /api/code/impl-blocks?type_name=...` - Get impl blocks for a type

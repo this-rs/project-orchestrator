@@ -109,10 +109,10 @@ Business processes: `code(action: "list_processes")`, `code(action: "get_process
 - **Required before any code exploration**: if `last_synced` is absent, run `project(action: "sync")` first; otherwise, commit sync maintains freshness automatically
 - Exploration tools available after sync:
   - `code(action: "search", query)` / `code(action: "search_project", project_slug, query)` — semantic search
-  - `code(action: "get_file_symbols", file_path)` — functions, structs, traits in a file
+  - `code(action: "get_file_symbols", file_path, project_slug)` — functions, structs, traits, enums in a file
   - `code(action: "find_references", symbol)` — all usages of a symbol
-  - `code(action: "get_file_dependencies", file_path)` — imports and dependents
-  - `code(action: "get_call_graph", function)` — call graph
+  - `code(action: "get_file_dependencies", file_path, project_slug)` — imports and dependents
+  - `code(action: "get_call_graph", function, depth?, direction?)` — call graph
   - `code(action: "analyze_impact", target)` — impact of a modification
   - `code(action: "get_architecture")` — overview (most connected files)
   - `code(action: "find_trait_implementations", trait_name)` — trait implementations
@@ -1034,19 +1034,19 @@ Explore and analyze code.
 
 | Action | Key Parameters | Description |
 |--------|---------------|-------------|
-| search | `query` (req), `path_prefix`, `limit` | Search code globally |
-| search_project | `query` (req), `project_slug` (req), `limit` | Search within project |
-| search_workspace | `query` (req), `workspace_slug` (req), `limit` | Search within workspace |
-| get_file_symbols | `file_path` (req) | Get symbols in file |
-| find_references | `symbol` (req) | Find references to symbol |
-| get_file_dependencies | `file_path` (req) | Get file imports/dependents |
-| get_call_graph | `function` (req), `limit` (depth) | Get call graph for function |
+| search | `query` (req), `project_slug`, `path_prefix`, `limit` | Search code globally |
+| search_project | `query` (req), `project_slug` (req), `path_prefix`, `limit` | Search within project |
+| search_workspace | `query` (req), `workspace_slug` (req), `path_prefix`, `limit` | Search within workspace |
+| get_file_symbols | `file_path` (req), `project_slug` | Get symbols in file (a relative path is from the project) |
+| find_references | `symbol` (req), `project_slug` | Find references to symbol |
+| get_file_dependencies | `file_path` (req), `project_slug` | Get file imports/dependents |
+| get_call_graph | `function` (req), `depth`, `direction`, `project_slug` | Get call graph for function |
 | analyze_impact | `target` (req) | Analyze impact of changes |
-| get_architecture | `project_slug` | Get project architecture overview |
-| find_similar | `snippet` (req), `limit` | Find similar code |
-| find_trait_implementations | `trait_name` (req) | Find trait implementations |
-| find_type_traits | `type_name` (req) | Find traits for type |
-| get_impl_blocks | `type_name` (req) | Get impl blocks for type |
+| get_architecture | `project_slug`, `workspace_slug` | Get project architecture overview |
+| find_similar | `snippet` (req), `project_slug`, `limit` | Find similar code |
+| find_trait_implementations | `trait_name` (req), `project_slug` | Find trait implementations |
+| find_type_traits | `type_name` (req), `project_slug` | Find traits for type |
+| get_impl_blocks | `type_name` (req), `project_slug` | Get impl blocks for type |
 | get_communities | `project_slug` (req), `min_size` | Get code communities (Louvain) |
 | get_health | `project_slug` (req) | Get codebase health metrics |
 | get_node_importance | `project_slug` (req), `node_path` (req), `node_type` (req) | Get node importance score |
@@ -1054,9 +1054,9 @@ Explore and analyze code.
 | get_co_change_graph | `project_slug` (req) | Get co-change graph |
 | get_file_co_changers | `file_path` (req) | Get files that co-change with file |
 | detect_processes | `project_slug` (req) | Detect business processes |
-| get_class_hierarchy | `type_name` (req), `max_depth` | Get class hierarchy |
-| find_subclasses | `class_name` (req) | Find all subclasses |
-| find_interface_implementors | `interface_name` (req) | Find interface implementors |
+| get_class_hierarchy | `type_name` (req), `max_depth`, `project_slug` | Get class hierarchy |
+| find_subclasses | `class_name` (req), `project_slug` | Find all subclasses |
+| find_interface_implementors | `interface_name` (req), `project_slug` | Find interface implementors |
 | list_processes | `project_slug` (req) | List detected processes |
 | get_process | `process_id` (req) | Get process details |
 | get_entry_points | `project_slug` (req) | Get entry points |

@@ -444,16 +444,16 @@ pub const SECTION_TREE_SITTER: &str = r#"### Tree-sitter & Code Synchronization
 - **Required before any code exploration**: if `last_synced` is absent, run `project(action: "sync")` first; otherwise, commit sync maintains freshness automatically
 - Exploration tools available after sync:
   - `code(action: "search", query)` / `code(action: "search_project", project_slug, query)` — semantic search
-  - `code(action: "get_file_symbols", file_path)` — functions, structs, traits in a file
+  - `code(action: "get_file_symbols", file_path, project_slug)` — functions, structs, traits, enums in a file
   - `code(action: "find_references", symbol)` — all usages of a symbol
-  - `code(action: "get_file_dependencies", file_path)` — imports and dependents
-  - `code(action: "get_call_graph", function)` — call graph
+  - `code(action: "get_file_dependencies", file_path, project_slug)` — imports and dependents
+  - `code(action: "get_call_graph", function, depth?, direction?)` — call graph
   - `code(action: "analyze_impact", target)` — impact of a modification
   - `code(action: "get_architecture")` — overview (most connected files)
   - `code(action: "find_trait_implementations", trait_name)` — trait implementations
   - `code(action: "find_type_traits", type_name)` — traits implemented by a type
   - `code(action: "get_impl_blocks", type_name)` — impl blocks for a type
-  - `code(action: "find_similar_code", code_snippet)` — similar code"#;
+  - `code(action: "find_similar", snippet)` — similar code"#;
 
 /// §5 — Git Workflow
 pub const SECTION_GIT_WORKFLOW: &str = r#"## 4. Git Workflow

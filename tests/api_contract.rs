@@ -10329,3 +10329,478 @@ async fn a_feature_is_found_around_a_function() {
     let (_, none) = api.get(&format!("{near}?min_overlap=1.1")).await;
     assert_eq!(none, json!({"overlapping": [], "count": 0}));
 }
+
+/// A project on the disk: functions that call each other from file to file, a type with a trait, classes in another
+/// language, and a file that nothing is linked to. It has been read.
+async fn a_project_to_explore() -> (tempfile::TempDir, ProjectNode, Arc<MockGraphStore>, Api) {
+    let graph = Arc::new(MockGraphStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        (
+            "src/run.rs",
+            "use crate::start::start;\n\npub fn run() {\n    start();\n}\n",
+        ),
+        (
+            "src/start.rs",
+            "use crate::lock::until_free;\n\npub fn start() {\n    until_free();\n}\n",
+        ),
+        (
+            "src/lock.rs",
+            "pub trait Taken {\n    fn take(&self);\n}\npub enum Level {\n    Low,\n}\n/// One at a time.\npub struct Lock;\n\
+             impl Taken for Lock {\n    fn take(&self) {}\n}\n/// Until it is free.\npub fn until_free() {}\n",
+        ),
+        (
+            "web/shapes.ts",
+            "export interface Drawn {\n  draw(): void;\n}\nexport class Shape {}\n\
+             export class Round extends Shape implements Drawn {\n  draw(): void {}\n}\n",
+        ),
+        ("notes/old.rs", "pub const OLD: u32 = 1;\n"),
+    ];
+    for (file, says) in files {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, says).unwrap();
+    }
+    let mut project = test_project();
+    let root = dir.path().canonicalize().unwrap();
+    project.root_path = root.to_string_lossy().into_owned();
+    graph.create_project(&project).await.unwrap();
+    let api = Api::new(graph.clone()).await;
+    let sync = format!("/api/projects/{}/sync", project.slug);
+    let (status, said) = api.ask("POST", &sync, None).await;
+    assert_eq!((status, &said["files_synced"]), (200, &json!(5)), "{said}");
+    // Its graph is analysed behind the answer: once that is over, each test says what the analysis finds.
+    let analysed = async {
+        let read = || graph.get_project(project.id);
+        while read()
+            .await
+            .unwrap()
+            .unwrap()
+            .analytics_computed_at
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let analysed = tokio::time::timeout(Duration::from_secs(20), analysed);
+    analysed.await.expect("the project is analysed");
+    graph.file_analytics.write().await.clear();
+    (dir, project, graph, api)
+}
+
+/// What each of these says of itself.
+fn each<'a>(of: &'a Value, says: &str) -> Vec<&'a Value> {
+    of.as_array()
+        .unwrap()
+        .iter()
+        .map(|one| &one[says])
+        .collect()
+}
+
+#[tokio::test]
+async fn what_is_searched_in_the_code() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let (slug, lock) = (&project.slug, format!("{}/src/lock.rs", project.root_path));
+
+    // By either name of what is searched.
+    let (status, found) = api.get("/api/code/search?query=free").await;
+    assert_eq!(
+        (status, each(&found["hits"], "score").len()),
+        (200, 1),
+        "{found}"
+    );
+    let hit = &found["hits"][0]["document"];
+    assert_eq!(
+        (&hit["path"], &hit["project_slug"]),
+        (&json!(lock), &json!(slug))
+    );
+    assert_eq!(found["ranked"]["items"][0]["path"], json!(lock));
+    assert_eq!(found["ranked"]["total_candidates"], 1);
+    assert_eq!(api.get("/api/code/search?q=free").await, (200, found));
+    assert_eq!(api.get("/api/code/search").await.0, 400);
+
+    let mut group = test_workspace();
+    group.slug = "group".into();
+    graph.create_workspace(&group).await.unwrap();
+    let belongs = graph.add_project_to_workspace(group.id, project.id);
+    belongs.await.unwrap();
+    let paths = |said: (u16, Value)| {
+        assert_eq!(said.0, 200, "{}", said.1);
+        let hits = said.1["hits"].as_array().unwrap().iter();
+        let path = |hit: &Value| hit["document"]["path"].as_str().unwrap().to_string();
+        hits.map(path).collect::<Vec<_>>()
+    };
+    let at = std::slice::from_ref(&lock);
+    let none: [String; 0] = [];
+    for (within, expected) in [
+        (format!("project_slug={slug}"), at),
+        ("workspace_slug=group".to_string(), at),
+        ("language=rust".to_string(), at),
+        ("language=typescript".to_string(), &none),
+        // From the directory of the project, or from the root.
+        (format!("project_slug={slug}&path_prefix=src/"), at),
+        (format!("project_slug={slug}&path_prefix=web/"), &none),
+        ("workspace_slug=group&path_prefix=src/".to_string(), at),
+        (format!("path_prefix={}/src", project.root_path), at),
+        (format!("path_prefix={}/web", project.root_path), &none),
+        ("limit=0".to_string(), &none),
+    ] {
+        let found = paths(api.get(&format!("/api/code/search?q=free&{within}")).await);
+        assert_eq!(found, expected, "{within}");
+    }
+    for (who, why) in [
+        ("project_slug", "Project 'nobody' not found"),
+        ("workspace_slug", "Workspace 'nobody' not found"),
+    ] {
+        let said = api
+            .get(&format!("/api/code/search?q=free&{who}=nobody"))
+            .await;
+        assert_eq!(said, error(StatusCode::NOT_FOUND, why));
+    }
+
+    // In a project, the files alone.
+    let here = format!("/api/projects/{slug}/code/search?q=free");
+    let (status, files) = api.get(&here).await;
+    assert_eq!((status, each(&files, "path")), (200, vec![&json!(lock)]));
+    let elsewhere = api.get(&format!("{here}&path_prefix=web")).await;
+    assert_eq!(elsewhere, (200, json!([])));
+
+    // What looks like it, by either name of what is given.
+    let like = [
+        json!({"snippet": "free"}),
+        json!({"code_snippet": "free", "project_slug": slug}),
+    ];
+    for given in like {
+        let (status, similar) = api.ask("POST", "/api/code/similar", Some(given)).await;
+        assert_eq!((status, each(&similar, "path")), (200, vec![&json!(lock)]));
+        assert!(similar[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("Until it is free"));
+    }
+    let given = json!({"snippet": "free", "project_slug": "nobody"});
+    assert_eq!(
+        api.ask("POST", "/api/code/similar", Some(given)).await.0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn what_a_file_holds_and_what_is_linked_to_it() {
+    let (_dir, project, _, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let symbols = "/api/code/symbols";
+    let (status, lock) = api
+        .get(&format!(
+            "{symbols}/src%2Flock.rs?project_slug=test-project"
+        ))
+        .await;
+    assert_eq!(
+        (status, &lock["path"], &lock["language"]),
+        (200, &json!(at("src/lock.rs")), &json!("rust"))
+    );
+    let mut functions = each(&lock["functions"], "name");
+    functions.sort_by_key(|name| name.to_string());
+    assert_eq!(functions, ["take", "until_free"]);
+    let of = |kind: &str, name: &str| {
+        let named = lock[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|one| one["name"] == name);
+        named.unwrap().clone()
+    };
+    let until_free = json!({"name": "until_free", "signature": "fn until_free()", "line": 13, "is_async": false, "is_public": true,
+        "complexity": 1, "docstring": "Until it is free."});
+    assert_eq!(of("functions", "until_free"), until_free);
+    let held = json!({"name": "Lock", "line": 8, "is_public": true, "docstring": "One at a time."});
+    assert_eq!(lock["structs"], json!([held]));
+    assert_eq!(
+        (&lock["traits"], &lock["enums"]),
+        (&json!(["Taken"]), &json!(["Level"]))
+    );
+    let (_, start) = api
+        .get(&format!(
+            "{symbols}/src%2Fstart.rs?project_slug=test-project"
+        ))
+        .await;
+    assert_eq!(start["imports"], json!(["crate::lock::until_free"]));
+
+    // The same file: from the root, or by the end of its path when it is the only one that has it.
+    let whole = at("src/lock.rs").replace('/', "%2F");
+    for path in [whole.as_str(), "lock.rs", "src/lock.rs"] {
+        assert_eq!(
+            api.get(&format!("{symbols}/{path}")).await,
+            (200, lock.clone()),
+            "{path}"
+        );
+    }
+    for uri in ["symbols/none.rs", "dependencies/none.rs"] {
+        let (status, why) = api.get(&format!("/api/code/{uri}")).await;
+        let why = why["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            status == 404 && why.starts_with("file not found in graph: 'none.rs'"),
+            "{status} {why}"
+        );
+        assert_eq!(
+            api.get(&format!("/api/code/{uri}?project_slug=nobody"))
+                .await
+                .0,
+            404
+        );
+    }
+
+    let linked = |file: &'static str| {
+        let uri = format!("/api/code/dependencies/{}", file.replace('/', "%2F"));
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let rust = |file: &str| json!({"path": at(file), "language": "rust"});
+    let lock = json!({"imports": [], "imported_by": [rust("src/start.rs")],
+        "impact_radius": [at("src/start.rs"), at("src/run.rs")]});
+    assert_eq!(linked("src/lock.rs").await, (200, lock));
+    let run = json!({"imports": [rust("src/start.rs")], "imported_by": [], "impact_radius": []});
+    assert_eq!(linked("src/run.rs").await, (200, run));
+}
+
+#[tokio::test]
+async fn who_calls_a_function() {
+    let (_dir, project, _, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let calls = |more: &str| {
+        let uri = format!("/api/code/callgraph?function={more}");
+        let api = &api;
+        async move { api.get(&uri).await }
+    };
+    let (status, found) = calls("until_free").await;
+    let one_away = |name: &str| json!({"name": name, "file_path": at(&format!("src/{name}.rs")), "confidence": 0.9, "reason": "import-resolved"});
+    let place = json!({"file_path": at("src/lock.rs"), "line": 13});
+    let expected = json!({"name": "until_free", "file_path": place["file_path"], "line": 13, "defined_in": [place], "depth": 2,
+        "callers": ["start", "run"], "callees": [], "caller_details": [one_away("start")]});
+    assert_eq!((status, &found), (200, &expected));
+    assert_eq!(
+        calls("until_free&project_slug=test-project").await,
+        (200, expected)
+    );
+    let (_, near) = calls("until_free&depth=1").await;
+    assert_eq!(
+        (&near["callers"], &near["depth"]),
+        (&json!(["start"]), &json!(1))
+    );
+    // No farther than what can be followed, and the answer says so.
+    let (_, far) = calls("run&depth=50&direction=callees").await;
+    assert_eq!(
+        (&far["callees"], &far["depth"]),
+        (&json!(["start", "until_free"]), &json!(5))
+    );
+    assert_eq!(
+        (&far["callers"], &far["callee_details"]),
+        (&json!([]), &json!([one_away("start")]))
+    );
+
+    let refused = error(
+        StatusCode::BAD_REQUEST,
+        "Unknown direction 'up': callers, callees or both",
+    );
+    assert_eq!(calls("until_free&direction=up").await, refused);
+    let nowhere = error(StatusCode::NOT_FOUND, "No function 'nowhere' in the code");
+    assert_eq!(calls("nowhere").await, nowhere);
+    let nowhere = error(
+        StatusCode::NOT_FOUND,
+        "No function 'nowhere' in the code of project 'test-project'",
+    );
+    assert_eq!(calls("nowhere&project_slug=test-project").await, nowhere);
+    assert_eq!(calls("until_free&project_slug=nobody").await.0, 404);
+    assert_eq!(api.get("/api/code/callgraph").await.0, 400);
+
+    let (status, cited) = api.get("/api/code/references?symbol=until_free").await;
+    let call = json!({"file_path": at("src/start.rs"), "line": 3, "context": "called from start", "reference_type": "call"});
+    assert_eq!((status, &cited["references"]), (200, &json!([call])));
+    let first = &cited["ranked"]["items"][0];
+    assert_eq!(
+        (&first["context"], &first["score"]),
+        (&json!("called from start"), &json!(1.0))
+    );
+    let (_, none) = api
+        .get("/api/code/references?symbol=run&project_slug=test-project")
+        .await;
+    assert_eq!(none["references"], json!([]));
+    assert_eq!(
+        api.get("/api/code/references?symbol=run&project_slug=nobody")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(api.get("/api/code/references").await.0, 400);
+}
+
+#[tokio::test]
+async fn what_a_type_implements() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let mut other = test_project_named("other");
+    other.root_path = "/elsewhere".into();
+    graph.create_project(&other).await.unwrap();
+    let (lock, shapes) = ("src/lock.rs", "web/shapes.ts");
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+
+    let taken = json!({"trait_name": "Taken", "is_external": false, "source": null,
+        "implementors": [{"type_name": "Lock", "file_path": at(lock), "line": 9}]});
+    let traits = json!({"type_name": "Lock", "traits": [{"name": "Taken", "full_path": format!("{}::Taken", at(lock)),
+        "file_path": at(lock), "is_external": false, "source": null}]});
+    let blocks = json!({"type_name": "Lock", "impl_blocks": [{"file_path": at(lock), "line_start": 9, "line_end": 11,
+        "trait_name": "Taken", "methods": ["take"]}]});
+    let round = json!({"name": "Round", "path": at(shapes), "depth": 1});
+    let family = json!({"type_name": "Shape", "parents": [], "children": [round]});
+    let mut direct = round.clone();
+    direct["direct"] = json!(true);
+    let under = json!({"class_name": "Shape", "subclasses": [direct], "total": 1});
+    let drawn = json!({"interface_name": "Drawn", "implementors": [{"name": "Round", "path": at(shapes)}], "total": 1});
+    for (uri, said, kept, count) in [
+        ("trait-impls?trait_name=Taken", taken, "implementors", false),
+        ("type-traits?type_name=Lock", traits, "traits", false),
+        ("impl-blocks?type_name=Lock", blocks, "impl_blocks", false),
+        ("class-hierarchy?type_name=Shape", family, "children", false),
+        ("subclasses?class_name=Shape", under, "subclasses", true),
+        (
+            "interface-implementors?interface_name=Drawn",
+            drawn,
+            "implementors",
+            true,
+        ),
+    ] {
+        let uri = format!("/api/code/{uri}");
+        assert_eq!(api.get(&uri).await, (200, said.clone()), "{uri}");
+        let here = api.get(&format!("{uri}&project_slug=test-project")).await;
+        assert_eq!(here, (200, said.clone()), "{uri}");
+        // Another project has none of it.
+        let mut without = said;
+        without[kept] = json!([]);
+        if count {
+            without["total"] = json!(0);
+        }
+        let there = api.get(&format!("{uri}&project_slug={}", other.slug)).await;
+        assert_eq!(there, (200, without), "{uri}");
+        assert_eq!(api.get(&format!("{uri}&project_slug=nobody")).await.0, 404);
+        assert_eq!(api.get(uri.split('?').next().unwrap()).await.0, 400);
+    }
+    let (_, up) = api
+        .get("/api/code/class-hierarchy?type_name=Round&max_depth=99")
+        .await;
+    let shape = json!({"name": "Shape", "path": at(shapes), "depth": 1});
+    assert_eq!(
+        (&up["parents"], &up["children"]),
+        (&json!([shape]), &json!([]))
+    );
+}
+
+#[tokio::test]
+async fn how_the_code_is_laid_out() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (status, one) = api
+        .get("/api/code/architecture?project_slug=test-project")
+        .await;
+    assert_eq!((status, &one["total_files"]), (200, &json!(5)));
+    let languages = json!([
+        {"language": "rust", "file_count": 4, "function_count": 4, "struct_count": 1},
+        {"language": "typescript", "file_count": 1, "function_count": 1, "struct_count": 2},
+    ]);
+    assert_eq!(one["languages"], languages);
+    let modules = json!([
+        {"path": "src", "files": 3, "functions": 4},
+        {"path": "notes", "files": 1, "functions": 0},
+        {"path": "web", "files": 1, "functions": 1},
+    ]);
+    assert_eq!(one["modules"], modules);
+    assert_eq!(
+        (&one["orphan_files"], &one["total_orphan_files"]),
+        (&json!([at("notes/old.rs")]), &json!(1))
+    );
+    let leaned_on: Vec<_> = each(&one["key_files"], "path");
+    assert!(
+        leaned_on.contains(&&json!(at("src/lock.rs"))),
+        "{leaned_on:?}"
+    );
+    assert_eq!(one.get("communities"), None, "the graph was not analysed");
+
+    let analysed = FileAnalyticsUpdate {
+        path: at("src/lock.rs"),
+        pagerank: 0.5,
+        betweenness: 0.1,
+        community_id: 3,
+        community_label: "locks".into(),
+        clustering_coefficient: 0.0,
+        component_id: 0,
+    };
+    graph
+        .batch_update_file_analytics(&[analysed])
+        .await
+        .unwrap();
+    let (_, one) = api
+        .get("/api/code/architecture?project_slug=test-project")
+        .await;
+    let locks =
+        json!([{"id": 3, "label": "locks", "file_count": 1, "key_files": [at("src/lock.rs")]}]);
+    assert_eq!(one["communities"], locks);
+    assert_eq!(one["key_files"][0]["path"], json!(at("src/lock.rs")));
+
+    // Of several projects, a module says whose it is; the files that are in none are counted too.
+    let mut other = test_project_named("other");
+    other.root_path = "/elsewhere".into();
+    graph.create_project(&other).await.unwrap();
+    let file = |path: &str, project_id: Option<Uuid>| FileNode {
+        path: path.into(),
+        language: "python".into(),
+        hash: "h".into(),
+        last_parsed: chrono::Utc::now(),
+        project_id,
+    };
+    let more = [
+        file("/elsewhere/app/a.py", Some(other.id)),
+        file("/nobody/b.py", None),
+    ];
+    graph.batch_upsert_files(&more).await.unwrap();
+    let mut group = test_workspace();
+    group.slug = "group".into();
+    graph.create_workspace(&group).await.unwrap();
+    for project in [project.id, other.id] {
+        graph
+            .add_project_to_workspace(group.id, project)
+            .await
+            .unwrap();
+    }
+    let (_, both) = api.get("/api/code/architecture?workspace_slug=group").await;
+    assert_eq!(both["total_files"], 6);
+    let modules = each(&both["modules"], "path");
+    assert_eq!(
+        modules,
+        [
+            "test-project/src",
+            "other/app",
+            "test-project/notes",
+            "test-project/web"
+        ]
+    );
+    let (_, all) = api.get("/api/code/architecture").await;
+    assert_eq!(all["total_files"], 7);
+    let modules = each(&all["modules"], "path");
+    assert_eq!(
+        modules,
+        [
+            "test-project/src",
+            "nobody",
+            "other/app",
+            "test-project/notes",
+            "test-project/web"
+        ]
+    );
+
+    for who in ["project_slug", "workspace_slug"] {
+        assert_eq!(
+            api.get(&format!("/api/code/architecture?{who}=nobody"))
+                .await
+                .0,
+            404
+        );
+    }
+}

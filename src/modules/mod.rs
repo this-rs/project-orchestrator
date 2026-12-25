@@ -19,6 +19,7 @@ use crate::neo4j::traits::*;
 
 mod analysis_profiles;
 mod backfills;
+pub(crate) mod code;
 mod commits;
 pub mod components;
 mod constraints;
@@ -123,6 +124,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         feature_graphs::domain(state),
         overviews::domain(state),
         upkeep::domain(state),
+        code::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
