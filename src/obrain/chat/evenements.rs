@@ -379,6 +379,14 @@ impl ObrainGraphStore {
         Ok(vus)
     }
 
+    pub(super) async fn fins_de_tour(&self, session: Uuid) -> Result<Vec<ChatEventRecord>> {
+        let fins = |places: &[Place]| {
+            let fin = |p: &&Place| p.genre == Genre::Fin;
+            places.iter().filter(fin).copied().collect()
+        };
+        self.evenements(session, fins).await
+    }
+
     /// The turns that they recorded leave the report first.
     pub(super) async fn supprimer_les_evenements(&self, session: Uuid) -> Result<()> {
         self.ecrire(

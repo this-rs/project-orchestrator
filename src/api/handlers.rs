@@ -89,6 +89,13 @@ pub struct ServerState {
 pub type OrchestratorState = Arc<ServerState>;
 
 impl ServerState {
+    /// Who runs the conversations of this server, for what cannot do without them; a server that runs none says so
+    /// (501), and what it keeps of them is still read.
+    pub fn chat(&self) -> Result<&Arc<ChatManager>, AppError> {
+        let why = || AppError::NotImplemented("the chat is not enabled on this server".to_string());
+        self.chat_manager.as_ref().ok_or_else(why)
+    }
+
     /// Build the list of allowed origins for OAuth redirect_uri validation and CORS.
     ///
     /// Always includes:

@@ -293,14 +293,25 @@ It is optional (`api`); an agent signs by itself. The answer says who: `{"id": "
 
 REST endpoints for managing chat sessions. Streaming chat is handled via the WebSocket route above.
 
+A server that runs no chat answers `501` (`the chat is not enabled on this server`) to what needs one (opening a session,
+talking in it, reading its messages, setting the chat, running a plan or delegating a task). What it keeps of the sessions
+is still read, renamed and deleted.
+
+An agent session's token writes to the sessions that it opened (and annotates its own); a person's to all of them. What
+only a person chooses (the routing and the effort of a session, its move to another provider, the settings of the chat,
+the lasting permission rules) is a `403` for an agent.
+
 ### GET /api/chat/sessions -- Protected
 
-List chat sessions.
+List chat sessions, the last updated first, each with the plans, the tasks and the RFCs it is linked to.
 
 **Query Parameters:**
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `project_slug` | string | Filter by project |
+| `workspace_slug` | string | Filter by workspace (its sessions, and those of its projects) |
+| `plan_id` / `task_id` | uuid | Those linked to this plan (or to one of its tasks), or to this task |
+| `include_detached` | boolean | With the sessions that a run or another session opened (default `false`) |
 | `limit` | integer | Max items |
 | `offset` | integer | Items to skip |
 
@@ -489,14 +500,53 @@ In a mixed cluster (instances on a release before P12 next to newer ones):
 
 Deploy all instances together to avoid both.
 
+### Talking in a session, over REST -- Protected
+
+The same paths as the frames of the WebSocket: a dead socket never leaves a turn that cannot be stopped, nor a question
+without an answer.
+
+| Route | Effect |
+|---|---|
+| `POST /api/chat/sessions/{id}/messages` | body `{content, attachments?, refs?}`; `{routed: "local"\|"remote"\|"resumed"\|"resumed_after_send_failure", turn_id?}`. A session that stopped is started again; when it cannot be, the body is the typed refusal of an opening (`docs/api/provider-errors.md`) |
+| `POST /api/chat/sessions/{id}/permissions/{request_id}` | body `{allow, scope?: "once"\|"session"\|"always"}`; `403` in the session of another person, `404` never asked, `409` already decided, `410` the program that asked is gone |
+| `POST /api/chat/sessions/{id}/interrupt` | body `{scope?: "turn_and_tools"\|"turn", cascade?}`, or nothing; always `200`: `delivered` says whether a turn was stopped, `cascade: {stopped, total}` what became of the sessions it opened |
+| `POST /api/chat/sessions/{id}/close` | ends the turn and the program, keeps the session: the next message starts it again. Closing twice is a `200`; `409` when another instance has it |
+| `PUT /api/chat/sessions/{id}/effort` | body `{effort: "auto"\|"low"\|...\|"max"\|null}` (human only); `400` `invalid_effort` or `effort_not_supported` (with `supported`) |
+| `POST /api/chat/sessions/{id}/switch-provider` | body `{provider, model?, message}` (human only): a new session there, told what was said, and this one closed. `400` `same_provider` / `empty_message` |
+| `POST /api/chat/subagents` | body `{prompt, description?, subagent_type?, session_id?}`, by the token of an agent session: a sub-agent of that session, whose report comes later as a message |
+| `GET /api/chat/sessions/{id}/background-tasks` | `{tasks}`: the monitors and the background commands that run |
+
+### What a session opened, cost and is about -- Protected
+
+| Route | Answer |
+|---|---|
+| `GET /api/chat/sessions/{id}/children` | the sessions that it opened |
+| `GET /api/chat/sessions/{id}/tree` | all of them, and those that they opened: `depth`, `provider_id`, `model`, `cost_usd`, `subtree_cost_usd`, `status` (`active` / `closed`) |
+| `GET /api/chat/sessions/{id}/usage` | its tokens, in all and by turn, with the share read from the cache |
+| `GET /api/chat/runs/{run_id}/sessions`, `/costs` | the sessions of a run, and what it cost by model, provider and task class |
+| `GET /api/plans/{id}/sessions`, `GET /api/tasks/{id}/sessions` | `[{session, links, source}]`: linked by the runner, by an agent or by hand |
+| `POST /api/chat/sessions/{id}/associate` | body `{entity_type: "Plan"\|"Task", entity_id, source?}`; `404` when the session, the plan or the task does not exist |
+| `POST /api/chat/sessions/{id}/discussed` | body `{entities: [{entity_type, entity_id}]}`: `{created}`; `GET` reads them (`?project_id=`) |
+
+### Settings of the chat -- Protected (human only to change)
+
+| Route | Effect |
+|---|---|
+| `GET` / `PATCH /api/chat/config` | `mode`, `allowed_tools`, `disallowed_tools`, `default_model`, `process_path`, `claude_cli_path`, `auto_update_cli`, `auto_update_app`. What is not said does not change, an empty path is none. Kept in `config.yaml` when the server has one |
+| `GET` / `PUT /api/chat/config/permissions` | its permission part alone |
+| `GET /api/chat/models` | the Claude models that a selector shows (public: the first steps of the interface come before one signs in) |
+| `GET /api/chat/permission-rules[?project=]`, `DELETE .../{id}` | what the caller allowed for good (`always`), and taking it back; `enabled: false` on a server that keeps none |
+| `GET /api/chat/effort/stalls` | the turns that called no tool or stopped short, by the effort they ran at |
+| `GET /api/chat/cli/status`, `/cli/auth-status`, `POST /api/chat/cli/install`, `GET /api/chat/detect-path` | the Claude Code CLI of this server: its version, its account, installing it, and the `PATH` of a login shell |
+
 ### GET /api/chat/sessions/{id}/messages -- Protected
 
-List messages in a session.
+List what was said and done in a session: each event as the stream gave it, with its rank (`seq`) and its time.
 
 **Query Parameters:**
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `limit` | integer | Max items |
+| `limit` | integer | Max items (default 50, at most 1000) |
 | `offset` | integer | Items to skip |
 
 ```bash

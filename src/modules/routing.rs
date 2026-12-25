@@ -13,8 +13,6 @@
 //! read how it is routed, nor could it tune itself against the report. A body that is refused is told why by a `code`,
 //! and what it said is not repeated.
 
-use std::sync::Arc;
-
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -94,11 +92,6 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
 
 fn refused(code: &'static str, why: impl Into<String>) -> AppError {
     AppError::refused(StatusCode::BAD_REQUEST, code, why)
-}
-
-fn chats(state: &OrchestratorState) -> Result<&Arc<ChatManager>> {
-    let why = || AppError::NotImplemented("the chat is not enabled on this server".to_string());
-    state.chat_manager.as_ref().ok_or_else(why)
 }
 
 // ============================================================================
@@ -297,7 +290,7 @@ async fn preview(
         let why = "the capability preview requires a signed-in user";
         return Err(AppError::Forbidden(why.to_string()));
     }
-    let can = chats(&state)?.preview_effective_capabilities(
+    let can = state.chat()?.preview_effective_capabilities(
         draft.project_slug,
         draft.provider_id,
         draft.model,
@@ -383,7 +376,7 @@ fn agents(most: usize) -> Json<Value> {
 
 /// How many agents of one session can be at work at once (PLAFOND-RT).
 async fn most_agents(State(state): Server) -> Answer<Value> {
-    Ok(agents(chats(&state)?.max_live_children()))
+    Ok(agents(state.chat()?.max_live_children()))
 }
 
 #[derive(Deserialize)]
@@ -399,7 +392,7 @@ async fn set_most_agents(
     Json(said): Json<MostAgents>,
 ) -> Answer<Value> {
     who_decides_for_all(&state, &claims)?;
-    let set = chats(&state)?.set_max_live_children(said.max_live_children);
+    let set = state.chat()?.set_max_live_children(said.max_live_children);
     let wrong = |said| {
         let least = delegation_limits::MIN_LIVE_CHILDREN;
         let most = delegation_limits::MAX_LIVE_CHILDREN_CEILING;
@@ -414,7 +407,7 @@ async fn reset_most_agents(
     Extension(claims): Extension<Claims>,
 ) -> Answer<Value> {
     who_decides_for_all(&state, &claims)?;
-    Ok(agents(chats(&state)?.reset_max_live_children().await?))
+    Ok(agents(state.chat()?.reset_max_live_children().await?))
 }
 
 fn tools(tools: &[String]) -> Json<Value> {
@@ -427,7 +420,7 @@ fn tools(tools: &[String]) -> Json<Value> {
 
 /// The tools that a native session is not shown, and finds with `ToolSearch` (CTX2).
 async fn deferred(State(state): Server) -> Answer<Value> {
-    Ok(tools(&chats(&state)?.deferred_tools()))
+    Ok(tools(&state.chat()?.deferred_tools()))
 }
 
 #[derive(Deserialize)]
@@ -444,7 +437,7 @@ async fn set_deferred(
     Json(said): Json<Tools>,
 ) -> Answer<Value> {
     who_decides_for_all(&state, &claims)?;
-    let set = chats(&state)?.set_deferred_tools(&said.tools);
+    let set = state.chat()?.set_deferred_tools(&said.tools);
     let wrong =
         |why: deferred_tools::InvalidPattern| refused("invalid_deferred_tools", why.to_string());
     Ok(tools(&set.await.map_err(wrong)??))
@@ -455,7 +448,7 @@ async fn reset_deferred(
     Extension(claims): Extension<Claims>,
 ) -> Answer<Value> {
     who_decides_for_all(&state, &claims)?;
-    Ok(tools(&chats(&state)?.reset_deferred_tools().await?))
+    Ok(tools(&state.chat()?.reset_deferred_tools().await?))
 }
 
 #[cfg(test)]

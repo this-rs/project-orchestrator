@@ -3066,6 +3066,10 @@ impl ChatStore for ObrainGraphStore {
         self.evenements_a_surveiller(session_ids).await
     }
 
+    async fn get_turn_results(&self, session_id: Uuid) -> Result<Vec<ChatEventRecord>> {
+        self.fins_de_tour(session_id).await
+    }
+
     async fn get_latest_chat_event_seq(&self, session_id: Uuid) -> Result<i64> {
         self.dernier_numero(session_id).await
     }

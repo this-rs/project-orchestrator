@@ -536,6 +536,10 @@ pub async fn check_the_events_of_a_conversation(store: &dyn GraphStore) {
     let read = store.get_attention_events(&[ids[1], nobody, ids[0]]).await;
     assert_eq!(told(read.unwrap()), wanted(&waiting));
     assert!(store.get_attention_events(&[]).await.unwrap().is_empty());
+    let ends = |session| store.get_turn_results(session);
+    assert_eq!(told(ends(ids[0]).await.unwrap()), wanted(&events[7..]));
+    assert!(ends(ids[1]).await.unwrap().is_empty());
+    assert!(ends(nobody).await.unwrap().is_empty());
 
     // Nothing is kept for a conversation that is not there.
     let lost = store.store_chat_events(nobody, vec![event(nobody, 1, "result")]);
@@ -605,6 +609,29 @@ pub async fn check_the_anchors_of_a_conversation(store: &dyn GraphStore) {
     let now = set(session).await.unwrap().unwrap();
     let mut there = vec![first.change.anchor, second.change.anchor];
     assert_eq!((now.version, kept(&now.anchors)), (2, kept(&there)));
+
+    // Whatever changes it, the set has its next version, and the journal its next entry.
+    let (anchor_id, by, actor) = (there[1].id, AnchorActor::User, "me".to_string());
+    let focus = AnchorOp::Promote {
+        anchor_id,
+        role: AnchorRole::Focus,
+        expected_version: 1,
+        by,
+        actor: actor.clone(),
+    };
+    let promoted = store.apply_anchor_op_if(session, focus, Some(2));
+    assert_eq!(promoted.await.unwrap().version, 3);
+    let gone = AnchorOp::Remove {
+        anchor_id,
+        expected_version: 2,
+        by,
+        actor,
+    };
+    let removed = store.apply_anchor_op_if(session, gone, None);
+    assert_eq!(removed.await.unwrap().version, 4);
+    let journal = store.list_anchor_events(session).await.unwrap();
+    let ranks: Vec<_> = journal.iter().map(|it| it.seq).collect();
+    assert_eq!(ranks, [1, 2, 3, 4]);
 
     there.truncate(1);
     for id in &sessions[1..] {

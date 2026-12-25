@@ -41,7 +41,7 @@
 //! | Resource          | ✅      | ✅      | ✅      | ✅     | —        | —      | —             | modules/resources.rs          |
 //! | Component         | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | modules/components.rs         |
 //! | Note              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | —             | notes/manager.rs              |
-//! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | chat_handlers.rs              |
+//! | ChatSession       | ✅      | —       | ✅      | —      | —        | —      | —             | modules/chats/                |
 //! | ProtocolRun       | ✅      | ✅      | ✅      | —      | —        | —      | —             | modules/protocol_runs.rs, modules/rfcs.rs, notes/manager.rs |
 //! | Runner            | ✅      | ✅      | —       | —      | —        | —      | ✅            | runner/runner.rs, modules/plan_runs.rs |
 //! | Alert             | ✅      | ✅      | —       | —      | —        | —      | —             | cockpit/alerts.rs             |

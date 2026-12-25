@@ -6,7 +6,6 @@
 use crate::neo4j::traits::*;
 
 use super::auth_handlers;
-use super::chat_handlers;
 use super::handlers::OrchestratorState;
 use super::ws_activity_handler;
 use super::ws_chat_handler;
@@ -16,7 +15,7 @@ use crate::auth::middleware::require_auth;
 use axum::http::{header, Method};
 use axum::{
     middleware::from_fn_with_state,
-    routing::{delete, get, patch, post, put},
+    routing::{get, post},
     Router,
 };
 use tower_http::cors::CorsLayer;
@@ -107,7 +106,7 @@ pub(crate) fn create_router_with_gate_configured(
     // and /oauth/* fall through to the 404/SPA fallback — no exposure by default.
     let remote_mcp_enabled = state.remote_mcp.enabled;
 
-    let public = public_routes().merge(crate::modules::public_routes(&state));
+    let public = crate::modules::public_routes(&state);
     // External events ingestion is opt-in too (`ingress.enabled`, off by default):
     // when off, the route is not mounted and answers exactly like an unknown path.
     // It joins the bounded group: it writes to Neo4j and needs a deadline too.
@@ -401,18 +400,6 @@ fn ingress_routes() -> Router<OrchestratorState> {
     )
 }
 
-fn public_routes() -> Router<OrchestratorState> {
-    Router::new()
-        // Live Claude model catalog (Anthropic Models API + local curation, cached).
-        // PUBLIC on purpose: the setup wizard at /setup runs before login and
-        // needs the real list — while it was authenticated, that screen could
-        // only ever render the frontend's hardcoded fallback. The payload is
-        // the public Claude catalog plus UI labels: no user data, no API key,
-        // and the 12h server-side cache means an anonymous caller cannot
-        // amplify traffic to Anthropic.
-        .route("/api/chat/models", get(chat_handlers::get_model_catalog))
-}
-
 /// Public routes that reach Neo4j, and must therefore be bounded in time.
 ///
 /// The protected routes have had a `TimeoutLayer` for a while (see
@@ -510,194 +497,9 @@ fn protected_routes() -> Router<OrchestratorState> {
             "/auth/mcp-tokens/{jti}",
             axum::routing::delete(auth_handlers::revoke_mcp_token),
         )
-        // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
-        // remote_mcp.enabled and mounted separately in `create_router` via
-        // `remote_mcp_protected_routes()` (still under `require_auth`).
-        // ================================================================
-        // Plans (global or legacy)
-        // ================================================================
-        // Plan ↔ Session linking
-        .route(
-            "/api/plans/{plan_id}/sessions",
-            get(chat_handlers::get_plan_sessions),
-        )
-        // Task ↔ Session linking
-        .route(
-            "/api/tasks/{task_id}/sessions",
-            get(chat_handlers::get_task_sessions),
-        )
-        // ================================================================
-        // Chat (session management — streaming via WebSocket above)
-        // ================================================================
-        .route(
-            "/api/chat/sessions",
-            get(chat_handlers::list_sessions).post(chat_handlers::create_session),
-        )
-        .route("/api/chat/search", get(chat_handlers::search_messages))
-        // What every session is doing right now, read from the live
-        // ChatManager. Polled by the conversation list to reconcile its
-        // working indicators — an indicator driven by events alone goes
-        // stale on mount and on any dropped event.
-        .route(
-            "/api/chat/live-activity",
-            get(chat_handlers::get_live_activity),
-        )
-        .route(
-            "/api/chat/sessions/backfill-previews",
-            post(chat_handlers::backfill_previews),
-        )
-        .route(
-            "/api/chat/sessions/{id}",
-            get(chat_handlers::get_session)
-                .patch(chat_handlers::update_session)
-                .delete(chat_handlers::delete_session),
-        )
-        // Close (non-destructive) a live session: ends its turn and frees its
-        // envelope slot without removing the node (ZOMBIE-CLI explicit closure).
-        .route(
-            "/api/chat/sessions/{id}/close",
-            post(chat_handlers::close_session),
-        )
-        .route(
-            "/api/chat/sessions/{id}/messages",
-            get(chat_handlers::list_messages).post(chat_handlers::send_session_message),
-        )
-        // Answer a permission request over REST (same server path as the WS
-        // `permission_response` frame): 410 dead session, 409 already decided.
-        .route(
-            "/api/chat/sessions/{id}/permissions/{request_id}",
-            post(chat_handlers::respond_permission),
-        )
-        // The caller's lasting approvals (`always`, P11b): list and revoke, human only.
-        .route(
-            "/api/chat/permission-rules",
-            get(chat_handlers::list_permission_rules),
-        )
-        .route(
-            "/api/chat/permission-rules/{id}",
-            delete(chat_handlers::revoke_permission_rule),
-        )
-        .route(
-            "/api/chat/sessions/{id}/children",
-            get(chat_handlers::get_session_children),
-        )
-        .route(
-            "/api/chat/sessions/{id}/tree",
-            get(chat_handlers::get_session_tree),
-        )
-        // Token usage and prompt-cache hits of a conversation, turn by turn (CTX0).
-        .route(
-            "/api/chat/sessions/{id}/usage",
-            get(chat_handlers::get_session_usage),
-        )
-        .route(
-            "/api/chat/runs/{run_id}/costs",
-            get(chat_handlers::get_run_costs),
-        )
-        .route(
-            "/api/chat/runs/{run_id}/sessions",
-            get(chat_handlers::get_run_sessions),
-        )
-        // DISCUSSED relations (ChatSession → Entity)
-        .route(
-            "/api/chat/sessions/{id}/discussed",
-            post(chat_handlers::add_discussed).get(chat_handlers::get_session_entities),
-        )
-        // Context anchors of a conversation (T4 of plan 09c88ffe): who placed an
-        // anchor comes from the token; ETag / If-Match on the anchor set.
-        .route(
-            "/api/chat/sessions/{id}/anchors",
-            get(chat_handlers::anchors::list_anchors).post(chat_handlers::anchors::add_anchor),
-        )
-        .route(
-            "/api/chat/sessions/{id}/anchors/{anchor_id}",
-            patch(chat_handlers::anchors::update_anchor)
-                .delete(chat_handlers::anchors::remove_anchor),
-        )
-        // Reverse read: the conversations anchored on one entity, paginated.
-        .route(
-            "/api/chat/anchored-sessions",
-            get(chat_handlers::anchors::list_anchored_sessions),
-        )
-        // ASSOCIATED_WITH relation (ChatSession → Plan/Task)
-        .route(
-            "/api/chat/sessions/{id}/associate",
-            post(chat_handlers::associate_session),
-        )
-        // End the current turn (REST fallback for the WS `interrupt`
-        // frame). Transport-independent on purpose: Stop must still
-        // work when the chat WebSocket is down — which is precisely
-        // when the user reaches for it. See the handler doc-comment.
-        .route(
-            "/api/chat/sessions/{id}/interrupt",
-            post(chat_handlers::interrupt_session),
-        )
-        // AUTO-SUB: a sub-agent of the CALLER's own session (the parent is the session its
-        // token is bound to, never an id from the body), launched in the background and
-        // routed by the conversation's Auto routing: the substitute of a Claude Code
-        // parent's `Task` when PO took it over (`chat::subagent_takeover`).
-        .route("/api/chat/subagents", post(chat_handlers::run_subagent))
-        // How THIS conversation is routed (the chat menu: Auto or the models ticked),
-        // stored on the session, never in the settings. Human only.
-        .route(
-            "/api/chat/sessions/{id}/routing",
-            put(chat_handlers::set_session_routing),
-        )
-        // How hard the model of THIS conversation thinks (`chat::effort`). Human only.
-        .route(
-            "/api/chat/sessions/{id}/effort",
-            put(chat_handlers::set_session_effort),
-        )
-        // The turns that stopped without a tool call, by the effort they ran at.
-        .route(
-            "/api/chat/effort/stalls",
-            get(chat_handlers::get_effort_stalls),
-        )
-        // Continue the conversation on another provider (B-SW): a new session,
-        // the earlier conversation relayed to it, the old one closed.
-        .route(
-            "/api/chat/sessions/{id}/switch-provider",
-            post(chat_handlers::switch_provider),
-        )
-        // Cancel running tools (T3 of plan 28e9afe3) — kill the
-        // currently-running tool subprocess(es) WITHOUT ending the
-        // LLM turn. See chat_handlers::cancel_tools doc-comment.
-        .route(
-            "/api/chat/sessions/{id}/cancel-tools",
-            post(chat_handlers::cancel_tools),
-        )
-        // Background tasks (T6 + T8 of plan 754a1379) — snapshot
-        // of the tracked Monitor / Bash bg subprocesses, plus the
-        // granular per-task cancel that targets a single tool_use_id
-        // instead of nuking every descendant.
-        .route(
-            "/api/chat/sessions/{id}/background-tasks",
-            get(chat_handlers::get_background_tasks),
-        )
-        .route(
-            "/api/chat/sessions/{id}/cancel-task/{task_id}",
-            post(chat_handlers::cancel_task),
-        )
-        // Chat permission config (runtime GET/PUT)
-        .route(
-            "/api/chat/config/permissions",
-            get(chat_handlers::get_chat_permissions).put(chat_handlers::update_chat_permissions),
-        )
-        // Chat full configuration (GET/PATCH — includes permissions + env config)
-        .route(
-            "/api/chat/config",
-            get(chat_handlers::get_chat_config).patch(chat_handlers::update_chat_config),
-        )
-        // Detect user PATH from login shell
-        .route("/api/chat/detect-path", get(chat_handlers::detect_path))
-        // CLI version management (check + install/upgrade)
-        .route("/api/chat/cli/status", get(chat_handlers::get_cli_status))
-        .route("/api/chat/cli/install", post(chat_handlers::install_cli))
-        // CLI auth status
-        .route(
-            "/api/chat/cli/auth-status",
-            get(chat_handlers::get_cli_auth_status),
-        )
+    // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
+    // remote_mcp.enabled and mounted separately in `create_router` via
+    // `remote_mcp_protected_routes()` (still under `require_auth`).
 }
 
 // ============================================================================

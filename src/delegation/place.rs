@@ -359,7 +359,7 @@ pub(crate) async fn request_placement(
         }
     }
     if consent_in_advance {
-        let chat_manager = super::conversations(state)?;
+        let chat_manager = state.chat()?;
         // The path is the one PO resolved and kept, read back from the book.
         let path = meta.place.path.to_string_lossy().to_string();
         let confirmed = PLACEMENTS
@@ -433,7 +433,7 @@ pub(crate) async fn confirm(
     placement_id: Uuid,
     path: &str,
 ) -> Result<DelegateTaskOutcome, AppError> {
-    let chat_manager = super::conversations(state)?;
+    let chat_manager = state.chat()?;
     let person = answering_person(state, claims, headers)?;
     let pending = PLACEMENTS
         .confirm(placement_id, person, path.trim(), Utc::now())

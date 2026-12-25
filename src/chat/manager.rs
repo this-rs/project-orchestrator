@@ -5934,11 +5934,10 @@ impl ChatManager {
     /// Uses the same surgical YAML modification pattern as `persist_permission_to_yaml`:
     /// read existing YAML, update only the relevant fields, write back atomically.
     pub async fn persist_chat_config_to_yaml(&self) -> Result<()> {
-        let yaml_path = self
-            .config_yaml_path
-            .as_ref()
-            .ok_or_else(|| anyhow!("No config.yaml path configured — cannot persist"))?;
-
+        // Without such a file, as for the permissions: what was set holds until the server stops.
+        let Some(yaml_path) = &self.config_yaml_path else {
+            return Ok(());
+        };
         let env = self.env_config.read().await.clone();
         Self::persist_env_config_to_yaml(yaml_path, &env)
     }

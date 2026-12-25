@@ -136,8 +136,7 @@ async fn write(
     };
     let targets = resolve_targets(&team, asked.to.as_deref(), &kind);
     let targets = targets.map_err(|why| AppError::BadRequest(why.to_string()))?;
-    let why = || AppError::NotImplemented("the chat is not enabled on this server".to_string());
-    let manager = state.chat_manager.as_ref().ok_or_else(why)?;
+    let manager = state.chat()?;
     let says = render_team_message(&kind, text);
     let (mut delivered, mut failed) = (Vec::new(), Vec::new());
     for target in targets {
